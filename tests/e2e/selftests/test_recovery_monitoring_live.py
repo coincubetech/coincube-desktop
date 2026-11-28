@@ -168,6 +168,45 @@ def test_resume_never_restarts_owner_or_recomputes_target(runner):
     assert seen == [True] and runner.artifacts["report"]["maturity"] == 200144
 
 
+@pytest.mark.parametrize("action,phase_seconds", [("report", 300), ("prepare", 1)])
+def test_native_parent_allows_report_phases_without_relaxing_other_operations(runner, monkeypatch, action, phase_seconds):
+    # Three Connect reads, scan and heartbeat can use 270s before startup/stop.
+    # Model a healthy 300s report without sleeping or accessing live services.
+    runner.receipt["binary"] = str(runner.directory / "offline-native")
+    monkeypatch.setattr(live, "file_hash", lambda path: "offline-hash")
+    budgets = []
+    class Child:
+        pid = 123
+        returncode = 0
+        def communicate(self, payload, timeout):
+            budgets.append(timeout)
+            if timeout < phase_seconds:
+                raise live.subprocess.TimeoutExpired("offline-native", timeout)
+            request = json.loads(payload)
+            live.atomic_write(runner.directory / ("native-" + request["nonce"] + ".json"),
+                              json.dumps({"nonce": request["nonce"], "result": {"finished": True}}).encode())
+        def poll(self):
+            return self.returncode
+    monkeypatch.setattr(live.subprocess, "Popen", lambda *args, **kwargs: Child())
+    assert runner.native({"action": action}) == {"finished": True}
+    assert len(budgets) == 1 and budgets[0] >= phase_seconds
+    if action != "report":
+        assert budgets == [240]
+    assert runner.artifacts["native_processes"][-1]["exited"]
+
+
+def test_uncertain_owner_report_still_refuses_automatic_restart(runner):
+    runner.artifacts.update(report_started=True, funding={"height": 200000})
+    runner.identities = lambda: None
+    runner.funding = lambda: None
+    runner.tips = lambda: [200001, 200001]
+    runner.audit = lambda action: []
+    runner.native = forbidden
+    with pytest.raises(Failed, match="uncertain outcome"):
+        runner.report()
+    assert runner.artifacts["report_started"] is True
+
+
 def test_changed_report_invalidates_offline_acceptance(runner):
     runner.artifacts.update(frozen_reports=[{"id": 1}], premature_denial=True)
     runner.audit = lambda action: [{"id": 1}, {"id": 2}]

@@ -54,6 +54,10 @@ claim is checkpointed once; propagation, confirmation, real maturity and the
 natural deployed sweep may require later invocations. No synthetic tips, forced
 sweeps, database changes or shortened product release rules are used.
 
+The owner report has a ten-minute parent process budget so its Connect reads,
+daemon startup, bounded full scan, heartbeat and shutdown can finish. An actual
+timeout still preserves an uncertain outcome and blocks automatic owner restart.
+
 Once the actual owner process exits, the target is frozen. Resume never restarts
 that process or posts another heartbeat. The runner verifies public funding and
 native tip identity, premature heir denial, distinct already-mature wrong-chain

@@ -27,6 +27,7 @@ STAGES = ("accounts", "fixture", "funding", "report", "observe", "mailbox")
 NATIVE = "app::recovery_monitoring_live::participant"
 CSV = 144
 ACCOUNT_PATH = "m/48h/1h/0h/2h"
+REPORT_PROCESS_TIMEOUT_SECONDS = 600
 
 
 def require(value, code, message):
@@ -286,7 +287,11 @@ class LiveMonitoring:
             record["pid"] = child.pid
             self.save("native_processes", processes)
             try:
-                child.communicate(json.dumps(payload).encode(), timeout=240)
+                # Reporting includes three bounded Connect reads (20s each),
+                # a 180s full scan and 30s heartbeat, plus daemon startup/stop.
+                # Keep a larger parent budget so it cannot preempt those phases.
+                timeout = REPORT_PROCESS_TIMEOUT_SECONDS if operation["action"] == "report" else 240
+                child.communicate(json.dumps(payload).encode(), timeout=timeout)
             finally:
                 if child.poll() is None and os.getpgid(child.pid) == child.pid:
                     os.killpg(child.pid, signal.SIGKILL)
