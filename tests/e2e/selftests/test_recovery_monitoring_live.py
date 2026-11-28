@@ -100,8 +100,8 @@ def user_call(run, *, same=False, estate=True, forbid_plan=False):
             return {"id": 1 if same or role == "owner" else 2, "email_verified": True,
                     "email": live.alias(run.config["qa_mailbox"], role, run.run_id)}
         assert path == "/connect/plan" and not forbid_plan
-            return {"data": {"entitlements": {name: estate for name in
-                    ("recoveryAlerts", "collaborativeInvitations", "inheritanceEscrow")}}}
+        return {"data": {"entitlements": {name: estate for name in
+                ("recoveryAlerts", "collaborativeInvitations", "inheritanceEscrow")}}}
     return call
 
 
