@@ -3,6 +3,7 @@ from copy import deepcopy
 from email.message import EmailMessage
 from email.utils import formatdate
 import json
+import uuid
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,7 +19,14 @@ def runner(tmp_path):
     run.config = {"version": 1, "qa_mailbox": "offlineqa@gmail.com", "signup_codes": str(tmp_path / "codes.json"),
                   "mail_original": str(tmp_path / "alert.eml"), "mail_provenance": str(tmp_path / "mail.json")}
     run.artifacts = {}
-    run.journal = SimpleNamespace(data={"stages": {}}, artifact=lambda key, value: run.artifacts.__setitem__(key, deepcopy(value)))
+    def artifact(key, value):
+        run.artifacts[key] = deepcopy(value)
+        run.journal.save()
+    def outcome(stage, status, code=""):
+        run.journal.data["stages"][stage] = {"status": status, "code": code}
+        run.journal.save()
+    run.journal = SimpleNamespace(data={"stages": {}, "artifacts": run.artifacts}, save=lambda: None,
+                                  artifact=artifact, outcome=outcome)
     run.directory = tmp_path
     run.profile = tmp_path / "protected-keys"
     run.profile.mkdir(mode=0o700)
@@ -73,6 +81,70 @@ def test_resume_uses_only_original_verified_archive(tmp_path, monkeypatch, damag
 def test_config_refuses_endpoint_override(runner):
     with pytest.raises(Failed, match="version1"):
         live.validate_config(dict(runner.config, connect_rest="http://local.fake"))
+
+
+def signup_fixture(run):
+    live.atomic_write(run.account_path("heir"), b"{}")
+    live.atomic_write(run.config["signup_codes"], json.dumps({"version": 1, "run_id": run.run_id,
+                                                           "codes": {"owner": "123456"}}).encode())
+    run.identities = lambda: None
+
+
+def test_rejected_signup_resends_same_account_once_then_accepts_new_code(runner):
+    signup_fixture(runner)
+    calls = []
+    def call(method, path, body, **kwargs):
+        calls.append((path, body))
+        if path.endswith("verify-otp"):
+            if body["otp"] == "123456":
+                raise live.RequestRejected(method, path, 401, 200, "OTP_INVALID")
+            return {"user": {"email": body["email"]}, "token": "offline"}
+        return {"ok": True}
+    runner.call = call
+    with pytest.raises(Blocked) as error: runner.accounts()
+    assert type(error.value) is Blocked
+    assert runner.artifacts["pending_mutation"] is None
+    for _ in range(2):
+        with pytest.raises(Blocked) as error: runner.accounts()
+        assert type(error.value) is Blocked
+    assert [path for path, _ in calls] == ["/auth/signup/request-otp", "/auth/signup/verify-otp", "/auth/resend-otp"]
+    assert calls[-1][1] == {"email": live.alias(runner.config["qa_mailbox"], "owner", runner.run_id), "otp_type": "signup_otp"}
+    live.atomic_write(runner.config["signup_codes"], json.dumps({"version": 1, "run_id": runner.run_id,
+                                                              "codes": {"owner": "654321"}}).encode())
+    runner.accounts()
+    runner.accounts()
+    assert len(calls) == 4 and runner.account_path("owner").exists()
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "other-rejection"])
+def test_unknown_signup_outcome_keeps_intent_and_never_resends(runner, failure):
+    signup_fixture(runner)
+    runner.artifacts["owner_signup_requested"] = {"ok": True}
+    calls = []
+    def call(method, path, body, **kwargs):
+        calls.append(path)
+        if failure == "unavailable": raise Blocked("OFFLINE", "unknown outcome")
+        raise live.RequestRejected(method, path, 403, 200, "OTHER")
+    runner.call = call
+    with pytest.raises((Blocked, Failed)): runner.accounts()
+    assert runner.artifacts["pending_mutation"]["name"] == "owner_signup_verified"
+    with pytest.raises(Blocked): runner.accounts()
+    assert calls == ["/auth/signup/verify-otp"]
+    assert not runner.artifacts.get("owner_signup_resend_needed")
+
+
+@pytest.mark.parametrize("height", [200000, 200001])
+def test_explorers_must_agree_on_confirmation_height(monkeypatch, height):
+    from harness import clients
+    transactions = iter([{"txid": "offline", "status": {"confirmed": True, "block_hash": "same", "block_height": h}}
+                         for h in (200000, height)])
+    monkeypatch.setattr(clients, "http", lambda url, **kwargs: clients.GENESIS.encode() if url.endswith("/block-height/0")
+                        else json.dumps(next(transactions)).encode())
+    if height != 200000:
+        with pytest.raises(Blocked) as error: clients.public_transaction("offline")
+        assert type(error.value) is Blocked
+    else:
+        assert clients.public_transaction("offline")["status"]["block_height"] == height
 
 
 def test_signed_helper_failure_blocks_before_root_access(runner, monkeypatch):
@@ -158,7 +230,7 @@ def test_completed_mutation_does_not_send_again(runner, pending):
 
 
 def test_resume_never_restarts_owner_or_recomputes_target(runner):
-    runner.artifacts.update(report={"maturity": 200144}, premature_denial=True)
+    runner.artifacts.update(report={"maturity": 200144}, premature_denial=True, frozen_reports=[], offline_at=1)
     seen = []
     runner.frozen_report = lambda: seen.append(True)
     runner.native = forbidden
@@ -202,9 +274,139 @@ def test_uncertain_owner_report_still_refuses_automatic_restart(runner):
     runner.tips = lambda: [200001, 200001]
     runner.audit = lambda action: []
     runner.native = forbidden
-    with pytest.raises(Failed, match="uncertain outcome"):
+    with pytest.raises(Blocked, match="no confirmed successful process proof") as error:
         runner.report()
+    assert type(error.value) is Blocked
     assert runner.artifacts["report_started"] is True
+
+
+def completed_owner(runner, monkeypatch):
+    source, nonce = "a" * 40, str(uuid.uuid4())
+    binary = runner.directory / ("monitoring-native-" + source)
+    binary.write_bytes(b"offline source-bound participant")
+    binary.chmod(0o700)
+    checksum = live.file_hash(binary)
+    live.atomic_write(runner.directory / ("native-build-" + source + ".json"),
+                      json.dumps({"version": 1, "source": source, "binary": str(binary), "sha256": checksum}).encode())
+    funding = {"height": 200000, "value": 10000, "outpoint": "b" * 64 + ":0"}
+    report = {"reported": True, "network": "bitcoin-testnet4", "cube_id": 7, "cube_uuid": runner.run_id,
+              "tip": 200001, "tip_hash": "c" * 64, "funding_height": funding["height"],
+              "funding_value": funding["value"], "funding_outpoint": funding["outpoint"], "maturity": 200144}
+    path = runner.directory / ("native-" + nonce + ".json")
+    live.atomic_write(path, json.dumps({"nonce": nonce, "result": report}).encode())
+    process = {"nonce": nonce, "action": "report", "source": source, "binary_sha256": checksum,
+               "exited": True, "returncode": 0, "exited_at": 1234.0}
+    runner.artifacts.update(report_started=True, native_processes=[process], funding=funding, cube={"data": {"id": 7}})
+    runner.native = runner.identities = runner.funding = forbidden
+    runner.audit = lambda action: [{"id": 91, "details": {"network": "bitcoin-testnet4"}}]
+    runner.premature_baseline = lambda: runner.save("premature_denial", True)
+    monkeypatch.setattr(live, "http", lambda url: report["tip_hash"].encode())
+    return process, report, path
+
+
+@pytest.mark.parametrize("legacy", [(), ("report",), ("report", "frozen_reports")])
+def test_successful_exit_reply_recovers_without_owner_even_from_partial_legacy_checkpoint(runner, monkeypatch, legacy):
+    process, report, _ = completed_owner(runner, monkeypatch)
+    for name in legacy:
+        runner.artifacts[name] = report if name == "report" else [{"id": 91, "details": {"network": "bitcoin-testnet4"}}]
+    snapshots = []
+    runner.journal.save = lambda: snapshots.append(deepcopy(runner.artifacts))
+    runner.report()
+    assert runner.artifacts["report"] == report and runner.artifacts["offline_at"] == process["exited_at"]
+    assert runner.artifacts["frozen_reports"][0]["id"] == 91
+    if not legacy:
+        assert all(all(key in row for key in ("frozen_reports", "offline_at")) for row in snapshots if "report" in row)
+
+
+@pytest.mark.parametrize("phase", ["explorer", "audit", "publication"])
+def test_completed_report_resumes_verification_after_interruption_without_moving_offline_time(runner, monkeypatch, phase):
+    _, report, _ = completed_owner(runner, monkeypatch)
+    durable = deepcopy(runner.artifacts)
+    broken = True
+    def save():
+        nonlocal durable
+        if phase == "publication" and broken and "report" in runner.artifacts:
+            raise OSError("offline interrupted checkpoint")
+        durable = deepcopy(runner.artifacts)
+    runner.journal.save = save
+    def request(url):
+        if phase == "explorer" and broken:
+            raise Blocked("OFFLINE_EXPLORER", "offline explorer unavailable")
+        return report["tip_hash"].encode()
+    monkeypatch.setattr(live, "http", request)
+    def audit(action):
+        if phase == "audit" and broken:
+            raise Blocked("OFFLINE_AUDIT", "offline audit unavailable")
+        return [{"id": 91, "details": {"network": "bitcoin-testnet4"}}]
+    runner.audit = audit
+    with pytest.raises((Blocked, OSError)):
+        runner.report()
+    # Model loading the last atomic on-disk snapshot after the crash.
+    runner.artifacts.clear()
+    runner.artifacts.update(durable)
+    assert "report_candidate" in runner.artifacts and "report" not in runner.artifacts
+    broken = False
+    runner.report()
+    assert runner.artifacts["report"] == report and runner.artifacts["offline_at"] == 1234.0
+
+
+@pytest.mark.parametrize("damage", ["no_exit", "nonzero", "reply_missing", "nonce", "funding", "archive"])
+def test_missing_or_changed_success_proof_never_restarts_owner(runner, monkeypatch, damage):
+    process, report, path = completed_owner(runner, monkeypatch)
+    expected = Blocked
+    if damage == "no_exit": process["exited"] = False
+    if damage == "nonzero": process["returncode"] = 1
+    if damage == "reply_missing": path.unlink()
+    if damage == "nonce":
+        live.atomic_write(path, json.dumps({"nonce": str(uuid.uuid4()), "result": report}).encode())
+        expected = Failed
+    if damage == "funding":
+        report["funding_height"] += 1
+        live.atomic_write(path, json.dumps({"nonce": process["nonce"], "result": report}).encode())
+        expected = Failed
+    if damage == "archive":
+        (runner.directory / ("monitoring-native-" + process["source"])).write_bytes(b"changed")
+        expected = Failed
+    with pytest.raises(expected) as error:
+        runner.report()
+    assert type(error.value) is expected and runner.artifacts["report_started"]
+
+
+def test_auth_failure_before_native_report_does_not_publish_report_intent(runner):
+    runner.artifacts.update(funding={"height": 200000, "value": 10000, "outpoint": "offline:0"},
+                            wallet={"descriptor": "offline"}, cube={"data": {"id": 7}},
+                            vault={"data": {"id": 8}}, users={"owner": 1})
+    runner.identities = runner.funding = lambda: None
+    runner.tips = lambda: [200001, 200001]
+    runner.audit = lambda action: []
+    def refresh(role):
+        raise Blocked("OFFLINE_REFRESH", "offline refresh throttled")
+    runner.account = refresh
+    runner.native = forbidden
+    with pytest.raises(Blocked): runner.report()
+    assert "report_started" not in runner.artifacts
+
+
+def test_owned_native_timeout_records_blocked_and_stops_later_stages(runner, monkeypatch):
+    runner.artifacts["report_started"] = True
+    runner.receipt["binary"] = str(runner.directory / "offline-native")
+    monkeypatch.setattr(live, "file_hash", lambda path: "offline-hash")
+    class Child:
+        pid = 123
+        returncode = None
+        def communicate(self, payload, timeout): raise live.subprocess.TimeoutExpired("offline", timeout)
+        def poll(self): return self.returncode
+        def wait(self, timeout): self.returncode = -9; return self.returncode
+    child = Child()
+    monkeypatch.setattr(live.subprocess, "Popen", lambda *args, **kwargs: child)
+    monkeypatch.setattr(live.os, "getpgid", lambda pid: pid)
+    killed = []
+    monkeypatch.setattr(live.os, "killpg", lambda pid, sig: killed.append(pid))
+    runner.report = lambda: runner.native({"action": "report"})
+    with pytest.raises(Blocked) as error: runner.run("report")
+    assert type(error.value) is Blocked and killed == [123]
+    assert runner.stop and runner.journal.data["stages"]["report"]["status"] == "blocked"
+    assert runner.artifacts["report_started"] and runner.artifacts["native_processes"][-1]["exited"]
 
 
 def test_changed_report_invalidates_offline_acceptance(runner):
@@ -233,21 +435,26 @@ def test_real_chain_before_maturity_never_releases(runner, monkeypatch):
 
 def test_natural_block_or_sweep_wait_is_blocked_not_passed(runner, monkeypatch):
     observation(runner, monkeypatch, tips=[200140, 200140], state="approaching", recoverable=False)
-    with pytest.raises(Blocked, match="natural deployed sweep"):
+    with pytest.raises(Blocked, match="natural deployed sweep") as error:
         runner.observe()
+    assert type(error.value) is Blocked
     assert "released" not in runner.artifacts
     assert runner.artifacts["latest_observation"]["wrong_chain_tips"] == [4000000, 4000000]
 
 
 def test_ambiguous_explorer_tips_do_not_release(runner, monkeypatch):
     observation(runner, monkeypatch, tips=[200143, 200144], state="available", recoverable=True)
-    with pytest.raises(Blocked, match="natural deployed sweep"):
+    with pytest.raises(Blocked, match="natural deployed sweep") as error:
         runner.observe()
+    assert type(error.value) is Blocked
     assert "released" not in runner.artifacts
 
 
 def test_live_heir_decrypt_uses_only_heir_protected_root(runner, monkeypatch):
     observation(runner, monkeypatch, tips=[200144, 200145], state="available", recoverable=True)
+    # Discovery can observe a legitimate sweep after the initial below-target tip.
+    tips = iter(([200143, 200143], [200144, 200145]))
+    runner.tips = lambda: next(tips)
     envelope = {"keyholderKeyId": 42, "ciphertext": "offline-ciphertext"}
     runner.artifacts.update(cube={"data": {"id": 7}}, heir_key={"data": {"id": 42}},
                             sealed_descriptor={"envelope": envelope, "plaintext_sha256": "offline-plaintext"})

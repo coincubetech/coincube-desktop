@@ -40,6 +40,11 @@ Read the codes from the explicitly authorized mailbox and create the private
 
 Repeat the same command. The actual signup endpoints verify those codes and the
 runner verifies two distinct API user IDs. No login bypass or fixed code is used.
+An explicit `401 OTP_INVALID` preserves the existing unverified account and
+checkpoints a resend through `/auth/resend-otp`. Repeat the command to request
+that resend once, then replace the rejected code in the same private file.
+Unknown verification/resend outcomes retain their pending intent and block;
+they do not trigger another signup or automatic resend.
 Uncertain remote mutations stop rather than recreate accounts/keys/Cubes. Inspect
 the exact pending operation and actual API state before any explicit reconciliation.
 
@@ -59,7 +64,13 @@ daemon startup, bounded full scan, heartbeat and shutdown can finish. An actual
 timeout still preserves an uncertain outcome and blocks automatic owner restart.
 
 Once the actual owner process exits, the target is frozen. Resume never restarts
-that process or posts another heartbeat. The runner verifies public funding and
+that process or posts another heartbeat. Successful process-exit evidence and
+the nonce-bound private native reply are retained before explorer/audit reads.
+An interruption can resume those reads using the original verified binary
+archive, without the owner token or root. Missing success proof blocks rather
+than restarting the owner. The report, frozen audit set and original exit time
+are published in one checkpoint write; retries preserve that shutdown time.
+The runner verifies public funding and
 native tip identity, premature heir denial, distinct already-mature wrong-chain
 tips, a completely paginated unchanged heartbeat audit set, natural available
 state, recipient-scoped exact ciphertext and native ECIES descriptor decryption.

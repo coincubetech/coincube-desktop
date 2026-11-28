@@ -22,6 +22,15 @@ use zeroize::Zeroize;
 const CSV: u16 = 144;
 const ACCOUNT_PATH: &str = "m/48h/1h/0h/2h";
 
+fn stable_tip(
+    before_height: i32,
+    after_height: i32,
+    before_hash: &bitcoin::BlockHash,
+    after_hash: &bitcoin::BlockHash,
+) -> bool {
+    before_height == after_height && before_hash == after_hash
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -149,23 +158,31 @@ async fn report(directory: &std::path::Path, operation: &Operation) -> Value {
     daemon.request_sync().await.unwrap();
     let observed = tokio::time::timeout(Duration::from_secs(180), async {
         loop {
-            let info = daemon.get_info().await.unwrap();
+            let before = daemon.get_info().await.unwrap();
+            let before_hash = daemon.chain_tip_hash().await.unwrap();
             let coins = daemon.list_coins(&[], &[]).await.unwrap().coins;
-            if funded_snapshot(&info, &coins, funding) {
-                break (info, coins);
+            let info = daemon.get_info().await.unwrap();
+            let tip_hash = daemon.chain_tip_hash().await.unwrap();
+            if stable_tip(
+                before.block_height,
+                info.block_height,
+                &before_hash,
+                &tip_hash,
+            ) && funded_snapshot(&info, &coins, funding)
+            {
+                break (info, coins, tip_hash);
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     })
     .await;
-    let (info, coins) = match observed {
+    let (info, coins, tip_hash) = match observed {
         Ok(value) => value,
         Err(error) => {
             daemon.stop().await.unwrap();
             panic!("live funding snapshot not ready: {}", error)
         }
     };
-    let tip_hash = daemon.chain_tip_hash().await.unwrap();
     assert_eq!(info.descriptors.main, wallet.main_descriptor);
     let root = tempfile::tempdir().unwrap();
     let mut cube = settings::CubeSettings::new("QA T4 recovery".into(), chain);
@@ -353,6 +370,16 @@ async fn participant() {
     )
     .unwrap();
     file.sync_all().unwrap();
+}
+
+#[test]
+fn advancing_and_same_height_reorg_observations_cannot_form_a_report_tip() {
+    let first = bitcoin::BlockHash::all_zeros();
+    let next = bitcoin::BlockHash::from_byte_array([1; 32]);
+    assert!(stable_tip(200005, 200005, &first, &first));
+    assert!(!stable_tip(200005, 200006, &first, &next));
+    assert!(!stable_tip(200005, 200005, &first, &next));
+    assert!(!stable_tip(200006, 200005, &next, &first));
 }
 
 #[test]

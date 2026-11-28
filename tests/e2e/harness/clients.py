@@ -148,7 +148,7 @@ def public_transaction(txid):
     if left.get("fee") != right.get("fee") or left.get("vin") != right.get("vin") or left.get("vout") != right.get("vout"):
         raise Failed("EXPLORER_DISAGREEMENT", "Independent explorers disagree about the transaction.")
     both_confirmed = all(item.get("status", {}).get("confirmed") is True for item in observations)
-    if both_confirmed and left["status"].get("block_hash") != right["status"].get("block_hash"):
+    if both_confirmed and (left["status"].get("block_hash"), left["status"].get("block_height")) != (right["status"].get("block_hash"), right["status"].get("block_height")):
         raise Blocked("EXPLORER_CONFIRMATION", "Independent explorers disagree about the confirmation block.")
     left["status"]["confirmed"] = both_confirmed
     return left

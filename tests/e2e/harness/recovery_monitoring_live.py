@@ -30,6 +30,14 @@ ACCOUNT_PATH = "m/48h/1h/0h/2h"
 REPORT_PROCESS_TIMEOUT_SECONDS = 600
 
 
+class RequestRejected(Failed):
+    """Definitive HTTP refusal metadata; never retain response secrets."""
+    def __init__(self, method, path, status, expected, error_code=""):
+        self.status = status
+        self.error_code = error_code
+        super().__init__("RECOVERY_LIVE_HTTP_STATUS", f"{method} {path.split('?')[0]} returned {status}, expected {expected}; no response secrets printed.")
+
+
 def require(value, code, message):
     if not value:
         raise Failed("RECOVERY_LIVE_" + code, message)
@@ -230,6 +238,12 @@ class LiveMonitoring:
         self.journal.artifact(key, value)
         return value
 
+    def save_all(self, values, *, remove=()):
+        for key in remove:
+            self.artifacts.pop(key, None)
+        self.artifacts.update(values)
+        self.journal.save()
+
     def close(self):
         self.journal.close()
 
@@ -251,8 +265,12 @@ class LiveMonitoring:
             require(len(raw) <= 4_000_000, "RESPONSE_SIZE", "Connect response exceeds the limit.")
             if response.code in (429, 502, 503, 504):
                 raise Blocked("RECOVERY_LIVE_SERVICE", "Connect is throttled/unavailable; preserve the checkpoint.")
-            require(response.code == status, "HTTP_STATUS", f"{method} {path.split('?')[0]} returned {response.code}, expected {status}; no response secrets printed.")
-            return json.loads(raw) if raw else None
+            data = json.loads(raw) if raw else None
+            if response.code != status:
+                error = data.get("error") if isinstance(data, dict) else None
+                error_code = error.get("code", "") if isinstance(error, dict) else ""
+                raise RequestRejected(method, path, response.code, status, error_code)
+            return data
 
     def account_path(self, role):
         return self.directory / (role + "-connect.json")
@@ -286,22 +304,73 @@ class LiveMonitoring:
                                      env=dict(os.environ, COINCUBE_RECOVERY_LIVE="1", RUST_BACKTRACE="0"))
             record["pid"] = child.pid
             self.save("native_processes", processes)
+            timed_out = False
             try:
                 # Reporting includes three bounded Connect reads (20s each),
                 # a 180s full scan and 30s heartbeat, plus daemon startup/stop.
                 # Keep a larger parent budget so it cannot preempt those phases.
                 timeout = REPORT_PROCESS_TIMEOUT_SECONDS if operation["action"] == "report" else 240
                 child.communicate(json.dumps(payload).encode(), timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
             finally:
-                if child.poll() is None and os.getpgid(child.pid) == child.pid:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.wait(timeout=5)
-                record.update(exited=True, returncode=child.returncode)
+                if child.poll() is None:
+                    try:
+                        if os.getpgid(child.pid) == child.pid:
+                            os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                record.update(exited=child.poll() is not None, returncode=child.returncode,
+                              exited_at=time.time() if child.poll() is not None else None)
                 self.save("native_processes", processes)
+        if timed_out:
+            raise Blocked("RECOVERY_LIVE_NATIVE_TIMEOUT", "Owned native participant timed out after cleanup; report intent retained, do not restart an uncertain owner.")
         require(child.returncode == 0, "NATIVE", "Native live participant failed; retain private diagnostics and uncertain report evidence.")
-        result = json.loads(private_read(self.directory / ("native-" + nonce + ".json")))
+        reply_path = self.directory / ("native-" + nonce + ".json")
+        result = json.loads(private_read(reply_path))
         require(result["nonce"] == nonce, "NATIVE_BINDING", "Native reply has the wrong challenge.")
+        if operation["action"] == "report":
+            self.save("report_candidate", self.candidate_from_reply(record, result, reply_path))
         return result["result"]
+
+    def candidate_from_reply(self, record, reply, path):
+        if not (record.get("action") == "report" and record.get("exited") is True
+                and record.get("returncode") == 0 and isinstance(record.get("exited_at"), (int, float))):
+            raise Blocked("RECOVERY_LIVE_REPORT_PROOF", "Owner success requires complete durable process exit evidence; do not restart the owner.")
+        require(reply.get("nonce") == record["nonce"] and isinstance(reply.get("result"), dict),
+                "REPORT_PROOF", "Owner reply does not match its successful process.")
+        return {"report": reply["result"], "nonce": record["nonce"], "source": record["source"],
+                "binary_sha256": record["binary_sha256"], "exited_at": record["exited_at"],
+                "reply_sha256": file_hash(path)}
+
+    def report_candidate(self):
+        records = [row for row in self.artifacts.get("native_processes", [])
+                   if row.get("action") == "report" and row.get("exited") is True and row.get("returncode") == 0]
+        candidate = self.artifacts.get("report_candidate")
+        if not records:
+            if candidate or self.artifacts.get("report_started") or "report" in self.artifacts:
+                raise Blocked("RECOVERY_LIVE_REPORT_UNCERTAIN", "Owner outcome has no confirmed successful process proof; retain the fixture and reconcile before any restart.")
+            return None
+        require(len(records) == 1, "REPORT_PROOF", "Multiple successful owner reports invalidate the offline scenario.")
+        record = records[0]
+        require(re.fullmatch(r"[0-9a-f]{40}", record["source"]) and str(uuid.UUID(record["nonce"])) == record["nonce"],
+                "REPORT_PROOF", "Invalid owner source/nonce binding.")
+        receipt = json.loads(private_read(self.directory / ("native-build-" + record["source"] + ".json")))
+        binary = self.directory / ("monitoring-native-" + record["source"])
+        require(receipt.get("version") == 1 and receipt.get("source") == record["source"]
+                and receipt.get("binary") == str(binary) and not binary.is_symlink()
+                and receipt.get("sha256") == record["binary_sha256"] == file_hash(binary),
+                "REPORT_PROOF", "Owner process archive no longer matches its retained source/hash evidence.")
+        path = self.directory / ("native-" + record["nonce"] + ".json")
+        recovered = self.candidate_from_reply(record, json.loads(private_read(path)), path)
+        require(not candidate or candidate == recovered, "REPORT_PROOF", "Retained owner reply or completion evidence changed.")
+        if not candidate:
+            self.save("report_candidate", recovered)
+        return recovered
 
     def mutate(self, name, method, path, body, *, role="owner", status=200):
         if name in self.artifacts:
@@ -345,12 +414,27 @@ class LiveMonitoring:
             address = alias(self.config["qa_mailbox"], role, self.run_id)
             if not self.artifacts.get(role + "_signup_requested"):
                 self.mutate(role + "_signup_requested", "POST", "/auth/signup/request-otp", {"email": address}, role=None)
+            if self.artifacts.get(role + "_signup_resend_needed"):
+                generation = self.artifacts[role + "_signup_resend_generation"]
+                self.mutate(f"{role}_signup_resend_{generation}", "POST", "/auth/resend-otp",
+                            {"email": address, "otp_type": "signup_otp"}, role=None)
+                self.save(role + "_signup_resend_needed", False)
             code = codes.get("codes", {}).get(role)
-            if not code:
+            if not code or digest(code) == self.artifacts.get(role + "_signup_rejected_hash"):
                 missing.append(role)
                 continue
             require(re.fullmatch(r"[0-9]{6}", code), "OTP_FORMAT", "Use the actual signup code from the authorized QA inbox.")
-            result = self.mutate(role + "_signup_verified", "POST", "/auth/signup/verify-otp", {"email": address, "otp": code}, role=None)
+            try:
+                result = self.mutate(role + "_signup_verified", "POST", "/auth/signup/verify-otp", {"email": address, "otp": code}, role=None)
+            except RequestRejected as error:
+                if error.status != 401 or error.error_code != "OTP_INVALID":
+                    raise
+                # This response precedes verification/session creation. The
+                # unverified account already exists: resend, never sign up anew.
+                self.save_all({"pending_mutation": None, role + "_signup_rejected_hash": digest(code),
+                               role + "_signup_resend_needed": True,
+                               role + "_signup_resend_generation": self.artifacts.get(role + "_signup_resend_generation", 0) + 1})
+                raise Blocked("RECOVERY_LIVE_SIGNUP_CODE_REJECTED", "Signup code definitively rejected; repeat this run to resend for the same alias, then replace its private OTP. No account replaced.") from None
             require(result["user"]["email"].lower() == address and result.get("token") and not result.get("requires_2fa"), "SIGNUP", "Signup did not produce the expected QA session.")
             atomic_write(self.account_path(role), json.dumps(result).encode())
         if missing:
@@ -492,33 +576,42 @@ class LiveMonitoring:
         return values
 
     def report(self):
-        if "report" in self.artifacts:
+        if all(key in self.artifacts for key in ("report", "frozen_reports", "offline_at")):
             if self.artifacts.get("premature_denial"):
                 self.frozen_report()
             else:
                 require(self.audit("vault_heartbeat_reported") == self.artifacts["frozen_reports"], "OWNER_REPORT_CHANGED", "Owner report changed before the resumed baseline.")
                 self.premature_baseline()  # Read-only retry; no owner restart or new report.
             return  # Never restart the owner or slide its target on resume.
-        self.identities()
-        self.funding()  # Confirmed outpoint and reorg binding rechecked before native sync.
-        maturity = self.artifacts["funding"]["height"] + CSV
-        require(max(self.tips()) < maturity, "MISSED_BASELINE", "The new fixture matured before its premature-release baseline; retain it, do not fake a younger height.")
-        require(not self.audit("vault_heartbeat_reported"), "EXISTING_REPORT", "Fresh QA Cube unexpectedly has an owner report.")
-        require(not self.artifacts.get("report_started"), "REPORT_UNCERTAIN", "Owner report had uncertain outcome; preserve evidence and reconcile before any restart.")
-        self.save("report_started", True)
+        candidate = self.report_candidate()
+        if candidate is None:
+            self.identities()
+            self.funding()  # Confirmed outpoint/reorg binding before native sync.
+            maturity = self.artifacts["funding"]["height"] + CSV
+            require(max(self.tips()) < maturity, "MISSED_BASELINE", "The new fixture matured before its premature-release baseline; retain it, do not fake a younger height.")
+            require(not self.audit("vault_heartbeat_reported"), "EXISTING_REPORT", "Fresh QA Cube unexpectedly has an owner report.")
+            funding = {key: self.artifacts["funding"][key] for key in ("outpoint", "height", "value")}
+            request = {"action": "report", "descriptor": self.artifacts["wallet"]["descriptor"], "cube_uuid": self.run_id,
+                "cube_id": self.artifacts["cube"]["data"]["id"], "vault_id": self.artifacts["vault"]["data"]["id"],
+                "owner_id": self.artifacts["users"]["owner"], "owner_token": self.account("owner")["token"], "funding": funding}
+            self.save("report_started", True)  # All fallible inputs resolved before intent.
+            self.native(request)
+            candidate = self.report_candidate()
+        require(candidate is not None, "REPORT_PROOF", "Owner report has no successful reply evidence.")
+        report = candidate["report"]
         funding = {key: self.artifacts["funding"][key] for key in ("outpoint", "height", "value")}
-        report = self.native({"action": "report", "descriptor": self.artifacts["wallet"]["descriptor"], "cube_uuid": self.run_id,
-            "cube_id": self.artifacts["cube"]["data"]["id"], "vault_id": self.artifacts["vault"]["data"]["id"],
-            "owner_id": self.artifacts["users"]["owner"], "owner_token": self.account("owner")["token"], "funding": funding})
-        require(report["reported"] is True and report["maturity"] == maturity and report["funding_outpoint"] == funding["outpoint"], "REPORT", "Actual daemon/owner report does not match public funding maturity.")
+        require(report.get("reported") is True and report.get("network") == "bitcoin-testnet4"
+                and report.get("cube_id") == self.artifacts["cube"]["data"]["id"] and report.get("cube_uuid") == self.run_id
+                and report.get("maturity") == funding["height"] + CSV and report.get("funding_outpoint") == funding["outpoint"]
+                and report.get("funding_height") == funding["height"] and report.get("funding_value") == funding["value"],
+                "REPORT", "Actual daemon/owner report does not match the pinned Cube and public funding.")
+        require("report" not in self.artifacts or self.artifacts["report"] == report,
+                "REPORT_PROOF", "Incomplete legacy report differs from its successful native reply.")
         for endpoint in EXPLORERS:
             require(http(endpoint + "/block-height/" + str(report["tip"])).decode().strip() == report["tip_hash"], "DAEMON_TIP", "Independent Testnet4 explorers do not confirm the native daemon tip.")
         rows = self.audit("vault_heartbeat_reported")
         require(len(rows) == 1 and rows[0]["details"].get("network") == "bitcoin-testnet4", "REPORT_AUDIT", "Live API did not audit the canonical Testnet4 report.")
-        require(self.artifacts["native_processes"][-1]["exited"] is True and self.artifacts["native_processes"][-1]["returncode"] == 0, "OWNER_ALIVE", "Owner process exit was not confirmed.")
-        self.save("report", report)
-        self.save("frozen_reports", rows)
-        self.save("offline_at", time.time())
+        self.save_all({"report": report, "frozen_reports": rows, "offline_at": candidate["exited_at"]})
         self.premature_baseline()
 
     def premature_baseline(self):
@@ -560,6 +653,8 @@ class LiveMonitoring:
             item = self.discovery()
             require(item["role"] == "keyholder" and item["monitoringLevel"] == "full", "DISCOVERY", "Live heir membership/tier changed.")
             opened = item["state"] in ("available", "reminding") or item["recoverable"]
+            if opened:
+                tips = self.tips()  # A block/sweep can complete during discovery.
             require(not (opened and max(tips) < maturity), "EARLY_RELEASE", "Recovery became available while both real Testnet4 tips were below maturity.")
             self.save("latest_observation", {"tips": tips, "wrong_chain_tips": wrong, "state": item["state"], "at": time.time()})
             if min(tips) >= maturity and item["recoverable"]:
