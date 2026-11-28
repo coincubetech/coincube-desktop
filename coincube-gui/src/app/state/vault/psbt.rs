@@ -3403,6 +3403,30 @@ impl SignModal {
         }
         Task::none()
     }
+
+    fn signature_update_result(
+        &mut self,
+        result: Result<(), Error>,
+        tx: &mut SpendTx,
+    ) -> Task<Message> {
+        let result = result.and_then(|()| {
+            // Keep the typed descriptor error so reporting can name the
+            // failing part of the descriptor.
+            replay::spend_info_for_chain(self.wallet.chain, &self.wallet.main_descriptor, &tx.psbt)
+                .map_err(Error::Desc)
+        });
+        match result {
+            Ok(sigs) => {
+                tx.sigs = sigs;
+                Task::none()
+            }
+            Err(e) => {
+                let err_msg = crate::user_error::report(&e);
+                self.error = Some(e);
+                Task::done(Message::View(view::Message::ShowError(err_msg)))
+            }
+        }
+    }
 }
 
 impl Modal for SignModal {
@@ -3481,30 +3505,7 @@ impl Modal for SignModal {
                     Ok(psbt) => self.persist_local_signature(&daemon, fingerprint, psbt, tx),
                 };
             }
-            Message::Updated(res) => match res {
-                Ok(()) => match replay::spend_info_for_chain(
-                    self.wallet.chain,
-                    &self.wallet.main_descriptor,
-                    &tx.psbt,
-                ) {
-                    Ok(sigs) => tx.sigs = sigs,
-                    Err(e) => {
-                        // Keep the descriptor error as itself rather than
-                        // flattening it into `Unexpected(String)`: `Desc` has
-                        // copy that names the failing part of the descriptor,
-                        // and flattening threw that away along with the class.
-                        let e = Error::Desc(e);
-                        let err_msg = crate::user_error::report(&e);
-                        self.error = Some(e);
-                        return Task::done(Message::View(view::Message::ShowError(err_msg)));
-                    }
-                },
-                Err(e) => {
-                    let err_msg = crate::user_error::report(&e);
-                    self.error = Some(e);
-                    return Task::done(Message::View(view::Message::ShowError(err_msg)));
-                }
-            },
+            Message::Updated(res) => return self.signature_update_result(res, tx),
 
             Message::HardwareWallets(msg) => match self.hws.update(msg) {
                 Ok(cmd) => {

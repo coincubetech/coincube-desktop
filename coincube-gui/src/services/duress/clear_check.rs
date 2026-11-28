@@ -184,34 +184,48 @@ async fn recorded_account_check(
         let Ok(cache) = ConnectCache::from_file(&datadir.network_directory(chain)) else {
             continue;
         };
-        for account in accounts_active_first(&cache) {
-            // Another host's session is never presented to this one.
-            if !account.issued_by(issuer) {
-                continue;
-            }
-            let token = &account.tokens.access_token;
-            if token.is_empty() || !asked.insert(token.clone()) {
-                continue;
-            }
-            let client = client_for(api_base_url, token);
-            // The file stores no user id: look the session's account up with
-            // the session itself before trusting anything it says.
-            match client.get_user().await {
-                Ok(user) if user.id.to_string() == account_id => {}
-                Ok(_) => continue,
-                Err(e) => match Answer::from_lookup_err(&e) {
-                    Answer::Refused => continue,
-                    _ => return None,
-                },
-            }
-            match ask_duress_state(&client).await {
-                Answer::Active(active) => return Some(active),
-                Answer::Refused => continue,
-                Answer::Unavailable => return None,
-            }
+        match ask_cached_accounts(&cache, account_id, api_base_url, issuer, &mut asked).await {
+            Answer::Active(active) => return Some(active),
+            Answer::Refused => {}
+            Answer::Unavailable => return None,
         }
     }
     None
+}
+
+async fn ask_cached_accounts(
+    cache: &ConnectCache,
+    account_id: &str,
+    api_base_url: &str,
+    issuer: Option<&str>,
+    asked: &mut HashSet<String>,
+) -> Answer {
+    for account in accounts_active_first(cache) {
+        // Another host's session is never presented to this one.
+        if !account.issued_by(issuer) {
+            continue;
+        }
+        let token = &account.tokens.access_token;
+        if token.is_empty() || !asked.insert(token.clone()) {
+            continue;
+        }
+        let client = client_for(api_base_url, token);
+        // The file stores no user id: look the session's account up with
+        // the session itself before trusting anything it says.
+        match client.get_user().await {
+            Ok(user) if user.id.to_string() == account_id => {}
+            Ok(_) => continue,
+            Err(e) => match Answer::from_lookup_err(&e) {
+                Answer::Refused => continue,
+                _ => return Answer::Unavailable,
+            },
+        }
+        let answer = ask_duress_state(&client).await;
+        if !matches!(answer, Answer::Refused) {
+            return answer;
+        }
+    }
+    Answer::Refused
 }
 
 async fn ask_duress_state(client: &CoincubeClient) -> Answer {
