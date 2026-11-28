@@ -295,6 +295,20 @@ def test_live_launcher_routes_to_the_native_live_suite_without_local_participant
     assert "harness.recovery_monitoring_live" in selected.value.argv
     assert "--qa-api-checkout" not in selected.value.argv
     assert "PYTEST_ADDOPTS" not in namespace["os"].environ
+    assert namespace["os"].environ["PYTHONPATH"] == str(script.parent)
+    # Run the actual new interpreter import/collection from the repository root;
+    # an in-process sys.path insertion does not survive execv.
+    import os
+    import subprocess
+    import sys
+    collected = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q",
+                                "-p", "harness.recovery_monitoring_live",
+                                str(script.parent / "test_recovery_monitoring_live.py")],
+                               cwd=script.parent.parent.parent,
+                               env=dict(os.environ, **namespace["os"].environ),
+                               capture_output=True, text=True, timeout=30)
+    assert collected.returncode == 0, collected.stdout + collected.stderr
+    assert "6 tests collected" in collected.stdout
     builds.clear()
     namespace["sys"].argv.append("-l")
     with pytest.raises(SystemExit, match="without showlocals"):
