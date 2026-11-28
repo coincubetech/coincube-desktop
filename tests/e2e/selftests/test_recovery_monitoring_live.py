@@ -34,6 +34,42 @@ def forbidden(*args, **kwargs):
     pytest.fail("This operation must not reach a native process or service")
 
 
+@pytest.mark.parametrize("damage", [None, "bytes", "source", "path", "symlink"])
+def test_resume_uses_only_original_verified_archive(tmp_path, monkeypatch, damage):
+    directory = tmp_path / "run"
+    directory.mkdir(mode=0o700)
+    source = "offline-source"
+    binary = directory / ("monitoring-native-" + source)
+    binary.write_bytes(b"original participant")
+    binary.chmod(0o700)
+    receipt = {"version": 1, "source": source, "binary": str(binary), "sha256": live.file_hash(binary)}
+    if damage == "bytes":
+        binary.write_bytes(b"replaced participant")
+    elif damage == "source":
+        receipt["source"] = "other-head"
+    elif damage == "path":
+        receipt["binary"] = str(tmp_path / "other-binary")
+    elif damage == "symlink":
+        original = directory / "original"
+        binary.rename(original)
+        binary.symlink_to(original)
+    receipt_path = directory / ("native-build-" + source + ".json")
+    live.atomic_write(receipt_path, json.dumps(receipt).encode())
+    monkeypatch.setattr(live, "source_binding", lambda root: source)
+    monkeypatch.setattr(live, "git", lambda *args: source)
+    monkeypatch.setattr(live.subprocess, "run", forbidden)
+    seen = []
+    monkeypatch.setattr(live, "native_crypto_canary", lambda record, path: seen.append(record) or {"passed": True})
+    if damage:
+        with pytest.raises(Failed):
+            live.build_live(tmp_path, directory)
+        assert not seen
+    else:
+        assert live.build_live(tmp_path, directory) == receipt_path
+        assert seen == [receipt]
+        assert binary.read_bytes() == b"original participant"
+
+
 def test_config_refuses_endpoint_override(runner):
     with pytest.raises(Failed, match="version1"):
         live.validate_config(dict(runner.config, connect_rest="http://local.fake"))

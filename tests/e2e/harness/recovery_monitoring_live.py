@@ -62,6 +62,22 @@ def build_live(root, directory):
     source = git(root, "rev-parse", "HEAD")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(directory.stat().st_uid == os.getuid() and directory.stat().st_mode & 0o077 == 0, "DIRECTORY", "The live run directory must be owned and private.")
+    binary = directory / ("monitoring-native-" + source)
+    receipt_path = directory / ("native-build-" + source + ".json")
+    if receipt_path.exists():
+        receipt = json.loads(private_read(receipt_path))
+        require(set(receipt) == {"version", "source", "binary", "sha256"}
+                and receipt["version"] == 1 and receipt["source"] == source
+                and receipt["binary"] == str(binary), "ARCHIVE", "Retained native receipt has the wrong source or path.")
+        require(binary.exists() and not binary.is_symlink() and binary.stat().st_uid == os.getuid()
+                and binary.stat().st_mode & 0o077 == 0 and os.access(binary, os.X_OK),
+                "ARCHIVE", "Retained native archive must be owned/private and executable, not a symlink.")
+        require(file_hash(binary) == receipt["sha256"], "ARCHIVE_CHANGED", "Retained native artifact changed.")
+        # Resume the original participant. A same-source rebuild need not have
+        # identical linker bytes and must never replace the pinned executable.
+        proof = native_crypto_canary(receipt, directory / ("canary-" + source))
+        atomic_write(directory / ("canary-" + str(uuid.uuid4()) + ".json"), json.dumps(proof).encode())
+        return receipt_path
     env = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"), BREEZ_API_KEY="DUMMY_BREEZ_API_KEY",
                COINCUBE_ENABLE_PASSKEY="1", COINCUBE_PASSKEY_RP_ID="coincube.io")
     env["PATH"] = "/opt/homebrew/opt/rustup/bin:" + env.get("PATH", "")
@@ -72,7 +88,6 @@ def build_live(root, directory):
     executables = {row["executable"] for row in artifacts if row.get("reason") == "compiler-artifact"
                    and row.get("executable") and row["target"]["name"] == "coincube_gui" and row["profile"]["test"]}
     require(len(executables) == 1, "ARTIFACT", "Exactly one native participant is required.")
-    binary = directory / ("monitoring-native-" + source)
     artifact = executables.pop()
     if binary.exists():
         require(not binary.is_symlink() and binary.stat().st_uid == os.getuid() and binary.stat().st_mode & 0o077 == 0, "ARCHIVE", "Retained native archive must be owned/private, not a symlink.")
@@ -93,7 +108,6 @@ def build_live(root, directory):
     require(git(root, "rev-parse", "HEAD") == source and not git(root, "status", "--porcelain"),
             "SOURCE_CHANGED", "Source changed during the native build.")
     receipt = {"version": 1, "source": source, "binary": str(binary), "sha256": file_hash(binary)}
-    receipt_path = directory / ("native-build-" + source + ".json")
     if receipt_path.exists():
         require(json.loads(private_read(receipt_path)) == receipt, "ARCHIVE_CHANGED", "Retained source receipt changed.")
     else:
