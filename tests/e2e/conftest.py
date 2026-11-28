@@ -40,14 +40,15 @@ def pytest_configure(config):
 
 
 @pytest.fixture
-def local_monitoring(request, tmp_path):
+def local_monitoring(request):
     if not request.config.getoption("--qa-recovery-local"):
         pytest.skip("Select --qa-recovery-local to build/run the cross-product monitoring scenario.")
-    from harness.recovery_monitoring import LocalMonitoring
+    from harness.recovery_monitoring import LocalMonitoring, retained_case_directory
     receipt = request.config.getoption("--qa-recovery-binaries")
-    if not receipt:
+    directory = request.config.getoption("--qa-recovery-run-dir")
+    if not receipt or not directory:
         pytest.fail("Use tests/e2e/run --qa-recovery-local so both native participants are built.", pytrace=False)
-    run = LocalMonitoring(receipt, tmp_path / "monitoring")
+    run = LocalMonitoring(receipt, retained_case_directory(directory))
     try:
         yield run
     finally:

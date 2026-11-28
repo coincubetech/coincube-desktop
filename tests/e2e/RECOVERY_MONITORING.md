@@ -13,7 +13,9 @@ bootstraps its pinned Python environment and builds the participants from those
 checkouts. Rust uses the repository toolchain; Go uses the version in go.mod.
 Use a private, dedicated run directory (mode 700). Build provenance, binary
 hashes and JUnit results are saved there; JUnit properties link the private
-per-case Desktop/API logs. Dirty-source results are provisional. Retain these
+per-case Desktop/API logs in unique `cases/case-*` subdirectories. Each rerun
+adds fresh case directories without overwriting earlier attempts or depending
+on pytest's temporary-directory retention. Dirty-source results are provisional. Retain these
 files until review; they contain disposable local bearer tokens.
 
 The test creates a Testnet4 Cube and Vault through real authenticated HTTP

@@ -6,6 +6,7 @@ from pathlib import Path
 import selectors
 import signal
 import subprocess
+import tempfile
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
@@ -15,6 +16,17 @@ from .state import atomic_write, private_read
 
 NATIVE_TEST = "app::recovery_monitoring_e2e::posts_after_sync"
 API_TEST = "^TestRecoveryMonitoringE2EFixture$"
+
+
+def retained_case_directory(directory):
+    """Keep every attempt beneath the explicitly retained private run root."""
+    root = Path(directory).absolute()
+    for path in (root, root / "cases"):
+        path.mkdir(mode=0o700, exist_ok=True)
+        info = path.stat()
+        if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("recovery evidence directory must be owned, private and not a symlink")
+    return Path(tempfile.mkdtemp(prefix="case-", dir=root / "cases"))
 
 
 def _git(root, *args):
