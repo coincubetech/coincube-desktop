@@ -22174,3 +22174,6 @@ mod cube_mark_tests;
 
 #[cfg(test)]
 mod local_fork_pipeline_tests;
+
+#[cfg(test)]
+mod recovery_monitoring_e2e;

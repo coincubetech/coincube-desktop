@@ -15,6 +15,10 @@ from harness import qa_cleanup
 
 def pytest_addoption(parser):
     group = parser.getgroup("testnet4")
+    group.addoption("--qa-recovery-local", action="store_true", help="Run the isolated cross-product monitoring scenario.")
+    group.addoption("--qa-api-checkout", help="Verified coincube-api checkout for the local monitoring participant.")
+    group.addoption("--qa-recovery-run-dir", help="Private local recovery-monitoring build/results directory.")
+    group.addoption("--qa-recovery-binaries", help="Source-bound build receipt produced by the recovery launcher.")
     group.addoption("--qa-gui-config", help="Private desktop GUI recovery configuration; does not select the mobile flow.")
     group.addoption("--qa-gui-run-dir", help="Separate persistent private desktop GUI run directory.")
     group.addoption("--qa-config", help="Private JSON fixture configuration (mode 600).")
@@ -28,10 +32,27 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    config.addinivalue_line("markers", "recovery_monitoring_local: native Desktop and real Connect HTTP with isolated chain/mail dependencies")
     config.addinivalue_line("markers", "testnet4_live: real USB iPhone and production Connect using disposable Testnet4 fixtures")
     config._testnet4_blocked = False
     config._gui_recovery_blocked = False
     config.addinivalue_line("markers", "gui_recovery_live: real desktop GUI full-kit restore/hot-sign export, never broadcast")
+
+
+@pytest.fixture
+def local_monitoring(request):
+    if not request.config.getoption("--qa-recovery-local"):
+        pytest.skip("Select --qa-recovery-local to build/run the cross-product monitoring scenario.")
+    from harness.recovery_monitoring import LocalMonitoring, retained_case_directory
+    receipt = request.config.getoption("--qa-recovery-binaries")
+    directory = request.config.getoption("--qa-recovery-run-dir")
+    if not receipt or not directory:
+        pytest.fail("Use tests/e2e/run --qa-recovery-local so both native participants are built.", pytrace=False)
+    run = LocalMonitoring(receipt, retained_case_directory(directory))
+    try:
+        yield run
+    finally:
+        run.close()
 
 
 @pytest.fixture(scope="session")

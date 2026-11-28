@@ -30,6 +30,26 @@ if not stamp.exists() or stamp.read_text() != digest:
     stamp.write_text(digest)
 
 args = sys.argv[1:]
+if "--qa-recovery-local" in args:
+    if any(flag in args for flag in ("--qa-fresh", "--qa-flow", "--qa-gui-recovery", "--self-test")):
+        raise SystemExit("Local recovery monitoring is a separate scenario; select one suite.")
+    for flag in ("--qa-api-checkout", "--qa-recovery-run-dir"):
+        if flag not in args or args.index(flag) + 1 >= len(args):
+            raise SystemExit("Use --qa-recovery-local --qa-api-checkout /absolute/coincube-api --qa-recovery-run-dir /private/run.")
+    sys.path.insert(0, str(root))
+    from harness.recovery_monitoring import build_local
+    directory = Path(args[args.index("--qa-recovery-run-dir") + 1]).absolute()
+    os.umask(0o077)
+    try:
+        receipt = build_local(root.parent.parent,
+                              args[args.index("--qa-api-checkout") + 1], directory)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit("RECOVERY_MONITORING_BUILD: participants could not be built; see private build logs.") from None
+    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    os.execv(str(python), [str(python), "-m", "pytest", str(root / "test_recovery_monitoring_local.py"),
+                          "-q", "--tb=short", "-o", "junit_family=xunit1", "-o", "log_cli=false", "-o", "log_level=CRITICAL",
+                          "--qa-recovery-binaries", str(receipt), "--junitxml=" + str(directory / "results.xml"),
+                          *args])
 gui = "--qa-gui-recovery" in args
 aggregate = "--qa-flow" in args
 if gui and aggregate:
