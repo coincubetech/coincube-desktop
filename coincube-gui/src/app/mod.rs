@@ -4571,18 +4571,12 @@ impl App {
     /// descriptor on hand. The heartbeat NEVER blocks or affects sync — its
     /// result is discarded via `RecoveryHeartbeatSent`. Returns
     /// `Task::none()` whenever no heartbeat applies (not authenticated,
-    /// monitoring off, vault id not yet resolved, or no live wallet).
+    /// monitoring off, vault id not yet resolved, no live wallet, or a chain
+    /// outside recovery monitoring; see `recovery_heartbeat_network`).
     fn recovery_heartbeat_task(&self) -> Task<Message> {
-        // The existing recovery-alert contract only accepts Bitcoin-family
-        // network IDs; never report a fork Vault under Bitcoin mainnet.
-        if self.cache.chain().is_blake2b()
-            || !self
-                .wallet
-                .as_ref()
-                .is_some_and(|wallet| wallet.supports_inheritance())
-        {
+        let Some(network) = self.recovery_heartbeat_network() else {
             return Task::none();
-        }
+        };
         use crate::services::coincube::{VaultHeartbeatRequest, VaultMonitoringLevel};
         if !self.panels.connect.account.is_authenticated() {
             return Task::none();
@@ -4663,19 +4657,6 @@ impl App {
             None => tip as i64 + timelock,
         };
         let earliest = earliest.max(0) as u32;
-        // Derive the network from the Vault's full chain identity so a
-        // Testnet4 recovery height is never compared to Testnet3's tip. The
-        // heartbeat takes Esplora-proxy ids (`bitcoin-mainnet`,
-        // `bitcoin-testnet`, `bitcoin-testnet4`), a different vocabulary from
-        // the `ChainId::api_str()` values Cube registration sends (`mainnet`,
-        // `testnet4`, ...); Connect rejects an `api_str()` value here.
-        let Some(network) = crate::chain::recovery_monitoring_network(wallet.chain) else {
-            log::debug!(
-                "[RECOVERY] heartbeat skipped: {:?} is not a recovery-monitoring network",
-                wallet.chain
-            );
-            return Task::none();
-        };
         let req = VaultHeartbeatRequest {
             earliest_recovery_height: earliest,
             computed_at: chrono::Utc::now(),
@@ -4690,6 +4671,42 @@ impl App {
             },
             Message::RecoveryHeartbeatSent,
         )
+    }
+
+    /// The network id the recovery heartbeat reports for the open Vault, or
+    /// `None` when no heartbeat may be sent. It comes from the Vault's full
+    /// chain identity, so a Testnet4 recovery height is never compared to
+    /// Testnet3's tip and a fork Vault is never reported as Bitcoin. The
+    /// heartbeat takes Esplora-proxy ids (`bitcoin-mainnet`,
+    /// `bitcoin-testnet`, `bitcoin-testnet4`), a different vocabulary from
+    /// the `ChainId::api_str()` values Cube registration sends (`mainnet`,
+    /// `testnet4`, ...); Connect rejects an `api_str()` value here.
+    ///
+    /// `Wallet::chain` defaults to Bitcoin, so a Vault built without
+    /// `Wallet::with_chain` would otherwise report a test-network height as
+    /// mainnet. Requiring it to match the open Cube's chain refuses that case.
+    fn recovery_heartbeat_network(&self) -> Option<&'static str> {
+        let wallet = self
+            .wallet
+            .as_ref()
+            .filter(|wallet| wallet.supports_inheritance())?;
+        let cube_chain = self.cache.chain();
+        if wallet.chain != cube_chain {
+            log::warn!(
+                "[RECOVERY] heartbeat skipped: Vault chain {:?} differs from Cube chain {:?}",
+                wallet.chain,
+                cube_chain
+            );
+            return None;
+        }
+        let network = crate::chain::recovery_monitoring_network(wallet.chain);
+        if network.is_none() {
+            log::debug!(
+                "[RECOVERY] heartbeat skipped: {:?} is not a recovery-monitoring network",
+                wallet.chain
+            );
+        }
+        network
     }
 
     /// Seals each Vault key's role (primary, recovery, safety net) to that
@@ -21520,6 +21537,51 @@ mod recovery_settings_routing_tests {
         Message::View(view::Message::Settings(
             view::SettingsMessage::RecoveryAlerts(message),
         ))
+    }
+
+    /// The heartbeat network is read from the open App's Vault, not from the
+    /// Cube's address network (`cache.network`, Bitcoin for a fork Cube) or
+    /// a chain-blind default. A Vault left at `Wallet::chain`'s Bitcoin
+    /// default on a test-network Cube is refused instead of reported as
+    /// mainnet.
+    #[test]
+    fn recovery_heartbeat_network_follows_the_open_vault_chain() {
+        use crate::chain::ChainId;
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        for (chain, expected) in [
+            (ChainId::Bitcoin, Some("bitcoin-mainnet")),
+            (ChainId::Testnet, Some("bitcoin-testnet")),
+            (ChainId::Testnet4, Some("bitcoin-testnet4")),
+            (ChainId::Signet, None),
+            (ChainId::Regtest, None),
+            (ChainId::BitcoinBlake2b, None),
+            (ChainId::BitcoinBlake2bTestnet4, None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut app, default_chain_vault) = super::shell_tests::bitcoin_app_with_settings(
+                root.path(),
+                settings::CubeSettings::new("Fixture".into(), chain),
+            );
+            assert_eq!(default_chain_vault.chain, ChainId::Bitcoin);
+            app.cache.network = chain.bitcoin_network();
+            assert_eq!(
+                app.recovery_heartbeat_network(),
+                if chain == ChainId::Bitcoin {
+                    expected
+                } else {
+                    None
+                },
+                "{chain:?} Cube with a Vault left on the default chain"
+            );
+            let descriptor = default_chain_vault.main_descriptor.clone();
+            app.wallet = Some(Arc::new(Wallet::new(descriptor).with_chain(chain)));
+            assert_eq!(app.recovery_heartbeat_network(), expected, "{chain:?}");
+        }
     }
 
     #[test]
