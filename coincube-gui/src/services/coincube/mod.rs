@@ -4134,10 +4134,12 @@ pub struct VaultHeartbeatRequest {
     /// in the Esplora-proxy id form the API expects: `bitcoin-mainnet`,
     /// `bitcoin-testnet` or `bitcoin-testnet4`
     /// (`crate::chain::recovery_monitoring_network`). These are not the
-    /// `ChainId::api_str()` values used for Cube registration. REQUIRED: an
-    /// omitted/empty value makes the server assume mainnet, which would key a
-    /// test-network vault's recovery height against the wrong tip and fire (or
-    /// suppress) alerts incorrectly.
+    /// `ChainId::api_str()` values used for Cube registration. Connect stores
+    /// the owned Cube's network, not this value: an empty value takes the
+    /// Cube's network, and a value that disagrees with the Cube is rejected
+    /// (a legacy `bitcoin-testnet` on a Testnet4 Cube is still accepted).
+    /// Always sent, so a Vault whose chain disagrees with its Cube is refused
+    /// rather than recorded against the Cube's tip.
     pub network: String,
 }
 
@@ -4695,10 +4697,11 @@ mod vault_monitoring_tests {
 
     #[test]
     fn heartbeat_request_carries_network_id() {
-        // The server requires the Esplora-proxy network id and rejects any value
-        // outside `bitcoin-mainnet` / `bitcoin-testnet` / `bitcoin-testnet4`; a
-        // missing field would silently default it to mainnet server-side. Lock
-        // the wire field name (`network`) and a representative value.
+        // The server takes the Esplora-proxy network id and rejects any value
+        // outside `bitcoin-mainnet` / `bitcoin-testnet` / `bitcoin-testnet4`,
+        // or one that disagrees with the Cube; a missing field would let it
+        // fill the Cube's network without that check. Lock the wire field
+        // name (`network`) and a representative value.
         let req = VaultHeartbeatRequest {
             earliest_recovery_height: 850_000,
             computed_at: chrono::Utc::now(),
