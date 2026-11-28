@@ -16,7 +16,9 @@ tests/e2e/run --qa-recovery-live \
 Start from `recovery-monitoring-live.example.json`, saved privately with mode600.
 Use a new private mode700 run directory. The launcher requires clean committed
 successor Desktop source, archives/hashes the exact native test participant and
-uses the existing pinned Python environment. The existing signed native helper
+uses the existing pinned Python environment. Before account access it runs an
+offline Python/native descriptor/envelope canary with public vectors; never fund
+those canary addresses or use them as QA roots. The existing signed native helper
 build/sign/Keychain canaries must work on this Mac. Every new root is generated
 locally and retained in the helper's Data Protection Keychain `provision_backup`
 records under distinct owner/heir run/profile identities, with CAS and exact readback.

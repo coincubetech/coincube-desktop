@@ -264,3 +264,25 @@ def test_live_launcher_routes_to_the_native_live_suite_without_local_participant
     with pytest.raises(SystemExit, match="without showlocals"):
         exec(code, namespace)
     assert builds == []
+
+
+def test_canary_uses_real_pinned_bip32_origins_but_never_owner_report(tmp_path, monkeypatch):
+    requests = []
+    def native(self, operation):
+        requests.append(operation)
+        action = operation["action"]
+        assert "owner_token" not in operation and action != "report"
+        if action == "prepare":
+            assert operation["owner_key"].startswith("[") and "/48h/1h/0h/2h]tpub" in operation["owner_key"]
+            assert operation["owner_key"] != operation["heir_key"]
+            return {"descriptor": "offline-native-placeholder", "csv": 144, "cube_encryption_path": "7000'/1'/0'"}
+        if action == "seal_xpub":
+            return {"envelope": {"ephemeralPubkey": "02" + "11" * 32}}
+        if action == "seal_descriptor":
+            return {"envelope": {"ciphertext": "offline-placeholder"}, "plaintext_sha256": "offline-plaintext"}
+        assert action == "open_descriptor"
+        return {"plaintext_sha256": "offline-plaintext"}
+    monkeypatch.setattr(live.LiveMonitoring, "native", native)
+    proof = live.native_crypto_canary({"source": "offline-source", "sha256": "offline-binary"}, tmp_path / "canary")
+    assert [request["action"] for request in requests] == ["prepare", "seal_xpub", "seal_descriptor", "open_descriptor"]
+    assert proof["actions"] == 4 and "no live accounts" in proof["scope"]

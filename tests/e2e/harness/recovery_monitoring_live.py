@@ -98,6 +98,8 @@ def build_live(root, directory):
         require(json.loads(private_read(receipt_path)) == receipt, "ARCHIVE_CHANGED", "Retained source receipt changed.")
     else:
         atomic_write(receipt_path, json.dumps(receipt).encode())
+    proof = native_crypto_canary(receipt, directory / ("canary-" + source))
+    atomic_write(directory / ("canary-" + str(uuid.uuid4()) + ".json"), json.dumps(proof).encode())
     return receipt_path
 
 
@@ -114,6 +116,52 @@ def validate_config(config):
 def alias(mailbox, role, run_id):
     local, domain = mailbox.lower().split("@")
     return f"{local}+cc-t4-{role}-{run_id[:12]}@{domain}"
+
+
+def root_fingerprint(root):
+    # The pinned bip32 library exposes parent_fingerprint, not get_fingerprint.
+    # The parent of its m/0 public child is the root whose origin we need.
+    from bip32 import BIP32
+    return BIP32.from_xpub(root.get_xpub_from_path("m/0")).parent_fingerprint.hex()
+
+
+def native_crypto_canary(receipt, directory):
+    """Exercise real pinned Python/native wire APIs before account access.
+
+    These public test vectors are NEVER funded or used as live QA roots.
+    Only pure crypto operations are invoked; no Report, API or Keychain action.
+    """
+    from bip32 import BIP32
+    directory = Path(directory).resolve()
+    run = LiveMonitoring.__new__(LiveMonitoring)
+    run.journal = Journal(directory, {"offline_native_canary": receipt})
+    run.directory = directory
+    run.artifacts = run.journal.data["artifacts"]
+    run.receipt = receipt
+    try:
+        owner = BIP32.from_seed(b"\x01" * 32, network="test")
+        heir = BIP32.from_seed(b"\x02" * 32, network="test")
+        path = ACCOUNT_PATH.replace("h", "'")
+        owner_xpub, heir_xpub = (root.get_xpub_from_path(path) for root in (owner, heir))
+        wallet = run.native({"action": "prepare",
+            "owner_key": f"[{root_fingerprint(owner)}/48h/1h/0h/2h]{owner_xpub}/<0;1>/*",
+            "heir_key": f"[{root_fingerprint(heir)}/48h/1h/0h/2h]{heir_xpub}/<2;3>/*"})
+        enc_path = wallet["cube_encryption_path"].replace("h", "'")
+        if not enc_path.startswith("m/"):
+            enc_path = "m/" + enc_path
+        require(enc_path == "m/7000'/1'/0'", "ENC_PATH", "Canary Cube encryption path differs.")
+        xpub = run.native({"action": "seal_xpub", "recipient_pubkey": owner.get_pubkey_from_path(enc_path).hex(), "xpub": heir_xpub, "cube_id": 7})
+        sealed = run.native({"action": "seal_descriptor", "descriptor": wallet["descriptor"],
+            "cube_uuid": "e2e00000-0000-4000-8000-000000000001", "cube_id": 7, "key_id": 42, "heir_xpub": heir_xpub})
+        opened = run.native({"action": "open_descriptor", "envelope": sealed["envelope"], "cube_id": 7, "key_id": 42,
+            "child_secret": heir.get_privkey_from_path(path + "/7000").hex()})
+        require(opened["plaintext_sha256"] == sealed["plaintext_sha256"] and wallet["csv"] == CSV
+                and len(bytes.fromhex(xpub["envelope"]["ephemeralPubkey"])) == 33,
+                "CANARY", "Pinned native/Python crypto protocol did not round-trip.")
+        return {"source": receipt["source"], "binary_sha256": receipt["sha256"], "actions": 4,
+                "scope": "offline public vectors; no live accounts, funding, network or Keychain"}
+    finally:
+        run.close()
 
 
 def available_message(raw, *, recipient, label, not_before):
@@ -332,7 +380,7 @@ class LiveMonitoring:
         self.identities()  # Real entitlement before seeds, Cube, invite or funding.
         roots = self.protected_roots()
         xpubs = {role: roots[role].get_xpub_from_path(ACCOUNT_PATH.replace("h", "'")) for role in roots}
-        keys = {role: "[" + roots[role].get_fingerprint().hex() + "/48h/1h/0h/2h]" + xpubs[role] for role in roots}
+        keys = {role: "[" + root_fingerprint(roots[role]) + "/48h/1h/0h/2h]" + xpubs[role] for role in roots}
         if "wallet" not in self.artifacts:
             self.save("wallet", self.native({"action": "prepare", "owner_key": keys["owner"] + "/<0;1>/*", "heir_key": keys["heir"] + "/<2;3>/*"}))
         wallet = self.artifacts["wallet"]
@@ -341,7 +389,7 @@ class LiveMonitoring:
         cube_id = cube["id"]
         actual = self.call("GET", f"/connect/cubes/{cube_id}")["data"]
         require(actual["uuid"] == self.run_id and actual["network"] == "testnet4" and actual["name"] == self.label, "CUBE", "Authoritative QA Cube changed.")
-        enc_path = wallet["cube_encryption_path"]
+        enc_path = wallet["cube_encryption_path"].replace("h", "'")
         if not enc_path.startswith("m/"):
             enc_path = "m/" + enc_path
         require(enc_path == "m/7000'/1'/0'", "ENC_PATH", "Native Cube encryption path changed.")
@@ -358,7 +406,7 @@ class LiveMonitoring:
         if "xpub_envelope" not in self.artifacts:
             sealed = self.native({"action": "seal_xpub", "recipient_pubkey": enc_pub, "xpub": xpubs["heir"], "cube_id": cube_id})["envelope"]
             self.save("xpub_envelope", {key: sealed[key] for key in ("scheme", "ephemeralPubkey", "nonce", "ciphertext")})
-        key = self.mutate("heir_key", "POST", "/keys", {"name": self.label + " heir", "fingerprint": roots["heir"].get_fingerprint().hex(),
+        key = self.mutate("heir_key", "POST", "/keys", {"name": self.label + " heir", "fingerprint": root_fingerprint(roots["heir"]),
             "derivationPath": ACCOUNT_PATH.replace("h", "'"), "network": "testnet4", "keychainId": keychains[0]["id"], "inviteId": invite["id"], "xpubEnvelope": self.artifacts["xpub_envelope"]}, role="heir", status=201)["data"]
         self.mutate("monitoring", "POST", f"/connect/cubes/{cube_id}/vault/monitoring", {"gapLimit": 20})
         if "sealed_descriptor" not in self.artifacts:
