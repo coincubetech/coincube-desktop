@@ -356,7 +356,10 @@ class LiveMonitoring:
         root = Path(__file__).resolve().parents[3]
         build = root / "tests/e2e/build-native"
         with (self.directory / "keychain-helper-build.log").open("ab") as log:
-            subprocess.run([str(build)], cwd=root, stdout=log, stderr=log, check=True, timeout=1800)
+            try:
+                subprocess.run([str(build)], cwd=root, stdout=log, stderr=log, check=True, timeout=1800)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                raise Blocked("RECOVERY_LIVE_KEYCHAIN_HELPER", "Existing signed Keychain helper build/canaries failed; inspect private diagnostics and restore the prerequisite. No plaintext-key fallback or replacement fixture.") from None
         stamp = json.loads(private_read(root / "tests/e2e/.local/native-build.json"))
         require(stamp["head"] == self.receipt["source"], "KEYCHAIN_SOURCE", "Signed Keychain helper source differs from the live participant.")
         helper = root / "tests/e2e/.local/Provision.app/Contents/MacOS/testnet4_provision"

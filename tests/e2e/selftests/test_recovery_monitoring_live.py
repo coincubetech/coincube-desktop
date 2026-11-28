@@ -75,6 +75,16 @@ def test_config_refuses_endpoint_override(runner):
         live.validate_config(dict(runner.config, connect_rest="http://local.fake"))
 
 
+def test_signed_helper_failure_blocks_before_root_access(runner, monkeypatch):
+    def refused(*args, **kwargs):
+        raise live.subprocess.CalledProcessError(2, args[0])
+    monkeypatch.setattr(live.subprocess, "run", refused)
+    monkeypatch.setattr(live, "Provision", forbidden)
+    with pytest.raises(Blocked, match="signed Keychain helper"):
+        runner.protected_roots()
+    assert not runner.artifacts
+
+
 def test_aliases_are_fresh_distinct_roles_in_one_mailbox(runner):
     owner = live.alias(runner.config["qa_mailbox"], "owner", runner.run_id)
     heir = live.alias(runner.config["qa_mailbox"], "heir", runner.run_id)
