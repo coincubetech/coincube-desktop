@@ -17,8 +17,8 @@ impl Catalog for Theme {
 }
 
 /// Filled accent. Hover and press use the app's one primary hover
-/// (`tenshu::ACCENT_HOVER`); disabled is the resting style at
-/// `tenshu::DISABLED_ALPHA`, as in Tenshu.
+/// (`design::ACCENT_HOVER`); disabled is the resting style at
+/// `design::DISABLED_ALPHA`, as in the design system.
 pub fn primary(theme: &Theme, status: Status) -> Style {
     let palette = &theme.colors.buttons.primary;
     match status {
@@ -36,7 +36,7 @@ pub fn secondary(theme: &Theme, status: Status) -> Style {
         background: None,
         text_color: shell.ink,
         border: Border {
-            radius: super::tenshu::radius::CONTROL.into(),
+            radius: super::design::radius::CONTROL.into(),
             width: 1.0,
             color: shell.ink,
         },
@@ -52,9 +52,9 @@ pub fn secondary(theme: &Theme, status: Status) -> Style {
     }
 }
 
-/// `style` at `tenshu::DISABLED_ALPHA`, like a disabled Tenshu action.
+/// `style` at `design::DISABLED_ALPHA`, like a disabled design-system action.
 fn faded_style(style: Style) -> Style {
-    let fade = |color: Color| super::tenshu::faded(color, super::tenshu::DISABLED_ALPHA);
+    let fade = |color: Color| super::design::faded(color, super::design::DISABLED_ALPHA);
     Style {
         background: style.background.map(|background| match background {
             Background::Color(color) => Background::Color(fade(color)),
@@ -101,7 +101,7 @@ pub fn link(theme: &Theme, status: Status) -> Style {
     button(&theme.colors.buttons.link, status)
 }
 
-/// Bordered buttons take the Tenshu `.btn` corner (8px), not a pill: the
+/// Bordered buttons take the design system's `.btn` corner (8px), not a pill: the
 /// artboards keep pills only for wallet actions such as Send and Receive.
 fn button(p: &Button, status: Status) -> Style {
     match status {
@@ -146,7 +146,7 @@ fn palette_style(palette: &super::palette::ButtonPalette, text_color: Color) -> 
         text_color,
         border: if let Some(color) = palette.border {
             Border {
-                radius: super::tenshu::radius::CONTROL.into(),
+                radius: super::design::radius::CONTROL.into(),
                 width: 1.0,
                 color,
             }
@@ -166,7 +166,7 @@ pub fn tab(theme: &Theme, status: Status) -> Style {
     style
 }
 
-/// Text-first rows of the Tenshu sidebar and Cube switcher.
+/// Text-first rows of the sidebar and Cube switcher.
 pub fn shell_nav(theme: &Theme, status: Status) -> Style {
     shell_nav_with_state(theme, status, false)
 }
@@ -242,7 +242,7 @@ pub fn tab_active(theme: &Theme, _status: Status) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::tenshu::{ACCENT_HOVER, DISABLED_ALPHA};
+    use crate::theme::design::{ACCENT_HOVER, DISABLED_ALPHA};
 
     fn themes() -> [(&'static str, Theme); 2] {
         [("dark", Theme::dark()), ("light", Theme::light())]
@@ -293,7 +293,7 @@ mod tests {
             let off = primary(&theme, Status::Disabled);
             assert_eq!(
                 fill(&off),
-                Some(crate::theme::tenshu::faded(
+                Some(crate::theme::design::faded(
                     theme.colors.shell.accent,
                     DISABLED_ALPHA
                 )),

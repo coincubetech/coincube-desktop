@@ -12,7 +12,7 @@ use iced::{Alignment, Background, Border, Length};
 
 use crate::font;
 use crate::locale::copy as localized_copy;
-use crate::theme::{tenshu, Theme};
+use crate::theme::{design, Theme};
 use crate::widget::Element;
 
 /// `.tnet { height: 24px }`.
@@ -54,13 +54,13 @@ pub fn test_network_tag<'a, M: 'a>(name: &'a str) -> Element<'a, M> {
         .font(font::MONO_MEDIUM)
         .shaping(Shaping::Advanced)
         .wrapping(text::Wrapping::None)
-        .style(tenshu::text::ink);
+        .style(design::text::ink);
     let line = text(localized_copy(NO_VALUE))
         .size(LINE_SIZE)
         .font(font::REGULAR)
         .shaping(Shaping::Advanced)
         .wrapping(text::Wrapping::None)
-        .style(tenshu::text::muted);
+        .style(design::text::muted);
     container(row![name, line].spacing(8).align_y(Alignment::Center))
         .height(Length::Fixed(HEIGHT))
         .center_y(Length::Fixed(HEIGHT))
@@ -77,7 +77,7 @@ pub fn test_network_tag<'a, M: 'a>(name: &'a str) -> Element<'a, M> {
 /// The tag's fill: the ink at 8%, with no outline.
 pub fn style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(tenshu::faded(
+        background: Some(Background::Color(design::faded(
             theme.colors.shell.ink,
             FILL_ALPHA,
         ))),
@@ -116,7 +116,7 @@ mod tests {
             let Some(Background::Color(fill)) = s.background else {
                 panic!("no flat fill");
             };
-            assert_eq!(fill, tenshu::faded(theme.colors.shell.ink, FILL_ALPHA));
+            assert_eq!(fill, design::faded(theme.colors.shell.ink, FILL_ALPHA));
         }
     }
 }

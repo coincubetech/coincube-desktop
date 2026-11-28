@@ -6,9 +6,9 @@
 use coincube_ui::locale::copy as localized_copy;
 use std::borrow::Cow;
 
-use coincube_ui::component::tenshu::{self, ActionButton, ActionKind, Tone};
+use coincube_ui::component::design::{self, ActionButton, ActionKind, Tone};
 use coincube_ui::icon;
-use coincube_ui::theme::{self, tenshu::control};
+use coincube_ui::theme::{self, design::control};
 use coincube_ui::widget::{Column, Container, Element, Row, Text};
 use iced::widget::text::Wrapping;
 use iced::widget::Space;
@@ -30,12 +30,12 @@ pub fn rule<'a, M: 'a>() -> Element<'a, M> {
 
 /// A 16px semibold group heading (`.grp h3`).
 pub fn heading<'a>(title: impl Into<Cow<'a, str>>) -> Text<'a> {
-    tenshu::title(title.into()).size(16)
+    design::title(title.into()).size(16)
 }
 
 /// A muted 13px line (`.ds`, `.intro`).
 pub fn muted<'a>(content: impl Into<Cow<'a, str>>) -> Text<'a> {
-    tenshu::caption(content.into()).size(13)
+    design::caption(content.into()).size(13)
 }
 
 /// A compact step heading shared by backup authentication and Recovery Kit:
@@ -50,8 +50,8 @@ pub fn flow_intro<'a, M: 'a>(title: &'a str, detail: &'a str) -> Column<'a, M> {
             Column::new()
                 .width(Length::Fill)
                 .spacing(6)
-                .push(tenshu::heading(title))
-                .push(tenshu::body(detail).style(theme::tenshu::text::muted)),
+                .push(design::heading(title))
+                .push(design::body(detail).style(theme::design::text::muted)),
         )
 }
 
@@ -123,7 +123,7 @@ pub struct PageRow<'a, M> {
 
 pub fn row<'a, M: 'a>(label: impl Into<Cow<'a, str>>) -> PageRow<'a, M> {
     PageRow {
-        label: tenshu::label(label.into()).into(),
+        label: design::label(label.into()).into(),
         accessory: None,
         lines: Vec::new(),
         leading: None,
@@ -246,7 +246,7 @@ impl<'a, M: 'a> From<PageRow<'a, M>> for Element<'a, M> {
 
 /// The scope tag (`.sc`): 18px, muted 12px text in a 1px line, 4px radius.
 pub fn scope_tag<'a, M: 'a>(tag: &'a str) -> Element<'a, M> {
-    Container::new(tenshu::caption(tag).wrapping(Wrapping::None))
+    Container::new(design::caption(tag).wrapping(Wrapping::None))
         .padding([0, 6])
         .height(Length::Fixed(18.0))
         .center_y(Length::Fixed(18.0))
@@ -303,7 +303,7 @@ pub fn local_name_status(
 /// A status line (`.st`): glyph and 13px medium text in the status colour.
 pub fn status<'a, M: 'a>(kind: Status, text: impl Into<Cow<'a, str>>) -> Element<'a, M> {
     let (glyph, tone) = status_glyph(kind);
-    let style = move |t: &theme::Theme| theme::tenshu::text::tone(t, tone);
+    let style = move |t: &theme::Theme| theme::design::text::tone(t, tone);
     Row::new()
         .spacing(6)
         .align_y(Alignment::Center)
@@ -360,7 +360,7 @@ pub fn lead<'a, M: 'a>(
                 .width(Length::Fill)
                 .push(status(kind, status_text))
                 .push(Space::new().height(Length::Fixed(6.0)))
-                .push(tenshu::heading(title.into()))
+                .push(design::heading(title.into()))
                 .push(Space::new().height(Length::Fixed(2.0)))
                 .push(muted(detail)),
         )
@@ -440,7 +440,7 @@ pub fn saved_line<'a, M: 'a>(saved: bool) -> Element<'a, M> {
 pub fn caption<'a, M: 'a>(content: impl Into<Cow<'a, str>>) -> Element<'a, M> {
     Column::new()
         .push(Space::new().height(Length::Fixed(12.0)))
-        .push(tenshu::caption(content.into()))
+        .push(design::caption(content.into()))
         .into()
 }
 
@@ -463,7 +463,7 @@ pub fn disclosure<'a>(
                 icon::collapsed_icon()
             }
             .size(14)
-            .style(|t: &theme::Theme| theme::tenshu::text::tone(t, Tone::Muted)),
+            .style(|t: &theme::Theme| theme::design::text::tone(t, Tone::Muted)),
         )
         .push(
             iced::widget::text(title)
@@ -482,7 +482,7 @@ pub fn disclosure<'a>(
                 Container::new(label).padding([12, 0]).width(Length::Fill),
                 Message::FocusAction,
             )
-            .style(theme::tenshu::control::disclosure)
+            .style(theme::design::control::disclosure)
             .width(Length::Fill)
             .padding(0)
             .on_press(on_toggle),
@@ -520,7 +520,7 @@ pub fn plain_button<'a, M: Clone + 'a>(
     kind: ActionKind,
     on_press: Option<M>,
 ) -> Element<'a, M> {
-    use coincube_ui::theme::tenshu::button::{action, ActionShape};
+    use coincube_ui::theme::design::button::{action, ActionShape};
     iced::widget::button(
         Container::new(
             iced::widget::text(label.into())

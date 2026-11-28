@@ -307,13 +307,13 @@ fn filter_chip_style(
     status: iced::widget::button::Status,
     on: bool,
 ) -> iced::widget::button::Style {
-    theme::tenshu::button::outline(
+    theme::design::button::outline(
         theme,
         status,
         if on {
-            theme::tenshu::button::OutlineState::On
+            theme::design::button::OutlineState::On
         } else {
-            theme::tenshu::button::OutlineState::Rest
+            theme::design::button::OutlineState::Rest
         },
     )
 }

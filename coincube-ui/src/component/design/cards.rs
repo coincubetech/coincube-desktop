@@ -1,4 +1,4 @@
-//! Tenshu wallet cards (`.cards`): two equal columns 16px apart, each row as
+//! Wallet cards (`.cards`): two equal columns 16px apart, each row as
 //! tall as its taller card. A column narrower than two cards stacks them.
 //!
 //! The breakpoint is the width the cards are given, not the window's: the

@@ -185,13 +185,13 @@ pub(crate) fn network_control<'a, M: Clone + 'static>(
         // A dropdown in content (`.mx-chip`): the ink outline, and the light
         // fill while hovered or while its menu is open.
         .style(move |theme: &theme::Theme, status| {
-            theme::tenshu::button::outline(
+            theme::design::button::outline(
                 theme,
                 status,
                 if open {
-                    theme::tenshu::button::OutlineState::Open
+                    theme::design::button::OutlineState::Open
                 } else {
-                    theme::tenshu::button::OutlineState::Rest
+                    theme::design::button::OutlineState::Rest
                 },
             )
         })
@@ -225,9 +225,9 @@ fn close_content<'a, M: 'a>() -> Element<'a, M> {
             .push(
                 coincube_ui::icon::cross_icon()
                     .size(14)
-                    .style(theme::tenshu::text::ink),
+                    .style(theme::design::text::ink),
             )
-            .push(coincube_ui::component::tenshu::text::label(localized_copy(
+            .push(coincube_ui::component::design::text::label(localized_copy(
                 "Close",
             )))
             .spacing(6)
@@ -241,11 +241,11 @@ fn close_style(
     theme: &theme::Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
-    theme::tenshu::button::action(
+    theme::design::button::action(
         theme,
         status,
-        theme::tenshu::button::ActionKind::Secondary,
-        theme::tenshu::button::ActionShape::Compact,
+        theme::design::button::ActionKind::Secondary,
+        theme::design::button::ActionShape::Compact,
     )
 }
 
@@ -319,7 +319,7 @@ pub(crate) fn brand_bar<'a, M: 'a>(chain: ChainId) -> Element<'a, M> {
     // The quiet rule under the bar, as under the Cube's and the Launcher's.
     Column::new()
         .push(bar)
-        .push(coincube_ui::component::tenshu::top_bar::rule())
+        .push(coincube_ui::component::design::top_bar::rule())
         .into()
 }
 
@@ -718,7 +718,7 @@ mod tests {
                 );
                 let inside = pixels.at(x + 4, y);
                 let fill = if open {
-                    theme::tenshu::over(shell.panel, shell.hover)
+                    theme::design::over(shell.panel, shell.hover)
                 } else {
                     shell.panel
                 };

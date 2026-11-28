@@ -21,7 +21,7 @@ pub mod warning;
 pub fn sub_page_head<'a>(
     cache: &crate::app::cache::Cache,
     title: &'a str,
-) -> coincube_ui::component::tenshu::PageHead<'a, crate::app::view::Message> {
+) -> coincube_ui::component::design::PageHead<'a, crate::app::view::Message> {
     crate::app::view::vault_page_head(cache, title).back(
         "Vault",
         crate::app::view::Message::Menu(crate::app::menu::Menu::Vault(
@@ -57,7 +57,7 @@ mod sub_page_head_tests {
                 iced::widget::Column::new()
                     .push(head.view(crate::app::view::page_gutter))
                     .into(),
-                coincube_ui::component::tenshu::page_head::BACK_ID.into(),
+                coincube_ui::component::design::page_head::BACK_ID.into(),
                 (1440, 900),
                 false,
             );

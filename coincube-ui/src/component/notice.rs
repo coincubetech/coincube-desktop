@@ -11,11 +11,11 @@ use iced::advanced::text::Shaping;
 use iced::widget::{button, container, text, Column, Row};
 use iced::{Alignment, Length};
 
-use crate::component::tenshu::text as tenshu_text;
+use crate::component::design::text as design_text;
 use crate::font;
 use crate::icon;
+use crate::theme::design::button::{action, ActionKind, ActionShape};
 use crate::theme::notification::{self, ToastTone};
-use crate::theme::tenshu::button::{action, ActionKind, ActionShape};
 use crate::theme::{self, Theme};
 use crate::widget::{Container, Element};
 
@@ -101,11 +101,11 @@ impl<'a, M: Clone + 'a> Notice<'a, M> {
 
         // `WordOrGlyph`: an address or an error string with no spaces must
         // still wrap inside the row.
-        let title = tenshu_text::label(self.title).wrapping(text::Wrapping::WordOrGlyph);
+        let title = design_text::label(self.title).wrapping(text::Wrapping::WordOrGlyph);
         let detail = self.detail.map(|detail| {
-            tenshu_text::body(detail)
+            design_text::body(detail)
                 .size(DETAIL_SIZE)
-                .style(theme::tenshu::text::muted)
+                .style(theme::design::text::muted)
                 .wrapping(text::Wrapping::WordOrGlyph)
         });
         let reference = self.reference.map(|reference| {
@@ -113,7 +113,7 @@ impl<'a, M: Clone + 'a> Notice<'a, M> {
                 .size(REFERENCE_SIZE)
                 .font(font::MONO_REGULAR)
                 .shaping(Shaping::Advanced)
-                .style(theme::tenshu::text::muted)
+                .style(theme::design::text::muted)
         });
         let copy = Column::new()
             .spacing(1)

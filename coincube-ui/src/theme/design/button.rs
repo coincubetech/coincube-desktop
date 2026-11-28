@@ -1,4 +1,4 @@
-//! Button styles for Tenshu actions.
+//! Button styles for design-system actions.
 //!
 //! Pill actions follow `.pill.fill` / `.pill.out`, compact buttons `.btn`,
 //! quiet links `.rlink`, chips `.chip` and icon actions `.eye` in the v113
@@ -8,7 +8,7 @@
 //! The button rule (`cc-buttons v1`, canvas v337): every non-primary button in
 //! page content is outlined 1px in ink with ink text and no fill at rest; hover
 //! adds the light fill and the outline stays ink. Bar buttons are quiet and
-//! styled by their bar (`component::tenshu::top_bar::button_style`).
+//! styled by their bar (`component::design::top_bar::button_style`).
 
 use iced::widget::button::{Status, Style};
 use iced::{Background, Border, Color};

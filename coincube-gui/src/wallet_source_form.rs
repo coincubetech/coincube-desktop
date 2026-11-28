@@ -4,9 +4,9 @@
 //! hardware-account reader. Callers own discovery, persistence and spending.
 
 use coincube_ui::locale::copy as localized_copy;
-use coincube_ui::theme::tenshu::button::ActionKind;
+use coincube_ui::theme::design::button::ActionKind;
 use coincube_ui::{
-    component::{tenshu::ActionButton, text::*},
+    component::{design::ActionButton, text::*},
     theme,
     widget::{Column, Element, Row},
 };

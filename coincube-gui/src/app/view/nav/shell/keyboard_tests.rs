@@ -1984,7 +1984,7 @@ fn switcher_is_the_mark_and_name_on_one_line_at_both_widths() {
                     );
                     let rest = pixels.at(1, 1);
                     let blank = |x: u32, y: u32| {
-                        coincube_ui::theme::tenshu::separation::delta_e(pixels.at(x, y), rest) < 1.0
+                        coincube_ui::theme::design::separation::delta_e(pixels.at(x, y), rest) < 1.0
                     };
                     let (top, bottom) = (
                         control.y as u32 + 2,

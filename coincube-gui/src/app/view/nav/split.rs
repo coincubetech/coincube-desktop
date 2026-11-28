@@ -6,7 +6,7 @@
 //! the content pane.
 
 use crate::app::view::Message;
-use coincube_ui::{component::tenshu::arranged, widget::Element};
+use coincube_ui::{component::design::arranged, widget::Element};
 use iced::{
     advanced::{layout, widget::Tree},
     Length, Size,

@@ -15,14 +15,14 @@ use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
 
 use crate::app::wallets::DomainPaymentStatus;
-use coincube_ui::component::tenshu::{
+use coincube_ui::component::design::{
     asset_row, fit_row, receive_action, send_action, ActionButton, ActionKind, AmountVisibility,
     BalanceValue, Figure,
 };
 use coincube_ui::{
     component::{amount::*, text::*},
     icon, theme,
-    theme::tenshu::size,
+    theme::design::size,
     widget::{action::Action, floating::Floating, *},
 };
 use iced::{
@@ -189,7 +189,7 @@ fn lightning_address_button<'a>(
     let bolt = Container::new(
         icon::lightning_icon()
             .size(20)
-            .color(theme::tenshu::ON_ACCENT),
+            .color(theme::design::ON_ACCENT),
     )
     .width(Length::Fixed(40.0))
     .height(Length::Fixed(40.0))

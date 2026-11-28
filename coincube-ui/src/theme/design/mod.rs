@@ -1,4 +1,4 @@
-//! Tenshu v113 design tokens for the namespaced components.
+//! Design-system tokens (canvas v113) for the namespaced components.
 //!
 //! Colours come from the shell palette (`theme.colors.shell`), the single table
 //! of approved v113 colours. This module adds the geometry, type sizes and the

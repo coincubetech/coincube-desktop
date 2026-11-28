@@ -17,12 +17,12 @@ use coincube_ui::component::amount::{BitcoinDisplayUnit, DisplayAmount};
 use coincube_ui::{
     component::{
         amount::amount_with_size_and_unit,
-        tenshu::{disclosure::disclosure, text as tt},
+        design::{disclosure::disclosure, text as tt},
     },
     icon,
     theme::{
         self,
-        tenshu::{button::ActionKind, text as tone_text, Tone},
+        design::{button::ActionKind, text as tone_text, Tone},
         Theme,
     },
     widget::{Button, Column, Container, Element, Row, TextInput},
@@ -146,7 +146,7 @@ fn list_heading<'a>() -> Element<'a, Message> {
             Row::new()
                 .spacing(8)
                 .push(
-                    coincube_ui::component::tenshu::action::ActionButton::new(
+                    coincube_ui::component::design::action::ActionButton::new(
                         "tenshu.psbts.import",
                         localized_copy("Import PSBT"),
                         ActionKind::Secondary,
@@ -156,7 +156,7 @@ fn list_heading<'a>() -> Element<'a, Message> {
                     .on_press(Message::Psbts(PsbtsMessage::OpenImport)),
                 )
                 .push(
-                    coincube_ui::component::tenshu::action::ActionButton::new(
+                    coincube_ui::component::design::action::ActionButton::new(
                         "tenshu.psbts.create",
                         localized_copy("Create PSBT"),
                         ActionKind::Primary,
@@ -207,7 +207,7 @@ fn note_view<'a>(note: ListNote<'a>) -> Element<'a, Message> {
     )
     .padding([10, 14])
     .width(Length::Fill)
-    .style(theme::tenshu::surface::card)
+    .style(theme::design::surface::card)
     .into()
 }
 
@@ -251,7 +251,7 @@ fn import_view<'a>(import: ImportPanel<'a>) -> Element<'a, Message> {
             .spacing(8)
             .align_y(Alignment::Center)
             .push(
-                coincube_ui::component::tenshu::action::ActionButton::new(
+                coincube_ui::component::design::action::ActionButton::new(
                     "tenshu.psbts.import.submit",
                     localized_copy(if import.busy {
                         "Importing…"
@@ -264,7 +264,7 @@ fn import_view<'a>(import: ImportPanel<'a>) -> Element<'a, Message> {
                 .on_press_maybe(ready.then_some(Message::Psbts(PsbtsMessage::SubmitImport))),
             )
             .push(
-                coincube_ui::component::tenshu::action::ActionButton::new(
+                coincube_ui::component::design::action::ActionButton::new(
                     "tenshu.psbts.import.cancel",
                     coincube_ui::locale::Text::Cancel.get(),
                     ActionKind::Secondary,
@@ -274,7 +274,7 @@ fn import_view<'a>(import: ImportPanel<'a>) -> Element<'a, Message> {
             )
             .push(Space::new().width(Length::Fill))
             .push(
-                coincube_ui::component::tenshu::action::ActionButton::new(
+                coincube_ui::component::design::action::ActionButton::new(
                     "tenshu.psbts.import.file",
                     localized_copy("Choose a .psbt file"),
                     ActionKind::Quiet,
@@ -289,7 +289,7 @@ fn import_view<'a>(import: ImportPanel<'a>) -> Element<'a, Message> {
     Container::new(panel)
         .padding([16, 18])
         .width(Length::Fill)
-        .style(theme::tenshu::surface::card)
+        .style(theme::design::surface::card)
         .into()
 }
 
@@ -341,7 +341,7 @@ fn empty_view<'a>() -> Element<'a, Message> {
                 Row::new()
                     .spacing(8)
                     .push(
-                        coincube_ui::component::tenshu::action::ActionButton::new(
+                        coincube_ui::component::design::action::ActionButton::new(
                             "tenshu.psbts.empty.create",
                             localized_copy("Create PSBT"),
                             ActionKind::Primary,
@@ -351,7 +351,7 @@ fn empty_view<'a>() -> Element<'a, Message> {
                         .on_press(Message::Menu(Menu::Vault(VaultSubMenu::Send))),
                     )
                     .push(
-                        coincube_ui::component::tenshu::action::ActionButton::new(
+                        coincube_ui::component::design::action::ActionButton::new(
                             "tenshu.psbts.empty.import",
                             localized_copy("Import PSBT"),
                             ActionKind::Secondary,
@@ -377,7 +377,7 @@ fn empty_view<'a>() -> Element<'a, Message> {
     )
     .padding([48, 32])
     .center_x(Length::Fill)
-    .style(theme::tenshu::surface::card)
+    .style(theme::design::surface::card)
     .into()
 }
 
@@ -408,7 +408,7 @@ fn rule<'a>() -> Element<'a, Message> {
     Container::new(Space::new())
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
-        .style(theme::tenshu::control::divider)
+        .style(theme::design::control::divider)
         .into()
 }
 

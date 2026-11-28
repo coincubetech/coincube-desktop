@@ -119,7 +119,7 @@ const AUTOMATIC_COINS_ID: &str = "tenshu.vault.send.automatic-coins";
 
 /// The Coins radio: Automatic (the draft picks) or Choose coins (the list).
 fn coin_mode_choice<'a>(coins_shown: bool) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::segmented::{radio_list, segment};
+    use coincube_ui::component::design::segmented::{radio_list, segment};
     Column::new()
         .spacing(4)
         .push(section_label(coincube_ui::locale::copy("Coins")))
@@ -220,9 +220,9 @@ fn send_head<'a>(
     cache: &Cache,
     title: &'a str,
     step: usize,
-) -> coincube_ui::component::tenshu::PageHead<'a, Message> {
+) -> coincube_ui::component::design::PageHead<'a, Message> {
     super::sub_page_head(cache, title)
-        .rule(coincube_ui::component::tenshu::steps(&SEND_STEPS, step))
+        .rule(coincube_ui::component::design::steps(&SEND_STEPS, step))
 }
 
 /// Always-visible review for an MCP-origin construction. Read the actual loaded
@@ -997,8 +997,8 @@ fn spend_review_warnings<'a>(
     spend_warnings: &'a [String],
     saved: bool,
 ) -> Option<Element<'a, Message>> {
-    use coincube_ui::component::tenshu::text as tt;
-    use coincube_ui::theme::tenshu::{text as tone_text, Tone};
+    use coincube_ui::component::design::text as tt;
+    use coincube_ui::theme::design::{text as tone_text, Tone};
     if spend_warnings.is_empty() || saved {
         return None;
     }
@@ -1021,7 +1021,7 @@ fn spend_review_warnings<'a>(
         ))
         .padding([10, 14])
         .width(Length::Fill)
-        .style(theme::tenshu::surface::card)
+        .style(theme::design::surface::card)
         .into(),
     )
 }

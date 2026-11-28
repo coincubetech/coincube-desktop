@@ -43,7 +43,7 @@ use iced::{
 
 use super::field::FieldSize;
 use crate::font;
-use crate::theme::tenshu::{
+use crate::theme::design::{
     faded, radius, size, text as text_style, type_size, Tone, DISABLED_ALPHA,
 };
 use crate::theme::Theme;

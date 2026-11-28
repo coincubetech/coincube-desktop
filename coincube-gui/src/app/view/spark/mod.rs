@@ -223,7 +223,7 @@ pub(crate) fn route_tile_body_with_detail<'a, M: 'a>(
 pub fn sub_page_head<'a>(
     cache: &crate::app::cache::Cache,
     title: &'a str,
-) -> coincube_ui::component::tenshu::PageHead<'a, crate::app::view::Message> {
+) -> coincube_ui::component::design::PageHead<'a, crate::app::view::Message> {
     crate::app::view::spark_page_head(cache, title).back(
         "Spark",
         crate::app::view::Message::Menu(crate::app::menu::Menu::Spark(
@@ -277,7 +277,7 @@ impl<'a> SparkBalances<'a> {
         let usdb_units = self.stable.map_or(0, |sb| sb.balance);
         let mask = |figure: String| {
             if self.masked {
-                coincube_ui::component::tenshu::MASK.to_owned()
+                coincube_ui::component::design::MASK.to_owned()
             } else {
                 figure
             }
@@ -332,7 +332,7 @@ impl<'a> SparkBalances<'a> {
             ),
         };
         if self.masked {
-            (coincube_ui::component::tenshu::MASK.to_owned(), unit)
+            (coincube_ui::component::design::MASK.to_owned(), unit)
         } else {
             (figure, unit)
         }
@@ -351,7 +351,7 @@ impl<'a> SparkBalances<'a> {
 
     /// "Available in Spark", the balances and their total.
     pub fn view<'b>(&self) -> coincube_ui::widget::Element<'b, crate::app::view::Message> {
-        use coincube_ui::component::tenshu::text::{body, caption, label};
+        use coincube_ui::component::design::text::{body, caption, label};
         use coincube_ui::widget::{Column, Container, Row};
         use iced::Length;
         let (rows, total) = self.rows();
@@ -895,7 +895,7 @@ mod balances_tests {
         let mut hidden = balances(200_000, Some(&stable), Some(50_000.0));
         hidden.masked = true;
         let (rows, total) = hidden.rows();
-        let mask = coincube_ui::component::tenshu::MASK;
+        let mask = coincube_ui::component::design::MASK;
         assert!(rows.iter().all(|(_, figure, _)| figure == mask));
         assert_eq!(total.as_deref(), Some(mask));
     }

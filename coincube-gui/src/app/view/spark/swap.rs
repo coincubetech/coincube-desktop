@@ -10,7 +10,7 @@ use coincube_spark_protocol::{
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::locale::Text as CopyText;
 use coincube_ui::{
-    component::tenshu::{outline_icon_action, steps, ActionButton, ActionKind},
+    component::design::{outline_icon_action, steps, ActionButton, ActionKind},
     component::text::*,
     image::asset_network_logo,
     theme,
@@ -372,7 +372,7 @@ fn details_card<'a>(
     // Hidden amounts hide the balances, as the side panel does.
     let balance = |asset: WalletAsset| {
         if masked {
-            coincube_ui::component::tenshu::MASK.to_owned()
+            coincube_ui::component::design::MASK.to_owned()
         } else {
             format_asset(asset, swap.balance(asset), decimals)
         }
@@ -676,7 +676,7 @@ fn after_swap<'a>(
             .push(p2_regular(asset_name(asset)))
             .push(
                 p2_regular(if masked {
-                    let mask = coincube_ui::component::tenshu::MASK;
+                    let mask = coincube_ui::component::design::MASK;
                     format!("{} → {}", mask, mask)
                 } else {
                     format!(

@@ -161,7 +161,7 @@ mod tests {
             SIGNING,
             LOCK,
             CLOSE,
-            coincube_ui::component::tenshu::copy_icon::COPY_GLYPH,
+            coincube_ui::component::design::copy_icon::COPY_GLYPH,
         ] {
             assert!(source.starts_with("<svg") && source.ends_with("</svg>"));
             assert!(source.contains(r#"viewBox="0 0 18 18""#));

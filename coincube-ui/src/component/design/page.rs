@@ -1,4 +1,4 @@
-//! Tenshu page container (`.pg`): one layout for every Cube screen.
+//! Page container (`.pg`): one layout for every Cube screen.
 //!
 //! Every page, Activity included, is one column at most [`PAGE_MAX`] wide,
 //! centred in the content pane and never closer than one gutter to either
