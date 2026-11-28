@@ -6,6 +6,8 @@ mod daemon_cache;
 mod daemon_lifecycle;
 mod fiat_updates;
 mod node_sync;
+#[cfg(all(test, target_os = "macos"))]
+mod recovery_monitoring_live;
 mod recovery_settings;
 mod settings_refresh;
 

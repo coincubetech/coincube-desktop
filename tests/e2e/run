@@ -29,6 +29,32 @@ if not stamp.exists() or stamp.read_text() != digest:
     subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(requirements)], check=True)
     stamp.write_text(digest)
 
+if "--qa-recovery-live" in sys.argv[1:]:
+    if Path(sys.prefix) != venv:
+        os.execv(str(python), [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+    live_args = sys.argv[1:]
+    if any(flag in live_args for flag in ("--qa-recovery-local", "--qa-fresh", "--qa-flow", "--qa-gui-recovery", "--self-test", "--showlocals", "-l")):
+        raise SystemExit("Live recovery monitoring is a separate private scenario; select one suite without showlocals.")
+    for flag in ("--qa-recovery-live-config", "--qa-recovery-live-run-dir"):
+        if flag not in live_args or live_args.index(flag) + 1 >= len(live_args):
+            raise SystemExit("Use --qa-recovery-live with its private --qa-recovery-live-config and --qa-recovery-live-run-dir.")
+    sys.path.insert(0, str(root))
+    from harness.recovery_monitoring_live import build_live
+    directory = Path(live_args[live_args.index("--qa-recovery-live-run-dir") + 1]).absolute()
+    if directory.is_symlink():
+        raise SystemExit("The live run directory cannot be a symlink.")
+    os.umask(0o077)
+    try:
+        receipt = build_live(root.parent.parent, directory)
+    except Exception:
+        raise SystemExit("RECOVERY_LIVE_BUILD: clean native participants could not be built; retain private build logs.") from None
+    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    os.environ.pop("PYTEST_ADDOPTS", None)
+    os.execv(str(python), [str(python), "-m", "pytest", str(root / "test_recovery_monitoring_live.py"),
+                          "-p", "harness.recovery_monitoring_live", "-q", "-r", "s", "--tb=short",
+                          "-o", "junit_family=xunit1", "-o", "log_cli=false", "-o", "log_level=CRITICAL",
+                          "--qa-recovery-live-binaries", str(receipt), "--junitxml=" + str(directory / "results.xml"), *live_args])
+
 args = sys.argv[1:]
 gui = "--qa-gui-recovery" in args
 aggregate = "--qa-flow" in args
