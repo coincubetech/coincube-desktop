@@ -100,7 +100,8 @@ def user_call(run, *, same=False, estate=True, forbid_plan=False):
             return {"id": 1 if same or role == "owner" else 2, "email_verified": True,
                     "email": live.alias(run.config["qa_mailbox"], role, run.run_id)}
         assert path == "/connect/plan" and not forbid_plan
-        return {"data": {"entitlements": {"recoveryAlerts": estate}}}
+            return {"data": {"entitlements": {name: estate for name in
+                    ("recoveryAlerts", "collaborativeInvitations", "inheritanceEscrow")}}}
     return call
 
 
@@ -110,6 +111,21 @@ def test_fresh_free_owner_blocks_before_keys_fixture_or_funding(runner):
     with pytest.raises(Blocked, match="lacks actual Estate"):
         runner.fixture()
     assert "wallet" not in runner.artifacts and "cube" not in runner.artifacts
+
+
+@pytest.mark.parametrize("missing", ["collaborativeInvitations", "inheritanceEscrow"])
+def test_alert_entitlement_alone_cannot_provision_live_heir_fixture(runner, missing):
+    actual_call = user_call(runner)
+    def call(method, path, **kwargs):
+        result = actual_call(method, path, **kwargs)
+        if path == "/connect/plan":
+            result["data"]["entitlements"][missing] = False
+        return result
+    runner.call = call
+    runner.protected_roots = forbidden
+    with pytest.raises(Blocked, match="invitation or escrow"):
+        runner.fixture()
+    assert not runner.artifacts.get("cube")
 
 
 def test_one_inbox_must_still_produce_distinct_api_users(runner):

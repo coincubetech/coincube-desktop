@@ -3,8 +3,10 @@
 This separate, opt-in scenario uses production Connect and real public Testnet4.
 It creates fresh QA owner/heir Gmail aliases, a new Cube/Vault, an accepted heir
 invite and a software QA keychain/key. It does not use an existing wallet or phone.
-The owner must actually have Estate/recoveryAlerts before fixture creation or
-funding. Missing entitlement blocks; the runner never changes billing or plans.
+The owner must actually have recoveryAlerts, collaborativeInvitations and
+inheritanceEscrow before fixture creation or funding. Alerts alone are insufficient
+for the heir invite and escrow routes. Missing capabilities block; the runner
+never changes billing or plans.
 
 ```sh
 tests/e2e/run --qa-recovery-live \

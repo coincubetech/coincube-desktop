@@ -324,8 +324,9 @@ class LiveMonitoring:
         if "report" not in self.artifacts:
             plan = self.call("GET", "/connect/plan")
             plan = plan.get("data", plan)
-            if plan.get("entitlements", {}).get("recoveryAlerts") is not True:
-                raise Blocked("RECOVERY_LIVE_ESTATE", "Fresh owner lacks actual Estate/recoveryAlerts; stop before fixture/funding. No billing change is authorized.")
+            needed = ("recoveryAlerts", "collaborativeInvitations", "inheritanceEscrow")
+            if any(plan.get("entitlements", {}).get(name) is not True for name in needed):
+                raise Blocked("RECOVERY_LIVE_ESTATE", "Fresh owner lacks actual Estate recovery, invitation or escrow capabilities; stop before fixture/funding. No billing change is authorized.")
 
     def accounts(self):
         codes_path = Path(self.config["signup_codes"])
