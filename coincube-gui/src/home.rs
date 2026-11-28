@@ -9761,55 +9761,7 @@ impl DeleteCubeModal {
         // Option to also delete the Connect API backup (only when relevant)
         col = self.add_connect_backup_option(col);
 
-        // Passkey confirmation section: no PIN field, since there is no PIN.
-        // Delete raises the system sheet, which asks for Touch ID or whatever
-        // this passkey was set up with.
-        if passkey {
-            col = col.push(Space::new().height(Length::Fixed(5.0))).push(
-                p1_regular(localized_copy(if self.passkey_attempt.is_some() {
-                    "Confirm with Touch ID to delete this Cube. Look for the system prompt."
-                } else {
-                    "You'll be asked to confirm with Touch ID."
-                }))
-                .style(theme::text::secondary),
-            );
-            if let Some(err) = &self.passkey_error {
-                col = col.push(
-                    Container::new(
-                        p1_regular(coincube_ui::locale::notice(err.to_owned()))
-                            .style(theme::text::error),
-                    )
-                    .center_x(Length::Fill),
-                );
-            }
-        }
-
-        // PIN entry section
-        if has_pin {
-            col = col
-                .push(Space::new().height(Length::Fixed(5.0)))
-                .push(
-                    p1_regular(localized_copy("Enter your PIN to confirm:"))
-                        .style(theme::text::secondary),
-                )
-                .push(
-                    Container::new(
-                        self.pin_input
-                            .view()
-                            .map(|m| ViewMessage::DeleteCube(DeleteCubeMessage::PinInput(m))),
-                    )
-                    .center_x(Length::Fill),
-                );
-            if let Some(err) = &self.pin_error {
-                col = col.push(
-                    Container::new(
-                        p1_regular(coincube_ui::locale::notice(err.to_owned()))
-                            .style(theme::text::error),
-                    )
-                    .center_x(Length::Fill),
-                );
-            }
-        }
+        col = self.add_delete_auth_sections(col, passkey, has_pin);
 
         if self.stop_refused {
             col = col.push(
@@ -9872,6 +9824,64 @@ impl DeleteCubeModal {
                 .style(delete_modal_card),
         )
         .map(Message::View)
+    }
+
+    fn add_delete_auth_sections<'a>(
+        &'a self,
+        mut col: Column<'a, ViewMessage>,
+        passkey: bool,
+        has_pin: bool,
+    ) -> Column<'a, ViewMessage> {
+        // Passkey confirmation section: no PIN field, since there is no PIN.
+        // Delete raises the system sheet, which asks for Touch ID or whatever
+        // this passkey was set up with.
+        if passkey {
+            col = col.push(Space::new().height(Length::Fixed(5.0))).push(
+                p1_regular(localized_copy(if self.passkey_attempt.is_some() {
+                    "Confirm with Touch ID to delete this Cube. Look for the system prompt."
+                } else {
+                    "You'll be asked to confirm with Touch ID."
+                }))
+                .style(theme::text::secondary),
+            );
+            if let Some(err) = &self.passkey_error {
+                col = col.push(
+                    Container::new(
+                        p1_regular(coincube_ui::locale::notice(err.to_owned()))
+                            .style(theme::text::error),
+                    )
+                    .center_x(Length::Fill),
+                );
+            }
+        }
+
+        // PIN entry section
+        if has_pin {
+            col = col
+                .push(Space::new().height(Length::Fixed(5.0)))
+                .push(
+                    p1_regular(localized_copy("Enter your PIN to confirm:"))
+                        .style(theme::text::secondary),
+                )
+                .push(
+                    Container::new(
+                        self.pin_input
+                            .view()
+                            .map(|m| ViewMessage::DeleteCube(DeleteCubeMessage::PinInput(m))),
+                    )
+                    .center_x(Length::Fill),
+                );
+            if let Some(err) = &self.pin_error {
+                col = col.push(
+                    Container::new(
+                        p1_regular(coincube_ui::locale::notice(err.to_owned()))
+                            .style(theme::text::error),
+                    )
+                    .center_x(Length::Fill),
+                );
+            }
+        }
+        col
     }
 
     fn add_connect_backup_option<'a>(
