@@ -8,7 +8,7 @@
 //! wrapping row can't help because a `Fill` child takes a whole line.
 
 use crate::app::view::Message;
-use coincube_ui::{component::tenshu::arranged, theme, widget::Element};
+use coincube_ui::{component::design::arranged, theme, widget::Element};
 use iced::{
     advanced::{layout, widget::Tree},
     widget::container,

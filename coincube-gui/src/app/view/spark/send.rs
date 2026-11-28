@@ -14,7 +14,7 @@ use coincube_ui::{
     component::{
         amount::{BitcoinDisplayUnit, DisplayAmount},
         button,
-        tenshu::{ActionButton, ActionKind},
+        design::{ActionButton, ActionKind},
         text::*,
     },
     icon,
@@ -174,7 +174,7 @@ impl<'a> SparkSendView<'a> {
                         iced::widget::button(
                             text(localized_copy("Use the minimum"))
                                 .size(P2_SIZE)
-                                .style(coincube_ui::theme::tenshu::text::accent),
+                                .style(coincube_ui::theme::design::text::accent),
                         )
                         .padding([2, 0])
                         .style(theme::button::transparent)
@@ -883,7 +883,7 @@ struct ReviewTile<'a> {
 }
 
 fn review_tile(tile: ReviewTile<'_>) -> Element<'_, Message> {
-    use coincube_ui::component::tenshu::{caption, heading};
+    use coincube_ui::component::design::{caption, heading};
     Container::new(
         Column::new()
             .spacing(8)
@@ -1023,11 +1023,11 @@ fn quote_row<'a>(
     note: Option<String>,
     strong: bool,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::{body, caption};
+    use coincube_ui::component::design::{body, caption};
     let label = if strong {
-        coincube_ui::component::tenshu::label(label)
+        coincube_ui::component::design::label(label)
     } else {
-        body(label).style(coincube_ui::theme::tenshu::text::muted)
+        body(label).style(coincube_ui::theme::design::text::muted)
     };
     Row::new()
         .spacing(16)
@@ -1064,7 +1064,7 @@ fn review_quote<'a>(
     usdb_decimals: u32,
 ) -> Element<'a, Message> {
     use coincube_spark_protocol::WalletAsset;
-    use coincube_ui::component::tenshu::{body, label, mono};
+    use coincube_ui::component::design::{body, label, mono};
     let unit = view.bitcoin_unit;
     let price = view.reference_btc_usd_price;
     let total_sats = ok.amount_sat.saturating_add(ok.fee_sat);
@@ -1206,7 +1206,7 @@ fn review_quote<'a>(
                         }
                     }))
                     .push(
-                        coincube_ui::component::tenshu::caption(localized_format!(
+                        coincube_ui::component::design::caption(localized_format!(
                             "If the price moves more than {} before the conversion settles, \
                              the conversion is refunded and nothing is sent.",
                             "Si el precio se mueve más de {} antes de que se complete la \
@@ -1244,17 +1244,17 @@ fn check_mark<'a>(passed: bool) -> Element<'a, Message> {
     let (glyph, tone) = if passed {
         (
             icon::check_circle_icon(),
-            coincube_ui::theme::tenshu::Tone::Good,
+            coincube_ui::theme::design::Tone::Good,
         )
     } else {
         (
             icon::dash_circle_icon(),
-            coincube_ui::theme::tenshu::Tone::Muted,
+            coincube_ui::theme::design::Tone::Muted,
         )
     };
     glyph
         .size(16)
-        .style(move |theme: &theme::Theme| coincube_ui::theme::tenshu::text::tone(theme, tone))
+        .style(move |theme: &theme::Theme| coincube_ui::theme::design::text::tone(theme, tone))
         .into()
 }
 
@@ -1281,8 +1281,8 @@ fn check_row_noted<'a>(
             Column::new()
                 .spacing(2)
                 .width(Length::Fill)
-                .push(coincube_ui::component::tenshu::body(label))
-                .push_maybe(note.map(coincube_ui::component::tenshu::caption)),
+                .push(coincube_ui::component::design::body(label))
+                .push_maybe(note.map(coincube_ui::component::design::caption)),
         )
         .push(status)
         .padding([10, 0])
@@ -1295,12 +1295,12 @@ const STRICT_MODE_NOTE: &str = "Strict mode: Branta never gets the plaintext add
 
 fn check_status<'a>(value: String, passed: bool) -> Element<'a, Message> {
     let tone = if passed {
-        coincube_ui::theme::tenshu::Tone::Good
+        coincube_ui::theme::design::Tone::Good
     } else {
-        coincube_ui::theme::tenshu::Tone::Muted
+        coincube_ui::theme::design::Tone::Muted
     };
-    coincube_ui::component::tenshu::label(value)
-        .style(move |theme: &theme::Theme| coincube_ui::theme::tenshu::text::tone(theme, tone))
+    coincube_ui::component::design::label(value)
+        .style(move |theme: &theme::Theme| coincube_ui::theme::design::text::tone(theme, tone))
         .into()
 }
 
@@ -1324,7 +1324,7 @@ fn recipient_status_row<'a>(
                     iced::widget::button(
                         text(localized_copy("Turn on in Settings"))
                             .size(P2_SIZE)
-                            .style(coincube_ui::theme::tenshu::text::accent),
+                            .style(coincube_ui::theme::design::text::accent),
                     )
                     .padding([2, 0])
                     .style(theme::button::transparent)
@@ -1363,7 +1363,7 @@ fn identity_card<'a>(
     identity: &'a crate::services::branta::RecipientIdentity,
     mode: theme::palette::ThemeMode,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::{caption, label};
+    use coincube_ui::component::design::{caption, label};
     let logo = match mode {
         theme::palette::ThemeMode::Light => identity.logo_light.as_ref().or(identity.logo.as_ref()),
         theme::palette::ThemeMode::Dark => identity.logo.as_ref(),
@@ -1382,7 +1382,7 @@ fn identity_card<'a>(
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_default(),
             )
-            .style(coincube_ui::theme::tenshu::text::accent),
+            .style(coincube_ui::theme::design::text::accent),
         )
         .center(Length::Fixed(36.0))
         .style(|theme: &theme::Theme| container::Style {
@@ -1401,9 +1401,9 @@ fn identity_card<'a>(
         .push(label(&identity.platform).wrapping(iced::widget::text::Wrapping::WordOrGlyph))
         .push(
             caption(localized_copy("Identified by Branta")).style(|theme: &theme::Theme| {
-                coincube_ui::theme::tenshu::text::tone(
+                coincube_ui::theme::design::text::tone(
                     theme,
-                    coincube_ui::theme::tenshu::Tone::Good,
+                    coincube_ui::theme::design::Tone::Good,
                 )
             }),
         )
@@ -1463,7 +1463,7 @@ fn review_checks<'a>(
     }
     Column::new()
         .spacing(6)
-        .push(coincube_ui::component::tenshu::label(localized_copy(
+        .push(coincube_ui::component::design::label(localized_copy(
             "Recipient checks",
         )))
         .push(ruled(rows))
@@ -1476,7 +1476,7 @@ fn after_payment<'a>(
     view: &SparkSendView<'a>,
     ok: &'a coincube_spark_protocol::PrepareSendOk,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::{body, caption, MASK};
+    use coincube_ui::component::design::{body, caption, MASK};
     let usdb_decimals = view.balances.stable.map_or(6, |usdb| usdb.decimals);
     let converted_in = view.conversion.map_or(0, |quote| quote.amount_in.amount);
     let converted_out = view
@@ -1582,17 +1582,17 @@ fn review_card<'a>(
                         .spacing(12)
                         .align_y(Alignment::Start)
                         .push(icon::warning_icon().size(18).style(|theme: &theme::Theme| {
-                            coincube_ui::theme::tenshu::text::tone(
+                            coincube_ui::theme::design::text::tone(
                                 theme,
-                                coincube_ui::theme::tenshu::Tone::Bad,
+                                coincube_ui::theme::design::Tone::Bad,
                             )
                         }))
                         .push(
                             p1_bold(crate::services::branta::MISMATCH_MESSAGE)
                                 .style(|theme: &theme::Theme| {
-                                    coincube_ui::theme::tenshu::text::tone(
+                                    coincube_ui::theme::design::text::tone(
                                         theme,
-                                        coincube_ui::theme::tenshu::Tone::Bad,
+                                        coincube_ui::theme::design::Tone::Bad,
                                     )
                                 })
                                 .width(Length::Fill),
@@ -1669,7 +1669,7 @@ fn cross_chain_review_card<'a>(
     quote: &'a coincube_spark_protocol::CrossChainQuote,
     head: Container<'a, Message>,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::{body, label, mono};
+    use coincube_ui::component::design::{body, label, mono};
     let unit = view.bitcoin_unit;
     let price = view.reference_btc_usd_price;
     let network = cross_chain::chain_name(&quote.route.chain);
@@ -1810,7 +1810,7 @@ fn cross_chain_review_card<'a>(
                             }
                         }))
                         .push(
-                            coincube_ui::component::tenshu::caption(localized_format!(
+                            coincube_ui::component::design::caption(localized_format!(
                                 "This address works on several networks. {} sent on the wrong \
                                  one can't be recovered.",
                                 "Esta dirección funciona en varias redes. Los {} enviados a la \
@@ -2118,7 +2118,7 @@ fn route_tile_style(theme: &theme::Theme, engaged: bool) -> (Background, iced::B
     let shell = &theme.colors.shell;
     (
         Background::Color(if engaged {
-            coincube_ui::theme::tenshu::over(shell.background, shell.hover)
+            coincube_ui::theme::design::over(shell.background, shell.hover)
         } else {
             shell.background
         }),
@@ -2172,14 +2172,14 @@ fn page_tile_style(theme: &theme::Theme, hovered: bool, open: bool) -> (Backgrou
     let shell = &theme.colors.shell;
     (
         Background::Color(if hovered {
-            coincube_ui::theme::tenshu::over(shell.panel, shell.hover)
+            coincube_ui::theme::design::over(shell.panel, shell.hover)
         } else {
             shell.panel
         }),
         iced::Border {
             color: if open { shell.ink } else { color::TRANSPARENT },
             width: if open { 1.0 } else { 0.0 },
-            radius: super::PAGE_TILE_RADIUS.into(),
+            radius: coincube_ui::theme::design::radius::DROPDOWN.into(),
         },
     )
 }
@@ -2288,7 +2288,7 @@ fn spark_send_cards<'a>(
                 .style(move |theme, status| page_tile_button_style(theme, status, pay_from_open))
                 .padding(0)
                 .width(Length::Fill)
-                .focus_radius(super::PAGE_TILE_RADIUS)
+                .focus_radius(coincube_ui::theme::design::radius::DROPDOWN)
                 .on_press(Message::SparkSend(SparkSendMessage::OpenPayFromPicker)),
             pay_from_open
                 .then(|| pay_from_picker_menu(pay_from, menus.usdb_unavailable, menus.balances)),
@@ -2321,7 +2321,7 @@ fn spark_send_cards<'a>(
         .style(move |theme, status| page_tile_button_style(theme, status, receive_open))
         .padding(0)
         .width(Length::Fill)
-        .focus_radius(super::PAGE_TILE_RADIUS)
+        .focus_radius(coincube_ui::theme::design::radius::DROPDOWN)
         .on_press(Message::SparkSend(SparkSendMessage::OpenReceivePicker)),
         receive_open.then(|| send_target_picker_menu(target, menus.network)),
         Message::SparkSend(SparkSendMessage::CloseReceivePicker),
@@ -2457,7 +2457,7 @@ pub fn send_target_picker_menu<'a>(
 #[cfg(test)]
 mod surface_style_tests {
     use super::*;
-    use coincube_ui::theme::tenshu::separation::{
+    use coincube_ui::theme::design::separation::{
         contrast_ratio, delta_e, JUST_NOTICEABLE_DELTA_E, NON_TEXT_CONTRAST,
     };
     use iced::widget::button::Status;
@@ -3044,7 +3044,7 @@ mod tests {
             menu,
             cache,
             Some(crate::app::view::spark::sub_page_head(cache, "Send").rule(
-                coincube_ui::component::tenshu::steps(
+                coincube_ui::component::design::steps(
                     &crate::app::view::spark::SEND_STEPS,
                     send_step(&fixture.phase),
                 ),
@@ -3815,7 +3815,7 @@ mod tests {
         );
 
         let masked = inspect("spark-send-pay-from-masked", menu(0, true));
-        let mask = coincube_ui::component::tenshu::MASK;
+        let mask = coincube_ui::component::design::MASK;
         assert!(
             masked.contains(&format!("{} SATS", mask))
                 && masked.contains(&format!("{} USDB", mask))
@@ -5037,7 +5037,7 @@ mod tests {
                         &send_menu,
                         &cache,
                         Some(crate::app::view::spark::sub_page_head(&cache, "Send").rule(
-                            coincube_ui::component::tenshu::steps(
+                            coincube_ui::component::design::steps(
                                 &crate::app::view::spark::SEND_STEPS,
                                 0,
                             ),

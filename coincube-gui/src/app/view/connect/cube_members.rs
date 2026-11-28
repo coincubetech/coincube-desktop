@@ -7,9 +7,9 @@
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
     color,
-    component::{tenshu::action::ActionButton, text},
+    component::{design::action::ActionButton, text},
     icon::*,
-    theme::{self, tenshu::button::ActionKind},
+    theme::{self, design::button::ActionKind},
     widget::*,
 };
 use iced::{advanced::widget::Id, widget::container, Alignment, Length};

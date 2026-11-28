@@ -4,9 +4,9 @@
 
 use iced::{alignment, Alignment, Length};
 
-use crate::component::tenshu::balance::{balance, AmountVisibility, BalanceTier, BalanceValue};
-use crate::component::tenshu::text;
-use crate::theme::tenshu::{size, space};
+use crate::component::design::balance::{balance, AmountVisibility, BalanceTier, BalanceValue};
+use crate::component::design::text;
+use crate::theme::design::{size, space};
 use crate::widget::{Container, Element, Row};
 
 pub fn asset_row<'a, M: 'a>(

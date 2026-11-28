@@ -14469,12 +14469,12 @@ mod tests {
             assert_eq!(active.text_color, bad, "{name} action ink");
             assert_eq!(active.border.color, bad, "{name} action border");
             assert!(
-                theme::tenshu::contrast(active.text_color, panel) >= 4.5,
+                theme::design::contrast(active.text_color, panel) >= 4.5,
                 "{} action label on panel",
                 name
             );
             assert!(
-                theme::tenshu::contrast(hovered.text_color, bad) >= 4.5,
+                theme::design::contrast(hovered.text_color, bad) >= 4.5,
                 "{} hovered action label on danger fill",
                 name
             );

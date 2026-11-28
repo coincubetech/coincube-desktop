@@ -4,7 +4,7 @@ use iced::widget::{mouse_area, Column, Container, Row, Space};
 use iced::{Alignment, Length};
 
 use coincube_ui::component::cube_mark::{self, CubeMarkStyle};
-use coincube_ui::component::tenshu::{
+use coincube_ui::component::design::{
     segment, segmented, select, setting_row, toggle, SegmentSize, Tone,
 };
 use coincube_ui::component::text::*;
@@ -148,14 +148,14 @@ pub(crate) fn display_content<'a>(
     }
     let name_row = name_row.control(
         Container::new(
-            coincube_ui::component::tenshu::text_field(
+            coincube_ui::component::design::text_field(
                 CUBE_NAME_ID,
                 "Cube name",
                 name,
                 Message::FocusAction,
             )
             .hide_label()
-            .size(coincube_ui::component::tenshu::FieldSize::Compact)
+            .size(coincube_ui::component::design::FieldSize::Compact)
             .width(Length::Fixed(280.0))
             .on_input(|value| SettingsMessage::CubeNameEdited(value).into())
             .on_submit(SettingsMessage::CubeNameSubmitted(name.to_owned()).into()),
@@ -322,7 +322,7 @@ fn style_tile<'a>(
                 }),
         );
     coincube_ui::widget::action::Action::new(id, content, Message::FocusAction)
-        .style(move |theme, status| theme::tenshu::control::choice_chip(theme, status, selected))
+        .style(move |theme, status| theme::design::control::choice_chip(theme, status, selected))
         .width(Length::Fixed(84.0))
         .padding([10.0, 8.0])
         .focus_radius(8.0)
@@ -948,7 +948,7 @@ fn escrow_selector<'a>(
                 .font(coincube_ui::font::SEMIBOLD),
             )
             .push(
-                coincube_ui::component::tenshu::text_field(
+                coincube_ui::component::design::text_field(
                     ESCROW_PIN_ID,
                     "PIN",
                     ra.pin.as_str(),
@@ -957,7 +957,7 @@ fn escrow_selector<'a>(
                 .hide_label()
                 .placeholder("PIN")
                 .secure(true)
-                .size(coincube_ui::component::tenshu::FieldSize::Compact)
+                .size(coincube_ui::component::design::FieldSize::Compact)
                 .width(Length::Fixed(200.0))
                 .on_input(|s| {
                     SettingsMessage::RecoveryAlerts(RecoveryAlertsMessage::EscrowPinChanged(
@@ -1528,7 +1528,7 @@ fn labeled_select_row<'a>(
     enabled: bool,
     control: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let label_text = coincube_ui::component::tenshu::label(label);
+    let label_text = coincube_ui::component::design::label(label);
     let label: Element<'a, Message> = if enabled {
         mouse_area(label_text)
             .on_press(Message::FocusAction(iced::advanced::widget::Id::new(
@@ -1554,7 +1554,7 @@ fn labeled_select_row<'a>(
             Container::new(Space::new())
                 .width(Length::Fill)
                 .height(Length::Fixed(1.0))
-                .style(theme::tenshu::control::divider),
+                .style(theme::design::control::divider),
         )
         .into()
 }
@@ -2273,7 +2273,7 @@ mod tests {
                     };
                     let content: Element<'_, Message> = Column::new()
                         .spacing(20)
-                        .push(coincube_ui::component::tenshu::section(
+                        .push(coincube_ui::component::design::section(
                             "Amounts & currency",
                         ))
                         .push(amounts_and_currency(

@@ -1,4 +1,4 @@
-//! Tenshu typography: IBM Plex Sans for UI text, IBM Plex Mono for addresses
+//! Design-system typography: IBM Plex Sans for UI text, IBM Plex Mono for addresses
 //! and identifiers. Plex Sans digits share one advance width, so amounts set
 //! in it line up as tabular figures.
 
@@ -6,7 +6,7 @@ use iced::advanced::text::Shaping;
 use iced::widget::text::{IntoFragment, LineHeight};
 
 use crate::font;
-use crate::theme::tenshu::{text as style, type_size};
+use crate::theme::design::{text as style, type_size};
 use crate::widget::Text;
 
 fn base<'a>(content: impl IntoFragment<'a>, size: f32) -> Text<'a> {

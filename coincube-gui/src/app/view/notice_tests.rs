@@ -3,8 +3,8 @@
 
 use coincube_ui::component::notice::{notice, NoticeTone};
 use coincube_ui::component::{card, notification};
+use coincube_ui::theme::design::{mix, separation::delta_e};
 use coincube_ui::theme::notification::toast_fill;
-use coincube_ui::theme::tenshu::{mix, separation::delta_e};
 use coincube_ui::theme::Theme;
 use coincube_ui::widget::{Container, Element};
 use iced::Length;

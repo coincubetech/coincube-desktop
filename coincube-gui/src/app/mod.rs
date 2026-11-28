@@ -11714,7 +11714,7 @@ pub(crate) mod tests {
     /// the page under the dialog is dimmed. Drawn, in both themes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dialog_over_a_cube_page_leaves_the_test_network_tag_undimmed() {
-        use coincube_ui::theme::tenshu::separation::delta_e;
+        use coincube_ui::theme::design::separation::delta_e;
         let root = tempfile::tempdir().unwrap();
         let (mut app, _) = {
             let _guard = crate::app::session::test_guard();

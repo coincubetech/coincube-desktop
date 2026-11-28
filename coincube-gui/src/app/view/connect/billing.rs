@@ -14,11 +14,11 @@
 
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
-    component::tenshu::{self, text as tenshu_text, FieldSize},
+    component::design::{self, text as design_text, FieldSize},
     icon::*,
     theme::{
         self,
-        tenshu::{button::ActionKind, size as tenshu_size, Tone},
+        design::{button::ActionKind, size as design_size, Tone},
     },
     widget::{action::Action as FocusableAction, *},
 };
@@ -159,7 +159,7 @@ pub(super) fn billing_notice<'a, M: 'a>(
             .align_y(Alignment::Start)
             .push(
                 icon.size(18)
-                    .style(move |t| theme::tenshu::text::tone(t, tone)),
+                    .style(move |t| theme::design::text::tone(t, tone)),
             )
             .push(column),
     )
@@ -205,21 +205,21 @@ fn choice_row<'a>(
 ) -> Element<'a, Msg> {
     let mark = container(
         container(iced::widget::Space::new())
-            .width(Length::Fixed(tenshu_size::RADIO_DOT))
-            .height(Length::Fixed(tenshu_size::RADIO_DOT))
-            .style(move |t| theme::tenshu::control::radio_dot(t, selected, enabled)),
+            .width(Length::Fixed(design_size::RADIO_DOT))
+            .height(Length::Fixed(design_size::RADIO_DOT))
+            .style(move |t| theme::design::control::radio_dot(t, selected, enabled)),
     )
-    .width(Length::Fixed(tenshu_size::RADIO))
-    .height(Length::Fixed(tenshu_size::RADIO))
-    .center_x(Length::Fixed(tenshu_size::RADIO))
-    .center_y(Length::Fixed(tenshu_size::RADIO))
-    .style(move |t| theme::tenshu::control::radio_ring(t, selected, enabled));
+    .width(Length::Fixed(design_size::RADIO))
+    .height(Length::Fixed(design_size::RADIO))
+    .center_x(Length::Fixed(design_size::RADIO))
+    .center_y(Length::Fixed(design_size::RADIO))
+    .style(move |t| theme::design::control::radio_ring(t, selected, enabled));
 
     let mut name_row = Row::new().spacing(8).align_y(Alignment::Center).push(
-        tenshu_text::body(name)
+        design_text::body(name)
             .font(coincube_ui::font::SEMIBOLD)
             .style(move |t: &theme::Theme| {
-                theme::tenshu::text::tone(t, if enabled { Tone::Neutral } else { Tone::Muted })
+                theme::design::text::tone(t, if enabled { Tone::Neutral } else { Tone::Muted })
             }),
     );
     if let Some((tag, current)) = tag {
@@ -246,7 +246,7 @@ fn choice_row<'a>(
                 .width(Length::Fixed(168.0))
                 .align_x(Alignment::End)
                 .push(
-                    tenshu_text::body(amount)
+                    design_text::body(amount)
                         .size(16)
                         .font(coincube_ui::font::SEMIBOLD),
                 )
@@ -254,10 +254,10 @@ fn choice_row<'a>(
         );
     }
     FocusableAction::new(id, content, Msg::FocusAction)
-        .style(theme::tenshu::control::radio_row)
+        .style(theme::design::control::radio_row)
         .width(Length::Fill)
         .padding([14.0, 0.0])
-        .focus_radius(theme::tenshu::radius::ROW)
+        .focus_radius(theme::design::radius::ROW)
         .on_press_maybe(on_press)
         .into()
 }
@@ -408,7 +408,7 @@ pub(super) fn access_row<'a>(plan: &'a ConnectPlan) -> Option<Element<'a, Msg>> 
     let mut title = Row::new()
         .spacing(8)
         .align_y(Alignment::Center)
-        .push(tenshu_text::label(label));
+        .push(design_text::label(label));
     if let Some(badge) = badge {
         title = title.push(row_tag(badge, false));
     }
@@ -420,9 +420,9 @@ pub(super) fn access_row<'a>(plan: &'a ConnectPlan) -> Option<Element<'a, Msg>> 
         localized_copy("Access"),
         Column::new().push(title).push(lead(detail)).into(),
         Some(
-            tenshu_text::body(localized_copy("No payment on file"))
+            design_text::body(localized_copy("No payment on file"))
                 .size(13)
-                .style(theme::tenshu::text::muted)
+                .style(theme::design::text::muted)
                 .into(),
         ),
     ))
@@ -528,7 +528,7 @@ fn current_plan_summary<'a>(state: &'a ConnectAccountPanel) -> Element<'a, Msg> 
             // The plan and its date sit on the row's true center (COIN-668,
             // COIN-669, master 7ba2a1d1e): equal Fill columns either side.
             let mut main = Column::new()
-                .push(tenshu_text::label(name))
+                .push(design_text::label(name))
                 .align_x(Alignment::Center);
             if let Some(line) = line {
                 main = main.push(lead(line));
@@ -590,7 +590,7 @@ fn payment_row<'a>(state: &'a ConnectAccountPanel) -> Option<Element<'a, Msg>> {
     let title = Row::new()
         .spacing(8)
         .align_y(Alignment::Center)
-        .push(tenshu_text::label(label))
+        .push(design_text::label(label))
         .push(row_tag("Stripe", false));
     let mut main = Column::new().push(title);
     if let Some(line) = card_line(state) {
@@ -790,12 +790,12 @@ fn feature_value_line<'a>(value: &FeatureValue) -> Element<'a, Msg> {
     }
 }
 
-/// The promo / referral code field (Tenshu text field + Redeem). Forwards
+/// The promo / referral code field (design-system text field + Redeem). Forwards
 /// the code to `POST /connect/campaigns/redeem` and shows the server's reply.
 fn campaign_redeem_field<'a>(state: &'a ConnectAccountPanel) -> Element<'a, Msg> {
     let rs = &state.campaign_redeem;
     let valid = !rs.code.trim().is_empty();
-    let mut input = tenshu::text_field(
+    let mut input = design::text_field(
         "tenshu.connect.billing.promo-code",
         localized_copy("Promo or referral code"),
         &rs.code,
@@ -837,9 +837,9 @@ fn campaign_redeem_field<'a>(state: &'a ConnectAccountPanel) -> Element<'a, Msg>
             Err(e) => (coincube_ui::locale::notice(e.clone()), Tone::Bad),
         };
         col = col.push(
-            tenshu_text::body(msg)
+            design_text::body(msg)
                 .size(13)
-                .style(move |t| theme::tenshu::text::tone(t, tone)),
+                .style(move |t| theme::design::text::tone(t, tone)),
         );
     }
     col.into()
@@ -893,12 +893,12 @@ pub(super) fn history_row_parts(
 
 pub(super) fn history_row<'a>(entry: &BillingHistoryEntry) -> Element<'a, Msg> {
     let (date, item, amount, status, tone) = history_row_parts(entry);
-    let mut main = Column::new().push(tenshu_text::label(item));
+    let mut main = Column::new().push(design_text::label(item));
     if let Some(detail) = history_detail(entry) {
         main = main.push(
-            tenshu_text::mono(detail)
+            design_text::mono(detail)
                 .size(12)
-                .style(theme::tenshu::text::muted),
+                .style(theme::design::text::muted),
         );
     }
     Row::new()
@@ -906,7 +906,7 @@ pub(super) fn history_row<'a>(entry: &BillingHistoryEntry) -> Element<'a, Msg> {
         .align_y(Alignment::Center)
         .push(lead(date).width(Length::Fixed(120.0)))
         .push(main.width(Length::Fill))
-        .push(tenshu_text::body(amount).size(13))
+        .push(design_text::body(amount).size(13))
         .push(
             container(status_line(status_icon(tone), status, tone))
                 .width(Length::Fixed(132.0))
@@ -1307,12 +1307,12 @@ fn comparison_table<'a>(state: &'a ConnectAccountPanel, selected: &PlanTier) -> 
         .push(footnote(localized_copy("Feature")).width(Length::Fill));
     for (i, tier) in TIERS.iter().enumerate() {
         let picked = sel == Some(i);
-        let label = tenshu_text::caption(tier.to_string());
+        let label = design_text::caption(tier.to_string());
         header = header.push(
             container(if picked {
                 label
                     .font(coincube_ui::font::SEMIBOLD)
-                    .style(theme::tenshu::text::ink)
+                    .style(theme::design::text::ink)
             } else {
                 label
             })
@@ -1325,12 +1325,12 @@ fn comparison_table<'a>(state: &'a ConnectAccountPanel, selected: &PlanTier) -> 
     for (name, cells) in comparison_rows(state) {
         let mut row = Row::new()
             .align_y(Alignment::Center)
-            .push(tenshu_text::label(name).width(Length::Fill));
+            .push(design_text::label(name).width(Length::Fill));
         for (i, value) in cells.iter().enumerate() {
             let content: Element<'a, Msg> = match value {
                 FeatureValue::Included => check_circle_icon()
                     .size(16)
-                    .style(|t| theme::tenshu::text::tone(t, Tone::Good))
+                    .style(|t| theme::design::text::tone(t, Tone::Good))
                     .into(),
                 FeatureValue::Value(text) | FeatureValue::Muted(text) => {
                     footnote(text.clone()).into()
@@ -1349,20 +1349,20 @@ fn back_link<'a>(label: &'a str, on_press: Msg) -> Element<'a, Msg> {
         Row::new()
             .spacing(6)
             .align_y(Alignment::Center)
-            .push(previous_icon().size(14).style(theme::tenshu::text::muted))
+            .push(previous_icon().size(14).style(theme::design::text::muted))
             .push(
-                tenshu_text::body(label)
+                design_text::body(label)
                     .size(13)
-                    .style(theme::tenshu::text::muted),
+                    .style(theme::design::text::muted),
             ),
     )
     .padding([6, 0])
     .style(|t, s| {
-        theme::tenshu::button::action(
+        theme::design::button::action(
             t,
             s,
             ActionKind::Quiet,
-            theme::tenshu::button::ActionShape::Compact,
+            theme::design::button::ActionShape::Compact,
         )
     })
     .on_press(on_press)
@@ -1804,14 +1804,14 @@ fn card_phase_ux<'a>(
         summary_row(
             localized_copy("Amount"),
             Column::new()
-                .push(tenshu_text::label(amount_main))
+                .push(design_text::label(amount_main))
                 .push(lead(amount_sub))
                 .into(),
             None,
         ),
         summary_row(
             localized_copy("Covers"),
-            tenshu_text::label(covers).into(),
+            design_text::label(covers).into(),
             None,
         ),
         summary_row(
@@ -2075,7 +2075,7 @@ fn wrapped_copy_field<'a>(label: String, value: &'a str, hint: String) -> Elemen
     Column::new()
         .spacing(6)
         .push(
-            tenshu_text::body(label)
+            design_text::body(label)
                 .size(13)
                 .font(coincube_ui::font::SEMIBOLD),
         )
@@ -2085,7 +2085,7 @@ fn wrapped_copy_field<'a>(label: String, value: &'a str, hint: String) -> Elemen
                 .align_y(Alignment::Start)
                 .push(
                     container(
-                        tenshu_text::mono(value)
+                        design_text::mono(value)
                             .size(13)
                             .wrapping(iced::widget::text::Wrapping::Glyph),
                     )
@@ -2134,14 +2134,14 @@ fn pay_block<'a>(checkout: &'a CheckoutState) -> Element<'a, Msg> {
     );
     if partial.is_none() {
         head = head.push(
-            tenshu::segmented(
+            design::segmented(
                 [
-                    tenshu::segment(
+                    design::segment(
                         "tenshu.connect.billing.network.lightning",
                         PaymentNetwork::Lightning,
                         localized_copy("Lightning"),
                     ),
-                    tenshu::segment(
+                    design::segment(
                         "tenshu.connect.billing.network.onchain",
                         PaymentNetwork::OnChain,
                         localized_copy("On-chain"),
@@ -2150,7 +2150,7 @@ fn pay_block<'a>(checkout: &'a CheckoutState) -> Element<'a, Msg> {
                 Some(checkout.network),
                 Msg::FocusAction,
             )
-            .size(tenshu::SegmentSize::Compact)
+            .size(design::SegmentSize::Compact)
             .plain()
             .on_select(Msg::SelectPaymentNetwork),
         );
@@ -2263,7 +2263,7 @@ fn checkout_phase_ux<'a>(
         ),
         None => "In sats at today’s rate, fixed for this invoice".to_string(),
     };
-    let mut plan_main = Column::new().push(tenshu_text::label(facts.plan.clone()));
+    let mut plan_main = Column::new().push(design_text::label(facts.plan.clone()));
     if let Some(replaces) = facts.replaces.clone() {
         plan_main = plan_main.push(lead(replaces));
     }
@@ -2283,7 +2283,7 @@ fn checkout_phase_ux<'a>(
         ),
         None => facts.covers.clone().unwrap_or_else(|| "—".to_string()),
     };
-    let mut covers = Column::new().push(tenshu_text::label(covers_text));
+    let mut covers = Column::new().push(design_text::label(covers_text));
     if let Some(date) = starts.clone().or(facts.starts.clone()) {
         covers = covers.push(lead(format!("Starts {date}")));
     }
@@ -2303,9 +2303,9 @@ fn checkout_phase_ux<'a>(
             .push(status_line(status_icon(tone), status_text, tone));
     if let Some(id) = &invoice_id {
         status_main = status_main.push(
-            tenshu_text::mono(format!("Invoice {id}"))
+            design_text::mono(format!("Invoice {id}"))
                 .size(12)
-                .style(theme::tenshu::text::muted),
+                .style(theme::design::text::muted),
         );
     }
     let list = ruled_list([
@@ -2313,7 +2313,7 @@ fn checkout_phase_ux<'a>(
         summary_row(
             localized_copy("Amount"),
             Column::new()
-                .push(tenshu_text::label(amount_main))
+                .push(design_text::label(amount_main))
                 .push(lead(amount_sub))
                 .into(),
             None,
@@ -2583,7 +2583,7 @@ fn management_feature_section<'a>(
             Row::new()
                 .spacing(16)
                 .align_y(Alignment::Center)
-                .push(tenshu_text::label(name).width(Length::Fill))
+                .push(design_text::label(name).width(Length::Fill))
                 .push(feature_value_line(&value))
                 .into()
         })));
@@ -2814,14 +2814,14 @@ fn priced_plan_selection<'a>(
             .spacing(12)
             .align_y(Alignment::Center)
             .push(
-                tenshu::segmented(
+                design::segmented(
                     [
-                        tenshu::segment(
+                        design::segment(
                             "tenshu.connect.billing.cycle.monthly",
                             BillingCycle::Monthly,
                             localized_copy("Monthly"),
                         ),
-                        tenshu::segment(
+                        design::segment(
                             "tenshu.connect.billing.cycle.annual",
                             BillingCycle::Annual,
                             localized_copy("Annual"),
@@ -2830,7 +2830,7 @@ fn priced_plan_selection<'a>(
                     Some(cycle),
                     Msg::FocusAction,
                 )
-                .size(tenshu::SegmentSize::Compact)
+                .size(design::SegmentSize::Compact)
                 .plain()
                 .on_select(Msg::BillingCycleSelected),
             )
@@ -2924,11 +2924,11 @@ fn review_summary_list<'a>(
     to_free: bool,
     paying_card: bool,
 ) -> Element<'a, Msg> {
-    let mut plan_main = Column::new().push(tenshu_text::label(facts.plan.clone()));
+    let mut plan_main = Column::new().push(design_text::label(facts.plan.clone()));
     if let Some(replaces) = facts.replaces.clone() {
         plan_main = plan_main.push(lead(replaces));
     }
-    let mut amount_main = Column::new().push(tenshu_text::label(
+    let mut amount_main = Column::new().push(design_text::label(
         facts
             .amount
             .clone()
@@ -2956,7 +2956,7 @@ fn review_summary_list<'a>(
     } else {
         facts.covers.clone().unwrap_or_else(|| "—".to_string())
     };
-    let mut covers_main = Column::new().push(tenshu_text::label(covers_text));
+    let mut covers_main = Column::new().push(design_text::label(covers_text));
     let starts_line = if paying_card {
         card_start(checkout)
     } else {
@@ -3024,14 +3024,14 @@ fn review_payment_choices<'a>(
                 .align_y(Alignment::Center)
                 .push(group_title(localized_copy("Billing period")).width(Length::Fill))
                 .push(
-                    tenshu::segmented(
+                    design::segmented(
                         [
-                            tenshu::segment(
+                            design::segment(
                                 "tenshu.connect.billing.review.monthly",
                                 BillingCycle::Monthly,
                                 localized_copy("Monthly"),
                             ),
-                            tenshu::segment(
+                            design::segment(
                                 "tenshu.connect.billing.review.annual",
                                 BillingCycle::Annual,
                                 localized_copy("Annual"),
@@ -3040,7 +3040,7 @@ fn review_payment_choices<'a>(
                         Some(checkout.cycle),
                         Msg::FocusAction,
                     )
-                    .size(tenshu::SegmentSize::Compact)
+                    .size(design::SegmentSize::Compact)
                     .plain()
                     .on_select(Msg::SetReviewCycle),
                 ),
@@ -3373,7 +3373,7 @@ fn card_change_review<'a>(
 fn card_change_amount_row<'a>(label: String, amount: String, strong: bool) -> Element<'a, Msg> {
     let text = |t: String| {
         if strong {
-            tenshu_text::label(t)
+            design_text::label(t)
         } else {
             lead(t)
         }
@@ -3410,7 +3410,7 @@ fn card_change_review_footer<'a>(
                     Row::new()
                         .spacing(8)
                         .align_y(Alignment::Center)
-                        .push(tenshu_text::label(card_label.to_owned()))
+                        .push(design_text::label(card_label.to_owned()))
                         .push(row_tag("Stripe", false)),
                 )
                 .push(lead(if p.is_upgrade() {
@@ -3614,7 +3614,7 @@ fn support_bitcoin_checkout<'a>(
             Column::new()
                 .spacing(12)
                 .push(
-                    tenshu::copy_field(
+                    design::copy_field(
                         "tenshu.connect.billing.copy.invoice-id",
                         localized_copy("Invoice ID"),
                         invoice_id,
@@ -3634,7 +3634,7 @@ fn card_checkout_plan_summary<'a>(
     cycle: &str,
     current: &PlanTier,
 ) -> Column<'a, Msg> {
-    let mut plan_main = Column::new().push(tenshu_text::label(format!("{tier} · {cycle}")));
+    let mut plan_main = Column::new().push(design_text::label(format!("{tier} · {cycle}")));
     if *current != PlanTier::Free {
         if let Some(p) = checkout.plan.as_ref() {
             let paid_by = if p.is_card() { ", paid by card" } else { "" };

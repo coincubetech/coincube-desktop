@@ -3,9 +3,9 @@
 
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
-    component::tenshu::text as tenshu_text,
+    component::design::text as design_text,
     icon::*,
-    theme::tenshu::{button::ActionKind, Tone},
+    theme::design::{button::ActionKind, Tone},
     widget::*,
 };
 use iced::{Alignment, Length};
@@ -88,9 +88,9 @@ pub(super) fn section<'a>(
 pub(super) fn person_lines<'a, M: 'a>(display_name: Option<&str>, email: &'a str) -> Column<'a, M> {
     match crate::services::coincube::display_name::shown(display_name) {
         Some(name) => Column::new()
-            .push(tenshu_text::label(name))
+            .push(design_text::label(name))
             .push(lead(email))
             .spacing(2),
-        None => Column::new().push(tenshu_text::label(email)),
+        None => Column::new().push(design_text::label(email)),
     }
 }

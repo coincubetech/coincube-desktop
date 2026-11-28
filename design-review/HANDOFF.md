@@ -325,7 +325,7 @@ Send and Receive keep their 680px form and 240px step column, with no centering
 of their own.
 In the artboards the rule is the "page shell" block at the end of each
 `<helmet><style>`: `--gutter` and `--page-max` on `.tenshu`, applied to `.main .pg`
-(Activity: `.phd`, `.filters`, `.lst`). In the app this is `coincube_ui::component::tenshu::page`, wrapped by the
+(Activity: `.phd`, `.filters`, `.lst`). In the app this is `coincube_ui::component::design::page`, wrapped by the
 Cube shell (`coincube-gui/src/app/view/mod.rs`: `dashboard`, and
 `dashboard_activity`, which applies the same column in `view::activity`). Do not
 give a screen its own side padding, page `max_width` or centering; an inner

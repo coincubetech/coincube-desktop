@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coincube_core::miniscript::bitcoin::{Amount, OutPoint};
-use coincube_ui::component::tenshu::PageHead;
+use coincube_ui::component::design::PageHead;
 use coincube_ui::widget::Element;
 use coincubed::commands::CoinStatus;
 use iced::Task;
@@ -658,7 +658,7 @@ fn head_actions<'a>(
     cube_id: &str,
     tools: Option<Menu>,
 ) -> Vec<(&'static str, Element<'a, view::Message>)> {
-    use coincube_ui::component::tenshu::{ActionButton, ActionKind};
+    use coincube_ui::component::design::{ActionButton, ActionKind};
     let action = |label: &'static str, control: &str, route: Menu| {
         let button: Element<'a, view::Message> = ActionButton::new(
             view::shared::landing::landing_control_id(cube_id, "Vault", control),

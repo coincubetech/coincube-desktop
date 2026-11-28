@@ -1,4 +1,4 @@
-//! Tenshu v113 design tokens for the namespaced components.
+//! Design-system tokens (canvas v113) for the namespaced components.
 //!
 //! Colours come from the shell palette (`theme.colors.shell`), the single table
 //! of approved v113 colours. This module adds the geometry, type sizes and the
@@ -36,6 +36,11 @@ pub mod radius {
     pub const PILL: f32 = 10.0;
     /// The labelled pill toggle (`.tog`), which keeps its rounded track.
     pub const TOGGLE: f32 = 16.0;
+    /// Send's and Receive's route tiles and the dropdown menus that open from
+    /// a tile (`.ntile`, `.nmenu`). Other menus and popovers keep [`MENU`].
+    pub const DROPDOWN: f32 = 12.0;
+    /// Rows inside a dropdown menu (`.nrow`).
+    pub const DROPDOWN_ROW: f32 = 8.0;
 }
 
 /// Control and row dimensions.
@@ -121,6 +126,12 @@ pub const ON_ACCENT: Color = iced::color!(0x1a1208);
 pub const ACCENT_HOVER: Color = iced::color!(0xff9a3f);
 /// Opacity of a disabled control (`.btn:disabled`).
 pub const DISABLED_ALPHA: f32 = 0.45;
+
+/// The fill of a selected menu row (`.nrow.sel`): ink at 7%. Neutral rather
+/// than the accent-tinted `shell.selected`, so a menu never reads as orange.
+pub fn selected_row_fill(theme: &Theme) -> Color {
+    faded(theme.colors.shell.ink, 0.07)
+}
 
 /// Semantic colour of a status, chip or badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +233,18 @@ mod tests {
         assert_eq!(out.a, 1.0);
         assert_eq!(mix(base, ON_ACCENT, 0.0), base);
         assert_eq!(faded(ON_ACCENT, DISABLED_ALPHA).a, DISABLED_ALPHA);
+    }
+
+    /// `.nrow.sel`: ink at 7% in both themes, with no accent tint.
+    #[test]
+    fn the_selected_row_fill_is_ink_at_seven_percent() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ink = theme.colors.shell.ink;
+            let fill = selected_row_fill(&theme);
+            assert_eq!((fill.r, fill.g, fill.b), (ink.r, ink.g, ink.b));
+            assert!((fill.a - 0.07).abs() < 1e-6);
+            assert_ne!(fill, theme.colors.shell.selected);
+        }
     }
 
     #[test]

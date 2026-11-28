@@ -23,7 +23,7 @@ pub mod lightning_address;
 
 use coincube_ui::{
     color,
-    component::tenshu::{text_field, toggle, FieldSize},
+    component::design::{text_field, toggle, FieldSize},
     widget::{Column, Container, Element, Row},
 };
 use iced::widget::Space;
@@ -292,7 +292,7 @@ fn stable_balance_group<'a>(
     let mut column = Column::new().width(Length::Fill);
     if let Some((failures, reason)) = paused {
         column = column.push(page::note(
-            coincube_ui::component::tenshu::Tone::Warn,
+            coincube_ui::component::design::Tone::Warn,
             page::muted(localized_format!(
                 "Auto-convert paused after {} failed conversions: {}. Turn it on again to retry.", "Auto-convertido se detuvo después de las conversiones fallidas de {}: {}. Enciende de nuevo para volver a entrar.",
                 failures, reason
@@ -302,7 +302,7 @@ fn stable_balance_group<'a>(
     }
     if held && active == Some(true) {
         column = column.push(page::note(
-            coincube_ui::component::tenshu::Tone::Muted,
+            coincube_ui::component::design::Tone::Muted,
             page::muted(localized_copy(
                 "Auto-convert is waiting while a swap out of USDB settles. Bitcoin received \
                  meanwhile stays bitcoin.",
@@ -322,7 +322,7 @@ fn stable_balance_group<'a>(
 /// The conversion settings: the slippage cap every conversion uses, shown
 /// read-only (master §3 decision 6), and the way to the Swap screen.
 fn conversion_group<'a>(swap_available: bool) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::{ActionButton, ActionKind};
+    use coincube_ui::component::design::{ActionButton, ActionKind};
     let cap = crate::app::view::spark::swap::price_change(
         coincube_spark_protocol::CONVERSION_MAX_SLIPPAGE_BPS,
     );
@@ -358,7 +358,7 @@ fn conversion_group<'a>(swap_available: bool) -> Element<'a, Message> {
 
 /// "Turn off auto-convert?", over the page.
 pub fn turn_off_dialog<'a>() -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::{ActionButton, ActionKind};
+    use coincube_ui::component::design::{ActionButton, ActionKind};
     use coincube_ui::component::text::{h4_bold, p1_regular};
     Container::new(
         Column::new()

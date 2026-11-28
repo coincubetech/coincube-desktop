@@ -1592,7 +1592,7 @@ pub enum ConnectAccountMessage {
     DeleteAccount(DeleteAccountMessage),
     YourName(YourNameMessage),
     // --- Plan & Billing ---
-    /// Focus a Tenshu control (segmented choice, plan row, Copy button)
+    /// Focus a design-system control (segmented choice, plan row, Copy button)
     /// after pointer activation, as `Action` requires.
     FocusAction(iced::advanced::widget::Id),
     FeaturesLoaded(Option<crate::services::coincube::FeaturesResponse>, u64),

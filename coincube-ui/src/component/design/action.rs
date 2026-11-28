@@ -1,4 +1,4 @@
-//! Tenshu actions built on [`crate::widget::action::Action`].
+//! Design-system actions built on [`crate::widget::action::Action`].
 //!
 //! Every action keeps Action's keyboard contract: a stable semantic `Id`, one
 //! activation per Enter/Space press, the 2px focus ring and the owner's
@@ -12,11 +12,11 @@ use iced::advanced::text::Shaping;
 use iced::advanced::widget::Id;
 use iced::{alignment, Alignment, Length, Padding};
 
-use crate::component::tenshu::balance::AmountVisibility;
+use crate::component::design::balance::AmountVisibility;
 use crate::font;
 use crate::icon;
-use crate::theme::tenshu::button::{self as style, ActionKind, ActionShape};
-use crate::theme::tenshu::{size, type_size};
+use crate::theme::design::button::{self as style, ActionKind, ActionShape};
+use crate::theme::design::{size, type_size};
 use crate::widget::action::Action;
 use crate::widget::{Container, Element, Row, Text};
 

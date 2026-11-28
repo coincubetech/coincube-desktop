@@ -7,7 +7,7 @@
 use coincube_ui::locale::copy as localized_copy;
 use iced::Length;
 
-use coincube_ui::component::tenshu::Tone;
+use coincube_ui::component::design::Tone;
 use coincube_ui::widget::{Column, Element, Row};
 
 use crate::app::cache::Cache;

@@ -5,7 +5,7 @@
 
 use coincube_ui::{
     component::{
-        tenshu::BalanceTier,
+        design::BalanceTier,
         text::{text, Text as _, P1_SIZE, P2_SIZE},
     },
     font::{MEDIUM, SEMIBOLD},
@@ -172,7 +172,7 @@ impl AmountCell {
 }
 
 /// Where an amount cell sits. `Total` is a page's main amount (46px, the
-/// Tenshu [`BalanceTier::Hero`]), `Card` an amount on a wallet card (26px,
+/// design-system [`BalanceTier::Hero`]), `Card` an amount on a wallet card (26px,
 /// [`BalanceTier::Card`]), `Row` an amount in a list row.
 #[derive(Clone, Copy)]
 pub enum AmountTier {
@@ -186,7 +186,7 @@ pub fn amount_cell<'a, M: 'a>(cell: AmountCell, tier: AmountTier) -> Element<'a,
         // A status word in the amount's place reads as a heading, not a
         // figure: 20px semibold muted rather than 46 or 26.
         AmountTier::Total | AmountTier::Card if cell.status => {
-            coincube_ui::component::tenshu::heading(cell.primary).style(theme::tenshu::text::muted)
+            coincube_ui::component::design::heading(cell.primary).style(theme::design::text::muted)
         }
         AmountTier::Total | AmountTier::Card => {
             let tier = if matches!(tier, AmountTier::Total) {
@@ -200,7 +200,7 @@ pub fn amount_cell<'a, M: 'a>(cell: AmountCell, tier: AmountTier) -> Element<'a,
                     tier.figure_line_height(),
                 ))
                 .font(SEMIBOLD)
-                .style(theme::tenshu::text::ink)
+                .style(theme::design::text::ink)
         }
         AmountTier::Row => text(cell.primary).size(P1_SIZE).bold(),
     };
@@ -231,9 +231,9 @@ pub fn amount_cell<'a, M: 'a>(cell: AmountCell, tier: AmountTier) -> Element<'a,
 /// var(--muted) }`): "Total balance" on Overview, Spark and Vault. A label,
 /// not a section title; "Wallets" is the section title.
 pub fn balance_label<'a>(content: impl iced::widget::text::IntoFragment<'a>) -> Text<'a> {
-    coincube_ui::component::tenshu::body(content)
+    coincube_ui::component::design::body(content)
         .size(BALANCE_LABEL_SIZE)
-        .style(theme::tenshu::text::muted)
+        .style(theme::design::text::muted)
 }
 
 /// `.kbal { font-size: 13px }`.
@@ -247,7 +247,7 @@ pub fn section_heading<'a, M: 'a>(
         .spacing(12)
         .align_y(Alignment::Center)
         .width(Length::Fill)
-        .push(coincube_ui::component::tenshu::text::heading(title))
+        .push(coincube_ui::component::design::text::heading(title))
         .push(iced::widget::Space::new().width(Length::Fill))
         .push_maybe(action)
 }
@@ -350,7 +350,7 @@ pub(crate) mod capture {
         /// so the Cube is found by its container's id.
         /// Turning and still alike: [`Self::still_cubes`] tells them apart.
         pub fn turning_cubes(&self) -> Vec<Rectangle> {
-            use coincube_ui::component::tenshu::turning_cube;
+            use coincube_ui::component::design::turning_cube;
             let (turning, still) = (turning_cube::id(), turning_cube::still_id());
             self.containers
                 .iter()
@@ -361,7 +361,7 @@ pub(crate) mod capture {
         /// The Cubes held still on the logo pose (reduced motion, or a
         /// screen that is not loading).
         pub fn still_cubes(&self) -> Vec<Rectangle> {
-            self.containers_with(coincube_ui::component::tenshu::turning_cube::still_id())
+            self.containers_with(coincube_ui::component::design::turning_cube::still_id())
         }
 
         /// Where each container carrying `id` was laid out.
@@ -1064,12 +1064,12 @@ mod card_style_tests {
                 Some(iced::Background::Color(theme.colors.shell.panel)),
                 "{name}"
             );
-            let separation = coincube_ui::theme::tenshu::separation::delta_e(
+            let separation = coincube_ui::theme::design::separation::delta_e(
                 theme.colors.shell.panel,
                 theme.colors.shell.background,
             );
             assert!(
-                separation >= coincube_ui::theme::tenshu::separation::JUST_NOTICEABLE_DELTA_E,
+                separation >= coincube_ui::theme::design::separation::JUST_NOTICEABLE_DELTA_E,
                 "{}: card on page is only {} apart",
                 name,
                 separation
@@ -1081,7 +1081,7 @@ mod card_style_tests {
     /// "Back to …") are outlined with no fill at rest, per the button rule.
     #[test]
     fn page_head_secondaries_have_no_fill_at_rest() {
-        use coincube_ui::theme::tenshu::button::{action, ActionKind, ActionShape};
+        use coincube_ui::theme::design::button::{action, ActionKind, ActionShape};
         for theme in [theme::Theme::dark(), theme::Theme::light()] {
             for shape in [ActionShape::Compact, ActionShape::Chip] {
                 let rest = action(&theme, button::Status::Active, ActionKind::Secondary, shape);

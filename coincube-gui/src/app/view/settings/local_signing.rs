@@ -10,7 +10,7 @@ use iced::widget::{
 use iced::{Alignment, Length};
 use std::borrow::Cow;
 
-use coincube_ui::component::tenshu::{self, radio_list, segment, FieldSize, Tone};
+use coincube_ui::component::design::{self, radio_list, segment, FieldSize, Tone};
 use coincube_ui::component::text::*;
 use coincube_ui::widget::Element;
 
@@ -260,7 +260,7 @@ fn pairing_code_block<'a>(
     let code = crate::phone_signer::pairing::pairing_code(&offer.cert_fp)?;
     let mut block = Column::new()
         .spacing(4)
-        .push(tenshu::label(localized_copy("This computer's pairing code")))
+        .push(design::label(localized_copy("This computer's pairing code")))
         .push(
             iced::widget::text(code.short)
                 .size(26)
@@ -326,7 +326,7 @@ fn waiting_body<'a>(
     let mut info = Column::new()
         .spacing(4)
         .width(Length::Fill)
-        .push(tenshu::label(localized_format!("Scan with COINCUBE Mobile on phone {}", "Escanea con COINCUBE Mobile en el teléfono {}", phone.cert_fp8)))
+        .push(design::label(localized_format!("Scan with COINCUBE Mobile on phone {}", "Escanea con COINCUBE Mobile en el teléfono {}", phone.cert_fp8)))
         .push(page::muted(if remaining > 0 {
             localized_format!(
                 "Phone at {}. The phone and COINCUBE Desktop verify pairing automatically; no private key leaves this computer.", "Teléfono en {}. El teléfono y COINCUBE Desktop verifican emparejar automáticamente; ninguna llave privada deja este ordenador.",
@@ -597,7 +597,7 @@ fn paired_phones_group<'a>(state: &'a LocalSigningState) -> Element<'a, Message>
                 p.name.as_str()
             })
             .accessory(page::status(kind, word))
-            .line(tenshu::mono(fp8.clone()))
+            .line(design::mono(fp8.clone()))
             .description(detail)
             .control(page::button(
                 iced::advanced::widget::Id::from(format!("tenshu.settings.pair.{}.unpair", fp8)),
@@ -607,7 +607,7 @@ fn paired_phones_group<'a>(state: &'a LocalSigningState) -> Element<'a, Message>
             .into(),
         );
         let field = |id: String, label: &'static str, value: &'a str| {
-            tenshu::text_field(
+            design::text_field(
                 iced::advanced::widget::Id::from(id),
                 label,
                 value,

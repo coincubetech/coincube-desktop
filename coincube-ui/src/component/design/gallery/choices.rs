@@ -1,9 +1,9 @@
-//! Behaviour tests and captures for the second set of Tenshu controls: scope
+//! Behaviour tests and captures for the second set of design-system controls: scope
 //! chips, section tabs, the section list, radio rows, disclosure, the copy
 //! field, the select and its menu, and the field details found against the
 //! live artifact (two-sided hint line, notice, hidden label).
 //!
-//! Set `TENSHU_GALLERY_DIR` to write `tenshu-choices-*` (Settings, App
+//! Set `DESIGN_GALLERY_DIR` to write `tenshu-choices-*` (Settings, App
 //! preferences, Activity and Receive compositions) and
 //! `tenshu-select-open-*` (the select menu over the Activity filters). All
 //! data is synthetic.
@@ -17,9 +17,9 @@ use iced::keyboard::key;
 use iced::{alignment, mouse, Event, Length, Point, Rectangle, Size, Vector};
 
 use super::{near, sample, save, shell, themes, Mounted, Msg, WINDOWS};
-use crate::component::tenshu::*;
+use crate::component::design::*;
 use crate::icon;
-use crate::theme::tenshu::space;
+use crate::theme::design::space;
 use crate::theme::Theme;
 use crate::widget::{Column, Container, Element, Row};
 
@@ -1189,7 +1189,7 @@ fn gallery_renders_choices_in_both_themes_and_window_sizes() {
             .width(Length::Fill)
             .height(Length::Fill)
             .align_y(alignment::Vertical::Top)
-            .style(crate::theme::tenshu::surface::page),
+            .style(crate::theme::design::surface::page),
             Size::new(520.0, 320.0),
         );
         filters.focus("filter-wallet");

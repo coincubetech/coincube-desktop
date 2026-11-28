@@ -1,4 +1,4 @@
-//! Tenshu v113 components for the redesigned presenters.
+//! Design-system components (canvas v113) for the redesigned presenters.
 //!
 //! These are presentation contracts. Callers supply typed values, stable IDs,
 //! the owner's focus intent and existing intents; the components hold no
@@ -63,5 +63,5 @@ pub use toggle::{toggle, Toggle, ToggleForm};
 pub use top_bar::{top_bar, TopBar};
 pub use worldview_hero::{worldview_hero, HeroLayout};
 
-pub use crate::theme::tenshu::button::ActionKind;
-pub use crate::theme::tenshu::Tone;
+pub use crate::theme::design::button::ActionKind;
+pub use crate::theme::design::Tone;
