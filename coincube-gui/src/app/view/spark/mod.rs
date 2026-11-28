@@ -31,8 +31,6 @@ pub(crate) const ROUTE_TILE_LOGO: f32 = 32.0;
 pub(crate) const ROUTE_TILE_HEIGHT: f32 = 64.0;
 /// The tile's top and bottom padding.
 const ROUTE_TILE_PAD_Y: f32 = 8.0;
-/// The route tiles' corner (`.ntile { border-radius: 12px }`).
-pub(crate) const PAGE_TILE_RADIUS: f32 = 12.0;
 
 /// The inside of a Send or Receive route tile (P-Receive, P-Send `.ntile`):
 /// the asset logo at [`ROUTE_TILE_LOGO`] (its network badge composited in the

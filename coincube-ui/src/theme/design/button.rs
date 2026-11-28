@@ -159,17 +159,23 @@ pub enum OutlineState {
     /// A filter chip that is on (`.tg[aria-pressed="true"]`): the selected
     /// fill under the same ink outline.
     On,
+    /// The picked choice among a menu's chips (Receive's network chips,
+    /// `.nch`): filled ink with page-colour text, so a menu never reads as
+    /// orange. The pointer does not change it.
+    Picked,
 }
 
 /// Content dropdowns, filter chips and small icon or text buttons
 /// (`.mx-chip`, `.netchip`, `.flip`, `.nmax`, `.tg` in `cc-buttons v1`): a 1px
 /// ink outline, ink text and radius 8 with no fill at rest. Hover and an open
-/// menu add the light fill, a chip that is on takes the selected fill, and
-/// the outline stays ink throughout. Disabled fades to `DISABLED_ALPHA`.
+/// menu add the light fill, a chip that is on takes the selected fill, a
+/// picked menu chip is filled ink, and the outline stays ink throughout.
+/// Disabled fades to `DISABLED_ALPHA`.
 pub fn outline(theme: &Theme, status: Status, state: OutlineState) -> Style {
     let shell = &theme.colors.shell;
     let pointer = matches!(status, Status::Hovered | Status::Pressed);
     let fill = match (state, pointer) {
+        (OutlineState::Picked, _) => Some(shell.ink),
         (OutlineState::On, true) => Some(over(shell.selected, shell.hover)),
         (OutlineState::On, false) => Some(shell.selected),
         (OutlineState::Open, _) | (OutlineState::Rest, true) => Some(shell.hover),
@@ -182,9 +188,14 @@ pub fn outline(theme: &Theme, status: Status, state: OutlineState) -> Style {
             color
         }
     };
+    let text = if state == OutlineState::Picked {
+        shell.background
+    } else {
+        shell.ink
+    };
     Style {
         background: fill.map(|color| Background::Color(fade(color))),
-        text_color: fade(shell.ink),
+        text_color: fade(text),
         border: Border {
             color: fade(shell.ink),
             width: 1.0,
@@ -303,6 +314,12 @@ mod tests {
                 Some(shell.selected),
                 "{name}"
             );
+            for status in [Status::Active, Status::Hovered, Status::Pressed] {
+                let picked = outline(&theme, status, OutlineState::Picked);
+                assert_eq!(fill(&picked), Some(shell.ink), "{name} {status:?}");
+                assert_eq!(picked.text_color, shell.background, "{name} {status:?}");
+                assert_eq!(picked.border.color, shell.ink, "{name} {status:?}");
+            }
             let off = outline(&theme, Status::Disabled, OutlineState::Rest);
             assert_eq!(off.border.color.a, DISABLED_ALPHA, "{name}");
             assert_eq!(off.text_color.a, DISABLED_ALPHA, "{name}");

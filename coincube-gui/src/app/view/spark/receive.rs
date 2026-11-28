@@ -1171,7 +1171,6 @@ fn receiver_route_tile<'a>(
     receiver_open: bool,
     receive_usd: bool,
 ) -> Element<'a, Message> {
-    use super::PAGE_TILE_RADIUS;
     use crate::app::view::shared::picker::anchored_dropdown_min as anchored_dropdown;
     use crate::app::view::spark::send::{page_tile_button_style, page_tile_fixed_style};
     // The button draws the tile when it is a choice, as on Send, so hover and
@@ -1201,7 +1200,7 @@ fn receiver_route_tile<'a>(
             )
             .padding(0)
             .width(Length::Fill)
-            .focus_radius(PAGE_TILE_RADIUS)
+            .focus_radius(coincube_ui::theme::design::radius::DROPDOWN)
             .style(move |theme, status| page_tile_button_style(theme, status, receiver_open))
             .on_press(Message::SparkReceive(
                 SparkReceiveMessage::OpenReceiverPicker,
@@ -1221,7 +1220,6 @@ fn sender_route_tile<'a>(
     sender_open: bool,
     network: Network,
 ) -> Element<'a, Message> {
-    use super::PAGE_TILE_RADIUS;
     use crate::app::view::shared::picker::anchored_dropdown_min as anchored_dropdown;
     use crate::app::view::spark::send::page_tile_button_style;
     // THEY SEND reflects the current pick: a Bitcoin rail, or a cross-network
@@ -1260,7 +1258,7 @@ fn sender_route_tile<'a>(
         )
         .padding(0)
         .width(Length::Fill)
-        .focus_radius(PAGE_TILE_RADIUS)
+        .focus_radius(coincube_ui::theme::design::radius::DROPDOWN)
         .style(move |theme, status| page_tile_button_style(theme, status, sender_open))
         .on_press(Message::SparkReceive(SparkReceiveMessage::OpenSenderPicker)),
         sender_open.then(|| sender_picker_menu(method, cross, network)),
@@ -2076,11 +2074,11 @@ mod tests {
     #[test]
     fn selected_rows_are_neutral_with_an_ink_tick_never_orange() {
         use crate::app::state::spark::send::SparkSendTarget;
-        use crate::app::view::shared::picker::selected_row_fill;
         use crate::app::view::spark::send::{
             pay_from_picker_menu, send_target_picker_menu, PAY_FROM_BITCOIN_ID,
         };
         use coincube_spark_protocol::WalletAsset;
+        use coincube_ui::theme::design::selected_row_fill;
         use coincube_ui::theme::design::separation::delta_e;
         for (name, theme) in [
             ("dark", theme::Theme::dark()),

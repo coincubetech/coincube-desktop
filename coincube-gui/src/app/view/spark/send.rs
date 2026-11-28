@@ -2179,7 +2179,7 @@ fn page_tile_style(theme: &theme::Theme, hovered: bool, open: bool) -> (Backgrou
         iced::Border {
             color: if open { shell.ink } else { color::TRANSPARENT },
             width: if open { 1.0 } else { 0.0 },
-            radius: super::PAGE_TILE_RADIUS.into(),
+            radius: coincube_ui::theme::design::radius::DROPDOWN.into(),
         },
     )
 }
@@ -2288,7 +2288,7 @@ fn spark_send_cards<'a>(
                 .style(move |theme, status| page_tile_button_style(theme, status, pay_from_open))
                 .padding(0)
                 .width(Length::Fill)
-                .focus_radius(super::PAGE_TILE_RADIUS)
+                .focus_radius(coincube_ui::theme::design::radius::DROPDOWN)
                 .on_press(Message::SparkSend(SparkSendMessage::OpenPayFromPicker)),
             pay_from_open
                 .then(|| pay_from_picker_menu(pay_from, menus.usdb_unavailable, menus.balances)),
@@ -2321,7 +2321,7 @@ fn spark_send_cards<'a>(
         .style(move |theme, status| page_tile_button_style(theme, status, receive_open))
         .padding(0)
         .width(Length::Fill)
-        .focus_radius(super::PAGE_TILE_RADIUS)
+        .focus_radius(coincube_ui::theme::design::radius::DROPDOWN)
         .on_press(Message::SparkSend(SparkSendMessage::OpenReceivePicker)),
         receive_open.then(|| send_target_picker_menu(target, menus.network)),
         Message::SparkSend(SparkSendMessage::CloseReceivePicker),
