@@ -1873,39 +1873,49 @@ async fn region_dividers_are_the_quiet_rule_and_the_sidebar_has_no_inner_rules()
                 left_edge
             );
 
-            // No rule inside the sidebar: nothing but rail between the Cube
-            // switcher and Overview, or between the last row and Settings,
-            // down the rail's middle. Nothing is hovered or focused, so the
-            // rows themselves draw no fill there.
-            let switcher = bounds_of(&targets.bounds, CUBE_SWITCHER_ID);
-            let overview = bounds_of(&targets.bounds, "tenshu.shell.nav.Overview");
-            let settings = bounds_of(&targets.bounds, SETTINGS_ID);
-            let last_wallet = bounds_of(&targets.bounds, "tenshu.shell.nav.Vault");
-            let x = (sidebar.x + sidebar.width / 2.0) as u32;
-            for (gap, from, to) in [
-                (
-                    "under the Cube switcher",
-                    switcher.y + switcher.height,
-                    overview.y,
-                ),
-                (
-                    "above Settings",
-                    last_wallet.y + last_wallet.height,
-                    settings.y,
-                ),
-            ] {
-                assert!(from < to, "{}: no gap to check, {}", gap, case);
-                for y in from.ceil() as u32..to.floor() as u32 {
-                    assert!(
-                        is_rail(at(x, y)),
-                        "a rule {} at y={}, {}: {:?}",
-                        gap,
-                        y,
-                        case,
-                        at(x, y)
-                    );
-                }
-            }
+            assert_sidebar_has_no_inner_rules(&targets.bounds, sidebar, &at, &is_rail, &case);
+        }
+    }
+}
+
+fn assert_sidebar_has_no_inner_rules(
+    bounds: &[(Id, Rectangle)],
+    sidebar: Rectangle,
+    at: &impl Fn(u32, u32) -> [u8; 3],
+    is_rail: &impl Fn([u8; 3]) -> bool,
+    case: &str,
+) {
+    // No rule inside the sidebar: nothing but rail between the Cube
+    // switcher and Overview, or between the last row and Settings,
+    // down the rail's middle. Nothing is hovered or focused, so the
+    // rows themselves draw no fill there.
+    let switcher = bounds_of(bounds, CUBE_SWITCHER_ID);
+    let overview = bounds_of(bounds, "tenshu.shell.nav.Overview");
+    let settings = bounds_of(bounds, SETTINGS_ID);
+    let last_wallet = bounds_of(bounds, "tenshu.shell.nav.Vault");
+    let x = (sidebar.x + sidebar.width / 2.0) as u32;
+    for (gap, from, to) in [
+        (
+            "under the Cube switcher",
+            switcher.y + switcher.height,
+            overview.y,
+        ),
+        (
+            "above Settings",
+            last_wallet.y + last_wallet.height,
+            settings.y,
+        ),
+    ] {
+        assert!(from < to, "{}: no gap to check, {}", gap, case);
+        for y in from.ceil() as u32..to.floor() as u32 {
+            assert!(
+                is_rail(at(x, y)),
+                "a rule {} at y={}, {}: {:?}",
+                gap,
+                y,
+                case,
+                at(x, y)
+            );
         }
     }
 }

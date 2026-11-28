@@ -4123,37 +4123,51 @@ mod tests {
                     );
                     assert_eq!(receive.height, 40.0, "{wallet} {asset}");
                     assert_eq!(send.height, 40.0, "{wallet} {asset}");
-                    for (label, button) in [(receive_label, receive), (send_label, send)] {
-                        let text = shown
-                            .text
-                            .iter()
-                            .find(|(value, bounds)| {
-                                value == label && button.contains(bounds.center())
-                            })
-                            .unwrap_or_else(|| {
-                                panic!(
-                                    "{appearance} {wallet} {asset}: no {label} in {button:?}",
-                                    appearance = appearance,
-                                    wallet = wallet,
-                                    asset = asset,
-                                    label = label,
-                                    button = button
-                                )
-                            })
-                            .1;
-                        assert!(
-                            text.x >= button.x && text.x + text.width <= button.x + button.width,
-                            "{appearance} {wallet} {asset}: {label} {text:?} clipped by {button:?}",
-                            appearance = appearance,
-                            wallet = wallet,
-                            asset = asset,
-                            label = label,
-                            text = text,
-                            button = button
-                        );
-                    }
+                    assert_overview_pair_labels_fit(
+                        &shown,
+                        appearance,
+                        wallet,
+                        asset,
+                        [(receive_label, receive), (send_label, send)],
+                    );
                 }
             }
+        }
+    }
+
+    fn assert_overview_pair_labels_fit(
+        shown: &capture::Inspection,
+        appearance: &str,
+        wallet: &str,
+        asset: &str,
+        labels_and_buttons: [(&str, iced::Rectangle); 2],
+    ) {
+        for (label, button) in labels_and_buttons {
+            let text = shown
+                .text
+                .iter()
+                .find(|(value, bounds)| value == label && button.contains(bounds.center()))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{appearance} {wallet} {asset}: no {label} in {button:?}",
+                        appearance = appearance,
+                        wallet = wallet,
+                        asset = asset,
+                        label = label,
+                        button = button
+                    )
+                })
+                .1;
+            assert!(
+                text.x >= button.x && text.x + text.width <= button.x + button.width,
+                "{appearance} {wallet} {asset}: {label} {text:?} clipped by {button:?}",
+                appearance = appearance,
+                wallet = wallet,
+                asset = asset,
+                label = label,
+                text = text,
+                button = button
+            );
         }
     }
 
@@ -5591,67 +5605,70 @@ mod tests {
                         appearance,
                         theme,
                     );
-                    // Every amount line in a card (26px and up, below the
-                    // total): one line, inside the card.
-                    let wallets_y = shown
-                        .text
-                        .iter()
-                        .find_map(|(text, bounds)| (text == "Wallets").then_some(bounds.y))
-                        .expect("Wallets");
-                    // The total above them: one 46px line inside the pane.
-                    let pane = card_right + 20.0;
-                    let totals: Vec<_> = shown
-                        .text
-                        .iter()
-                        .filter(|(text, bounds)| {
-                            !text.is_empty() && bounds.y < wallets_y && bounds.height > 40.0
-                        })
-                        .collect();
-                    assert!(!totals.is_empty(), "{}: the total is drawn", scenario);
-                    for (text, bounds) in totals {
-                        assert!(
-                            (bounds.height - 46.0 * 1.15).abs() < 0.01
-                                && bounds.x + bounds.width <= pane + 0.5,
-                            "{}: the total {:?} is one line inside the pane: {:?}",
-                            scenario,
-                            text,
-                            bounds
-                        );
-                    }
-                    let lines: Vec<_> = shown
-                        .text
-                        .iter()
-                        .filter(|(text, bounds)| {
-                            !text.is_empty() && bounds.y > wallets_y && bounds.height > 30.0
-                        })
-                        .collect();
-                    assert!(
-                        lines.len() >= 2,
-                        "{}: card amounts drawn {:?}",
-                        scenario,
-                        lines
-                    );
-                    for (text, bounds) in lines {
-                        // One 26px line at 1.2; a wrapped line would be twice
-                        // that.
-                        assert!(
-                            (bounds.height - 26.0 * 1.2).abs() < 0.01,
-                            "{}: {:?} is on one 26px line: {:?}",
-                            scenario,
-                            text,
-                            bounds
-                        );
-                        assert!(
-                            bounds.x + bounds.width <= card_right + 0.5,
-                            "{}: {:?} ends inside its card at {}: {:?}",
-                            scenario,
-                            text,
-                            card_right,
-                            bounds
-                        );
-                    }
+                    assert_overview_amounts_fit(&shown, card_right, &scenario);
                 }
             }
+        }
+    }
+
+    fn assert_overview_amounts_fit(shown: &capture::Inspection, card_right: f32, scenario: &str) {
+        // Every amount line in a card (26px and up, below the
+        // total): one line, inside the card.
+        let wallets_y = shown
+            .text
+            .iter()
+            .find_map(|(text, bounds)| (text == "Wallets").then_some(bounds.y))
+            .expect("Wallets");
+        // The total above them: one 46px line inside the pane.
+        let pane = card_right + 20.0;
+        let totals: Vec<_> = shown
+            .text
+            .iter()
+            .filter(|(text, bounds)| {
+                !text.is_empty() && bounds.y < wallets_y && bounds.height > 40.0
+            })
+            .collect();
+        assert!(!totals.is_empty(), "{}: the total is drawn", scenario);
+        for (text, bounds) in totals {
+            assert!(
+                (bounds.height - 46.0 * 1.15).abs() < 0.01 && bounds.x + bounds.width <= pane + 0.5,
+                "{}: the total {:?} is one line inside the pane: {:?}",
+                scenario,
+                text,
+                bounds
+            );
+        }
+        let lines: Vec<_> = shown
+            .text
+            .iter()
+            .filter(|(text, bounds)| {
+                !text.is_empty() && bounds.y > wallets_y && bounds.height > 30.0
+            })
+            .collect();
+        assert!(
+            lines.len() >= 2,
+            "{}: card amounts drawn {:?}",
+            scenario,
+            lines
+        );
+        for (text, bounds) in lines {
+            // One 26px line at 1.2; a wrapped line would be twice
+            // that.
+            assert!(
+                (bounds.height - 26.0 * 1.2).abs() < 0.01,
+                "{}: {:?} is on one 26px line: {:?}",
+                scenario,
+                text,
+                bounds
+            );
+            assert!(
+                bounds.x + bounds.width <= card_right + 0.5,
+                "{}: {:?} ends inside its card at {}: {:?}",
+                scenario,
+                text,
+                card_right,
+                bounds
+            );
         }
     }
 
