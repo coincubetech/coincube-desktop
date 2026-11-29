@@ -420,7 +420,7 @@ impl Entry {
         }
     }
 
-    pub fn vault(tx: HistoryTransaction) -> Self {
+    pub fn vault(tx: HistoryTransaction, chain: crate::chain::ChainId) -> Self {
         let id = format!("vault:onchain:{}", tx.txid);
         let direction = if tx.is_send_to_self() {
             DirectionFilter::Transfers
@@ -438,9 +438,11 @@ impl Entry {
         let generated_vault_title = label.is_none();
         let title = label.unwrap_or_else(|| {
             match direction {
-                DirectionFilter::Received if tx.time.is_none() => "Incoming Bitcoin",
-                DirectionFilter::Received => "Received Bitcoin",
-                DirectionFilter::Sent => "Sent Bitcoin",
+                DirectionFilter::Received if tx.time.is_none() => {
+                    crate::chain::incoming_title(chain)
+                }
+                DirectionFilter::Received => crate::chain::received_title(chain),
+                DirectionFilter::Sent => crate::chain::sent_title(chain),
                 _ => "Self-transfer",
             }
             .into()
@@ -2861,7 +2863,7 @@ mod tests {
             cube_name: "Everyday".into(),
             ..Cache::default()
         };
-        let activity = Activity::new(None);
+        let activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let line = |inspection: &capture::Inspection, value: &str| {
             inspection
                 .text
@@ -2913,7 +2915,7 @@ mod tests {
                 fiat_chain: chain,
                 ..Cache::default()
             };
-            let activity = Activity::new(None);
+            let activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
             let shown = mount(
                 "activity-head-short-name",
                 render_at_width(&activity, &cache, 1192.0),
@@ -3016,7 +3018,7 @@ mod tests {
         let expected = 26.0 * page_head::TITLE_LINE_HEIGHT;
         let cache = capture_tests::cache(false, BalancePrivacy::Shown);
         let settings = Menu::Cube(CubeSubMenu::Settings(CubeSettingsOption::General));
-        let activity = Activity::new(None);
+        let activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         for (appearance, theme) in [
             ("dark", coincube_ui::theme::Theme::dark()),
             ("light", coincube_ui::theme::Theme::light()),
@@ -3084,7 +3086,7 @@ mod tests {
     #[test]
     fn opening_a_row_leaves_the_header_and_filters_on_their_rows() {
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let payment = spark_payment();
         let id = Entry::spark(payment.clone()).id;
         drop(activity.update(
@@ -3207,7 +3209,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let payment = spark_payment();
         let id = Entry::spark(payment.clone()).id;
         drop(activity.update(
@@ -3264,7 +3266,7 @@ mod tests {
     #[test]
     fn compact_detail_follows_a_deep_selected_row_in_focus_order() {
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let payments: Vec<_> = (0..30)
             .map(|index| {
                 let mut payment = spark_payment();
@@ -3341,7 +3343,7 @@ mod tests {
         }
 
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let payments: Vec<_> = (0..30)
             .map(|index| {
                 let mut payment = spark_payment();
@@ -3503,7 +3505,7 @@ mod tests {
     #[test]
     fn detail_actions_follow_the_visible_row_across_filter_changes() {
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let payment = spark_payment();
         let id = Entry::spark(payment.clone()).id;
         drop(activity.update(
@@ -3610,7 +3612,7 @@ mod tests {
         .includes(&entry));
 
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         drop(activity.update(
             None,
             &cache,
@@ -3734,7 +3736,7 @@ mod tests {
             vec![0],
             confirmed.network,
         );
-        let entry = Entry::vault(pending.clone());
+        let entry = Entry::vault(pending.clone(), ChainId::Bitcoin);
         assert_eq!(entry.direction, DirectionFilter::Received);
         assert_eq!(entry.title, "Incoming Bitcoin");
         assert_eq!(entry.status_label, "Pending");
@@ -3742,13 +3744,13 @@ mod tests {
         labelled
             .labels
             .insert(labelled.txid.to_string(), "Incoming Bitcoin".to_owned());
-        let labelled = Entry::vault(labelled);
+        let labelled = Entry::vault(labelled, ChainId::Bitcoin);
         coincube_ui::locale::render_in(coincube_ui::locale::Language::Spanish, || {
             assert_eq!(shown_title(&entry, false), "Bitcoin entrante");
             assert_eq!(shown_title(&labelled, false), "Incoming Bitcoin");
             assert_eq!(labelled.id, entry.id);
         });
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         drop(activity.update(
             None,
             &cache,
@@ -3826,7 +3828,7 @@ mod tests {
         };
         let tx = outgoing_vault_payment();
         let txid = tx.txid;
-        let entry = Entry::vault(tx);
+        let entry = Entry::vault(tx, ChainId::Bitcoin);
         assert_eq!(entry.direction, DirectionFilter::Sent);
         let recipient = Address::from_script(
             &ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array([1; 32])),
@@ -3897,10 +3899,10 @@ mod tests {
     #[test]
     fn saving_a_label_writes_the_key_the_title_reads_and_retitles_the_row() {
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let tx = outgoing_vault_payment();
         let key = format!("{}:1", tx.txid);
-        let id = Entry::vault(tx.clone()).id;
+        let id = Entry::vault(tx.clone(), ChainId::Bitcoin).id;
         drop(activity.update(
             None,
             &cache,
@@ -3943,14 +3945,14 @@ mod tests {
         let mut tx = outgoing_vault_payment();
         let txid = tx.txid.to_string();
         tx.labels.insert(txid.clone(), "Rent".into());
-        let entry = Entry::vault(tx.clone());
+        let entry = Entry::vault(tx.clone(), ChainId::Bitcoin);
         assert_eq!(entry.title, "Rent");
         assert_eq!(
             entry.label_key.as_ref().map(ToString::to_string),
             Some(txid)
         );
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         drop(activity.update(
             None,
             &cache,
@@ -3962,9 +3964,9 @@ mod tests {
     #[test]
     fn a_label_save_never_strands_the_field() {
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let tx = outgoing_vault_payment();
-        let id = Entry::vault(tx.clone()).id;
+        let id = Entry::vault(tx.clone(), ChainId::Bitcoin).id;
         let load = |activity: &mut Activity, tx: HistoryTransaction| {
             drop(activity.update(
                 None,
@@ -4033,9 +4035,9 @@ mod tests {
     #[test]
     fn a_failed_save_survives_moving_to_another_row() {
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let tx = outgoing_vault_payment();
-        let id = Entry::vault(tx.clone()).id;
+        let id = Entry::vault(tx.clone(), ChainId::Bitcoin).id;
         drop(activity.update(
             None,
             &cache,
@@ -4090,7 +4092,7 @@ mod tests {
     }
 
     fn spark_activity(cache: &Cache, count: u64) -> Activity {
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         drop(activity.update(
             None,
             cache,
@@ -4107,7 +4109,7 @@ mod tests {
     #[test]
     fn activity_offers_no_liquid() {
         let cache = Cache::default();
-        let activity = Activity::new(None);
+        let activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         assert_eq!(
             wallet_filters(),
             [WalletFilter::All, WalletFilter::Spark, WalletFilter::Vault]
@@ -4365,7 +4367,7 @@ mod tests {
     /// Activity holding `spark` and `vault`, as their first pages left it.
     fn loaded(spark: Vec<PaymentSummary>, vault: Vec<HistoryTransaction>) -> Activity {
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         drop(activity.update(
             None,
             &cache,
@@ -4570,7 +4572,7 @@ mod tests {
         use crate::app::state::State;
         let cache = Cache::default();
         let mut tx = outgoing_vault_payment();
-        let key = Entry::vault(tx.clone())
+        let key = Entry::vault(tx.clone(), ChainId::Bitcoin)
             .label_key
             .expect("a label key")
             .to_string();
@@ -4746,7 +4748,7 @@ mod tests {
     #[test]
     fn an_unknown_wallet_history_never_reads_as_no_transactions() {
         let cache = Cache::default();
-        let activity = Activity::new(None);
+        let activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let note = "Transactions appear once the Vault's history has loaded";
         let mounted = mount(
             "wallet-recent-activity-history-unknown",
@@ -4768,7 +4770,7 @@ mod tests {
     #[test]
     fn vault_proposals_neither_hold_nor_fail_the_vault_history() {
         let cache = Cache::default();
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         // History answered empty; proposals still loading.
         activity.psbt_loading = true;
         let mounted = |activity: &Activity, scenario: &str| {
@@ -4976,12 +4978,15 @@ mod tests {
     fn rows_that_need_the_user_offer_their_next_step() {
         let mut unconfirmed = outgoing_vault_payment();
         unconfirmed.time = None;
-        let unconfirmed = Entry::vault(unconfirmed);
+        let unconfirmed = Entry::vault(unconfirmed, ChainId::Bitcoin);
         assert_eq!(next_step(&unconfirmed, true), Some("Bump fee or cancel"));
         // The Vault screen would offer neither action.
         assert_eq!(next_step(&unconfirmed, false), None);
         assert_eq!(
-            next_step(&Entry::vault(outgoing_vault_payment()), true),
+            next_step(
+                &Entry::vault(outgoing_vault_payment(), ChainId::Bitcoin),
+                true
+            ),
             None
         );
         assert_eq!(next_step(&Entry::spark(spark_payment()), true), None);

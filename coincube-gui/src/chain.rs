@@ -292,6 +292,43 @@ pub(crate) fn recovery_monitoring_network(chain: ChainId) -> Option<&'static str
     }
 }
 
+/// The asset a wallet on this chain holds, as shown on payment tiles and
+/// summaries: "Bitcoin Blake2b" for either Blake2b network, else "Bitcoin".
+pub(crate) fn asset_name(chain: ChainId) -> &'static str {
+    if chain.is_blake2b() {
+        "Bitcoin Blake2b"
+    } else {
+        "Bitcoin"
+    }
+}
+
+/// Generated title for a received Vault transaction on this chain.
+pub(crate) fn received_title(chain: ChainId) -> &'static str {
+    if chain.is_blake2b() {
+        "Received Bitcoin Blake2b"
+    } else {
+        "Received Bitcoin"
+    }
+}
+
+/// Generated title for a Vault transaction still arriving on this chain.
+pub(crate) fn incoming_title(chain: ChainId) -> &'static str {
+    if chain.is_blake2b() {
+        "Incoming Bitcoin Blake2b"
+    } else {
+        "Incoming Bitcoin"
+    }
+}
+
+/// Generated title for a sent Vault transaction on this chain.
+pub(crate) fn sent_title(chain: ChainId) -> &'static str {
+    if chain.is_blake2b() {
+        "Sent Bitcoin Blake2b"
+    } else {
+        "Sent Bitcoin"
+    }
+}
+
 /// Stable technical identity for transaction, signing, and address review.
 pub(crate) fn canonical_network_name(chain: ChainId) -> &'static str {
     match chain {
@@ -492,6 +529,31 @@ mod tests {
         // mistaken for their encoding twins in any list.
         let labels: std::collections::HashSet<_> = ChainId::ALL.iter().map(|c| c.label()).collect();
         assert_eq!(labels.len(), ChainId::ALL.len());
+    }
+
+    #[test]
+    fn asset_copy_names_blake2b_on_both_blake2b_networks() {
+        for chain in ChainId::ALL {
+            let (asset, received, incoming, sent) = if chain.is_blake2b() {
+                (
+                    "Bitcoin Blake2b",
+                    "Received Bitcoin Blake2b",
+                    "Incoming Bitcoin Blake2b",
+                    "Sent Bitcoin Blake2b",
+                )
+            } else {
+                (
+                    "Bitcoin",
+                    "Received Bitcoin",
+                    "Incoming Bitcoin",
+                    "Sent Bitcoin",
+                )
+            };
+            assert_eq!(asset_name(chain), asset, "{chain:?}");
+            assert_eq!(received_title(chain), received, "{chain:?}");
+            assert_eq!(incoming_title(chain), incoming, "{chain:?}");
+            assert_eq!(sent_title(chain), sent, "{chain:?}");
+        }
     }
 
     #[test]

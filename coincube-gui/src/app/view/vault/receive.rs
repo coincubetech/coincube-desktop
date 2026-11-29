@@ -457,7 +457,11 @@ fn current_address<'a>(
     }
 }
 
-fn route_tile<'a>(caption: &'static str, rail: &'static str) -> Element<'a, Message> {
+fn route_tile<'a>(
+    caption: &'static str,
+    asset: &'static str,
+    rail: &'static str,
+) -> Element<'a, Message> {
     Container::new(
         Column::new()
             .spacing(6)
@@ -467,7 +471,7 @@ fn route_tile<'a>(caption: &'static str, rail: &'static str) -> Element<'a, Mess
                     .spacing(8)
                     .align_y(Alignment::Center)
                     .push(icon::bitcoin_icon().style(accent_text))
-                    .push(p1_bold("Bitcoin")),
+                    .push(p1_bold(asset)),
             )
             .push(p2_regular(localized_copy("Any amount")).style(theme::text::secondary))
             .push(
@@ -592,6 +596,7 @@ fn generate_action<'a>(has_address: bool, generating: bool) -> Action<'a, Messag
 
 #[allow(clippy::too_many_arguments)]
 pub fn receive<'a>(
+    chain: crate::chain::ChainId,
     addresses: &'a [bitcoin::Address],
     current_qr: Option<&'a qr_code::Data>,
     vault_name: &'a str,
@@ -629,6 +634,7 @@ pub fn receive<'a>(
     };
 
     let generate = generate_action(!addresses.is_empty(), generating);
+    let asset = crate::chain::asset_name(chain);
 
     // Fixed sections keep every control at a stable tree position, so focus
     // survives a state change that only alters a section's contents.
@@ -646,11 +652,13 @@ pub fn receive<'a>(
                     .align_y(Alignment::Center)
                     .push(route_tile(
                         coincube_ui::locale::copy("They send"),
+                        asset,
                         coincube_ui::locale::copy("ON-CHAIN"),
                     ))
                     .push(text("→").style(theme::text::secondary))
                     .push(route_tile(
                         coincube_ui::locale::copy("You receive"),
+                        asset,
                         coincube_ui::locale::copy("ON-CHAIN"),
                     )),
             ))
@@ -992,6 +1000,7 @@ mod tests {
 
         fn view(&self) -> Element<'_, Message> {
             receive(
+                crate::chain::ChainId::Bitcoin,
                 &self.addresses,
                 self.current_qr.as_ref(),
                 "Family Vault",

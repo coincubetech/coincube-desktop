@@ -399,6 +399,7 @@ impl State for VaultReceivePanel {
             cache,
             view::vault::sub_page_head(cache, "Receive"),
             view::vault::receive::receive(
+                self.wallet.chain,
                 &self.addresses.list,
                 self.current_qr.as_ref(),
                 vault_display_name(&self.wallet),

@@ -44,6 +44,8 @@ pub enum ActivityTarget {
 
 pub struct Activity {
     spark_backend: Option<Arc<SparkBackend>>,
+    /// The Cube's chain, which names the asset in generated Vault titles.
+    chain: crate::chain::ChainId,
     vault: Vec<HistoryTransaction>,
     psbts: Vec<SpendTx>,
     spark: Vec<PaymentSummary>,
@@ -90,9 +92,10 @@ pub struct Activity {
 }
 
 impl Activity {
-    pub fn new(spark_backend: Option<Arc<SparkBackend>>) -> Self {
+    pub fn new(spark_backend: Option<Arc<SparkBackend>>, chain: crate::chain::ChainId) -> Self {
         Self {
             spark_backend,
+            chain,
             vault: Vec::new(),
             psbts: Vec::new(),
             spark: Vec::new(),
@@ -365,7 +368,9 @@ impl Activity {
         }
         if let Some(opened) = self.opened.as_mut() {
             let rebuilt = match &opened.target {
-                ActivityTarget::Vault(tx) => Some(view::activity::Entry::vault(tx.clone())),
+                ActivityTarget::Vault(tx) => {
+                    Some(view::activity::Entry::vault(tx.clone(), self.chain))
+                }
                 ActivityTarget::Psbt(tx) => Some(view::activity::Entry::psbt(tx.clone())),
                 _ => None,
             };
@@ -576,7 +581,13 @@ impl Activity {
     pub fn entries(&self) -> Vec<view::activity::Entry> {
         let mut entries =
             Vec::with_capacity(self.vault.len() + self.psbts.len() + self.spark.len());
-        entries.extend(self.vault.iter().cloned().map(view::activity::Entry::vault));
+        let chain = self.chain;
+        entries.extend(
+            self.vault
+                .iter()
+                .cloned()
+                .map(|tx| view::activity::Entry::vault(tx, chain)),
+        );
         entries.extend(
             self.psbts
                 .iter()
@@ -873,7 +884,7 @@ pub(crate) mod tests {
 
     #[test]
     fn incomplete_source_hides_older_cross_wallet_days() {
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         activity.spark = vec![payment("new", 300), payment("oldest-loaded", 200)];
         activity.spark_has_more = true;
         assert_eq!(activity.complete_through(), Some(200));
@@ -918,7 +929,7 @@ pub(crate) mod tests {
 
     #[test]
     fn recent_activity_sums_up_drafts_instead_of_listing_them() {
-        let mut activity = Activity::new(None);
+        let mut activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         let unsigned = draft();
         let mut broadcast = draft();
         broadcast.status = SpendStatus::Broadcast;

@@ -85,6 +85,7 @@ pub fn transactions_view<'a>(
             col.push(tx_list_view(
                 i,
                 tx,
+                cache.chain(),
                 cache.bitcoin_unit,
                 fiat_converter,
                 cache.show_direction_badges,
@@ -163,6 +164,7 @@ pub fn transactions_view<'a>(
 fn tx_list_view(
     i: usize,
     tx: &HistoryTransaction,
+    chain: crate::chain::ChainId,
     bitcoin_unit: BitcoinDisplayUnit,
     fiat_converter: Option<FiatAmountConverter>,
     show_direction_badges: bool,
@@ -192,8 +194,8 @@ fn tx_list_view(
     };
     let title = label.filter(|label| !label.is_empty()).map_or_else(
         || match direction {
-            TransactionDirection::Incoming => localized_copy("Received Bitcoin"),
-            TransactionDirection::Outgoing => localized_copy("Sent Bitcoin"),
+            TransactionDirection::Incoming => localized_copy(crate::chain::received_title(chain)),
+            TransactionDirection::Outgoing => localized_copy(crate::chain::sent_title(chain)),
             TransactionDirection::SelfTransfer => localized_copy("Self-transfer"),
         },
         String::as_str,
@@ -383,7 +385,11 @@ pub fn transaction_detail_view<'a>(
     let status = if tx.time.is_some() {
         CopyText::Confirmed.get()
     } else {
-        localized_copy("Unconfirmed · awaiting a Bitcoin confirmation")
+        localized_copy(if cache.chain().is_blake2b() {
+            "Unconfirmed · awaiting a Bitcoin Blake2b confirmation"
+        } else {
+            "Unconfirmed · awaiting a Bitcoin confirmation"
+        })
     };
     let back_btn: Element<'_, Message> =
         button::secondary(Some(icon::previous_icon()), CopyText::Back.get())
@@ -394,9 +400,9 @@ pub fn transaction_detail_view<'a>(
     let title = if tx.is_send_to_self() {
         localized_copy("Self-transfer")
     } else if tx.is_external() {
-        localized_copy("Received Bitcoin")
+        localized_copy(crate::chain::received_title(cache.chain()))
     } else {
-        localized_copy("Sent Bitcoin")
+        localized_copy(crate::chain::sent_title(cache.chain()))
     };
 
     // The title and the Cube line are in the page head; Back stays a body
@@ -1092,6 +1098,7 @@ mod rbf_view_tests {
             tx_list_view(
                 7,
                 tx,
+                cache.chain(),
                 BitcoinDisplayUnit::Sats,
                 converter,
                 true,
@@ -1134,6 +1141,7 @@ mod rbf_view_tests {
             tx_list_view(
                 7,
                 tx,
+                cache.chain(),
                 BitcoinDisplayUnit::Sats,
                 converter,
                 true,
