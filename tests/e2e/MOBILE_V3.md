@@ -95,3 +95,11 @@ Conflicting observations, duplicate positions, cross-process frames and swapped
 amounts refuse. Public V3 navigation uses enabled Buttons only; selector failures
 carry a fixed public phase code, never arbitrary labels or UI content. Back
 transition waits observe the acknowledged destination without replaying a tap.
+
+V3 setup completion is recorded only after its account observation and every
+configured capacity/funding preflight return successfully. Strict request
+resume reuses that immutable config/process-bound completion proof, not the
+mutable latest stage status. Historical checkpoints without this proof refuse;
+a passed status from deferred setup is insufficient and is never upgraded into
+completion evidence. Recoverable current observations can change the latest
+stage outcome without erasing the original positive proof.

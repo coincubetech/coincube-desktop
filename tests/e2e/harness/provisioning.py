@@ -821,6 +821,12 @@ class FreshRunner(Runner):
         self.deferred_phone_purpose = None
         self.stage_phone_setup()
 
+    def v3_setup_completion(self):
+        return {"account_validation": deepcopy(self.artifacts.get("phone_account_validation")),
+                "config_binding": self.journal.data["binding"],
+                "capacity_preflight": bool(self.config["ios"].get("qa_build")),
+                "funding_preflight": "qa_funding" in self.config}
+
     def stage_phone_setup(self):
         if self.strict and self.strict.requested:
             self.strict.observe()
@@ -829,10 +835,10 @@ class FreshRunner(Runner):
                 expected_account = {"account": self.artifacts["account_identity"], "device": self.phone.device_digest,
                                     "process": self.phone.process_identity(), "source": "v3_account_ui"}
                 pinned = self.artifacts["strict_request"].get("binding", {}).get("phone_validation")
-                if (self.journal.data["stages"].get("phone_setup", {}).get("status") != "passed"
+                if (self.artifacts.get("v3_phone_setup_completed") != self.v3_setup_completion()
                         or self.artifacts.get("phone_account_validation") != expected_account
                         or self.artifacts.get("phone_validation") != pinned):
-                    raise Failed("PHONE_VALIDATION_CHANGED", "Post-request setup can only reuse its passed same-process account and pinned Cube proof.")
+                    raise Failed("PHONE_VALIDATION_CHANGED", "Post-request setup can only reuse its completed same-process account, preflights and pinned Cube proof.")
             return
         if self.deferred_phone_purpose:
             return  # Historical validation receipt is retained, not re-observed.
@@ -851,6 +857,7 @@ class FreshRunner(Runner):
                 self.preflight_capacity()
             if "qa_funding" in self.config:
                 qa_funding.preflight(self)
+            self.pin_artifact("v3_phone_setup_completed", self.v3_setup_completion())
             return
         self.phone.restore_navigation()
         self.phone.click("Settings")

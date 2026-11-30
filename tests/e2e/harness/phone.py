@@ -432,7 +432,7 @@ class Phone:
                      'AND (label == %s OR name == %s)' % (json.dumps(label), json.dumps(label)))
         return self.driver.find_elements(AppiumBy.IOS_PREDICATE, predicate)
 
-    def click(self, label, timeout=15, *, deadline=None, button=False):
+    def click(self, label, timeout=15, *, deadline=None, button=False, before_dispatch=None):
         # Flutter may publish the next screen's heading before its action is
         # enabled. Wait only for absence; never choose among duplicates or
         # retry a dispatched click whose response may have been lost.
@@ -446,6 +446,10 @@ class Phone:
             if len(elements) == 1:
                 if time.monotonic() >= until:
                     raise Blocked("PHONE_SELECTOR", "The control lookup consumed the original dispatch interval; no tap was sent." + context)
+                if before_dispatch is not None:
+                    before_dispatch()
+                    if time.monotonic() >= until:
+                        raise Blocked("PHONE_SELECTOR", "The final dispatch check consumed the original interval; no tap was sent." + context)
                 elements[0].click()
                 return
             if len(elements) > 1 or time.monotonic() >= until:
@@ -959,15 +963,33 @@ class Phone:
                 return ("fee", 0), next(iter(sats))
             if "network" in values and "networkfee" not in values and not main and not details and not sats and not addresses:
                 networks = values & {"testnet4", "testnet", "signet", "regtest", "bitcoin(mainnet)", "bitcoinblake2btestnet4"}
-                if networks:
+                if len(networks) == 1 and values <= {"network"} | networks:
                     return ("network", 0), frozenset(networks)
             if len(outputs) == 1 and not main and not details and "networkfee" not in values and len(sats) == 1 and len(addresses) == 1:
                 return ("main", 1), (next(iter(sats)), frozenset(addresses), False)
+            recognized = ({("main", i) for i in main} | {("detail", i) for i in details}
+                          | ({("fee", 0)} if "networkfee" in values else set())
+                          | ({("network", 0)} if "network" in values else set()))
+            if len(outputs) == 1 and addresses and not recognized:
+                recognized = {("main", 1)}
+            if recognized:
+                return ("malformed", frozenset(recognized)), len(values) == 1
             return None
 
         candidates = [(n, value) for n in root.iter() if (value := classify(n)) is not None]
         rows = {}
         for node, (key, value) in candidates:
+            if key[0] == "malformed":
+                # Aggregate AX ancestors may repeat many valid child rows;
+                # standalone headings inside a merged row are not extra rows.
+                child_keys = {other[0] for child, other in candidates
+                              if child is not node and child in node.iter() and other[0][0] != "malformed"}
+                if key[1] <= child_keys:
+                    continue
+                if value and any(other[0] in key[1] and node is not parent and node in parent.iter()
+                                 for parent, other in candidates if other[0][0] != "malformed"):
+                    continue
+                raise Failed("PHONE_REVIEW", "A recognized payment row is malformed or contradictory.")
             # A container above a complete row is not a second observation.
             if any(child is not node and other[0] == key for child, other in candidates if child in node.iter()):
                 continue
@@ -1165,7 +1187,11 @@ class Phone:
         if session_id:
             if not before_approve():
                 return
+            if self.v3 and self.process_identity() != payment_rows[("process", 0)]:
+                raise Failed("PHONE_PROCESS", "Mobile changed after the verified payment review.")
             context = self.approval_context(request_id, session_id, intent, fee_sats, journal)
+            if self.v3 and context["process"] != payment_rows[("process", 0)]:
+                raise Failed("PHONE_PROCESS", "Approval context does not belong to the reviewed Mobile process.")
             if reapproval:
                 if context["process"] != receipt["current_process"]:
                     raise Blocked("APPROVAL_RECOVERY", "Keychain restarted during the recovered transaction review.")
@@ -1173,7 +1199,15 @@ class Phone:
                 journal.artifact("approval_upgrade_recovery", deepcopy(receipt))
             journal.artifact("approval_context", context)
         journal.artifact("approval_started", True)
-        self.click("Approve")
+        if self.v3 and self.process_identity() != payment_rows[("process", 0)]:
+            raise Failed("PHONE_PROCESS", "Mobile changed before approval dispatch.")
+        if self.v3:
+            def same_review_process():
+                if self.process_identity() != payment_rows[("process", 0)]:
+                    raise Failed("PHONE_PROCESS", "Mobile changed during approval control lookup.")
+            self.click("Approve", before_dispatch=same_review_process)
+        else:
+            self.click("Approve")
         until = time.monotonic() + timeout
         pin_entered = False
         while time.monotonic() < until:

@@ -741,7 +741,8 @@ def test_single_output_cannot_join_unrelated_address_and_amount_nodes():
     ElementTree.SubElement(root, 'Other', visible='true', label='tb1qrecipient')
     ElementTree.SubElement(root, 'Other', visible='true', label='10,000 sats')
     p.driver = SimpleNamespace(page_source=ElementTree.tostring(root, encoding='unicode'))
-    assert not p.read_v3_review([{'address': 'tb1qrecipient', 'sats': 10000}], 1000, {})
+    with pytest.raises(Failed):
+        p.read_v3_review([{'address': 'tb1qrecipient', 'sats': 10000}], 1000, {})
 
 
 @pytest.mark.parametrize('invalid', ['plan_limit', 'plan_type', 'chains_type', 'empty'])
@@ -753,7 +754,7 @@ def test_fresh_capacity_missing_or_untyped_contract_refuses(runner, invalid):
     with pytest.raises(Blocked): runner.require_v3_creation_capacity([])
 
 
-@pytest.mark.parametrize('changed', [None, 'stage', 'account', 'process', 'pinned'])
+@pytest.mark.parametrize('changed', [None, 'missing', 'account', 'process', 'pinned'])
 def test_postrequest_prepin_setup_reuses_only_passed_same_process_proof(runner, changed):
     observed = []
     runner.strict = SimpleNamespace(requested=True, observe=lambda: observed.append(True))
@@ -766,7 +767,8 @@ def test_postrequest_prepin_setup_reuses_only_passed_same_process_proof(runner, 
     runner.journal.artifact('phone_account_validation', {'account': 'account', 'device': 'device', 'process': dict(PROCESS), 'source': 'v3_account_ui'})
     runner.journal.artifact('strict_request', {'binding': {'phone_validation': deepcopy(validation)}})
     runner.journal.data['stages']['phone_setup'] = {'status': 'passed'}
-    if changed == 'stage': runner.journal.data['stages']['phone_setup']['status'] = 'blocked'
+    runner.journal.artifact('v3_phone_setup_completed', deepcopy(runner.v3_setup_completion()))
+    if changed == 'missing': del runner.artifacts['v3_phone_setup_completed']
     if changed == 'account': runner.artifacts['phone_account_validation']['account'] = 'other'
     if changed == 'process': runner.phone.process_identity = lambda: {**PROCESS, 'pid': 43}
     if changed == 'pinned': runner.artifacts['strict_request']['binding']['phone_validation']['cube_id'] = 8
@@ -997,3 +999,167 @@ def test_candidate_back_lookup_deadline_cannot_dispatch_or_replay(monkeypatch):
     assert actions == ['Review'] and j.data['artifacts']['v3_queue_entry']['phase'] == 'review_dispatched'
     with pytest.raises(Blocked): p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
     assert actions == ['Review']
+
+
+@pytest.mark.parametrize('malformed', [
+    ('Output 1', 'tb1qrecipient', '10,000 sats', '11,000 sats'),
+    ('Network fee', '1,000 sats', '2,000 sats'),
+    ('Network', 'Testnet4', 'Signet'),
+    ('Network', 'unknown chain'),
+    ('Output 2 goes back to this Vault at', 'tb1qchange', 'tb1qother'),
+    ('Output 1', 'Output 2 goes back to this Vault at', 'tb1qrecipient', '10,000 sats'),
+])
+def test_visible_malformed_row_cannot_preserve_earlier_valid_observation(malformed):
+    outputs = [{'address': 'tb1qrecipient', 'sats': 10000}, {'address': 'tb1qchange', 'sats': 99000}]
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver = SimpleNamespace(page_source=review_xml([('Output 1', 'tb1qrecipient', '10,000 sats')]))
+    observed = {}
+    assert not p.read_v3_review(outputs, 1000, observed)
+    p.driver.page_source = review_xml([malformed])
+    with pytest.raises(Failed) as error: p.read_v3_review(outputs, 1000, observed)
+    assert error.value.code == 'PHONE_REVIEW'
+
+
+def test_valid_merged_rows_filter_aggregate_ancestors_and_child_captions():
+    outputs = [{'address': 'tb1qrecipient', 'sats': 10000}, {'address': 'tb1qchange', 'sats': 99000}]
+    xml = review_xml([('Output 1', 'tb1qrecipient', '10,000 sats'), ('Output 2', 'Back to this Vault', '99,000 sats')],
+                     details=[('Output 2 goes back to this Vault at', 'tb1qchange')])
+    root = ElementTree.fromstring(xml)
+    root.set('label', '\n'.join(n.get('label', '') for n in root))
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver = SimpleNamespace(page_source=ElementTree.tostring(root, encoding='unicode'))
+    assert p.read_v3_review(outputs, 1000, {})
+
+
+def test_genuinely_offscreen_rows_can_accumulate_without_conflict():
+    outputs = [{'address': 'tb1qrecipient', 'sats': 10000}, {'address': 'tb1qchange', 'sats': 99000}]
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver = SimpleNamespace(page_source=review_xml([('Output 1', 'tb1qrecipient', '10,000 sats')]))
+    observed = {}
+    assert not p.read_v3_review(outputs, 1000, observed)
+    p.driver.page_source = review_xml([('Output 2', 'Back to this Vault', '99,000 sats')],
+                                      details=[('Output 2 goes back to this Vault at', 'tb1qchange')])
+    assert p.read_v3_review(outputs, 1000, observed)
+
+
+@pytest.mark.parametrize('failure', ['capacity', 'funding', 'deferred'])
+def test_partial_or_deferred_setup_never_mints_completion_proof(runner, monkeypatch, failure):
+    runner.strict = None
+    runner.deferred_phone_purpose = 'key:pending' if failure == 'deferred' else None
+    runner.onboarding.setup = lambda: None
+    runner.phone.check_account = lambda *_: None
+    runner.config['ios']['qa_build'] = {'configured': True}
+    runner.config['qa_funding'] = {'configured': True}
+    runner.preflight_capacity = lambda: None
+    monkeypatch.setattr(provisioning.qa_funding, 'preflight', lambda _: None)
+    if failure == 'capacity': runner.preflight_capacity = lambda: (_ for _ in ()).throw(Blocked('CAPACITY', 'synthetic'))
+    if failure == 'funding': monkeypatch.setattr(provisioning.qa_funding, 'preflight', lambda _: (_ for _ in ()).throw(Blocked('FUNDING', 'synthetic')))
+    if failure == 'deferred': runner.stage_phone_setup()
+    else:
+        with pytest.raises(Blocked): runner.stage_phone_setup()
+    assert 'v3_phone_setup_completed' not in runner.artifacts
+    # Even a mutable passed stage from a deferred return is not positive proof.
+    runner.journal.data['stages']['phone_setup'] = {'status': 'passed'}
+    runner.strict = SimpleNamespace(requested=True, observe=lambda: None)
+    runner.journal.artifact('strict_request', {'binding': {}})
+    with pytest.raises(Failed): runner.stage_phone_setup()
+    assert 'v3_phone_setup_completed' not in runner.artifacts
+
+
+@pytest.mark.parametrize('stage_error', [Blocked('TRANSIENT', 'synthetic'), Failed('TRANSIENT', 'synthetic')])
+def test_whole_runner_recovers_setup_after_transient_status_overwrite(runner, monkeypatch, stage_error):
+    runner.strict = None
+    runner.deferred_phone_purpose = None
+    runner.onboarding.setup = lambda: None
+    runner.phone.check_account = lambda *_: None
+    runner.config['ios']['qa_build'] = {'configured': True}
+    runner.config['qa_funding'] = {'configured': True}
+    calls = []
+    runner.preflight_capacity = lambda: calls.append('capacity')
+    monkeypatch.setattr(provisioning.qa_funding, 'preflight', lambda _: calls.append('funding'))
+    runner.completed = {'environment', 'authentication'}
+    runner.stop = False
+    runner.run('phone_setup')
+    assert calls == ['capacity', 'funding']
+    completion = deepcopy(runner.artifacts['v3_phone_setup_completed'])
+    proof = {**runner.phone_validation_identity(), 'source': 'v3_cube_ui_api', 'cube_id': 7,
+             'cube_uuid': runner.run_id, 'cube_name': 'QA Cube', 'process': dict(PROCESS)}
+    runner.journal.artifact('phone_validation', proof)
+    runner.journal.artifact('strict_request', {'binding': {'phone_validation': deepcopy(proof)}})
+    runner.require_v3_cube_validation = lambda: provisioning.FreshRunner.require_v3_cube_validation(runner)
+    runner.strict = SimpleNamespace(requested=True, observe=lambda: (_ for _ in ()).throw(stage_error))
+    runner.onboarding.setup = lambda: pytest.fail('No post-request setup')
+    with pytest.raises(Blocked): runner.run('phone_setup')
+    assert runner.journal.data['stages']['phone_setup']['status'] in ('blocked', 'failed')
+    runner.stop = False
+    runner.strict.observe = lambda: None
+    runner.run('phone_setup')
+    assert runner.journal.data['stages']['phone_setup']['status'] == 'passed'
+    assert runner.artifacts['v3_phone_setup_completed'] == completion
+    assert calls == ['capacity', 'funding']
+    runner.artifacts['v3_phone_setup_completed']['config_binding'] = 'corrupt'
+    with pytest.raises(Failed): runner.stage_phone_setup()
+
+
+@pytest.mark.parametrize('where', ['before_approve', 'context', 'lookup', 'same'])
+def test_approval_remains_bound_to_process_that_rendered_payment(where):
+    p = phone([])
+    views = iter([{'Testnet4 QA request'}, {'Approve this payment?'}, {'Signature Submitted'}])
+    p.labels = lambda: next(views)
+    process = [dict(PROCESS)]
+    p.process_identity = lambda: dict(process[0])
+    p.driver.page_source = review_xml([('Output 1', 'tb1qrecipient', '10,000 sats')])
+    p.strict = SimpleNamespace(require_delivery=lambda *_: None)
+    p.matching_controls = lambda _: []
+    actions = []
+    p.click_line = lambda label: actions.append(label)
+    def before():
+        if where == 'before_approve': process[0]['pid'] = 43
+        return True
+    def context(*_):
+        if where == 'context': process[0]['pid'] = 43
+        return {'process': dict(process[0])}
+    p.approval_context = context
+    def click(label, **kwargs):
+        if where == 'lookup': process[0]['pid'] = 43
+        kwargs['before_dispatch']()
+        actions.append(label)
+    p.click = click
+    j = journal()
+    invoke = lambda: p.approve('request', {'outputs': [{'address': 'tb1qrecipient', 'sats': 10000}]}, 1000,
+        None, j, 1, session_id='session', before_approve=before, before_pin=lambda: True,
+        pin_provider=lambda: pytest.fail('No PIN used in this boundary test'))
+    if where == 'same':
+        invoke()
+        assert actions == ['Testnet4 QA request', 'Approve']
+        assert j.data['artifacts']['approval_context']['process'] == PROCESS
+    else:
+        with pytest.raises(Failed) as error: invoke()
+        assert error.value.code == 'PHONE_PROCESS'
+        assert actions == ['Testnet4 QA request']
+        if where != 'lookup': assert 'approval_started' not in j.data['artifacts']
+
+
+def test_unnumbered_single_output_with_two_amounts_refuses():
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver = SimpleNamespace(page_source=review_xml([('tb1qrecipient', '10,000 sats', '11,000 sats')]))
+    with pytest.raises(Failed): p.read_v3_review([{'address': 'tb1qrecipient', 'sats': 10000}], 1000, {})
+
+
+def test_click_final_process_check_runs_after_lookup_before_any_tap():
+    p = phone([])
+    p.labels = lambda: set()
+    events = []
+    def lookup(_):
+        events.append('lookup')
+        return [SimpleNamespace(click=lambda: events.append('tap'))]
+    p.matching_controls = lookup
+    def refuse():
+        events.append('process')
+        raise Failed('PHONE_PROCESS', 'synthetic process change')
+    with pytest.raises(Failed): p.click('Approve', before_dispatch=refuse)
+    assert events == ['lookup', 'process']
