@@ -12,6 +12,8 @@ from harness.provisioning import FreshRunner, validate_config
 from harness.qa_build import configure_fresh
 from harness import qa_cleanup
 
+pytest_plugins = ["harness.recovery_monitoring_live"]
+
 
 def pytest_addoption(parser):
     group = parser.getgroup("testnet4")

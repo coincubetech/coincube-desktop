@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "qa_mailbox": "authorizedqainbox@gmail.com",
+  "signup_codes": "/private/qa/recovery-monitoring/signup-codes.json",
+  "mail_original": "/private/qa/recovery-monitoring/heir-available.eml",
+  "mail_provenance": "/private/qa/recovery-monitoring/mail-provenance.json"
+}
