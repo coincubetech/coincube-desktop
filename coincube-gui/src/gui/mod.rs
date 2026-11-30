@@ -783,7 +783,6 @@ fn launcher_presentation_changed(
     match (before, after) {
         (Some(before), Some(after)) => {
             before.launcher_style != after.launcher_style
-                || before.motion != after.motion
                 || before.network_activity != after.network_activity
                 || before.network_activity_source != after.network_activity_source
         }
@@ -1603,7 +1602,6 @@ impl GUI {
                     .resolve(self.system_theme, self.system_reduces_motion)
             }),
             system_theme: self.system_theme,
-            system_reduces_motion: self.system_reduces_motion,
             cubes_renderer_available: true,
             saving: matches!(pending_operation, Some(Operation::Save(_)))
                 || self.preferences.has_queued_changes(),
@@ -4037,11 +4035,9 @@ impl GUI {
                 .preferences
                 .accepted()
                 .map(|accepted| accepted.preferences);
-            // The resolved appearance follows the theme and the motion
-            // preference; each tab carries both.
-            if before.map(|prefs| (prefs.theme, prefs.motion))
-                != after.map(|prefs| (prefs.theme, prefs.motion))
-            {
+            // The resolved appearance follows the theme; each tab carries it.
+            // Motion follows the system alone (`observe_system_motion`).
+            if before.map(|prefs| prefs.theme) != after.map(|prefs| prefs.theme) {
                 self.publish_appearance();
             }
             if let (
@@ -4749,7 +4745,7 @@ mod connect_sheet_followup_tests;
 #[cfg(test)]
 mod app_preferences_sheet_tests {
     use super::*;
-    use crate::app::settings::preferences::{LauncherStyle, MotionPreference, PreferenceChange};
+    use crate::app::settings::preferences::{LauncherStyle, PreferenceChange};
 
     /// S1: over a Cube on a test network, the Preferences and Connect sheets
     /// keep the top bar, and its test-network tag, above the sheet; over a
@@ -5830,18 +5826,12 @@ mod app_preferences_sheet_tests {
         };
         assert_eq!(tabs(&gui), [false]);
 
-        // Following the system (the default), its setting decides.
+        // Motion follows the system setting; there is no in-app override.
         gui.observe_system_motion(Some(true));
         assert_eq!(tabs(&gui), [true], "the system asked for reduced motion");
         gui.observe_system_motion(Some(false));
         assert_eq!(tabs(&gui), [false]);
-
-        // The saved preference, with no theme change.
-        let change = PreferenceChange::Motion(MotionPreference::Reduced);
-        let request = gui.preferences.begin_save(change).unwrap();
-        let receipt = GlobalSettings::save_preference(&request.root, change).unwrap();
-        drop(gui.update(Message::Preferences(request, Ok(receipt))));
-        assert_eq!(tabs(&gui), [true], "the Motion preference reached the tab");
+        gui.observe_system_motion(Some(true));
 
         // A tab added afterwards starts with it.
         let (home, startup) = home::Home::new_for_chain(root.clone(), None);
@@ -5850,7 +5840,11 @@ mod app_preferences_sheet_tests {
             .get_mut(pane_id)
             .unwrap()
             .add_tabs(vec![tab::Tab::new(9, tab::State::Home(home))], 0);
-        assert_eq!(tabs(&gui), [true, true], "a new tab carries the preference");
+        assert_eq!(
+            tabs(&gui),
+            [true, true],
+            "a new tab carries the system setting"
+        );
         drop(gui);
         std::fs::remove_dir_all(path).ok();
     }
@@ -5886,10 +5880,7 @@ mod app_preferences_sheet_tests {
         };
         assert_eq!(home.active_section, home::HomeSection::RecoverVault);
 
-        for change in [
-            PreferenceChange::LauncherStyle(LauncherStyle::List),
-            PreferenceChange::Motion(MotionPreference::Reduced),
-        ] {
+        for change in [PreferenceChange::LauncherStyle(LauncherStyle::List)] {
             let request = gui.preferences.begin_save(change).unwrap();
             let receipt = GlobalSettings::save_preference(&request.root, change).unwrap();
             drop(gui.update(Message::Preferences(request, Ok(receipt))));

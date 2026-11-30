@@ -1988,8 +1988,8 @@ impl std::fmt::Display for SettingsError {
 #[allow(unstable_name_collisions)]
 pub mod global {
     use super::preferences::{
-        DevicePreferences, Language, LauncherStyle, MotionPreference, NetworkActivitySource,
-        PreferenceChange, ThemePreference, WorldviewMode, Zoom,
+        DevicePreferences, Language, LauncherStyle, NetworkActivitySource, PreferenceChange,
+        ThemePreference, WorldviewMode, Zoom,
     };
     use crate::dir::CoincubeDirectory;
     use async_hwi::bitbox::{ConfigError, NoiseConfig, NoiseConfigData};
@@ -2080,8 +2080,9 @@ pub mod global {
         /// when they rewrite the file, which returns the choice to unresolved.
         #[serde(default)]
         balance_privacy_initialized: bool,
-        #[serde(default)]
-        pub motion_preference: MotionPreference,
+        // `motion_preference` (Follow system / Reduced) was removed: motion
+        // follows the OS only. A saved value is ignored and dropped on the
+        // next write; no `deny_unknown_fields`, so old files still load.
         #[serde(default)]
         pub zoom: Zoom,
         #[serde(default = "default_true")]
@@ -2135,7 +2136,6 @@ pub mod global {
                 hide_balances: false,
                 // A missing file can coexist with legacy Cubes: never resolved by default.
                 balance_privacy_initialized: false,
-                motion_preference: MotionPreference::default(),
                 zoom: Zoom::default(),
                 // Preserve the pre-existing Rust Default for this unrelated field.
                 show_direction_badges: false,
@@ -2157,7 +2157,6 @@ pub mod global {
                 artwork: super::preferences::SharedArtwork,
                 launcher_style: self.launcher_style,
                 hide_balances: self.hide_balances,
-                motion: self.motion_preference,
                 zoom: self.zoom,
                 developer_mode: self.developer_mode,
                 bitcoin_blake2b_beta: self.bitcoin_blake2b_beta,
@@ -2182,7 +2181,6 @@ pub mod global {
                     // including a false that equals the default.
                     self.balance_privacy_initialized = true;
                 }
-                PreferenceChange::Motion(motion) => self.motion_preference = motion,
                 PreferenceChange::Zoom(zoom) => self.zoom = zoom,
                 PreferenceChange::DeveloperMode(enabled) => self.developer_mode = enabled,
                 PreferenceChange::BitcoinBlake2bBeta(enabled) => {
@@ -4150,7 +4148,7 @@ pub mod global {
             GlobalSettings::update_window_config(&path, &window()).unwrap();
             assert!(GlobalSettings::update_preference(
                 &path,
-                PreferenceChange::Motion(MotionPreference::Reduced)
+                PreferenceChange::LauncherStyle(LauncherStyle::List)
             )
             .is_ok());
         }
@@ -4347,7 +4345,6 @@ pub mod global {
             for change in [
                 PreferenceChange::Theme(ThemePreference::Light),
                 PreferenceChange::LauncherStyle(LauncherStyle::List),
-                PreferenceChange::Motion(MotionPreference::Reduced),
                 PreferenceChange::DeveloperMode(true),
                 PreferenceChange::BitcoinBlake2bBeta(true),
             ] {
@@ -4686,7 +4683,7 @@ pub mod global {
                     GlobalSettings::update_window_config(&root.global(), &window()).unwrap();
                     GlobalSettings::save_preference(
                         &root.global(),
-                        PreferenceChange::Motion(MotionPreference::Reduced),
+                        PreferenceChange::LauncherStyle(LauncherStyle::List),
                     )
                     .unwrap();
                 }),
@@ -5065,9 +5062,7 @@ pub mod global {
 #[cfg(test)]
 mod test {
     use super::global::{GlobalSettings, WindowConfig};
-    use super::preferences::{
-        DevicePreferences, LauncherStyle, MotionPreference, PreferenceChange, ThemePreference,
-    };
+    use super::preferences::{DevicePreferences, LauncherStyle, PreferenceChange, ThemePreference};
     use coincube_ui::theme::palette::ThemeMode;
     use std::env;
 
@@ -5279,7 +5274,6 @@ mod test {
             PreferenceChange::Theme(ThemePreference::Dark),
             PreferenceChange::LauncherStyle(LauncherStyle::List),
             PreferenceChange::HideBalances(true),
-            PreferenceChange::Motion(MotionPreference::Reduced),
             PreferenceChange::DeveloperMode(true),
             PreferenceChange::BitcoinBlake2bBeta(true),
         ]
@@ -5380,7 +5374,6 @@ mod test {
         for change in [
             PreferenceChange::Theme(ThemePreference::System),
             PreferenceChange::LauncherStyle(LauncherStyle::List),
-            PreferenceChange::Motion(MotionPreference::Reduced),
             PreferenceChange::HideBalances(true),
             PreferenceChange::DeveloperMode(false),
             PreferenceChange::BitcoinBlake2bBeta(false),
@@ -5390,7 +5383,6 @@ mod test {
         let saved = GlobalSettings::load_preferences(&path).unwrap();
         assert_eq!(saved.theme, ThemePreference::System);
         assert_eq!(saved.launcher_style, LauncherStyle::List);
-        assert_eq!(saved.motion, MotionPreference::Reduced);
         assert!(saved.hide_balances);
         assert!(!saved.developer_mode);
         assert!(!saved.bitcoin_blake2b_beta);
@@ -5423,7 +5415,6 @@ mod test {
             r#"{"theme_preference":"unknown"}"#,
             r#"{"theme_preference":null}"#,
             r#"{"launcher_style":"unknown"}"#,
-            r#"{"motion_preference":"unknown"}"#,
         ] {
             std::fs::write(&path, raw).unwrap();
             assert!(GlobalSettings::load_preferences(&path).is_err());

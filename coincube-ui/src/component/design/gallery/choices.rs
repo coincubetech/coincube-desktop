@@ -242,7 +242,7 @@ fn sections() -> Element<'static, Msg> {
         [
             segment("nav-appearance", 0u8, "Appearance").icon(icon::sun_icon()),
             segment("nav-launcher", 1, "Launcher").icon(icon::cube_icon()),
-            segment("nav-balances", 2, "Balances & motion").icon(icon::eye_icon()),
+            segment("nav-balances", 2, "Balances").icon(icon::eye_icon()),
             segment("nav-developer", 3, "Developer").icon(icon::display_icon()),
         ],
         Some(0),
