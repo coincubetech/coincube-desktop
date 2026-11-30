@@ -295,7 +295,7 @@ class LiveMonitoring:
             self.save(pending_key, False)
             pending = False
         if claims["exp"] <= time.time() + 60:
-            if pending:
+            if pending_key in self.artifacts and pending is not False:
                 raise Blocked("RECOVERY_LIVE_AUTH_UNCERTAIN", "An auth refresh had uncertain outcome; reauthenticate this QA alias.")
             self.save(pending_key, {"session_sha256": fingerprint})
             account = self.call("POST", "/auth/token/refresh", {"refreshToken": account["refresh_token"]}, role=None)
