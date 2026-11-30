@@ -85,6 +85,8 @@ pub fn transactions_view<'a>(
             col.push(tx_list_view(
                 i,
                 tx,
+                cache.chain(),
+                crate::app::view::light_theme(cache),
                 cache.bitcoin_unit,
                 fiat_converter,
                 cache.show_direction_badges,
@@ -160,9 +162,12 @@ pub fn transactions_view<'a>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tx_list_view(
     i: usize,
     tx: &HistoryTransaction,
+    chain: crate::chain::ChainId,
+    light: bool,
     bitcoin_unit: BitcoinDisplayUnit,
     fiat_converter: Option<FiatAmountConverter>,
     show_direction_badges: bool,
@@ -192,8 +197,8 @@ fn tx_list_view(
     };
     let title = label.filter(|label| !label.is_empty()).map_or_else(
         || match direction {
-            TransactionDirection::Incoming => localized_copy("Received Bitcoin"),
-            TransactionDirection::Outgoing => localized_copy("Sent Bitcoin"),
+            TransactionDirection::Incoming => localized_copy(crate::chain::received_title(chain)),
+            TransactionDirection::Outgoing => localized_copy(crate::chain::sent_title(chain)),
             TransactionDirection::SelfTransfer => localized_copy("Self-transfer"),
         },
         String::as_str,
@@ -218,7 +223,7 @@ fn tx_list_view(
         TransactionDirection::Outgoing => "−",
         TransactionDirection::SelfTransfer => "",
     };
-    let details = list_details(tx, title, direction, show_direction_badges);
+    let details = list_details(tx, chain, light, title, direction, show_direction_badges);
     let amount_column = list_amount(amount, sign, bitcoin_unit, fiat_converter, mask_amounts);
     Container::new(
         Button::new(
@@ -383,7 +388,11 @@ pub fn transaction_detail_view<'a>(
     let status = if tx.time.is_some() {
         CopyText::Confirmed.get()
     } else {
-        localized_copy("Unconfirmed · awaiting a Bitcoin confirmation")
+        localized_copy(if cache.chain().is_blake2b() {
+            "Unconfirmed · awaiting a Bitcoin Blake2b confirmation"
+        } else {
+            "Unconfirmed · awaiting a Bitcoin confirmation"
+        })
     };
     let back_btn: Element<'_, Message> =
         button::secondary(Some(icon::previous_icon()), CopyText::Back.get())
@@ -394,9 +403,9 @@ pub fn transaction_detail_view<'a>(
     let title = if tx.is_send_to_self() {
         localized_copy("Self-transfer")
     } else if tx.is_external() {
-        localized_copy("Received Bitcoin")
+        localized_copy(crate::chain::received_title(cache.chain()))
     } else {
-        localized_copy("Sent Bitcoin")
+        localized_copy(crate::chain::sent_title(cache.chain()))
     };
 
     // The title and the Cube line are in the page head; Back stays a body
@@ -471,13 +480,21 @@ pub fn transaction_detail_view<'a>(
 
 fn list_details<'a>(
     tx: &HistoryTransaction,
+    chain: crate::chain::ChainId,
+    light: bool,
     title: &'a str,
     direction: TransactionDirection,
     show_direction_badges: bool,
 ) -> Row<'a, Message> {
-    let mut details = Row::new().spacing(8).align_y(Alignment::Center).push(
-        coincube_ui::image::asset_network_logo("btc", "bitcoin", 24.0),
-    );
+    let mut details =
+        Row::new()
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(if chain.is_blake2b() {
+                crate::app::view::chain_coin(chain, 24.0, light)
+            } else {
+                coincube_ui::image::asset_network_logo("btc", "bitcoin", 24.0)
+            });
     if show_direction_badges {
         details = details.push(text(match direction {
             TransactionDirection::Incoming => "↓",
@@ -490,7 +507,7 @@ fn list_details<'a>(
             text(if tx.is_batch() {
                 localized_copy("Batch transaction")
             } else {
-                localized_copy("Bitcoin on-chain")
+                localized_copy(crate::chain::onchain_rail(chain))
             })
             .size(CAPTION_SIZE)
             .style(theme::text::secondary),
@@ -1092,6 +1109,8 @@ mod rbf_view_tests {
             tx_list_view(
                 7,
                 tx,
+                cache.chain(),
+                crate::app::view::light_theme(&cache),
                 BitcoinDisplayUnit::Sats,
                 converter,
                 true,
@@ -1134,6 +1153,8 @@ mod rbf_view_tests {
             tx_list_view(
                 7,
                 tx,
+                cache.chain(),
+                crate::app::view::light_theme(&cache),
                 BitcoinDisplayUnit::Sats,
                 converter,
                 true,

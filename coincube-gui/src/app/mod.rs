@@ -203,7 +203,7 @@ impl Panels {
 
         Self {
             current: Menu::Cube(crate::app::menu::CubeSubMenu::Overview),
-            activity: state::activity::Activity::new(spark_backend.clone()),
+            activity: state::activity::Activity::new(spark_backend.clone(), chain),
             imported_bitcoin: bitcoin_import.map(|import| {
                 let mut panel = state::imported_bitcoin::ImportedBitcoinPanel::new(
                     datadir.network_directory(chain),
@@ -301,7 +301,7 @@ impl Panels {
 
         Self {
             current: Menu::Cube(crate::app::menu::CubeSubMenu::Overview),
-            activity: state::activity::Activity::new(spark_backend.clone()),
+            activity: state::activity::Activity::new(spark_backend.clone(), cache.chain()),
             imported_bitcoin: None,
             global_home: GlobalHome::new(
                 wallet.clone(),

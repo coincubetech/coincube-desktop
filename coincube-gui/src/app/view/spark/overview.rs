@@ -776,7 +776,8 @@ mod tests {
         for (appearance, palette) in capture_tests::themes() {
             let mut cache = capture_tests::cache(appearance == "light", BalancePrivacy::Shown);
             cache.wallet_names.spark = Some("Daily spending".into());
-            let mut activity = crate::app::state::activity::Activity::new(None);
+            let mut activity =
+                crate::app::state::activity::Activity::new(None, crate::chain::ChainId::Bitcoin);
             drop(crate::app::state::State::update(
                 &mut activity,
                 None,
