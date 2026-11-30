@@ -5072,7 +5072,7 @@ mod tests {
     #[test]
     fn the_opening_face_turns_the_cube_above_the_quote_and_status() {
         use super::super::launcher_opening::Stage;
-        use coincube_ui::locale::{render_in, Language};
+        use coincube_ui::locale::Language;
         let cube = crate::app::settings::CubeSettings::new_with_raw_id(
             "fixture".into(),
             "Everyday".into(),
@@ -5114,53 +5114,58 @@ mod tests {
                             cancel: || (),
                             without_spark: || (),
                         };
-                        // The face's own frame: the heading, then the body
-                        // centred under it.
-                        let body = render_in(language, || {
-                            coincube_ui::worldview_copy::render_in(mode, || {
-                                let (heading, body) = opening_content(
-                                    &face,
-                                    false,
-                                    1.0,
-                                    520.0,
-                                    crate::loader::CUBE_LOADER_SIZE,
-                                );
-                                opening_details(heading, body, 44.0, 72.0)
-                            })
-                        });
-                        let appearance = if palette.mode == theme::palette::ThemeMode::Light {
-                            "light"
-                        } else {
-                            "dark"
-                        };
-                        let at =
-                            format!("opening-face-{language:?}-{mode:?}-{stage:?}-{appearance}");
-                        let shown = capture::inspect_rendered_filled(
-                            &at,
-                            body,
-                            (1024, 768),
-                            appearance,
-                            palette.with_worldview(mode),
-                        );
-                        shown.assert_cube_loader(
-                            &at,
-                            crate::loader::CUBE_LOADER_SIZE,
-                            &quote.text,
-                            "\u{2014} Author, Source",
-                            render_in(language, || stage.text()),
-                        );
-                        assert_eq!(
-                            shown.drawn_images(),
-                            capture::DrawnImages {
-                                raster: 0,
-                                vector: 1
-                            },
-                            "{at}: no picture beyond the heading's network coin and the Cube"
-                        );
+                        assert_opening_face_rendered(&face, language, mode, palette);
                     }
                 }
             }
         }
+    }
+
+    fn assert_opening_face_rendered(
+        face: &OpeningFace<'_, ()>,
+        language: coincube_ui::locale::Language,
+        mode: theme::WorldviewMode,
+        palette: theme::Theme,
+    ) {
+        use coincube_ui::locale::render_in;
+        let stage = face.stage;
+        // The face's own frame: the heading, then the body
+        // centred under it.
+        let body = render_in(language, || {
+            coincube_ui::worldview_copy::render_in(mode, || {
+                let (heading, body) =
+                    opening_content(face, false, 1.0, 520.0, crate::loader::CUBE_LOADER_SIZE);
+                opening_details(heading, body, 44.0, 72.0)
+            })
+        });
+        let appearance = if palette.mode == theme::palette::ThemeMode::Light {
+            "light"
+        } else {
+            "dark"
+        };
+        let at = format!("opening-face-{language:?}-{mode:?}-{stage:?}-{appearance}");
+        let shown = capture::inspect_rendered_filled(
+            &at,
+            body,
+            (1024, 768),
+            appearance,
+            palette.with_worldview(mode),
+        );
+        shown.assert_cube_loader(
+            &at,
+            crate::loader::CUBE_LOADER_SIZE,
+            &face.quote.text,
+            "\u{2014} Author, Source",
+            render_in(language, || stage.text()),
+        );
+        assert_eq!(
+            shown.drawn_images(),
+            capture::DrawnImages {
+                raster: 0,
+                vector: 1
+            },
+            "{at}: no picture beyond the heading's network coin and the Cube"
+        );
     }
 
     #[test]

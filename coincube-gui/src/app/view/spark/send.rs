@@ -4918,8 +4918,6 @@ mod tests {
     /// `MV-*-Proposed` boards.
     #[test]
     fn route_lists_open_on_receive_and_send_in_both_themes() {
-        use crate::app::state::spark::receive::SparkReceiveMethod;
-        use crate::app::view::spark::receive::ReceiveMenu;
         let directory = std::env::var("W5_CAPTURE_DIR").ok();
         let quote = Quote {
             id: String::new(),
@@ -4947,131 +4945,7 @@ mod tests {
                     ThemeMode::Dark => theme::Theme::dark(),
                     ThemeMode::Light => theme::Theme::light(),
                 };
-                let receive_menu = Menu::Spark(SparkSubMenu::Receive);
-                for (scenario, method, cross, open, row) in [
-                    ("receive", SparkReceiveMethod::Bolt11, None, None, None),
-                    (
-                        "receive-they-send",
-                        SparkReceiveMethod::Bolt11,
-                        None,
-                        Some(ReceiveMenu::TheySend),
-                        Some("spark-receive-method-lightning"),
-                    ),
-                    (
-                        "receive-they-send-tron",
-                        SparkReceiveMethod::Bolt11,
-                        Some(tron),
-                        Some(ReceiveMenu::TheySend),
-                        Some("spark-receive-method-lightning"),
-                    ),
-                    (
-                        "receive-you-receive",
-                        SparkReceiveMethod::Bolt11,
-                        None,
-                        Some(ReceiveMenu::YouReceive),
-                        Some("spark-receive-as-bitcoin"),
-                    ),
-                ] {
-                    let mut harness = Harness::new(
-                        receive_screen(&cache, &receive_menu, &quote, method, cross, open),
-                        outer,
-                    );
-                    harness.assert_no_horizontal_overflow(scenario);
-                    let probe = harness.probe();
-                    let pixels = harness.render_pixels(scenario, &theme, true);
-                    if let Some(row) = row {
-                        let bounds = probe.bounds(row).expect("an open list row");
-                        assert!(
-                            rendered_luma_range(&pixels, harness.size, bounds) >= 40,
-                            "{} {}: {} must read on the menu surface",
-                            scenario,
-                            appearance(mode),
-                            row
-                        );
-                        let min = if open == Some(ReceiveMenu::YouReceive) {
-                            crate::app::view::shared::picker::YOU_RECEIVE_MENU_MIN
-                        } else {
-                            crate::app::view::shared::picker::THEY_SEND_MENU_MIN
-                        };
-                        let menu = harness.overlay_bounds().expect("the open menu");
-                        assert_menu_fits(menu, min, outer, scenario, appearance(mode));
-                        if open == Some(ReceiveMenu::TheySend) {
-                            // P-Receive: USDt's five network chips on one line.
-                            let first = probe.text_bounds("Ethereum").expect("USDt's first chip");
-                            let last = probe.text_bounds("Liquid").expect("USDt's last chip");
-                            assert!(
-                                (first.y - last.y).abs() < 1.0,
-                                "{} {} {:?}: the USDt chips wrap",
-                                scenario,
-                                appearance(mode),
-                                outer
-                            );
-                        }
-                    }
-                    frames.push((scenario.to_owned(), pixels, harness.size));
-                }
-                let send_menu = spark_send_menu();
-                for (scenario, open, row) in [
-                    ("send", None, None),
-                    (
-                        "send-they-receive",
-                        Some(SendMenu::TheyReceive),
-                        Some(target_action_id(SparkSendTarget::Lightning)),
-                    ),
-                    (
-                        "send-you-send",
-                        Some(SendMenu::PayFrom),
-                        Some(PAY_FROM_BITCOIN_ID),
-                    ),
-                ] {
-                    let mut fixture = Fixture::new(SparkSendPhase::Idle).themed(mode);
-                    fixture.usdb_unavailable = None;
-                    fixture.stable = Some(coincube_spark_protocol::UsdbBalanceSnapshot {
-                        token_identifier: "btkn1synthetic".into(),
-                        balance: 50_000_000,
-                        decimals: 6,
-                        ticker: "USDB".into(),
-                    });
-                    let cache = fixture.cache();
-                    let element = crate::app::view::dashboard_payment(
-                        &send_menu,
-                        &cache,
-                        Some(crate::app::view::spark::sub_page_head(&cache, "Send").rule(
-                            coincube_ui::component::design::steps(
-                                &crate::app::view::spark::SEND_STEPS,
-                                0,
-                            ),
-                        )),
-                        {
-                            let mut view = fixture.view();
-                            view.open_menu = open;
-                            view.render()
-                        },
-                    );
-                    let mut harness = Harness::new(element, outer);
-                    harness.assert_no_horizontal_overflow(scenario);
-                    let probe = harness.probe();
-                    let pixels = harness.render_pixels(scenario, &theme, true);
-                    if let Some(row) = row {
-                        let bounds = probe.bounds(row).expect("an open list row");
-                        assert!(
-                            rendered_luma_range(&pixels, harness.size, bounds) >= 40,
-                            "{} {}: {} must read on the menu surface",
-                            scenario,
-                            appearance(mode),
-                            row
-                        );
-                        let menu = harness.overlay_bounds().expect("the open menu");
-                        assert_menu_fits(
-                            menu,
-                            crate::app::view::shared::picker::SEND_MENU_MIN,
-                            outer,
-                            scenario,
-                            appearance(mode),
-                        );
-                    }
-                    frames.push((scenario.to_owned(), pixels, harness.size));
-                }
+                capture_route_list_frames(&cache, &quote, tron, mode, &theme, outer, &mut frames);
                 if let Some(directory) = directory.as_deref() {
                     std::fs::create_dir_all(directory).expect("create the capture directory");
                     for (scenario, pixels, size) in frames {
@@ -5092,6 +4966,142 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn capture_route_list_frames(
+        cache: &Cache,
+        quote: &Quote,
+        tron: crate::services::sideshift::DepositOption,
+        mode: ThemeMode,
+        theme: &theme::Theme,
+        outer: (u32, u32),
+        frames: &mut Vec<(String, Vec<u8>, Size)>,
+    ) {
+        use crate::app::state::spark::receive::SparkReceiveMethod;
+        use crate::app::view::spark::receive::ReceiveMenu;
+
+        let receive_menu = Menu::Spark(SparkSubMenu::Receive);
+        for (scenario, method, cross, open, row) in [
+            ("receive", SparkReceiveMethod::Bolt11, None, None, None),
+            (
+                "receive-they-send",
+                SparkReceiveMethod::Bolt11,
+                None,
+                Some(ReceiveMenu::TheySend),
+                Some("spark-receive-method-lightning"),
+            ),
+            (
+                "receive-they-send-tron",
+                SparkReceiveMethod::Bolt11,
+                Some(tron),
+                Some(ReceiveMenu::TheySend),
+                Some("spark-receive-method-lightning"),
+            ),
+            (
+                "receive-you-receive",
+                SparkReceiveMethod::Bolt11,
+                None,
+                Some(ReceiveMenu::YouReceive),
+                Some("spark-receive-as-bitcoin"),
+            ),
+        ] {
+            let mut harness = Harness::new(
+                receive_screen(cache, &receive_menu, quote, method, cross, open),
+                outer,
+            );
+            harness.assert_no_horizontal_overflow(scenario);
+            let probe = harness.probe();
+            let pixels = harness.render_pixels(scenario, theme, true);
+            if let Some(row) = row {
+                let bounds = probe.bounds(row).expect("an open list row");
+                assert!(
+                    rendered_luma_range(&pixels, harness.size, bounds) >= 40,
+                    "{} {}: {} must read on the menu surface",
+                    scenario,
+                    appearance(mode),
+                    row
+                );
+                let min = if open == Some(ReceiveMenu::YouReceive) {
+                    crate::app::view::shared::picker::YOU_RECEIVE_MENU_MIN
+                } else {
+                    crate::app::view::shared::picker::THEY_SEND_MENU_MIN
+                };
+                let menu = harness.overlay_bounds().expect("the open menu");
+                assert_menu_fits(menu, min, outer, scenario, appearance(mode));
+                if open == Some(ReceiveMenu::TheySend) {
+                    // P-Receive: USDt's five network chips on one line.
+                    let first = probe.text_bounds("Ethereum").expect("USDt's first chip");
+                    let last = probe.text_bounds("Liquid").expect("USDt's last chip");
+                    assert!(
+                        (first.y - last.y).abs() < 1.0,
+                        "{} {} {:?}: the USDt chips wrap",
+                        scenario,
+                        appearance(mode),
+                        outer
+                    );
+                }
+            }
+            frames.push((scenario.to_owned(), pixels, harness.size));
+        }
+        let send_menu = spark_send_menu();
+        for (scenario, open, row) in [
+            ("send", None, None),
+            (
+                "send-they-receive",
+                Some(SendMenu::TheyReceive),
+                Some(target_action_id(SparkSendTarget::Lightning)),
+            ),
+            (
+                "send-you-send",
+                Some(SendMenu::PayFrom),
+                Some(PAY_FROM_BITCOIN_ID),
+            ),
+        ] {
+            let mut fixture = Fixture::new(SparkSendPhase::Idle).themed(mode);
+            fixture.usdb_unavailable = None;
+            fixture.stable = Some(coincube_spark_protocol::UsdbBalanceSnapshot {
+                token_identifier: "btkn1synthetic".into(),
+                balance: 50_000_000,
+                decimals: 6,
+                ticker: "USDB".into(),
+            });
+            let cache = fixture.cache();
+            let element = crate::app::view::dashboard_payment(
+                &send_menu,
+                &cache,
+                Some(crate::app::view::spark::sub_page_head(&cache, "Send").rule(
+                    coincube_ui::component::design::steps(&crate::app::view::spark::SEND_STEPS, 0),
+                )),
+                {
+                    let mut view = fixture.view();
+                    view.open_menu = open;
+                    view.render()
+                },
+            );
+            let mut harness = Harness::new(element, outer);
+            harness.assert_no_horizontal_overflow(scenario);
+            let probe = harness.probe();
+            let pixels = harness.render_pixels(scenario, theme, true);
+            if let Some(row) = row {
+                let bounds = probe.bounds(row).expect("an open list row");
+                assert!(
+                    rendered_luma_range(&pixels, harness.size, bounds) >= 40,
+                    "{} {}: {} must read on the menu surface",
+                    scenario,
+                    appearance(mode),
+                    row
+                );
+                let menu = harness.overlay_bounds().expect("the open menu");
+                assert_menu_fits(
+                    menu,
+                    crate::app::view::shared::picker::SEND_MENU_MIN,
+                    outer,
+                    scenario,
+                    appearance(mode),
+                );
+            }
+            frames.push((scenario.to_owned(), pixels, harness.size));
         }
     }
 }

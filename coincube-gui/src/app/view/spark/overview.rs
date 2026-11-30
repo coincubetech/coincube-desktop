@@ -1689,31 +1689,39 @@ mod tests {
                                 );
                             }
                         };
-                    for language in [
-                        coincube_ui::locale::Language::English,
-                        coincube_ui::locale::Language::Spanish,
-                    ] {
-                        coincube_ui::locale::render_in(language, || {
-                            for outer in &windows {
-                                let inspect = |share: bool| {
-                                    capture::inspect(
-                                        "spark-share-moves-nothing",
-                                        view(share).render(),
-                                        *outer,
-                                        "dark",
-                                        theme::Theme::dark(),
-                                    )
-                                };
-                                check(
-                                    inspect(false),
-                                    inspect(true),
-                                    format!("{:?} {:?}", language, outer),
-                                );
-                            }
-                        });
-                    }
+                    check_share_layout_in_both_languages(&windows, &view, &check);
                 }
             }
+        }
+    }
+
+    fn check_share_layout_in_both_languages<'a>(
+        windows: &[(u32, u32)],
+        view: &impl Fn(bool) -> SparkOverviewView<'a>,
+        check: &impl Fn(capture::Inspection, capture::Inspection, String),
+    ) {
+        for language in [
+            coincube_ui::locale::Language::English,
+            coincube_ui::locale::Language::Spanish,
+        ] {
+            coincube_ui::locale::render_in(language, || {
+                for outer in windows {
+                    let inspect = |share: bool| {
+                        capture::inspect(
+                            "spark-share-moves-nothing",
+                            view(share).render(),
+                            *outer,
+                            "dark",
+                            theme::Theme::dark(),
+                        )
+                    };
+                    check(
+                        inspect(false),
+                        inspect(true),
+                        format!("{:?} {:?}", language, outer),
+                    );
+                }
+            });
         }
     }
 

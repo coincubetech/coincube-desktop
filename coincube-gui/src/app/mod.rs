@@ -9432,6 +9432,32 @@ impl App {
         Task::none()
     }
 
+    fn route_transfer_from_wallet(
+        &mut self,
+        wallet: view::global_home::WalletKind,
+    ) -> Task<Message> {
+        // A wallet page's Transfer: the flow lives on the Overview
+        // route, so switch there (the side menu keeps the wallet
+        // selected), then open it from this wallet. A press that
+        // raced the button's state changing does nothing.
+        if self
+            .panels
+            .global_home
+            .wallet_transfer_entry(&self.cache, wallet)
+            != view::global_home::WalletTransferEntry::Ready
+        {
+            return Task::none();
+        }
+        let switch = self.update(Message::View(view::Message::Menu(Menu::Cube(
+            menu::CubeSubMenu::Overview,
+        ))));
+        let start =
+            self.panels
+                .global_home
+                .start_transfer_from(self.daemon.clone(), &self.cache, wallet);
+        Task::batch([switch, start])
+    }
+
     fn route_dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ImportedBitcoin(event) => return self.route_imported_bitcoin_event(*event),
@@ -9830,27 +9856,7 @@ impl App {
                 | view::Message::CopyWithToast(..),
             ) => return self.route_shell_view_action(message),
             Message::View(view::Message::Home(view::HomeMessage::TransferFromWallet(wallet))) => {
-                // A wallet page's Transfer: the flow lives on the Overview
-                // route, so switch there (the side menu keeps the wallet
-                // selected), then open it from this wallet. A press that
-                // raced the button's state changing does nothing.
-                if self
-                    .panels
-                    .global_home
-                    .wallet_transfer_entry(&self.cache, wallet)
-                    != view::global_home::WalletTransferEntry::Ready
-                {
-                    return Task::none();
-                }
-                let switch = self.update(Message::View(view::Message::Menu(Menu::Cube(
-                    menu::CubeSubMenu::Overview,
-                ))));
-                let start = self.panels.global_home.start_transfer_from(
-                    self.daemon.clone(),
-                    &self.cache,
-                    wallet,
-                );
-                return Task::batch([switch, start]);
+                return self.route_transfer_from_wallet(wallet);
             }
             msg @ Message::View(view::Message::Home(_)) => {
                 return self
@@ -14058,6 +14064,20 @@ pub(crate) mod tests {
         }
     }
 
+    async fn admitted_handoff_task_outputs(task: Task<Message>) -> Vec<Message> {
+        use iced::futures::StreamExt;
+
+        let mut outputs = Vec::new();
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(message) = action {
+                    outputs.push(message);
+                }
+            }
+        }
+        outputs
+    }
+
     async fn check_admitted_client_handoff(status: u16) {
         use httpmock::prelude::*;
         use iced::futures::StreamExt;
@@ -14220,14 +14240,7 @@ pub(crate) mod tests {
             Message::ConnectStreamReady(None),
         ] {
             let login = matches!(message, Message::InAppConnectLoginCompleted { .. });
-            let mut outputs = Vec::new();
-            if let Some(mut stream) = iced_runtime::task::into_stream(app.update(message)) {
-                while let Some(action) = stream.next().await {
-                    if let iced_runtime::Action::Output(message) = action {
-                        outputs.push(message);
-                    }
-                }
-            }
+            let outputs = admitted_handoff_task_outputs(app.update(message)).await;
             if login {
                 assert!(matches!(
                     &outputs[..],

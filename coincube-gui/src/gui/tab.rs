@@ -2048,7 +2048,7 @@ impl Tab {
                 let crate::pin_entry::PinEntrySuccess::LoadApp { connect_client, .. } =
                     &mut pin.on_success;
                 *connect_client = None;
-                pin.fail_open(if capability_revoked { "Bitcoin Blake2b is disabled. Check Global Settings before reopening this Cube." } else { "Connect session changed. Return Home and sign in again." }.into());
+                pin.fail_open(Self::fork_unlock_refusal(capability_revoked).into());
             }
             // The same for a passkey copy: its assertion must not open the
             // copy with the previous account's client.
@@ -2056,7 +2056,7 @@ impl Tab {
                 let crate::pin_entry::PinEntrySuccess::LoadApp { connect_client, .. } =
                     &mut unlock.on_success;
                 *connect_client = None;
-                unlock.fail_open(if capability_revoked { "Bitcoin Blake2b is disabled. Check Global Settings before reopening this Cube." } else { "Connect session changed. Return Home and sign in again." }.into());
+                unlock.fail_open(Self::fork_unlock_refusal(capability_revoked).into());
             }
             State::Installer(installer) if installer.context.bitcoin_config.chain.is_blake2b() => {
                 let (home, task) = Self::invalidate_fork_installer(installer, capability_revoked);
@@ -2072,6 +2072,14 @@ impl Tab {
             self.state = state;
         }
         command
+    }
+
+    fn fork_unlock_refusal(capability_revoked: bool) -> &'static str {
+        if capability_revoked {
+            "Bitcoin Blake2b is disabled. Check Global Settings before reopening this Cube."
+        } else {
+            "Connect session changed. Return Home and sign in again."
+        }
     }
 
     fn invalidate_fork_app(

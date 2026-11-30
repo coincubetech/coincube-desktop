@@ -1873,39 +1873,49 @@ async fn region_dividers_are_the_quiet_rule_and_the_sidebar_has_no_inner_rules()
                 left_edge
             );
 
-            // No rule inside the sidebar: nothing but rail between the Cube
-            // switcher and Overview, or between the last row and Settings,
-            // down the rail's middle. Nothing is hovered or focused, so the
-            // rows themselves draw no fill there.
-            let switcher = bounds_of(&targets.bounds, CUBE_SWITCHER_ID);
-            let overview = bounds_of(&targets.bounds, "tenshu.shell.nav.Overview");
-            let settings = bounds_of(&targets.bounds, SETTINGS_ID);
-            let last_wallet = bounds_of(&targets.bounds, "tenshu.shell.nav.Vault");
-            let x = (sidebar.x + sidebar.width / 2.0) as u32;
-            for (gap, from, to) in [
-                (
-                    "under the Cube switcher",
-                    switcher.y + switcher.height,
-                    overview.y,
-                ),
-                (
-                    "above Settings",
-                    last_wallet.y + last_wallet.height,
-                    settings.y,
-                ),
-            ] {
-                assert!(from < to, "{}: no gap to check, {}", gap, case);
-                for y in from.ceil() as u32..to.floor() as u32 {
-                    assert!(
-                        is_rail(at(x, y)),
-                        "a rule {} at y={}, {}: {:?}",
-                        gap,
-                        y,
-                        case,
-                        at(x, y)
-                    );
-                }
-            }
+            assert_sidebar_has_no_inner_rules(&targets.bounds, sidebar, &at, &is_rail, &case);
+        }
+    }
+}
+
+fn assert_sidebar_has_no_inner_rules(
+    bounds: &[(Id, Rectangle)],
+    sidebar: Rectangle,
+    at: &impl Fn(u32, u32) -> [u8; 3],
+    is_rail: &impl Fn([u8; 3]) -> bool,
+    case: &str,
+) {
+    // No rule inside the sidebar: nothing but rail between the Cube
+    // switcher and Overview, or between the last row and Settings,
+    // down the rail's middle. Nothing is hovered or focused, so the
+    // rows themselves draw no fill there.
+    let switcher = bounds_of(bounds, CUBE_SWITCHER_ID);
+    let overview = bounds_of(bounds, "tenshu.shell.nav.Overview");
+    let settings = bounds_of(bounds, SETTINGS_ID);
+    let last_wallet = bounds_of(bounds, "tenshu.shell.nav.Vault");
+    let x = (sidebar.x + sidebar.width / 2.0) as u32;
+    for (gap, from, to) in [
+        (
+            "under the Cube switcher",
+            switcher.y + switcher.height,
+            overview.y,
+        ),
+        (
+            "above Settings",
+            last_wallet.y + last_wallet.height,
+            settings.y,
+        ),
+    ] {
+        assert!(from < to, "{}: no gap to check, {}", gap, case);
+        for y in from.ceil() as u32..to.floor() as u32 {
+            assert!(
+                is_rail(at(x, y)),
+                "a rule {} at y={}, {}: {:?}",
+                gap,
+                y,
+                case,
+                at(x, y)
+            );
         }
     }
 }
@@ -1918,7 +1928,6 @@ async fn region_dividers_are_the_quiet_rule_and_the_sidebar_has_no_inner_rules()
 /// drawn between the name and the chevron, or under the name's line.
 #[test]
 fn switcher_is_the_mark_and_name_on_one_line_at_both_widths() {
-    use crate::app::view::shared::landing::capture;
     let long = "A very long Cube name that keeps going to test wrapping behaviour";
     let mut kept = Vec::new();
     for chain in [ChainId::Bitcoin, ChainId::Testnet4] {
@@ -1934,92 +1943,7 @@ fn switcher_is_the_mark_and_name_on_one_line_at_both_widths() {
                 ),
             ] {
                 for cube_name in [long, "Everyday"] {
-                    let mut ctx = fixture_context();
-                    ctx.network = chain;
-                    ctx.theme_mode = mode;
-                    ctx.cube_name = cube_name;
-                    let view = || -> Element<'_, Message> {
-                        container(identity(&ctx)).width(Length::Fixed(width)).into()
-                    };
-                    let shown = capture::inspect_full_window(
-                        "w6-switcher",
-                        view(),
-                        (width as u32, 60),
-                        "dark",
-                        theme,
-                    );
-                    let case = format!("{:?} {} {:?} {:?}", chain, width, mode, cube_name);
-                    // One text: the name. No network label, no coin row.
-                    assert_eq!(shown.text.len(), 1, "{}: {:?}", case, shown.text);
-                    let (name, bounds) = shown.text[0].clone();
-                    let network = network_label(chain);
-                    assert!(!name.contains(network), "{}: {:?}", case, name);
-                    if cube_name == long {
-                        assert!(name.ends_with('…'), "{}: {:?}", case, name);
-                        assert!(
-                            long.starts_with(name.trim_end_matches('…')),
-                            "{}: {:?}",
-                            case,
-                            name
-                        );
-                        if mode == coincube_ui::theme::palette::ThemeMode::Dark {
-                            kept.push((width, name.chars().count()));
-                        }
-                    } else {
-                        assert_eq!(name, "Everyday", "{}", case);
-                    }
-                    // `.cubeidt.cid1 b`: one 15px line.
-                    assert!(bounds.height < 24.0, "{}: {:?}", case, bounds);
-
-                    let pixels = capture::render_pixels(view(), (width as u32, 60), &theme, None);
-                    let control = pixels.bounds(&iced::widget::Id::new(CUBE_SWITCHER_ID));
-                    // The chevron is the last 16px inside the 10px padding.
-                    let chevron = control.x + control.width - 10.0 - 16.0;
-                    assert!(
-                        bounds.x + bounds.width <= chevron - 9.0 + 0.5,
-                        "{}: the name {:?} runs into the chevron at {}",
-                        case,
-                        bounds,
-                        chevron
-                    );
-                    let rest = pixels.at(1, 1);
-                    let blank = |x: u32, y: u32| {
-                        coincube_ui::theme::design::separation::delta_e(pixels.at(x, y), rest) < 1.0
-                    };
-                    let (top, bottom) = (
-                        control.y as u32 + 2,
-                        (control.y + control.height) as u32 - 2,
-                    );
-                    // The name is drawn…
-                    let name_drawn = (bounds.x as u32..(bounds.x + bounds.width) as u32).any(|x| {
-                        (bounds.y as u32..(bounds.y + bounds.height) as u32).any(|y| !blank(x, y))
-                    });
-                    assert!(name_drawn, "{}: no name drawn", case);
-                    // …nothing between its end and the chevron…
-                    for x in (bounds.x + bounds.width).ceil() as u32 + 1..chevron.floor() as u32 - 1
-                    {
-                        for y in top..bottom {
-                            assert!(
-                                blank(x, y),
-                                "{}: ink at ({}, {}) after the name",
-                                case,
-                                x,
-                                y
-                            );
-                        }
-                    }
-                    // …and no second line under it (the old network row).
-                    for x in bounds.x as u32..(bounds.x + bounds.width) as u32 {
-                        for y in (bounds.y + bounds.height).ceil() as u32 + 2..bottom {
-                            assert!(
-                                blank(x, y),
-                                "{}: ink at ({}, {}) under the name",
-                                case,
-                                x,
-                                y
-                            );
-                        }
-                    }
+                    assert_switcher_scenario(chain, width, mode, theme, cube_name, long, &mut kept);
                 }
             }
         }
@@ -2032,4 +1956,94 @@ fn switcher_is_the_mark_and_name_on_one_line_at_both_widths() {
             .unwrap()
     };
     assert!(at(FULL_WIDTH) > at(COMPACT_WIDTH), "{:?}", kept);
+}
+
+fn assert_switcher_scenario(
+    chain: ChainId,
+    width: f32,
+    mode: theme::palette::ThemeMode,
+    theme: theme::Theme,
+    cube_name: &'static str,
+    long: &str,
+    kept: &mut Vec<(f32, usize)>,
+) {
+    use crate::app::view::shared::landing::capture;
+    let mut ctx = fixture_context();
+    ctx.network = chain;
+    ctx.theme_mode = mode;
+    ctx.cube_name = cube_name;
+    let view =
+        || -> Element<'_, Message> { container(identity(&ctx)).width(Length::Fixed(width)).into() };
+    let shown =
+        capture::inspect_full_window("w6-switcher", view(), (width as u32, 60), "dark", theme);
+    let case = format!("{:?} {} {:?} {:?}", chain, width, mode, cube_name);
+    // One text: the name. No network label, no coin row.
+    assert_eq!(shown.text.len(), 1, "{}: {:?}", case, shown.text);
+    let (name, bounds) = shown.text[0].clone();
+    let network = network_label(chain);
+    assert!(!name.contains(network), "{}: {:?}", case, name);
+    if cube_name == long {
+        assert!(name.ends_with('…'), "{}: {:?}", case, name);
+        assert!(
+            long.starts_with(name.trim_end_matches('…')),
+            "{}: {:?}",
+            case,
+            name
+        );
+        if mode == coincube_ui::theme::palette::ThemeMode::Dark {
+            kept.push((width, name.chars().count()));
+        }
+    } else {
+        assert_eq!(name, "Everyday", "{}", case);
+    }
+    // `.cubeidt.cid1 b`: one 15px line.
+    assert!(bounds.height < 24.0, "{}: {:?}", case, bounds);
+
+    let pixels = capture::render_pixels(view(), (width as u32, 60), &theme, None);
+    let control = pixels.bounds(&iced::widget::Id::new(CUBE_SWITCHER_ID));
+    // The chevron is the last 16px inside the 10px padding.
+    let chevron = control.x + control.width - 10.0 - 16.0;
+    assert!(
+        bounds.x + bounds.width <= chevron - 9.0 + 0.5,
+        "{}: the name {:?} runs into the chevron at {}",
+        case,
+        bounds,
+        chevron
+    );
+    let rest = pixels.at(1, 1);
+    let blank = |x: u32, y: u32| {
+        coincube_ui::theme::design::separation::delta_e(pixels.at(x, y), rest) < 1.0
+    };
+    let (top, bottom) = (
+        control.y as u32 + 2,
+        (control.y + control.height) as u32 - 2,
+    );
+    // The name is drawn…
+    let name_drawn = (bounds.x as u32..(bounds.x + bounds.width) as u32)
+        .any(|x| (bounds.y as u32..(bounds.y + bounds.height) as u32).any(|y| !blank(x, y)));
+    assert!(name_drawn, "{}: no name drawn", case);
+    // …nothing between its end and the chevron…
+    for x in (bounds.x + bounds.width).ceil() as u32 + 1..chevron.floor() as u32 - 1 {
+        for y in top..bottom {
+            assert!(
+                blank(x, y),
+                "{}: ink at ({}, {}) after the name",
+                case,
+                x,
+                y
+            );
+        }
+    }
+    // …and no second line under it (the old network row).
+    for x in bounds.x as u32..(bounds.x + bounds.width) as u32 {
+        for y in (bounds.y + bounds.height).ceil() as u32 + 2..bottom {
+            assert!(
+                blank(x, y),
+                "{}: ink at ({}, {}) under the name",
+                case,
+                x,
+                y
+            );
+        }
+    }
 }

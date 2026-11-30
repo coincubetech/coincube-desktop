@@ -373,7 +373,6 @@ fn a_mode_switch_changes_network_names_and_voice_lines_and_no_colour() {
 #[test]
 fn every_cube_loader_turns_the_cube_above_the_quote_and_status() {
     let quote = fixture_quote("loading");
-    let attribution = "\u{2014} Author, Source";
     let error = crate::loader::Step::Error(Box::new(crate::loader::Error::Unexpected(
         "Fixture startup error".into(),
     )));
@@ -406,99 +405,108 @@ fn every_cube_loader_turns_the_cube_above_the_quote_and_status() {
             (WorldviewMode::Luke, "luke"),
         ] {
             for (appearance, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
-                let theme = theme.with_worldview(mode);
-                let scenario = |screen: &str| format!("cube-loader-{language:?}-{name}-{screen}");
-                let rail_icons = capture::inspect_rendered_filled(
-                    &scenario("rail"),
-                    crate::home::launcher_presenter::opening_rail::<()>(&project_opening(
-                        "Everyday",
-                        ChainId::Bitcoin,
-                    )),
-                    (1024, 768),
-                    appearance,
-                    theme,
-                )
-                .drawn_images()
-                .vector;
-                for (index, step) in steps.iter().enumerate() {
-                    let status = render_in(language, || match step {
-                        crate::loader::Step::Connecting => {
-                            coincube_ui::locale::Text::ConnectingToDaemon.get()
-                        }
-                        crate::loader::Step::StartingDaemon { .. } => {
-                            coincube_ui::locale::Text::StartingDaemon.get()
-                        }
-                        crate::loader::Step::FullScan { .. } => {
-                            coincube_ui::locale::Text::ScanningTheBlockchain.get()
-                        }
-                        crate::loader::Step::Syncing { progress, .. } if *progress > 0.98 => {
-                            coincube_ui::locale::Text::AlmostThere.get()
-                        }
-                        crate::loader::Step::Syncing { .. } => {
-                            coincube_ui::locale::Text::SyncingBlockchain.get()
-                        }
-                        crate::loader::Step::Error(_) => {
-                            coincube_ui::locale::Text::TenshuFailedToStart.get()
-                        }
-                    });
-                    // The 768 px minimum window as well as a tall one.
-                    for size in [(1024, 900), (1024, 768)] {
-                        let screens = [
-                            (
-                                "loader",
-                                0,
-                                render_in(language, || {
-                                    coincube_ui::worldview_copy::render_in(mode, || {
-                                        crate::loader::view(step, &quote)
-                                    })
-                                }),
-                            ),
-                            (
-                                "launcher-opening",
-                                rail_icons,
-                                render_in(language, || {
-                                    coincube_ui::worldview_copy::render_in(mode, || {
-                                        opening_body(
-                                            project_opening("Everyday", ChainId::Bitcoin),
-                                            step,
-                                            &quote,
-                                            false,
-                                        )
-                                    })
-                                }),
-                            ),
-                        ];
-                        for (screen, icons, view) in screens {
-                            let at = scenario(&format!("{screen}-{index}-{appearance}-{}", size.1));
-                            let shown = capture::inspect_rendered_filled(
-                                &at, view, size, appearance, theme,
-                            );
-                            // Full size, except the error under the opening rail:
-                            // its banner and the rail leave the frame under 640 px
-                            // on the 768 px window, so the Cube is compact there.
-                            let side = if screen == "launcher-opening"
-                                && matches!(step, crate::loader::Step::Error(_))
-                                && size.1 == 768
-                            {
-                                crate::loader::CUBE_LOADER_COMPACT_SIZE
-                            } else {
-                                crate::loader::CUBE_LOADER_SIZE
-                            };
-                            shown.assert_cube_loader(&at, side, &quote.text, attribution, status);
-                            assert_eq!(
-                                shown.drawn_images(),
-                                capture::DrawnImages {
-                                    raster: 0,
-                                    vector: icons
-                                },
-                                "{at}: no picture beyond the turning Cube"
-                            );
-                            // An error is not loading: its Cube holds still.
-                            let error = matches!(step, crate::loader::Step::Error(_));
-                            assert_eq!(shown.still_cubes().len(), usize::from(error), "{}", at);
-                        }
-                    }
-                }
+                assert_cube_loaders_rendered(
+                    &steps, &quote, language, mode, name, appearance, theme,
+                );
+            }
+        }
+    }
+}
+
+fn assert_cube_loaders_rendered(
+    steps: &[crate::loader::Step],
+    quote: &Quote,
+    language: Language,
+    mode: WorldviewMode,
+    name: &str,
+    appearance: &str,
+    theme: Theme,
+) {
+    let attribution = "\u{2014} Author, Source";
+    let theme = theme.with_worldview(mode);
+    let scenario = |screen: &str| format!("cube-loader-{language:?}-{name}-{screen}");
+    let rail_icons = capture::inspect_rendered_filled(
+        &scenario("rail"),
+        crate::home::launcher_presenter::opening_rail::<()>(&project_opening(
+            "Everyday",
+            ChainId::Bitcoin,
+        )),
+        (1024, 768),
+        appearance,
+        theme,
+    )
+    .drawn_images()
+    .vector;
+    for (index, step) in steps.iter().enumerate() {
+        let status = render_in(language, || match step {
+            crate::loader::Step::Connecting => coincube_ui::locale::Text::ConnectingToDaemon.get(),
+            crate::loader::Step::StartingDaemon { .. } => {
+                coincube_ui::locale::Text::StartingDaemon.get()
+            }
+            crate::loader::Step::FullScan { .. } => {
+                coincube_ui::locale::Text::ScanningTheBlockchain.get()
+            }
+            crate::loader::Step::Syncing { progress, .. } if *progress > 0.98 => {
+                coincube_ui::locale::Text::AlmostThere.get()
+            }
+            crate::loader::Step::Syncing { .. } => {
+                coincube_ui::locale::Text::SyncingBlockchain.get()
+            }
+            crate::loader::Step::Error(_) => coincube_ui::locale::Text::TenshuFailedToStart.get(),
+        });
+        // The 768 px minimum window as well as a tall one.
+        for size in [(1024, 900), (1024, 768)] {
+            let screens = [
+                (
+                    "loader",
+                    0,
+                    render_in(language, || {
+                        coincube_ui::worldview_copy::render_in(mode, || {
+                            crate::loader::view(step, quote)
+                        })
+                    }),
+                ),
+                (
+                    "launcher-opening",
+                    rail_icons,
+                    render_in(language, || {
+                        coincube_ui::worldview_copy::render_in(mode, || {
+                            opening_body(
+                                project_opening("Everyday", ChainId::Bitcoin),
+                                step,
+                                quote,
+                                false,
+                            )
+                        })
+                    }),
+                ),
+            ];
+            for (screen, icons, view) in screens {
+                let at = scenario(&format!("{screen}-{index}-{appearance}-{}", size.1));
+                let shown = capture::inspect_rendered_filled(&at, view, size, appearance, theme);
+                // Full size, except the error under the opening rail:
+                // its banner and the rail leave the frame under 640 px
+                // on the 768 px window, so the Cube is compact there.
+                let side = if screen == "launcher-opening"
+                    && matches!(step, crate::loader::Step::Error(_))
+                    && size.1 == 768
+                {
+                    crate::loader::CUBE_LOADER_COMPACT_SIZE
+                } else {
+                    crate::loader::CUBE_LOADER_SIZE
+                };
+                shown.assert_cube_loader(&at, side, &quote.text, attribution, status);
+                assert_eq!(
+                    shown.drawn_images(),
+                    capture::DrawnImages {
+                        raster: 0,
+                        vector: icons
+                    },
+                    "{at}: no picture beyond the turning Cube"
+                );
+                // An error is not loading: its Cube holds still.
+                let error = matches!(step, crate::loader::Step::Error(_));
+                assert_eq!(shown.still_cubes().len(), usize::from(error), "{}", at);
             }
         }
     }

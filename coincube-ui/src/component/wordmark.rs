@@ -222,6 +222,22 @@ mod tests {
         assert_eq!(texts.0, vec![(WORD.to_owned(), node.bounds())]);
     }
 
+    fn count_full_ink_pixels(
+        width: u32,
+        height: u32,
+        along: &impl Fn(usize, usize) -> f32,
+    ) -> usize {
+        let mut inked = 0;
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                if along(x, y) > 0.9 {
+                    inked += 1;
+                }
+            }
+        }
+        inked
+    }
+
     /// Every drawn pixel lies between the background and the ink: one colour,
     /// antialiased, with no second tone anywhere in the word.
     #[test]
@@ -277,14 +293,7 @@ mod tests {
                 }
                 t
             };
-            let mut inked = 0;
-            for y in 0..height as usize {
-                for x in 0..width as usize {
-                    if along(x, y) > 0.9 {
-                        inked += 1;
-                    }
-                }
-            }
+            let inked = count_full_ink_pixels(width, height, &along);
             // Each letter's stems reach the full ink: no letter is a second,
             // lighter or darker tone of the same hue.
             let glyphs = Layout::new(&node).children().next().unwrap();
