@@ -875,6 +875,11 @@ class FreshRunner(Runner):
     def preflight_capacity(self, *, cleaned=False):
         if getattr(self.phone, "v3", False):
             if "baseline_key_ids" in self.artifacts:
+                if self.artifacts.get("phone_key_creation_started"):
+                    # Capacity was consumed by this durable attempt. Reconcile
+                    # its exact row/context, never demand or create another slot.
+                    self.stage_v3_phone_key()
+                    return self.artifacts["v3_key_creation"]["keychain_id"]
                 return self.require_v3_creation_capacity(self.keys())
             if "qa_cleanup" in self.config and not cleaned and qa_cleanup.reconcile_capacity(self):
                 return self.preflight_capacity(cleaned=True)
@@ -959,7 +964,8 @@ class FreshRunner(Runner):
         if (any(k.get("keychainId") != chain["id"] for k in network_keys)
                 or (chain["network"] == "" and any(k.get("keychainId") == chain["id"] for k in keys))):
             raise Failed("SIGNER_KEYCHAIN", "Existing keys contradict the selected network keychain.")
-        if chain["noOfKeys"] >= chain["keyLimit"] or len(network_keys) >= limit:
+        if (chain["noOfKeys"] >= chain["keyLimit"] or len(network_keys) >= chain["keyLimit"]
+                or len(network_keys) >= limit):
             raise Blocked("SIGNER_LIMIT", "The disposable account lacks verified fresh Testnet4 capacity.")
         return chain["id"]
 

@@ -677,3 +677,51 @@ def test_created_key_reconciliation_does_not_require_another_free_slot(runner):
     runner.onboarding.reconcile_pin = lambda _: None
     runner.stage_v3_phone_key()
     assert runner.artifacts['target_key_id'] == '8'
+
+
+@pytest.mark.parametrize('changed', [None, 'cube', 'keychain', 'baseline', 'unresolved'])
+def test_whole_phone_setup_resume_reconciles_consumed_last_slot(runner, monkeypatch, changed):
+    runner.keys = lambda: []
+    with pytest.raises(Blocked): runner.stage_v3_phone_key()
+    runner.keys = lambda: [key()]
+    runner.onboarding.reconcile_pin = lambda _: None
+    runner.stage_v3_phone_key()  # Genuine target adoption and cleared PIN purpose.
+    assert runner.artifacts['target_key_id'] == '8'
+    runner.config['ios']['qa_build'] = {'configured': True}
+    runner.config['qa_cleanup'] = {'version': 1, 'preserve_runs': []}
+    runner.strict = None
+    runner.deferred_phone_purpose = None
+    runner.onboarding.setup = lambda: None
+    runner.phone.check_account = lambda _: None
+    runner.onboarding.create_v3_key = lambda *_: pytest.fail('No Create on completed/unresolved resume')
+    monkeypatch.setattr(provisioning.qa_cleanup, 'reconcile_capacity', lambda _: pytest.fail('No cleanup after attempt'))
+    monkeypatch.setattr(provisioning.qa_cleanup, 'ensure_capacity', lambda _: pytest.fail('No cleanup after attempt'))
+    runner.capacity_plan['data']['entitlements']['personalKeyLimit'] = 1
+    runner.capacity_chains['data']['keychains'][0].update(noOfKeys=1, keyLimit=1)
+    row = key()
+    if changed == 'cube': row['cubeId'] = 9
+    if changed == 'keychain': row['keychainId'] = 9
+    if changed == 'baseline': runner.artifacts['baseline_key_ids'] = ['999']
+    runner.keys = lambda: [] if changed == 'unresolved' else [row]
+    if changed:
+        with pytest.raises(Blocked): runner.stage_phone_setup()
+    else:
+        runner.stage_phone_setup()
+        assert runner.artifacts['target_key_id'] == '8'
+        assert runner.artifacts['phone_account_validation']['process'] == PROCESS
+
+
+@pytest.mark.parametrize('observed,server,chain_limit,plan_limit,allowed', [
+    (4, 2, 3, 5, False), (3, 2, 3, 5, False),
+    (2, 1, 5, 2, False), (2, 2, 3, 5, True),
+])
+def test_observed_network_inventory_obeys_both_capacity_limits(runner, observed, server, chain_limit, plan_limit, allowed):
+    runner.capacity_chains['data']['keychains'][0].update(noOfKeys=server, keyLimit=chain_limit)
+    runner.capacity_plan['data']['entitlements']['personalKeyLimit'] = plan_limit
+    keys = [{**key(), 'id': i + 1} for i in range(observed)]
+    if allowed:
+        assert runner.require_v3_creation_capacity(keys) == 5
+    else:
+        with pytest.raises(Blocked) as error: runner.require_v3_creation_capacity(keys)
+        assert error.value.code == 'SIGNER_LIMIT'
+        assert 'v3_key_creation' not in runner.artifacts
