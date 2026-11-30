@@ -1586,8 +1586,18 @@ impl PsbtState {
                 entangled: self.entangled_inputs(cache),
                 broadcast_ready: self.broadcast_ready(cache),
                 checking: self.entangled_check.in_flight(),
+                split_checking: self.split_key_checking(cache),
                 unresolved: self.unresolved_inputs(),
             })
+    }
+
+    /// A re-qualification of this spend's split-key candidate is running: the
+    /// review reads as replayable until it lands, and may turn to *Split*.
+    fn split_key_checking(&self, cache: &Cache) -> bool {
+        match (&self.split_key_check, self.split_key_candidate(cache)) {
+            (SplitKeyCheck::InFlight { key, .. }, Some((_, candidate))) => *key == candidate,
+            _ => false,
+        }
     }
 
     pub fn view<'a>(&'a self, cache: &'a Cache) -> Element<'a, view::Message> {

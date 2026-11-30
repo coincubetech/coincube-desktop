@@ -83,6 +83,9 @@ pub struct ReplayPill<'a> {
     /// The spend screen is re-checking the inputs against the twin chain
     /// right now; Broadcast waits for the answer.
     pub checking: bool,
+    /// The split key of this spend is being re-qualified right now; until the
+    /// answer lands the spend reads as replayable but may turn out *Split*.
+    pub split_checking: bool,
     /// Inputs (by index) the re-check could not get an answer for.
     pub unresolved: Vec<usize>,
 }
@@ -92,25 +95,57 @@ pub struct ReplayPill<'a> {
 /// also exist on Bitcoin (`#276` I13), a warning above it names the input and
 /// offers **Split first**; sending anyway stays the user's choice.
 fn replay_status_view<'a>(pill: &ReplayPill<'a>) -> Element<'a, Message> {
-    let (label, tone) = replay::pill_copy(&pill.review.status(), &pill.entangled);
-    let confirmed = replay::confirmed_entangled_inputs(&pill.review.status(), &pill.entangled);
-    let style: fn(&theme::Theme) -> iced::widget::container::Style = match tone {
-        PillTone::Success => theme::pill::success,
-        PillTone::Warning => theme::pill::warning,
-        PillTone::Neutral => theme::pill::simple,
-    };
-    let mut column = Column::new().spacing(10).padding(15).push(
-        Row::new()
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .push(p1_bold(localized_copy("Replay")))
-            .push(
-                Container::new(p2_regular(label))
-                    .padding(10)
-                    .center_x(Length::Shrink)
-                    .style(style),
+    use coincube_ui::component::design::{status_chip, text as tt};
+    use coincube_ui::theme::design::{text as tone_text, Tone};
+    let status = pill.review.status();
+    // A split-key re-qualification can still turn a replayable spend into a
+    // split one: say it is being checked rather than flash the warning.
+    let split_checking =
+        pill.split_checking && matches!(status, replay::ReplayStatus::Replayable { .. });
+    let (state, detail, tone) = if split_checking {
+        (
+            localized_format!("Checking", "Comprobando"),
+            localized_format!(
+                "Checking whether this spends a split coin. This can take a minute.",
+                "Comprobando si este gasto usa una moneda separada. Puede tardar un minuto."
             ),
-    );
+            Tone::Muted,
+        )
+    } else {
+        let (state, detail, tone) = replay::card_copy(&status, &pill.entangled);
+        let tone = match tone {
+            PillTone::Success => Tone::Good,
+            PillTone::Warning => Tone::Warn,
+            PillTone::Neutral => Tone::Muted,
+        };
+        (state, detail, tone)
+    };
+    let detail_row = Row::new()
+        .align_y(Alignment::End)
+        .push(
+            tt::caption(detail)
+                .style(tone_text::muted)
+                .wrapping(Wrapping::Word),
+        )
+        .push_maybe(
+            split_checking
+                .then(|| spinner::ellipsis(|dots| tt::caption(dots).style(tone_text::muted))),
+        );
+    let mut column = Column::new()
+        .spacing(12)
+        .push(
+            Row::new()
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .push(tt::section(localized_copy("Replay")).width(Length::Fill))
+                .push(status_chip(None, state, tone)),
+        )
+        .push(detail_row);
+    if split_checking {
+        // The acknowledgement and entanglement copy wait for the verdict.
+        return column.into();
+    }
+    let confirmed = replay::confirmed_entangled_inputs(&status, &pill.entangled);
     if let Some(warning) = replay::confirmed_entangled_copy(&confirmed) {
         column = column
             .push(p2_regular(warning).style(theme::text::warning))
@@ -122,7 +157,16 @@ fn replay_status_view<'a>(pill: &ReplayPill<'a>) -> Element<'a, Message> {
     if pill.review.status().needs_acknowledgement() {
         if pill.checking {
             column = column.push(
-                p2_regular(localized_copy(replay::CHECKING_COPY)).style(theme::text::secondary),
+                Row::new()
+                    .align_y(Alignment::End)
+                    .push(
+                        p2_regular(localized_copy(replay::CHECKING_COPY))
+                            .style(theme::text::secondary)
+                            .wrapping(Wrapping::Word),
+                    )
+                    .push(spinner::ellipsis(|dots| {
+                        p2_regular(dots).style(theme::text::secondary)
+                    })),
             );
         } else if !pill.unresolved.is_empty() {
             let (noun, verb) = if pill.unresolved.len() == 1 {
