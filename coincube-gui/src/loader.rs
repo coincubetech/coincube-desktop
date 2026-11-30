@@ -1436,7 +1436,8 @@ pub(crate) const CUBE_LOADER_SIZE: f32 = 192.0;
 /// window under about 640 px of stage): 4 px to each grid unit, kept small so
 /// a stalled stage's action stays in view.
 pub(crate) const CUBE_LOADER_COMPACT_SIZE: f32 = 96.0;
-/// The Cube loader's Cube on a stage `height` px tall: compact where the
+/// The Cube loader's Cube in a frame `height` px tall (the loader's frame,
+/// padding included, or the Launcher's opening face): compact where the
 /// quote, status and actions would otherwise crowd. The minimum window is
 /// 768 screen points whatever the zoom, so at 150% a loader has 512 px.
 pub(crate) fn cube_loader_size(height: f32) -> f32 {
@@ -1614,7 +1615,10 @@ pub(crate) fn view_with_retry<'a>(
 }
 
 /// A Cube loader screen: `content` is built for the Cube side that suits the
-/// frame's height ([`cube_loader_size`]), then centred in it.
+/// frame's height ([`cube_loader_size`]), then centred in it. Where even the
+/// compact group is taller than the frame (the startup error under the
+/// Launcher's opening rail on a zoomed window), it scrolls rather than
+/// squeezing its last lines and actions to nothing.
 pub fn cover<'a, T: 'a + Clone, C: Into<Element<'a, T>>>(
     warn: Option<(&'static str, &Error)>,
     content: impl Fn(f32) -> C + 'a,
@@ -1623,7 +1627,11 @@ pub fn cover<'a, T: 'a + Clone, C: Into<Element<'a, T>>>(
         .push(warn.map(|w| notification::warning(w.0.to_string(), w.1.to_string())))
         .push(crate::app::view::responsive(move |size: iced::Size| {
             Container::new(
-                Container::new(content(cube_loader_size(size.height))).id(cube_loader_group_id()),
+                iced::widget::scrollable(
+                    Container::new(content(cube_loader_size(size.height)))
+                        .id(cube_loader_group_id()),
+                )
+                .height(Length::Shrink),
             )
             .center_x(iced::Length::Fill)
             .center_y(iced::Length::Fill)
