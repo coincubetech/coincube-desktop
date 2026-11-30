@@ -348,12 +348,34 @@ class Phone:
             raise Blocked("REQUEST_QUEUE_CONTEXT", "Queue entry requires the same process and intended Testnet4 Cube.")
         # The alert only turns the Cube. Only the actual Review button opens
         # /signing; label-set cardinality is not control/route identity.
-        if len(self.matching_buttons("Review")) != 1:
-            raise Blocked("REQUEST_QUEUE_CONTEXT", "One actual current-Cube Review button is required.")
         receipt = {"request_id": request_id, "session_id": session_id, "process": process,
-                   "cube_uuid": artifacts["cube_uuid"], "phase": "review_dispatched"}
+                   "cube_uuid": artifacts["cube_uuid"]}
+        reviews = self.matching_buttons("Review")
+        if len(reviews) > 1:
+            raise Blocked("REQUEST_QUEUE_CONTEXT", "The current-Cube Review control is ambiguous; no tap was sent.")
+        if not reviews:
+            if "This Cube needs your approval" not in labels:
+                raise Blocked("REQUEST_QUEUE_CONTEXT", "Exactly one source-backed current-Cube review entry is required.")
+            if time.monotonic() >= until:
+                raise Blocked("REQUEST_DELIVERY", "Queue prechecks consumed the original discovery interval.")
+            journal.artifact("v3_queue_entry", {**receipt, "phase": "face_turn_dispatched"})
+            self.click("This Cube needs your approval", deadline=until)
+            while True:
+                labels = self.labels()
+                if (self.process_identity() != process or not self.public_home(labels)
+                        or not self.current_v3_cube(artifacts["cube_name"], labels)):
+                    raise Blocked("REQUEST_QUEUE_CONTEXT", "Turning the Cube left Home, the process or the intended Cube.")
+                reviews = self.matching_buttons("Review")
+                if len(reviews) > 1:
+                    raise Blocked("REQUEST_QUEUE_CONTEXT", "The turned Cube has ambiguous Review controls.")
+                if len(reviews) == 1:
+                    break
+                if time.monotonic() >= until:
+                    raise Blocked("REQUEST_QUEUE_UNCERTAIN", "The approval face did not appear; no turn is repeated.")
+                time.sleep(.25)
         if time.monotonic() >= until:
             raise Blocked("REQUEST_DELIVERY", "Queue prechecks consumed the original discovery interval.")
+        receipt["phase"] = "review_dispatched"
         journal.artifact("v3_queue_entry", dict(receipt))
         self.click("Review", deadline=until, button=True)
         while True:

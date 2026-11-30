@@ -166,7 +166,7 @@ def test_queue_guards_fail_without_approval_or_pin(failure):
     if failure == "cube":
         p.current_v3_cube = lambda *a: False
     if failure == "back":
-        p.matching_controls = lambda _: [object(), object()]
+        p.matching_controls = lambda label, **k: [object()] if k.get("button") else [object(), object()]
     if failure == "lost_back":
         def click(label, **kwargs):
             clicks.append(label)
@@ -178,6 +178,72 @@ def test_queue_guards_fail_without_approval_or_pin(failure):
     assert all(c in {"Review", "Back"} for c in clicks)
     if failure == "lost_back":
         assert j.data["artifacts"]["v3_queue_entry"]["phase"] == "back_dispatched"
+
+
+def test_merged_review_and_alert_strings_still_select_the_one_review_button():
+    p, j = queue_phone()
+    views = iter([{"More", "Review", "This Cube needs your approval"}, {"Approve this payment?"}, {"Pending Requests"}])
+    p.labels = lambda: next(views)
+    lookups = []
+    p.matching_buttons = lambda label: lookups.append(label) or [object()]
+    clicks = []
+    p.click = lambda label, **k: clicks.append((label, k.get("button", False)))
+    p.open_v3_queue("request", "session", j, 5, before_queue=lambda: True)
+    assert clicks == [("Review", True), ("Back", False)]
+    assert "Review" in lookups
+
+
+@pytest.mark.parametrize("reviews", [0, 2])
+def test_review_button_must_be_unique_and_alert_text_alone_never_opens_signing(reviews):
+    p, j = queue_phone()
+    p.labels = lambda: {"More"}
+    p.matching_buttons = lambda label: [object()] * reviews
+    p.click = lambda *a, **k: pytest.fail("No tap without one Review button or the approval alert")
+    with pytest.raises(Blocked) as error:
+        p.open_v3_queue("request", "session", j, 5, before_queue=lambda: True)
+    assert error.value.code == "REQUEST_QUEUE_CONTEXT" and "v3_queue_entry" not in j.data["artifacts"]
+
+
+def test_approval_alert_only_turns_the_cube_then_review_is_tapped_once():
+    p, j = queue_phone()
+    views = iter([{"More", "This Cube needs your approval"}, {"More", "Review"},
+                  {"Approve this payment?"}, {"Pending Requests"}])
+    p.labels = lambda: next(views)
+    turned = []
+    p.matching_buttons = lambda label: [object()] if turned else []
+    clicks = []
+    def click(label, **k):
+        phase = j.data["artifacts"]["v3_queue_entry"]["phase"]
+        clicks.append((label, phase))
+        if label == "This Cube needs your approval":
+            turned.append(True)
+    p.click = click
+    p.open_v3_queue("request", "session", j, 5, before_queue=lambda: True)
+    assert clicks == [("This Cube needs your approval", "face_turn_dispatched"),
+                      ("Review", "review_dispatched"), ("Back", "back_dispatched")]
+    with pytest.raises(Blocked, match="cannot replay"):
+        p.open_v3_queue("request", "session", j, 5, before_queue=lambda: True)
+
+
+@pytest.mark.parametrize("deadline", [False, True])
+def test_click_tests_absolute_deadline_after_lookup_immediately_before_dispatch(monkeypatch, deadline):
+    p = phone([set()])
+    now = [0.0]
+    monkeypatch.setattr("harness.phone.time.monotonic", lambda: now[0])
+    taps = []
+    def lookup(label, **k):
+        now[0] = 10.0  # The lookup itself consumes the remaining interval.
+        return [SimpleNamespace(click=lambda: taps.append(label))]
+    p.matching_controls = lookup
+    p.matching_buttons = lookup
+    if deadline:
+        with pytest.raises(Blocked) as error:
+            p.click("Review", deadline=5.0, button=True)
+        assert error.value.code == "PHONE_SELECTOR" and taps == []
+    else:
+        with pytest.raises(Blocked):
+            p.click("Review", timeout=0)
+        assert taps == []  # Relative expiry cannot dispatch either.
 
 
 def test_blocking_remote_precheck_consumes_original_queue_interval(monkeypatch):
@@ -223,6 +289,50 @@ def test_v3_wrong_note_never_approves_or_requests_pin():
                   session_id="session", before_approve=lambda: True, before_pin=lambda: True,
                   pin_provider=lambda: pytest.fail("No credential before exact note"))
     assert error.value.code == "REQUEST_DELIVERY" and actions == []
+
+
+# QA51 signing_review_v3.dart: one MergeSemantics node per output, change
+# address only under Details by position, and the fee in its own row.
+def review_rows(recipient="10,000 sats", change="99,000 sats", fee="1,000 sats", details=True):
+    rows = [["2 outputs", "Check every character"], ["Output 1", "tb1q aa", recipient, "$9.00"],
+            ["Output 2", "Back to this Vault", change], ["Network fee", fee], ["Network", "Testnet4"]]
+    if details:
+        rows.append(["Output 2 goes back to this Vault at", "tb1q bb", "Change address 3"])
+    return rows
+
+
+INTENT = {"outputs": [{"address": "tb1qaa", "sats": 10000}, {"address": "tb1qbb", "sats": 99000}]}
+
+
+@pytest.mark.parametrize("rows,expected", [
+    (review_rows(), True),
+    (review_rows(recipient="99,000 sats", change="10,000 sats"), False),  # swapped amounts
+    (review_rows(fee="10,000 sats"), False),
+    (review_rows(details=False), False),  # hidden change never approved
+    (review_rows() + [["Output 1", "tb1q bb", "10,000 sats"]], False),  # address in another row
+    (review_rows() + [["Output 2 goes back to this Vault at", "tb1q cc"]], False),
+    ([["Output 1", "tb1q aa", "10,000 sats", "tb1q bb", "Output 2", "Back to this Vault", "99,000 sats",
+       "Network fee", "1,000 sats"]], False),  # one flattened node is not row evidence
+])
+def test_v3_review_binds_each_address_to_its_amount_and_fee_separately(rows, expected):
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    root = ElementTree.Element('Application', visible='true')
+    for row in rows:
+        ElementTree.SubElement(root, 'Other', visible='true', label='\n'.join(row))
+    p.driver = SimpleNamespace(page_source=ElementTree.tostring(root, encoding='unicode'))
+    try:
+        result = p.read_v3_review(INTENT['outputs'], 1000, {})
+    except Blocked:
+        result = False
+    assert result is expected
+
+
+def test_v3_review_rows_are_each_visible_nodes_own_lines():
+    p = phone([])
+    p.driver.page_source = ('<r visible="true"><o visible="true" label="Output 1&#10;tb1q aa&#10;10,000 sats"/>'
+                            '<o visible="false" label="hidden"/></r>')
+    assert Phone.v3_review_rows(p.driver.page_source, INTENT["outputs"]) == {("main", 1): (10000, frozenset({"tb1qaa"}), False)}
 
 
 def test_v3_exact_note_then_exact_formatted_review_still_checks_before_approve():
@@ -725,3 +835,125 @@ def test_observed_network_inventory_obeys_both_capacity_limits(runner, observed,
         with pytest.raises(Blocked) as error: runner.require_v3_creation_capacity(keys)
         assert error.value.code == 'SIGNER_LIMIT'
         assert 'v3_key_creation' not in runner.artifacts
+
+
+def test_v3_creation_record_and_baseline_share_one_checkpoint(runner):
+    import harness.state as state
+    runner.keys = lambda: [{**key(), "id": 1}]
+    writes = []
+    original = runner.journal.artifact
+    def artifact(name, value):
+        assert name not in ("v3_key_creation", "baseline_key_ids"), "split checkpoint"
+        original(name, value)
+    runner.journal.artifact = artifact
+    runner.journal.save = lambda: writes.append(set(runner.journal.data["artifacts"]))
+    def create(*args):
+        raise Blocked("TRANSPORT", "stopped before Create")  # Harness stops right after the checkpoint.
+    runner.onboarding.create_v3_key = create
+    with pytest.raises(Blocked):
+        runner.stage_v3_phone_key()
+    assert {"v3_key_creation", "baseline_key_ids"} <= writes[-1]
+    assert runner.artifacts["v3_key_creation"]["baseline"] == runner.artifacts["baseline_key_ids"] == ["1"]
+    assert hasattr(state.Journal, "artifact_batch")
+
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_v3_account_receipt_binds_the_process_that_showed_the_email(runner, restart):
+    runner.account = {"email": "qa@example.invalid"}
+    runner.onboarding = SimpleNamespace(setup=lambda: "123456")
+    process = [dict(PROCESS)]
+    def check(email):
+        if restart:
+            process[0] = {**PROCESS, "pid": 43}
+    runner.phone.check_account = check
+    runner.phone.process_identity = lambda: dict(process[0])
+    if restart:
+        with pytest.raises(Failed) as error:
+            runner.stage_phone_setup()
+        assert error.value.code == "PHONE_PROCESS" and "phone_account_validation" not in runner.artifacts
+    else:
+        runner.stage_phone_setup()
+        assert runner.artifacts["phone_account_validation"]["process"] == PROCESS
+
+
+
+@pytest.mark.parametrize("route", ["auto_home", "go_to_home"])
+def test_v3_setup_completion_accepts_v3_home_contract(route):
+    words = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse",
+             "access", "accident"]
+    store = SimpleNamespace(value={"identity": "account:device", "pin": "123456", "verified": False, "words": words,
+                                   "entered_Create a PIN": True, "entered_Confirm your PIN": True})
+    store.load = lambda: deepcopy(store.value)
+    store.save = lambda value: setattr(store, "value", deepcopy(value))
+    view = [{"Check what you wrote down"}]
+    source = SimpleNamespace(page_source='<r><n visible="true" label="Word 2"/><n visible="true" label="Word 7"/>'
+                                         '<n visible="true" label="Word 11"/></r>')
+    clicks = []
+    def click(label):
+        clicks.append(label)
+        if label == "Confirm and finish setup":
+            view[0] = {"More"} if route == "auto_home" else {"Go to home"}
+        elif label == "Go to home":
+            assert store.value["verified"] is True
+            view[0] = {"More"}
+    p = SimpleNamespace(v3=True, device_digest="device", labels=lambda: set(view[0]), click=click, driver=source,
+                        public_home=lambda labels: labels == {"More"})
+    flow = Onboarding(p, store, "account", 1)
+    fields = [SimpleNamespace(clear=lambda: None, send_keys=lambda v: None) for _ in range(3)]
+    flow.fields = lambda: fields
+    flow.reveal = lambda title: SimpleNamespace(click=lambda: click(title))
+    assert flow.setup() == "123456"
+    assert store.value["verified"] is True
+    assert clicks == ["Confirm and finish setup"] + (["Go to home"] if route == "go_to_home" else [])
+
+
+
+@pytest.mark.parametrize('fault', ['lost_turn', 'process', 'cube', 'duplicate_review', 'deadline'])
+def test_alert_face_turn_is_one_durable_non_authorizing_attempt(monkeypatch, fault):
+    p, j = queue_phone()
+    views = iter([{'More', 'This Cube needs your approval'}, {'More', 'Review'}])
+    p.labels = lambda: next(views)
+    turned = []
+    p.matching_buttons = lambda _: [object()] * (2 if fault == 'duplicate_review' else 1) if turned else []
+    now = [0.0]
+    monkeypatch.setattr('harness.phone.time.monotonic', lambda: now[0])
+    actions = []
+    def click(label, **kwargs):
+        actions.append(label)
+        assert j.data['artifacts']['v3_queue_entry']['phase'] == 'face_turn_dispatched'
+        turned.append(True)
+        if fault == 'lost_turn': raise Blocked('TRANSPORT', 'uncertain')
+        if fault == 'process': p.process_identity = lambda: {**PROCESS, 'pid': 43}
+        if fault == 'cube': p.current_v3_cube = lambda *_: False
+        if fault == 'deadline': now[0] = 6
+    p.click = click
+    with pytest.raises(Blocked): p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
+    assert actions == ['This Cube needs your approval']
+    with pytest.raises(Blocked): p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
+    assert actions == ['This Cube needs your approval']
+
+
+@pytest.mark.parametrize('matches', [True, False])
+def test_actual_cube_stage_resume_refreshes_api_without_phone_navigation(runner, monkeypatch, matches):
+    monkeypatch.setattr(provisioning.native_recovery, 'gate', lambda *_: None)
+    runner.provision = SimpleNamespace(call=lambda _: {'backup_verified': True, 'cube_id': 7,
+        'cube_uuid': runner.run_id, 'cube_name': 'QA Cube'})
+    proof = {**runner.phone_validation_identity(), 'source': 'v3_cube_ui_api', 'cube_id': 7,
+             'cube_uuid': runner.run_id, 'cube_name': 'QA Cube', 'process': dict(PROCESS)}
+    runner.journal.artifact('phone_validation', proof)
+    runner.journal.artifact('strict_request', {'binding': {'phone_validation': deepcopy(proof)}})
+    runner.strict = SimpleNamespace(requested=True)
+    runner.require_v3_cube_validation = lambda: provisioning.FreshRunner.require_v3_cube_validation(runner)
+    runner.phone.check_fixture = lambda *_: pytest.fail('No phone navigation after request')
+    calls = []
+    def api(url, **_):
+        calls.append(url)
+        return json.dumps({'success': True, 'data': [] if url.endswith('shared-with-me') else [{
+            'id': 7, 'uuid': runner.run_id, 'name': 'QA Cube', 'network': 'testnet4' if matches else 'mainnet',
+            'status': 'active', 'userId': 98}]}).encode()
+    monkeypatch.setattr(provisioning, 'http', api)
+    if matches: runner.stage_cube_creation()
+    else:
+        with pytest.raises(Failed): runner.stage_cube_creation()
+    assert len(calls) == 2
