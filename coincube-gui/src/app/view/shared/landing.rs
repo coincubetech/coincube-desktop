@@ -786,9 +786,29 @@ pub(crate) mod capture {
 
     pub fn render_pixels<M: 'static>(
         content: Element<'_, M>,
+        size: (u32, u32),
+        theme: &theme::Theme,
+        pointer: Option<iced::Point>,
+    ) -> Pixels {
+        render(content, size, theme, pointer, false)
+    }
+
+    /// [`render_pixels`], with the content's overlay (a dialog laid over the
+    /// window, an open menu) drawn on top as the window would show it.
+    pub fn render_pixels_with_overlay<M: 'static>(
+        content: Element<'_, M>,
+        size: (u32, u32),
+        theme: &theme::Theme,
+    ) -> Pixels {
+        render(content, size, theme, None, true)
+    }
+
+    fn render<M: 'static>(
+        content: Element<'_, M>,
         (width, height): (u32, u32),
         theme: &theme::Theme,
         pointer: Option<iced::Point>,
+        with_overlay: bool,
     ) -> Pixels {
         for bytes in font::load() {
             iced::advanced::graphics::text::font_system()
@@ -851,6 +871,42 @@ pub(crate) mod capture {
             cursor,
             &viewport,
         );
+        if with_overlay {
+            use iced::advanced::Renderer as _;
+            let style = iced::advanced::renderer::Style {
+                text_color: theme.colors.text.primary,
+            };
+            if let Some(mut overlay) = element.as_widget_mut().overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                iced::Vector::ZERO,
+            ) {
+                let overlay_node = overlay.as_overlay_mut().layout(&renderer, size);
+                // Settle the overlay's own entrance animations, as a window
+                // would a moment after it opened.
+                overlay.as_overlay_mut().update(
+                    &Event::Window(iced::window::Event::RedrawRequested(
+                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    )),
+                    Layout::new(&overlay_node),
+                    cursor,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut Vec::new()),
+                );
+                renderer.with_layer(viewport, |renderer| {
+                    overlay.as_overlay().draw(
+                        renderer,
+                        theme,
+                        &style,
+                        Layout::new(&overlay_node),
+                        cursor,
+                    );
+                });
+            }
+        }
         Pixels {
             rgba: renderer.screenshot(Size::new(width, height), 1.0, theme.colors.shell.panel),
             width,

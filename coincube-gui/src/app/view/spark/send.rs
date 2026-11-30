@@ -4825,7 +4825,6 @@ mod tests {
     fn receive_screen<'a>(
         cache: &'a Cache,
         menu: &'a Menu,
-        quote: &'a Quote,
         method: crate::app::state::spark::receive::SparkReceiveMethod,
         cross: Option<crate::services::sideshift::DepositOption>,
         open: Option<crate::app::view::spark::receive::ReceiveMenu>,
@@ -4860,9 +4859,6 @@ mod tests {
                 pending_deposit_confirmations: empty_confs,
                 network: cache.network,
                 cube_name: "Everyday",
-                received_amount_display: "",
-                received_payment_id: None,
-                received_quote: quote,
                 recent_transactions: &[],
                 balance_sats: SYNTHETIC_BALANCE_SATS,
                 balances: crate::app::view::spark::SparkBalances {
@@ -4921,15 +4917,6 @@ mod tests {
         use crate::app::state::spark::receive::SparkReceiveMethod;
         use crate::app::view::spark::receive::ReceiveMenu;
         let directory = std::env::var("W5_CAPTURE_DIR").ok();
-        let quote = Quote {
-            id: String::new(),
-            text: String::new(),
-            author: String::new(),
-            source: String::new(),
-            category: String::new(),
-            length: String::new(),
-            contexts: Vec::new(),
-        };
         let tron = crate::services::sideshift::deposit_options()
             .iter()
             .copied()
@@ -4973,7 +4960,7 @@ mod tests {
                     ),
                 ] {
                     let mut harness = Harness::new(
-                        receive_screen(&cache, &receive_menu, &quote, method, cross, open),
+                        receive_screen(&cache, &receive_menu, method, cross, open),
                         outer,
                     );
                     harness.assert_no_horizontal_overflow(scenario);

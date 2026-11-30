@@ -1,0 +1,335 @@
+//! The "payment received" dialog.
+//!
+//! A payment that arrives is shown over whatever screen is open, Send and
+//! signing included, rather than replacing it: the App lays this dialog over
+//! the window and the page underneath keeps everything typed or chosen on it.
+//! Every wallet reports its arrivals here ([`Message::ShowReceivedCelebration`]),
+//! and a payment that lands while the dialog is open joins it, so there is
+//! never more than one.
+//!
+//! [`Message::ShowReceivedCelebration`]: crate::app::message::Message::ShowReceivedCelebration
+
+use coincube_core::miniscript::bitcoin;
+use coincube_ui::component::amount::DisplayAmount;
+use coincube_ui::component::payment_result::{payment_result, short_id, Outcome, ReceiptRow};
+use coincube_ui::component::quote_display::{self, Quote};
+use coincube_ui::locale::copy as localized_copy;
+use coincube_ui::widget::Element;
+
+use crate::app::breez_spark::assets::format_token_display_u128;
+use crate::app::cache::Cache;
+use crate::app::message::{ReceivedAmount, ReceivedPayment, ReceivedWallet};
+use crate::app::view;
+
+/// What a masked amount shows; the dialog never reveals what the eye hid.
+const MASK: &str = "••••••";
+
+/// The payments the dialog shows, oldest first, and its one quote.
+pub struct ReceivedDialog {
+    payments: Vec<ReceivedPayment>,
+    quote: Quote,
+}
+
+impl ReceivedDialog {
+    pub fn new(payment: ReceivedPayment) -> Self {
+        let quote = quote_display::random_quote(&payment.context);
+        Self {
+            payments: vec![payment],
+            quote,
+        }
+    }
+
+    /// Adds a payment that arrived while the dialog is open. A payment
+    /// already shown (the same ID reported twice) is not counted again.
+    pub fn push(&mut self, payment: ReceivedPayment) {
+        let seen = payment
+            .id
+            .as_ref()
+            .is_some_and(|id| self.payments.iter().any(|p| p.id.as_ref() == Some(id)));
+        if !seen {
+            self.payments.push(payment);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn payments(&self) -> &[ReceivedPayment] {
+        &self.payments
+    }
+
+    pub fn view<'a>(&'a self, cache: &Cache) -> Element<'a, view::Message> {
+        let masked = cache.balance_amounts_masked();
+        let unit = cache.bitcoin_unit;
+        let show = |amount: &ReceivedAmount| -> String {
+            if masked {
+                MASK.to_string()
+            } else {
+                format_amount(amount, unit)
+            }
+        };
+
+        let dialog = match self.payments.as_slice() {
+            [one] => {
+                let id_row = one.id.as_ref().map(|id| {
+                    let label = id_label(one.wallet);
+                    ReceiptRow::new(localized_copy(label), short_id(id))
+                        .mono()
+                        .on_copy(view::Message::CopyWithToast(
+                            id.clone(),
+                            format!("{label} copied to clipboard"),
+                        ))
+                });
+                payment_result(
+                    Outcome::Received,
+                    show(&one.amount),
+                    &self.quote,
+                    view::Message::DismissReceivedCelebration,
+                )
+                .detail(localized_copy(into_wallet(one.wallet)))
+                .rows(id_row)
+            }
+            several => {
+                let count = several.len();
+                // One figure only when the payments share a unit; otherwise
+                // each row carries its own amount and there is no total.
+                let total = total(several).map(|amount| show(&amount));
+                let detail = match same_wallet(several) {
+                    Some(ReceivedWallet::Spark) => coincube_ui::localized_format!(
+                        "Into Spark · {} payments",
+                        "En Spark · {} pagos",
+                        count
+                    ),
+                    Some(ReceivedWallet::Vault) => coincube_ui::localized_format!(
+                        "Into Vault · {} payments",
+                        "En Vault · {} pagos",
+                        count
+                    ),
+                    None => coincube_ui::localized_format!(
+                        "Into Spark and Vault · {} payments",
+                        "En Spark y Vault · {} pagos",
+                        count
+                    ),
+                };
+                let detail = if masked {
+                    format!(
+                        "{detail}. {}",
+                        localized_copy("Amounts are hidden. The eye in the top bar shows them.")
+                    )
+                } else {
+                    detail
+                };
+                let rows = several.iter().map(|payment| {
+                    ReceiptRow::new(
+                        localized_copy(wallet_name(payment.wallet)),
+                        show(&payment.amount),
+                    )
+                });
+                payment_result(
+                    Outcome::Received,
+                    total.unwrap_or_default(),
+                    &self.quote,
+                    view::Message::DismissReceivedCelebration,
+                )
+                .headline(coincube_ui::localized_format!(
+                    "{} payments received",
+                    "{} pagos recibidos",
+                    count
+                ))
+                .detail(detail)
+                .rows(rows)
+            }
+        };
+        dialog
+            .voice(coincube_ui::worldview_copy::VoiceLine::PaymentReceived.get())
+            .on_activity(view::Message::ReceivedCelebrationActivity)
+            .dialog()
+            .into()
+    }
+}
+
+fn wallet_name(wallet: ReceivedWallet) -> &'static str {
+    match wallet {
+        ReceivedWallet::Spark => "Spark",
+        ReceivedWallet::Vault => "Vault",
+    }
+}
+
+fn into_wallet(wallet: ReceivedWallet) -> &'static str {
+    match wallet {
+        ReceivedWallet::Spark => "Into Spark",
+        ReceivedWallet::Vault => "Into Vault",
+    }
+}
+
+fn id_label(wallet: ReceivedWallet) -> &'static str {
+    match wallet {
+        ReceivedWallet::Spark => "Payment ID",
+        ReceivedWallet::Vault => "Transaction ID",
+    }
+}
+
+fn format_amount(
+    amount: &ReceivedAmount,
+    unit: coincube_ui::component::amount::BitcoinDisplayUnit,
+) -> String {
+    match amount {
+        ReceivedAmount::Sats(sats) => format!(
+            "{} {}",
+            bitcoin::Amount::from_sat(*sats).to_formatted_string_with_unit(unit),
+            unit.label()
+        ),
+        ReceivedAmount::Token {
+            units,
+            decimals,
+            ticker,
+        } => format!("{} {ticker}", format_token_display_u128(*units, *decimals)),
+    }
+}
+
+fn same_wallet(payments: &[ReceivedPayment]) -> Option<ReceivedWallet> {
+    let first = payments.first()?.wallet;
+    payments.iter().all(|p| p.wallet == first).then_some(first)
+}
+
+/// The payments added up, when they are all in one unit.
+fn total(payments: &[ReceivedPayment]) -> Option<ReceivedAmount> {
+    let mut sum = payments.first()?.amount.clone();
+    for payment in &payments[1..] {
+        sum = match (sum, &payment.amount) {
+            (ReceivedAmount::Sats(a), ReceivedAmount::Sats(b)) => {
+                ReceivedAmount::Sats(a.saturating_add(*b))
+            }
+            (
+                ReceivedAmount::Token {
+                    units,
+                    decimals,
+                    ticker,
+                },
+                ReceivedAmount::Token {
+                    units: more,
+                    decimals: d,
+                    ticker: t,
+                },
+            ) if decimals == *d && ticker == *t => ReceivedAmount::Token {
+                units: units.saturating_add(*more),
+                decimals,
+                ticker,
+            },
+            _ => return None,
+        };
+    }
+    Some(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::state::preferences::{BalancePrivacy, BalancePrivacyChrome};
+    use crate::app::view::shared::landing::capture;
+
+    fn sats(wallet: ReceivedWallet, amount: u64, id: &str) -> ReceivedPayment {
+        ReceivedPayment {
+            wallet,
+            amount: ReceivedAmount::Sats(amount),
+            id: Some(id.to_string()),
+            context: "spark-receive".to_string(),
+        }
+    }
+
+    fn privacy(cache: &mut Cache, privacy: Option<BalancePrivacy>) {
+        cache.balance_privacy = privacy.map(|privacy| BalancePrivacyChrome {
+            privacy,
+            busy: false,
+            interactive: privacy == BalancePrivacy::Shown,
+        });
+    }
+
+    fn mounted(dialog: &ReceivedDialog, cache: &Cache) -> capture::Inspection {
+        capture::inspect(
+            "received-dialog",
+            dialog.view(cache),
+            (1024, 768),
+            "dark",
+            coincube_ui::theme::Theme::dark(),
+        )
+    }
+
+    #[test]
+    fn one_payment_shows_its_wallet_amount_and_id() {
+        let mut cache = Cache::default();
+        privacy(&mut cache, Some(BalancePrivacy::Shown));
+        let txid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let dialog = ReceivedDialog::new(sats(ReceivedWallet::Vault, 12_345, txid));
+        let shown = mounted(&dialog, &cache);
+        assert!(shown.contains("Payment received"));
+        // The receipt sets the unit beside the figure as its own text.
+        assert!(shown.contains("+12,345"));
+        assert!(shown.contains("Into Vault"));
+        assert!(shown.contains("Transaction ID"));
+        assert!(shown.contains("01234567 … 89abcdef"));
+        assert!(shown.contains("Done"));
+        assert!(shown.contains("View in Activity"));
+    }
+
+    #[test]
+    fn arrival_masks_hidden_and_unresolved_amounts() {
+        let mut cache = Cache::default();
+        let mut dialog = ReceivedDialog::new(sats(ReceivedWallet::Spark, 87_654_321, "a"));
+        for hidden in [
+            None,
+            Some(BalancePrivacy::Unresolved),
+            Some(BalancePrivacy::Hidden),
+        ] {
+            privacy(&mut cache, hidden);
+            let one = mounted(&dialog, &cache);
+            assert!(one.contains(MASK));
+            assert!(!one.contains("87,654,321"));
+        }
+        dialog.push(sats(ReceivedWallet::Spark, 12_000, "b"));
+        privacy(&mut cache, Some(BalancePrivacy::Hidden));
+        let several = mounted(&dialog, &cache);
+        assert!(several.contains("2 payments received"));
+        assert!(!several.contains("87,654,321"));
+        assert!(!several.contains("12,000"));
+        assert!(several.contains("Amounts are hidden"));
+    }
+
+    #[test]
+    fn later_arrivals_join_one_dialog_with_a_total() {
+        let mut cache = Cache::default();
+        privacy(&mut cache, Some(BalancePrivacy::Shown));
+        let mut dialog = ReceivedDialog::new(sats(ReceivedWallet::Spark, 2_000, "a"));
+        dialog.push(sats(ReceivedWallet::Spark, 10_500, "b"));
+        dialog.push(sats(ReceivedWallet::Vault, 400_000, "c"));
+        // The same payment reported twice is shown once.
+        dialog.push(sats(ReceivedWallet::Vault, 400_000, "c"));
+        assert_eq!(dialog.payments().len(), 3);
+        let shown = mounted(&dialog, &cache);
+        assert!(shown.contains("3 payments received"));
+        assert!(shown.contains("+412,500"));
+        assert!(shown.contains("Into Spark and Vault · 3 payments"));
+    }
+
+    #[test]
+    fn payments_in_different_units_have_no_total() {
+        let usdb = ReceivedPayment {
+            wallet: ReceivedWallet::Spark,
+            amount: ReceivedAmount::Token {
+                units: 12_500_000,
+                decimals: 6,
+                ticker: "USDB".to_string(),
+            },
+            id: None,
+            context: "spark-receive".to_string(),
+        };
+        let payments = [sats(ReceivedWallet::Spark, 2_000, "a"), usdb.clone()];
+        assert_eq!(total(&payments), None);
+        assert_eq!(
+            total(&[usdb.clone(), usdb]),
+            Some(ReceivedAmount::Token {
+                units: 25_000_000,
+                decimals: 6,
+                ticker: "USDB".to_string(),
+            })
+        );
+    }
+}

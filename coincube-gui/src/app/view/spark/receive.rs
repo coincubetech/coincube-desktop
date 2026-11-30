@@ -58,10 +58,6 @@ pub struct SparkReceiveView<'a> {
     /// Deposits explanatory copy (live counts only available on mainnet).
     pub network: Network,
     pub cube_name: &'a str,
-    pub received_amount_display: &'a str,
-    /// The payment ID for a one-payment receipt.
-    pub received_payment_id: Option<&'a str>,
-    pub received_quote: &'a coincube_ui::component::quote_display::Quote,
     pub recent_transactions: &'a [SparkRecentTransaction],
     /// Unified balance (sats: BTC + Stable Balance), shown on the YOU RECEIVE card.
     pub balance_sats: u64,
@@ -102,17 +98,6 @@ impl<'a> SparkReceiveView<'a> {
                      signer to receive payments.",
                 )))
                 .into();
-        }
-
-        // ── Payment result: the receipt first, the quote beside it ──
-        if let SparkReceivePhase::Received { count, .. } = self.phase {
-            return received_payment_result(
-                count,
-                self.mask_amounts,
-                self.received_amount_display,
-                self.received_quote,
-                self.received_payment_id,
-            );
         }
 
         // What the payer sends — asset and network, Bitcoin rail or stablecoin
@@ -945,7 +930,8 @@ fn phase_body<'a>(
         }
 
         SparkReceivePhase::Received { .. } => {
-            // Handled by the full-screen celebration in render()
+            // The App's "payment received" dialog covers the page; Done
+            // resets it to a fresh receive.
             Container::new(Column::new()).into()
         }
 
@@ -1065,44 +1051,6 @@ fn conversion_notice_page_style(theme: &theme::Theme) -> container::Style {
         },
         ..Default::default()
     }
-}
-
-fn received_payment_result<'a>(
-    count: &u32,
-    mask_amounts: bool,
-    received_amount_display: &'a str,
-    received_quote: &'a coincube_ui::component::quote_display::Quote,
-    received_payment_id: Option<&'a str>,
-) -> Element<'a, Message> {
-    use coincube_ui::component::payment_result::{payment_result, short_id, Outcome, ReceiptRow};
-    let id_row = received_payment_id.filter(|_| *count == 1).map(|id| {
-        ReceiptRow::new(localized_copy("Payment ID"), short_id(id))
-            .mono()
-            .on_copy(Message::CopyWithToast(
-                id.to_string(),
-                "Payment ID copied to clipboard".to_string(),
-            ))
-    });
-    let detail = if *count > 1 {
-        coincube_ui::localized_format!("Into Spark · {} payments", "En Spark · {} pagos", count)
-    } else {
-        localized_copy("Into Spark").to_string()
-    };
-    payment_result(
-        Outcome::Received,
-        if mask_amounts {
-            "••••••"
-        } else {
-            received_amount_display
-        },
-        received_quote,
-        Message::SparkReceive(SparkReceiveMessage::Reset),
-    )
-    .detail(detail)
-    .rows(id_row)
-    .voice(coincube_ui::worldview_copy::VoiceLine::PaymentReceived.get())
-    .on_activity(Message::SparkReceive(SparkReceiveMessage::ViewActivity))
-    .into()
 }
 
 fn append_bitcoin_receive_rail<'a>(
@@ -1695,9 +1643,6 @@ mod tests {
         cross: Option<DepositOption>,
         parked: Option<(DepositOption, bool)>,
     ) -> capture::Pixels {
-        let quote: &'static _ = Box::leak(Box::new(
-            coincube_ui::component::quote_display::random_quote("spark-receive"),
-        ));
         let empty_claims: &'static HashSet<(String, u32)> = Box::leak(Box::default());
         let empty_notices: &'static HashMap<(String, u32), String> = Box::leak(Box::default());
         let empty_confs: &'static HashMap<(String, u32), u32> = Box::leak(Box::default());
@@ -1719,9 +1664,6 @@ mod tests {
             pending_deposit_confirmations: empty_confs,
             network: Network::Bitcoin,
             cube_name: "Everyday",
-            received_amount_display: "",
-            received_payment_id: None,
-            received_quote: quote,
             recent_transactions: &[],
             balance_sats: 42_000,
             balances: crate::app::view::spark::SparkBalances {
@@ -3069,7 +3011,6 @@ mod tests {
         let confirmations = HashMap::new();
         let claiming = HashSet::new();
         let transactions = Vec::new();
-        let quote = coincube_ui::component::quote_display::random_quote("spark-receive");
         for (appearance, theme) in [
             ("dark", theme::Theme::dark()),
             ("light", theme::Theme::light()),
@@ -3094,9 +3035,6 @@ mod tests {
                         pending_deposit_confirmations: &confirmations,
                         network: Network::Bitcoin,
                         cube_name: "Everyday",
-                        received_amount_display: "",
-                        received_payment_id: None,
-                        received_quote: &quote,
                         recent_transactions: &transactions,
                         balance_sats: 42_000,
                         balances: crate::app::view::spark::SparkBalances {
@@ -3230,90 +3168,6 @@ mod tests {
             } else {
                 assert!(mounted.contains("•••••• sats"));
                 assert!(!mounted.contains("76543219"));
-            }
-        }
-    }
-
-    #[test]
-    fn mounted_received_celebration_masks_until_shown() {
-        let mut cache = Cache::default();
-        let phase = SparkReceivePhase::Received {
-            amount_sat: 87_654_321,
-            count: 1,
-        };
-        let deposits = Vec::new();
-        let confirmations = HashMap::new();
-        let claiming = HashSet::new();
-        let transactions = Vec::new();
-        let quote = coincube_ui::component::quote_display::random_quote("spark-receive");
-        for privacy in [
-            None,
-            Some(BalancePrivacy::Unresolved),
-            Some(BalancePrivacy::Hidden),
-            Some(BalancePrivacy::Shown),
-        ] {
-            cache.balance_privacy = privacy.map(|privacy| BalancePrivacyChrome {
-                privacy,
-                busy: false,
-                interactive: false,
-            });
-            let mounted = capture::inspect(
-                "spark-received-celebration-privacy",
-                SparkReceiveView {
-                    backend_available: true,
-                    method: SparkReceiveMethod::Spark,
-                    amount_input: "",
-                    description_input: "",
-                    phase: &phase,
-                    qr_data: None,
-                    connect_signed_in: false,
-                    lightning_address: None,
-                    lightning_address_qr: None,
-                    pending_deposits: &deposits,
-                    claiming: &claiming,
-                    claim_error: None,
-                    claim_notices: &HashMap::new(),
-                    pending_deposit_confirmations: &confirmations,
-                    network: Network::Bitcoin,
-                    cube_name: "Everyday",
-                    received_amount_display: "+87,654,321 sats",
-                    received_payment_id: Some("0123456789abcdef0123456789abcdef"),
-                    received_quote: &quote,
-                    recent_transactions: &transactions,
-                    balance_sats: 0,
-                    balances: crate::app::view::spark::SparkBalances {
-                        btc_sats: 0,
-                        stable: None,
-                        fiat_converter: None,
-                        btc_usd_price: None,
-                        bitcoin_unit: BitcoinDisplayUnit::Sats,
-                        masked: cache.balance_amounts_masked(),
-                    },
-                    bitcoin_unit: BitcoinDisplayUnit::Sats,
-                    show_direction_badges: false,
-                    mask_amounts: cache.balance_amounts_masked(),
-                    sideshift_body: None,
-                    cross_network_selected: None,
-                    parked_conversion: None,
-                    open_menu: None,
-                    swap_deposit: None,
-                    receive_usd: false,
-                    lightning_address_setup: &crate::app::cache::LightningAddressSetup::Idle,
-                }
-                .render(),
-                (1440, 900),
-                "dark",
-                theme::Theme::dark(),
-            );
-            // The payment ID is not an amount: it shows whatever the privacy.
-            assert!(mounted.contains("Payment ID"));
-            assert!(mounted.contains("01234567 … 89abcdef"));
-            if privacy == Some(BalancePrivacy::Shown) {
-                assert!(mounted.contains("+87,654,321"));
-                assert!(mounted.contains("sats"));
-            } else {
-                assert!(mounted.contains("••••••"));
-                assert!(!mounted.contains("87,654,321"));
             }
         }
     }
