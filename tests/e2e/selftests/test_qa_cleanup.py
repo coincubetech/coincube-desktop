@@ -53,7 +53,7 @@ def flow(tmp_path, monkeypatch):
               'key_id': 34, 'fingerprint': 'aabbccdd', 'keychain_id': 45, 'phase': 'enrolled',
               'encryption_pubkey': '02' + 'ab' * 32, 'sealed': True,
               'retained_files': cleanup.retained_tree(directory)}
-    runner = SimpleNamespace(config={'amount_sats': 10000, 'fee_sats': 1000,
+    runner = SimpleNamespace(phone=SimpleNamespace(v3=False), config={'amount_sats': 10000, 'fee_sats': 1000,
                                     'qa_cleanup': {'version': 1, 'preserve_runs': []}},
         strict=SimpleNamespace(requested=False, observe=lambda: None), account_user_id=5,
         artifacts={'account_identity': 'a' * 64}, run_id='new-run', profile=tmp_path / 'current-profile',
@@ -244,7 +244,7 @@ def test_unexpected_incoming_funds_stop_retirement(flow):
 
 
 def test_capacity_available_performs_no_cleanup(monkeypatch):
-    runner = SimpleNamespace(keys=lambda: [], phone_key_label=lambda: 'QA current', artifacts={},
+    runner = SimpleNamespace(phone=SimpleNamespace(v3=False), keys=lambda: [], phone_key_label=lambda: 'QA current', artifacts={},
         account={'tokens': {'access_token': 'synthetic'}}, account_user_id=5, config={'qa_cleanup': {'version': 1, 'preserve_runs': []}})
     monkeypatch.setattr('harness.provisioning.http', lambda url, **kwargs: sponsor.encoded(
         {'success': True, 'data': {'entitlements': {'personalKeyLimit': 7}}} if url.endswith('/plan') else
@@ -255,7 +255,7 @@ def test_capacity_available_performs_no_cleanup(monkeypatch):
 
 
 def test_current_key_resume_performs_no_cleanup(monkeypatch):
-    runner = SimpleNamespace(keys=lambda: [{'name': 'QA current', 'network': 'testnet4'}],
+    runner = SimpleNamespace(phone=SimpleNamespace(v3=False), keys=lambda: [{'name': 'QA current', 'network': 'testnet4'}],
         phone_key_label=lambda: 'QA current', artifacts={'phone_key_creation_started': True}, config={})
     monkeypatch.setattr(cleanup, 'ensure_capacity', lambda _: pytest.fail('cleanup during current-key resume'))
     FreshRunner.preflight_capacity(runner)

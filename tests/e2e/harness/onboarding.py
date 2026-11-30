@@ -36,15 +36,20 @@ class Onboarding:
         self.store = store
         self.identity = identity + ":" + phone.device_digest
 
-    def wait(self, *choices):
+    def wait(self, *choices, public_home=False):
         until = time.monotonic() + self.deadline
         while True:
             labels = self.phone.labels()
-            if any(label in labels for label in choices):
+            if (any(label in labels for label in choices)
+                    or (public_home and self.is_public_home(labels))):
                 return labels
             if time.monotonic() >= until:
                 raise Blocked("PHONE_FLOW", "The expected Keychain setup screen did not appear.")
             time.sleep(.5)
+
+    def is_public_home(self, labels):
+        return (self.phone.public_home(labels) if getattr(self.phone, "v3", False)
+                else {"Home", "Cubes", "Settings"} <= labels)
 
     def fields(self):
         from appium.webdriver.common.appiumby import AppiumBy
@@ -233,7 +238,8 @@ class Onboarding:
         if state and state.get("verified"):
             self.phone.restore_navigation()
             return state["pin"]
-        if {"Home", "Cubes", "Settings"} <= labels:
+        if (self.phone.public_home(labels) if getattr(self.phone, "v3", False)
+                else {"Home", "Cubes", "Settings"} <= labels):
             # SetupDone can auto-route Home before a restarted process sees
             # it. Only recover a ceremony whose words and challenge-submit
             # intent were already durably saved by this account/device.
@@ -308,15 +314,19 @@ class Onboarding:
             self.save(state)
             self.phone.labels()  # Stop if an OS/auth prompt took foreground.
             button.click()  # Exactly one dispatch; every click error is uncertain.
-            labels = self.wait("Go to home", "Home")
-        if "Go to home" in labels or {"Home", "Cubes", "Settings"} <= labels:
+            labels = (self.wait("Go to home", public_home=True) if getattr(self.phone, "v3", False)
+                      else self.wait("Go to home", "Home"))
+        if "Go to home" in labels or self.is_public_home(labels):
             if not self.recovery_submitted(state):
                 raise Blocked("RECOVERY_UNVERIFIED", "Setup completion requires the saved phrase, both PIN entries and recovery submission intent.")
             state["verified"] = True
             self.save(state)
             if "Go to home" in labels:
                 self.phone.click("Go to home")
-                self.wait("Home")
+                if getattr(self.phone, "v3", False):
+                    self.wait(public_home=True)
+                else:
+                    self.wait("Home")
             return state["pin"]
         raise Blocked("PHONE_SETUP_STATE", "Keychain setup did not reach its verified recovery completion state.")
 
@@ -346,6 +356,38 @@ class Onboarding:
             self.wait("Signer key created")
         self.phone.click("Back to home")
         self.wait("Home")
+
+    def create_v3_key(self, cube_name, purpose, journal):
+        if journal.data["artifacts"].get("phone_key_creation_started"):
+            raise Blocked("KEY_PIN_UNCERTAIN", "The first V3 creation cannot be replayed.")
+        process = self.phone.process_identity()
+        self.phone.select_v3_cube(cube_name, timeout=self.deadline)
+        self.phone.click("Add your key")
+        labels = self.wait("Create key")
+        if "This key is made on Testnet4." not in labels:
+            raise Failed("PHONE_NETWORK", "The V3 enrollment screen must explicitly name Testnet4 before Create.")
+        # The name is generated from the phone/Cube, not an editable QA label.
+        # API snapshot reconciliation, never a guessed name, identifies it.
+        journal.artifact("phone_key_creation_started", True)
+        self.phone.click("Create key")
+        labels = self.wait("Enter your PIN", "Key added")
+        if "Enter your PIN" in labels:
+            if journal.data["artifacts"].get("phone_key_pin_entered"):
+                raise Blocked("KEY_PIN_UNCERTAIN", "The first V3 creation PIN cannot be replayed.")
+            self.phone.require_v3_empty_key_pin()
+            journal.artifact("phone_key_pin_entered", True)
+            pin = self.pin_attempt(purpose)
+            if len(pin) != 6 or not pin.isascii() or not pin.isdigit():
+                raise Failed("PHONE_CREDENTIAL", "The owned Mobile PIN must contain six digits.")
+            for index, digit in enumerate(pin):
+                if self.phone.process_identity() != process:
+                    raise Failed("PHONE_PROCESS", "Mobile restarted during key creation.")
+                self.phone.require_v3_empty_key_pin(entered=index)
+                self.phone.click(digit)
+            del pin
+            self.wait("Key added")
+        self.phone.click("Done")
+        self.phone.restore_navigation()
 
     def attach_key(self, name, cube_name, journal):
         """Use Keychain's attach-and-reseal flow; no credential is required."""

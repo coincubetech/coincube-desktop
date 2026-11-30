@@ -116,7 +116,14 @@ class StrictPolicy:
             from appium.webdriver.common.appiumby import AppiumBy
             modals = self.phone.driver.find_elements(AppiumBy.IOS_PREDICATE,
                 'visible == true AND (type == "XCUIElementTypeAlert" OR type == "XCUIElementTypeSheet")')
-            if (modals or not {"Home", "Cubes", "Settings", "Add signer key"} <= labels
+            home = (self.phone.public_home(labels) if getattr(self.phone, "v3", False)
+                    else {"Home", "Cubes", "Settings", "Add signer key"} <= labels)
+            if getattr(self.phone, "v3", False):
+                cube = self.artifacts.get("phone_validation", {})
+                home = (home and cube.get("source") == "v3_cube_ui_api"
+                        and cube.get("process") == self.phone.process_identity()
+                        and self.phone.current_v3_cube(cube.get("cube_name", ""), labels))
+            if (modals or not home
                     or labels & {"Incoming transaction", "Enter PIN", "Enter your PIN", "Approve transaction",
                                  "Create new signer key", "Name your signer key", "Set up your keychain"}):
                 raise Blocked("STRICT_IDLE", "The pre-request idle observation left public foreground Home.")
