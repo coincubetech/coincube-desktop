@@ -176,21 +176,7 @@ impl ConnectCache {
     ) {
         if let Some(c) = self.accounts.iter_mut().find(|c| c.email == email) {
             c.tokens = tokens;
-            if let Issuer::Set(api) = issuer {
-                // The device id and the event cursor were issued by the
-                // previous session's host: another host knows neither, so
-                // they go with it.
-                if c.api_base_url.as_deref() != api {
-                    c.device_id = None;
-                    c.last_seen_event_seq = None;
-                    c.cube_event_seqs.clear();
-                    // A re-registration started for the previous host's
-                    // session is superseded, as by a new sign-in: its
-                    // completion must not install that host's id here.
-                    c.reregister_claim = None;
-                    c.api_base_url = api.map(str::to_string);
-                }
-            }
+            c.set_credential_issuer(issuer);
         } else {
             self.accounts.push(Account {
                 email: email.to_string(),
@@ -303,6 +289,24 @@ pub struct Account {
 }
 
 impl Account {
+    fn set_credential_issuer(&mut self, issuer: Issuer<'_>) {
+        if let Issuer::Set(api) = issuer {
+            // The device id and the event cursor were issued by the
+            // previous session's host: another host knows neither, so
+            // they go with it.
+            if self.api_base_url.as_deref() != api {
+                self.device_id = None;
+                self.last_seen_event_seq = None;
+                self.cube_event_seqs.clear();
+                // A re-registration started for the previous host's
+                // session is superseded, as by a new sign-in: its
+                // completion must not install that host's id here.
+                self.reregister_claim = None;
+                self.api_base_url = api.map(str::to_string);
+            }
+        }
+    }
+
     /// Whether this entry's session, device id and cursor were issued by the
     /// API that [`issuing_api`] records as `api`. A token, a device id or a
     /// cursor is only ever used with the host that issued it.

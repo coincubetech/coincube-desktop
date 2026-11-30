@@ -4,25 +4,8 @@ use super::*;
 impl App {
     /// Register the current Connect device and bring its signing stream online.
     pub(super) fn ensure_connect_ready(&mut self) -> Task<Message> {
-        // A Bitcoin Blake2b Cube still on the session it was opened with
-        // brings its pipeline up from that session. Until that session is
-        // saved, this is the retry: save it again (`save_served_session`).
-        if self.runs_on_opening_session() {
-            match &self.served_session {
-                ServedSession::Saved { .. } => {}
-                ServedSession::Saving => return Task::none(),
-                ServedSession::NotSaved | ServedSession::Failed => {
-                    self.served_session = ServedSession::NotSaved;
-                    let save = self.save_served_session();
-                    // A local Cube that cannot save a whole session (no
-                    // matching saved sign-in) takes the Bitcoin path below,
-                    // which uses the session in `connect.json` or says none
-                    // was found, instead of doing nothing.
-                    if self.cache.connect_served || self.served_session == ServedSession::Saving {
-                        return save;
-                    }
-                }
-            }
+        if let Some(retry) = self.retry_opening_session_save() {
+            return retry;
         }
         // On such a Cube every step below runs on its own session: the
         // access token is its client's, never the one `connect.json` holds
@@ -47,13 +30,7 @@ impl App {
         let chain = self.cache.chain();
         let base_url = self.connect_base_url();
         let datadir = self.cache.datadir_path.clone();
-        let expected_email = match &self.served_session {
-            ServedSession::Saved { email, .. } if self.cache.connect_served => Some(email.clone()),
-            _ => self
-                .connect_email
-                .clone()
-                .or_else(|| self.cache.connect_email.clone()),
-        };
+        let expected_email = self.expected_stream_registration_email();
         let shared_auth = if self.connect_email == expected_email {
             self.connect_auth.clone()
         } else {
@@ -273,6 +250,40 @@ impl App {
             |m| m,
         );
         Task::batch([cube_registration, bootstrap])
+    }
+
+    fn retry_opening_session_save(&mut self) -> Option<Task<Message>> {
+        // A Bitcoin Blake2b Cube still on the session it was opened with
+        // brings its pipeline up from that session. Until that session is
+        // saved, this is the retry: save it again (`save_served_session`).
+        if self.runs_on_opening_session() {
+            match &self.served_session {
+                ServedSession::Saved { .. } => {}
+                ServedSession::Saving => return Some(Task::none()),
+                ServedSession::NotSaved | ServedSession::Failed => {
+                    self.served_session = ServedSession::NotSaved;
+                    let save = self.save_served_session();
+                    // A local Cube that cannot save a whole session (no
+                    // matching saved sign-in) takes the Bitcoin path below,
+                    // which uses the session in `connect.json` or says none
+                    // was found, instead of doing nothing.
+                    if self.cache.connect_served || self.served_session == ServedSession::Saving {
+                        return Some(save);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn expected_stream_registration_email(&self) -> Option<String> {
+        match &self.served_session {
+            ServedSession::Saved { email, .. } if self.cache.connect_served => Some(email.clone()),
+            _ => self
+                .connect_email
+                .clone()
+                .or_else(|| self.cache.connect_email.clone()),
+        }
     }
 
     /// Top-level handler for `Message::ConnectStream`. PR A logs and
@@ -819,131 +830,7 @@ impl App {
         )>,
     ) -> Task<Message> {
         match cfg {
-            Some((mut cfg, email)) => {
-                if self.connect_email.as_deref() != Some(email.as_str())
-                    || !self
-                        .connect_auth
-                        .as_ref()
-                        .is_some_and(|auth| Arc::ptr_eq(auth, &cfg.tokens))
-                {
-                    return Task::none();
-                }
-                let current = match cfg.tokens.try_read() {
-                    Ok(current) => current,
-                    Err(_) => {
-                        let tokens = cfg.tokens.clone();
-                        let retry_cfg = cfg.clone();
-                        return Task::perform(
-                            async move {
-                                drop(tokens.read().await);
-                                Message::ConnectStreamReady(Some((retry_cfg, email)))
-                            },
-                            |message| message,
-                        );
-                    }
-                };
-                let network_dir = self
-                    .cache
-                    .datadir_path
-                    .network_directory(self.cache.chain());
-                if self.cache.connect_served {
-                    // Pinned to the Cube's own session (I3). The shared file
-                    // may hold a newer token for this account; its entry still
-                    // gives the device id and the event cursor, which belong
-                    // to the account and this computer, not to a token, but
-                    // only while the entry is this Cube's host's: another
-                    // host issued neither.
-                    let pinned =
-                        self.is_pinned_session(&cfg.base_url, &current.access_token, &email);
-                    drop(current);
-                    if !pinned {
-                        return Task::none();
-                    }
-                    let issuer = crate::services::connect::client::cache::issuing_api(
-                        &cfg.base_url,
-                        &crate::services::coincube_api_base_url(),
-                    );
-                    let entry = crate::services::connect::client::cache::Account::from_cache(
-                        &network_dir,
-                        &email,
-                    )
-                    .ok()
-                    .flatten()
-                    .filter(|entry| entry.issued_by(issuer.as_deref()));
-                    // About may have completed re-registration while the
-                    // async vault lookup ran: a saved id wins. Otherwise the
-                    // id registration returned without saving it stays.
-                    if let Some(saved) = entry
-                        .as_ref()
-                        .and_then(|entry| entry.device_id.clone())
-                        .filter(|id| !id.trim().is_empty())
-                    {
-                        cfg.device_id = saved;
-                    }
-                    if cfg.device_id.trim().is_empty() {
-                        return self.set_signer_pipeline_start(cache::SignerPipelineStart::Failed);
-                    }
-                    cfg.last_seen_seq = cfg.last_seen_seq.max(
-                        entry
-                            .map(|entry| entry.event_seq_for(Some(&self.cube_settings.id)))
-                            .unwrap_or(0),
-                    );
-                } else {
-                    let cached_account =
-                        crate::services::connect::client::cache::ConnectCache::from_file(
-                            &network_dir,
-                        )
-                        .ok()
-                        .and_then(|cache| cache.active_account().cloned())
-                        .filter(|account| {
-                            account.email == email
-                                && account.tokens.access_token == current.access_token
-                                && account.tokens.refresh_token == current.refresh_token
-                        });
-                    drop(current);
-                    let Some(account) = cached_account else {
-                        return Task::none();
-                    };
-                    let Some(device_id) =
-                        account.device_id.clone().filter(|id| !id.trim().is_empty())
-                    else {
-                        return Task::none();
-                    };
-                    // About may have completed re-registration while the
-                    // async vault lookup ran. Install its current id, not
-                    // the one captured before that await.
-                    cfg.device_id = device_id;
-                    cfg.last_seen_seq = cfg
-                        .last_seen_seq
-                        .max(account.event_seq_for(Some(&self.cube_settings.id)));
-                }
-                tracing::info!(
-                    "Connect stream ready (device_id={}, last_seen_seq={})",
-                    cfg.device_id,
-                    cfg.last_seen_seq,
-                );
-                // Mirror into Cache so deep panels (the open
-                // PSBT modal in particular) can spin up a
-                // GrpcSessionClient on demand.
-                self.cache.connect_grpc_url = Some(cfg.grpc_url.clone());
-                self.cache.connect_base_url = Some(cfg.base_url.clone());
-                self.cache.connect_tokens = Some(cfg.tokens.clone());
-                self.cache.connect_device_id = Some(cfg.device_id.clone());
-                self.cache.connect_email = Some(email);
-                self.connect_stream_config = Some(cfg);
-                // Subscription will mount on the next render
-                // tick — show `Connecting` until the first
-                // `ConnectStreamMessage::Connected` lands.
-                self.cache.connect_stream_status = ConnectionStatus::Connecting;
-                // The rail's details are known now: if the Vault's member
-                // rows were reconciled before they arrived, this is the
-                // trigger that seals each key's role to its phone.
-                let seal = self.seal_key_roles_task();
-                return Task::batch([
-                    self.set_signer_pipeline_start(cache::SignerPipelineStart::Idle),
-                    seal,
-                ]);
-            }
+            Some((cfg, email)) => return self.install_ready_connect_stream(cfg, email),
             None => {
                 tracing::debug!("Connect stream not started: missing grpc_url or device_id",);
                 // A Connect-served Cube whose session is saved says so,
@@ -957,6 +844,130 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    fn install_ready_connect_stream(
+        &mut self,
+        mut cfg: crate::services::connect::grpc::stream::ConnectStreamConfig,
+        email: String,
+    ) -> Task<Message> {
+        if self.connect_email.as_deref() != Some(email.as_str())
+            || !self
+                .connect_auth
+                .as_ref()
+                .is_some_and(|auth| Arc::ptr_eq(auth, &cfg.tokens))
+        {
+            return Task::none();
+        }
+        let current = match cfg.tokens.try_read() {
+            Ok(current) => current,
+            Err(_) => {
+                let tokens = cfg.tokens.clone();
+                let retry_cfg = cfg.clone();
+                return Task::perform(
+                    async move {
+                        drop(tokens.read().await);
+                        Message::ConnectStreamReady(Some((retry_cfg, email)))
+                    },
+                    |message| message,
+                );
+            }
+        };
+        let network_dir = self
+            .cache
+            .datadir_path
+            .network_directory(self.cache.chain());
+        if self.cache.connect_served {
+            // Pinned to the Cube's own session (I3). The shared file
+            // may hold a newer token for this account; its entry still
+            // gives the device id and the event cursor, which belong
+            // to the account and this computer, not to a token, but
+            // only while the entry is this Cube's host's: another
+            // host issued neither.
+            let pinned = self.is_pinned_session(&cfg.base_url, &current.access_token, &email);
+            drop(current);
+            if !pinned {
+                return Task::none();
+            }
+            let issuer = crate::services::connect::client::cache::issuing_api(
+                &cfg.base_url,
+                &crate::services::coincube_api_base_url(),
+            );
+            let entry =
+                crate::services::connect::client::cache::Account::from_cache(&network_dir, &email)
+                    .ok()
+                    .flatten()
+                    .filter(|entry| entry.issued_by(issuer.as_deref()));
+            // About may have completed re-registration while the
+            // async vault lookup ran: a saved id wins. Otherwise the
+            // id registration returned without saving it stays.
+            if let Some(saved) = entry
+                .as_ref()
+                .and_then(|entry| entry.device_id.clone())
+                .filter(|id| !id.trim().is_empty())
+            {
+                cfg.device_id = saved;
+            }
+            if cfg.device_id.trim().is_empty() {
+                return self.set_signer_pipeline_start(cache::SignerPipelineStart::Failed);
+            }
+            cfg.last_seen_seq = cfg.last_seen_seq.max(
+                entry
+                    .map(|entry| entry.event_seq_for(Some(&self.cube_settings.id)))
+                    .unwrap_or(0),
+            );
+        } else {
+            let cached_account =
+                crate::services::connect::client::cache::ConnectCache::from_file(&network_dir)
+                    .ok()
+                    .and_then(|cache| cache.active_account().cloned())
+                    .filter(|account| {
+                        account.email == email
+                            && account.tokens.access_token == current.access_token
+                            && account.tokens.refresh_token == current.refresh_token
+                    });
+            drop(current);
+            let Some(account) = cached_account else {
+                return Task::none();
+            };
+            let Some(device_id) = account.device_id.clone().filter(|id| !id.trim().is_empty())
+            else {
+                return Task::none();
+            };
+            // About may have completed re-registration while the
+            // async vault lookup ran. Install its current id, not
+            // the one captured before that await.
+            cfg.device_id = device_id;
+            cfg.last_seen_seq = cfg
+                .last_seen_seq
+                .max(account.event_seq_for(Some(&self.cube_settings.id)));
+        }
+        tracing::info!(
+            "Connect stream ready (device_id={}, last_seen_seq={})",
+            cfg.device_id,
+            cfg.last_seen_seq,
+        );
+        // Mirror into Cache so deep panels (the open
+        // PSBT modal in particular) can spin up a
+        // GrpcSessionClient on demand.
+        self.cache.connect_grpc_url = Some(cfg.grpc_url.clone());
+        self.cache.connect_base_url = Some(cfg.base_url.clone());
+        self.cache.connect_tokens = Some(cfg.tokens.clone());
+        self.cache.connect_device_id = Some(cfg.device_id.clone());
+        self.cache.connect_email = Some(email);
+        self.connect_stream_config = Some(cfg);
+        // Subscription will mount on the next render
+        // tick — show `Connecting` until the first
+        // `ConnectStreamMessage::Connected` lands.
+        self.cache.connect_stream_status = ConnectionStatus::Connecting;
+        // The rail's details are known now: if the Vault's member
+        // rows were reconciled before they arrived, this is the
+        // trigger that seals each key's role to its phone.
+        let seal = self.seal_key_roles_task();
+        Task::batch([
+            self.set_signer_pipeline_start(cache::SignerPipelineStart::Idle),
+            seal,
+        ])
     }
 
     /// Moves a Connect-served Cube's signer pipeline start-up along and tells
