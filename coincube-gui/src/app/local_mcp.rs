@@ -21,6 +21,21 @@ mod stdio_acceptance_tests;
 #[cfg(feature = "mcp-transactions")]
 pub(crate) mod transactions;
 
+/// The five exact chains local MCP supports, the same set as
+/// `coincube_mcp::Chain` and `transactions::supported_chain`. Both the
+/// runtime check and the settings page use it, so a Vault the page would not
+/// pair is never served either; it needs no optional feature.
+pub(crate) fn chain_supported(chain: crate::chain::ChainId) -> bool {
+    matches!(
+        chain,
+        crate::chain::ChainId::Bitcoin
+            | crate::chain::ChainId::Testnet4
+            | crate::chain::ChainId::Regtest
+            | crate::chain::ChainId::BitcoinBlake2b
+            | crate::chain::ChainId::BitcoinBlake2bTestnet4
+    )
+}
+
 /// Remove only the selected Cube's pairing files, never its keystore/seed.
 pub(crate) fn remove_cube_pairings(
     root: &std::path::Path,
@@ -215,21 +230,17 @@ impl Settings {
 
     /// Whether the Cube-wide switch is enabled (and so can take focus) on the
     /// read-access page. Turning it off is always allowed. Turning it on is
-    /// allowed where a Vault on a documented chain can pair, and also where
-    /// the runtime serves this Vault and clients are already paired: that
-    /// only resumes their stored access and grants nothing new.
+    /// allowed only where the runtime serves this Vault on a documented
+    /// chain. Clients stored on another chain stay paused, so they never make
+    /// the switch usable, and revoking them cannot change it.
     pub(crate) fn switch_focusable(&self, supported: bool) -> bool {
         self.enabled
             || (supported
-                && (self
+                && self
                     .pairing_location
                     .as_ref()
                     .and_then(pairings::Location::chain)
-                    .is_none_or(presentation::chain_supported)
-                    || self
-                        .pairing_store
-                        .as_ref()
-                        .is_some_and(|store| !store.clients().is_empty())))
+                    .is_none_or(chain_supported))
     }
 
     pub(crate) fn pending_revoke(&self) -> Option<(&str, &str)> {
@@ -3445,6 +3456,113 @@ mod feature_flag_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    /// The runtime serves a Vault only on the five documented chains, the set
+    /// the page pairs on. A read client stored for the exact Vault on Signet
+    /// or Testnet3, as an earlier build could pair it, is never served. The
+    /// switch's focus target stays the page's: usable while access is on (to
+    /// turn it off), and not after revoking the last client with access off.
+    fn runtime_serves_only_the_documented_chains() {
+        use crate::app::{message::Message as AppMessage, App};
+        let _session_guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let _on = crate::feature_flags::test_override::ai_access(true);
+        for chain in crate::chain::ChainId::ALL {
+            let documented = chain_supported(chain);
+            assert_eq!(
+                documented,
+                chain.dir_name().parse::<wire::Chain>().is_ok(),
+                "{chain:?}: one chain set for the page, runtime and wire"
+            );
+            let (root, wallet, daemon) = tests::fixture_on_chain(chain);
+            let (mut app, startup) = App::new_inner(
+                crate::app::Cache::default(),
+                wallet.clone(),
+                None,
+                None,
+                crate::app::Config::new(false),
+                daemon.clone(),
+                crate::app::CoincubeDirectory::new(root.clone()),
+                None,
+                crate::app::settings::CubeSettings::new("MCP chain".into(), chain),
+                None,
+            );
+            drop(startup);
+            crate::app::session::open_without_pin(app.cube_settings.id.clone());
+            assert_eq!(app.mcp_supported(), documented, "{chain:?}");
+
+            std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+            let location = pairings::Location::new(&root, chain, &app.cube_settings.id).unwrap();
+            let mut store =
+                pairings::Store::open(location.clone(), zeroize::Zeroizing::new([61; 32]), true)
+                    .unwrap();
+            store.set_enabled(true).unwrap();
+            let id = store
+                .add(
+                    "stored client".into(),
+                    pairings::Scope::Read {
+                        wallet: wallet.id().to_string(),
+                        descriptor: pairings::descriptor_identity(&wallet),
+                        opaque: "stored".into(),
+                        capabilities: [true, false, false],
+                    },
+                )
+                .unwrap();
+            *app.local_mcp = Settings {
+                enabled: true,
+                pairing_store: Some(store),
+                pairing_location: Some(location.clone()),
+                ..Settings::default()
+            };
+            app.refresh_mcp_pairings();
+            let served = app
+                .local_mcp
+                .paired
+                .iter()
+                .any(|runtime| runtime.id == id && runtime.server.grant.active());
+            assert_eq!(served, documented, "{chain:?}: stored client served");
+            assert_eq!(
+                location.locator(&id).exists(),
+                documented,
+                "{chain:?}: endpoint published"
+            );
+            assert!(
+                app.ai_access_switch_focusable(),
+                "{:?}: while on, the switch can turn access off",
+                chain
+            );
+            if !documented {
+                app.local_mcp.enabled = false;
+                assert!(
+                    !app.ai_access_switch_focusable(),
+                    "{:?}: off, there is nothing to turn on",
+                    chain
+                );
+                for message in [
+                    Message::RequestRevokePair(id.clone()),
+                    Message::RevokePair(id.clone()),
+                ] {
+                    drop(app.update(AppMessage::View(view::Message::LocalMcp(message))));
+                }
+                assert!(app
+                    .local_mcp
+                    .pairing_store
+                    .as_ref()
+                    .is_some_and(|store| store.clients().is_empty()));
+                assert!(
+                    !app.ai_access_switch_focusable(),
+                    "{:?}: revoking the last client leaves the switch as the page shows it",
+                    chain
+                );
+            }
+            app.stop();
+            drop(app);
+            drop(daemon);
+            crate::app::session::close();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
     #[test]
     /// The signed-in account's `aiAccessEnabled` turns AI access on without
     /// the build override; withdrawing it mid-session stops running clients

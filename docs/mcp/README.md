@@ -3,7 +3,9 @@
 Local MCP supports **Bitcoin and Bitcoin Blake2b Vaults using COINCUBE Desktop's embedded
 daemon on macOS, Linux and Windows**. Supported exact chain identities are
 `bitcoin`, `testnet4`, `regtest`, `bitcoin-blake2b` and
-`bitcoin-blake2b-testnet4`. Normal builds include wallet proposals, public-key
+`bitcoin-blake2b-testnet4`, and COINCUBE Desktop serves no other chain: a Vault on
+Signet or Testnet3 is never offered for pairing or served, and a client stored there by
+an earlier build stays paused until revoked. Normal builds include wallet proposals, public-key
 wallet preparation and unsigned transaction preparation. Liquid, Spark, imported
 non-Vault policies and external daemons remain unsupported. MCP starts disabled. Explicitly paired clients keep their selected scope until
 revoked; protected access pauses while the Cube is locked or COINCUBE Desktop is closed.
@@ -97,6 +99,9 @@ already signed application bundle.
    The page shows this Cube's switch and Vault (with its exact chain tag), the paired
    clients, and an **Access** section summarizing each kind of access. If the Cube has no supported Vault
    loaded, the switch reads **Unavailable for this Cube** and names the supported scope.
+   On another chain, such as Signet or Testnet3, any stored client reads **Paused ·
+   Network not supported**: you can turn the switch off or revoke the client, but not
+   turn it on.
 2. Turn **Allow AI clients** on. This Cube-wide switch grants no new access by itself:
    it resumes existing clients with their stored scope, and turning it off later pauses
    every paired client without forgetting them.
