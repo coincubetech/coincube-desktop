@@ -389,13 +389,13 @@ class Phone:
             time.sleep(.25)
         # /signing owns this review. Back only pops it to the authenticated
         # queue; it never approves/rejects. This is NOT IncomingSheet.onView.
-        if len(self.matching_controls("Back")) != 1:
+        if len(self.matching_buttons("Back")) != 1:
             raise Blocked("REQUEST_QUEUE_UNCERTAIN", "Candidate review needs one exact Back control before correlation.")
         receipt["phase"] = "back_dispatched"
         if time.monotonic() >= until:
             raise Blocked("REQUEST_DELIVERY", "Candidate review consumed the original discovery interval.")
         journal.artifact("v3_queue_entry", dict(receipt))
-        self.click("Back", deadline=until)
+        self.click("Back", deadline=until, button=True)
         while True:
             labels = self.labels()
             if self.process_identity() != process or labels & {"Approve this payment?", "Enter PIN", "Enter your PIN"}:

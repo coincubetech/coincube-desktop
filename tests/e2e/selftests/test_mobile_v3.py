@@ -166,7 +166,7 @@ def test_queue_guards_fail_without_approval_or_pin(failure):
     if failure == "cube":
         p.current_v3_cube = lambda *a: False
     if failure == "back":
-        p.matching_controls = lambda label, **k: [object()] if k.get("button") else [object(), object()]
+        p.matching_buttons = lambda label: [object(), object()] if label == "Back" else [object()]
     if failure == "lost_back":
         def click(label, **kwargs):
             clicks.append(label)
@@ -189,7 +189,7 @@ def test_merged_review_and_alert_strings_still_select_the_one_review_button():
     clicks = []
     p.click = lambda label, **k: clicks.append((label, k.get("button", False)))
     p.open_v3_queue("request", "session", j, 5, before_queue=lambda: True)
-    assert clicks == [("Review", True), ("Back", False)]
+    assert clicks == [("Review", True), ("Back", True)]
     assert "Review" in lookups
 
 
@@ -957,3 +957,43 @@ def test_actual_cube_stage_resume_refreshes_api_without_phone_navigation(runner,
     else:
         with pytest.raises(Failed): runner.stage_cube_creation()
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize('buttons', [0, 1, 2])
+def test_candidate_back_precheck_uses_same_typed_dispatch_control(buttons):
+    p, j = queue_phone()
+    # A decorative non-button Back alias must not make one actual Button
+    # ambiguous, nor serve as a substitute when that Button is absent.
+    p.matching_controls = lambda _: [object(), object()]
+    p.matching_buttons = lambda label: [object()] * (buttons if label == 'Back' else 1)
+    actions = []
+    def click(label, **kwargs):
+        assert kwargs['button'] is True
+        assert j.data['artifacts']['v3_queue_entry']['phase'] == ('review_dispatched' if label == 'Review' else 'back_dispatched')
+        actions.append(label)
+    p.click = click
+    if buttons == 1:
+        p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
+        assert actions == ['Review', 'Back']
+    else:
+        with pytest.raises(Blocked): p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
+        assert actions == ['Review']
+        assert j.data['artifacts']['v3_queue_entry']['phase'] == 'review_dispatched'
+    with pytest.raises(Blocked): p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
+    assert actions.count('Back') == (1 if buttons == 1 else 0)
+
+
+def test_candidate_back_lookup_deadline_cannot_dispatch_or_replay(monkeypatch):
+    p, j = queue_phone()
+    now = [0.0]
+    monkeypatch.setattr('harness.phone.time.monotonic', lambda: now[0])
+    def buttons(label):
+        if label == 'Back': now[0] = 6
+        return [object()]
+    p.matching_buttons = buttons
+    actions = []
+    p.click = lambda label, **_: actions.append(label)
+    with pytest.raises(Blocked): p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
+    assert actions == ['Review'] and j.data['artifacts']['v3_queue_entry']['phase'] == 'review_dispatched'
+    with pytest.raises(Blocked): p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
+    assert actions == ['Review']
