@@ -65,7 +65,11 @@ def psbt_fee(psbt):
 def sign_low_r(psbt, hd):
     """Sign every input as Bitcoin Core does, grinding RFC 6979 extra entropy
     until R is low, so each signature is 71 bytes with its sighash byte. The
-    framework signer leaves R to chance, which makes the final size vary."""
+    framework signer leaves R to chance, which makes the final size vary.
+
+    The grind keeps only a 70-byte DER encoding, not anything up to 70: an R or
+    S that happens to start with a zero byte encodes shorter, and the broadcast
+    check expects every witness signature to be exactly 71 bytes."""
     for i, psbt_in in enumerate(psbt.i):
         fing_der = next(iter(psbt_in.map[PSBT_IN_BIP32_DERIVATION].values()))
         raw_path = fing_der[4:]
@@ -83,7 +87,7 @@ def sign_low_r(psbt, hd):
                 else ffi.NULL
             )
             sig = privkey.sign(sighash, hasher=None, custom_nonce=(ffi.NULL, entropy))
-            if len(sig) <= 70:
+            if len(sig) == 70:
                 break
             counter += 1
         psbt_in.map.setdefault(PSBT_IN_PARTIAL_SIG, {})[
