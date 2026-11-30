@@ -1429,13 +1429,24 @@ pub fn view<'a>(step: &'a Step, quote: &'a Quote) -> Element<'a, ViewMessage> {
 /// The turning Cube on a full-window Cube loader. 192 px (Robert, 2026-11-30:
 /// bigger, to match the loader design) is 8 px to each unit of the logo's
 /// 24-unit grid, so its resting pose and the brief's 0.75-unit line above
-/// 128 px (6 px) land on whole pixels; it leads the screen while the quote
-/// and status still fit a 640 px stage.
+/// 128 px (6 px) land on whole pixels. [`cube_loader_size`] trades it for
+/// [`CUBE_LOADER_COMPACT_SIZE`] on a stage under 640 px.
 pub(crate) const CUBE_LOADER_SIZE: f32 = 192.0;
 /// The Cube loader's Cube where the room is short (a small opening face or a
 /// window under about 640 px of stage): 4 px to each grid unit, kept small so
 /// a stalled stage's action stays in view.
 pub(crate) const CUBE_LOADER_COMPACT_SIZE: f32 = 96.0;
+/// The Cube loader's Cube on a stage `height` px tall: compact where the
+/// quote, status and actions would otherwise crowd. The minimum window is
+/// 768 screen points whatever the zoom, so at 150% a loader has 512 px.
+pub(crate) fn cube_loader_size(height: f32) -> f32 {
+    if height < 640.0 {
+        CUBE_LOADER_COMPACT_SIZE
+    } else {
+        CUBE_LOADER_SIZE
+    }
+}
+
 /// The space between the Cube, the quote and the status on every Cube loader.
 pub(crate) const CUBE_LOADER_GAP: f32 = 32.0;
 /// `quote_display::display` pads its quote by 24 px on every side.
@@ -1444,12 +1455,14 @@ const QUOTE_DISPLAY_PADDING: f32 = 24.0;
 /// The Cube loader (Robert, 2026-11-27): "spinning Cube, then the quote below
 /// that, then the status text", one group the caller centres. Lines pushed
 /// after the status (scan guidance, node logs, actions) follow it closely.
+/// `size` is the Cube's side, from [`cube_loader_size`].
 pub(crate) fn cube_loader<'a, M: 'a>(
+    size: f32,
     quote: &'a Quote,
     status: impl Into<Element<'a, M>>,
 ) -> Column<'a, M> {
     cube_group(
-        coincube_ui::component::design::turning_cube::loading_cube(CUBE_LOADER_SIZE),
+        coincube_ui::component::design::turning_cube::loading_cube(size),
         quote,
         status,
     )
@@ -1458,11 +1471,12 @@ pub(crate) fn cube_loader<'a, M: 'a>(
 /// [`cube_loader`]'s layout for a screen that is not loading (the startup
 /// error): the Cube holds the logo pose.
 pub(crate) fn still_cube_loader<'a, M: 'a>(
+    size: f32,
     quote: &'a Quote,
     status: impl Into<Element<'a, M>>,
 ) -> Column<'a, M> {
     cube_group(
-        coincube_ui::component::design::turning_cube::turning_cube(CUBE_LOADER_SIZE, true),
+        coincube_ui::component::design::turning_cube::turning_cube(size, true),
         quote,
         status,
     )
@@ -1500,16 +1514,16 @@ pub(crate) fn view_with_retry<'a>(
     allow_retry: bool,
 ) -> Element<'a, ViewMessage> {
     match &step {
-        Step::StartingDaemon { .. } => cover(
-            None,
+        Step::StartingDaemon { .. } => cover(None, move |side| {
             cube_loader(
+                side,
                 quote,
                 text(CopyText::StartingDaemon.get()).style(theme::text::secondary),
-            ),
-        ),
-        Step::FullScan { .. } => cover(
-            None,
+            )
+        }),
+        Step::FullScan { .. } => cover(None, move |side| {
             cube_loader(
+                side,
                 quote,
                 text(CopyText::ScanningTheBlockchain.get()).style(theme::text::secondary),
             )
@@ -1518,22 +1532,22 @@ pub(crate) fn view_with_retry<'a>(
                     .get()
                     .map(|line| p2_regular(line).style(theme::text::secondary)),
             )
-            .push(p2_regular(CopyText::InitialEsploraScan.get()).style(theme::text::secondary)),
-        ),
-        Step::Connecting => cover(
-            None,
+            .push(p2_regular(CopyText::InitialEsploraScan.get()).style(theme::text::secondary))
+        }),
+        Step::Connecting => cover(None, move |side| {
             cube_loader(
+                side,
                 quote,
                 text(CopyText::ConnectingToDaemon.get()).style(theme::text::secondary),
-            ),
-        ),
+            )
+        }),
         Step::Syncing {
             progress,
             bitcoind_logs,
             ..
-        } => cover(
-            None,
+        } => cover(None, move |side| {
             cube_loader(
+                side,
                 quote,
                 text(if *progress > 0.98 {
                     CopyText::AlmostThere.get()
@@ -1547,8 +1561,8 @@ pub(crate) fn view_with_retry<'a>(
                     .get()
                     .map(|line| p2_regular(line).style(theme::text::secondary)),
             )
-            .push(p2_regular(bitcoind_logs).style(theme::text::secondary)),
-        ),
+            .push(p2_regular(bitcoind_logs).style(theme::text::secondary))
+        }),
         Step::Error(error) => {
             let headline = match error.as_ref() {
                 Error::Daemon(DaemonError::Start(StartupError::Bitcoind(_))) => {
@@ -1565,48 +1579,58 @@ pub(crate) fn view_with_retry<'a>(
             cover(
                 Some((CopyText::ErrorWhileStartingTenshu.get(), error)),
                 // An error is not loading: the Cube holds still.
-                still_cube_loader(quote, text(headline))
-                    .push(iced::widget::Space::new().height(Length::Fixed(12.0)))
-                    .push({
-                        let actions = Row::new().spacing(10).push(
-                            button::secondary(None, CopyText::Back.get())
-                                .width(Length::Fixed(200.0))
-                                .on_press(ViewMessage::SwitchNetwork),
-                        );
-                        if allow_retry {
-                            actions
-                                .push(
-                                    button::secondary(None, CopyText::Retry.get())
-                                        .width(Length::Fixed(200.0))
-                                        .on_press(ViewMessage::Retry),
-                                )
-                                .push(error.offers_fork_resync().then(|| {
-                                    button::primary(None, CopyText::ResyncForkNodeChainData.get())
+                move |side| {
+                    still_cube_loader(side, quote, text(headline))
+                        .push(iced::widget::Space::new().height(Length::Fixed(12.0)))
+                        .push({
+                            let actions = Row::new().spacing(10).push(
+                                button::secondary(None, CopyText::Back.get())
+                                    .width(Length::Fixed(200.0))
+                                    .on_press(ViewMessage::SwitchNetwork),
+                            );
+                            if allow_retry {
+                                actions
+                                    .push(
+                                        button::secondary(None, CopyText::Retry.get())
+                                            .width(Length::Fixed(200.0))
+                                            .on_press(ViewMessage::Retry),
+                                    )
+                                    .push(error.offers_fork_resync().then(|| {
+                                        button::primary(
+                                            None,
+                                            CopyText::ResyncForkNodeChainData.get(),
+                                        )
                                         .width(Length::Fixed(260.0))
                                         .on_press(ViewMessage::ResyncForkNode)
-                                }))
-                        } else {
-                            actions
-                        }
-                    }),
+                                    }))
+                            } else {
+                                actions
+                            }
+                        })
+                },
             )
         }
     }
 }
 
+/// A Cube loader screen: `content` is built for the Cube side that suits the
+/// frame's height ([`cube_loader_size`]), then centred in it.
 pub fn cover<'a, T: 'a + Clone, C: Into<Element<'a, T>>>(
     warn: Option<(&'static str, &Error)>,
-    content: C,
+    content: impl Fn(f32) -> C + 'a,
 ) -> Element<'a, T> {
     Column::new()
         .push(warn.map(|w| notification::warning(w.0.to_string(), w.1.to_string())))
-        .push(
-            Container::new(Container::new(content).id(cube_loader_group_id()))
-                .center_x(iced::Length::Fill)
-                .center_y(iced::Length::Fill)
-                .padding(50)
-                .id(cube_loader_frame_id()),
-        )
+        .push(crate::app::view::responsive(move |size: iced::Size| {
+            Container::new(
+                Container::new(content(cube_loader_size(size.height))).id(cube_loader_group_id()),
+            )
+            .center_x(iced::Length::Fill)
+            .center_y(iced::Length::Fill)
+            .padding(50)
+            .id(cube_loader_frame_id())
+            .into()
+        }))
         .into()
 }
 
@@ -3066,9 +3090,9 @@ mod tests {
         );
         let _ = cover::<ViewMessage, _>(
             Some(("warn", &Error::Unexpected("details".to_string()))),
-            text("body"),
+            |_| text("body"),
         );
-        let _ = cover::<ViewMessage, _>(None, text("body"));
+        let _ = cover::<ViewMessage, _>(None, |_| text("body"));
     }
 
     #[test]
