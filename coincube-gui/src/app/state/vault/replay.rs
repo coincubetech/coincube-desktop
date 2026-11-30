@@ -663,30 +663,7 @@ pub fn pill_copy(status: &ReplayStatus, entangled: &[(usize, Entanglement)]) -> 
             PillTone::Success,
         ),
         ReplayStatus::Replayable { inputs } => {
-            let confirmed: BTreeSet<usize> = confirmed_entangled_inputs(status, entangled)
-                .into_iter()
-                .collect();
-            let entangled: BTreeSet<usize> = entangled.iter().map(|(index, _)| *index).collect();
-            let list = inputs
-                .iter()
-                .map(|index| {
-                    if confirmed.contains(index) {
-                        localized_format!(
-                            "{index} (also exists on Bitcoin)",
-                            "{index} (también existe en Bitcoin)"
-                        )
-                    } else if entangled.contains(index) {
-                        localized_format!(
-                            "{index} (not yet checked against Bitcoin)",
-                            "{index} (aún sin comprobar en Bitcoin)"
-                        )
-                    } else {
-                        index.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let noun = localized_copy(if inputs.len() == 1 { "input" } else { "inputs" });
+            let (noun, list) = replayable_input_list(status, inputs, entangled);
             (
                 localized_format!(
                     "Replayable — no replay-capable signature on {noun} {list}",
@@ -710,6 +687,96 @@ pub fn pill_copy(status: &ReplayStatus, entangled: &[(usize, Entanglement)]) -> 
     }
 }
 
+/// The noun ("input"/"inputs") and the annotated index list of a replayable
+/// spend's legacy-only inputs, shared by [`pill_copy`] and [`card_copy`].
+fn replayable_input_list(
+    status: &ReplayStatus,
+    inputs: &[usize],
+    entangled: &[(usize, Entanglement)],
+) -> (&'static str, String) {
+    let confirmed: BTreeSet<usize> = confirmed_entangled_inputs(status, entangled)
+        .into_iter()
+        .collect();
+    let entangled: BTreeSet<usize> = entangled.iter().map(|(index, _)| *index).collect();
+    let list = inputs
+        .iter()
+        .map(|index| {
+            if confirmed.contains(index) {
+                localized_format!(
+                    "{index} (also exists on Bitcoin)",
+                    "{index} (también existe en Bitcoin)"
+                )
+            } else if entangled.contains(index) {
+                localized_format!(
+                    "{index} (not yet checked against Bitcoin)",
+                    "{index} (aún sin comprobar en Bitcoin)"
+                )
+            } else {
+                index.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = localized_copy(if inputs.len() == 1 { "input" } else { "inputs" });
+    (noun, list)
+}
+
+/// The spend screen's Replay card: a short state for the chip beside the
+/// card title, and the sentence under it. Same verdicts as [`pill_copy`],
+/// split so a long status wraps as body text instead of stretching a pill.
+pub fn card_copy(
+    status: &ReplayStatus,
+    entangled: &[(usize, Entanglement)],
+) -> (String, String, PillTone) {
+    match status {
+        ReplayStatus::Protected => (
+            localized_format!("Protected", "Protegido"),
+            localized_copy("This witness is replay protected").to_owned(),
+            PillTone::Success,
+        ),
+        ReplayStatus::Split => (
+            localized_format!("Split", "Separado"),
+            localized_format!(
+                "This spends a split coin, so it cannot be replayed on Bitcoin.",
+                "Este gasto usa una moneda separada, así que no se puede repetir en Bitcoin."
+            ),
+            PillTone::Success,
+        ),
+        ReplayStatus::Replayable { inputs } => {
+            let (noun, list) = replayable_input_list(status, inputs, entangled);
+            (
+                localized_format!("Replayable", "Repetible"),
+                localized_format!(
+                    "No replay-capable signature on {noun} {list}.",
+                    "Sin firma protegida contra repetición en {noun} {list}."
+                ),
+                PillTone::Warning,
+            )
+        }
+        ReplayStatus::Unknown(UnknownReason::NotYetChecked) => (
+            localized_copy("Not yet checked").to_owned(),
+            localized_format!(
+                "Checked once enough keys have signed.",
+                "Se comprueba cuando firmen suficientes llaves."
+            ),
+            PillTone::Neutral,
+        ),
+        ReplayStatus::Unknown(UnknownReason::Incomplete) => (
+            localized_copy("Unknown").to_owned(),
+            localized_format!(
+                "Not enough signatures to check yet.",
+                "Aún no hay firmas suficientes para comprobarlo."
+            ),
+            PillTone::Neutral,
+        ),
+        ReplayStatus::Unknown(UnknownReason::Refused(reason)) => (
+            localized_copy("Unknown").to_owned(),
+            reason.clone(),
+            PillTone::Neutral,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,6 +787,32 @@ mod tests {
 
     fn secp() -> secp256k1::Secp256k1<secp256k1::VerifyOnly> {
         secp256k1::Secp256k1::verification_only()
+    }
+
+    /// The card keeps the chip to one short word and moves the input list
+    /// into the sentence under it, with the same tone as the pill.
+    #[test]
+    fn card_copy_splits_state_from_detail() {
+        let replayable = ReplayStatus::Replayable { inputs: vec![0] };
+        assert_eq!(
+            card_copy(&replayable, &[]),
+            (
+                "Replayable".to_string(),
+                "No replay-capable signature on input 0.".to_string(),
+                PillTone::Warning
+            )
+        );
+        assert_eq!(card_copy(&ReplayStatus::Split, &[]).0, "Split");
+        assert_eq!(card_copy(&ReplayStatus::Split, &[]).2, PillTone::Success);
+        for status in [
+            ReplayStatus::Protected,
+            ReplayStatus::Split,
+            replayable,
+            ReplayStatus::Unknown(UnknownReason::NotYetChecked),
+            ReplayStatus::Unknown(UnknownReason::Incomplete),
+        ] {
+            assert_eq!(card_copy(&status, &[]).2, pill_copy(&status, &[]).1);
+        }
     }
 
     #[test]
