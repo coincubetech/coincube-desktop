@@ -40,12 +40,10 @@ impl ReceivedDialog {
     }
 
     /// Adds a payment that arrived while the dialog is open. A payment
-    /// already shown (the same ID reported twice) is not counted again.
+    /// already shown, reported again by another source, is not counted twice
+    /// ([`ReceivedPayment::same_payment`]).
     pub fn push(&mut self, payment: ReceivedPayment) {
-        let seen = payment
-            .id
-            .as_ref()
-            .is_some_and(|id| self.payments.iter().any(|p| p.id.as_ref() == Some(id)));
+        let seen = self.payments.iter().any(|p| p.same_payment(&payment));
         if !seen {
             self.payments.push(payment);
         }
@@ -232,6 +230,7 @@ mod tests {
             amount: ReceivedAmount::Sats(amount),
             id: Some(id.to_string()),
             context: "spark-receive".to_string(),
+            claim: false,
         }
     }
 
@@ -309,6 +308,24 @@ mod tests {
         assert!(shown.contains("Into Spark and Vault · 3 payments"));
     }
 
+    /// One deposit reported by Spark Receive (with its ID) and by the swap
+    /// watcher (without one) is one payment, whichever comes first; a
+    /// different amount or wallet is another payment.
+    #[test]
+    fn one_deposit_reported_twice_is_one_payment() {
+        let with_id = sats(ReceivedWallet::Spark, 28_253, "pay-1");
+        let without_id = ReceivedPayment::spark_claim(28_253, None);
+        let mut dialog = ReceivedDialog::new(with_id.clone());
+        dialog.push(without_id.clone());
+        assert_eq!(dialog.payments().len(), 1);
+        let mut dialog = ReceivedDialog::new(without_id);
+        dialog.push(with_id);
+        assert_eq!(dialog.payments().len(), 1);
+        dialog.push(ReceivedPayment::spark_claim(10_000, None));
+        dialog.push(sats(ReceivedWallet::Vault, 28_253, "tx-1"));
+        assert_eq!(dialog.payments().len(), 3);
+    }
+
     #[test]
     fn payments_in_different_units_have_no_total() {
         let usdb = ReceivedPayment {
@@ -320,6 +337,7 @@ mod tests {
             },
             id: None,
             context: "spark-receive".to_string(),
+            claim: true,
         };
         let payments = [sats(ReceivedWallet::Spark, 2_000, "a"), usdb.clone()];
         assert_eq!(total(&payments), None);

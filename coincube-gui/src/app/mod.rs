@@ -9319,9 +9319,11 @@ impl App {
                 // usually navigated away. The flow ignores it unless it's
                 // actually showing "Bitcoin arriving", so a plain (non-swap)
                 // Spark receive is unaffected.
+                // Only a claimed deposit can be a swap's bitcoin landing; a
+                // payment to an address or invoice on Receive is never one.
                 let arrived = match (&payment.wallet, &payment.amount) {
                     (message::ReceivedWallet::Spark, message::ReceivedAmount::Sats(amount_sat))
-                        if payment.context == "spark-receive" =>
+                        if payment.claim =>
                     {
                         Some(*amount_sat)
                     }
@@ -10609,14 +10611,27 @@ impl App {
         // screen is open; the page beneath keeps its state and takes no input
         // until the dialog closes. `optional` keeps the page at the same tree
         // position whether or not the dialog is open, so text typed into a
-        // half-filled form, its focus and scroll offsets survive.
+        // half-filled form, its focus and scroll offsets survive. The scrim is
+        // opaque, so nothing outside the page (pane chrome, the consent
+        // prompt) can be clicked through it either. While it is open the
+        // toasts ride in its layer, above the scrim, so a "copied" toast from
+        // the dialog's own Copy button is seen.
+        let dialog_open = self.received_dialog.is_some();
         let view: Element<'_, view::Message> = coincube_ui::widget::modal::Modal::optional(
             view,
-            self.received_dialog
-                .as_ref()
-                .map(|dialog| dialog.view(&self.cache)),
+            self.received_dialog.as_ref().map(|dialog| {
+                iced::widget::Stack::new()
+                    .push(
+                        coincube_ui::widget::Container::new(dialog.view(&self.cache))
+                            .center(iced::Length::Fill)
+                            .padding(coincube_ui::widget::modal::WINDOW_MARGIN),
+                    )
+                    .push(view::toast_overlay(self.displayed_toasts()))
+            }),
         )
         .cover_window()
+        .window_margin(0.0)
+        .opaque_backdrop()
         .into();
         let content = view.map(Message::View);
 
@@ -10628,7 +10643,10 @@ impl App {
         // text-input focus — when the first toast appears and the last goes.
         let content: Element<'_, Message> = iced::widget::Stack::new()
             .push(content)
-            .push(view::toast_overlay(self.displayed_toasts()).map(Message::View))
+            .push(
+                view::toast_overlay(self.displayed_toasts().filter(|_| !dialog_open))
+                    .map(Message::View),
+            )
             .into();
 
         // One-time recovery-alerts consent prompt overlays everything (PR 3).
@@ -18207,6 +18225,7 @@ mod received_dialog_tests {
             amount: ReceivedAmount::Sats(amount),
             id: Some(id.to_string()),
             context: "bitcoin-receive".to_string(),
+            claim: false,
         })
     }
 
@@ -18265,6 +18284,10 @@ mod received_dialog_tests {
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             2_000,
         )));
+        // The dialog's Copy button's toast is drawn above the scrim.
+        drop(app.update(Message::View(view::Message::ShowSuccess(
+            "Transaction ID copied to clipboard".to_string(),
+        ))));
         for (screen, menu) in [
             ("send", Menu::Vault(menu::VaultSubMenu::Send)),
             ("overview", Menu::Cube(menu::CubeSubMenu::Overview)),
@@ -18279,14 +18302,69 @@ mod received_dialog_tests {
                     "RECEIVED_DIALOG_CAPTURE_DIR",
                     &format!("received-dialog-{screen}-{name}"),
                 );
-                // The window's middle is the dialog's panel, not the page.
-                let middle = pixels.at(720, 450);
-                assert_ne!(
-                    middle, theme.colors.shell.background,
-                    "{screen}/{name}: no dialog over the page"
+                // Inside the 520px card's right inset, clear of its text,
+                // the window shows the dialog's own surface, not the dimmed
+                // page.
+                assert_eq!(
+                    pixels.at(968, 450),
+                    theme.colors.shell.panel,
+                    "{screen}/{name}: no dialog card over the page"
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Only a claimed Spark deposit can be a SideShift swap's bitcoin
+    /// landing; a payment to Receive's own address or invoice is never
+    /// passed to the cross-network flow.
+    #[test]
+    fn only_a_claim_is_passed_on_as_a_swap_arrival() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("received-claim-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        let forwards = |messages: Vec<Message>| {
+            messages.iter().any(|m| {
+                matches!(
+                    m,
+                    Message::View(view::Message::SparkSideshiftReceive(
+                        view::SparkSideshiftReceiveMessage::Arrived { amount_sat: 5_000 }
+                    ))
+                )
+            })
+        };
+        let receive = ReceivedPayment {
+            wallet: ReceivedWallet::Spark,
+            amount: ReceivedAmount::Sats(5_000),
+            id: Some("pay-1".to_string()),
+            context: "spark-receive".to_string(),
+            claim: false,
+        };
+        assert!(!forwards(outputs(
+            app.update(Message::ShowReceivedCelebration(receive))
+        )));
+        assert!(forwards(outputs(app.update(
+            Message::ShowReceivedCelebration(ReceivedPayment::spark_claim(5_000, None))
+        ))));
+        // The two reports are one deposit: one row in the dialog.
+        assert_eq!(app.received_dialog.as_ref().unwrap().payments().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Spark Receive holding the payment it waited for starts a fresh receive
+    /// when the dialog closes, as Done on its old result page did.
+    #[test]
+    fn done_resets_spark_receive_to_a_fresh_receive() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("received-reset-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        app.panels.spark_receive.hold_received_for_test();
+        drop(app.update(arrival("a", 2_000)));
+        drop(app.update(Message::View(view::Message::DismissReceivedCelebration)));
+        assert!(matches!(
+            app.panels.spark_receive.phase(),
+            state::spark::SparkReceivePhase::Idle
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

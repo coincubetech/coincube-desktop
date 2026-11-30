@@ -526,6 +526,9 @@ impl SparkReceive {
                 "spark-receive"
             }
             .to_string(),
+            // A payment to the address or invoice on screen, not a claim: it
+            // is never a SideShift swap's arrival.
+            claim: false,
         };
         // The phase keeps the running total, so a follow-up on-chain deposit
         // is still recognised as this receive's; the App's dialog shows each
@@ -706,8 +709,7 @@ impl SparkReceive {
         // splash when the transfer lands instead.
         if let Some(amount_sat) = ok.amount_sat {
             tasks.push(Task::done(Message::ShowReceivedCelebration(
-                crate::app::message::ReceivedPayment::spark_sats(
-                    "spark-receive",
+                crate::app::message::ReceivedPayment::spark_claim(
                     amount_sat,
                     ok.payment_id.clone(),
                 ),
@@ -815,6 +817,15 @@ impl SparkReceive {
             displayed_invoice: None,
             recent_transactions: Vec::new(),
         }
+    }
+
+    /// Puts the panel where a payment it was waiting for has arrived.
+    #[cfg(test)]
+    pub(crate) fn hold_received_for_test(&mut self) {
+        self.phase = SparkReceivePhase::Received {
+            amount_sat: 2_000,
+            count: 1,
+        };
     }
 
     pub fn phase(&self) -> &SparkReceivePhase {
@@ -2231,6 +2242,7 @@ mod tests {
                 amount: crate::app::message::ReceivedAmount::Sats(321),
                 id: Some("test-payment".to_string()),
                 context: "lightning-receive".to_string(),
+                claim: false,
             }]
         );
         assert!(panel.qr_data.is_none());

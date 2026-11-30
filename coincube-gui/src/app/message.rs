@@ -644,16 +644,32 @@ pub struct ReceivedPayment {
     /// Picks the quote pool (`"spark-receive"`, `"lightning-receive"`,
     /// `"bitcoin-receive"`).
     pub context: String,
+    /// A Spark deposit that was just claimed (an auto-claimed swap, or a
+    /// claim from Receive). Only these may be a SideShift swap's bitcoin
+    /// landing, so only these are passed on to the cross-network flow.
+    pub claim: bool,
 }
 
 impl ReceivedPayment {
-    /// A bitcoin payment into Spark.
-    pub fn spark_sats(context: &str, amount_sat: u64, id: Option<String>) -> Self {
+    /// A Spark deposit, in sats, that was just claimed.
+    pub fn spark_claim(amount_sat: u64, id: Option<String>) -> Self {
         Self {
             wallet: ReceivedWallet::Spark,
             amount: ReceivedAmount::Sats(amount_sat),
             id: id.filter(|id| !id.is_empty()),
-            context: context.to_string(),
+            context: "spark-receive".to_string(),
+            claim: true,
+        }
+    }
+
+    /// Whether `other` is this payment reported again. One deposit can be
+    /// reported twice, once with its ID (Spark Receive, a claim) and once
+    /// without (the swap watcher), so an arrival without an ID matches one in
+    /// the same wallet for the same amount.
+    pub fn same_payment(&self, other: &ReceivedPayment) -> bool {
+        match (&self.id, &other.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.wallet == other.wallet && self.amount == other.amount,
         }
     }
 }

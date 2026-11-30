@@ -262,6 +262,7 @@ impl VaultOverview {
                             ),
                             id: Some(newest.outpoint.txid.to_string()),
                             context: "bitcoin-receive".to_string(),
+                            claim: false,
                         });
                     }
                 }

@@ -2171,7 +2171,7 @@ impl GlobalHome {
         self.auto_claiming_spark_deposit = None;
         self.spark_claim_awaiting_settlement = false;
         Task::done(Message::ShowReceivedCelebration(
-            crate::app::message::ReceivedPayment::spark_sats("spark-receive", amount_sat, None),
+            crate::app::message::ReceivedPayment::spark_claim(amount_sat, None),
         ))
     }
 
@@ -4287,7 +4287,7 @@ impl GlobalHome {
             // clears pending_spark_incoming) can't re-fire it.
             self.pending_spark_incoming_is_swap = false;
             return Task::done(Message::ShowReceivedCelebration(
-                crate::app::message::ReceivedPayment::spark_sats("spark-receive", amount_sat, None),
+                crate::app::message::ReceivedPayment::spark_claim(amount_sat, None),
             ));
         }
         Task::none()
