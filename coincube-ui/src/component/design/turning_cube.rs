@@ -128,19 +128,20 @@ fn project(p: [f32; 3], yaw: f32) -> [f32; 3] {
     [x, p[1] * vc - z * VIEW_SIN, p[1] * VIEW_SIN + z * vc]
 }
 
+fn cube_corner(i: usize) -> [f32; 3] {
+    [
+        if i & 4 != 0 { 0.5 } else { -0.5 },
+        if i & 2 != 0 {
+            HALF_HEIGHT
+        } else {
+            -HALF_HEIGHT
+        },
+        if i & 1 != 0 { 0.5 } else { -0.5 },
+    ]
+}
+
 /// The edges to draw at `yaw`, in the logo's 24-unit grid (y down).
 pub fn visible_edges(yaw: f32) -> Vec<(Point, Point)> {
-    let corner = |i: usize| -> [f32; 3] {
-        [
-            if i & 4 != 0 { 0.5 } else { -0.5 },
-            if i & 2 != 0 {
-                HALF_HEIGHT
-            } else {
-                -HALF_HEIGHT
-            },
-            if i & 1 != 0 { 0.5 } else { -0.5 },
-        ]
-    };
     // Each face: its outward normal and its four corners, in order.
     let faces: [([f32; 3], [usize; 4]); 6] = [
         ([0.0, 1.0, 0.0], [2, 6, 7, 3]),
@@ -169,7 +170,7 @@ pub fn visible_edges(yaw: f32) -> Vec<(Point, Point)> {
     }
     edges
         .into_iter()
-        .map(|(a, b)| (to_grid(corner(a)), to_grid(corner(b))))
+        .map(|(a, b)| (to_grid(cube_corner(a)), to_grid(cube_corner(b))))
         .collect()
 }
 
