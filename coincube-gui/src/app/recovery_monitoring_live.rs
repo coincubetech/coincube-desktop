@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    convert::TryFrom,
     io::Read,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
@@ -72,6 +73,7 @@ enum Operation {
         owner_id: u64,
         owner_token: String,
         funding: Funding,
+        funding_block_hash: bitcoin::BlockHash,
     },
 }
 
@@ -118,6 +120,182 @@ fn funded_snapshot(
         && owned[0].amount.to_sat() == expected.value
 }
 
+fn stable_coins(
+    before: &[crate::daemon::model::Coin],
+    after: &[crate::daemon::model::Coin],
+) -> bool {
+    serde_json::to_value(before).unwrap() == serde_json::to_value(after).unwrap()
+}
+
+fn pinned_chain_sample(
+    tip_before: bitcoin::BlockHash,
+    funding: bitcoin::BlockHash,
+    tip_after: bitcoin::BlockHash,
+    expected_tip: bitcoin::BlockHash,
+    expected_funding: bitcoin::BlockHash,
+) -> bool {
+    tip_before == expected_tip && tip_after == expected_tip && funding == expected_funding
+}
+
+async fn explorer_hash(
+    client: &reqwest::Client,
+    base: &str,
+    height: i32,
+) -> Result<bitcoin::BlockHash, String> {
+    let mut response = client
+        .get(format!("{base}/block-height/{height}"))
+        .send()
+        .await
+        .map_err(|_| "live chain lookup unavailable")?
+        .error_for_status()
+        .map_err(|_| "live chain lookup refused")?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "live chain body unavailable")?
+    {
+        if bytes.len() + chunk.len() > 128 {
+            return Err("live chain hash response exceeds bound".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value = std::str::from_utf8(&bytes)
+        .map_err(|_| "live chain hash is not text")?
+        .trim();
+    bitcoin::BlockHash::from_str(value).map_err(|_| "live chain hash is malformed".into())
+}
+
+async fn funding_on_daemon_chain(
+    client: &reqwest::Client,
+    height: i32,
+    tip: bitcoin::BlockHash,
+    funding: &Funding,
+    funding_hash: bitcoin::BlockHash,
+) -> bool {
+    // The daemon exposes its actual tip hash, not a historical-hash RPC. Bind
+    // each explorer's funding-height mapping to that same canonical tip on
+    // both sides of the read; neither a same-height reorg nor another chain
+    // may turn the pinned funding block into a different block before POST.
+    for base in [
+        "https://mempool.space/testnet4/api",
+        "https://blockstream.info/testnet4/api",
+    ] {
+        let sample = async {
+            let before = explorer_hash(client, base, height).await?;
+            let at_funding = explorer_hash(client, base, funding.height).await?;
+            let after = explorer_hash(client, base, height).await?;
+            Ok::<_, String>(pinned_chain_sample(
+                before,
+                at_funding,
+                after,
+                tip,
+                funding_hash,
+            ))
+        }
+        .await;
+        if sample != Ok(true) {
+            return false;
+        }
+    }
+    true
+}
+
+fn verified_heartbeat(body: &[u8], expected: u32) -> u32 {
+    let request: Value = serde_json::from_slice(body).expect("heartbeat must contain JSON");
+    assert_eq!(request["network"], "bitcoin-testnet4");
+    assert!(request["computedAt"].as_str().is_some());
+    let observed = request["earliestRecoveryHeight"]
+        .as_u64()
+        .expect("heartbeat height must be an integer");
+    assert_eq!(
+        observed,
+        u64::from(expected),
+        "actual heartbeat recovery height differs from pinned funding + CSV"
+    );
+    u32::try_from(observed).unwrap()
+}
+
+async fn relay_heartbeat(
+    listener: tokio::net::TcpListener,
+    cube_id: u64,
+    expected: u32,
+    expected_bearer: zeroize::Zeroizing<String>,
+    upstream_base: String,
+) -> u32 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Only this test participant's one approved heartbeat is relayed. Capture
+    // and validate the normal task's real request bytes before forwarding any
+    // mutation. Never persist or print the bearer/header buffer.
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut headers = zeroize::Zeroizing::new(Vec::new());
+    while !headers.ends_with(b"\r\n\r\n") {
+        assert!(headers.len() < 16384, "heartbeat headers exceed bound");
+        let mut byte = [0];
+        socket.read_exact(&mut byte).await.unwrap();
+        headers.extend_from_slice(&byte);
+    }
+    let header_text = std::str::from_utf8(&headers).unwrap();
+    let mut lines = header_text.split("\r\n");
+    let route = format!("/api/v1/connect/cubes/{cube_id}/vault/heartbeat");
+    assert_eq!(lines.next().unwrap(), format!("POST {route} HTTP/1.1"));
+    let mut length = None;
+    let mut authorization = None;
+    for line in lines.filter(|line| !line.is_empty()) {
+        let (name, value) = line
+            .split_once(':')
+            .expect("heartbeat header must have a value");
+        if name.eq_ignore_ascii_case("content-length") {
+            assert!(length.is_none(), "duplicate heartbeat length");
+            length = Some(value.trim().parse::<usize>().unwrap());
+        } else if name.eq_ignore_ascii_case("authorization") {
+            assert!(authorization.is_none(), "duplicate heartbeat authorization");
+            authorization = Some(value.trim());
+        } else {
+            assert!(
+                !name.eq_ignore_ascii_case("transfer-encoding"),
+                "heartbeat must have a bounded body"
+            );
+        }
+    }
+    let authorization = authorization.expect("heartbeat needs owner authorization");
+    assert!(
+        authorization == expected_bearer.as_str(),
+        "heartbeat owner authorization changed"
+    );
+    let length = length.expect("heartbeat must have a body length");
+    assert!(length <= 65536, "heartbeat body exceeds bound");
+    let mut body = vec![0; length];
+    socket.read_exact(&mut body).await.unwrap();
+    let observed = verified_heartbeat(&body, expected);
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap()
+        .post(format!("{upstream_base}{route}"))
+        .header(reqwest::header::AUTHORIZATION, authorization)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    // The product caller only needs acceptance status. Do not persist or
+    // expose response bodies in a fixture log on an unexpected server error.
+    socket
+        .write_all(
+            format!("HTTP/1.1 {status} QA relay\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.shutdown().await.unwrap();
+    assert!((200..300).contains(&status), "live heartbeat was refused");
+    observed
+}
+
 async fn report(directory: &std::path::Path, operation: &Operation) -> Value {
     let Operation::Report {
         descriptor,
@@ -127,6 +305,7 @@ async fn report(directory: &std::path::Path, operation: &Operation) -> Value {
         owner_id,
         owner_token,
         funding,
+        funding_block_hash,
     } = operation
     else {
         unreachable!()
@@ -154,6 +333,12 @@ async fn report(directory: &std::path::Path, operation: &Operation) -> Value {
         "bitcoin_config": {"network": "testnet4", "poll_interval_secs": 18},
         "esplora_config": {"addr": "https://mempool.space/testnet4/api", "fallback_addr": "https://blockstream.info/testnet4/api"},
     })).unwrap();
+    let chain_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
     let daemon: Arc<dyn Daemon + Send + Sync> = Arc::new(EmbeddedDaemon::start(config).unwrap());
     daemon.request_sync().await.unwrap();
     let observed = tokio::time::timeout(Duration::from_secs(180), async {
@@ -163,14 +348,36 @@ async fn report(directory: &std::path::Path, operation: &Operation) -> Value {
             let coins = daemon.list_coins(&[], &[]).await.unwrap().coins;
             let info = daemon.get_info().await.unwrap();
             let tip_hash = daemon.chain_tip_hash().await.unwrap();
+            let final_coins = daemon.list_coins(&[], &[]).await.unwrap().coins;
             if stable_tip(
                 before.block_height,
                 info.block_height,
                 &before_hash,
                 &tip_hash,
-            ) && funded_snapshot(&info, &coins, funding)
+            ) && stable_coins(&coins, &final_coins)
+                && funded_snapshot(&info, &final_coins, funding)
+                && funding_on_daemon_chain(
+                    &chain_client,
+                    info.block_height,
+                    tip_hash,
+                    funding,
+                    *funding_block_hash,
+                )
+                .await
             {
-                break (info, coins, tip_hash);
+                let after = daemon.get_info().await.unwrap();
+                let after_hash = daemon.chain_tip_hash().await.unwrap();
+                let after_coins = daemon.list_coins(&[], &[]).await.unwrap().coins;
+                if stable_tip(
+                    info.block_height,
+                    after.block_height,
+                    &tip_hash,
+                    &after_hash,
+                ) && stable_coins(&final_coins, &after_coins)
+                    && funded_snapshot(&after, &after_coins, funding)
+                {
+                    break (after, after_coins, after_hash);
+                }
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
@@ -196,6 +403,36 @@ async fn report(directory: &std::path::Path, operation: &Operation) -> Value {
     app.cache.fiat_chain = chain;
     app.cache.network = chain.bitcoin_network();
     app.cache.btcb2_server_enabled = false;
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    client.base_url = format!("http://{}", relay.local_addr().unwrap());
+    let maturity = u32::try_from(funding.height)
+        .unwrap()
+        .checked_add(u32::from(CSV))
+        .unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut bearer = zeroize::Zeroizing::new(format!("Bearer {owner_token}"));
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&bearer).unwrap(),
+    );
+    bearer.zeroize();
+    client.client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    // JoinSet aborts the owned relay/listener on every unwind or cancellation.
+    let mut relays = tokio::task::JoinSet::new();
+    relays.spawn(relay_heartbeat(
+        relay,
+        *cube_id,
+        maturity,
+        zeroize::Zeroizing::new(format!("Bearer {owner_token}")),
+        // This endpoint is fixed by the live participant, never by stdin.
+        "https://api.coincube.io".into(),
+    ));
     app.panels.connect.account.install_admitted_client(client);
     app.panels.connect.account.user = Some(user);
     app.panels.connect.account.plan = Some(plan);
@@ -227,11 +464,21 @@ async fn report(directory: &std::path::Path, operation: &Operation) -> Value {
     })
     .await;
     daemon.stop().await.unwrap();
-    assert!(sent.unwrap(), "actual live heartbeat was not accepted");
+    if !matches!(sent, Ok(true)) {
+        relays.abort_all();
+        while relays.join_next().await.is_some() {}
+        panic!("actual live heartbeat was not accepted");
+    }
+    let observed_maturity = relays
+        .join_next()
+        .await
+        .unwrap()
+        .expect("heartbeat capture must finish");
     json!({"reported": true, "network": "bitcoin-testnet4", "cube_id": cube_id, "cube_uuid": cube_uuid,
            "tip": info.block_height, "tip_hash": tip_hash.to_string(), "funding_height": funding.height,
            "funding_outpoint": funding.outpoint.to_string(), "funding_value": funding.value,
-           "maturity": funding.height + i32::from(CSV), "csv": CSV,
+           "funding_block_hash": funding_block_hash.to_string(),
+           "maturity": observed_maturity, "csv": CSV,
            "started_at": before.to_rfc3339(), "finished_at": chrono::Utc::now().to_rfc3339()})
 }
 
@@ -430,6 +677,16 @@ fn live_report_requires_complete_exact_chain_and_confirmed_funding() {
         value: 10000,
     };
     assert!(funded_snapshot(&info, &[coin.clone()], &expected));
+    assert!(stable_coins(&[coin.clone()], &[coin.clone()]));
+    let mut extra = coin.clone();
+    extra.outpoint.vout = 0;
+    extra.block_height = None;
+    extra.is_from_self = true;
+    assert!(!stable_coins(
+        &[coin.clone()],
+        &[coin.clone(), extra.clone()]
+    ));
+    assert!(!funded_snapshot(&info, &[coin.clone(), extra], &expected));
     assert!(
         !funded_snapshot(&info, &[], &expected),
         "empty-wallet fallback must never be live funding evidence"
@@ -450,4 +707,110 @@ fn live_report_requires_complete_exact_chain_and_confirmed_funding() {
         !funded_snapshot(&info, &[coin], &expected),
         "partial history cannot supply the live report"
     );
+}
+
+#[test]
+fn funding_block_binding_rejects_same_height_replacements_and_changed_tips() {
+    let funding = bitcoin::BlockHash::from_byte_array([1; 32]);
+    let tip = bitcoin::BlockHash::from_byte_array([2; 32]);
+    let other = bitcoin::BlockHash::from_byte_array([3; 32]);
+    assert!(pinned_chain_sample(tip, funding, tip, tip, funding));
+    assert!(!pinned_chain_sample(tip, other, tip, tip, funding));
+    assert!(!pinned_chain_sample(other, funding, tip, tip, funding));
+    assert!(!pinned_chain_sample(tip, funding, other, tip, funding));
+}
+
+#[test]
+fn live_report_reads_the_actual_heartbeat_height() {
+    let body = serde_json::to_vec(&json!({
+        "earliestRecoveryHeight": 200144, "network": "bitcoin-testnet4", "computedAt": "2026-11-30T00:00:00Z"
+    })).unwrap();
+    assert_eq!(verified_heartbeat(&body, 200144), 200144);
+}
+
+#[test]
+#[should_panic(expected = "actual heartbeat recovery height differs")]
+fn live_report_refuses_an_off_by_one_heartbeat_before_forwarding() {
+    let body = serde_json::to_vec(&json!({
+        "earliestRecoveryHeight": 200145, "network": "bitcoin-testnet4", "computedAt": "2026-11-30T00:00:00Z"
+    })).unwrap();
+    verified_heartbeat(&body, 200144);
+}
+
+#[tokio::test]
+async fn heartbeat_relay_rejects_wrong_height_without_forwarding() {
+    let upstream = httpmock::MockServer::start_async().await;
+    let forwarded = upstream
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/api/v1/connect/cubes/7/vault/heartbeat");
+            then.status(204);
+        })
+        .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = format!(
+        "http://{}/api/v1/connect/cubes/7/vault/heartbeat",
+        listener.local_addr().unwrap()
+    );
+    let task = tokio::spawn(relay_heartbeat(
+        listener,
+        7,
+        200144,
+        zeroize::Zeroizing::new("Bearer offline-only".into()),
+        upstream.base_url(),
+    ));
+    let result = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap()
+        .post(local).bearer_auth("offline-only")
+        .json(&json!({"earliestRecoveryHeight": 200145, "network": "bitcoin-testnet4", "computedAt": "2026-11-30T00:00:00Z"}))
+        .send().await;
+    assert!(result.is_err());
+    assert!(task.await.unwrap_err().is_panic());
+    forwarded.assert_hits_async(0).await;
+}
+
+#[tokio::test]
+async fn heartbeat_relay_forwards_exact_body_and_actual_status_only_to_loopback() {
+    for status in [204, 403] {
+        let upstream = httpmock::MockServer::start_async().await;
+        let body = json!({"earliestRecoveryHeight": 200144, "network": "bitcoin-testnet4", "computedAt": "2026-11-30T00:00:00Z"});
+        let forwarded = upstream
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::POST)
+                    .path("/api/v1/connect/cubes/7/vault/heartbeat")
+                    .header("authorization", "Bearer offline-only")
+                    .json_body(body.clone());
+                then.status(status);
+            })
+            .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!(
+            "http://{}/api/v1/connect/cubes/7/vault/heartbeat",
+            listener.local_addr().unwrap()
+        );
+        let task = tokio::spawn(relay_heartbeat(
+            listener,
+            7,
+            200144,
+            zeroize::Zeroizing::new("Bearer offline-only".into()),
+            upstream.base_url(),
+        ));
+        let result = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .post(local)
+            .bearer_auth("offline-only")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status().as_u16(), status);
+        if status == 204 {
+            assert_eq!(task.await.unwrap(), 200144);
+        } else {
+            assert!(task.await.unwrap_err().is_panic());
+        }
+        forwarded.assert_hits_async(1).await;
+    }
 }

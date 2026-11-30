@@ -152,8 +152,9 @@ def test_signed_helper_failure_blocks_before_root_access(runner, monkeypatch):
         raise live.subprocess.CalledProcessError(2, args[0])
     monkeypatch.setattr(live.subprocess, "run", refused)
     monkeypatch.setattr(live, "Provision", forbidden)
-    with pytest.raises(Blocked, match="signed Keychain helper"):
+    with pytest.raises(Blocked, match="signed Keychain helper") as error:
         runner.protected_roots()
+    assert type(error.value) is Blocked
     assert not runner.artifacts
 
 
@@ -180,8 +181,9 @@ def user_call(run, *, same=False, estate=True, forbid_plan=False):
 def test_fresh_free_owner_blocks_before_keys_fixture_or_funding(runner):
     runner.call = user_call(runner, estate=False)
     runner.protected_roots = forbidden
-    with pytest.raises(Blocked, match="lacks actual Estate"):
+    with pytest.raises(Blocked, match="lacks actual Estate") as error:
         runner.fixture()
+    assert type(error.value) is Blocked
     assert "wallet" not in runner.artifacts and "cube" not in runner.artifacts
 
 
@@ -195,8 +197,9 @@ def test_alert_entitlement_alone_cannot_provision_live_heir_fixture(runner, miss
         return result
     runner.call = call
     runner.protected_roots = forbidden
-    with pytest.raises(Blocked, match="invitation or escrow"):
+    with pytest.raises(Blocked, match="invitation or escrow") as error:
         runner.fixture()
+    assert type(error.value) is Blocked
     assert not runner.artifacts.get("cube")
 
 
@@ -216,8 +219,9 @@ def test_owner_plan_lapse_does_not_add_a_new_live_release_gate(runner):
 def test_uncertain_mutation_is_not_retried(runner):
     runner.artifacts["pending_mutation"] = {"name": "cube"}
     runner.call = forbidden
-    with pytest.raises(Blocked, match="uncertain outcome"):
+    with pytest.raises(Blocked, match="uncertain outcome") as error:
         runner.mutate("new-cube", "POST", "/connect/cubes", {})
+    assert type(error.value) is Blocked
 
 
 @pytest.mark.parametrize("pending", [None, {"name": "cube"}])
@@ -288,16 +292,18 @@ def completed_owner(runner, monkeypatch):
     checksum = live.file_hash(binary)
     live.atomic_write(runner.directory / ("native-build-" + source + ".json"),
                       json.dumps({"version": 1, "source": source, "binary": str(binary), "sha256": checksum}).encode())
-    funding = {"height": 200000, "value": 10000, "outpoint": "b" * 64 + ":0"}
+    funding = {"height": 200000, "value": 10000, "outpoint": "b" * 64 + ":0", "block_hash": "d" * 64}
     report = {"reported": True, "network": "bitcoin-testnet4", "cube_id": 7, "cube_uuid": runner.run_id,
               "tip": 200001, "tip_hash": "c" * 64, "funding_height": funding["height"],
-              "funding_value": funding["value"], "funding_outpoint": funding["outpoint"], "maturity": 200144}
+              "funding_value": funding["value"], "funding_outpoint": funding["outpoint"], "maturity": 200144,
+              "funding_block_hash": funding["block_hash"]}
     path = runner.directory / ("native-" + nonce + ".json")
     live.atomic_write(path, json.dumps({"nonce": nonce, "result": report}).encode())
     process = {"nonce": nonce, "action": "report", "source": source, "binary_sha256": checksum,
                "exited": True, "returncode": 0, "exited_at": 1234.0}
     runner.artifacts.update(report_started=True, native_processes=[process], funding=funding, cube={"data": {"id": 7}})
     runner.native = runner.identities = runner.funding = forbidden
+    runner.verify_funding = lambda: None
     runner.audit = lambda action: [{"id": 91, "details": {"network": "bitcoin-testnet4"}}]
     runner.premature_baseline = lambda: runner.save("premature_denial", True)
     monkeypatch.setattr(live, "http", lambda url: report["tip_hash"].encode())
@@ -373,7 +379,7 @@ def test_missing_or_changed_success_proof_never_restarts_owner(runner, monkeypat
 
 
 def test_auth_failure_before_native_report_does_not_publish_report_intent(runner):
-    runner.artifacts.update(funding={"height": 200000, "value": 10000, "outpoint": "offline:0"},
+    runner.artifacts.update(funding={"height": 200000, "value": 10000, "outpoint": "offline:0", "block_hash": "d" * 64},
                             wallet={"descriptor": "offline"}, cube={"data": {"id": 7}},
                             vault={"data": {"id": 8}}, users={"owner": 1})
     runner.identities = runner.funding = lambda: None
@@ -452,8 +458,8 @@ def test_ambiguous_explorer_tips_do_not_release(runner, monkeypatch):
 
 def test_live_heir_decrypt_uses_only_heir_protected_root(runner, monkeypatch):
     observation(runner, monkeypatch, tips=[200144, 200145], state="available", recoverable=True)
-    # Discovery can observe a legitimate sweep after the initial below-target tip.
-    tips = iter(([200143, 200143], [200144, 200145]))
+    # Both tip reads must show maturity before release can pass.
+    tips = iter(([200144, 200144], [200144, 200145]))
     runner.tips = lambda: next(tips)
     envelope = {"keyholderKeyId": 42, "ciphertext": "offline-ciphertext"}
     runner.artifacts.update(cube={"data": {"id": 7}}, heir_key={"data": {"id": 42}},
@@ -542,7 +548,9 @@ def test_original_mail_receipt_is_labeled_manual_and_hashed(runner):
 
 def test_live_launcher_routes_to_the_native_live_suite_without_local_participant(tmp_path, monkeypatch):
     import ast
+    import os
     from pathlib import Path
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-m 'not recovery_monitoring_live'")
     script = Path(__file__).parents[1] / "run"
     tree = ast.parse(script.read_text())
     block = next(node for node in tree.body if isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
@@ -559,7 +567,7 @@ def test_live_launcher_routes_to_the_native_live_suite_without_local_participant
             "--qa-recovery-live-run-dir", str(tmp_path), "--qa-recovery-live-through", "accounts"]
     namespace = {"sys": SimpleNamespace(argv=[str(script), *args], prefix=str(venv), path=[]), "Path": Path,
                  "root": script.parent, "venv": venv, "python": venv / "bin/python", "__file__": str(script),
-                 "os": SimpleNamespace(execv=replace, umask=lambda mode: None, environ={"PYTEST_ADDOPTS": "--showlocals"})}
+                 "os": SimpleNamespace(execv=replace, umask=lambda mode: None, environ=dict(os.environ))}
     with pytest.raises(ExecIntercept) as selected:
         exec(code, namespace)
     assert builds == [(script.parent.parent.parent, tmp_path)]
@@ -577,7 +585,7 @@ def test_live_launcher_routes_to_the_native_live_suite_without_local_participant
                                 "-p", "harness.recovery_monitoring_live",
                                 str(script.parent / "test_recovery_monitoring_live.py")],
                                cwd=script.parent.parent.parent,
-                               env=dict(os.environ, **namespace["os"].environ),
+                               env=namespace["os"].environ,
                                capture_output=True, text=True, timeout=30)
     assert collected.returncode == 0, collected.stdout + collected.stderr
     assert "6 tests collected" in collected.stdout
@@ -608,3 +616,189 @@ def test_canary_uses_real_pinned_bip32_origins_but_never_owner_report(tmp_path, 
     proof = live.native_crypto_canary({"source": "offline-source", "sha256": "offline-binary"}, tmp_path / "canary")
     assert [request["action"] for request in requests] == ["prepare", "seal_xpub", "seal_descriptor", "open_descriptor"]
     assert proof["actions"] == 4 and "no live accounts" in proof["scope"]
+
+
+def test_source_change_never_publishes_an_unverified_native_archive(tmp_path, monkeypatch):
+    source = "a" * 40
+    artifact = tmp_path / "built-native"
+    artifact.write_bytes(b"participant")
+    directory = tmp_path / "run"
+    dirty = True
+    monkeypatch.setattr(live, "source_binding", lambda root: source)
+    monkeypatch.setattr(live, "git", lambda root, *args: (" M changed.rs" if dirty else "") if args[0] == "status" else source)
+    def build(*args, **kwargs):
+        row = {"reason": "compiler-artifact", "executable": str(artifact),
+               "target": {"name": "coincube_gui"}, "profile": {"test": True}}
+        kwargs["stdout"].write(json.dumps(row).encode() + b"\n")
+    monkeypatch.setattr(live.subprocess, "run", build)
+    monkeypatch.setattr(live, "native_crypto_canary", lambda *args: {"passed": True})
+    with pytest.raises(Failed, match="Source changed"):
+        live.build_live(tmp_path, directory)
+    assert not (directory / ("monitoring-native-" + source)).exists()
+    assert not (directory / ("native-build-" + source + ".json")).exists()
+    dirty = False
+    receipt = live.build_live(tmp_path, directory)
+    assert json.loads(live.private_read(receipt))["sha256"] == live.file_hash(artifact)
+
+
+@pytest.mark.parametrize("mutation", [False, True])
+def test_connect_body_timeout_is_blocked_and_preserves_mutation_intent(runner, mutation):
+    class Response:
+        code = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self, limit): raise TimeoutError("offline body timeout")
+    runner.http = SimpleNamespace(open=lambda *args, **kwargs: Response())
+    with pytest.raises(Blocked) as error:
+        if mutation:
+            runner.mutate("offline-create", "POST", "/offline", {}, role=None)
+        else:
+            runner.call("GET", "/offline", role=None)
+    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_SERVICE"
+    if mutation:
+        assert runner.artifacts["pending_mutation"]["name"] == "offline-create"
+
+
+def session(run, role, generation, *, expiry=0):
+    import base64
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": expiry}).encode()).decode().rstrip("=")
+    return {"token": generation + "." + claims + ".offline", "refresh_token": generation + "-refresh",
+            "user": {"email": live.alias(run.config["qa_mailbox"], role, run.run_id)}}
+
+
+def test_refresh_intent_recognizes_durable_replacement_before_next_expiry(runner, monkeypatch):
+    original = session(runner, "owner", "first")
+    replacement = session(runner, "owner", "second")
+    third = session(runner, "owner", "third", expiry=10**12)
+    live.atomic_write(runner.account_path("owner"), json.dumps(original).encode())
+    runner.call = lambda *args, **kwargs: replacement
+    durable = {}
+    def save():
+        nonlocal durable
+        if runner.artifacts.get("owner_refresh_pending") is False:
+            raise OSError("offline interrupt after session replacement")
+        durable = deepcopy(runner.artifacts)
+    runner.journal.save = save
+    with pytest.raises(OSError): runner.account("owner")
+    assert json.loads(live.private_read(runner.account_path("owner"))) == replacement
+    runner.artifacts.clear(); runner.artifacts.update(durable)
+    assert "first-refresh" not in json.dumps(durable)
+    runner.journal.save = lambda: None
+    runner.call = lambda *args, **kwargs: third
+    assert runner.account("owner") == third
+    assert runner.artifacts["owner_refresh_pending"] is False
+
+
+def test_refresh_intent_for_unchanged_session_remains_blocked(runner):
+    account = session(runner, "owner", "first")
+    live.atomic_write(runner.account_path("owner"), json.dumps(account).encode())
+    runner.artifacts["owner_refresh_pending"] = {"session_sha256": live.digest({key: account[key] for key in ("token", "refresh_token")})}
+    runner.call = forbidden
+    with pytest.raises(Blocked) as error: runner.account("owner")
+    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_AUTH_UNCERTAIN"
+
+
+def test_failed_pid_checkpoint_still_kills_and_reaps_owned_child(runner, monkeypatch):
+    runner.receipt["binary"] = str(runner.directory / "offline-native")
+    monkeypatch.setattr(live, "file_hash", lambda path: "offline-hash")
+    class Child:
+        pid, returncode = 123, None
+        def poll(self): return self.returncode
+        def wait(self, timeout): self.returncode = -9
+        def communicate(self, *args, **kwargs): pytest.fail("PID save failed before payload")
+    child = Child()
+    monkeypatch.setattr(live.subprocess, "Popen", lambda *args, **kwargs: child)
+    monkeypatch.setattr(live.os, "getpgid", lambda pid: pid)
+    killed = []
+    monkeypatch.setattr(live.os, "killpg", lambda pid, sig: killed.append(pid))
+    original_save = runner.save
+    def save(key, value):
+        if key == "native_processes" and value[-1].get("pid") and not value[-1].get("exited"):
+            raise OSError("offline PID save failure")
+        return original_save(key, value)
+    runner.save = save
+    with pytest.raises(OSError): runner.native({"action": "report"})
+    assert killed == [123] and child.returncode == -9
+    assert runner.artifacts["native_processes"][-1]["exited"]
+
+
+def test_definitive_launch_failure_allows_retry_without_uncertain_owner(runner, monkeypatch):
+    runner.receipt["binary"] = str(runner.directory / "missing-native")
+    runner.artifacts["report_started"] = True
+    monkeypatch.setattr(live, "file_hash", lambda path: "offline-hash")
+    def launch(*args, **kwargs): raise FileNotFoundError("offline executable missing")
+    monkeypatch.setattr(live.subprocess, "Popen", launch)
+    with pytest.raises(Blocked) as error: runner.native({"action": "report"})
+    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_NATIVE_LAUNCH"
+    assert runner.artifacts["native_processes"][-1]["launch_failed"]
+    assert runner.artifacts["report_started"] is False
+    assert runner.report_candidate() is None
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_accounts_resume_completed_owner_proof_without_any_authentication(runner, monkeypatch, published):
+    _, report, _ = completed_owner(runner, monkeypatch)
+    if published: runner.artifacts["report"] = report
+    runner.account = runner.call = forbidden
+    runner.accounts()
+    assert "report_candidate" in runner.artifacts
+
+
+def test_report_revalidates_funding_before_publishing_success(runner, monkeypatch):
+    completed_owner(runner, monkeypatch)
+    def changed(): raise Failed("RECOVERY_LIVE_REORG", "offline changed funding block")
+    runner.verify_funding = changed
+    with pytest.raises(Failed, match="changed funding block"): runner.report()
+    assert "report" not in runner.artifacts and "offline_at" not in runner.artifacts
+
+
+def test_partial_report_recovery_never_replaces_existing_frozen_audit(runner, monkeypatch):
+    _, report, _ = completed_owner(runner, monkeypatch)
+    original = [{"id": 91, "details": {"network": "bitcoin-testnet4"}}]
+    runner.artifacts.update(report=report, frozen_reports=deepcopy(original))
+    runner.audit = lambda action: [{"id": 92, "details": {"network": "bitcoin-testnet4"}}]
+    with pytest.raises(Failed, match="Previously frozen"): runner.report()
+    assert runner.artifacts["frozen_reports"] == original and "offline_at" not in runner.artifacts
+
+
+def test_split_confirmation_view_blocks_without_claiming_reorg(runner, monkeypatch):
+    funding = {"outpoint": "b" * 64 + ":0", "value": 10000, "height": 200000, "block_hash": "d" * 64}
+    runner.artifacts.update(funding=funding, wallet={"receive_address": "offline"})
+    monkeypatch.setattr(live, "Explorer", lambda: SimpleNamespace(utxos=lambda address: [("b" * 64, 0, 10000)]))
+    monkeypatch.setattr(live, "public_transaction", lambda txid: {"status": {"confirmed": False}})
+    with pytest.raises(Blocked) as error: runner.verify_funding()
+    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_FUNDING_VIEW"
+
+
+def test_discovery_straddling_maturity_is_unresolved_not_accepted(runner, monkeypatch):
+    observation(runner, monkeypatch, tips=[], state="available", recoverable=True)
+    tips = iter(([200143, 200143], [200144, 200144]))
+    runner.tips = lambda: next(tips)
+    with pytest.raises(Blocked) as error: runner.observe()
+    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_TIMING_UNCERTAIN"
+    assert "released" not in runner.artifacts and "heir_decryption" not in runner.artifacts
+
+
+def test_new_native_report_request_includes_pinned_funding_block(runner):
+    runner.artifacts.update(funding={"height": 200000, "value": 10000, "outpoint": "offline:0", "block_hash": "d" * 64},
+                            wallet={"descriptor": "offline"}, cube={"data": {"id": 7}},
+                            vault={"data": {"id": 8}}, users={"owner": 1})
+    runner.identities = runner.funding = lambda: None
+    runner.tips = lambda: [200001, 200001]
+    runner.audit = lambda action: []
+    runner.account = lambda role: {"token": "offline-owner"}
+    class ReachedNative(Exception): pass
+    def native(operation):
+        assert operation["funding_block_hash"] == "d" * 64
+        assert operation["funding"] == {"height": 200000, "value": 10000, "outpoint": "offline:0"}
+        raise ReachedNative
+    runner.native = native
+    with pytest.raises(ReachedNative): runner.report()
+
+
+def test_native_report_reply_must_match_pinned_funding_block(runner, monkeypatch):
+    process, report, path = completed_owner(runner, monkeypatch)
+    report["funding_block_hash"] = "e" * 64
+    live.atomic_write(path, json.dumps({"nonce": process["nonce"], "result": report}).encode())
+    with pytest.raises(Failed, match="public funding"): runner.report()
+    assert "report" not in runner.artifacts

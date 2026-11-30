@@ -28,6 +28,15 @@ def test_live_testnet4_recovery(stage, live_monitoring, request, record_property
         pytest.skip(error.code + ": " + str(error))
     except Exception:
         live_monitoring.stop = True
-        live_monitoring.journal.outcome(stage, "failed", "RECOVERY_LIVE_UNEXPECTED")
-        pytest.fail("RECOVERY_LIVE_UNEXPECTED: stage failed; private checkpoint retained, no fixture replaced.", pytrace=False)
+        checkpoint_updated = False
+        try:
+            live_monitoring.journal.outcome(stage, "failed", "RECOVERY_LIVE_UNEXPECTED")
+            checkpoint_updated = True
+        except Exception:
+            pass  # Report the original failure even when the journal is unavailable.
+        record_property("checkpoint_updated", checkpoint_updated)
+        message = "RECOVERY_LIVE_UNEXPECTED: stage failed; no fixture replaced."
+        if not checkpoint_updated:
+            message += " The checkpoint could not be updated; retain the private run directory."
+        pytest.fail(message, pytrace=False)
     record_property("outcome", "passed")

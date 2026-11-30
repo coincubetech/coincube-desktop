@@ -99,6 +99,8 @@ def build_live(root, directory):
     require(len(executables) == 1, "ARTIFACT", "Exactly one native participant is required.")
     artifact = executables.pop()
     if binary.exists():
+        require(git(root, "rev-parse", "HEAD") == source and not git(root, "status", "--porcelain"),
+                "SOURCE_CHANGED", "Source changed during the native build.")
         require(not binary.is_symlink() and binary.stat().st_uid == os.getuid() and binary.stat().st_mode & 0o077 == 0, "ARCHIVE", "Retained native archive must be owned/private, not a symlink.")
         require(file_hash(binary) == file_hash(artifact), "ARCHIVE_CHANGED", "Do not overwrite a retained native artifact with different bytes.")
     else:
@@ -108,14 +110,14 @@ def build_live(root, directory):
         try:
             shutil.copy2(artifact, temporary_path)
             temporary_path.chmod(0o700)
+            require(git(root, "rev-parse", "HEAD") == source and not git(root, "status", "--porcelain"),
+                    "SOURCE_CHANGED", "Source changed during the native build.")
             try:
                 os.link(temporary_path, binary)  # Atomic, never overwrites a running/retained participant.
             except FileExistsError:
                 require(file_hash(binary) == file_hash(temporary_path), "ARCHIVE_CHANGED", "Concurrent archive differs.")
         finally:
             temporary_path.unlink()
-    require(git(root, "rev-parse", "HEAD") == source and not git(root, "status", "--porcelain"),
-            "SOURCE_CHANGED", "Source changed during the native build.")
     receipt = {"version": 1, "source": source, "binary": str(binary), "sha256": file_hash(binary)}
     if receipt_path.exists():
         require(json.loads(private_read(receipt_path)) == receipt, "ARCHIVE_CHANGED", "Retained source receipt changed.")
@@ -254,23 +256,24 @@ class LiveMonitoring:
             account = self.account(role)
             headers["Authorization"] = "Bearer " + account["token"]
         try:
-            response = self.http.open(Request(REST + "/api/v1" + path, method=method, headers=headers,
-                                             data=None if body is None else json.dumps(body).encode()), timeout=30)
-        except HTTPError as error:
-            response = error
+            try:
+                response = self.http.open(Request(REST + "/api/v1" + path, method=method, headers=headers,
+                                                 data=None if body is None else json.dumps(body).encode()), timeout=30)
+            except HTTPError as error:
+                response = error
+            with response:
+                raw = response.read(4_000_001)
+                require(len(raw) <= 4_000_000, "RESPONSE_SIZE", "Connect response exceeds the limit.")
+                if response.code in (429, 502, 503, 504):
+                    raise Blocked("RECOVERY_LIVE_SERVICE", "Connect is throttled/unavailable; preserve the checkpoint.")
+                data = json.loads(raw) if raw else None
+                if response.code != status:
+                    error = data.get("error") if isinstance(data, dict) else None
+                    error_code = error.get("code", "") if isinstance(error, dict) else ""
+                    raise RequestRejected(method, path, response.code, status, error_code)
+                return data
         except (OSError, URLError, TimeoutError):
             raise Blocked("RECOVERY_LIVE_SERVICE", "Connect request uncertain/unavailable; preserve the checkpoint.") from None
-        with response:
-            raw = response.read(4_000_001)
-            require(len(raw) <= 4_000_000, "RESPONSE_SIZE", "Connect response exceeds the limit.")
-            if response.code in (429, 502, 503, 504):
-                raise Blocked("RECOVERY_LIVE_SERVICE", "Connect is throttled/unavailable; preserve the checkpoint.")
-            data = json.loads(raw) if raw else None
-            if response.code != status:
-                error = data.get("error") if isinstance(data, dict) else None
-                error_code = error.get("code", "") if isinstance(error, dict) else ""
-                raise RequestRejected(method, path, response.code, status, error_code)
-            return data
 
     def account_path(self, role):
         return self.directory / (role + "-connect.json")
@@ -281,13 +284,24 @@ class LiveMonitoring:
         # Decode only expiry; actual /user always verifies authorization/identity.
         import base64
         claims = json.loads(base64.urlsafe_b64decode(account["token"].split(".")[1] + "=="))
+        pending_key = role + "_refresh_pending"
+        fingerprint = digest({key: account[key] for key in ("token", "refresh_token")})
+        pending = self.artifacts.get(pending_key)
+        if (isinstance(pending, dict) and set(pending) == {"session_sha256"}
+                and isinstance(pending["session_sha256"], str)
+                and re.fullmatch(r"[0-9a-f]{64}", pending["session_sha256"])
+                and pending["session_sha256"] != fingerprint):
+            # Replacement session was saved before the interrupted intent clear.
+            self.save(pending_key, False)
+            pending = False
         if claims["exp"] <= time.time() + 60:
-            require(not self.artifacts.get(role + "_refresh_pending"), "AUTH_UNCERTAIN", "An auth refresh had uncertain outcome; reauthenticate this QA alias.")
-            self.save(role + "_refresh_pending", True)
+            if pending:
+                raise Blocked("RECOVERY_LIVE_AUTH_UNCERTAIN", "An auth refresh had uncertain outcome; reauthenticate this QA alias.")
+            self.save(pending_key, {"session_sha256": fingerprint})
             account = self.call("POST", "/auth/token/refresh", {"refreshToken": account["refresh_token"]}, role=None)
             require(account["user"]["email"].lower() == alias(self.config["qa_mailbox"], role, self.run_id), "AUTH_IDENTITY", "Refreshed QA identity changed.")
             atomic_write(path, json.dumps(account).encode())
-            self.save(role + "_refresh_pending", False)
+            self.save(pending_key, False)
         return account
 
     def native(self, operation):
@@ -299,13 +313,21 @@ class LiveMonitoring:
         processes.append(record)
         self.save("native_processes", processes)
         with (self.directory / ("native-" + nonce + ".log")).open("wb") as output:
-            child = subprocess.Popen([self.receipt["binary"], "--exact", NATIVE, "--ignored"], stdin=subprocess.PIPE,
-                                     stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
-                                     env=dict(os.environ, COINCUBE_RECOVERY_LIVE="1", RUST_BACKTRACE="0"))
-            record["pid"] = child.pid
-            self.save("native_processes", processes)
+            try:
+                child = subprocess.Popen([self.receipt["binary"], "--exact", NATIVE, "--ignored"], stdin=subprocess.PIPE,
+                                         stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                                         env=dict(os.environ, COINCUBE_RECOVERY_LIVE="1", RUST_BACKTRACE="0"))
+            except OSError:
+                record.update(launch_failed=True, exited=True)
+                values = {"native_processes": processes}
+                if operation["action"] == "report":
+                    values["report_started"] = False
+                self.save_all(values)
+                raise Blocked("RECOVERY_LIVE_NATIVE_LAUNCH", "Native process definitely did not start; fix the executable and retry this same run.") from None
             timed_out = False
             try:
+                record["pid"] = child.pid
+                self.save("native_processes", processes)
                 # Reporting includes three bounded Connect reads (20s each),
                 # a 180s full scan and 30s heartbeat, plus daemon startup/stop.
                 # Keep a larger parent budget so it cannot preempt those phases.
@@ -403,6 +425,9 @@ class LiveMonitoring:
                 raise Blocked("RECOVERY_LIVE_ESTATE", "Fresh owner lacks actual Estate recovery, invitation or escrow capabilities; stop before fixture/funding. No billing change is authorized.")
 
     def accounts(self):
+        if self.artifacts.get("report_started") or "report" in self.artifacts:
+            if self.report_candidate() is not None:
+                return  # Durable owner exit proof selects read-only offline resume.
         codes_path = Path(self.config["signup_codes"])
         codes = json.loads(private_read(codes_path)) if codes_path.exists() else {}
         if codes:
@@ -593,7 +618,8 @@ class LiveMonitoring:
             funding = {key: self.artifacts["funding"][key] for key in ("outpoint", "height", "value")}
             request = {"action": "report", "descriptor": self.artifacts["wallet"]["descriptor"], "cube_uuid": self.run_id,
                 "cube_id": self.artifacts["cube"]["data"]["id"], "vault_id": self.artifacts["vault"]["data"]["id"],
-                "owner_id": self.artifacts["users"]["owner"], "owner_token": self.account("owner")["token"], "funding": funding}
+                "owner_id": self.artifacts["users"]["owner"], "owner_token": self.account("owner")["token"], "funding": funding,
+                "funding_block_hash": self.artifacts["funding"]["block_hash"]}
             self.save("report_started", True)  # All fallible inputs resolved before intent.
             self.native(request)
             candidate = self.report_candidate()
@@ -603,13 +629,17 @@ class LiveMonitoring:
         require(report.get("reported") is True and report.get("network") == "bitcoin-testnet4"
                 and report.get("cube_id") == self.artifacts["cube"]["data"]["id"] and report.get("cube_uuid") == self.run_id
                 and report.get("maturity") == funding["height"] + CSV and report.get("funding_outpoint") == funding["outpoint"]
-                and report.get("funding_height") == funding["height"] and report.get("funding_value") == funding["value"],
+                and report.get("funding_height") == funding["height"] and report.get("funding_value") == funding["value"]
+                and report.get("funding_block_hash") == self.artifacts["funding"]["block_hash"],
                 "REPORT", "Actual daemon/owner report does not match the pinned Cube and public funding.")
         require("report" not in self.artifacts or self.artifacts["report"] == report,
                 "REPORT_PROOF", "Incomplete legacy report differs from its successful native reply.")
         for endpoint in EXPLORERS:
             require(http(endpoint + "/block-height/" + str(report["tip"])).decode().strip() == report["tip_hash"], "DAEMON_TIP", "Independent Testnet4 explorers do not confirm the native daemon tip.")
+        self.verify_funding()  # Includes the pinned block, including report-only runs.
         rows = self.audit("vault_heartbeat_reported")
+        require("frozen_reports" not in self.artifacts or self.artifacts["frozen_reports"] == rows,
+                "OWNER_REPORT_CHANGED", "Previously frozen owner reports changed during report recovery.")
         require(len(rows) == 1 and rows[0]["details"].get("network") == "bitcoin-testnet4", "REPORT_AUDIT", "Live API did not audit the canonical Testnet4 report.")
         self.save_all({"report": report, "frozen_reports": rows, "offline_at": candidate["exited_at"]})
         self.premature_baseline()
@@ -635,8 +665,8 @@ class LiveMonitoring:
         utxos = Explorer().utxos(self.artifacts["wallet"]["receive_address"])
         require(utxos == [(txid, int(vout), expected["value"])], "FUNDING_CHANGED", "Live funding was spent/changed after owner shutdown; retain the fixture.")
         tx = public_transaction(txid)
-        if tx is None:
-            raise Blocked("RECOVERY_LIVE_FUNDING_VIEW", "Independent funding view is temporarily unavailable.")
+        if tx is None or not tx["status"].get("confirmed"):
+            raise Blocked("RECOVERY_LIVE_FUNDING_VIEW", "Independent funding confirmation view is temporarily unavailable or split.")
         require(tx["status"].get("confirmed") and tx["status"].get("block_hash") == expected["block_hash"]
                 and tx["status"].get("block_height") == expected["height"], "REORG", "Funding confirmation changed; do not slide the frozen target.")
 
@@ -653,10 +683,13 @@ class LiveMonitoring:
             item = self.discovery()
             require(item["role"] == "keyholder" and item["monitoringLevel"] == "full", "DISCOVERY", "Live heir membership/tier changed.")
             opened = item["state"] in ("available", "reminding") or item["recoverable"]
+            before = tips
             if opened:
-                tips = self.tips()  # A block/sweep can complete during discovery.
+                tips = self.tips()
+                if (min(before) >= maturity) != (min(tips) >= maturity):
+                    raise Blocked("RECOVERY_LIVE_TIMING_UNCERTAIN", "Discovery tip reads straddle maturity; repeat read-only observation without accepting release timing.")
             require(not (opened and max(tips) < maturity), "EARLY_RELEASE", "Recovery became available while both real Testnet4 tips were below maturity.")
-            self.save("latest_observation", {"tips": tips, "wrong_chain_tips": wrong, "state": item["state"], "at": time.time()})
+            self.save("latest_observation", {"tips": tips, "tips_before_discovery": before, "wrong_chain_tips": wrong, "state": item["state"], "at": time.time()})
             if min(tips) >= maturity and item["recoverable"]:
                 cube_id = self.artifacts["cube"]["data"]["id"]
                 rows = self.audit("recovery_state_available")
@@ -737,7 +770,7 @@ def live_monitoring(request):
     receipt = request.config.getoption("--qa-recovery-live-binaries")
     deadline = request.config.getoption("--qa-deadline")
     if not directory or not config or not receipt or not 1 <= deadline <= 3600:
-        pytest.fail("Use the live launcher with private config/run paths and a1–3600second deadline.", pytrace=False)
+        pytest.fail("Use the live launcher with private config/run paths and a deadline of 1–3600 seconds.", pytrace=False)
     if getattr(request.config.option, "numprocesses", None) or request.config.getoption("showlocals"):
         pytest.fail("Live recovery requires one serial worker without showlocals.", pytrace=False)
     try:
