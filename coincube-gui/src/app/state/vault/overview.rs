@@ -231,6 +231,7 @@ impl VaultOverview {
             recent_activity,
             &cache.cube_id,
             cache.chain(),
+            view::light_theme(cache),
             &self.sync_status,
             self.show_rescan_prompt,
             self.awaiting_rescan_date,

@@ -345,6 +345,7 @@ pub fn vault_overview_view<'a>(
     recent_activity: Option<Element<'a, Message>>,
     cube_id: &str,
     chain: crate::chain::ChainId,
+    light: bool,
     sync_status: &SyncStatus,
     show_rescan_prompt: bool,
     awaiting_rescan_date: bool,
@@ -380,8 +381,12 @@ pub fn vault_overview_view<'a>(
         .as_ref()
         .map(|f| Figure::new(f.to_formatted_string()).unit(f.currency().to_string()));
     let vault_btc_row = asset_row(
-        coincube_ui::image::asset_network_logo::<Message>("btc", "bitcoin", size::COIN),
-        "Bitcoin",
+        if chain.is_blake2b() {
+            crate::app::view::chain_coin(chain, size::COIN, light)
+        } else {
+            coincube_ui::image::asset_network_logo::<Message>("btc", "bitcoin", size::COIN)
+        },
+        crate::chain::asset_name(chain),
         if history_unknown {
             BalanceValue::Pending {
                 label: localized_copy("Vault history has not loaded").into(),
@@ -977,6 +982,7 @@ mod capture_tests {
                                 None,
                                 "synthetic-cube",
                                 crate::chain::ChainId::Bitcoin,
+                                false,
                                 &SyncStatus::Synced,
                                 false,
                                 false,
@@ -1045,6 +1051,7 @@ mod capture_tests {
                                 None,
                                 "synthetic-cube",
                                 crate::chain::ChainId::Bitcoin,
+                                false,
                                 &SyncStatus::Synced,
                                 true,
                                 false,
@@ -1123,6 +1130,7 @@ mod capture_tests {
                             None,
                             "synthetic-cube",
                             crate::chain::ChainId::Bitcoin,
+                            false,
                             &SyncStatus::Synced,
                             false,
                             false,
@@ -1175,6 +1183,7 @@ mod capture_tests {
                 None,
                 "synthetic-cube",
                 crate::chain::ChainId::Bitcoin,
+                false,
                 &SyncStatus::Synced,
                 false,
                 false,
@@ -1221,6 +1230,7 @@ mod capture_tests {
                             None,
                             "synthetic-cube",
                             crate::chain::ChainId::Bitcoin,
+                            false,
                             $sync,
                             $rescan,
                             $rescan,
@@ -1283,6 +1293,58 @@ mod capture_tests {
         }
     }
 
+    /// The asset row names the Cube's chain: "Bitcoin Blake2b" on either
+    /// Blake2b network, "Bitcoin" otherwise.
+    #[test]
+    fn the_asset_row_names_the_cubes_chain() {
+        let balance = bitcoin::Amount::from_sat(250_000);
+        let zero = bitcoin::Amount::ZERO;
+        for (chain, asset) in [
+            (crate::chain::ChainId::Bitcoin, "Bitcoin"),
+            (crate::chain::ChainId::BitcoinBlake2b, "Bitcoin Blake2b"),
+            (
+                crate::chain::ChainId::BitcoinBlake2bTestnet4,
+                "Bitcoin Blake2b",
+            ),
+        ] {
+            let mounted = capture::inspect(
+                "vault-asset-row",
+                vault_overview_view(
+                    &balance,
+                    &zero,
+                    &None,
+                    None,
+                    &[],
+                    None,
+                    "synthetic-cube",
+                    chain,
+                    false,
+                    &SyncStatus::Synced,
+                    false,
+                    false,
+                    BitcoinDisplayUnit::Sats,
+                    None,
+                    None,
+                    true,
+                    DisplayMode::BitcoinNative,
+                    false,
+                    0,
+                    None,
+                ),
+                (1440, 900),
+                "dark",
+                theme::Theme::dark(),
+            );
+            let names: Vec<_> = mounted
+                .text
+                .iter()
+                .filter(|(v, _)| v == "Bitcoin" || v == "Bitcoin Blake2b")
+                .map(|(v, _)| v.as_str())
+                .collect();
+            assert_eq!(names, [asset], "{chain:?}");
+        }
+    }
+
     /// The strip renders both items with their actions, which open Coin
     /// control on the expiring coins and PSBT proposals.
     #[test]
@@ -1300,6 +1362,7 @@ mod capture_tests {
                 None,
                 "synthetic-cube",
                 crate::chain::ChainId::Bitcoin,
+                false,
                 &SyncStatus::Synced,
                 false,
                 false,

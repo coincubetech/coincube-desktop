@@ -148,14 +148,15 @@ pub fn cube_coin<'a>(cache: &Cache) -> Element<'a, Message> {
 
 /// A chain's coin at `size`: the gold Bitcoin Blake2b coin on either Blake2b
 /// network, the orange Bitcoin coin otherwise. Test networks get the dashed
-/// ring the Launcher draws.
+/// ring the Launcher draws, at the Launcher's width for coins of 24px and up.
 pub fn chain_coin<'a, M: 'a>(
     chain: crate::chain::ChainId,
     size: f32,
     light: bool,
 ) -> Element<'a, M> {
+    let ring = if size >= 24.0 { 1.5 } else { 1.0 };
     iced::widget::Svg::new(iced::widget::svg::Handle::from_memory(
-        crate::home::launcher_coin::widget_source(chain, size, 1.0, light).into_bytes(),
+        crate::home::launcher_coin::widget_source(chain, size, ring, light).into_bytes(),
     ))
     .width(Length::Fixed(size))
     .height(Length::Fixed(size))
