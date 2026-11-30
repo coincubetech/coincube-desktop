@@ -23,8 +23,8 @@ use iced::{advanced::widget::Id, widget::container, Alignment, Length};
 
 use crate::app::{
     settings::preferences::{
-        DevicePreferences, EffectivePreferences, Language, LauncherStyle, MotionPreference,
-        NetworkActivitySource, PreferenceChange, ThemePreference, WorldviewMode, Zoom,
+        DevicePreferences, EffectivePreferences, Language, LauncherStyle, NetworkActivitySource,
+        PreferenceChange, ThemePreference, WorldviewMode, Zoom,
     },
     state::preferences::{AboutPage, BalancePrivacy, PreferencesPageState, Section},
 };
@@ -414,7 +414,6 @@ pub struct ViewModel<'a> {
     pub saved: Option<DevicePreferences>,
     pub effective: Option<EffectivePreferences>,
     pub system_theme: Option<ThemeMode>,
-    pub system_reduces_motion: Option<bool>,
     pub cubes_renderer_available: bool,
     pub saving: bool,
     /// Effective session privacy from the GUI owner. Never infer it from
@@ -510,7 +509,7 @@ pub fn view<'a>(page: &'a PreferencesPageState, model: ViewModel<'a>) -> Element
         let icon = match section {
             Section::Appearance => circle_half_icon(),
             Section::Launcher => cube_outline_icon(),
-            Section::BalancesAndMotion => eye_outline_icon(),
+            Section::Balances => eye_outline_icon(),
             Section::Developer => code_slash_icon(),
             Section::Diagnostics => activity_icon(),
             Section::About => tooltip_icon(),
@@ -628,7 +627,7 @@ fn section_content<'a>(
     match page.section {
         Section::Appearance => appearance_rows(&mut rows, &model, saved, enabled),
         Section::Launcher => launcher_rows(&mut rows, &model, saved, enabled),
-        Section::BalancesAndMotion => balance_and_motion_rows(&mut rows, &model, saved, enabled),
+        Section::Balances => balance_rows(&mut rows, &model, enabled),
         Section::Developer => developer_rows(&mut rows, saved, enabled),
         Section::Diagnostics => diagnostics_rows(&mut rows, page, &model),
         Section::About => about_rows(&mut rows, page, &model),
@@ -883,18 +882,8 @@ fn launcher_rows<'a>(
     }
 }
 
-fn balance_and_motion_rows<'a>(
-    rows: &mut Vec<Element<'a, Message>>,
-    model: &ViewModel<'a>,
-    saved: DevicePreferences,
-    enabled: bool,
-) {
+fn balance_rows<'a>(rows: &mut Vec<Element<'a, Message>>, model: &ViewModel<'a>, enabled: bool) {
     let privacy_enabled = enabled && model.balance_privacy_interactive;
-    let system_status = match model.system_reduces_motion {
-        Some(true) => CopyText::SystemIsCurrentlyReducedMotion.get(),
-        Some(false) => CopyText::SystemIsCurrentlyFullMotion.get(),
-        None => CopyText::SystemMotionPreferenceUnavailable.get(),
-    };
     let control: Element<'a, Message> = match model.balance_privacy {
         BalancePrivacy::Unresolved => explicit_privacy_choice(privacy_enabled),
         BalancePrivacy::HiddenLocally => retry_hide_controls(privacy_enabled),
@@ -921,39 +910,6 @@ fn balance_and_motion_rows<'a>(
         );
     }
     rows.push(hide.into());
-    rows.push(
-        setting_row(
-            CopyText::Motion.get(),
-            segmented(
-                [
-                    segment(
-                        "tenshu.preferences.motion.system",
-                        MotionPreference::FollowSystem,
-                        CopyText::FollowSystem.get(),
-                    ),
-                    segment(
-                        "tenshu.preferences.motion.reduced",
-                        MotionPreference::Reduced,
-                        CopyText::Reduced.get(),
-                    ),
-                ],
-                Some(saved.motion),
-                Message::FocusAction,
-            )
-            .size(SegmentSize::Compact)
-            .on_select_maybe(enabled.then_some(|value: MotionPreference| {
-                Message::Change(PreferenceChange::Motion(value))
-            })),
-        )
-        .tag(CopyText::ThisDevice.get())
-        .trailing_tag()
-        .description(localized_copy(
-            "Reduced removes the Cube turn and other movement. Security checks never \
-             wait for animation.",
-        ))
-        .note(system_status, Tone::Muted)
-        .into(),
-    );
 }
 
 fn developer_rows<'a>(
@@ -2252,7 +2208,7 @@ mod tests {
     fn rendered_boolean_controls_toggle_both_directions_without_optimistic_state() {
         for (section, id, change) in [
             (
-                Section::BalancesAndMotion,
+                Section::Balances,
                 "tenshu.preferences.hide-balances",
                 PreferenceChange::HideBalances(true),
             ),
@@ -2429,7 +2385,7 @@ mod tests {
         };
         let (focused, messages) = activate(
             unresolved,
-            Section::BalancesAndMotion,
+            Section::Balances,
             "tenshu.preferences.hide-balances",
             keyboard::key::Named::Enter,
         );
@@ -2441,7 +2397,7 @@ mod tests {
         ] {
             let (focused, messages) = activate(
                 unresolved,
-                Section::BalancesAndMotion,
+                Section::Balances,
                 id,
                 keyboard::key::Named::Enter,
             );
@@ -2460,12 +2416,8 @@ mod tests {
                     ..unresolved
                 },
             ] {
-                let (focused, messages) = activate(
-                    busy,
-                    Section::BalancesAndMotion,
-                    id,
-                    keyboard::key::Named::Enter,
-                );
+                let (focused, messages) =
+                    activate(busy, Section::Balances, id, keyboard::key::Named::Enter);
                 assert!(!focused, "{} must be inert while busy", id);
                 assert!(messages.is_empty(), "{:?}", messages);
             }
@@ -2514,7 +2466,7 @@ mod tests {
             };
             let (focused, messages) = activate(
                 model,
-                Section::BalancesAndMotion,
+                Section::Balances,
                 "tenshu.preferences.hide-balances",
                 keyboard::key::Named::Enter,
             );
@@ -2533,12 +2485,8 @@ mod tests {
                     load_error: saved.is_none().then_some("read denied"),
                     ..Default::default()
                 };
-                let (focused, messages) = activate(
-                    model,
-                    Section::BalancesAndMotion,
-                    id,
-                    keyboard::key::Named::Space,
-                );
+                let (focused, messages) =
+                    activate(model, Section::Balances, id, keyboard::key::Named::Space);
                 assert!(!focused, "{} with saved={:?}", id, saved);
                 assert!(messages.is_empty(), "{}: {:?}", id, messages);
             }
@@ -2556,7 +2504,7 @@ mod tests {
         };
         let (focused, messages) = activate(
             model,
-            Section::BalancesAndMotion,
+            Section::Balances,
             "tenshu.preferences.balances.retry-hide",
             keyboard::key::Named::Enter,
         );
@@ -2567,7 +2515,7 @@ mod tests {
         );
         let (focused, messages) = activate(
             model,
-            Section::BalancesAndMotion,
+            Section::Balances,
             "tenshu.preferences.balances.show-explicitly",
             keyboard::key::Named::Enter,
         );
@@ -2581,7 +2529,7 @@ mod tests {
                 saving: true,
                 ..model
             },
-            Section::BalancesAndMotion,
+            Section::Balances,
             "tenshu.preferences.balances.retry-hide",
             keyboard::key::Named::Enter,
         );
@@ -2589,7 +2537,7 @@ mod tests {
         assert!(messages.is_empty());
 
         let page = PreferencesPageState {
-            section: Section::BalancesAndMotion,
+            section: Section::Balances,
             ..Default::default()
         };
         for (scenario, presented, has_error) in [

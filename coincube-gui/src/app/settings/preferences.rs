@@ -90,23 +90,6 @@ pub enum NetworkActivitySource {
     Connect,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MotionPreference {
-    #[default]
-    FollowSystem,
-    Reduced,
-}
-
-impl MotionPreference {
-    /// An unknown system setting does not request reduced motion. A caller
-    /// must supply an observed input before FollowSystem can follow the OS.
-    pub fn is_reduced(self, system_reduces_motion: Option<bool>) -> bool {
-        matches!(self, Self::Reduced)
-            || matches!(self, Self::FollowSystem) && system_reduces_motion == Some(true)
-    }
-}
-
 /// Whole-interface zoom, applied as Iced's scale factor. Saved as a percent;
 /// any other saved number snaps to the nearest step, and a saved value that
 /// is not a number reads as 100% rather than failing the whole settings file.
@@ -215,7 +198,6 @@ pub struct DevicePreferences {
     pub artwork: SharedArtwork,
     pub launcher_style: LauncherStyle,
     pub hide_balances: bool,
-    pub motion: MotionPreference,
     pub zoom: Zoom,
     pub developer_mode: bool,
     pub bitcoin_blake2b_beta: bool,
@@ -233,7 +215,6 @@ impl Default for DevicePreferences {
             artwork: SharedArtwork,
             launcher_style: LauncherStyle::Cubes,
             hide_balances: false,
-            motion: MotionPreference::FollowSystem,
             zoom: Zoom::ACTUAL_SIZE,
             developer_mode: false,
             bitcoin_blake2b_beta: false,
@@ -259,7 +240,9 @@ impl DevicePreferences {
         system_theme: Option<ThemeMode>,
         system_reduces_motion: Option<bool>,
     ) -> EffectivePreferences {
-        let reduce_motion = self.motion.is_reduced(system_reduces_motion);
+        // Motion follows the OS. An unknown system setting does not request
+        // reduced motion; there is no in-app override.
+        let reduce_motion = system_reduces_motion == Some(true);
         EffectivePreferences {
             theme_mode: self.theme.resolve(system_theme),
             launcher_style: if reduce_motion {
@@ -282,7 +265,6 @@ pub enum PreferenceChange {
     Language(Language),
     LauncherStyle(LauncherStyle),
     HideBalances(bool),
-    Motion(MotionPreference),
     Zoom(Zoom),
     DeveloperMode(bool),
     BitcoinBlake2bBeta(bool),
@@ -379,16 +361,6 @@ mod tests {
         assert_eq!(
             saved.resolve(None, Some(false)).launcher_style,
             LauncherStyle::Cubes
-        );
-
-        let explicit = DevicePreferences {
-            motion: MotionPreference::Reduced,
-            ..saved
-        };
-        assert!(explicit.resolve(None, None).reduce_motion);
-        assert_eq!(
-            explicit.resolve(None, Some(false)).launcher_style,
-            LauncherStyle::List
         );
     }
 }

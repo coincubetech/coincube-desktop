@@ -99,7 +99,7 @@ pub enum Section {
     #[default]
     Appearance,
     Launcher,
-    BalancesAndMotion,
+    Balances,
     Developer,
     Diagnostics,
     About,
@@ -109,7 +109,7 @@ impl Section {
     pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Launcher,
-        Self::BalancesAndMotion,
+        Self::Balances,
         Self::Developer,
         Self::Diagnostics,
         Self::About,
@@ -119,7 +119,7 @@ impl Section {
         match self {
             Self::Appearance => CopyText::Appearance.get(),
             Self::Launcher => CopyText::Launcher.get(),
-            Self::BalancesAndMotion => CopyText::BalancesMotion.get(),
+            Self::Balances => CopyText::Balances.get(),
             Self::Developer => CopyText::Developer.get(),
             Self::Diagnostics => CopyText::Diagnostics.get(),
             Self::About => CopyText::About.get(),
@@ -130,7 +130,7 @@ impl Section {
         match self {
             Self::Appearance => "tenshu.preferences.section.appearance",
             Self::Launcher => "tenshu.preferences.section.launcher",
-            Self::BalancesAndMotion => "tenshu.preferences.section.balances-motion",
+            Self::Balances => "tenshu.preferences.section.balances",
             Self::Developer => "tenshu.preferences.section.developer",
             Self::Diagnostics => "tenshu.preferences.section.diagnostics",
             Self::About => "tenshu.preferences.section.about",
