@@ -55,9 +55,10 @@ def test_environment_preflight_blocks_before_mobile_or_native_fixtures(config, m
 
 def test_funding_gate_runs_before_saved_funding_or_sponsor_faucet(config, monkeypatch):
     runner = FreshRunner.__new__(FreshRunner); runner.config = {'native_recovery': config}
+    runner.phone = SimpleNamespace(v3=False)
     def missing(_): raise Blocked('NATIVE_RECOVERY_PR1174', 'missing prerequisite')
     monkeypatch.setattr(native, 'gate', missing)
-    # No artifacts/provision/phone/funding client installed: any use before the
+    # Legacy phone classification only; no artifacts/provision/funding client installed: any use before the
     # native gate would raise instead of the required prerequisite block.
     with pytest.raises(Blocked): runner.stage_funding()
 

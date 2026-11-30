@@ -103,6 +103,7 @@ def flow(scenario, monkeypatch, tmp_path):
         raise AssertionError(url)
     monkeypatch.setattr(qa_funding, 'http', http)
     runner = SimpleNamespace(config=config, journal=journal, run_id=state['run_id'],
+        phone=SimpleNamespace(v3=False),
         artifacts=cp['artifacts'], strict=SimpleNamespace(requested=False, observe=lambda: None),
         provision=SimpleNamespace(binary=args.native_binary), deadline=0,
         core=SimpleNamespace(utxos=lambda _: [wire['late']] if wire['late'] else [],
