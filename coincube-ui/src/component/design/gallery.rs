@@ -1,7 +1,7 @@
-//! Headless gallery and behaviour tests for the Tenshu components.
+//! Headless gallery and behaviour tests for the design-system components.
 //!
 //! Every capture is real Iced output from the tiny-skia renderer. Set
-//! `TENSHU_GALLERY_DIR` to write them as PNGs: an Overview composition and a
+//! `DESIGN_GALLERY_DIR` to write them as PNGs: an Overview composition and a
 //! component sheet in both themes at 1024×768 and 1440×900, plus a state
 //! matrix (active, hover, pressed, disabled, focused) per theme. All data is
 //! synthetic.
@@ -24,8 +24,8 @@ use super::*;
 use crate::font;
 use crate::icon;
 use crate::image;
-use crate::theme::tenshu::button::{self as button_style, ActionShape};
-use crate::theme::tenshu::{self as tokens, size, space};
+use crate::theme::design::button::{self as button_style, ActionShape};
+use crate::theme::design::{self as tokens, size, space};
 use crate::theme::Theme;
 use crate::widget::{Column, Container, Element, Renderer, Row, Scrollable};
 
@@ -881,7 +881,7 @@ fn text_and_focus_colours_meet_wcag_aa() {
 // ----- Captures ---------------------------------------------------------
 
 fn save(name: &str, pixels: &[u8], width: u32, height: u32) {
-    if let Ok(directory) = std::env::var("TENSHU_GALLERY_DIR") {
+    if let Ok(directory) = std::env::var("DESIGN_GALLERY_DIR") {
         ::image::save_buffer(
             std::path::Path::new(&directory).join(format!("{name}.png")),
             pixels,

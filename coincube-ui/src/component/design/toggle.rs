@@ -20,8 +20,8 @@ use iced::advanced::widget::Id;
 use iced::{alignment, Alignment, Length, Padding};
 
 use crate::font;
-use crate::theme::tenshu::control as style;
-use crate::theme::tenshu::{self as tokens, radius, size, text as text_style, type_size, Tone};
+use crate::theme::design::control as style;
+use crate::theme::design::{self as tokens, radius, size, text as text_style, type_size, Tone};
 use crate::widget::action::Action;
 use crate::widget::{Column, Container, Element, Row};
 

@@ -14,7 +14,7 @@ use iced::Alignment;
 
 use crate::font;
 use crate::icon;
-use crate::theme::tenshu::{size, text as style, type_size};
+use crate::theme::design::{size, text as style, type_size};
 use crate::widget::{Column, Element, Row, Text};
 
 /// The one mask for a hidden amount, shared with the classic Overview.
@@ -261,7 +261,7 @@ fn note<'a, M: 'a>(
 }
 
 fn warn(theme: &crate::theme::Theme) -> iced::widget::text::Style {
-    style::tone(theme, crate::theme::tenshu::Tone::Warn)
+    style::tone(theme, crate::theme::design::Tone::Warn)
 }
 
 fn amount_text<'a>(content: Cow<'a, str>, size: f32, weight: iced::Font) -> Text<'a> {

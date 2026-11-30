@@ -772,7 +772,7 @@ mod rbf_view_tests {
         else {
             panic!("warning background must be a solid color");
         };
-        assert!(theme::tenshu::contrast(text, background) >= 4.5);
+        assert!(theme::design::contrast(text, background) >= 4.5);
         assert!(card.border.width > 0.0, "warning border remains visible");
     }
 

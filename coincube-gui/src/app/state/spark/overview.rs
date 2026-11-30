@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use coincube_core::miniscript::bitcoin::Amount;
 use coincube_spark_protocol::PaymentSummary;
-use coincube_ui::component::tenshu::PageHead;
+use coincube_ui::component::design::PageHead;
 use coincube_ui::widget::Element;
 use iced::{widget::qr_code, Task};
 
@@ -573,7 +573,7 @@ fn head_actions<'a>(
     cube_id: &str,
     swap_enabled: bool,
 ) -> Vec<(&'static str, Element<'a, view::Message>)> {
-    use coincube_ui::component::tenshu::{ActionButton, ActionKind};
+    use coincube_ui::component::design::{ActionButton, ActionKind};
     let action = |label: &'static str, control: &str, on_press: Option<view::Message>| {
         let button: Element<'a, view::Message> = ActionButton::new(
             view::shared::landing::landing_control_id(cube_id, "Spark", control),

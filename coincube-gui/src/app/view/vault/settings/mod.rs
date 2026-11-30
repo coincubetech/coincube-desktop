@@ -198,7 +198,7 @@ pub fn import_export<'a>(
                     .spacing(12)
                     .align_y(Alignment::Center)
                     .push(Container::new(page::rule()).width(Length::Fill))
-                    .push(coincube_ui::component::tenshu::caption(localized_copy(
+                    .push(coincube_ui::component::design::caption(localized_copy(
                         "Other formats",
                     )))
                     .push(Container::new(page::rule()).width(Length::Fill)),
@@ -1138,7 +1138,7 @@ pub fn rescan<'a>(
     recovery_running: bool,
 ) -> Element<'a, SettingsEditMessage> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::ActionKind;
+    use coincube_ui::component::design::ActionKind;
     let field = |label: &'static str,
                  placeholder: &'static str,
                  value: &form::Value<String>,
@@ -1450,7 +1450,7 @@ fn wallet_signer_row<'a>(
     save: &Option<Message>,
 ) -> Element<'a, Message> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::{self as tenshu_ui, FieldSize};
+    use coincube_ui::component::design::{self as design_ui, FieldSize};
     let fg = *fingerprint;
     let mut detail = fg.to_string();
     if let Some(policy) = policy {
@@ -1462,7 +1462,7 @@ fn wallet_signer_row<'a>(
     if provider_keys.contains_key(&fg) {
         detail = localized_format!("{} · Provider key", "{} · clave del proveedor", detail);
     }
-    let field = tenshu_ui::text_field(
+    let field = design_ui::text_field(
         iced::advanced::widget::Id::from(format!("tenshu.settings.vault.signer.{}", fg)),
         localized_copy("Signer name"),
         &name.value,
@@ -1478,7 +1478,7 @@ fn wallet_signer_row<'a>(
         None => field,
     };
     page::row(signer_name(&fg, keys_aliases))
-        .line(tenshu_ui::mono(detail))
+        .line(design_ui::mono(detail))
         .control(Container::new(field).width(Length::Fixed(280.0)))
         .into()
 }
@@ -1600,12 +1600,12 @@ pub fn wallet_settings<'a>(
     expert_open: bool,
 ) -> Element<'a, Message> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::{self as tenshu_ui, FieldSize};
+    use coincube_ui::component::design::{self as design_ui, FieldSize};
     let vault = descriptor.as_vault();
     let save =
         (!processing && wallet_alias.valid).then_some(Message::Settings(SettingsMessage::Save));
 
-    let name_field = tenshu_ui::text_field(
+    let name_field = design_ui::text_field(
         VAULT_NAME_ID,
         localized_copy(if vault.is_some() {
             "Vault name"
@@ -1696,7 +1696,7 @@ pub fn wallet_settings<'a>(
 /// step. With none stored, recovery words can be added.
 fn imported_keys_note<'a>(stored: Option<usize>) -> Element<'a, Message> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::Tone;
+    use coincube_ui::component::design::Tone;
     let (headline, detail): (String, &'static str) = match stored {
         Some(0) => (
             localized_copy("Imported wallet · no keys stored in this Cube.").to_string(),
@@ -1944,7 +1944,7 @@ fn local_node_progress_block<'a>(
         block = block.push(page::muted(desc));
     }
     if let Some(log) = visible_log {
-        block = block.push(coincube_ui::component::tenshu::mono(log).size(12));
+        block = block.push(coincube_ui::component::design::mono(log).size(12));
     }
     block
 }
@@ -1959,7 +1959,7 @@ fn local_node_backend_row<'a>(
     still_syncing: bool,
 ) -> Element<'a, NodeSettingsMessage> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::ActionKind;
+    use coincube_ui::component::design::ActionKind;
 
     if has_log {
         node_actions.push(page::plain_button(
@@ -1993,7 +1993,7 @@ fn local_node_backend_row<'a>(
 
 fn backend_switch_notice<'a>() -> Element<'a, NodeSettingsMessage> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::Tone;
+    use coincube_ui::component::design::Tone;
 
     page::note(
                 Tone::Muted,
@@ -2023,7 +2023,7 @@ fn local_node_waiting_block(
     ));
     // A starting node's log is most useful before it reports progress.
     if let Some(log) = log {
-        block = block.push(coincube_ui::component::tenshu::mono(log).size(12));
+        block = block.push(coincube_ui::component::design::mono(log).size(12));
     }
     block
 }
@@ -2077,7 +2077,7 @@ pub fn node_backend_status<'a>(
     let still_syncing =
         initial_syncing || !local_heights.is_some_and(|(blocks, headers)| blocks >= headers);
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::{ActionKind, Tone};
+    use coincube_ui::component::design::{ActionKind, Tone};
     let _ = active_icon;
     let mut col = Column::new().width(Length::Fill);
 
@@ -2638,7 +2638,7 @@ fn append_inbound_tor_stats(
                     Row::new()
                         .spacing(8)
                         .align_y(Alignment::Center)
-                        .push(coincube_ui::component::tenshu::mono(onion.clone()))
+                        .push(coincube_ui::component::design::mono(onion.clone()))
                         .push(
                             Button::new(icon::clipboard_icon().size(14))
                                 .style(theme::button::transparent_border)
@@ -2682,7 +2682,7 @@ pub fn inbound_tor_section<'a>(
     stats: Option<&crate::app::cache::NodeNetStats>,
 ) -> Element<'a, Message> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::toggle;
+    use coincube_ui::component::design::toggle;
     let intro = "Let other peers reach your node over Tor — a private onion service, no \
                  port-forwarding needed. Your node then serves blocks and transactions to them, \
                  instead of only downloading from others.";
@@ -2889,17 +2889,17 @@ enum StepState {
 fn history_step_marker<'a>(
     number: u8,
     state: StepState,
-    tone: coincube_ui::component::tenshu::Tone,
+    tone: coincube_ui::component::design::Tone,
 ) -> Container<'a, NodeSettingsMessage> {
     let glyph: Element<'a, NodeSettingsMessage> = match state {
         StepState::Done => icon::check_icon()
             .size(14)
-            .style(move |t: &theme::Theme| theme::tenshu::text::tone(t, tone))
+            .style(move |t: &theme::Theme| theme::design::text::tone(t, tone))
             .into(),
         StepState::Stopped => text("!")
             .size(13)
             .font(coincube_ui::font::SEMIBOLD)
-            .style(move |t: &theme::Theme| theme::tenshu::text::tone(t, tone))
+            .style(move |t: &theme::Theme| theme::design::text::tone(t, tone))
             .into(),
         _ => text(number.to_string())
             .size(13)
@@ -2910,7 +2910,7 @@ fn history_step_marker<'a>(
                         color: Some(t.colors.shell.accent_ink),
                     }
                 } else {
-                    theme::tenshu::text::tone(t, tone)
+                    theme::design::text::tone(t, tone)
                 }
             })
             .into(),
@@ -2948,7 +2948,7 @@ fn history_step<'a>(
     note: Option<String>,
     body: Option<Element<'a, NodeSettingsMessage>>,
 ) -> Element<'a, NodeSettingsMessage> {
-    use coincube_ui::component::tenshu::Tone;
+    use coincube_ui::component::design::Tone;
     let tone = match state {
         StepState::Done => Tone::Good,
         StepState::Current => Tone::Neutral,
@@ -2966,7 +2966,7 @@ fn history_step<'a>(
             },
         )
         .style(move |t: &theme::Theme| {
-            theme::tenshu::text::tone(
+            theme::design::text::tone(
                 t,
                 if state == StepState::Todo {
                     Tone::Muted
@@ -2982,7 +2982,7 @@ fn history_step<'a>(
         .push(Container::new(title_text).width(Length::Fill));
     if let Some(note) = note {
         header = header.push(text(note).size(13).style(move |t: &theme::Theme| {
-            theme::tenshu::text::tone(
+            theme::design::text::tone(
                 t,
                 if state == StepState::Done {
                     Tone::Good
@@ -3034,7 +3034,7 @@ fn history_source<'a>(
     .width(Length::Fill)
     .padding([12, 16])
     .style(move |t, status| {
-        let mut style = theme::tenshu::control::segment(t, status, selected, 10.0);
+        let mut style = theme::design::control::segment(t, status, selected, 10.0);
         if !selected {
             style.border.color = t.colors.shell.line;
             style.border.width = 1.0;
@@ -3077,7 +3077,7 @@ fn wallet_history_running<'a>(
 ) -> coincube_ui::widget::Column<'a, NodeSettingsMessage> {
     use crate::app::view::settings::page;
     use crate::node::history::Phase;
-    use coincube_ui::component::tenshu::ActionKind;
+    use coincube_ui::component::design::ActionKind;
 
     let current = match job.phase {
         Phase::FetchingForLoad => 0,
@@ -3152,7 +3152,7 @@ fn wallet_history_paused<'a>(
     can_start: bool,
 ) -> coincube_ui::widget::Column<'a, NodeSettingsMessage> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::{ActionKind, Tone};
+    use coincube_ui::component::design::{ActionKind, Tone};
 
     body = body
         .push(wallet_history_progress_bar(job.progress()))
@@ -3197,7 +3197,7 @@ fn wallet_history_start<'a>(
     can_start: bool,
 ) -> coincube_ui::widget::Column<'a, NodeSettingsMessage> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::ActionKind;
+    use coincube_ui::component::design::ActionKind;
 
     body = body
         .push(page::muted(
@@ -3300,7 +3300,7 @@ fn wallet_history_switch_step<'a>(
     done: bool,
 ) -> Element<'a, NodeSettingsMessage> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::ActionKind;
+    use coincube_ui::component::design::ActionKind;
 
     let switched = switch_step == LocalNodeSwitchStep::Complete;
     let switching = switch_step == LocalNodeSwitchStep::Switching;
@@ -3371,7 +3371,7 @@ fn wallet_history_switch_step<'a>(
 
 fn wallet_history_done_notice<'a>(reconciled: bool) -> Element<'a, NodeSettingsMessage> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::Tone;
+    use coincube_ui::component::design::Tone;
 
     page::note(
         Tone::Good,
@@ -3416,7 +3416,7 @@ fn wallet_history_heading<'a>(switched: bool, switching: bool) -> Element<'a, No
 
 fn wallet_history_dismiss<'a>(switched: bool) -> Element<'a, NodeSettingsMessage> {
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::ActionKind;
+    use coincube_ui::component::design::ActionKind;
 
     Container::new(
         Row::new()
@@ -3471,7 +3471,7 @@ pub fn wallet_history_section<'a>(
 ) -> Element<'a, NodeSettingsMessage> {
     use crate::app::view::settings::page;
     use crate::node::history::Phase;
-    use coincube_ui::component::tenshu::Tone;
+    use coincube_ui::component::design::Tone;
 
     let job = status.job.as_ref();
     let running = job.is_some_and(|job| {
@@ -3583,7 +3583,7 @@ pub fn rolling_retention_section<'a>(
 ) -> Element<'a, NodeSettingsMessage> {
     use crate::app::local_switch::NodePruning;
     use crate::app::view::settings::page;
-    use coincube_ui::component::tenshu::ActionKind;
+    use coincube_ui::component::design::ActionKind;
     let policy = status.policy.as_ref().filter(|policy| !policy.temporary);
     let current = match pruning {
         Some(NodePruning::Unpruned) => {
@@ -3729,7 +3729,7 @@ pub fn node_resources_section<'a>(
             Column::new()
                 .spacing(2)
                 .width(Length::Fill)
-                .push(coincube_ui::component::tenshu::label(label))
+                .push(coincube_ui::component::design::label(label))
                 .push(page::muted(description))
                 .push(Space::new().height(Length::Fixed(8.0)))
                 .push(controls),
@@ -3797,7 +3797,7 @@ pub fn node_resources_section<'a>(
                 )
                 .wrap(),
         )
-        .push(coincube_ui::component::tenshu::caption(localized_copy(
+        .push(coincube_ui::component::design::caption(localized_copy(
             "Leave blank for the default (300 MB).",
         )))
         .into();

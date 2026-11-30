@@ -2070,7 +2070,7 @@ impl State for SparkSend {
         // The sent celebration takes the whole page, head included.
         let head = (!matches!(self.phase, SparkSendPhase::Sent(_))).then(|| {
             crate::app::view::spark::sub_page_head(cache, "Send").rule(
-                coincube_ui::component::tenshu::steps(
+                coincube_ui::component::design::steps(
                     &crate::app::view::spark::SEND_STEPS,
                     crate::app::view::spark::send::send_step(&self.phase),
                 ),

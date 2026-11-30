@@ -1,4 +1,4 @@
-//! Styles for Tenshu form controls: toggles, segmented choices and text fields.
+//! Styles for design-system form controls: toggles, segmented choices and text fields.
 //!
 //! Toggles follow `.tog` (Settings, Overview) and `.sw` (App preferences),
 //! segmented choices `.seg`, and fields `.inp` (Send, Receive) and `.ctl`

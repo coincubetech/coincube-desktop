@@ -537,7 +537,7 @@ impl PasskeyUnlock {
                     // The app's loading mark at the size of the face's
                     // controls: 24 px is the logo's own grid, one pixel a
                     // unit, aligned with the face's left-aligned line.
-                    .push(coincube_ui::component::tenshu::turning_cube::loading_cube(
+                    .push(coincube_ui::component::design::turning_cube::loading_cube(
                         24.0,
                     ));
             }

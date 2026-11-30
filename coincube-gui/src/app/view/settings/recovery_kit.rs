@@ -4,7 +4,7 @@
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::locale::Text as CopyText;
 use coincube_ui::{
-    component::tenshu::{self, ActionButton, ActionKind, Tone},
+    component::design::{self, ActionButton, ActionKind, Tone},
     theme,
     widget::{CheckBox, Element, TextInput},
 };
@@ -33,8 +33,8 @@ fn flow<'a, M: 'a>(title: &'a str, detail: &'a str) -> Column<'a, M, theme::Them
 fn error_note<'a, M: 'a>(message: &'a str) -> Element<'a, M> {
     page::note(
         Tone::Bad,
-        tenshu::body(coincube_ui::locale::notice(message.to_owned()))
-            .style(|t| theme::tenshu::text::tone(t, Tone::Bad)),
+        design::body(coincube_ui::locale::notice(message.to_owned()))
+            .style(|t| theme::design::text::tone(t, Tone::Bad)),
         None,
     )
 }
@@ -75,7 +75,7 @@ pub fn pin_entry_view<'a>(pin: &'a PinInput, error: Option<&'a str>) -> Element<
     .push(
         Column::new()
             .spacing(8)
-            .push(tenshu::label(CopyText::CubePin.get()))
+            .push(design::label(CopyText::CubePin.get()))
             .push(
                 pin.face_view()
                     .map(|m| wrap(RecoveryKitMessage::PinInput(m))),
@@ -111,7 +111,7 @@ pub fn password_entry_view<'a, M: Clone + 'a>(
     let mut fields = Column::new()
         .spacing(8)
         .width(Length::Fill)
-        .push(tenshu::label(CopyText::RecoveryPassword.get()))
+        .push(design::label(CopyText::RecoveryPassword.get()))
         .push(
             TextInput::new(CopyText::ChooseAPassword.get(), password.as_str())
                 .on_input(move |value| {
@@ -122,24 +122,24 @@ pub fn password_entry_view<'a, M: Clone + 'a>(
                 .font(coincube_ui::font::REGULAR)
                 .padding([10, 12])
                 .width(Length::Fill)
-                .style(|t, status| theme::tenshu::control::field(t, status, 8.0, false)),
+                .style(|t, status| theme::design::control::field(t, status, 8.0, false)),
         )
         .push(
             progress_bar(0.0..=1.0, strength.fraction())
                 .girth(4)
                 .style(theme::progress_bar::primary),
         )
-        .push(tenshu::caption(CopyText::PasswordStrength.get().replacen(
+        .push(design::caption(CopyText::PasswordStrength.get().replacen(
             "{strength}",
             localized_copy(strength.label()),
             1,
         )));
     if let Some(hint) = hint {
-        fields = fields.push(tenshu::caption(coincube_ui::locale::notice(hint)));
+        fields = fields.push(design::caption(coincube_ui::locale::notice(hint)));
     }
     fields = fields
         .push(Space::new().height(8))
-        .push(tenshu::label(CopyText::ConfirmRecoveryPassword.get()))
+        .push(design::label(CopyText::ConfirmRecoveryPassword.get()))
         .push(
             TextInput::new(CopyText::ReEnterPassword.get(), confirm.as_str())
                 .on_input(move |value| {
@@ -151,7 +151,7 @@ pub fn password_entry_view<'a, M: Clone + 'a>(
                 .padding([10, 12])
                 .width(Length::Fill)
                 .style(move |t, status| {
-                    theme::tenshu::control::field(
+                    theme::design::control::field(
                         t,
                         status,
                         8.0,
@@ -161,8 +161,8 @@ pub fn password_entry_view<'a, M: Clone + 'a>(
         );
     if !confirm.is_empty() && password.as_str() != confirm.as_str() {
         fields = fields.push(
-            tenshu::caption(CopyText::PasswordsDonTMatch.get())
-                .style(|t| theme::tenshu::text::tone(t, Tone::Bad)),
+            design::caption(CopyText::PasswordsDonTMatch.get())
+                .style(|t| theme::design::text::tone(t, Tone::Bad)),
         );
     }
     let mut content = flow(
@@ -340,7 +340,7 @@ pub fn confirm_remove_view<'a>(password: bool, keychain: bool) -> Element<'a, Me
         CopyText::ThisWillDeleteFromYourConnectAccount.get(),
     )
     .push(page::rows(paths))
-    .push(tenshu::body(
+    .push(design::body(
         CopyText::CoincubeCanTUndoThisYourCubeAndThe.get(),
     ))
     .push(page::rule())
@@ -398,7 +398,7 @@ pub fn completed_view(
                 localized_copy("Not backed up")
             },
         ))
-        .push(tenshu::caption(
+        .push(design::caption(
             CopyText::KitLastUpdated
                 .get()
                 .replacen("{date}", updated_at, 1),
@@ -416,8 +416,8 @@ pub fn error_view(message: &str) -> Element<'static, Message> {
     flow(CopyText::CouldnTCompleteRecoveryKitAction.get(), "")
         .push(page::note(
             Tone::Bad,
-            tenshu::body(coincube_ui::locale::notice(message.to_owned()))
-                .style(|t| theme::tenshu::text::tone(t, Tone::Bad)),
+            design::body(coincube_ui::locale::notice(message.to_owned()))
+                .style(|t| theme::design::text::tone(t, Tone::Bad)),
             None,
         ))
         .push(page::rule())

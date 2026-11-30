@@ -13,11 +13,11 @@
 use iced::widget::container::Style;
 use iced::{Background, Border, Color};
 
+use super::design::radius;
 use super::palette::ContainerPalette;
-use super::tenshu::radius;
 use super::Theme;
 
-/// The one card radius, shared with `tenshu::surface::card`.
+/// The one card radius, shared with `design::surface::card`.
 pub const RADIUS: f32 = radius::CARD;
 
 /// A neutral container: fill only.

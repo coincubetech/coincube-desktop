@@ -10,8 +10,8 @@
 
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
-    component::tenshu::{
-        segment, segmented, setting_row, text as tenshu_text, toggle, ActionButton, ActionKind,
+    component::design::{
+        segment, segmented, setting_row, text as design_text, toggle, ActionButton, ActionKind,
         SegmentSize, Tone,
     },
     font,
@@ -66,16 +66,16 @@ fn language_row<'a>(selected: Language, enabled: bool) -> Element<'a, Message> {
 /// mode changes (network names and example wording), so the choice is made
 /// on facts rather than on a tagline alone.
 fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Message> {
-    use coincube_ui::theme::tenshu::{control, space, type_size};
+    use coincube_ui::theme::design::{control, space, type_size};
     use iced::widget::Space;
 
     let selected = saved.worldview;
     let muted = |content: String, size: f32| {
-        tenshu_text::body(content)
+        design_text::body(content)
             .size(size)
             .style(theme::text::secondary)
     };
-    let tag = container(tenshu_text::caption(CopyText::ThisDevice.get()))
+    let tag = container(design_text::caption(CopyText::ThisDevice.get()))
         .padding([0.0, 6.0])
         .style(control::tag);
     let heading = Row::new()
@@ -85,7 +85,7 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
             Column::new()
                 .spacing(2)
                 .width(Length::Fill)
-                .push(tenshu_text::label(CopyText::BitcoinWorldview.get()))
+                .push(design_text::label(CopyText::BitcoinWorldview.get()))
                 .push(muted(
                     CopyText::WorldviewDescription.get().to_owned(),
                     type_size::CHIP,
@@ -129,16 +129,16 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
                 .spacing(space::S)
                 .align_y(Alignment::Center)
                 .push(
-                    tenshu_text::label(name)
+                    design_text::label(name)
                         .font(font::SEMIBOLD)
                         .width(Length::Fill),
                 )
                 .push(is_selected.then(|| {
                     check_circle_icon()
                         .size(16)
-                        .style(theme::tenshu::text::accent)
+                        .style(theme::design::text::accent)
                 }));
-            let tagline = tenshu_text::body(tagline)
+            let tagline = design_text::body(tagline)
                 .size(type_size::CHIP)
                 .style(if is_selected {
                     theme::text::primary
@@ -162,7 +162,7 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
     );
 
     let section_title = |content: String| {
-        tenshu_text::body(content)
+        design_text::body(content)
             .size(type_size::CHIP)
             .font(font::SEMIBOLD)
             .style(theme::text::secondary)
@@ -189,22 +189,22 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
                 .spacing(space::S)
                 .align_y(Alignment::Center)
                 .push(
-                    tenshu_text::body(display)
+                    design_text::body(display)
                         .size(17)
                         .font(font::SEMIBOLD)
                         .style(if unchanged {
                             theme::text::primary
                         } else {
-                            theme::tenshu::text::accent
+                            theme::design::text::accent
                         }),
                 )
                 .push(unchanged.then(|| {
-                    tenshu_text::caption(coincube_ui::localized_format!("Unchanged", "Sin cambios"))
+                    design_text::caption(coincube_ui::localized_format!("Unchanged", "Sin cambios"))
                 }));
             column.push((index > 0).then(horizontal_rule)).push(
                 Column::new()
                     .spacing(2)
-                    .push(tenshu_text::caption(crate::chain::canonical_network_name(
+                    .push(design_text::caption(crate::chain::canonical_network_name(
                         chain,
                     )))
                     .push(name),
@@ -221,7 +221,7 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
             "Texto de ejemplo"
         )))
         .push(Space::new().height(space::XS))
-        .push(tenshu_text::body(profile).size(15).font(font::MEDIUM))
+        .push(design_text::body(profile).size(15).font(font::MEDIUM))
         .push(
             VoiceLine::Consensus
                 .for_mode(selected)
@@ -257,7 +257,7 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
                     .spacing(space::M)
                     .push(muted(place, type_size::CHIP).width(Length::Fixed(112.0)))
                     .push(
-                        tenshu_text::body(text)
+                        design_text::body(text)
                             .size(type_size::CHIP)
                             .width(Length::Fill)
                             .style(theme::text::primary),
@@ -287,7 +287,7 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
     let footnote = Row::new()
         .spacing(space::S)
         .push(tooltip_icon().size(14).style(theme::text::secondary))
-        .push(tenshu_text::caption(coincube_ui::localized_format!(
+        .push(design_text::caption(coincube_ui::localized_format!(
             "Signing, addresses, fees, errors and recovery steps always use plain wording and the technical network name, such as {name}.",
             "La firma, las direcciones, las comisiones, los errores y los pasos de recuperación siempre usan un lenguaje sencillo y el nombre técnico de la red, como {name}.",
             name = crate::chain::canonical_network_name(crate::chain::ChainId::Bitcoin)
@@ -316,7 +316,7 @@ fn worldview_panel_style(theme: &theme::Theme) -> container::Style {
         border: iced::Border {
             color: shell.line,
             width: 1.0,
-            radius: coincube_ui::theme::tenshu::radius::MENU.into(),
+            radius: coincube_ui::theme::design::radius::MENU.into(),
         },
         ..container::Style::default()
     }
@@ -455,12 +455,12 @@ pub fn view<'a>(page: &'a PreferencesPageState, model: ViewModel<'a>) -> Element
                             .size(24)
                             .line_height(iced::widget::text::LineHeight::Relative(1.25))
                             .font(font::SEMIBOLD)
-                            .style(theme::tenshu::text::ink),
+                            .style(theme::design::text::ink),
                     )
                     .push(
-                        tenshu_text::body(CopyText::PreferencesScopeDescription.get())
+                        design_text::body(CopyText::PreferencesScopeDescription.get())
                             .size(13)
-                            .style(theme::tenshu::text::muted),
+                            .style(theme::design::text::muted),
                     )
                     .spacing(2)
                     .width(Length::Fill),
@@ -470,8 +470,8 @@ pub fn view<'a>(page: &'a PreferencesPageState, model: ViewModel<'a>) -> Element
                     "tenshu.preferences.close",
                     centred(
                         Row::new()
-                            .push(cross_icon().size(14).style(theme::tenshu::text::ink))
-                            .push(tenshu_text::label(CopyText::Close.get()))
+                            .push(cross_icon().size(14).style(theme::design::text::ink))
+                            .push(design_text::label(CopyText::Close.get()))
                             .spacing(6)
                             .align_y(Alignment::Center),
                     ),
@@ -484,11 +484,11 @@ pub fn view<'a>(page: &'a PreferencesPageState, model: ViewModel<'a>) -> Element
                     ..iced::Padding::ZERO
                 })
                 .style(|theme, status| {
-                    theme::tenshu::button::action(
+                    theme::design::button::action(
                         theme,
                         status,
                         ActionKind::Secondary,
-                        theme::tenshu::button::ActionShape::Compact,
+                        theme::design::button::ActionShape::Compact,
                     )
                 })
                 .on_press(Message::Action(Action::Close)),
@@ -518,7 +518,7 @@ pub fn view<'a>(page: &'a PreferencesPageState, model: ViewModel<'a>) -> Element
     });
     let navigation = Column::new()
         .push(
-            coincube_ui::component::tenshu::nav_list(
+            coincube_ui::component::design::nav_list(
                 sections,
                 Some(page.section),
                 Message::FocusAction,
@@ -527,7 +527,7 @@ pub fn view<'a>(page: &'a PreferencesPageState, model: ViewModel<'a>) -> Element
         )
         .push(iced::widget::Space::new().height(Length::Fill))
         .push(
-            container(tenshu_text::caption(CopyText::PreferencesScopeNote.get())).padding([0, 12]),
+            container(design_text::caption(CopyText::PreferencesScopeNote.get())).padding([0, 12]),
         )
         .height(Length::Fill);
 
@@ -579,7 +579,7 @@ fn section_content<'a>(
     }
     let mut content = Column::new()
         .push(
-            container(tenshu_text::heading(page.section.label()))
+            container(design_text::heading(page.section.label()))
                 .padding(iced::Padding::default().bottom(16)),
         )
         .width(Length::Fill);
@@ -1053,9 +1053,9 @@ fn diagnostics_rows<'a>(
                 container(
                     Column::new()
                         .push(
-                            tenshu_text::body(CopyText::ReRegisterThisDeviceWithConnect.get())
+                            design_text::body(CopyText::ReRegisterThisDeviceWithConnect.get())
                                 .font(font::SEMIBOLD)
-                                .style(theme::tenshu::text::ink),
+                                .style(theme::design::text::ink),
                         )
                         .push(
                             Column::new()
@@ -1210,15 +1210,15 @@ fn about_page<'a>(page: AboutPage, about: About<'a>) -> Element<'a, Message> {
                 previous_icon()
                     .size(14)
                     .width(Length::Fixed(16.0))
-                    .style(theme::tenshu::text::ink),
+                    .style(theme::design::text::ink),
             )
-            .push(tenshu_text::label(CopyText::About.get()))
+            .push(design_text::label(CopyText::About.get()))
             .spacing(6)
             .align_y(Alignment::Center),
         Message::FocusAction,
     )
     .padding(0)
-    .style(theme::tenshu::control::disclosure)
+    .style(theme::design::control::disclosure)
     .on_press(Message::BackToAbout);
     let (title, body): (&'static str, Element<'a, Message>) = match page {
         AboutPage::Main | AboutPage::DownloadStats => (
@@ -1230,7 +1230,7 @@ fn about_page<'a>(page: AboutPage, about: About<'a>) -> Element<'a, Message> {
     Column::new()
         .push(back)
         .push(
-            container(tenshu_text::heading(title))
+            container(design_text::heading(title))
                 .padding(iced::Padding::default().top(12).bottom(16)),
         )
         .push(body)
@@ -1252,11 +1252,11 @@ fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message>
         .push(
             Row::new()
                 .push(
-                    tenshu_text::body(localized_copy(
+                    design_text::body(localized_copy(
                         "Public download counts for COINCUBE Desktop releases",
                     ))
                     .size(13)
-                    .style(theme::tenshu::text::muted)
+                    .style(theme::design::text::muted)
                     .width(Length::Fill),
                 )
                 .push(refresh)
@@ -1284,18 +1284,18 @@ fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message>
 
 fn licences_page<'a>() -> Element<'a, Message> {
     let block = |text: &'static str| {
-        tenshu_text::body(text)
+        design_text::body(text)
             .size(12)
             .font(font::MONO_REGULAR)
-            .style(theme::tenshu::text::ink)
+            .style(theme::design::text::ink)
     };
     Column::new()
         .push(
-            tenshu_text::body(localized_copy(
+            design_text::body(localized_copy(
                 "COINCUBE Desktop is open source under the BSD 3-Clause License.",
             ))
             .size(13)
-            .style(theme::tenshu::text::muted),
+            .style(theme::design::text::muted),
         )
         .push(block(APP_LICENCE))
         .push(horizontal_rule())
@@ -1322,23 +1322,23 @@ fn component_versions_row<'a>(expanded: bool) -> Element<'a, Message> {
                 chevron
                     .size(16)
                     .width(Length::Fixed(16.0))
-                    .style(theme::tenshu::text::ink),
+                    .style(theme::design::text::ink),
             )
-            .push(tenshu_text::label(localized_copy("Component versions")))
+            .push(design_text::label(localized_copy("Component versions")))
             .spacing(6)
             .align_y(Alignment::Center),
         Message::FocusAction,
     )
     .padding(0)
-    .style(theme::tenshu::control::disclosure)
+    .style(theme::design::control::disclosure)
     .on_press(Message::ToggleComponentVersions);
     row_frame(
         Column::new()
             .push(disclosure)
             .push(
-                tenshu_text::body(localized_copy("Wallet daemon and Spark bridge"))
+                design_text::body(localized_copy("Wallet daemon and Spark bridge"))
                     .size(13)
-                    .style(theme::tenshu::text::muted),
+                    .style(theme::design::text::muted),
             )
             .spacing(2)
             .width(Length::Fill)
@@ -1353,9 +1353,9 @@ fn component_versions_row<'a>(expanded: bool) -> Element<'a, Message> {
 /// 20px, 10px vertical padding.
 fn sub_row<'a>(label: &'static str, value: &'a str) -> Element<'a, Message> {
     row_frame(
-        tenshu_text::body(label)
+        design_text::body(label)
             .size(13)
-            .style(theme::tenshu::text::ink)
+            .style(theme::design::text::ink)
             .width(Length::Fill)
             .into(),
         Some(value_text(value).into()),
@@ -1394,9 +1394,9 @@ fn row_frame<'a>(
 }
 
 fn scope_tag<'a>() -> Element<'a, Message> {
-    container(tenshu_text::caption(CopyText::ThisDevice.get()))
+    container(design_text::caption(CopyText::ThisDevice.get()))
         .padding([0, 6])
-        .style(theme::tenshu::control::tag)
+        .style(theme::design::control::tag)
         .into()
 }
 
@@ -1413,9 +1413,9 @@ fn notice_column<'a>(notices: Vec<(String, Tone)>) -> Element<'a, Message> {
 fn value_text<'a>(
     value: impl iced::widget::text::IntoFragment<'a>,
 ) -> iced::widget::Text<'a, theme::Theme> {
-    tenshu_text::body(value)
+    design_text::body(value)
         .size(13)
-        .style(theme::tenshu::text::ink)
+        .style(theme::design::text::ink)
 }
 
 /// A 13px status or notice line in `tone`.
@@ -1423,9 +1423,9 @@ fn status_text<'a>(
     line: impl iced::widget::text::IntoFragment<'a>,
     tone: Tone,
 ) -> iced::widget::Text<'a, theme::Theme> {
-    tenshu_text::body(line)
+    design_text::body(line)
         .size(13)
-        .style(move |t| theme::tenshu::text::tone(t, tone))
+        .style(move |t| theme::design::text::tone(t, tone))
 }
 
 /// A status with its glyph (`.stt` + tone).
@@ -1438,7 +1438,7 @@ fn status_line<'a>(
         .push(
             icon.size(16)
                 .width(Length::Fixed(16.0))
-                .style(move |t| theme::tenshu::text::tone(t, tone)),
+                .style(move |t| theme::design::text::tone(t, tone)),
         )
         .push(status_text(label, tone))
         .spacing(6)
@@ -1449,14 +1449,14 @@ fn status_line<'a>(
 fn bullet<'a>(line: &'a str) -> Element<'a, Message> {
     Row::new()
         .push(
-            tenshu_text::body("•")
+            design_text::body("•")
                 .size(13)
-                .style(theme::tenshu::text::ink),
+                .style(theme::design::text::ink),
         )
         .push(
-            tenshu_text::body(line)
+            design_text::body(line)
                 .size(13)
-                .style(theme::tenshu::text::ink),
+                .style(theme::design::text::ink),
         )
         .spacing(8)
         .padding(iced::Padding::default().left(4))
@@ -1477,7 +1477,7 @@ fn link_action<'a>(
             color: Some(if enabled {
                 color
             } else {
-                theme::tenshu::faded(color, theme::tenshu::DISABLED_ALPHA)
+                theme::design::faded(color, theme::design::DISABLED_ALPHA)
             }),
         }
     };
@@ -1493,7 +1493,7 @@ fn link_action<'a>(
                 color: Some(if enabled {
                     shell.accent
                 } else {
-                    theme::tenshu::faded(shell.ink, theme::tenshu::DISABLED_ALPHA)
+                    theme::design::faded(shell.ink, theme::design::DISABLED_ALPHA)
                 }),
             }
         });
@@ -1526,11 +1526,11 @@ fn link_action<'a>(
     )
     .padding([2, 0])
     .style(|theme, status| {
-        theme::tenshu::button::action(
+        theme::design::button::action(
             theme,
             status,
             ActionKind::Quiet,
-            theme::tenshu::button::ActionShape::Compact,
+            theme::design::button::ActionShape::Compact,
         )
     })
     .on_press_maybe(message)
@@ -1661,7 +1661,7 @@ fn horizontal_rule<'a>() -> Element<'a, Message> {
     container(iced::widget::Space::new())
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
-        .style(theme::tenshu::control::divider)
+        .style(theme::design::control::divider)
         .into()
 }
 
@@ -1669,7 +1669,7 @@ fn vertical_rule<'a>() -> Element<'a, Message> {
     container(iced::widget::Space::new())
         .width(Length::Fixed(1.0))
         .height(Length::Fill)
-        .style(theme::tenshu::control::divider)
+        .style(theme::design::control::divider)
         .into()
 }
 

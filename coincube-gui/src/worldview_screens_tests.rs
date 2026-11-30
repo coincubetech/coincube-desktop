@@ -327,7 +327,7 @@ fn spanish_samurai_wallet_actions_and_errors_render_together() {
 /// in both themes.
 #[test]
 fn a_mode_switch_changes_network_names_and_voice_lines_and_no_colour() {
-    use coincube_ui::component::tenshu::worldview_hero::voice_rule_color;
+    use coincube_ui::component::design::worldview_hero::voice_rule_color;
     use coincube_ui::worldview_copy::VoiceLine;
     use std::collections::BTreeSet;
 
@@ -508,7 +508,7 @@ fn the_drawn_image_counter_sees_raster_and_svg() {
         iced::widget::image(iced::widget::image::Handle::from_rgba(4, 4, pixels))
             .width(40)
             .height(40),
-        coincube_ui::component::tenshu::top_bar::display_cube(64.0, 1.0),
+        coincube_ui::component::design::top_bar::display_cube(64.0, 1.0),
     ]
     .into();
     let drawn = capture::inspect_rendered_filled(

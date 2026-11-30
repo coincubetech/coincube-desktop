@@ -935,7 +935,7 @@ async fn assert_vault_settings_capture(
             );
         }
         if scenario == "pair_idle" {
-            // A Tenshu action may focus itself before its intent.
+            // A design-system action may focus itself before its intent.
             assert!(matches!(
                 messages.last(),
                 Some(Message::Settings(SettingsMessage::LocalSigning(

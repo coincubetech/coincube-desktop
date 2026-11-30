@@ -6030,7 +6030,7 @@ impl Tab {
             .opening
             .as_ref()
             .map_or(self.reduce_motion, |opening| opening.reduced);
-        coincube_ui::component::tenshu::turning_cube::render_with_motion(reduced, || {
+        coincube_ui::component::design::turning_cube::render_with_motion(reduced, || {
             self.opening_or_state_view(worldview)
         })
     }

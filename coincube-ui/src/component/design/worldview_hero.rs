@@ -207,7 +207,7 @@ fn voice_line<'a, M: 'a>(line: &'a str, size: f32, max: f32, align: Horizontal) 
                 .line_height(LineHeight::Relative(LINE_HEIGHT))
                 .font(font::ITALIC)
                 .align_x(text_align)
-                .style(theme::tenshu::text::ink),
+                .style(theme::design::text::ink),
         )
         .into()
 }

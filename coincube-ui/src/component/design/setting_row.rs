@@ -13,8 +13,8 @@ use iced::widget::text::LineHeight;
 use iced::{alignment, Alignment, Length};
 
 use crate::font;
-use crate::theme::tenshu::control as style;
-use crate::theme::tenshu::{space, text as text_style, type_size, Tone};
+use crate::theme::design::control as style;
+use crate::theme::design::{space, text as text_style, type_size, Tone};
 use crate::widget::{Column, Container, Element, Row};
 
 /// Gap between the text, the control and a trailing tag (`.row` column-gap).

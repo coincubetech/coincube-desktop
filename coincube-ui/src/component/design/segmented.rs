@@ -28,9 +28,9 @@ use iced::{alignment, Alignment, Color, Length};
 
 use super::scope::KeyScope;
 use crate::font;
+use crate::theme::design::control as style;
+use crate::theme::design::{self as tokens, radius, size, text as text_style, type_size, Tone};
 use crate::theme::palette::ShellPalette;
-use crate::theme::tenshu::control as style;
-use crate::theme::tenshu::{self as tokens, radius, size, text as text_style, type_size, Tone};
 use crate::theme::Theme;
 use crate::widget::action::Action;
 use crate::widget::{Column, Container, Element, Row, Text};

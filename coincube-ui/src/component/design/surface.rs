@@ -1,9 +1,9 @@
-//! Tenshu surfaces. Both return a [`Container`], so callers can still adjust
+//! Design-system surfaces. Both return a [`Container`], so callers can still adjust
 //! width, padding or alignment.
 
 use iced::Length;
 
-use crate::theme::tenshu::{space, surface};
+use crate::theme::design::{space, surface};
 use crate::widget::{Container, Element};
 
 /// Wallet card (`.card`): full width, 20px padding.

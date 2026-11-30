@@ -19,9 +19,9 @@ use coincube_core::miniscript::bitcoin::{
     bip32::{ChildNumber, DerivationPath, Fingerprint, Xpub},
     Network, NetworkKind,
 };
-use coincube_ui::theme::tenshu::button::ActionKind;
+use coincube_ui::theme::design::button::ActionKind;
 use coincube_ui::{
-    component::{tenshu::ActionButton, text::*},
+    component::{design::ActionButton, text::*},
     theme,
     widget::{Column, Element, Row},
 };

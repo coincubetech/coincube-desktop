@@ -2,8 +2,8 @@ use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::locale::Text as CopyText;
 use coincube_ui::localized_format;
 use coincube_ui::{
-    component::tenshu::{ActionButton, BalanceTier},
-    theme::tenshu::button::ActionKind,
+    component::design::{ActionButton, BalanceTier},
+    theme::design::button::ActionKind,
 };
 use std::time::Duration;
 
@@ -266,7 +266,7 @@ fn wallet_card<'a>(
                 fiat_balance.map(|f| f.to_text().size(P2_SIZE).style(theme::text::secondary));
             // `fit_row`: the actions drop below the amounts in a card too
             // narrow for both, rather than being squeezed out of it.
-            let btc_row = coincube_ui::component::tenshu::fit_row(
+            let btc_row = coincube_ui::component::design::fit_row(
                 Row::new()
                     .spacing(8)
                     .align_y(Alignment::Center)
@@ -294,12 +294,12 @@ fn wallet_card<'a>(
                 Row::new()
                     .spacing(8)
                     .align_y(Alignment::Center)
-                    .push(coincube_ui::component::tenshu::receive_action(
+                    .push(coincube_ui::component::design::receive_action(
                         landing_control_id(cube_id, title, "receive-btc"),
                         Message::FocusAction,
                         Some(receive_action),
                     ))
-                    .push(coincube_ui::component::tenshu::send_action(
+                    .push(coincube_ui::component::design::send_action(
                         landing_control_id(cube_id, title, "send-btc"),
                         Message::FocusAction,
                         Some(send_action),
@@ -795,7 +795,7 @@ pub fn back_to(origin: Option<WalletKind>) -> &'static str {
 
 /// The steps every transfer takes, for the page head's rule.
 pub fn transfer_steps_row<'a>(step: usize) -> Element<'a, Message> {
-    coincube_ui::component::tenshu::steps(&TRANSFER_STEPS, step)
+    coincube_ui::component::design::steps(&TRANSFER_STEPS, step)
 }
 
 /// The Transfer page's head: title and Cube line, the steps on its rule,
@@ -803,7 +803,7 @@ pub fn transfer_steps_row<'a>(step: usize) -> Element<'a, Message> {
 pub fn transfer_page_head<'a>(
     cache: &crate::app::cache::Cache,
     screen: &TransferScreen<'a>,
-) -> coincube_ui::component::tenshu::PageHead<'a, Message> {
+) -> coincube_ui::component::design::PageHead<'a, Message> {
     let head = crate::app::view::page_head(cache, localized_copy("Transfer"))
         .rule(transfer_steps_row(screen.step));
     if screen.can_leave {
@@ -1782,7 +1782,7 @@ fn receiving_address<'a>(
             .spacing(12)
             .align_y(Alignment::Center)
             .push(
-                coincube_ui::component::tenshu::mono(addr_str.clone())
+                coincube_ui::component::design::mono(addr_str.clone())
                     .size(P1_SIZE)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill),
@@ -1821,7 +1821,7 @@ fn receiving_address<'a>(
                 button::secondary(None, localized_copy("Show QR code"))
                     .on_press(Message::ShowQrCode(0)),
             );
-        coincube_ui::component::tenshu::disclosure(
+        coincube_ui::component::design::disclosure(
             landing_control_id(cube_id, "transfer", "address-details"),
             "Address details",
             expanded,
@@ -2809,7 +2809,7 @@ fn overview_body<'a>(
                 Row::new()
                     .spacing(8)
                     .width(Length::Fill)
-                    .push(coincube_ui::component::tenshu::heading(localized_copy(
+                    .push(coincube_ui::component::design::heading(localized_copy(
                         "Wallets",
                     )))
                     .push(overview_eye(
@@ -2822,7 +2822,7 @@ fn overview_body<'a>(
                     .align_y(Alignment::Center),
             )
             // `.cards`: two to a row while the column fits them.
-            .push(coincube_ui::component::tenshu::cards(
+            .push(coincube_ui::component::design::cards(
                 spark_card
                     .into_iter()
                     .chain(std::iter::once(vault_card_element)),
@@ -2913,7 +2913,7 @@ fn spark_bitcoin_row<'a>(
         ..
     } = *config;
     // `fit_row`, as on the Vault card.
-    coincube_ui::component::tenshu::fit_row(
+    coincube_ui::component::design::fit_row(
         Row::new()
             .spacing(8)
             .align_y(Alignment::Center)
@@ -3076,7 +3076,7 @@ fn spark_usdb_row<'a>(
                 )
             });
             let shown = !wallet_balance_masked && spark_balance_loaded;
-            coincube_ui::component::tenshu::fit_row(
+            coincube_ui::component::design::fit_row(
                 Row::new()
                     .spacing(8)
                     .align_y(Alignment::Center)
@@ -3134,12 +3134,12 @@ fn spark_pair<'a>(
     Row::new()
         .spacing(8)
         .align_y(Alignment::Center)
-        .push(coincube_ui::component::tenshu::receive_action(
+        .push(coincube_ui::component::design::receive_action(
             landing_control_id(cube_id, "Spark", &format!("receive-{asset}")),
             Message::FocusAction,
             Some(receive),
         ))
-        .push(coincube_ui::component::tenshu::send_action(
+        .push(coincube_ui::component::design::send_action(
             landing_control_id(cube_id, "Spark", &format!("send-{asset}")),
             Message::FocusAction,
             Some(send),
@@ -3247,7 +3247,7 @@ fn overview_total<'a>(
 
     // `.hero`: the balance on the left and, at the far right on the same
     // baseline, the worldview's voice line.
-    let total_balance_row = coincube_ui::component::tenshu::worldview_hero(
+    let total_balance_row = coincube_ui::component::design::worldview_hero(
         Column::new()
             .spacing(6)
             .push(total_balance_label_row)
@@ -3303,7 +3303,7 @@ pub fn overview_page<'a>(
 pub fn transfer_head_action<'a>(config: &GlobalViewConfig<'_>) -> Option<Element<'a, Message>> {
     crate::app::state::default_transfer_direction(config.has_vault, config.has_spark, config.chain)
         .map(|_| {
-            coincube_ui::component::tenshu::transfer_action(
+            coincube_ui::component::design::transfer_action(
                 landing_control_id(config.cube_id, "Hub", "transfer"),
                 Message::FocusAction,
                 transfer_balance_ready(
@@ -3342,7 +3342,7 @@ pub fn wallet_transfer_action<'a>(
     wallet: WalletKind,
     entry: WalletTransferEntry,
 ) -> Element<'a, Message> {
-    let action: Element<'a, Message> = coincube_ui::component::tenshu::transfer_action(
+    let action: Element<'a, Message> = coincube_ui::component::design::transfer_action(
         landing_control_id(cube_id, wallet.label(), "transfer"),
         Message::FocusAction,
         (entry == WalletTransferEntry::Ready)
@@ -3438,7 +3438,7 @@ mod tests {
     /// The Overview's head as the page draws it: its title and its Transfer
     /// action (the Cube line needs a cache, and has no controls).
     fn overview_head(config: GlobalViewConfig<'_>) -> Element<'static, Message> {
-        let mut head = coincube_ui::component::tenshu::page_head("Overview", Message::FocusAction);
+        let mut head = coincube_ui::component::design::page_head("Overview", Message::FocusAction);
         if let Some(transfer) = transfer_head_action(&config) {
             head = head.action(transfer);
         }
@@ -3453,7 +3453,7 @@ mod tests {
         let screen = global_home_view(config)
             .1
             .expect("a transfer step renders its page");
-        let head = coincube_ui::component::tenshu::page_head("Transfer", Message::FocusAction)
+        let head = coincube_ui::component::design::page_head("Transfer", Message::FocusAction)
             .context(Space::new(), context)
             .rule(transfer_steps_row(screen.step));
         let head = if screen.can_leave {
@@ -4919,9 +4919,9 @@ mod tests {
     /// (`dashboard_headed`).
     fn overview_column(window: f32) -> f32 {
         let pane = window - crate::app::view::nav::split::sidebar_width_for_window(window);
-        coincube_ui::component::tenshu::content_frame(
+        coincube_ui::component::design::content_frame(
             pane,
-            coincube_ui::component::tenshu::PageWidth::Reading,
+            coincube_ui::component::design::PageWidth::Reading,
             crate::app::view::page_gutter(pane),
         )
         .1
@@ -4932,7 +4932,7 @@ mod tests {
     /// in v175, so Spark and the Vault share a row.
     #[test]
     fn wallet_cards_sit_side_by_side_at_1440_and_stack_at_1024() {
-        use coincube_ui::component::tenshu::{cards::two_columns, CARD_GAP};
+        use coincube_ui::component::design::{cards::two_columns, CARD_GAP};
         let fixture = ViewFixture::new();
         for (appearance, theme) in [
             ("dark", theme::Theme::dark()),
@@ -5020,7 +5020,7 @@ mod tests {
     /// amounts, in both themes.
     #[test]
     fn wallet_card_rows_fit_at_the_two_column_breakpoint() {
-        use coincube_ui::component::tenshu::{cards::two_columns, CARD_GAP, CARD_MIN_WIDTH};
+        use coincube_ui::component::design::{cards::two_columns, CARD_GAP, CARD_MIN_WIDTH};
         let fixture = ViewFixture::new();
         let width = 2.0 * CARD_MIN_WIDTH + CARD_GAP;
         assert!(two_columns(width));
@@ -5343,8 +5343,8 @@ mod tests {
     fn overview_amounts_and_section_titles_take_the_type_scale() {
         let hero = 46.0 * 1.15;
         let card = 26.0 * 1.2;
-        let section = 20.0 * coincube_ui::theme::tenshu::type_size::LINE_HEIGHT;
-        let label = 13.0 * coincube_ui::theme::tenshu::type_size::LINE_HEIGHT;
+        let section = 20.0 * coincube_ui::theme::design::type_size::LINE_HEIGHT;
+        let label = 13.0 * coincube_ui::theme::design::type_size::LINE_HEIGHT;
         let fixture = ViewFixture::new();
         for (appearance, theme) in [
             ("dark", theme::Theme::dark()),

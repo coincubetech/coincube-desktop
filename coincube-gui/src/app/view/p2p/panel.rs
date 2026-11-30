@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::{TryFrom, TryInto};
 use std::sync::Arc;
 
-use coincube_ui::component::tenshu::{page::PAGE_BOTTOM, page_head::BODY_TOP, PageWidth};
+use coincube_ui::component::design::{page::PAGE_BOTTOM, page_head::BODY_TOP, PageWidth};
 use coincube_ui::{
     component::{button, card, form, text::*},
     icon, theme,

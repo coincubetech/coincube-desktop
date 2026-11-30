@@ -5,7 +5,7 @@
 //! panels keep their state and deep links (Refresh coins, a PSBT) still land
 //! on the right tab.
 
-use coincube_ui::component::tenshu::{segment, tabs, PageHead};
+use coincube_ui::component::design::{segment, tabs, PageHead};
 use coincube_ui::icon;
 use coincube_ui::widget::{Column, Element, Text};
 use iced::widget::Space;
@@ -64,7 +64,7 @@ pub fn page_head(menu: &Menu, cache: &Cache) -> Option<PageHead<'static, Message
         with_back(
             menu,
             cache,
-            coincube_ui::component::tenshu::page_head("Tools", Message::FocusAction).context(
+            coincube_ui::component::design::page_head("Tools", Message::FocusAction).context(
                 crate::app::view::cube_coin(cache),
                 crate::app::view::cube_display_name(cache),
             ),
@@ -199,7 +199,7 @@ mod tests {
         assert!(mounted.contains("Tools"));
         assert!(mounted.contains("Everyday"));
         assert!(mounted.contains("Back to Vault"));
-        assert!(mounted.has_focus(coincube_ui::component::tenshu::page_head::BACK_ID.into()));
+        assert!(mounted.has_focus(coincube_ui::component::design::page_head::BACK_ID.into()));
         for (label, route) in nav::vault::tools(&nav::NavContext::from_cache(&cache)) {
             assert!(mounted.contains(label), "missing tab {:?}", label);
             assert!(mounted.has_focus(tab_id(&route).into()));
@@ -237,7 +237,7 @@ mod tests {
                 &recovery,
                 &cache,
                 crate::app::view::vault_page_head(&cache, "Recovery").rule(
-                    coincube_ui::component::tenshu::steps(&["Details", "Review"], 0),
+                    coincube_ui::component::design::steps(&["Details", "Review"], 0),
                 ),
                 Column::new(),
             ),

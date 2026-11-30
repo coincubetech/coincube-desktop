@@ -12,11 +12,11 @@ use crate::app::view;
 use crate::app::view::settings::page;
 #[cfg(feature = "mcp-transactions")]
 use coincube_mcp::transaction::Prepared;
-use coincube_ui::component::tenshu::{radio_list, segment, text_field, toggle};
+use coincube_ui::component::design::{radio_list, segment, text_field, toggle};
 use coincube_ui::font;
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
-use coincube_ui::theme::{self, tenshu::Tone};
+use coincube_ui::theme::{self, design::Tone};
 use coincube_ui::widget::{action::Action, Element};
 use iced::widget::{column, container, row, text, Column, Space};
 use iced::{Background, Border, Length};
@@ -68,9 +68,9 @@ fn action<'a>(
     id: impl Into<iced::advanced::widget::Id>,
     label: &'static str,
     intent: Option<view::Message>,
-    kind: theme::tenshu::button::ActionKind,
+    kind: theme::design::button::ActionKind,
 ) -> Ui<'a> {
-    use theme::tenshu::button::{action, ActionShape};
+    use theme::design::button::{action, ActionShape};
     Action::new(
         id,
         text(localized_copy(label)).size(13).font(font::MEDIUM),
@@ -466,13 +466,13 @@ fn client_controls<'a>(
                     "Copy private client configuration",
                     (!settings.pairing_poisoned && available)
                         .then(|| message(Message::CopyPair(client.id.clone()))),
-                    theme::tenshu::button::ActionKind::Secondary
+                    theme::design::button::ActionKind::Secondary
                 ),
                 action(
                     format!("tenshu.ai-access.client.{}.revoke", client.id),
                     "Revoke access",
                     Some(message(Message::RequestRevokePair(client.id.clone()))),
-                    theme::tenshu::button::ActionKind::Destructive
+                    theme::design::button::ActionKind::Destructive
                 ),
             ]
             .spacing(8),
@@ -587,7 +587,7 @@ fn proposal_card<'a>(
                     "Review proposal and select keys"
                 },
                 Some(review),
-                theme::tenshu::button::ActionKind::Primary,
+                theme::design::button::ActionKind::Primary,
             )),
     )
 }
@@ -732,7 +732,7 @@ fn transaction_card(client_id: &str, draft: Prepared) -> Ui<'static> {
             action_id,
             "Review prepared transaction",
             review_message,
-            theme::tenshu::button::ActionKind::Primary,
+            theme::design::button::ActionKind::Primary,
         ))
         .push(muted(localized_copy(
             "Check every address and amount in the review.",
@@ -1009,7 +1009,7 @@ mod mcp_transaction_presentation_tests {
                 "r25.transaction.previous",
                 "Previous control",
                 Some(message(Message::TogglePairing)),
-                theme::tenshu::button::ActionKind::Secondary,
+                theme::design::button::ActionKind::Secondary,
             ),
             transaction_card("synthetic-client", address_valid_display_draft()),
         ];
@@ -1173,13 +1173,13 @@ pub(super) fn revoke_confirmation<'a>(client_name: &str, id: &str) -> Ui<'a> {
                 "tenshu.ai-access.revoke.keep",
                 "Keep paired",
                 Some(message(Message::CancelRevokePair)),
-                theme::tenshu::button::ActionKind::Secondary,
+                theme::design::button::ActionKind::Secondary,
             ),
             action(
                 "tenshu.ai-access.revoke.confirm",
                 "Revoke access",
                 Some(message(Message::RevokePair(id.to_owned()))),
-                theme::tenshu::button::ActionKind::Destructive,
+                theme::design::button::ActionKind::Destructive,
             ),
         ].spacing(8),
     ].spacing(14))
@@ -1303,13 +1303,13 @@ fn pair_actions<'a>(label: &'static str, can_pair: bool) -> Ui<'a> {
                     PAIR_ID,
                     label,
                     can_pair.then(|| message(Message::Pair)),
-                    theme::tenshu::button::ActionKind::Primary,
+                    theme::design::button::ActionKind::Primary,
                 ),
                 action(
                     CANCEL_ID,
                     "Cancel",
                     Some(message(Message::TogglePairing)),
-                    theme::tenshu::button::ActionKind::Secondary,
+                    theme::design::button::ActionKind::Secondary,
                 ),
             ]
             .spacing(8),
@@ -1473,13 +1473,13 @@ fn legacy_and_failure<'a>(
                         "tenshu.ai-access.temporary.copy",
                         "Copy private client configuration",
                         active.then(|| message(Message::CopyConfig)),
-                        theme::tenshu::button::ActionKind::Secondary
+                        theme::design::button::ActionKind::Secondary
                     ),
                     action(
                         "tenshu.ai-access.temporary.revoke",
                         "Revoke access now",
                         Some(message(Message::Revoke)),
-                        theme::tenshu::button::ActionKind::Destructive
+                        theme::design::button::ActionKind::Destructive
                     ),
                 ]
                 .spacing(8),

@@ -12,9 +12,9 @@ use iced::{
 };
 
 use coincube_ui::{
-    component::tenshu::top_bar::{self, APP_PREFERENCES, SLIDERS},
+    component::design::top_bar::{self, APP_PREFERENCES, SLIDERS},
     font, theme,
-    theme::tenshu::{button as tenshu_button, faded, DISABLED_ALPHA, ON_ACCENT},
+    theme::design::{button as design_button, faded, DISABLED_ALPHA, ON_ACCENT},
     widget::{action::Action, Column, Container, Element, Row},
 };
 
@@ -169,11 +169,11 @@ fn dock_button(
     primary: bool,
 ) -> iced_button::Style {
     if primary {
-        tenshu_button::action(
+        design_button::action(
             theme,
             status,
-            tenshu_button::ActionKind::Primary,
-            tenshu_button::ActionShape::Compact,
+            design_button::ActionKind::Primary,
+            design_button::ActionShape::Compact,
         )
     } else {
         let mut style = bar_button(theme, status, false);
@@ -2136,7 +2136,7 @@ mod tests {
     use crate::chain::ChainId;
     use coincube_ui::theme::{
         self,
-        tenshu::{ACCENT_HOVER, DISABLED_ALPHA, ON_ACCENT},
+        design::{ACCENT_HOVER, DISABLED_ALPHA, ON_ACCENT},
     };
     use iced::{widget::button::Status, Background, Color};
 
@@ -2718,9 +2718,9 @@ mod top_bar_tests {
             let chrome = super::snapshot(&home, &projection);
             let bars = iced::widget::column![
                 super::top_bar(&home, &projection, false),
-                coincube_ui::component::tenshu::top_bar::rule(),
+                coincube_ui::component::design::top_bar::rule(),
                 super::quiet_top_bar(&chrome),
-                coincube_ui::component::tenshu::top_bar::rule(),
+                coincube_ui::component::design::top_bar::rule(),
             ];
             save(
                 &mut renderer,
