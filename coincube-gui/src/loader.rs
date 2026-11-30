@@ -1426,13 +1426,15 @@ pub fn view<'a>(step: &'a Step, quote: &'a Quote) -> Element<'a, ViewMessage> {
     view_with_retry(step, quote, true)
 }
 
-/// The turning Cube on a full-window Cube loader. 120 px is 5 px to each
-/// unit of the logo's 24-unit grid, so its resting pose and its 1-unit line
-/// (the brief's weight up to 128 px) land on whole pixels; it reads as the
-/// screen's mark without pushing the quote and status off a short window.
-pub(crate) const CUBE_LOADER_SIZE: f32 = 120.0;
+/// The turning Cube on a full-window Cube loader. 192 px (Robert, 2026-11-30:
+/// bigger, to match the loader design) is 8 px to each unit of the logo's
+/// 24-unit grid, so its resting pose and the brief's 0.75-unit line above
+/// 128 px (6 px) land on whole pixels; it leads the screen while the quote
+/// and status still fit a 640 px stage.
+pub(crate) const CUBE_LOADER_SIZE: f32 = 192.0;
 /// The Cube loader's Cube where the room is short (a small opening face or a
-/// window under about 640 px of stage): 4 px to each grid unit.
+/// window under about 640 px of stage): 4 px to each grid unit, kept small so
+/// a stalled stage's action stays in view.
 pub(crate) const CUBE_LOADER_COMPACT_SIZE: f32 = 96.0;
 /// The space between the Cube, the quote and the status on every Cube loader.
 pub(crate) const CUBE_LOADER_GAP: f32 = 32.0;
