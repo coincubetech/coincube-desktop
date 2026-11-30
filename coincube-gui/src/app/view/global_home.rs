@@ -5118,26 +5118,39 @@ mod tests {
                     left,
                     left + column
                 );
-                // No text in the card overlaps the two actions' row band
-                // horizontally unless it sits beside them, left of Receive.
-                let band = send.y..send.y + send.height;
-                for (value, bounds) in &shown.text {
-                    let in_card = bounds.x >= left && bounds.x < left + column;
-                    let in_band = band.contains(&(bounds.y + bounds.height / 2.0));
-                    let in_action =
-                        receive.contains(bounds.center()) || send.contains(bounds.center());
-                    if in_card && in_band && !in_action {
-                        assert!(
-                            bounds.x + bounds.width <= receive.x + 0.5,
-                            "{} ({}): {:?} {:?} runs under Receive {:?}",
-                            wallet,
-                            appearance,
-                            value,
-                            bounds,
-                            receive
-                        );
-                    }
-                }
+                assert_breakpoint_actions_clear_amounts(
+                    &shown, send, receive, left, column, wallet, appearance,
+                );
+            }
+        }
+    }
+
+    fn assert_breakpoint_actions_clear_amounts(
+        shown: &capture::Inspection,
+        send: iced::Rectangle,
+        receive: iced::Rectangle,
+        left: f32,
+        column: f32,
+        wallet: &str,
+        appearance: &str,
+    ) {
+        // No text in the card overlaps the two actions' row band
+        // horizontally unless it sits beside them, left of Receive.
+        let band = send.y..send.y + send.height;
+        for (value, bounds) in &shown.text {
+            let in_card = bounds.x >= left && bounds.x < left + column;
+            let in_band = band.contains(&(bounds.y + bounds.height / 2.0));
+            let in_action = receive.contains(bounds.center()) || send.contains(bounds.center());
+            if in_card && in_band && !in_action {
+                assert!(
+                    bounds.x + bounds.width <= receive.x + 0.5,
+                    "{} ({}): {:?} {:?} runs under Receive {:?}",
+                    wallet,
+                    appearance,
+                    value,
+                    bounds,
+                    receive
+                );
             }
         }
     }

@@ -156,20 +156,25 @@ fn layout_hero<'a, M: 'a>(
         HeroLayout::Stacked => {
             let balance = lay(0, &free);
             let stacked = lay(3, &free);
-            let balance_height = balance.size().height;
-            let (stacked, height) = if stacked.size().width > 0.0 {
-                let height = stacked.size().height;
-                (
-                    stacked.move_to((0.0, balance_height + STACK_GAP)),
-                    balance_height + STACK_GAP + height,
-                )
-            } else {
-                (hidden(), balance_height)
-            };
-            (vec![balance, hidden(), hidden(), stacked], height)
+            stacked_hero_nodes(balance, stacked)
         }
     };
     layout::Node::with_children(Size::new(width, height), nodes)
+}
+
+fn stacked_hero_nodes(balance: layout::Node, stacked: layout::Node) -> (Vec<layout::Node>, f32) {
+    let hidden = || layout::Node::new(Size::ZERO);
+    let balance_height = balance.size().height;
+    let (stacked, height) = if stacked.size().width > 0.0 {
+        let height = stacked.size().height;
+        (
+            stacked.move_to((0.0, balance_height + STACK_GAP)),
+            balance_height + STACK_GAP + height,
+        )
+    } else {
+        (hidden(), balance_height)
+    };
+    (vec![balance, hidden(), hidden(), stacked], height)
 }
 
 /// The colour of the 28px rule over the voice line: muted ink in every
