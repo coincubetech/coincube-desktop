@@ -4,7 +4,7 @@
 
 use coincube_ui::locale::Text as CopyText;
 use coincube_ui::{
-    component::tenshu::{self, ActionKind, Tone},
+    component::design::{self, ActionKind, Tone},
     theme,
     widget::{CheckBox, Container, Element, TextInput},
 };
@@ -31,8 +31,8 @@ fn flow<'a, M: 'a>(title: &'a str, detail: &'a str) -> Column<'a, M, theme::Them
         .push(
             Column::new()
                 .spacing(6)
-                .push(tenshu::heading(title))
-                .push(tenshu::body(detail).style(theme::tenshu::text::muted)),
+                .push(design::heading(title))
+                .push(design::body(detail).style(theme::design::text::muted)),
         )
 }
 
@@ -68,8 +68,8 @@ fn actions<'a, M: Clone + 'a>(
 fn error_note<'a, M: 'a>(message: &'a str) -> Element<'a, M> {
     page::note(
         Tone::Bad,
-        tenshu::body(coincube_ui::locale::notice(message.to_owned()))
-            .style(|t| theme::tenshu::text::tone(t, Tone::Bad)),
+        design::body(coincube_ui::locale::notice(message.to_owned()))
+            .style(|t| theme::design::text::tone(t, Tone::Bad)),
         None,
     )
 }
@@ -83,7 +83,7 @@ pub fn pin_entry_view<'a>(pin: &'a PinInput, error: Option<&'a str>) -> Element<
     .push(
         Column::new()
             .spacing(8)
-            .push(tenshu::label(CopyText::CubePin.get()))
+            .push(design::label(CopyText::CubePin.get()))
             .push(
                 pin.face_view()
                     .map(|m| wrap(BackupWalletMessage::PinInput(m))),
@@ -114,8 +114,8 @@ pub fn intro_view<M: Clone + 'static>(
         CopyText::YouLlSee12WordsWriteThemOnPaper.get(),
     )
     .push(
-        tenshu::label(CopyText::AnyoneWhoSeesTheseWordsCanTakeYourBitcoin.get())
-            .style(|t| theme::tenshu::text::tone(t, Tone::Warn)),
+        design::label(CopyText::AnyoneWhoSeesTheseWordsCanTakeYourBitcoin.get())
+            .style(|t| theme::design::text::tone(t, Tone::Warn)),
     )
     .push(note)
     .push(
@@ -169,8 +169,8 @@ pub fn recovery_phrase_view<'a, M: Clone + 'a>(
                     Row::new()
                         .spacing(8)
                         .align_y(Alignment::Center)
-                        .push(Container::new(tenshu::caption(format!("{}", index + 1))).width(22))
-                        .push(tenshu::label(word)),
+                        .push(Container::new(design::caption(format!("{}", index + 1))).width(22))
+                        .push(design::label(word)),
                 )
                 .width(Length::FillPortion(1))
                 .padding([14, 0]),
@@ -182,7 +182,7 @@ pub fn recovery_phrase_view<'a, M: Clone + 'a>(
         CopyText::WriteDownYourSeedPhrase.get(),
         CopyText::WriteEachWordNextToItsNumberThenCheck.get(),
     )
-    .push(tenshu::label(network_note(chain)).style(|t| theme::tenshu::text::tone(t, Tone::Warn)))
+    .push(design::label(network_note(chain)).style(|t| theme::design::text::tone(t, Tone::Warn)))
     .push(grid)
     .push(actions(
         CopyText::Back.get(),
@@ -211,7 +211,7 @@ pub fn verification_view<'a, M: Clone + 'a>(
         fields = fields.push(
             Column::new()
                 .spacing(6)
-                .push(tenshu::label(CopyText::RecoveryWordNumber.get().replacen(
+                .push(design::label(CopyText::RecoveryWordNumber.get().replacen(
                     "{number}",
                     &word_idx.to_string(),
                     1,
@@ -227,7 +227,7 @@ pub fn verification_view<'a, M: Clone + 'a>(
                         .size(14)
                         .padding([10, 12])
                         .width(Length::Fill)
-                        .style(|t, status| theme::tenshu::control::field(t, status, 8.0, false)),
+                        .style(|t, status| theme::design::control::field(t, status, 8.0, false)),
                 ),
         );
     }

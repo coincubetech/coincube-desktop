@@ -1,4 +1,4 @@
-//! Container styles for Tenshu surfaces.
+//! Container styles for design-system surfaces.
 
 use iced::widget::container::Style;
 use iced::{Background, Border, Shadow, Vector};

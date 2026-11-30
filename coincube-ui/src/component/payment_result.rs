@@ -14,14 +14,14 @@ use iced::advanced::layout;
 use iced::keyboard::{self, key};
 use iced::{Alignment, Length, Size};
 
+use super::design::arranged::arranged;
+use super::design::scope::KeyScope;
 use super::quote_display::{self as qd, Quote};
-use super::tenshu::arranged::arranged;
-use super::tenshu::scope::KeyScope;
 use super::{button, separation};
 use crate::font;
 use crate::icon;
 use crate::locale::{copy as localized_copy, Text as CopyText};
-use crate::theme::tenshu::{text as tone_text, Tone};
+use crate::theme::design::{text as tone_text, Tone};
 use crate::widget::{Column, Container, Element, Row, Text};
 
 /// The quote column's width in the two-column layout.
@@ -237,19 +237,19 @@ fn status_icon<'a>(outcome: Outcome) -> Text<'a> {
 
 fn receipt_row<'a, M: Clone + 'a>(row: ReceiptRow<'a, M>) -> Element<'a, M> {
     let value: Text<'a> = if row.mono {
-        super::tenshu::mono(row.value)
+        super::design::mono(row.value)
     } else {
-        super::tenshu::body(row.value)
+        super::design::body(row.value)
     };
     let mut value_col = Column::new().spacing(2).width(Length::Fill).push(value);
     if let Some(note) = row.note {
-        value_col = value_col.push(super::tenshu::caption(note));
+        value_col = value_col.push(super::design::caption(note));
     }
     let mut line = Row::new()
         .spacing(16)
         .align_y(Alignment::Center)
         .push(
-            Container::new(super::tenshu::body(row.label.clone()).style(tone_text::muted))
+            Container::new(super::design::body(row.label.clone()).style(tone_text::muted))
                 .width(Length::Fixed(LABEL_WIDTH)),
         )
         .push(value_col);
@@ -259,7 +259,7 @@ fn receipt_row<'a, M: Clone + 'a>(row: ReceiptRow<'a, M>) -> Element<'a, M> {
         let tip = row.copy_tip.unwrap_or_else(|| {
             Cow::Owned(crate::localized_format!("Copy {}", "Copiar {}", row.label))
         });
-        line = line.push(super::tenshu::copy_icon(tip, copy));
+        line = line.push(super::design::copy_icon(tip, copy));
     }
     Container::new(line)
         .padding([11, 0])
@@ -323,7 +323,7 @@ fn receipt<'a, M: Clone + 'a>(
         .push(Container::new(figure).padding(iced::Padding::ZERO.top(14)));
     if let Some(detail) = detail {
         col = col
-            .push(Container::new(super::tenshu::body(detail)).padding(iced::Padding::ZERO.top(12)));
+            .push(Container::new(super::design::body(detail)).padding(iced::Padding::ZERO.top(12)));
     }
 
     if !rows.is_empty() {
@@ -349,7 +349,7 @@ fn receipt<'a, M: Clone + 'a>(
                 .on_press(activity),
         );
     }
-    actions = actions.push(super::tenshu::caption(localized_copy(
+    actions = actions.push(super::design::caption(localized_copy(
         "Enter or Esc closes this",
     )));
     col.push(Container::new(actions).padding(iced::Padding::ZERO.top(28)))
@@ -358,13 +358,13 @@ fn receipt<'a, M: Clone + 'a>(
 
 fn frame<'a, M: 'a>(quote: &'a Quote, voice: Option<&'a str>) -> Element<'a, M> {
     let mut col = Column::new().width(Length::Fill).push(
-        super::tenshu::body(quote.localized_text())
+        super::design::body(quote.localized_text())
             .size(15)
             .width(Length::Fill),
     );
     if let Some(attribution) = qd::format_attribution(quote) {
         col = col.push(
-            Container::new(super::tenshu::caption(attribution).size(13))
+            Container::new(super::design::caption(attribution).size(13))
                 .padding(iced::Padding::ZERO.top(8)),
         );
     }
@@ -375,7 +375,7 @@ fn frame<'a, M: 'a>(quote: &'a Quote, voice: Option<&'a str>) -> Element<'a, M> 
                 .spacing(14)
                 .push(separation())
                 .push(
-                    super::tenshu::body(voice)
+                    super::design::body(voice)
                         .font(font::ITALIC)
                         .style(tone_text::muted),
                 ),

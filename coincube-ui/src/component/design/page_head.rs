@@ -1,4 +1,4 @@
-//! Tenshu page head (`.phead`): the pinned top of every Cube page.
+//! Page head (`.phead`): the pinned top of every Cube page.
 //!
 //! The head sits above the page's scrollable, on the same centred column as
 //! [`page`](super::page): the title and the Cube line on the left, the page's
@@ -22,8 +22,8 @@ use super::arranged::arranged;
 use super::page::{page, PageWidth};
 use crate::font;
 use crate::icon;
-use crate::theme::tenshu::button::{self as button_style, ActionKind, ActionShape};
-use crate::theme::tenshu::{radius, size, text as text_style, type_size};
+use crate::theme::design::button::{self as button_style, ActionKind, ActionShape};
+use crate::theme::design::{radius, size, text as text_style, type_size};
 use crate::theme::Theme;
 use crate::widget::action::Action;
 use crate::widget::{Column, ColumnExt, Container, Element, Renderer, Row};
@@ -332,7 +332,7 @@ impl<'a, M: 'a> From<HeadRow<'a, M>> for Element<'a, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::component::tenshu::{ActionButton, PAGE_MAX};
+    use crate::component::design::{ActionButton, PAGE_MAX};
     use iced::advanced::renderer::Headless;
     use iced::advanced::widget::operation::Focusable;
     use iced::advanced::widget::Operation;
@@ -570,7 +570,7 @@ mod tests {
     #[test]
     fn a_rule_row_sits_on_the_rule() {
         let (probe, size) = probe(
-            page_head::<Msg>("Send", Msg::Focus).rule(crate::component::tenshu::text::body(
+            page_head::<Msg>("Send", Msg::Focus).rule(crate::component::design::text::body(
                 "Details · Review · Sent",
             )),
             1024.0,
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn steps_sit_on_the_rule_in_order_and_take_no_focus() {
         let (probe, size) = probe(
-            page_head::<Msg>("Send", Msg::Focus).rule(crate::component::tenshu::steps(
+            page_head::<Msg>("Send", Msg::Focus).rule(crate::component::design::steps(
                 &["Details", "Review", "Sign", "Sent"],
                 1,
             )),
@@ -632,7 +632,7 @@ mod tests {
             for head in [
                 page_head::<Msg>("Settings", Msg::Focus),
                 page_head::<Msg>("Send", Msg::Focus)
-                    .rule(crate::component::tenshu::steps(&["Details", "Sent"], 0)),
+                    .rule(crate::component::design::steps(&["Details", "Sent"], 0)),
             ] {
                 let mut renderer = renderer();
                 let mut element = head.view(gutter);

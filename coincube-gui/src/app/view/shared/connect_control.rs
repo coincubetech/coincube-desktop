@@ -6,7 +6,7 @@
 //! control opens the Connect sheet.
 
 use coincube_ui::{
-    component::tenshu::top_bar as bar,
+    component::design::top_bar as bar,
     font, theme,
     widget::{action::Action, Element},
 };

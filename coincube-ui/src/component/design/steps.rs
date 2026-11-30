@@ -10,7 +10,7 @@
 use iced::{Alignment, Background, Border, Length};
 
 use crate::font;
-use crate::theme::tenshu::{text as style, type_size, ON_ACCENT};
+use crate::theme::design::{text as style, type_size, ON_ACCENT};
 use crate::theme::Theme;
 use crate::widget::{Column, Container, Element, Row};
 

@@ -43,7 +43,7 @@ fn tab_context_menu<'a>(index: usize, can_split: bool) -> Element<'a, ViewMessag
             .push(can_split.then(|| row("Split", ViewMessage::SplitTab(index)))),
     )
     .padding(4)
-    .style(theme::tenshu::surface::panel)
+    .style(theme::design::surface::panel)
     .into()
 }
 
@@ -915,7 +915,7 @@ mod tab_menu_tests {
     fn the_tab_menu_is_a_panel_of_quiet_rows() {
         for t in [theme::Theme::dark(), theme::Theme::light()] {
             let shell = t.colors.shell;
-            let panel = theme::tenshu::surface::panel(&t);
+            let panel = theme::design::surface::panel(&t);
             assert_eq!(panel.background, Some(Background::Color(shell.panel)));
             assert!(panel.shadow.blur_radius > 0.0);
             assert_eq!(panel.border.width, 0.0);

@@ -1,7 +1,7 @@
-//! Behaviour tests and captures for the Tenshu form controls: toggles,
+//! Behaviour tests and captures for the design-system form controls: toggles,
 //! segmented choices, text and search fields, and setting rows.
 //!
-//! Set `TENSHU_GALLERY_DIR` to write `tenshu-controls-*` (a Settings and Send
+//! Set `DESIGN_GALLERY_DIR` to write `tenshu-controls-*` (a Settings and Send
 //! composition at both window sizes) and `tenshu-control-states-*` (a state
 //! matrix per theme). All data is synthetic.
 
@@ -18,9 +18,9 @@ use super::{
     blit, near, sample, save, shell, themes, CellState, Mounted, Msg, HEADER_HEIGHT, LABEL_WIDTH,
     STATES, WINDOWS,
 };
-use crate::component::tenshu::*;
+use crate::component::design::*;
 use crate::icon;
-use crate::theme::tenshu::{self as tokens, control as control_style, size, space};
+use crate::theme::design::{self as tokens, control as control_style, size, space};
 use crate::theme::Theme;
 use crate::widget::{Column, Container, Element, Row};
 

@@ -10,7 +10,7 @@ use coincube_ui::{
     component::{button, text},
     icon::*,
     theme,
-    theme::tenshu::surface,
+    theme::design::surface,
     widget::*,
 };
 
@@ -278,7 +278,7 @@ impl BuySellPanel {
                     .into()
             } else if index == current {
                 text::p2_bold(format!("{}  {label}", index + 1))
-                    .style(theme::tenshu::text::accent)
+                    .style(theme::design::text::accent)
                     .into()
             } else {
                 text::p2_regular(format!("{}  {label}", index + 1))
@@ -343,7 +343,7 @@ impl BuySellPanel {
             submit_button,
             iced::widget::button(
                 text::p2_regular(localized_copy("Don't have an account? Sign up"))
-                    .style(theme::tenshu::text::accent),
+                    .style(theme::design::text::accent),
             )
             .style(theme::button::link)
             .on_press(BuySellMessage::CreateNewAccount)

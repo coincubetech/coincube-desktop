@@ -117,7 +117,7 @@ pub fn sidebar_tertiary(theme: &Theme) -> Style {
     }
 }
 
-/// Surface tokens for the new single-sidebar Tenshu shell.
+/// Surface tokens for the new single-sidebar shell.
 pub fn shell_rail(theme: &Theme) -> Style {
     Style {
         background: Some(Background::Color(theme.colors.shell.rail)),

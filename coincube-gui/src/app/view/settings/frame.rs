@@ -2,7 +2,7 @@
 //! the scope switch among the head's actions and the section tabs on its
 //! rule.
 
-use coincube_ui::component::tenshu::{segment, segmented, tabs, PageHead, SegmentSize};
+use coincube_ui::component::design::{segment, segmented, tabs, PageHead, SegmentSize};
 use coincube_ui::icon;
 use coincube_ui::locale::copy as localized_copy;
 
@@ -289,7 +289,7 @@ fn head_line(scope: RouteScope, cache: &Cache) -> String {
 pub fn page_head(menu: &Menu, cache: &Cache) -> Option<PageHead<'static, Message>> {
     let scope = route_scope(menu)?;
     let mut head =
-        coincube_ui::component::tenshu::page_head(localized_copy("Settings"), Message::FocusAction)
+        coincube_ui::component::design::page_head(localized_copy("Settings"), Message::FocusAction)
             .context(crate::app::view::cube_coin(cache), head_line(scope, cache));
 
     // A switch with one scope isn't a choice, so a Cube with neither a Vault

@@ -17,8 +17,8 @@ use iced::{alignment, Alignment, Length};
 
 use super::field::FieldSize;
 use crate::font;
-use crate::theme::tenshu::button::{self as button_style, ActionKind, ActionShape};
-use crate::theme::tenshu::{control as style, radius, size, text as text_style, type_size, Tone};
+use crate::theme::design::button::{self as button_style, ActionKind, ActionShape};
+use crate::theme::design::{control as style, radius, size, text as text_style, type_size, Tone};
 use crate::widget::action::Action;
 use crate::widget::{Column, Container, Element, Row};
 

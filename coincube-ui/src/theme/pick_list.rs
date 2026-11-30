@@ -24,7 +24,7 @@ pub fn primary(theme: &Theme, _status: Status) -> Style {
         background: theme.colors.buttons.secondary.active.background.into(),
         border: if let Some(color) = theme.colors.buttons.secondary.active.border {
             Border {
-                radius: super::tenshu::radius::CONTROL.into(),
+                radius: super::design::radius::CONTROL.into(),
                 width: 1.0,
                 color,
             }

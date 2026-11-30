@@ -18,13 +18,13 @@
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
     component::{
-        tenshu,
-        tenshu::{text_field, ActionKind, Tone},
+        design,
+        design::{text_field, ActionKind, Tone},
     },
     font, icon,
     theme::{
         self,
-        tenshu::button::{self, ActionShape},
+        design::button::{self, ActionShape},
     },
     widget::{action::Action, Column, Container, Element, Row},
 };
@@ -108,7 +108,7 @@ fn release_callout<'a>(address: &str) -> Element<'a, ConnectCubeMessage> {
                 Container::new(
                     icon::warning_icon()
                         .size(16)
-                        .style(|t: &theme::Theme| theme::tenshu::text::tone(t, Tone::Warn)),
+                        .style(|t: &theme::Theme| theme::design::text::tone(t, Tone::Warn)),
                 )
                 .padding(iced::Padding::default().top(2)),
             )
@@ -117,7 +117,7 @@ fn release_callout<'a>(address: &str) -> Element<'a, ConnectCubeMessage> {
                     .font(font::REGULAR)
                     .size(14)
                     .line_height(iced::widget::text::LineHeight::Relative(1.45))
-                    .style(theme::tenshu::text::ink),
+                    .style(theme::design::text::ink),
             ),
     )
     .padding([14, 16])
@@ -214,7 +214,7 @@ pub fn settings_view<'a>(state: &'a ConnectCubePanel) -> Element<'a, ConnectCube
                 .spacing(2)
                 .width(Length::Fill)
                 .push(
-                    tenshu::title(address.clone())
+                    design::title(address.clone())
                         .line_height(iced::widget::text::LineHeight::Relative(1.3))
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 )
@@ -269,7 +269,7 @@ pub fn settings_view<'a>(state: &'a ConnectCubePanel) -> Element<'a, ConnectCube
             Tone::Bad,
             Column::new()
                 .spacing(4)
-                .push(tenshu::label(localized_copy(
+                .push(design::label(localized_copy(
                     "This address needs re-registration",
                 )))
                 .push(page::muted(err)),
@@ -483,7 +483,7 @@ mod tests {
     /// primary, not an empty line box, in both themes.
     #[test]
     fn a_disabled_save_is_the_faded_primary() {
-        use coincube_ui::theme::tenshu::{faded, over, DISABLED_ALPHA};
+        use coincube_ui::theme::design::{faded, over, DISABLED_ALPHA};
         for theme in [theme::Theme::dark(), theme::Theme::light()] {
             let shell = theme.colors.shell;
             let save: Element<'_, ConnectCubeMessage> = Container::new(action(

@@ -4,11 +4,11 @@
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
     color,
-    component::tenshu::text as tenshu_text,
+    component::design::text as design_text,
     component::{button, text},
     icon::*,
     theme,
-    theme::tenshu::{button::ActionKind, Tone},
+    theme::design::{button::ActionKind, Tone},
     widget::*,
 };
 use iced::{widget::container, Alignment, Length};
@@ -144,10 +144,10 @@ pub(super) fn sign_in_ux<'a>(
             col = col.push(
                 container(
                     Column::new()
-                        .push(tenshu_text::body(localized_copy(
+                        .push(design_text::body(localized_copy(
                             "Without one of them you can't finish signing in to Connect. Your Cubes on this computer aren't affected: they open with their own PIN or passkey.",
                         )).size(13))
-                        .push(tenshu_text::body(format!(
+                        .push(design_text::body(format!(
                             "If you're signed in to Connect on another device, turn the authenticator app off there under Devices & security. Otherwise, contact COINCUBE support at {SUPPORT_URL} from {email}."
                         )).size(13))
                         .spacing(8),
@@ -267,7 +267,7 @@ fn setting_row<'a>(
     let mut row = Row::new()
         .push(
             Column::new()
-                .push(tenshu_text::label(title))
+                .push(design_text::label(title))
                 .push(lead(detail))
                 .spacing(2)
                 .width(Length::Fill),
@@ -305,7 +305,7 @@ fn code_field<'a>(
     let valid = second_factor_code_complete(&tf.code.0, backup);
     let mut col = Column::new()
         .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
-        .push(tenshu_text::label(label))
+        .push(design_text::label(label))
         .push(
             TextInput::new(if backup { "xxxx-xxxx-xxxx" } else { "000000" }, &tf.code.0)
                 .id(TWO_FACTOR_SETTINGS_INPUT_ID)
@@ -499,11 +499,11 @@ fn authenticator_setup_panel<'a>(
                 "It adds COINCUBE ({email}). Any app that shows 6-digit codes works: 1Password, Google Authenticator, Authy and others."
             )))
             .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
-            .push(tenshu_text::label(localized_copy("Can't scan? Enter this setup key instead")))
+            .push(design_text::label(localized_copy("Can't scan? Enter this setup key instead")))
             .push(
                 Row::new()
                     .push(
-                        tenshu_text::body(setup.grouped_secret())
+                        design_text::body(setup.grouped_secret())
                             .font(coincube_ui::font::MONO_REGULAR),
                     )
                     .push(
@@ -552,7 +552,7 @@ fn issued_backup_codes_panel<'a>(
         let mut row = Row::new().spacing(24);
         for code in pair {
             row = row.push(
-                tenshu_text::body(code.as_str())
+                design_text::body(code.as_str())
                     .font(coincube_ui::font::MONO_REGULAR)
                     .width(Length::Fixed(150.0)),
             );

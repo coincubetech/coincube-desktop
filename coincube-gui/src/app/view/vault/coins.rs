@@ -11,11 +11,12 @@ use coincube_ui::component::amount::BitcoinDisplayUnit;
 use coincube_ui::{
     component::{
         amount::*,
-        badge, button, form,
-        tenshu::{
+        badge, button,
+        design::{
             action::ActionButton,
             field::{text_field, FieldSize},
         },
+        form,
         text::*,
     },
     icon::{self, coins_icon},
@@ -133,7 +134,7 @@ fn coin_label_popover<'a>(
     has_label: bool,
     saving: bool,
 ) -> Element<'a, Message> {
-    use theme::tenshu::button::ActionKind;
+    use theme::design::button::ActionKind;
     let items = vec![outpoint.to_owned()];
     let confirm = Message::Label(items.clone(), crate::app::view::LabelMessage::Confirm);
     let cancel = Message::Label(items.clone(), crate::app::view::LabelMessage::Cancel);
@@ -931,7 +932,7 @@ pub fn expire_message_units(sequence: u32) -> Vec<String> {
 /// over the coin table, whose card shares the panel fill, so a shadow alone
 /// would not set it apart (R4).
 fn label_popover_style(theme: &theme::Theme) -> iced::widget::container::Style {
-    let mut style = theme::tenshu::surface::panel(theme);
+    let mut style = theme::design::surface::panel(theme);
     style.border.width = 1.0;
     style.border.color = theme.colors.shell.line;
     style

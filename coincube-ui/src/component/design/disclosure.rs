@@ -16,8 +16,8 @@ use iced::{Alignment, Length};
 
 use crate::font;
 use crate::icon;
-use crate::theme::tenshu::control as style;
-use crate::theme::tenshu::{radius, size, space, text as text_style, type_size, Tone};
+use crate::theme::design::control as style;
+use crate::theme::design::{radius, size, space, text as text_style, type_size, Tone};
 use crate::widget::action::Action;
 use crate::widget::{Column, Container, Element, Row};
 

@@ -1447,7 +1447,7 @@ pub(crate) fn cube_loader<'a, M: 'a>(
     status: impl Into<Element<'a, M>>,
 ) -> Column<'a, M> {
     cube_group(
-        coincube_ui::component::tenshu::turning_cube::loading_cube(CUBE_LOADER_SIZE),
+        coincube_ui::component::design::turning_cube::loading_cube(CUBE_LOADER_SIZE),
         quote,
         status,
     )
@@ -1460,7 +1460,7 @@ pub(crate) fn still_cube_loader<'a, M: 'a>(
     status: impl Into<Element<'a, M>>,
 ) -> Column<'a, M> {
     cube_group(
-        coincube_ui::component::tenshu::turning_cube::turning_cube(CUBE_LOADER_SIZE, true),
+        coincube_ui::component::design::turning_cube::turning_cube(CUBE_LOADER_SIZE, true),
         quote,
         status,
     )

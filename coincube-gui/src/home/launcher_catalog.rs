@@ -1343,10 +1343,10 @@ pub(super) fn connect_off_note(tier: &str) -> &'static str {
 
 /// The small muted chip a Connect-off Cube carries in the lists.
 pub(super) fn connect_off_tag<'a, M: 'a>() -> Element<'a, M> {
-    coincube_ui::component::tenshu::status_chip(
+    coincube_ui::component::design::status_chip(
         None,
         localized_copy(CONNECT_OFF_TAG),
-        coincube_ui::theme::tenshu::Tone::Muted,
+        coincube_ui::theme::design::Tone::Muted,
     )
     .into()
 }
@@ -1915,8 +1915,8 @@ fn muted(theme: &theme::Theme) -> iced::widget::text::Style {
 fn backup_caption(cube: &CubeSettings) -> (Tone, &'static str) {
     let (text, tone) = super::launcher_presenter::backup(cube);
     let tone = match tone {
-        coincube_ui::theme::tenshu::Tone::Good => Tone::Good,
-        coincube_ui::theme::tenshu::Tone::Warn => Tone::Warn,
+        coincube_ui::theme::design::Tone::Good => Tone::Good,
+        coincube_ui::theme::design::Tone::Warn => Tone::Warn,
         _ => Tone::Muted,
     };
     (tone, text)
@@ -2349,7 +2349,7 @@ fn launcher_screen(
         .width(Length::Fill)
         .height(Length::Fill)
         .push(super::launcher_chrome::top_bar(home, &projection, quiet))
-        .push(coincube_ui::component::tenshu::top_bar::rule())
+        .push(coincube_ui::component::design::top_bar::rule())
         .push(body);
     let screen = if with_dock {
         screen.push(rule::horizontal(1)).push(dock)

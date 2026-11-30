@@ -7,7 +7,7 @@ use iced::advanced::text::Shaping;
 use iced::{alignment, Alignment, Length};
 
 use crate::font;
-use crate::theme::tenshu::{chip as chip_style, size, text as text_style, type_size, Tone};
+use crate::theme::design::{chip as chip_style, size, text as text_style, type_size, Tone};
 use crate::theme::Theme;
 use crate::widget::{Container, Element, Row, Text};
 

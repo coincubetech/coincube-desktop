@@ -1,4 +1,4 @@
-//! Text colours for Tenshu typography.
+//! Text colours for the design-system typography.
 
 use iced::widget::text::Style;
 
