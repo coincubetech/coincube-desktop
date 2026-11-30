@@ -135,3 +135,55 @@ async fn tools_use_the_coincube_prefix_and_old_names_are_unknown() {
     }
     assert_eq!(reader.0.load(Ordering::SeqCst), 0);
 }
+
+/// Server instructions are the clients' cross-tool guidance. They must reach
+/// clients, carry the safety rules and name only tools this build advertises.
+#[test]
+fn server_instructions_carry_safe_use_guidance_without_session_data() {
+    use rmcp::ServerHandler;
+    let adapter = Adapter {
+        socket: "/tmp/coincube-instructions-test.sock".into(),
+        credential: "c".repeat(64),
+        pairing: None,
+    };
+    let instructions = adapter.get_info().instructions.unwrap();
+    assert_eq!(instructions, adapter::INSTRUCTIONS);
+
+    for required in [
+        "For wallet reads and transaction preparation, call coincube_list_wallets first",
+        "opaque wallet_id",
+        "Never invent an ID",
+        "Wallet-setup clients cannot list wallets",
+        "current only when sync_state is \"synced\"",
+        "\"syncing\" and \"sync_failing\"",
+        "wallet_unavailable error means the data could not be read, not that the wallet is empty",
+        "Amounts are integer satoshis",
+        "History omits amounts, times, addresses and chain transaction IDs",
+        "No tool signs, broadcasts, saves a spend, approves wallet creation or creates a wallet",
+        "can reserve a change address",
+        "reuse the same request_id",
+        "The user must review and complete every draft in COINCUBE Desktop",
+        "exact network of the paired Cube",
+        "bitcoin and bitcoin-blake2b are different chains, as are their testnet4 variants",
+        "an address or key prefix does not identify the chain",
+        "never guess",
+        "Never ask the user for seeds, private keys, PINs or passwords",
+    ] {
+        assert!(instructions.contains(required), "missing: {required}");
+    }
+
+    let advertised: Vec<_> = adapter::tools()
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    let mentioned: Vec<_> = instructions
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| word.starts_with("coincube_"))
+        .collect();
+    assert!(!mentioned.is_empty());
+    for name in mentioned {
+        assert!(advertised.iter().any(|tool| tool == name), "{name}");
+    }
+    // Hosts surface instructions verbatim; keep them short enough to read.
+    assert!(instructions.len() <= 1500, "{}", instructions.len());
+}
