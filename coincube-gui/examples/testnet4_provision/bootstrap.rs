@@ -346,6 +346,7 @@ mod tests {
                 refresh_token: "synthetic-not-a-credential".into(),
                 user: User {
                     id: 42,
+                    display_name: None,
                     email: self.email.clone(),
                     email_verified: Some(true),
                 },
@@ -354,6 +355,7 @@ mod tests {
         async fn user(&self, _: &str) -> Result<User> {
             Ok(User {
                 id: 42,
+                display_name: None,
                 email: self
                     .live_email
                     .clone()
