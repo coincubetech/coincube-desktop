@@ -16,7 +16,7 @@ use coincube_core::{descriptors::PathSpendInfo, miniscript::bitcoin::Address};
 use coincube_ui::component::amount::{BitcoinDisplayUnit, DisplayAmount};
 use coincube_ui::{
     component::{
-        amount::amount_with_size_and_unit,
+        amount::amount_with_size_and_unit_labelled,
         design::{disclosure::disclosure, text as tt},
     },
     icon,
@@ -75,6 +75,9 @@ pub fn is_open(status: &SpendStatus) -> bool {
 pub fn psbts_view<'a>(
     spend_txs: &'a [SpendTx],
     bitcoin_unit: BitcoinDisplayUnit,
+    // The unit word: `bitcoin_unit.label_for(chain.ticker())`, so "BTCB2"
+    // in place of "BTC" on a Bitcoin Blake2b Cube.
+    unit_text: &'static str,
     mask_amounts: bool,
     list: ListView<'a>,
 ) -> Element<'a, Message> {
@@ -107,7 +110,7 @@ pub fn psbts_view<'a>(
             Column::new()
                 .spacing(8)
                 .push(group_title(localized_copy("In progress"), open.len()))
-                .push(rows(&open, bitcoin_unit, mask_amounts)),
+                .push(rows(&open, bitcoin_unit, unit_text, mask_amounts)),
         );
     }
     if !closed.is_empty() {
@@ -120,7 +123,7 @@ pub fn psbts_view<'a>(
             )
             .caption(closed.len().to_string())
             .on_toggle(|_| Message::Psbts(PsbtsMessage::ToggleClosed))
-            .content(rows(&closed, bitcoin_unit, mask_amounts)),
+            .content(rows(&closed, bitcoin_unit, unit_text, mask_amounts)),
         );
     }
     page.into()
@@ -393,13 +396,14 @@ fn group_title<'a>(title: &'static str, count: usize) -> Element<'a, Message> {
 fn rows<'a>(
     txs: &[(usize, &'a SpendTx)],
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
 ) -> Element<'a, Message> {
     txs.iter()
         .enumerate()
         .fold(Column::new(), |col, (n, (i, tx))| {
             let col = if n == 0 { col } else { col.push(rule()) };
-            col.push(spend_tx_row(*i, tx, bitcoin_unit, mask_amounts))
+            col.push(spend_tx_row(*i, tx, bitcoin_unit, unit_text, mask_amounts))
         })
         .into()
 }
@@ -597,12 +601,13 @@ pub fn sized_signature_pips<'a>(
         .into()
 }
 
-fn spend_tx_row(
+fn spend_tx_row<'a>(
     i: usize,
-    tx: &SpendTx,
+    tx: &'a SpendTx,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
-) -> Element<'_, Message> {
+) -> Element<'a, Message> {
     let closed = !is_open(&tx.status);
     let (status, tone) = row_status(tx);
     let (path, primary) = reported_path(tx);
@@ -612,7 +617,7 @@ fn spend_tx_row(
     } else if mask_amounts {
         tt::label("••••••").into()
     } else {
-        amount_with_size_and_unit(&tx.spend_amount, 15, bitcoin_unit).into()
+        amount_with_size_and_unit_labelled(&tx.spend_amount, 15, bitcoin_unit, unit_text).into()
     };
     let title = tt::label(proposal_title(tx)).wrapping(Wrapping::WordOrGlyph);
     let title = if closed {
