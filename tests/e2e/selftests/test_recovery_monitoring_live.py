@@ -443,16 +443,16 @@ def test_natural_block_or_sweep_wait_is_blocked_not_passed(runner, monkeypatch):
     observation(runner, monkeypatch, tips=[200140, 200140], state="approaching", recoverable=False)
     with pytest.raises(Blocked, match="natural deployed sweep") as error:
         runner.observe()
-    assert type(error.value) is Blocked
+    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_WAIT"
     assert "released" not in runner.artifacts
     assert runner.artifacts["latest_observation"]["wrong_chain_tips"] == [4000000, 4000000]
 
 
 def test_ambiguous_explorer_tips_do_not_release(runner, monkeypatch):
     observation(runner, monkeypatch, tips=[200143, 200144], state="available", recoverable=True)
-    with pytest.raises(Blocked, match="natural deployed sweep") as error:
+    with pytest.raises(Blocked, match="straddle maturity") as error:
         runner.observe()
-    assert type(error.value) is Blocked
+    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_TIMING_UNCERTAIN"
     assert "released" not in runner.artifacts
 
 
