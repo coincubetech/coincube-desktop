@@ -1163,3 +1163,85 @@ def test_click_final_process_check_runs_after_lookup_before_any_tap():
         raise Failed('PHONE_PROCESS', 'synthetic process change')
     with pytest.raises(Failed): p.click('Approve', before_dispatch=refuse)
     assert events == ['lookup', 'process']
+
+
+@pytest.mark.parametrize('multirow,extra', [(False, False), (False, True), (True, False), (True, True)])
+def test_aggregate_ancestor_cannot_hide_unexplained_payment_fact(multirow, extra):
+    outputs = [{'address': 'tb1qrecipient', 'sats': 10000}, {'address': 'tb1qchange', 'sats': 99000}]
+    rows = [('Output 1', 'tb1qrecipient', '10,000 sats')]
+    if multirow: rows.append(('Output 2', 'tb1qchange', '99,000 sats'))
+    root = ElementTree.fromstring(review_xml(rows))
+    if multirow:
+        root.set('label', '\n'.join(node.get('label', '') for node in root) + ('\n10,001 sats' if extra else ''))
+    else:
+        node = root[2]  # Output 1's valid complete merged row.
+        parent = ElementTree.Element('Other', visible='true', label=node.get('label') + ('\n10,001 sats' if extra else ''))
+        root.remove(node)
+        parent.append(node)
+        root.append(parent)
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver = SimpleNamespace(page_source=ElementTree.tostring(root, encoding='unicode'))
+    if extra:
+        with pytest.raises(Failed) as error: p.read_v3_review(outputs, 1000, {})
+        assert error.value.code == 'PHONE_REVIEW'
+    else:
+        assert p.read_v3_review(outputs, 1000, {}) is multirow
+
+
+def test_setup_completion_receipt_cannot_cross_same_config_run_directory(runner):
+    runner.strict = None
+    runner.deferred_phone_purpose = None
+    runner.onboarding.setup = lambda: None
+    runner.phone.check_account = lambda *_: None
+    runner.stage_phone_setup()
+    original = deepcopy(runner.artifacts['v3_phone_setup_completed'])
+    assert original['run_id'] == runner.run_id
+    binding = runner.journal.data['binding']
+    proof = {**runner.phone_validation_identity(), 'source': 'v3_cube_ui_api', 'cube_id': 7,
+             'cube_uuid': runner.run_id, 'cube_name': 'QA Cube', 'process': dict(PROCESS)}
+    runner.journal.artifact('phone_validation', proof)
+    runner.journal.artifact('strict_request', {'binding': {'phone_validation': deepcopy(proof)}})
+    runner.require_v3_cube_validation = lambda: None
+    runner.strict = SimpleNamespace(requested=True, observe=lambda: None)
+    # Same config digest/account/device/process, but another Journal directory
+    # produces a different FreshRunner run_id. Copied completion cannot match.
+    other = provisioning.FreshRunner(runner.config, runner.journal.directory.parent / 'other-run', deadline=0)
+    try:
+        other.phone = runner.phone
+        other.journal.data['artifacts'] = deepcopy(runner.artifacts)
+        other.strict = runner.strict
+        other.require_v3_cube_validation = lambda: None
+        assert other.run_id != runner.run_id and other.journal.data['binding'] == binding
+        with pytest.raises(Failed): other.stage_phone_setup()
+        assert other.artifacts['v3_phone_setup_completed'] == original
+    finally:
+        other.close()
+
+
+def test_unknown_network_parent_is_not_explained_by_valid_network_child():
+    root = ElementTree.fromstring(review_xml([('Output 1', 'tb1qrecipient', '10,000 sats')]))
+    network = root[1]
+    parent = ElementTree.Element('Other', visible='true', label='Network\nUnknown chain')
+    root.remove(network)
+    parent.append(network)
+    root.append(parent)
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver = SimpleNamespace(page_source=ElementTree.tostring(root, encoding='unicode'))
+    with pytest.raises(Failed): p.read_v3_review([{'address': 'tb1qrecipient', 'sats': 10000}], 1000, {})
+
+
+@pytest.mark.parametrize('extra_child', [False, True])
+def test_ancestor_fact_must_be_explained_by_same_output_not_another_row(extra_child):
+    root = ElementTree.fromstring(review_xml([]))
+    parent = ElementTree.SubElement(root, 'Other', visible='true', label='Output 1\ntb1qrecipient\n11,000 sats')
+    ElementTree.SubElement(parent, 'Other', visible='true', label='Output 1\ntb1qrecipient\n10,000 sats')
+    if extra_child:
+        parent.set('label', parent.get('label') + '\n10,000 sats')
+        ElementTree.SubElement(parent, 'Other', visible='true', label='Output 2\ntb1qchange\n11,000 sats')
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver = SimpleNamespace(page_source=ElementTree.tostring(root, encoding='unicode'))
+    with pytest.raises(Failed):
+        p.read_v3_review([{'address': 'tb1qrecipient', 'sats': 10000}, {'address': 'tb1qchange', 'sats': 11000}], 1000, {})

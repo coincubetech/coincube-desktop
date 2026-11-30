@@ -943,14 +943,33 @@ class Phone:
                     result.add(int(m[1]) * 100000000 + int((m[2] or "").ljust(8, "0")))
             return result
 
+        def semantics(node):
+            return Phone.v3_review_values({v.strip() for k in ("label", "name", "value")
+                                          for v in node.get(k, "").splitlines() if v.strip()})
+
+        def payment_facts(node):
+            values = semantics(node)
+            facts = {("amount", n) for n in amounts(values)}
+            for v in values:
+                if (v in expected_addresses or re.fullmatch(r"tb1[a-z0-9]+", v)
+                        or re.fullmatch(r"output[1-9][0-9]*(?:goesbacktothisvaultat)?", v)
+                        or v in {"backtothisvault", "networkfee", "network", "testnet4", "testnet",
+                                 "signet", "regtest", "bitcoin(mainnet)", "bitcoinblake2btestnet4"}):
+                    facts.add(("semantic", v))
+            # A network-only row's value is itself payment evidence, including
+            # an unknown value; it cannot disappear behind a valid child row.
+            if "network" in values and not amounts(values) and not any(
+                    re.fullmatch(r"output[1-9][0-9]*(?:goesbacktothisvaultat)?", v)
+                    or v in expected_addresses or re.fullmatch(r"tb1[a-z0-9]+", v) for v in values):
+                facts.update(("network_value", v) for v in values - {"network"})
+            return facts
+
         def classify(node):
             if node.get("visible") != "true":
                 return None
             # Mobile explicitly merges each row. Only this node's own
             # semantics may pair fields; a common ancestor is not a row.
-            lines = {v.strip() for k in ("label", "name", "value")
-                     for v in node.get(k, "").splitlines() if v.strip()}
-            values = Phone.v3_review_values(lines)
+            values = semantics(node)
             main = {int(m[1]) for v in values if (m := re.fullmatch(r"output([1-9][0-9]*)", v))}
             details = {int(m[1]) for v in values if (m := re.fullmatch(r"output([1-9][0-9]*)goesbacktothisvaultat", v))}
             sats = amounts(values)
@@ -982,16 +1001,23 @@ class Phone:
             if key[0] == "malformed":
                 # Aggregate AX ancestors may repeat many valid child rows;
                 # standalone headings inside a merged row are not extra rows.
-                child_keys = {other[0] for child, other in candidates
-                              if child is not node and child in node.iter() and other[0][0] != "malformed"}
-                if key[1] <= child_keys:
+                children = [(child, other) for child, other in candidates
+                            if child is not node and child in node.iter() and other[0] in key[1]]
+                child_keys = {other[0] for _, other in children}
+                explained = set().union(*(payment_facts(child) for child, _ in children))
+                if key[1] <= child_keys and payment_facts(node) <= explained:
                     continue
                 if value and any(other[0] in key[1] and node is not parent and node in parent.iter()
+                                 and payment_facts(node) <= payment_facts(parent)
                                  for parent, other in candidates if other[0][0] != "malformed"):
                     continue
                 raise Failed("PHONE_REVIEW", "A recognized payment row is malformed or contradictory.")
             # A container above a complete row is not a second observation.
-            if any(child is not node and other[0] == key for child, other in candidates if child in node.iter()):
+            same_rows = [child for child, other in candidates
+                         if child is not node and child in node.iter() and other[0] == key]
+            if same_rows:
+                if not payment_facts(node) <= set().union(*(payment_facts(child) for child in same_rows)):
+                    raise Failed("PHONE_REVIEW", "An ancestor contradicts its merged payment row.")
                 continue
             if key in rows:
                 raise Failed("PHONE_REVIEW", "Duplicate payment rows are ambiguous.")

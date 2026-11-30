@@ -98,7 +98,7 @@ transition waits observe the acknowledged destination without replaying a tap.
 
 V3 setup completion is recorded only after its account observation and every
 configured capacity/funding preflight return successfully. Strict request
-resume reuses that immutable config/process-bound completion proof, not the
+resume reuses that immutable run/config/process-bound completion proof, not the
 mutable latest stage status. Historical checkpoints without this proof refuse;
 a passed status from deferred setup is insufficient and is never upgraded into
 completion evidence. Recoverable current observations can change the latest

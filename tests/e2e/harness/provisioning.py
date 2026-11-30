@@ -822,7 +822,8 @@ class FreshRunner(Runner):
         self.stage_phone_setup()
 
     def v3_setup_completion(self):
-        return {"account_validation": deepcopy(self.artifacts.get("phone_account_validation")),
+        return {"run_id": self.run_id,
+                "account_validation": deepcopy(self.artifacts.get("phone_account_validation")),
                 "config_binding": self.journal.data["binding"],
                 "capacity_preflight": bool(self.config["ios"].get("qa_build")),
                 "funding_preflight": "qa_funding" in self.config}
