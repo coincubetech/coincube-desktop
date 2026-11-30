@@ -838,6 +838,10 @@ pub struct App {
     /// running, so the next one's new coins are payments that just arrived
     /// (`received::vault_arrivals`), not history being filled in.
     vault_arrivals_armed: bool,
+    /// Every Vault coin a published poll has listed this session. A coin
+    /// that leaves the list and comes back (a send's input when the send is
+    /// dropped, an unconfirmed payment seen again) is not a new arrival.
+    vault_coins_seen: HashSet<bitcoin::OutPoint>,
     /// One-time "turn on recovery alerts?" consent prompt overlay
     /// (PLAN-recovery-alerts-cleanup PR 3). Set once per session when a Vault
     /// with keyholders has no monitoring and the prompt hasn't been answered for
@@ -3877,6 +3881,7 @@ impl App {
             seen_session: None,
             received_dialog: None,
             vault_arrivals_armed: false,
+            vault_coins_seen: HashSet::new(),
             show_recovery_alerts_prompt: false,
             spark_stable_balance_reconciled: false,
             spark_nickname_in_flight: None,
@@ -4177,6 +4182,7 @@ impl App {
                 seen_session: None,
                 received_dialog: None,
                 vault_arrivals_armed: false,
+                vault_coins_seen: HashSet::new(),
                 show_recovery_alerts_prompt: false,
                 spark_stable_balance_reconciled: false,
                 spark_nickname_in_flight: None,
@@ -6785,6 +6791,8 @@ impl App {
             self.panels.global_home.imported_balance = None;
             self.cache.daemon_cache.coins.clear();
             self.cache.daemon_cache.sync_progress = 0.0;
+            // The coins refill from a new runtime: not arrivals.
+            self.vault_arrivals_armed = false;
             if self
                 .wallet
                 .as_ref()
@@ -6812,6 +6820,8 @@ impl App {
         if !ready {
             self.cache.daemon_cache.coins.clear();
             self.cache.daemon_cache.sync_progress = 0.0;
+            // The coins refill as the scan runs: not arrivals.
+            self.vault_arrivals_armed = false;
         }
         self.daemon = Some(daemon.clone());
         self.cache.has_vault = true;

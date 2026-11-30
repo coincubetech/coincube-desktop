@@ -25,10 +25,16 @@ impl App {
     ) -> Vec<crate::app::message::ReceivedPayment> {
         let settled = next.rescan_progress.is_none() && next.sync_progress >= 1.0;
         let arrivals = if self.vault_arrivals_armed && settled {
-            super::received::vault_arrivals(&self.cache.daemon_cache.coins, &next.coins)
+            super::received::vault_arrivals(
+                &self.vault_coins_seen,
+                self.cache.daemon_cache.blockheight,
+                &next.coins,
+            )
         } else {
             Vec::new()
         };
+        self.vault_coins_seen
+            .extend(next.coins.iter().map(|coin| coin.outpoint));
         self.vault_arrivals_armed = settled;
         arrivals
     }
@@ -250,6 +256,32 @@ mod tests {
             assert_eq!(arrivals[0].amount, ReceivedAmount::Sats(25_000));
             assert_eq!(arrivals[0].id, Some(at(2, 0).txid.to_string()));
             app.cache.daemon_cache = next.clone();
+
+            // A coin that leaves the list and comes back (a send's input when
+            // the send is dropped) is not a new arrival.
+            let mut spending = next.clone();
+            spending.coins.retain(|coin| coin.outpoint != held.outpoint);
+            assert!(app.take_vault_arrivals(&spending).is_empty());
+            app.cache.daemon_cache = spending;
+            assert!(app.take_vault_arrivals(&next).is_empty());
+            app.cache.daemon_cache = next.clone();
+
+            // An older payment a wider address scan only now finds, confirmed
+            // at or below the last poll's tip, is history; one confirmed
+            // after it is new.
+            app.cache.daemon_cache.blockheight = 100;
+            let mut older = with(at(6, 0), 3_000, false, false);
+            older.block_height = Some(90);
+            let mut fresh = with(at(7, 0), 4_000, false, false);
+            fresh.block_height = Some(101);
+            let mut found = next.clone();
+            found.blockheight = 101;
+            found.coins.extend([older, fresh]);
+            let arrivals = app.take_vault_arrivals(&found);
+            assert_eq!(arrivals.len(), 1);
+            assert_eq!(arrivals[0].id, Some(at(7, 0).txid.to_string()));
+            app.cache.daemon_cache = found.clone();
+            let next = found;
 
             // During a rescan nothing counts, and the poll after it re-arms.
             let mut rescanning = next.clone();

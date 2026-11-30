@@ -178,14 +178,21 @@ fn id_label(wallet: ReceivedWallet) -> &'static str {
     }
 }
 
-/// Payments that just arrived in the Vault, between two daemon polls: coins
-/// the earlier poll did not have, leaving out change and coins of a
-/// transaction the Vault paid itself, one payment per transaction.
-pub fn vault_arrivals(before: &[Coin], after: &[Coin]) -> Vec<ReceivedPayment> {
-    let known: std::collections::HashSet<_> = before.iter().map(|coin| coin.outpoint).collect();
+/// Payments that just arrived in the Vault, as of a daemon poll: coins no
+/// earlier poll listed (`seen`), still unconfirmed or confirmed after the
+/// last poll's tip (`tip`), leaving out change and coins of a transaction
+/// the Vault paid itself, one payment per transaction. The tip keeps an
+/// older payment that a wider address scan only now finds from showing as
+/// new.
+pub fn vault_arrivals(
+    seen: &std::collections::HashSet<bitcoin::OutPoint>,
+    tip: i32,
+    after: &[Coin],
+) -> Vec<ReceivedPayment> {
     let mut arrivals: Vec<(bitcoin::Txid, u64)> = Vec::new();
     for coin in after {
-        if known.contains(&coin.outpoint) || coin.is_change || coin.is_from_self {
+        let recent = coin.block_height.is_none_or(|height| height > tip);
+        if seen.contains(&coin.outpoint) || !recent || coin.is_change || coin.is_from_self {
             continue;
         }
         let txid = coin.outpoint.txid;
