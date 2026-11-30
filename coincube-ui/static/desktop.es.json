@@ -726,6 +726,7 @@
   "Copy…": "Copiar…",
   "Could not connect to this wallet's Bitcoin server. Check the server and your connection, then retry synchronization.": "No se pudo conectar con el servidor de Bitcoin de esta cartera. Revisa el servidor y tu conexión, y vuelve a intentar la sincronización.",
   "Could not convert to BTC": "No se pudo convertir a BTC",
+  "Could not convert to BTCB2": "No se pudo convertir a BTCB2",
   "Could not copy to clipboard. Please try again.": "No se pudo copiar al portapapeles. Inténtalo de nuevo.",
   "Could not persist revocation or invalidate its storage key. Clients are suspended now; durable revocation is NOT confirmed. Retry before closing COINCUBE Desktop.": "No se pudo guardar la revocación ni invalidar su clave de almacenamiento. Los clientes están suspendidos por ahora; la revocación permanente NO está confirmada. Vuelve a intentarlo antes de cerrar COINCUBE Desktop.",
   "Could not protect the client pairing. No client was paired.": "No se pudo proteger la vinculación del cliente. No se vinculó ningún cliente.",

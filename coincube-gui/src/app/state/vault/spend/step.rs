@@ -413,10 +413,12 @@ impl DefineSpend {
             view::CreateSpendMessage::DeleteRecipient(i) => self.delete_recipient(i),
             view::CreateSpendMessage::RecipientEdited(i, _, _)
             | view::CreateSpendMessage::RecipientFiatAmountEdited(i, _, _) => {
-                self.recipients
-                    .get_mut(i)
-                    .unwrap()
-                    .update(cache.network, self.bitcoin_unit, msg);
+                self.recipients.get_mut(i).unwrap().update(
+                    cache.network,
+                    cache.chain(),
+                    self.bitcoin_unit,
+                    msg,
+                );
             }
             view::CreateSpendMessage::FeerateEdited(s) => {
                 // A typed rate: no preset is selected, and a preset
@@ -1101,6 +1103,7 @@ impl DefineSpend {
                 .expect("max has been requested for this recipient so it must exist")
                 .update(
                     self.network,
+                    self.wallet.chain,
                     self.bitcoin_unit,
                     view::CreateSpendMessage::RecipientEdited(i, "amount", "".to_string()),
                 );
@@ -1133,6 +1136,7 @@ impl DefineSpend {
                     if let Some(recipient) = self.recipients.get_mut(i) {
                         recipient.update(
                             self.network,
+                            self.wallet.chain,
                             self.bitcoin_unit,
                             view::CreateSpendMessage::RecipientEdited(i, "amount", "0".to_string()),
                         );
@@ -1290,6 +1294,7 @@ impl DefineSpend {
             if let Some(recipient) = self.recipients.get_mut(i) {
                 recipient.update(
                     self.network,
+                    self.wallet.chain,
                     self.bitcoin_unit,
                     view::CreateSpendMessage::RecipientEdited(i, "amount", amount),
                 );
@@ -1350,6 +1355,7 @@ impl DefineSpend {
             });
             recipient.update(
                 self.network,
+                self.wallet.chain,
                 self.bitcoin_unit,
                 view::CreateSpendMessage::RecipientEdited(i, "amount", String::new()),
             );
@@ -1950,6 +1956,7 @@ impl Recipient {
     fn update(
         &mut self,
         network: Network,
+        chain: crate::chain::ChainId,
         bitcoin_unit: BitcoinDisplayUnit,
         message: view::CreateSpendMessage,
     ) {
@@ -1958,7 +1965,7 @@ impl Recipient {
                 self.edit_address(network, bitcoin_unit, address)
             }
             view::CreateSpendMessage::RecipientFiatAmountEdited(_, fiat_amt_str, converter) => {
-                return self.edit_fiat_amount(fiat_amt_str, converter)
+                return self.edit_fiat_amount(fiat_amt_str, converter, chain)
             }
             view::CreateSpendMessage::RecipientEdited(_, "amount", amount) => {
                 self.edit_bitcoin_amount(bitcoin_unit, amount)
@@ -2001,7 +2008,12 @@ impl Recipient {
         }
     }
 
-    fn edit_fiat_amount(&mut self, fiat_amt_str: String, converter: view::FiatAmountConverter) {
+    fn edit_fiat_amount(
+        &mut self,
+        fiat_amt_str: String,
+        converter: view::FiatAmountConverter,
+        chain: crate::chain::ChainId,
+    ) {
         // Clear any warning on the BTC amount as it is no longer the last edited field.
         self.amount.warning = None;
         self.fiat_converter = Some(converter);
@@ -2043,7 +2055,11 @@ impl Recipient {
                 self.fiat_amount = Some(form::Value {
                     value: fiat_amt_str,
                     valid: false,
-                    warning: Some(coincube_ui::locale::copy("Could not convert to BTC")),
+                    warning: Some(coincube_ui::locale::copy(if chain.is_blake2b() {
+                        "Could not convert to BTCB2"
+                    } else {
+                        "Could not convert to BTC"
+                    })),
                 });
             }
         }
@@ -2639,6 +2655,7 @@ mod tests {
         let mut recipient = Recipient::default();
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "address", "not an address".to_string()),
         );
@@ -2646,6 +2663,7 @@ mod tests {
 
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "address", MAINNET_ADDR.to_string()),
         );
@@ -2653,6 +2671,7 @@ mod tests {
 
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "amount", "1 234".to_string()),
         );
@@ -2661,6 +2680,7 @@ mod tests {
 
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::BTC,
             view::CreateSpendMessage::RecipientEdited(0, "amount", "0.123456789".to_string()),
         );
@@ -2672,6 +2692,7 @@ mod tests {
 
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::BTC,
             view::CreateSpendMessage::RecipientEdited(0, "label", "x".repeat(101)),
         );
@@ -2686,11 +2707,13 @@ mod tests {
 
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "address", MAINNET_ADDR.to_string()),
         );
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "amount", "0".to_string()),
         );
@@ -2698,6 +2721,7 @@ mod tests {
 
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "amount", "1".to_string()),
         );
@@ -2705,6 +2729,7 @@ mod tests {
 
         recipient.update(
             Network::Signet,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "address", MAINNET_ADDR.to_string()),
         );
@@ -2736,11 +2761,13 @@ mod tests {
         };
         state.recipients[0].update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "address", MAINNET_ADDR.to_string()),
         );
         state.recipients[0].update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "amount", "1000".to_string()),
         );
@@ -2789,11 +2816,13 @@ mod tests {
         state.send_max_to_recipient = Some(0);
         state.recipients[0].update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "address", MAINNET_ADDR.to_string()),
         );
         state.recipients[0].update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "amount", "1000".to_string()),
         );
@@ -2971,6 +3000,7 @@ mod tests {
         let mut recipient = Recipient::default();
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(
                 0,
@@ -3012,6 +3042,7 @@ mod tests {
         state.recipients[0] = Recipient::default();
         state.recipients[0].update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "address", MAINNET_ADDR.into()),
         );
@@ -3062,6 +3093,7 @@ mod tests {
         assert!(recipient.valid());
         recipient.update(
             Network::Testnet,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(
                 0,
@@ -3078,6 +3110,7 @@ mod tests {
         assert!(recipient.valid());
         recipient.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(0, "amount", "2000".into()),
         );
@@ -3115,6 +3148,7 @@ mod tests {
         let mut plain = bip21_recipient(2_000);
         plain.update(
             Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
             BitcoinDisplayUnit::Sats,
             view::CreateSpendMessage::RecipientEdited(1, "address", MAINNET_ADDR.into()),
         );
@@ -4448,5 +4482,39 @@ mod tests {
             Some(AMOUNT_MISMATCH_WARNING)
         );
         assert!(!state.tampered);
+    }
+
+    /// A fiat amount that can't be converted says which coin it couldn't
+    /// become: BTCB2 on a Bitcoin Blake2b Vault, BTC as before on Bitcoin.
+    #[test]
+    fn fiat_conversion_failure_names_the_chains_coin() {
+        use crate::app::cache::FiatPriceRequest;
+        use crate::chain::ChainId;
+        use crate::services::fiat::{Currency, PriceSource};
+        let converter = view::FiatAmountConverter::new(
+            50_000.0,
+            None,
+            FiatPriceRequest::new(PriceSource::Coincube, Currency::USD),
+        )
+        .unwrap();
+        for (chain, warning) in [
+            (ChainId::Bitcoin, "Could not convert to BTC"),
+            (ChainId::BitcoinBlake2b, "Could not convert to BTCB2"),
+        ] {
+            let mut recipient = Recipient::default();
+            recipient.update(
+                Network::Bitcoin,
+                chain,
+                BitcoinDisplayUnit::BTC,
+                view::CreateSpendMessage::RecipientFiatAmountEdited(
+                    0,
+                    "100000000000000000".to_string(),
+                    converter,
+                ),
+            );
+            let fiat = recipient.fiat_amount.expect("the fiat entry is kept");
+            assert!(!fiat.valid, "{:?}", chain);
+            assert_eq!(fiat.warning, Some(warning), "{chain:?}");
+        }
     }
 }
