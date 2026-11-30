@@ -44,6 +44,20 @@ pub fn panel(theme: &Theme) -> Style {
     }
 }
 
+/// Dialog over a dimmed window: the card's fill and 16px radius, lifted by a
+/// deeper shadow than a menu's because it floats over the whole window.
+pub fn dialog(theme: &Theme) -> Style {
+    let shell = &theme.colors.shell;
+    Style {
+        shadow: Shadow {
+            color: shell.shadow,
+            offset: Vector::new(0.0, 24.0),
+            blur_radius: 64.0,
+        },
+        ..card(theme)
+    }
+}
+
 /// Window background behind cards (`--bg`).
 pub fn page(theme: &Theme) -> Style {
     let shell = &theme.colors.shell;
