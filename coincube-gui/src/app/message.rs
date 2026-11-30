@@ -256,18 +256,13 @@ pub enum Message {
     /// app-level message doesn't depend on `coincube_spark_protocol`
     /// directly.
     SparkEvent(crate::app::breez_spark::SparkClientEvent),
-    /// Show the global "payment received" celebration overlay for an incoming
-    /// deposit that just landed in the spendable balance — e.g. a claimed
-    /// SideShift-swap deposit. Emitted from `GlobalHome` on auto-claim success;
-    /// handled inline in `App::update` (the only place that owns the overlay
-    /// state). `context` picks the Kage image (`"spark-receive"`); `amount_sat`
-    /// is formatted for display against the user's bitcoin unit; `payment_id`,
-    /// when known, is shown with a copy button.
-    ShowReceivedCelebration {
-        context: String,
-        amount_sat: u64,
-        payment_id: Option<String>,
-    },
+    /// A payment arrived: add it to the "payment received" dialog the App
+    /// lays over whatever screen is open (opening the dialog if it is
+    /// closed). Every wallet sends this instead of drawing its own result
+    /// page: the Spark auto-claim watcher in `GlobalHome`, Spark Receive and
+    /// the Vault overview. Handled in `App::update`, the only owner of the
+    /// dialog.
+    ShowReceivedCelebration(ReceivedPayment),
     SettingsSaved,
     SettingsSaveFailed(Error),
     /// The session's first post-sync read of the Spark SDK's Stable
@@ -618,5 +613,63 @@ pub enum FiatMessage {
 impl From<FiatMessage> for Message {
     fn from(value: FiatMessage) -> Self {
         Message::Fiat(value)
+    }
+}
+
+/// Which wallet a received payment landed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceivedWallet {
+    Spark,
+    Vault,
+}
+
+/// How much arrived: bitcoin in sats, or a token in its own base units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceivedAmount {
+    Sats(u64),
+    Token {
+        units: u128,
+        decimals: u32,
+        ticker: String,
+    },
+}
+
+/// One payment for the "payment received" dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedPayment {
+    pub wallet: ReceivedWallet,
+    pub amount: ReceivedAmount,
+    /// The Spark payment ID or the Vault transaction ID, when known.
+    pub id: Option<String>,
+    /// Picks the quote pool (`"spark-receive"`, `"lightning-receive"`,
+    /// `"bitcoin-receive"`).
+    pub context: String,
+    /// A Spark deposit that was just claimed (an auto-claimed swap, or a
+    /// claim from Receive). Only these may be a SideShift swap's bitcoin
+    /// landing, so only these are passed on to the cross-network flow.
+    pub claim: bool,
+}
+
+impl ReceivedPayment {
+    /// A Spark deposit, in sats, that was just claimed.
+    pub fn spark_claim(amount_sat: u64, id: Option<String>) -> Self {
+        Self {
+            wallet: ReceivedWallet::Spark,
+            amount: ReceivedAmount::Sats(amount_sat),
+            id: id.filter(|id| !id.is_empty()),
+            context: "spark-receive".to_string(),
+            claim: true,
+        }
+    }
+
+    /// Whether `other` is this payment reported again. One deposit can be
+    /// reported twice, once with its ID (Spark Receive, a claim) and once
+    /// without (the swap watcher), so an arrival without an ID matches one in
+    /// the same wallet for the same amount.
+    pub fn same_payment(&self, other: &ReceivedPayment) -> bool {
+        match (&self.id, &other.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.wallet == other.wallet && self.amount == other.amount,
+        }
     }
 }

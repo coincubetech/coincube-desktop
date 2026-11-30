@@ -667,34 +667,6 @@ fn batch_transaction_label<'a>(
     }
 }
 
-/// Full-screen celebration view when a vault payment is received.
-pub fn received_celebration_page<'a>(
-    amount_display: &'a str,
-    txid: Option<&str>,
-    quote: &'a coincube_ui::component::quote_display::Quote,
-) -> Element<'a, Message> {
-    use coincube_ui::component::payment_result::{payment_result, short_id, Outcome, ReceiptRow};
-    let id_row = txid.map(|id| {
-        ReceiptRow::new(localized_copy("Transaction ID"), short_id(id))
-            .mono()
-            .on_copy(Message::CopyWithToast(
-                id.to_string(),
-                "Transaction ID copied to clipboard".to_string(),
-            ))
-    });
-    payment_result(
-        Outcome::Received,
-        amount_display,
-        quote,
-        Message::DismissReceivedCelebration,
-    )
-    .detail(localized_copy("Into Vault"))
-    .rows(id_row)
-    .voice(coincube_ui::worldview_copy::VoiceLine::PaymentReceived.get())
-    .on_activity(Message::ReceivedCelebrationActivity)
-    .into()
-}
-
 #[cfg(test)]
 mod balance_state_tests {
     use super::{

@@ -69,11 +69,6 @@ pub struct VaultOverview {
     /// A rescan has been seen running since the panel was built. Once it is no
     /// longer running, the history it was owed has been scanned.
     rescan_seen_running: bool,
-    show_received_celebration: bool,
-    received_amount_display: String,
-    /// The received payment's txid, for the receipt.
-    received_txid: Option<String>,
-    received_quote: coincube_ui::component::quote_display::Quote,
 }
 
 impl VaultOverview {
@@ -104,10 +99,6 @@ impl VaultOverview {
             awaiting_rescan_date: show_rescan_prompt,
             rescan_seen_running: false,
             last_reload: Instant::now(),
-            show_received_celebration: false,
-            received_amount_display: String::new(),
-            received_txid: None,
-            received_quote: coincube_ui::component::quote_display::random_quote("bitcoin-receive"),
         }
     }
 }
@@ -158,20 +149,13 @@ impl VaultOverview {
         )
     }
 
-    /// The received celebration or a payment's own screen replace the page.
+    /// A payment's own screen replaces the page. (A payment that arrives is
+    /// the App's dialog over whatever page is open.)
     fn full_page_view<'a>(
         &'a self,
         menu: &'a Menu,
         cache: &'a Cache,
     ) -> Option<Element<'a, view::Message>> {
-        if self.show_received_celebration {
-            let celebration = view::vault::overview::received_celebration_page(
-                passive_received_amount(&self.received_amount_display, cache),
-                self.received_txid.as_deref(),
-                &self.received_quote,
-            );
-            return Some(view::dashboard(menu, cache, celebration));
-        }
         self.selected_event.as_ref().map(|(tx, output_index)| {
             view::vault::overview::payment_view(
                 menu,
@@ -246,7 +230,7 @@ impl VaultOverview {
         )
     }
 
-    fn apply_payments(&mut self, cache: &Cache, res: Result<Vec<Payment>, Error>) -> Task<Message> {
+    fn apply_payments(&mut self, res: Result<Vec<Payment>, Error>) -> Task<Message> {
         match res {
             Err(e) => {
                 self.payments.refresh_in_flight = false;
@@ -256,36 +240,12 @@ impl VaultOverview {
                 return Task::done(Message::View(view::Message::ShowError(err_msg)));
             }
             Ok(events) => {
+                // A payment that arrives is spotted by the App's daemon poll,
+                // on whichever screen is open (`App::vault_arrivals`).
                 self.payments.refresh_in_flight = false;
                 self.payments.history_loaded = true;
                 self.payments.last_error = None;
                 self.warning = None;
-                // Detect new incoming payment by comparing newest tx
-                if let Some(newest) = events.first() {
-                    use crate::daemon::model::PaymentKind;
-                    let is_incoming = matches!(newest.kind, PaymentKind::Incoming);
-                    let is_new = self
-                        .payments
-                        .list
-                        .first()
-                        .is_none_or(|prev| prev.outpoint != newest.outpoint);
-                    if is_incoming && is_new && !self.payments.list.is_empty() {
-                        use coincube_ui::component::amount::DisplayAmount;
-                        self.received_amount_display = format!(
-                            "{} {}",
-                            newest
-                                .amount
-                                .to_formatted_string_with_unit(cache.bitcoin_unit),
-                            cache
-                                .bitcoin_unit
-                                .label_for(crate::chain::ChainIdExt::ticker(cache.chain()))
-                        );
-                        self.received_quote =
-                            coincube_ui::component::quote_display::random_quote("bitcoin-receive");
-                        self.received_txid = Some(newest.outpoint.txid.to_string());
-                        self.show_received_celebration = true;
-                    }
-                }
                 self.payments.list = events;
                 self.payments.loaded_page_count = 1;
                 self.payments.is_last_page =
@@ -447,10 +407,6 @@ impl State for VaultOverview {
     ) -> Task<Message> {
         let daemon = daemon.expect("Daemon required for vault overview panel");
         match message {
-            Message::View(view::Message::DismissReceivedCelebration) => {
-                self.show_received_celebration = false;
-                return Task::none();
-            }
             Message::Tick => {
                 // we reload the page only when the user is not exploring the history
                 // looking at a selected event
@@ -491,7 +447,7 @@ impl State for VaultOverview {
                 self.psbts_waiting = view::vault::overview::waiting_for_signatures(&txs);
             }
             Message::SpendTxs(Err(_)) => {}
-            Message::Payments(res) => return self.apply_payments(cache, res),
+            Message::Payments(res) => return self.apply_payments(res),
             Message::PaymentsExtension(res) => return self.apply_payments_extension(res),
             Message::UpdatePanelCache(is_current) => {
                 return self.update_rescan_status(&daemon, cache, is_current);
@@ -637,14 +593,6 @@ impl State for VaultOverview {
                 Message::Coins,
             ),
         ])
-    }
-}
-
-fn passive_received_amount<'a>(amount: &'a str, cache: &Cache) -> &'a str {
-    if cache.balance_amounts_masked() {
-        "••••••"
-    } else {
-        amount
     }
 }
 
@@ -1040,66 +988,5 @@ mod tests {
                 Some(500)
             )
         );
-    }
-}
-
-#[cfg(test)]
-mod received_privacy_tests {
-    use super::*;
-    use crate::app::state::preferences::{BalancePrivacy, BalancePrivacyChrome};
-    use crate::app::view::shared::landing::capture;
-    use coincube_ui::theme;
-
-    #[test]
-    fn mounted_celebration_follows_passive_privacy_authority() {
-        let mut cache = Cache::default();
-        let amount = "87,654,321 sats";
-        let quote = coincube_ui::component::quote_display::random_quote("bitcoin-receive");
-        for privacy in [
-            None,
-            Some(BalancePrivacy::Unresolved),
-            Some(BalancePrivacy::Hidden),
-            Some(BalancePrivacy::Shown),
-        ] {
-            cache.balance_privacy = privacy.map(|privacy| BalancePrivacyChrome {
-                privacy,
-                busy: false,
-                interactive: false,
-            });
-            let mounted = capture::inspect(
-                "vault-received-celebration-privacy",
-                view::vault::overview::received_celebration_page(
-                    passive_received_amount(amount, &cache),
-                    None,
-                    &quote,
-                ),
-                (1440, 900),
-                "dark",
-                theme::Theme::dark(),
-            );
-            if privacy == Some(BalancePrivacy::Shown) {
-                // The receipt sets the unit beside the figure as its own text.
-                let (figure, unit) = amount.rsplit_once(' ').unwrap_or((amount, ""));
-                assert!(mounted.contains(figure));
-                assert!(mounted.contains(unit));
-            } else {
-                assert!(mounted.contains("••••••"));
-                assert!(!mounted.contains(amount));
-            }
-        }
-    }
-    #[test]
-    fn receipt_shows_the_txid_with_copy() {
-        let quote = coincube_ui::component::quote_display::random_quote("bitcoin-receive");
-        let txid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let mounted = capture::inspect(
-            "vault-received-celebration-txid",
-            view::vault::overview::received_celebration_page("1,000 sats", Some(txid), &quote),
-            (1440, 900),
-            "dark",
-            theme::Theme::dark(),
-        );
-        assert!(mounted.contains("Transaction ID"));
-        assert!(mounted.contains("01234567 … 89abcdef"));
     }
 }

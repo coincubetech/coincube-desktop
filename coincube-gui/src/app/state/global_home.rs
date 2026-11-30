@@ -2170,11 +2170,9 @@ impl GlobalHome {
         self.pending_spark_incoming_is_swap = false;
         self.auto_claiming_spark_deposit = None;
         self.spark_claim_awaiting_settlement = false;
-        Task::done(Message::ShowReceivedCelebration {
-            context: "spark-receive".to_string(),
-            amount_sat,
-            payment_id: None,
-        })
+        Task::done(Message::ShowReceivedCelebration(
+            crate::app::message::ReceivedPayment::spark_claim(amount_sat, None),
+        ))
     }
 
     fn on_spark_deposits_changed(&mut self) -> Task<Message> {
@@ -4288,11 +4286,9 @@ impl GlobalHome {
             // Reset the flag first so the follow-up DepositsChanged (which
             // clears pending_spark_incoming) can't re-fire it.
             self.pending_spark_incoming_is_swap = false;
-            return Task::done(Message::ShowReceivedCelebration {
-                context: "spark-receive".to_string(),
-                amount_sat,
-                payment_id: None,
-            });
+            return Task::done(Message::ShowReceivedCelebration(
+                crate::app::message::ReceivedPayment::spark_claim(amount_sat, None),
+            ));
         }
         Task::none()
     }
@@ -4897,8 +4893,9 @@ mod tests {
         assert!(!home.pending_spark_incoming_is_swap);
         assert!(matches!(
             out.as_slice(),
-            [Message::ShowReceivedCelebration { amount_sat: 28_253, context, .. }]
-                if context == "spark-receive"
+            [Message::ShowReceivedCelebration(payment)]
+                if payment.context == "spark-receive"
+                    && payment.amount == crate::app::message::ReceivedAmount::Sats(28_253)
         ));
 
         // The next swap registers instead of being skipped.

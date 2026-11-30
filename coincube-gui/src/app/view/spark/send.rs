@@ -4825,7 +4825,6 @@ mod tests {
     fn receive_screen<'a>(
         cache: &'a Cache,
         menu: &'a Menu,
-        quote: &'a Quote,
         method: crate::app::state::spark::receive::SparkReceiveMethod,
         cross: Option<crate::services::sideshift::DepositOption>,
         open: Option<crate::app::view::spark::receive::ReceiveMenu>,
@@ -4860,9 +4859,6 @@ mod tests {
                 pending_deposit_confirmations: empty_confs,
                 network: cache.network,
                 cube_name: "Everyday",
-                received_amount_display: "",
-                received_payment_id: None,
-                received_quote: quote,
                 recent_transactions: &[],
                 balance_sats: SYNTHETIC_BALANCE_SATS,
                 balances: crate::app::view::spark::SparkBalances {
@@ -4919,15 +4915,6 @@ mod tests {
     #[test]
     fn route_lists_open_on_receive_and_send_in_both_themes() {
         let directory = std::env::var("W5_CAPTURE_DIR").ok();
-        let quote = Quote {
-            id: String::new(),
-            text: String::new(),
-            author: String::new(),
-            source: String::new(),
-            category: String::new(),
-            length: String::new(),
-            contexts: Vec::new(),
-        };
         let tron = crate::services::sideshift::deposit_options()
             .iter()
             .copied()
@@ -4945,7 +4932,7 @@ mod tests {
                     ThemeMode::Dark => theme::Theme::dark(),
                     ThemeMode::Light => theme::Theme::light(),
                 };
-                capture_route_list_frames(&cache, &quote, tron, mode, &theme, outer, &mut frames);
+                capture_route_list_frames(&cache, tron, mode, &theme, outer, &mut frames);
                 if let Some(directory) = directory.as_deref() {
                     std::fs::create_dir_all(directory).expect("create the capture directory");
                     for (scenario, pixels, size) in frames {
@@ -4971,7 +4958,6 @@ mod tests {
 
     fn capture_route_list_frames(
         cache: &Cache,
-        quote: &Quote,
         tron: crate::services::sideshift::DepositOption,
         mode: ThemeMode,
         theme: &theme::Theme,
@@ -5007,7 +4993,7 @@ mod tests {
             ),
         ] {
             let mut harness = Harness::new(
-                receive_screen(cache, &receive_menu, quote, method, cross, open),
+                receive_screen(cache, &receive_menu, method, cross, open),
                 outer,
             );
             harness.assert_no_horizontal_overflow(scenario);

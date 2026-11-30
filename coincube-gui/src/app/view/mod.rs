@@ -342,8 +342,9 @@ fn body_top(headed: bool) -> f32 {
     }
 }
 
-/// A full-page replacement for the route's own page: the received-payment
-/// celebration, or the placeholder for a feature this network lacks. It has
+/// A full-page replacement for the route's own page: the placeholder for a
+/// feature this network lacks. (A received payment is a dialog over the
+/// page instead, `app::received`.) It has
 /// no head, and takes none of the route's chrome either (Settings' scope
 /// switch and tabs, the Vault's Tools head and tabs): those belong to the
 /// page it replaces.

@@ -24,6 +24,7 @@ pub mod local_switch;
 pub mod menu;
 pub mod message;
 pub mod node_history;
+mod received;
 pub mod seed_source;
 pub mod session;
 pub mod settings;
@@ -830,9 +831,17 @@ pub struct App {
     /// The Connect session the last account update was accepted under. A
     /// later update under another one revokes every Connect-session read.
     seen_session: Option<crate::app::connect_session::ConnectSession>,
-    /// Global "payment received" celebration overlay — shown for incoming
-    /// payments regardless of which panel is active.
-    show_received_celebration: bool,
+    /// The "payment received" dialog, laid over whatever screen is open.
+    /// `None` while closed; arrivals while it is open join it.
+    received_dialog: Option<received::ReceivedDialog>,
+    /// The last daemon poll was taken with the Vault synced and no rescan
+    /// running, so the next one's new coins are payments that just arrived
+    /// (`received::vault_arrivals`), not history being filled in.
+    vault_arrivals_armed: bool,
+    /// Every Vault coin a published poll has listed this session. A coin
+    /// that leaves the list and comes back (a send's input when the send is
+    /// dropped, an unconfirmed payment seen again) is not a new arrival.
+    vault_coins_seen: HashSet<bitcoin::OutPoint>,
     /// One-time "turn on recovery alerts?" consent prompt overlay
     /// (PLAN-recovery-alerts-cleanup PR 3). Set once per session when a Vault
     /// with keyholders has no monitoring and the prompt hasn't been answered for
@@ -850,12 +859,6 @@ pub struct App {
     /// The latest nickname requested while a write was running, written once
     /// that write lands.
     spark_nickname_queued: Option<Option<String>>,
-    received_celebration_amount: String,
-    /// The receipt's "Into …" line for the payment shown, untranslated.
-    received_celebration_wallet: &'static str,
-    /// The receipt's ID row: its untranslated label and the full ID.
-    received_celebration_id: Option<(&'static str, String)>,
-    received_celebration_quote: coincube_ui::component::quote_display::Quote,
     /// Set when the user clicked "Switch to COINCUBE | Connect" on Vault →
     /// Settings → Node while not signed in to Connect. We routed them to the
     /// Connect tab to sign in; on the next auth transition (false → true) we
@@ -3876,17 +3879,13 @@ impl App {
             unswept_in_flight: None,
             unswept_session: None,
             seen_session: None,
-            show_received_celebration: false,
+            received_dialog: None,
+            vault_arrivals_armed: false,
+            vault_coins_seen: HashSet::new(),
             show_recovery_alerts_prompt: false,
             spark_stable_balance_reconciled: false,
             spark_nickname_in_flight: None,
             spark_nickname_queued: None,
-            received_celebration_amount: String::new(),
-            received_celebration_wallet: "",
-            received_celebration_id: None,
-            received_celebration_quote: coincube_ui::component::quote_display::random_quote(
-                "transaction-received",
-            ),
             pending_switch_to_connect_after_login: false,
             connect_auth: connect_auth_arc,
             connect_email,
@@ -4181,17 +4180,13 @@ impl App {
                 unswept_in_flight: None,
                 unswept_session: None,
                 seen_session: None,
-                show_received_celebration: false,
+                received_dialog: None,
+                vault_arrivals_armed: false,
+                vault_coins_seen: HashSet::new(),
                 show_recovery_alerts_prompt: false,
                 spark_stable_balance_reconciled: false,
                 spark_nickname_in_flight: None,
                 spark_nickname_queued: None,
-                received_celebration_amount: String::new(),
-                received_celebration_wallet: "",
-                received_celebration_id: None,
-                received_celebration_quote: coincube_ui::component::quote_display::random_quote(
-                    "transaction-received",
-                ),
                 pending_switch_to_connect_after_login: false,
                 connect_auth: None,
                 connect_email: None,
@@ -6796,6 +6791,8 @@ impl App {
             self.panels.global_home.imported_balance = None;
             self.cache.daemon_cache.coins.clear();
             self.cache.daemon_cache.sync_progress = 0.0;
+            // The coins refill from a new runtime: not arrivals.
+            self.vault_arrivals_armed = false;
             if self
                 .wallet
                 .as_ref()
@@ -6823,6 +6820,8 @@ impl App {
         if !ready {
             self.cache.daemon_cache.coins.clear();
             self.cache.daemon_cache.sync_progress = 0.0;
+            // The coins refill as the scan runs: not arrivals.
+            self.vault_arrivals_armed = false;
         }
         self.daemon = Some(daemon.clone());
         self.cache.has_vault = true;
@@ -9299,28 +9298,20 @@ impl App {
                 );
             }
             Message::View(view::Message::DismissReceivedCelebration) => {
-                self.show_received_celebration = false;
-                // Panels that render their own celebration overlay
-                // (e.g. the Vault overview) keep a separate
-                // `show_received_celebration` flag and reuse this same
-                // global dismiss message. Clearing only the app-level
-                // flag here would leave the panel stuck on the
-                // celebration screen, so forward the dismiss to the
-                // active panel as well — mirrors the generic
-                // message-forwarding catch-all below.
-                if let (Some(daemon), Some(panel)) =
-                    (self.daemon.clone(), self.panels.current_mut())
-                {
-                    return panel.update(
-                        Some(daemon),
+                self.received_dialog = None;
+                // A payment Spark Receive was waiting for leaves that page
+                // holding it; closing the dialog starts a fresh receive there,
+                // as Done on the old result page did.
+                if matches!(
+                    self.panels.spark_receive.phase(),
+                    state::spark::SparkReceivePhase::Received { .. }
+                ) {
+                    return self.panels.spark_receive.update(
+                        self.daemon.clone(),
                         &self.cache,
-                        Message::View(view::Message::DismissReceivedCelebration),
-                    );
-                } else if let Some(panel) = self.panels.current_mut() {
-                    return panel.update(
-                        None,
-                        &self.cache,
-                        Message::View(view::Message::DismissReceivedCelebration),
+                        Message::View(view::Message::SparkReceive(
+                            view::SparkReceiveMessage::Reset,
+                        )),
                     );
                 }
             }
@@ -9334,29 +9325,7 @@ impl App {
                 }
                 self.cache.spark_notice = None;
             }
-            Message::ShowReceivedCelebration {
-                context,
-                amount_sat,
-                payment_id,
-            } => {
-                // Drive the global "payment received" overlay for a Spark deposit that just claimed (the
-                // Spark bridge has no distinct "payment received" event for a
-                // claim — only `DepositsChanged` — so the celebration is fired
-                // explicitly from the auto-claim watcher in `GlobalHome`).
-                use coincube_ui::component::amount::DisplayAmount;
-                self.received_celebration_amount = format!(
-                    "{} {}",
-                    bitcoin::Amount::from_sat(amount_sat)
-                        .to_formatted_string_with_unit(self.cache.bitcoin_unit),
-                    self.cache.bitcoin_unit.label()
-                );
-                self.received_celebration_quote =
-                    coincube_ui::component::quote_display::random_quote(&context);
-                self.received_celebration_wallet = "Into Spark";
-                self.received_celebration_id = payment_id
-                    .filter(|id| !id.is_empty())
-                    .map(|id| ("Payment ID", id));
-                self.show_received_celebration = true;
+            Message::ShowReceivedCelebration(payment) => {
                 // A Spark swap's bitcoin just landed. Forward the arrival to the
                 // cross-network Receive flow so it advances from "Bitcoin
                 // arriving" to its arrived confirmation instead of sitting stale.
@@ -9366,7 +9335,21 @@ impl App {
                 // usually navigated away. The flow ignores it unless it's
                 // actually showing "Bitcoin arriving", so a plain (non-swap)
                 // Spark receive is unaffected.
-                if context == "spark-receive" {
+                // Only a claimed deposit can be a swap's bitcoin landing; a
+                // payment to an address or invoice on Receive is never one.
+                let arrived = match (&payment.wallet, &payment.amount) {
+                    (message::ReceivedWallet::Spark, message::ReceivedAmount::Sats(amount_sat))
+                        if payment.claim =>
+                    {
+                        Some(*amount_sat)
+                    }
+                    _ => None,
+                };
+                match self.received_dialog.as_mut() {
+                    Some(dialog) => dialog.push(payment),
+                    None => self.received_dialog = Some(received::ReceivedDialog::new(payment)),
+                }
+                if let Some(amount_sat) = arrived {
                     return Task::done(Message::View(view::Message::SparkSideshiftReceive(
                         view::SparkSideshiftReceiveMessage::Arrived { amount_sat },
                     )));
@@ -9814,7 +9797,7 @@ impl App {
                 | view::Message::DismissReceivedCelebration
                 | view::Message::DismissSparkNotice,
             )
-            | Message::ShowReceivedCelebration { .. }) => {
+            | Message::ShowReceivedCelebration(_)) => {
                 return self.route_received_celebration(message)
             }
             Message::CubeMarkFromConnect(server) => {
@@ -9969,6 +9952,17 @@ impl App {
                     &self.cache,
                     Message::View(view::Message::SparkSend(msg)),
                 );
+            }
+            // Receive is resident too: a payment to the address or invoice it
+            // shows, or a deposit claim it started, lands while the user is
+            // on another screen, and must still reach it so the "payment
+            // received" dialog opens there. Its own intents come only from
+            // its view, so this is the fallback while Receive is on screen.
+            msg @ Message::View(view::Message::SparkReceive(_)) => {
+                return self
+                    .panels
+                    .spark_receive
+                    .update(self.daemon.clone(), &self.cache, msg);
             }
             msg => return self.route_current_panel_message(msg),
         }
@@ -10427,41 +10421,6 @@ impl App {
             && !self.daemon_switch_in_progress
     }
 
-    fn received_celebration_view(&self) -> Element<'_, view::Message> {
-        // The underlying amount remains available for a later explicit Show,
-        // but an arrival must never reveal it while privacy is hidden or
-        // unresolved (including the first launch after migration).
-        let displayed_amount = if self.cache.balance_amounts_masked() {
-            "••••••"
-        } else {
-            &self.received_celebration_amount
-        };
-        use coincube_ui::component::payment_result::{payment_result, Outcome};
-        let mut page = payment_result(
-            Outcome::Received,
-            displayed_amount,
-            &self.received_celebration_quote,
-            view::Message::DismissReceivedCelebration,
-        )
-        .voice(coincube_ui::worldview_copy::VoiceLine::PaymentReceived.get())
-        .on_activity(view::Message::ReceivedCelebrationActivity);
-        if !self.received_celebration_wallet.is_empty() {
-            page = page.detail(coincube_ui::locale::copy(self.received_celebration_wallet));
-        }
-        if let Some((label, id)) = &self.received_celebration_id {
-            use coincube_ui::component::payment_result::{short_id, ReceiptRow};
-            page = page.row(
-                ReceiptRow::new(coincube_ui::locale::copy(label), short_id(id))
-                    .mono()
-                    .on_copy(view::Message::CopyWithToast(
-                        id.clone(),
-                        format!("{label} copied to clipboard"),
-                    )),
-            );
-        }
-        page.into()
-    }
-
     /// Starts the expiry clock of each toast that has just come on screen and
     /// stops the clock of each toast pushed out of view by
     /// `view::TOAST_MAX_VISIBLE`, so every toast gets its full time on screen
@@ -10513,13 +10472,6 @@ impl App {
             // Import or restore holds the window from the imported wallet's
             // Source step until the user leaves Done.
             panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some())
-        } else if self.show_received_celebration {
-            // Global celebration overlay takes precedence over the normal panel view.
-            view::replacement_page(
-                &self.panels.current,
-                &self.cache,
-                self.received_celebration_view(),
-            )
         } else if self.cache.ai_access_enabled()
             && matches!(
                 self.panels.current,
@@ -10688,6 +10640,30 @@ impl App {
         } else {
             view
         };
+        // A payment that arrives is a dialog over this Cube's pane, whatever
+        // screen is open; the page beneath keeps its state and takes no input
+        // until the dialog closes. `optional` keeps the page at the same tree
+        // position whether or not the dialog is open, so text typed into a
+        // half-filled form, its focus and scroll offsets survive. The scrim is
+        // opaque, so nothing outside the page (pane chrome, the consent
+        // prompt) can be clicked through it either. While it is open the
+        // toasts ride in its layer, above the scrim, so a "copied" toast from
+        // the dialog's own Copy button is seen.
+        let dialog_open = self.received_dialog.is_some();
+        let view: Element<'_, view::Message> = coincube_ui::widget::modal::Modal::optional(
+            view,
+            self.received_dialog.as_ref().map(|dialog| {
+                iced::widget::Stack::new()
+                    .push(
+                        coincube_ui::widget::Container::new(dialog.view(&self.cache))
+                            .center(iced::Length::Fill)
+                            .padding(coincube_ui::widget::modal::WINDOW_MARGIN),
+                    )
+                    .push(view::toast_overlay(self.displayed_toasts()))
+            }),
+        )
+        .opaque_backdrop()
+        .into();
         let content = view.map(Message::View);
 
         // Toasts sit in a layer above the content. The Stack is mounted even
@@ -10698,7 +10674,10 @@ impl App {
         // text-input focus — when the first toast appears and the last goes.
         let content: Element<'_, Message> = iced::widget::Stack::new()
             .push(content)
-            .push(view::toast_overlay(self.displayed_toasts()).map(Message::View))
+            .push(
+                view::toast_overlay(self.displayed_toasts().filter(|_| !dialog_open))
+                    .map(Message::View),
+            )
             .into();
 
         // One-time recovery-alerts consent prompt overlays everything (PR 3).
@@ -18274,51 +18253,204 @@ pub(crate) mod shell_tests {
 }
 
 #[cfg(test)]
-mod received_celebration_privacy_tests {
-    use crate::app::state::preferences::{BalancePrivacy, BalancePrivacyChrome};
-    use crate::app::view::shared::landing::capture;
+mod received_dialog_tests {
+    use super::*;
+    use crate::app::message::{ReceivedAmount, ReceivedPayment, ReceivedWallet};
+
+    fn arrival(id: &str, amount: u64) -> Message {
+        Message::ShowReceivedCelebration(ReceivedPayment {
+            wallet: ReceivedWallet::Vault,
+            amount: ReceivedAmount::Sats(amount),
+            id: Some(id.to_string()),
+            context: "bitcoin-receive".to_string(),
+            claim: false,
+        })
+    }
+
+    fn outputs(task: Task<Message>) -> Vec<Message> {
+        use iced::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        iced::futures::executor::block_on(
+            stream
+                .filter_map(|action| async move {
+                    match action {
+                        iced_runtime::Action::Output(message) => Some(message),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        )
+    }
 
     #[test]
-    fn mounted_app_arrival_masks_hidden_and_unresolved_amounts() {
+    fn arrivals_open_one_dialog_over_the_current_page_and_done_closes_it() {
         let _guard = crate::app::session::test_guard();
-        let root =
-            std::env::temp_dir().join(format!("celebration-privacy-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("received-dialog-{}", uuid::Uuid::new_v4()));
         let (mut app, _) = super::shell_tests::bitcoin_app(&root);
-        app.show_received_celebration = true;
-        app.received_celebration_amount = "12,345 SATS".into();
+        let page = app.panels.current.clone();
 
-        for privacy in [BalancePrivacy::Hidden, BalancePrivacy::Unresolved] {
-            app.cache.balance_privacy = Some(BalancePrivacyChrome {
-                privacy,
-                busy: false,
-                interactive: false,
-            });
-            let mounted = capture::inspect(
-                "received-celebration",
-                app.received_celebration_view(),
-                (1024, 768),
-                "dark",
-                coincube_ui::theme::Theme::dark(),
-            );
-            assert!(mounted.contains("••••••"));
-            assert!(!mounted.contains("12,345"));
-        }
+        drop(app.update(arrival("a", 2_000)));
+        drop(app.update(arrival("b", 10_500)));
+        let dialog = app.received_dialog.as_ref().expect("dialog open");
+        assert_eq!(dialog.payments().len(), 2, "never a second dialog");
+        // The page the user was on stays where it was, under the dialog.
+        assert_eq!(app.panels.current, page);
 
-        app.cache.balance_privacy = Some(BalancePrivacyChrome {
-            privacy: BalancePrivacy::Shown,
+        drop(app.update(Message::View(view::Message::DismissReceivedCelebration)));
+        assert!(app.received_dialog.is_none());
+        assert_eq!(app.panels.current, page);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The dialog over a busy screen (Vault Send) and over Overview, in both
+    /// themes, with the window's other layers drawn as they are. Set
+    /// `RECEIVED_DIALOG_CAPTURE_DIR` to keep the frames.
+    #[test]
+    fn dialog_draws_over_the_screen_in_both_themes() {
+        use crate::app::view::shared::landing::capture::render_pixels_with_overlay;
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("received-capture-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        app.cache.balance_privacy = Some(crate::app::state::preferences::BalancePrivacyChrome {
+            privacy: crate::app::state::preferences::BalancePrivacy::Shown,
             busy: false,
             interactive: true,
         });
-        let shown = capture::inspect(
-            "received-celebration",
-            app.received_celebration_view(),
-            (1024, 768),
-            "dark",
-            coincube_ui::theme::Theme::dark(),
-        );
-        // The receipt sets the unit beside the figure as its own text.
-        assert!(shown.contains("+12,345"));
-        assert!(shown.contains("SATS"));
+        drop(app.update(arrival(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            2_000,
+        )));
+        // The dialog's Copy button's toast is drawn above the scrim.
+        drop(app.update(Message::View(view::Message::ShowSuccess(
+            "Transaction ID copied to clipboard".to_string(),
+        ))));
+        for (screen, menu) in [
+            ("send", Menu::Vault(menu::VaultSubMenu::Send)),
+            ("overview", Menu::Cube(menu::CubeSubMenu::Overview)),
+        ] {
+            app.panels.current = menu;
+            for (name, theme) in [
+                ("dark", coincube_ui::theme::Theme::dark()),
+                ("light", coincube_ui::theme::Theme::light()),
+            ] {
+                let pixels = render_pixels_with_overlay(app.view(), (1440, 900), &theme);
+                pixels.save_if(
+                    "RECEIVED_DIALOG_CAPTURE_DIR",
+                    &format!("received-dialog-{screen}-{name}"),
+                );
+                // Inside the 520px card's right inset, clear of its text,
+                // the window shows the dialog's own surface, not the dimmed
+                // page.
+                assert_eq!(
+                    pixels.at(968, 450),
+                    theme.colors.shell.panel,
+                    "{screen}/{name}: no dialog card over the page"
+                );
+            }
+        }
+        // With balances hidden, the amount is masked and the dialog offers
+        // to show it.
+        app.cache.balance_privacy = Some(crate::app::state::preferences::BalancePrivacyChrome {
+            privacy: crate::app::state::preferences::BalancePrivacy::Hidden,
+            busy: false,
+            interactive: true,
+        });
+        render_pixels_with_overlay(app.view(), (1440, 900), &coincube_ui::theme::Theme::dark())
+            .save_if("RECEIVED_DIALOG_CAPTURE_DIR", "received-dialog-hidden-dark");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Only a claimed Spark deposit can be a SideShift swap's bitcoin
+    /// landing; a payment to Receive's own address or invoice is never
+    /// passed to the cross-network flow.
+    #[test]
+    fn only_a_claim_is_passed_on_as_a_swap_arrival() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("received-claim-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        let forwards = |messages: Vec<Message>| {
+            messages.iter().any(|m| {
+                matches!(
+                    m,
+                    Message::View(view::Message::SparkSideshiftReceive(
+                        view::SparkSideshiftReceiveMessage::Arrived { amount_sat: 5_000 }
+                    ))
+                )
+            })
+        };
+        let receive = ReceivedPayment {
+            wallet: ReceivedWallet::Spark,
+            amount: ReceivedAmount::Sats(5_000),
+            id: Some("pay-1".to_string()),
+            context: "spark-receive".to_string(),
+            claim: false,
+        };
+        assert!(!forwards(outputs(
+            app.update(Message::ShowReceivedCelebration(receive))
+        )));
+        assert!(forwards(outputs(app.update(
+            Message::ShowReceivedCelebration(ReceivedPayment::spark_claim(5_000, None))
+        ))));
+        // The two reports are one deposit: one row in the dialog.
+        assert_eq!(app.received_dialog.as_ref().unwrap().payments().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Spark Receive holding the payment it waited for starts a fresh receive
+    /// when the dialog closes, as Done on its old result page did.
+    #[test]
+    fn done_resets_spark_receive_to_a_fresh_receive() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("received-reset-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        app.panels.spark_receive.hold_received_for_test();
+        drop(app.update(arrival("a", 2_000)));
+        drop(app.update(Message::View(view::Message::DismissReceivedCelebration)));
+        assert!(matches!(
+            app.panels.spark_receive.phase(),
+            state::spark::SparkReceivePhase::Idle
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Spark Receive gets its messages on any screen, so a payment it was
+    /// waiting for while the user is elsewhere still reaches it.
+    #[test]
+    fn spark_receive_hears_its_messages_off_screen() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("received-route-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        app.panels.current = Menu::Cube(menu::CubeSubMenu::Overview);
+        app.panels.spark_receive.hold_received_for_test();
+        drop(app.update(Message::View(view::Message::SparkReceive(
+            view::SparkReceiveMessage::Reset,
+        ))));
+        assert!(matches!(
+            app.panels.spark_receive.phase(),
+            state::spark::SparkReceivePhase::Idle
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn view_in_activity_closes_the_dialog_and_opens_activity() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("received-activity-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        drop(app.update(arrival("a", 2_000)));
+        let task = app.update(Message::View(view::Message::ReceivedCelebrationActivity));
+        // Hand the App what its task produces (close, then open Activity), as
+        // the runtime would.
+        for message in outputs(task) {
+            drop(app.update(message));
+        }
+        assert!(app.received_dialog.is_none());
+        assert!(matches!(
+            app.panels.current,
+            Menu::Cube(menu::CubeSubMenu::Activity)
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

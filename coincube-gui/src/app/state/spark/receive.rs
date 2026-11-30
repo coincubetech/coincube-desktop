@@ -158,15 +158,6 @@ pub struct SparkReceive {
     /// incoming payment. `None` while in idle / error / received
     /// phases.
     pub displayed_invoice: Option<String>,
-    /// Formatted amount string for the celebration screen.
-    received_amount_display: String,
-    /// The received payment's ID for the receipt; `None` once several
-    /// payments add up on one receipt.
-    received_payment_id: Option<String>,
-    /// Quote context key for the celebration screen (e.g. "lightning-receive").
-    received_celebration_context: String,
-    /// Quote and image handle for the celebration screen.
-    received_quote: coincube_ui::component::quote_display::Quote,
     /// Last few payments fetched from the bridge, rendered under the
     /// receive form. Populated on reload and after an incoming payment.
     recent_transactions: Vec<SparkRecentTransaction>,
@@ -518,47 +509,40 @@ impl SparkReceive {
             } => (prev.saturating_add(amount_sat), count.saturating_add(1)),
             _ => (amount_sat, 1),
         };
-        // One payment's receipt carries its ID; a running total of
-        // several has no single ID to show.
-        self.received_payment_id = (count == 1 && !payment_id.is_empty()).then_some(payment_id);
-        // The receipt shows how many payments the total covers.
-        self.received_amount_display = match &token {
-            Some(token) => format!(
-                "{} {}",
-                crate::app::breez_spark::assets::format_token_display_u128(
-                    u128::from(running_total.unsigned_abs()),
-                    token.decimals,
-                ),
-                token.ticker
-            ),
-            None => format!(
-                "{} sats",
-                coincube_ui::component::amount::format_u64_as_string(
-                    running_total.unsigned_abs(),
-                    ","
-                )
-            ),
-        };
-        // Pick celebration image based on receive method.
-        // Only re-roll the quote on the first arrival so the
-        // imagery doesn't flicker when a follow-up deposit
-        // bumps the total.
-        if !already_celebrating {
-            let context = if self.method == SparkReceiveMethod::Bolt11 {
+        let arrival = crate::app::message::ReceivedPayment {
+            wallet: crate::app::message::ReceivedWallet::Spark,
+            amount: match &token {
+                Some(token) => crate::app::message::ReceivedAmount::Token {
+                    units: u128::from(amount_sat.unsigned_abs()),
+                    decimals: token.decimals,
+                    ticker: token.ticker.clone(),
+                },
+                None => crate::app::message::ReceivedAmount::Sats(amount_sat.unsigned_abs()),
+            },
+            id: Some(payment_id).filter(|id| !id.is_empty()),
+            context: if self.method == SparkReceiveMethod::Bolt11 {
                 "lightning-receive"
             } else {
                 "spark-receive"
-            };
-            self.received_celebration_context = context.to_string();
-            self.received_quote = coincube_ui::component::quote_display::random_quote(context);
-        }
+            }
+            .to_string(),
+            // A payment to the address or invoice on screen, not a claim: it
+            // is never a SideShift swap's arrival.
+            claim: false,
+        };
+        // The phase keeps the running total, so a follow-up on-chain deposit
+        // is still recognised as this receive's; the App's dialog shows each
+        // payment, over this page or wherever the user is.
         self.phase = SparkReceivePhase::Received {
             amount_sat: running_total,
             count,
         };
-        // Surface the just-received payment in the Last
-        // Transactions list the moment it arrives.
-        fetch_payments_task(self.backend.clone())
+        Task::batch([
+            // Surface the just-received payment in the Last Transactions
+            // list the moment it arrives.
+            fetch_payments_task(self.backend.clone()),
+            Task::done(Message::ShowReceivedCelebration(arrival)),
+        ])
     }
 
     fn matches_received_invoice(&self, already_celebrating: bool, bolt11: Option<&str>) -> bool {
@@ -724,11 +708,12 @@ impl SparkReceive {
         // carries no amount yet; its `PaymentSucceeded` fires the
         // splash when the transfer lands instead.
         if let Some(amount_sat) = ok.amount_sat {
-            tasks.push(Task::done(Message::ShowReceivedCelebration {
-                context: "spark-receive".to_string(),
-                amount_sat,
-                payment_id: ok.payment_id.clone(),
-            }));
+            tasks.push(Task::done(Message::ShowReceivedCelebration(
+                crate::app::message::ReceivedPayment::spark_claim(
+                    amount_sat,
+                    ok.payment_id.clone(),
+                ),
+            )));
         }
         Task::batch(tasks)
     }
@@ -830,14 +815,17 @@ impl SparkReceive {
             claim_notices: HashMap::new(),
             pending_deposit_confirmations: HashMap::new(),
             displayed_invoice: None,
-            received_amount_display: String::new(),
-            received_payment_id: None,
-            received_celebration_context: "lightning-receive".to_string(),
-            received_quote: coincube_ui::component::quote_display::random_quote(
-                "lightning-receive",
-            ),
             recent_transactions: Vec::new(),
         }
+    }
+
+    /// Puts the panel where a payment it was waiting for has arrived.
+    #[cfg(test)]
+    pub(crate) fn hold_received_for_test(&mut self) {
+        self.phase = SparkReceivePhase::Received {
+            amount_sat: 2_000,
+            count: 1,
+        };
     }
 
     pub fn phase(&self) -> &SparkReceivePhase {
@@ -977,11 +965,9 @@ impl State for SparkReceive {
             ),
             None => (None, None),
         };
-        // The received celebration takes the whole page, head included.
-        let head = (!matches!(self.phase, SparkReceivePhase::Received { .. })).then(|| {
-            // What the payer sends is picked from the THEY SEND tile.
-            crate::app::view::spark::sub_page_head(cache, "Receive")
-        });
+        // What the payer sends is picked from the THEY SEND tile. A payment
+        // that arrives is the App's dialog over this page, so the head stays.
+        let head = Some(crate::app::view::spark::sub_page_head(cache, "Receive"));
         crate::app::view::dashboard_payment(
             menu,
             cache,
@@ -1005,9 +991,6 @@ impl State for SparkReceive {
                 pending_deposit_confirmations: &self.pending_deposit_confirmations,
                 network: cache.network,
                 cube_name: &cache.cube_name,
-                received_amount_display: &self.received_amount_display,
-                received_payment_id: self.received_payment_id.as_deref(),
-                received_quote: &self.received_quote,
                 recent_transactions: &self.recent_transactions,
                 balance_sats: self.balance_sats,
                 balances: crate::app::view::spark::SparkBalances::new(
@@ -1843,6 +1826,36 @@ mod tests {
         update_with_cache(panel, &Cache::default(), msg);
     }
 
+    /// Feeds `msg` and returns the payments the panel handed to the App's
+    /// "payment received" dialog.
+    fn update_arrivals(
+        panel: &mut SparkReceive,
+        msg: SparkReceiveMessage,
+    ) -> Vec<crate::app::message::ReceivedPayment> {
+        use iced_runtime::futures::futures::{executor::block_on, StreamExt};
+        let task = State::update(
+            panel,
+            None,
+            &Cache::default(),
+            AppMessage::View(ViewMessage::SparkReceive(msg)),
+        );
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        block_on(
+            stream
+                .filter_map(|action| async move {
+                    match action {
+                        iced_runtime::Action::Output(AppMessage::ShowReceivedCelebration(
+                            payment,
+                        )) => Some(payment),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        )
+    }
+
     #[test]
     fn receive_method_labels_are_stable() {
         assert_eq!(SparkReceiveMethod::Bolt11.label(), "Lightning (BOLT11)");
@@ -2113,7 +2126,7 @@ mod tests {
         );
         assert!(matches!(panel.phase(), SparkReceivePhase::Generated(_)));
 
-        update(
+        let arrivals = update_arrivals(
             &mut panel,
             SparkReceiveMessage::PaymentReceived {
                 payment_id: "test-payment".to_string(),
@@ -2123,7 +2136,14 @@ mod tests {
             },
         );
         assert!(matches!(panel.phase(), SparkReceivePhase::Received { .. }));
-        assert_eq!(panel.received_amount_display, "12.50 USDB");
+        assert_eq!(
+            arrivals.iter().map(|p| &p.amount).collect::<Vec<_>>(),
+            [&crate::app::message::ReceivedAmount::Token {
+                units: 12_500_000,
+                decimals: 6,
+                ticker: "USDB".to_string(),
+            }]
+        );
 
         let mut panel = SparkReceive::new(None);
         update(
@@ -2196,7 +2216,7 @@ mod tests {
             &mut panel,
             SparkReceiveMessage::GenerateSucceeded(receive_ok("LNBC1Invoice")),
         );
-        update(
+        let arrivals = update_arrivals(
             &mut panel,
             SparkReceiveMessage::PaymentReceived {
                 payment_id: "test-payment".to_string(),
@@ -2213,9 +2233,18 @@ mod tests {
                 count: 1
             }
         ));
-        assert_eq!(panel.received_amount_display, "321 sats");
-        assert_eq!(panel.received_payment_id.as_deref(), Some("test-payment"));
-        assert_eq!(panel.received_celebration_context, "lightning-receive");
+        // The App's dialog gets the payment, with its ID and the Lightning
+        // quote pool.
+        assert_eq!(
+            arrivals,
+            [crate::app::message::ReceivedPayment {
+                wallet: crate::app::message::ReceivedWallet::Spark,
+                amount: crate::app::message::ReceivedAmount::Sats(321),
+                id: Some("test-payment".to_string()),
+                context: "lightning-receive".to_string(),
+                claim: false,
+            }]
+        );
         assert!(panel.qr_data.is_none());
         assert!(panel.displayed_invoice.is_none());
     }
@@ -2229,7 +2258,7 @@ mod tests {
             &mut panel,
             SparkReceiveMessage::GenerateSucceeded(receive_ok("bc1qaddress")),
         );
-        update(
+        let first = update_arrivals(
             &mut panel,
             SparkReceiveMessage::PaymentReceived {
                 payment_id: "test-payment".to_string(),
@@ -2238,10 +2267,10 @@ mod tests {
                 token: None,
             },
         );
-        update(
+        let second = update_arrivals(
             &mut panel,
             SparkReceiveMessage::PaymentReceived {
-                payment_id: "test-payment".to_string(),
+                payment_id: "second-payment".to_string(),
                 amount_sat: 50,
                 bolt11: None,
                 token: None,
@@ -2255,10 +2284,24 @@ mod tests {
                 count: 2
             }
         ));
-        assert_eq!(panel.received_amount_display, "150 sats");
-        // A running total of two payments has no single ID to show.
-        assert_eq!(panel.received_payment_id, None);
-        assert_eq!(panel.received_celebration_context, "spark-receive");
+        // Each payment goes to the App's dialog on its own; the dialog adds
+        // them up.
+        let amounts: Vec<_> = first
+            .iter()
+            .chain(&second)
+            .map(|p| p.amount.clone())
+            .collect();
+        assert_eq!(
+            amounts,
+            [
+                crate::app::message::ReceivedAmount::Sats(100),
+                crate::app::message::ReceivedAmount::Sats(50),
+            ]
+        );
+        assert!(first
+            .iter()
+            .chain(&second)
+            .all(|p| p.context == "spark-receive"));
     }
 
     #[test]
