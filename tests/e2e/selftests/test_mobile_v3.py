@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from types import SimpleNamespace
+from xml.etree import ElementTree
 
 import pytest
 
@@ -35,6 +36,15 @@ def phone(views):
     return p
 
 
+def review_xml(rows, fee=1000, *, details=(), network="Testnet4"):
+    root = ElementTree.Element("Application", visible="true")
+    for texts in [("Network fee", f"{fee:,} sats"), ("Network", network), *rows, *details]:
+        row = ElementTree.SubElement(root, "Other", visible="true", label="\n".join(texts))
+        for text in texts:
+            ElementTree.SubElement(row, "StaticText", visible="true", label=text)
+    return ElementTree.tostring(root, encoding="unicode")
+
+
 @pytest.mark.parametrize("labels,buttons,expected", [
     ({"More"}, 1, True), ({"More", "Back"}, 1, False),
     ({"More", "Back, More"}, 1, False), ({"More", "Enter your PIN"}, 1, False),
@@ -48,9 +58,11 @@ def test_v3_home_is_actual_button_not_more_heading_or_modal(labels, buttons, exp
 
 def test_v3_back_navigation_never_approves_or_restarts():
     p = phone([])
-    views = iter([{"Account", "Back, More"}, {"More", "Back"}, {"More"}])
+    views = iter([{"Account", "Back, More"}, {"Account", "Back, More"},
+                  {"More", "Back"}, {"More", "Back"}, {"More", "Back"}, {"More"}, {"More"}])
     p.labels = lambda: next(views)
     p.public_home = lambda labels: labels == {"More"}
+    p.matching_buttons = lambda _: [object()]
     clicks = []
     p.click = clicks.append
     p.restore_navigation()
@@ -116,6 +128,7 @@ def queue_phone():
     p.public_home = lambda labels: "More" in labels
     p.current_v3_cube = lambda *a: True
     p.matching_controls = lambda label: [object()]
+    p.matching_buttons = lambda label: [object()]
     p.strict = SimpleNamespace(require_delivery=lambda *a: None)
     j = journal({"cube_name": "QA Cube", "cube_id": 7, "cube_uuid": "uuid",
                  "phone_validation": {"source": "v3_cube_ui_api", "process": PROCESS,
@@ -219,6 +232,9 @@ def test_v3_exact_note_then_exact_formatted_review_still_checks_before_approve()
     p.labels = lambda: next(views)
     p.strict = SimpleNamespace(require_delivery=lambda *a: None)
     p.matching_controls = lambda _: []
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver.page_source = review_xml([("Output 1", "tb1q aa", "10,000 sats"),
+                                      ("Output 2", "tb1q bb", "99,000 sats")])
     actions = []
     p.click = p.click_line = actions.append
     p.approve("request", {"outputs": [{"address": "tb1qaa", "sats": 10000},
@@ -241,6 +257,9 @@ def test_v3_exact_note_does_not_excuse_wrong_payment_details(wrong):
     p.strict = SimpleNamespace(require_delivery=lambda *a: None)
     p.matching_controls = lambda _: []
     p.driver.execute_script = lambda *a: None
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver.page_source = review_xml([("tb1q ab" if wrong == "address" else "tb1q aa",
+        "10,001 sats" if wrong == "amount" else "10,000 sats")], fee=1001 if wrong == "fee" else 1000)
     actions = []
     p.click = p.click_line = actions.append
     with pytest.raises(Failed) as error:
@@ -285,7 +304,7 @@ def test_visibility_switch_is_exact_and_never_network_proof(initial):
 
 
 @pytest.fixture
-def runner(tmp_path):
+def runner(tmp_path, monkeypatch):
     config = {"version": 2, "account_email": "qa@example.invalid", "profile_dir": str(tmp_path / "profile"),
               "connect_rest": provisioning.REST, "connect_grpc": provisioning.GRPC,
               "ios": {"minimum_build": 51}, "amount_sats": 10000, "fee_sats": 1000}
@@ -295,7 +314,18 @@ def runner(tmp_path):
                         "account_identity": "account"}.items():
         r.pin_artifact(name, value)
     r.require_v3_cube_validation = lambda: None
-    r.require_key_generation_capacity = lambda: None
+    r.account = {"email": "qa@example.invalid", "tokens": {"access_token": "synthetic"}}
+    r.account_user_id = 98
+    r.capacity_plan = {"success": True, "data": {"entitlements": {"personalKeyLimit": 10}}}
+    r.capacity_chains = {"success": True, "data": {"count": 1, "keychains": [
+        {"id": 5, "userId": 98, "network": "testnet4", "noOfKeys": 0, "keyLimit": 10}]}}
+    def api(url, **kwargs):
+        assert kwargs["headers"]["Authorization"] == "Bearer synthetic"
+        if url.endswith("/connect/plan"):
+            return json.dumps(r.capacity_plan).encode()
+        assert url.endswith("/keychains")  # No global active network or POST.
+        return json.dumps(r.capacity_chains).encode()
+    monkeypatch.setattr(provisioning, "http", api)
     r.finish_deferred_phone_attempt = lambda _: None
     def create(*args):
         r.journal.artifact("phone_key_creation_started", True)
@@ -306,6 +336,7 @@ def runner(tmp_path):
 
 def key():
     return {"id": 8, "name": "Generated phone name", "cubeId": 7, "network": "testnet4", "status": "active",
+            "keychainId": 5,
             "fingerprint": "deadbeef", "derivationPath": "m/48'/1'/0'/2'"}
 
 
@@ -319,7 +350,7 @@ def test_generated_name_is_adopted_only_by_unique_new_id_and_cube_identity(runne
     # Same generated label on a pre-existing key is not an identity collision.
 
 
-@pytest.mark.parametrize("change", [{"cubeId": 9}, {"network": "mainnet"}, {"fingerprint": "bad"},
+@pytest.mark.parametrize("change", [{"cubeId": 9}, {"keychainId": 6}, {"network": "mainnet"}, {"fingerprint": "bad"},
                                     {"derivationPath": "m/44'/1'/0'/0'"}, {"status": "inactive"}, "extra"])
 def test_new_key_delta_refuses_wrong_identity_and_concurrent_extra_creation(runner, change):
     new = key()
@@ -417,3 +448,232 @@ def test_v3_vault_uses_explicit_sealed_mode_not_plaintext_export(runner):
     assert fields["phone_key_enrollment"]["key_id"] == "8"
     assert fields["phone_key_enrollment"]["cube_uuid"] == runner.run_id
     assert len(fields["phone_key_enrollment"]["phone_context_sha256"]) == 64
+
+
+@pytest.mark.parametrize("phase", ["More", "Account", "Advanced", "Back", "Back, More"])
+def test_public_navigation_uses_actual_button_not_decorative_alias(phase):
+    p = phone([])
+    p.labels = lambda: set()
+    taps = []
+    p.matching_controls = lambda _: pytest.fail("Public V3 navigation must select Buttons only")
+    p.matching_buttons = lambda _: [SimpleNamespace(click=lambda: taps.append(phase))]
+    p.click(phase)
+    assert taps == [phase]
+    p.matching_buttons = lambda _: [object(), object()]
+    with pytest.raises(Blocked) as error:
+        p.click(phase)
+    assert error.value.code == "PHONE_SELECTOR" and "public_v3=" in str(error.value)
+
+
+@pytest.mark.parametrize("blocking", ["journal", "lookup"])
+def test_original_queue_deadline_includes_journal_and_control_lookup(monkeypatch, blocking):
+    p, j = queue_phone()
+    now = [0.0]
+    monkeypatch.setattr("harness.phone.time.monotonic", lambda: now[0])
+    taps = []
+    element = SimpleNamespace(click=lambda: taps.append(True))
+    if blocking == "journal":
+        save = j.artifact
+        def delayed(name, value):
+            save(name, value)
+            now[0] = 6
+        j.artifact = delayed
+    def lookup(_):
+        if blocking == "lookup":
+            now[0] = 6
+        return [element]
+    p.matching_buttons = lookup
+    with pytest.raises(Blocked):
+        p.open_v3_queue("request", "session", j, 5, before_queue=lambda: True)
+    assert taps == []
+
+
+def test_selector_context_never_echoes_arbitrary_or_pin_labels(monkeypatch):
+    p = phone([])
+    p.labels = lambda: set()
+    p.matching_controls = lambda _: [object(), object()]
+    for label in ("1", "private@example.invalid", "arbitrary-private-value"):
+        with pytest.raises(Blocked) as error:
+            p.click(label)
+        assert label not in str(error.value) and "public_v3=" not in str(error.value)
+
+
+@pytest.mark.parametrize("mutation", ["account", "network", "duplicate", "limit", "plan", "mixed", "count", "bool"])
+def test_fresh_capacity_real_contract_refuses_unverified_state(runner, mutation):
+    row = runner.capacity_chains["data"]["keychains"][0]
+    keys = []
+    if mutation == "account": row["userId"] = 99
+    if mutation == "network": row["network"] = "mainnet"
+    if mutation == "duplicate":
+        runner.capacity_chains["data"]["keychains"].append({**row, "id": 6})
+        runner.capacity_chains["data"]["count"] = 2
+    if mutation == "limit": row["noOfKeys"] = row["keyLimit"]
+    if mutation == "plan": runner.capacity_plan["data"] = {}
+    if mutation == "mixed": keys = [{**key(), "keychainId": 6}]
+    if mutation == "count": runner.capacity_chains["data"]["count"] = 2
+    if mutation == "bool": row["id"] = True
+    with pytest.raises(Blocked):
+        runner.require_v3_creation_capacity(keys)
+
+
+def test_fresh_capacity_needs_no_prior_signer_or_active_network(runner):
+    assert runner.require_v3_creation_capacity([]) == 5
+    row = runner.capacity_chains["data"]["keychains"][0]
+    row["network"] = ""
+    assert runner.require_v3_creation_capacity([]) == 5
+    row["noOfKeys"] = 1
+    with pytest.raises(Blocked): runner.require_v3_creation_capacity([])
+
+
+def test_creation_binding_and_baseline_are_one_atomic_checkpoint(runner, monkeypatch):
+    before = deepcopy(runner.journal.data)
+    runner.keys = lambda: []
+    snapshots = []
+    def interrupted():
+        snapshots.append(deepcopy(runner.journal.data))
+        raise OSError("synthetic interruption before replace")
+    monkeypatch.setattr(runner.journal, "save", interrupted)
+    with pytest.raises(OSError): runner.stage_v3_phone_key()
+    assert set(snapshots[0]["artifacts"]) >= {"v3_key_creation", "baseline_key_ids"}
+    assert runner.journal.data == before
+    assert "phone_key_creation_started" not in runner.artifacts
+
+
+def test_existing_baseline_cannot_be_replaced(runner):
+    runner.journal.artifact("baseline_key_ids", ["999"])
+    runner.keys = lambda: []
+    with pytest.raises(Failed): runner.stage_v3_phone_key()
+    assert "v3_key_creation" not in runner.artifacts
+
+
+def test_non_strict_account_receipt_requires_same_before_after_process(runner):
+    runner.strict = None
+    runner.deferred_phone_purpose = None
+    runner.onboarding.setup = lambda: None
+    runner.phone.check_account = lambda _: None
+    processes = iter([PROCESS, {**PROCESS, "pid": 43}])
+    runner.phone.process_identity = lambda: next(processes)
+    with pytest.raises(Failed) as error: runner.stage_phone_setup()
+    assert error.value.code == "PHONE_PROCESS" and "phone_account_validation" not in runner.artifacts
+
+
+@pytest.mark.parametrize("mutation", [None, "swap", "wrong_detail", "duplicate", "fee_total", "crossframe"])
+def test_review_rows_pair_outputs_and_only_join_proven_change_by_position(mutation):
+    outputs = [{"address": "tb1qrecipient", "sats": 10000}, {"address": "tb1qchange", "sats": 99000}]
+    rows = [("Output 1", "tb1qrecipient", "10,000 sats"), ("Output 2", "Back to this Vault", "99,000 sats")]
+    details = [("Output 2 goes back to this Vault at", "tb1qchange")]
+    if mutation == "swap": rows = [("Output 1", "tb1qrecipient", "99,000 sats"), ("Output 2", "Back to this Vault", "10,000 sats")]
+    if mutation == "wrong_detail": details = [("Output 1 goes back to this Vault at", "tb1qchange")]
+    if mutation == "duplicate": rows.append(rows[0])
+    xml = review_xml(rows, details=details)
+    if mutation == "fee_total": xml = xml.replace("Network fee", "Leaving this Vault")
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    p.driver = SimpleNamespace(page_source=xml)
+    if mutation in ("swap", "wrong_detail", "duplicate"):
+        with pytest.raises(Failed): p.read_v3_review(outputs, 1000, {})
+    elif mutation == "fee_total": assert not p.read_v3_review(outputs, 1000, {})
+    elif mutation == "crossframe":
+        observed = {}
+        assert p.read_v3_review(outputs, 1000, observed)
+        p.driver.page_source = xml.replace("99,000 sats", "98,000 sats")
+        with pytest.raises(Failed): p.read_v3_review(outputs, 1000, observed)
+    else: assert p.read_v3_review(outputs, 1000, {})
+
+
+def test_review_button_can_coexist_with_non_route_approval_alert():
+    p, j = queue_phone()
+    views = iter([{"More", "Review", "A payment needs your approval"}, {"Approve this payment?", "Back"}, {"Pending Requests"}])
+    p.labels = lambda: next(views)
+    actions = []
+    p.click = lambda label, **_: actions.append(label)
+    p.open_v3_queue("request", "session", j, 5, before_queue=lambda: True)
+    assert actions == ["Review", "Back"]
+
+
+@pytest.mark.parametrize("changed", [None, "process", "api", "proof"])
+def test_strict_resumed_cube_validation_never_navigates(runner, monkeypatch, changed):
+    row = {"id": 7, "uuid": runner.run_id, "name": "QA Cube", "userId": 98, "network": "testnet4", "status": "active"}
+    def api(url, **_):
+        return json.dumps({"success": True, "data": [] if url.endswith("shared-with-me") else [row]}).encode()
+    monkeypatch.setattr(provisioning, "http", api)
+    runner.phone.check_fixture = lambda *_: pytest.fail("No navigation after strict request")
+    validation = {**runner.phone_validation_identity(), "source": "v3_cube_ui_api", "cube_id": 7,
+                  "cube_uuid": runner.run_id, "cube_name": "QA Cube", "process": dict(PROCESS)}
+    runner.journal.artifact("phone_validation", validation)
+    runner.journal.artifact("strict_request", {"binding": {"phone_validation": deepcopy(validation)}})
+    runner.require_v3_cube_validation = lambda: provisioning.FreshRunner.require_v3_cube_validation(runner)
+    runner.strict = SimpleNamespace(requested=True)
+    if changed == "process": runner.phone.process_identity = lambda: {**PROCESS, "pid": 43}
+    if changed == "api": row["network"] = "mainnet"
+    if changed == "proof": runner.artifacts["strict_request"]["binding"]["phone_validation"]["cube_id"] = 8
+    if changed:
+        with pytest.raises(Blocked): runner.validate_v3_cube()
+    else: runner.validate_v3_cube()
+
+
+def test_capacity_after_baseline_never_calls_cleanup(runner, monkeypatch):
+    runner.config['qa_cleanup'] = {'version': 1, 'preserve_runs': []}
+    runner.keys = lambda: []
+    runner.journal.artifact('baseline_key_ids', [])
+    monkeypatch.setattr(provisioning.qa_cleanup, 'reconcile_capacity', lambda _: pytest.fail('No cleanup after baseline'))
+    monkeypatch.setattr(provisioning.qa_cleanup, 'ensure_capacity', lambda _: pytest.fail('No cleanup after baseline'))
+    row = runner.capacity_chains['data']['keychains'][0]
+    row['noOfKeys'] = row['keyLimit']
+    with pytest.raises(Blocked) as error: runner.preflight_capacity()
+    assert error.value.code == 'SIGNER_LIMIT'
+
+
+def test_single_output_cannot_join_unrelated_address_and_amount_nodes():
+    p = phone([])
+    p.process_identity = lambda: dict(PROCESS)
+    root = ElementTree.fromstring(review_xml([]))
+    ElementTree.SubElement(root, 'Other', visible='true', label='tb1qrecipient')
+    ElementTree.SubElement(root, 'Other', visible='true', label='10,000 sats')
+    p.driver = SimpleNamespace(page_source=ElementTree.tostring(root, encoding='unicode'))
+    assert not p.read_v3_review([{'address': 'tb1qrecipient', 'sats': 10000}], 1000, {})
+
+
+@pytest.mark.parametrize('invalid', ['plan_limit', 'plan_type', 'chains_type', 'empty'])
+def test_fresh_capacity_missing_or_untyped_contract_refuses(runner, invalid):
+    if invalid == 'plan_limit': runner.capacity_plan['data']['entitlements']['personalKeyLimit'] = 0
+    if invalid == 'plan_type': runner.capacity_plan = []
+    if invalid == 'chains_type': runner.capacity_chains = []
+    if invalid == 'empty': runner.capacity_chains['data'] = {'count': 0, 'keychains': []}
+    with pytest.raises(Blocked): runner.require_v3_creation_capacity([])
+
+
+@pytest.mark.parametrize('changed', [None, 'stage', 'account', 'process', 'pinned'])
+def test_postrequest_prepin_setup_reuses_only_passed_same_process_proof(runner, changed):
+    observed = []
+    runner.strict = SimpleNamespace(requested=True, observe=lambda: observed.append(True))
+    runner.onboarding.setup = lambda: pytest.fail('No post-request setup UI')
+    runner.phone.check_account = lambda *_: pytest.fail('No post-request account UI')
+    runner.require_v3_cube_validation = lambda: provisioning.FreshRunner.require_v3_cube_validation(runner)
+    validation = {**runner.phone_validation_identity(), 'source': 'v3_cube_ui_api', 'cube_id': 7,
+                  'cube_uuid': runner.run_id, 'cube_name': 'QA Cube', 'process': dict(PROCESS)}
+    runner.journal.artifact('phone_validation', validation)
+    runner.journal.artifact('phone_account_validation', {'account': 'account', 'device': 'device', 'process': dict(PROCESS), 'source': 'v3_account_ui'})
+    runner.journal.artifact('strict_request', {'binding': {'phone_validation': deepcopy(validation)}})
+    runner.journal.data['stages']['phone_setup'] = {'status': 'passed'}
+    if changed == 'stage': runner.journal.data['stages']['phone_setup']['status'] = 'blocked'
+    if changed == 'account': runner.artifacts['phone_account_validation']['account'] = 'other'
+    if changed == 'process': runner.phone.process_identity = lambda: {**PROCESS, 'pid': 43}
+    if changed == 'pinned': runner.artifacts['strict_request']['binding']['phone_validation']['cube_id'] = 8
+    before = deepcopy(runner.artifacts)
+    if changed:
+        with pytest.raises(Failed): runner.stage_phone_setup()
+    else: runner.stage_phone_setup()
+    assert observed == [True] and runner.artifacts == before
+
+
+def test_created_key_reconciliation_does_not_require_another_free_slot(runner):
+    runner.keys = lambda: []
+    with pytest.raises(Blocked): runner.stage_v3_phone_key()
+    assert runner.artifacts['phone_key_creation_started'] is True
+    runner.keys = lambda: [key()]
+    runner.capacity_chains['data']['keychains'][0]['noOfKeys'] = 10
+    runner.onboarding.create_v3_key = lambda *_: pytest.fail('No repeated creation')
+    runner.onboarding.reconcile_pin = lambda _: None
+    runner.stage_v3_phone_key()
+    assert runner.artifacts['target_key_id'] == '8'

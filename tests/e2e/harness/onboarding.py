@@ -36,15 +36,20 @@ class Onboarding:
         self.store = store
         self.identity = identity + ":" + phone.device_digest
 
-    def wait(self, *choices):
+    def wait(self, *choices, public_home=False):
         until = time.monotonic() + self.deadline
         while True:
             labels = self.phone.labels()
-            if any(label in labels for label in choices):
+            if (any(label in labels for label in choices)
+                    or (public_home and self.is_public_home(labels))):
                 return labels
             if time.monotonic() >= until:
                 raise Blocked("PHONE_FLOW", "The expected Keychain setup screen did not appear.")
             time.sleep(.5)
+
+    def is_public_home(self, labels):
+        return (self.phone.public_home(labels) if getattr(self.phone, "v3", False)
+                else {"Home", "Cubes", "Settings"} <= labels)
 
     def fields(self):
         from appium.webdriver.common.appiumby import AppiumBy
@@ -309,15 +314,19 @@ class Onboarding:
             self.save(state)
             self.phone.labels()  # Stop if an OS/auth prompt took foreground.
             button.click()  # Exactly one dispatch; every click error is uncertain.
-            labels = self.wait("Go to home", "Home")
-        if "Go to home" in labels or {"Home", "Cubes", "Settings"} <= labels:
+            labels = (self.wait("Go to home", public_home=True) if getattr(self.phone, "v3", False)
+                      else self.wait("Go to home", "Home"))
+        if "Go to home" in labels or self.is_public_home(labels):
             if not self.recovery_submitted(state):
                 raise Blocked("RECOVERY_UNVERIFIED", "Setup completion requires the saved phrase, both PIN entries and recovery submission intent.")
             state["verified"] = True
             self.save(state)
             if "Go to home" in labels:
                 self.phone.click("Go to home")
-                self.wait("Home")
+                if getattr(self.phone, "v3", False):
+                    self.wait(public_home=True)
+                else:
+                    self.wait("Home")
             return state["pin"]
         raise Blocked("PHONE_SETUP_STATE", "Keychain setup did not reach its verified recovery completion state.")
 

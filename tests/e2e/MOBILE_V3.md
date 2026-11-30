@@ -59,3 +59,20 @@ The original session-bound empty-entry markers and correlated refresh gates are
 unchanged. The production V3 PIN sheet is not substituted or certified by this
 adapter. Screenshot protection stays enabled; no raw UI tree, PIN or screenshots
 are logged by these changes. Source/synthetic checks do not claim a live pass.
+
+Fresh V3 capacity is read from the authenticated `/keychains` list wrapper and
+Connect plan, bound to the QA owner and intended Testnet4 network. It does not
+require a previous QA signer or recovery label. A sole positively empty
+networkless signup row is supported, matching Mobile's enrollment resolver;
+otherwise a missing Testnet4 keychain refuses rather than creating or guessing
+one. The selected keychain ID is checkpointed atomically with the fresh key
+baseline and must match the resulting API key. Cleanup cannot run after that
+baseline is recorded.
+
+Review checks pair each destination and amount within its minimal AX output
+row, and require a separate Network fee row. Hidden change addresses may join
+only the matching source-defined one-based Output position in Details.
+Conflicting observations, duplicate positions, cross-process frames and swapped
+amounts refuse. Public V3 navigation uses enabled Buttons only; selector failures
+carry a fixed public phase code, never arbitrary labels or UI content. Back
+transition waits observe the acknowledged destination without replaying a tap.

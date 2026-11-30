@@ -93,6 +93,15 @@ class Journal:
         self.data["artifacts"][name] = value
         self.save()
 
+    def artifact_batch(self, values):
+        previous = self.data["artifacts"]
+        self.data["artifacts"] = {**previous, **values}
+        try:
+            self.save()  # One atomic checkpoint, never half of a binding pair.
+        except BaseException:
+            self.data["artifacts"] = previous
+            raise
+
     def outcome(self, stage, status, code=""):
         self.data["stages"][stage] = {"status": status, "code": code, "at": int(time.time())}
         self.save()
