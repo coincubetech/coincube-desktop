@@ -248,7 +248,7 @@ use its opaque `wallet_id` (wallet-setup clients cannot list wallets); to treat
 `syncing` and `sync_failing` balances as incomplete and `wallet_unavailable`
 as unreadable rather than empty; that no tool signs, broadcasts, saves a spend,
 approves wallet creation or creates a wallet, while preparation tools create
-session drafts and a transaction preparation reserves a change address, so
+session drafts and a transaction preparation can reserve a change address, so
 retries reuse the same `request_id` and the user completes every draft in
 COINCUBE Desktop; to pass the paired Cube's exact network to preparation calls;
 and never to ask for seeds, keys, PINs or passwords. The text contains no wallet data, credentials or
@@ -258,7 +258,7 @@ and desktop authorization still apply on their own.
 | Tool | Input | Result / limitations |
 |---|---|---|
 | `coincube_get_capabilities` | `{}` | Public static build metadata only; no installed-wallet inventory or live consent. Schema version 2 reports supported exact chains and build capabilities; direct MCP wallet creation is prohibited by design. |
-| `coincube_list_wallets` | `{}` | Only the authorized active Vault; opaque session ID and generic display name. |
+| `coincube_list_wallets` | `{}` | Only the authorized active Vault; an opaque ID scoped to this client's authorization and a generic display name. |
 | `coincube_get_wallet_summary` | `{"wallet_id":"…"}` | Confirmed, unconfirmed and available sats, network and sync state. |
 | `coincube_get_transactions` | `{"wallet_id":"…","limit":20}` | Up to 50 most recent confirmed activities, newest first. Rows contain a session activity id, coarse kind (`incoming`, `outgoing`, `self_transfer`) and `confirmed` status. No exact amount, time, block height, chain id, pending history or pagination cursor. |
 | `coincube_get_wallet_policy_summary` | `{"wallet_id":"…"}` | Deterministic script type, thresholds, key counts, relative recovery delays in blocks. |

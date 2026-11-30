@@ -100,7 +100,7 @@ impl Request {
 pub struct WalletMetadata {
     /// Exact chain identity, including the Bitcoin Blake2b fork where applicable.
     pub network: String,
-    /// Opaque identity valid only in the current authorized session.
+    /// Opaque identity scoped to this client's authorization.
     pub wallet_id: String,
     /// Generic wallet name; user-authored labels are not exported.
     pub display_name: String,
