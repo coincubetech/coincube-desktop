@@ -21,6 +21,7 @@ use coincube_ui::{
     widget::{action::Action, Button, Column, Container, Element, Row},
 };
 
+use crate::chain::ChainIdExt;
 use crate::{
     app::{
         cache::Cache,
@@ -224,7 +225,14 @@ fn tx_list_view(
         TransactionDirection::SelfTransfer => "",
     };
     let details = list_details(tx, chain, light, title, direction, show_direction_badges);
-    let amount_column = list_amount(amount, sign, bitcoin_unit, fiat_converter, mask_amounts);
+    let amount_column = list_amount(
+        amount,
+        sign,
+        bitcoin_unit,
+        bitcoin_unit.label_for(chain.ticker()),
+        fiat_converter,
+        mask_amounts,
+    );
     Container::new(
         Button::new(
             Row::new()
@@ -521,6 +529,7 @@ fn list_amount<'a>(
     amount: &coincube_core::miniscript::bitcoin::Amount,
     sign: &'static str,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     fiat_converter: Option<FiatAmountConverter>,
     mask_amounts: bool,
 ) -> Column<'a, Message> {
@@ -532,7 +541,7 @@ fn list_amount<'a>(
             .push(if mask_amounts {
                 Row::new().push(text("••••••").size(P2_SIZE))
             } else {
-                amount_with_size_and_unit(amount, P2_SIZE, bitcoin_unit)
+                amount_with_size_and_unit_labelled(amount, P2_SIZE, bitcoin_unit, unit_text)
             }),
     );
     if let Some(converter) = fiat_converter.filter(|_| !mask_amounts) {
@@ -679,7 +688,12 @@ fn history_amount_summary<'a>(
             .push(Container::new(if cache.balance_amounts_masked() {
                 Row::new().push(text("••••••").size(H1_SIZE))
             } else {
-                amount_with_size_and_unit(display_amount, H1_SIZE, bitcoin_unit)
+                amount_with_size_and_unit_labelled(
+                    display_amount,
+                    H1_SIZE,
+                    bitcoin_unit,
+                    bitcoin_unit.label_for(cache.chain().ticker()),
+                )
             }))
             .push(
                 cache
@@ -707,7 +721,12 @@ fn history_amount_summary<'a>(
                     .push(if cache.balance_amounts_masked() {
                         Row::new().push(text("••••••").size(H3_SIZE))
                     } else {
-                        amount_with_size_and_unit(&fee_amount, H3_SIZE, bitcoin_unit)
+                        amount_with_size_and_unit_labelled(
+                            &fee_amount,
+                            H3_SIZE,
+                            bitcoin_unit,
+                            bitcoin_unit.label_for(cache.chain().ticker()),
+                        )
                     })
                     .push(text(" ").size(H3_SIZE))
                     .push(

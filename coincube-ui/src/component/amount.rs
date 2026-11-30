@@ -25,8 +25,14 @@ impl BitcoinDisplayUnit {
     /// The uppercase label shown next to an amount ("BTC" / "SATS"), matching
     /// how amounts render throughout the UI.
     pub fn label(&self) -> &'static str {
+        self.label_for("BTC")
+    }
+
+    /// The label with `btc` in place of "BTC", for a chain whose whole-coin
+    /// ticker differs ("BTCB2" on Bitcoin Blake2b). "SATS" is shared.
+    pub fn label_for(&self, btc: &'static str) -> &'static str {
         match self {
-            BitcoinDisplayUnit::BTC => "BTC",
+            BitcoinDisplayUnit::BTC => btc,
             BitcoinDisplayUnit::Sats => "SATS",
         }
     }
@@ -101,11 +107,17 @@ pub fn amount_with_size_and_colors<'a, T: 'a>(
         color_before,
         color_after,
         BitcoinDisplayUnit::BTC,
+        BitcoinDisplayUnit::BTC.label(),
     )
 }
 
 pub fn unconfirmed_amount_with_size<'a, T: 'a>(a: &Amount, size: u32) -> Row<'a, T> {
-    render_unconfirmed_amount(a.to_formatted_string(), size, BitcoinDisplayUnit::BTC)
+    render_unconfirmed_amount(
+        a.to_formatted_string(),
+        size,
+        BitcoinDisplayUnit::BTC,
+        BitcoinDisplayUnit::BTC.label(),
+    )
 }
 
 /// Amount with default size and colors, respecting display unit preference.
@@ -119,7 +131,18 @@ pub fn amount_with_size_and_unit<'a, T: 'a>(
     size: u32,
     unit: BitcoinDisplayUnit,
 ) -> Row<'a, T> {
-    amount_with_size_colors_and_unit(a, size, color::GREY_3, None, unit)
+    amount_with_size_and_unit_labelled(a, size, unit, unit.label())
+}
+
+/// [`amount_with_size_and_unit`] with the unit word given, from
+/// [`BitcoinDisplayUnit::label_for`].
+pub fn amount_with_size_and_unit_labelled<'a, T: 'a>(
+    a: &Amount,
+    size: u32,
+    unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
+) -> Row<'a, T> {
+    amount_with_size_colors_and_unit_labelled(a, size, color::GREY_3, None, unit, unit_text)
 }
 
 /// Amount with given size, colors, and display unit.
@@ -130,12 +153,32 @@ pub fn amount_with_size_colors_and_unit<'a, T: 'a>(
     color_after: Option<Color>,
     unit: BitcoinDisplayUnit,
 ) -> Row<'a, T> {
+    amount_with_size_colors_and_unit_labelled(
+        a,
+        size,
+        color_before,
+        color_after,
+        unit,
+        unit.label(),
+    )
+}
+
+/// [`amount_with_size_colors_and_unit`] with the unit word given.
+pub fn amount_with_size_colors_and_unit_labelled<'a, T: 'a>(
+    a: &Amount,
+    size: u32,
+    color_before: Color,
+    color_after: Option<Color>,
+    unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
+) -> Row<'a, T> {
     render_amount(
         a.to_formatted_string_with_unit(unit),
         size,
         color_before,
         color_after,
         unit,
+        unit_text,
     )
 }
 
@@ -150,6 +193,18 @@ pub fn amount_figure<'a, T: 'a>(
     weight: iced::Font,
     unit: BitcoinDisplayUnit,
 ) -> Row<'a, T> {
+    amount_figure_labelled(a, size, line_height, weight, unit, unit.label())
+}
+
+/// [`amount_figure`] with the unit word given.
+pub fn amount_figure_labelled<'a, T: 'a>(
+    a: &Amount,
+    size: f32,
+    line_height: f32,
+    weight: iced::Font,
+    unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
+) -> Row<'a, T> {
     let line = iced::widget::text::LineHeight::Relative(line_height);
     let (before, after) = split_figure(a.to_formatted_string_with_unit(unit), unit);
     let spacing = if size > P1_SIZE as f32 { 10 } else { 5 };
@@ -161,7 +216,7 @@ pub fn amount_figure<'a, T: 'a>(
                 .color(color::GREY_3),
             text(after).size(size).line_height(line).font(weight),
         ],
-        text(unit.label())
+        text(unit_text)
             .size(size)
             .line_height(line)
             .color(color::GREY_3),
@@ -175,7 +230,17 @@ pub fn unconfirmed_amount_with_size_and_unit<'a, T: 'a>(
     size: u32,
     unit: BitcoinDisplayUnit,
 ) -> Row<'a, T> {
-    render_unconfirmed_amount(a.to_formatted_string_with_unit(unit), size, unit)
+    unconfirmed_amount_with_size_and_unit_labelled(a, size, unit, unit.label())
+}
+
+/// [`unconfirmed_amount_with_size_and_unit`] with the unit word given.
+pub fn unconfirmed_amount_with_size_and_unit_labelled<'a, T: 'a>(
+    a: &Amount,
+    size: u32,
+    unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
+) -> Row<'a, T> {
+    render_unconfirmed_amount(a.to_formatted_string_with_unit(unit), size, unit, unit_text)
 }
 
 //
@@ -272,9 +337,9 @@ fn render_amount<'a, T: 'a>(
     color_before: Color,
     color_after: Option<Color>,
     unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
 ) -> Row<'a, T> {
     let spacing = if size > P1_SIZE { 10 } else { 5 };
-    let unit_text = unit.label();
 
     let (before, after) = split_figure(amount, unit);
 
@@ -295,10 +360,10 @@ fn render_amount<'a, T: 'a>(
 fn render_unconfirmed_amount<'a, T: 'a>(
     amount: String,
     size: u32,
-    unit: BitcoinDisplayUnit,
+    _unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
 ) -> Row<'a, T> {
     let spacing = if size > P1_SIZE { 10 } else { 5 };
-    let unit_text = unit.label();
 
     Row::with_children(vec![
         text(amount).size(size).color(color::GREY_3).into(),
@@ -439,6 +504,9 @@ mod tests {
         let amount = Amount::from_sat(123_456_789);
 
         assert_eq!(BitcoinDisplayUnit::default(), BitcoinDisplayUnit::Sats);
+        assert_eq!(BitcoinDisplayUnit::BTC.label_for("BTCB2"), "BTCB2");
+        assert_eq!(BitcoinDisplayUnit::Sats.label_for("BTCB2"), "SATS");
+        assert_eq!(BitcoinDisplayUnit::BTC.label(), "BTC");
         assert_eq!(BitcoinDisplayUnit::BTC.to_string(), "BTC");
         assert_eq!(BitcoinDisplayUnit::Sats.to_string(), "sats");
         assert_eq!(

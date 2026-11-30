@@ -19,8 +19,9 @@ use coincube_ui::{
     color,
     component::{
         amount::{
-            amount_figure, amount_with_size_and_unit, amount_with_size_colors_and_unit,
-            unconfirmed_amount_with_size_and_unit, BitcoinDisplayUnit, DisplayAmount,
+            amount_figure_labelled, amount_with_size_and_unit_labelled,
+            amount_with_size_colors_and_unit_labelled,
+            unconfirmed_amount_with_size_and_unit_labelled, BitcoinDisplayUnit, DisplayAmount,
         },
         spinner,
         tenshu::BalanceTier,
@@ -121,6 +122,9 @@ pub struct WalletHeaderProps<M> {
     pub fiat: Option<FiatAmount>,
     pub balance_masked: bool,
     pub bitcoin_unit: BitcoinDisplayUnit,
+    /// The whole-coin word for the BTC unit: "BTC", or "BTCB2" on Bitcoin
+    /// Blake2b (`ChainIdExt::ticker`).
+    pub btc_ticker: &'static str,
     pub variant: HeaderVariant,
     pub sync: SyncState,
     pub unconfirmed: Option<UnconfirmedBalance>,
@@ -155,6 +159,7 @@ impl<M> WalletHeaderProps<M> {
             fiat,
             balance_masked,
             bitcoin_unit,
+            btc_ticker: "BTC",
             variant,
             sync: SyncState::Synced,
             unconfirmed: None,
@@ -164,6 +169,12 @@ impl<M> WalletHeaderProps<M> {
             on_swap,
             on_swap_focus: None,
         }
+    }
+
+    /// Name the BTC unit after this chain's ticker.
+    pub fn with_btc_ticker(mut self, ticker: &'static str) -> Self {
+        self.btc_ticker = ticker;
+        self
     }
 
     pub fn with_swap_focus(mut self, id: Id, focus: fn(Id) -> M) -> Self {
@@ -183,6 +194,7 @@ pub fn wallet_header<'a, M: Clone + 'static>(props: WalletHeaderProps<M>) -> Col
         fiat,
         balance_masked,
         bitcoin_unit,
+        btc_ticker,
         variant,
         sync,
         unconfirmed,
@@ -192,6 +204,7 @@ pub fn wallet_header<'a, M: Clone + 'static>(props: WalletHeaderProps<M>) -> Col
         on_swap,
         on_swap_focus,
     } = props;
+    let unit_text = bitcoin_unit.label_for(btc_ticker);
 
     let (primary, secondary) = balance_rows(
         &sync,
@@ -199,6 +212,7 @@ pub fn wallet_header<'a, M: Clone + 'static>(props: WalletHeaderProps<M>) -> Col
         fiat.as_ref(),
         balance_masked,
         bitcoin_unit,
+        unit_text,
         variant,
         display_mode,
     );
@@ -244,10 +258,11 @@ pub fn wallet_header<'a, M: Clone + 'static>(props: WalletHeaderProps<M>) -> Col
                 .spacing(10)
                 .align_y(Alignment::Center)
                 .push(text("+").size(H3_SIZE).style(theme::text::secondary))
-                .push(unconfirmed_amount_with_size_and_unit::<M>(
+                .push(unconfirmed_amount_with_size_and_unit_labelled::<M>(
                     &u.amount,
                     H3_SIZE,
                     bitcoin_unit,
+                    unit_text,
                 ))
                 .push(
                     text("unconfirmed")
@@ -269,9 +284,9 @@ pub fn wallet_header<'a, M: Clone + 'static>(props: WalletHeaderProps<M>) -> Col
     };
 
     let pending_send_row: Option<Element<'a, M>> = (!balance_masked && pending_send_sats > 0)
-        .then(|| pending_row(pending_send_sats, bitcoin_unit, "-"));
+        .then(|| pending_row(pending_send_sats, bitcoin_unit, unit_text, "-"));
     let pending_receive_row: Option<Element<'a, M>> = (!balance_masked && pending_receive_sats > 0)
-        .then(|| pending_row(pending_receive_sats, bitcoin_unit, "+"));
+        .then(|| pending_row(pending_receive_sats, bitcoin_unit, unit_text, "+"));
 
     Column::<'a, M>::new()
         .spacing(4)
@@ -283,12 +298,14 @@ pub fn wallet_header<'a, M: Clone + 'static>(props: WalletHeaderProps<M>) -> Col
         .push_maybe(pending_receive_row)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn balance_rows<'a, M: Clone + 'static>(
     sync: &SyncState,
     sats: Amount,
     fiat: Option<&FiatAmount>,
     balance_masked: bool,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     variant: HeaderVariant,
     display_mode: DisplayMode,
 ) -> (Element<'a, M>, Element<'a, M>) {
@@ -306,12 +323,13 @@ fn balance_rows<'a, M: Clone + 'static>(
     } else {
         // The tier's line box and weight, as the fiat figure and the mask,
         // so flipping units never changes the header's height.
-        amount_figure::<M>(
+        amount_figure_labelled::<M>(
             &sats,
             tier.figure_size(),
             tier.figure_line_height(),
             font::SEMIBOLD,
             bitcoin_unit,
+            unit_text,
         )
         .into()
     };
@@ -322,9 +340,13 @@ fn balance_rows<'a, M: Clone + 'static>(
             .into()
     } else {
         match sync {
-            SyncState::Synced | SyncState::Stale { .. } => {
-                amount_with_size_and_unit::<M>(&sats, secondary_size, bitcoin_unit).into()
-            }
+            SyncState::Synced | SyncState::Stale { .. } => amount_with_size_and_unit_labelled::<M>(
+                &sats,
+                secondary_size,
+                bitcoin_unit,
+                unit_text,
+            )
+            .into(),
             SyncState::Unknown { .. } => text(UNKNOWN_AMOUNT)
                 .size(secondary_size)
                 .style(theme::text::secondary)
@@ -333,13 +355,19 @@ fn balance_rows<'a, M: Clone + 'static>(
                 .push(spinner::Carousel::new(
                     Duration::from_millis(1000),
                     vec![
-                        amount_with_size_and_unit::<M>(&sats, secondary_size, bitcoin_unit),
-                        amount_with_size_colors_and_unit::<M>(
+                        amount_with_size_and_unit_labelled::<M>(
+                            &sats,
+                            secondary_size,
+                            bitcoin_unit,
+                            unit_text,
+                        ),
+                        amount_with_size_colors_and_unit_labelled::<M>(
                             &sats,
                             secondary_size,
                             color::GREY_3,
                             Some(color::GREY_3),
                             bitcoin_unit,
+                            unit_text,
                         ),
                     ],
                 ))
@@ -549,6 +577,7 @@ fn warning_row<'a, M: 'a>(message: String) -> Element<'a, M> {
 fn pending_row<'a, M: 'a>(
     sats: u64,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     sign: &'static str,
 ) -> Element<'a, M> {
     Row::<'a, M>::new()
@@ -556,10 +585,11 @@ fn pending_row<'a, M: 'a>(
         .align_y(Alignment::Center)
         .push(warning_icon().size(12).style(theme::text::secondary))
         .push(text(sign).size(P2_SIZE).style(theme::text::secondary))
-        .push(amount_with_size_and_unit::<M>(
+        .push(amount_with_size_and_unit_labelled::<M>(
             &Amount::from_sat(sats),
             P2_SIZE,
             bitcoin_unit,
+            unit_text,
         ))
         .push(
             text(localized_copy("pending"))

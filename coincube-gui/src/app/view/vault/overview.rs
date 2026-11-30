@@ -376,7 +376,7 @@ pub fn vault_overview_view<'a>(
     let history_unknown = matches!(sync, SyncState::Unknown { .. });
     let voice = empty_vault_voice(chain, total_balance, &sync, mask_amounts || alert.is_some());
     let primary = Figure::new(total_balance.to_formatted_string_with_unit(bitcoin_unit))
-        .unit(bitcoin_unit.label());
+        .unit(bitcoin_unit.label_for(crate::chain::ChainIdExt::ticker(chain)));
     let secondary = fiat_balance
         .as_ref()
         .map(|f| Figure::new(f.to_formatted_string()).unit(f.currency().to_string()));
@@ -432,6 +432,7 @@ pub fn vault_overview_view<'a>(
                                 fiat: fiat_balance,
                                 balance_masked: mask_amounts,
                                 bitcoin_unit,
+                                btc_ticker: crate::chain::ChainIdExt::ticker(chain),
                                 variant: HeaderVariant::Landing,
                                 sync,
                                 unconfirmed: None,
@@ -1342,6 +1343,50 @@ mod capture_tests {
                 .map(|(v, _)| v.as_str())
                 .collect();
             assert_eq!(names, [asset], "{chain:?}");
+        }
+    }
+
+    /// In the BTC unit the figure names the chain's ticker: "BTCB2" on
+    /// Bitcoin Blake2b, "BTC" on Bitcoin.
+    #[test]
+    fn the_btc_unit_names_the_cubes_ticker() {
+        let balance = bitcoin::Amount::from_sat(250_000);
+        let zero = bitcoin::Amount::ZERO;
+        for (chain, ticker, other) in [
+            (crate::chain::ChainId::Bitcoin, "BTC", "BTCB2"),
+            (crate::chain::ChainId::BitcoinBlake2b, "BTCB2", "BTC"),
+        ] {
+            let mounted = capture::inspect(
+                "vault-btc-unit",
+                vault_overview_view(
+                    &balance,
+                    &zero,
+                    &None,
+                    None,
+                    &[],
+                    None,
+                    "synthetic-cube",
+                    chain,
+                    false,
+                    &SyncStatus::Synced,
+                    false,
+                    false,
+                    BitcoinDisplayUnit::BTC,
+                    None,
+                    None,
+                    true,
+                    DisplayMode::BitcoinNative,
+                    false,
+                    0,
+                    None,
+                ),
+                (1440, 900),
+                "dark",
+                theme::Theme::dark(),
+            );
+            let exact = |w: &str| mounted.text.iter().filter(|(v, _)| v == w).count();
+            assert!(exact(ticker) > 0, "{chain:?}: {:?}", mounted.text);
+            assert_eq!(exact(other), 0, "{chain:?}: {:?}", mounted.text);
         }
     }
 

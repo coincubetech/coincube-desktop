@@ -507,6 +507,7 @@ fn connected_view<'a>(
                 fiat: total_fiat,
                 balance_masked: mask_amounts,
                 bitcoin_unit,
+                btc_ticker: "BTC",
                 variant: HeaderVariant::Landing,
                 sync: SyncState::Synced,
                 unconfirmed: None,

@@ -293,7 +293,12 @@ fn wallet_card<'a>(
                             |content| text(content).size(P1_SIZE).style(theme::text::secondary),
                         ))
                     } else {
-                        amount_with_size_and_unit(balance, P1_SIZE, bitcoin_unit)
+                        amount_with_size_and_unit_labelled(
+                            balance,
+                            P1_SIZE,
+                            bitcoin_unit,
+                            bitcoin_unit.label_for(chain.ticker()),
+                        )
                     })
                     .push_maybe(
                         (!balance_masked && loaded)
@@ -326,6 +331,7 @@ fn wallet_card<'a>(
                     fiat: fiat_balance,
                     balance_masked,
                     bitcoin_unit,
+                    btc_ticker: chain.ticker(),
                     variant: HeaderVariant::Card,
                     sync: SyncState::Synced,
                     unconfirmed: None,
@@ -3248,6 +3254,7 @@ fn overview_total<'a>(
                 display_mode,
                 Some(Message::FlipDisplayMode),
             )
+            .with_btc_ticker(config.chain.ticker())
             .with_swap_focus(
                 landing_control_id(cube_id, "Hub", "total-flip-balance"),
                 Message::FocusAction,
