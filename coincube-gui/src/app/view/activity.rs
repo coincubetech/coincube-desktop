@@ -485,7 +485,7 @@ impl Entry {
         Self {
             id,
             wallet: WalletFilter::Vault,
-            rail: "Bitcoin on-chain",
+            rail: crate::chain::onchain_rail(chain),
             timestamp: tx.time.unwrap_or(0) as u64,
             direction,
             status,
@@ -3818,6 +3818,24 @@ mod tests {
             ChainId::BitcoinBlake2bTestnet4,
         ] {
             assert!(vault_explorer_url(chain, &tx).is_none());
+        }
+    }
+
+    #[test]
+    fn a_blake2b_vault_names_its_asset_in_titles_rails_and_search() {
+        let bitcoin = Entry::vault(outgoing_vault_payment(), ChainId::Bitcoin);
+        assert_eq!(bitcoin.title, "Sent Bitcoin");
+        assert_eq!(bitcoin.rail, "Bitcoin on-chain");
+        for chain in [ChainId::BitcoinBlake2b, ChainId::BitcoinBlake2bTestnet4] {
+            let entry = Entry::vault(outgoing_vault_payment(), chain);
+            assert_eq!(entry.title, "Sent Bitcoin Blake2b", "{chain:?}");
+            assert_eq!(entry.rail, "Bitcoin Blake2b on-chain", "{chain:?}");
+            // Searching for the asset still finds the row.
+            let filters = Filters {
+                search: "sent bitcoin".into(),
+                ..Default::default()
+            };
+            assert!(filters.includes(&entry), "{:?}", chain);
         }
     }
 

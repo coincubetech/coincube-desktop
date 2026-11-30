@@ -133,17 +133,32 @@ pub fn dashboard_headed<'a, T: Into<Element<'a, Message>>>(
     )
 }
 
-/// The Cube's coin, the mark before a page head's Cube line (`.idl > img`).
-pub fn cube_coin<'a>(cache: &Cache) -> Element<'a, Message> {
-    let light = matches!(
+/// Whether the app is in its light theme.
+pub fn light_theme(cache: &Cache) -> bool {
+    matches!(
         cache.theme_mode,
         coincube_ui::theme::palette::ThemeMode::Light
-    );
+    )
+}
+
+/// The Cube's coin, the mark before a page head's Cube line (`.idl > img`).
+pub fn cube_coin<'a>(cache: &Cache) -> Element<'a, Message> {
+    chain_coin(cache.chain(), 16.0, light_theme(cache))
+}
+
+/// A chain's coin at `size`: the gold Bitcoin Blake2b coin on either Blake2b
+/// network, the orange Bitcoin coin otherwise. Test networks get the dashed
+/// ring the Launcher draws.
+pub fn chain_coin<'a, M: 'a>(
+    chain: crate::chain::ChainId,
+    size: f32,
+    light: bool,
+) -> Element<'a, M> {
     iced::widget::Svg::new(iced::widget::svg::Handle::from_memory(
-        crate::home::launcher_coin::widget_source(cache.chain(), 16.0, 1.0, light).into_bytes(),
+        crate::home::launcher_coin::widget_source(chain, size, 1.0, light).into_bytes(),
     ))
-    .width(Length::Fixed(16.0))
-    .height(Length::Fixed(16.0))
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
     .into()
 }
 

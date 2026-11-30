@@ -302,6 +302,24 @@ pub(crate) fn asset_name(chain: ChainId) -> &'static str {
     }
 }
 
+/// The rail caption for a Vault (on-chain) transaction on this chain.
+pub(crate) fn onchain_rail(chain: ChainId) -> &'static str {
+    if chain.is_blake2b() {
+        "Bitcoin Blake2b on-chain"
+    } else {
+        "Bitcoin on-chain"
+    }
+}
+
+/// The label over a receive address on this chain.
+pub(crate) fn address_label(chain: ChainId) -> &'static str {
+    if chain.is_blake2b() {
+        "Bitcoin Blake2b address"
+    } else {
+        "Bitcoin address"
+    }
+}
+
 /// Generated title for a received Vault transaction on this chain.
 pub(crate) fn received_title(chain: ChainId) -> &'static str {
     if chain.is_blake2b() {
@@ -553,6 +571,16 @@ mod tests {
             assert_eq!(received_title(chain), received, "{chain:?}");
             assert_eq!(incoming_title(chain), incoming, "{chain:?}");
             assert_eq!(sent_title(chain), sent, "{chain:?}");
+            assert_eq!(
+                onchain_rail(chain),
+                format!("{asset} on-chain"),
+                "{chain:?}"
+            );
+            assert_eq!(
+                address_label(chain),
+                format!("{asset} address"),
+                "{chain:?}"
+            );
         }
     }
 

@@ -156,6 +156,7 @@ fn wallet_loading_header<'a>(loading_status: Option<String>) -> Element<'a, Mess
 #[allow(clippy::too_many_arguments)]
 fn wallet_card<'a>(
     chain: ChainId,
+    light: bool,
     wallet_type: WalletType,
     cube_id: &str,
     balance: &Amount,
@@ -271,9 +272,11 @@ fn wallet_card<'a>(
                 Row::new()
                     .spacing(8)
                     .align_y(Alignment::Center)
-                    .push(coincube_ui::image::asset_network_logo::<Message>(
-                        "btc", "bitcoin", 32.0,
-                    ))
+                    .push(if chain.is_blake2b() {
+                        crate::app::view::chain_coin(chain, 32.0, light)
+                    } else {
+                        coincube_ui::image::asset_network_logo::<Message>("btc", "bitcoin", 32.0)
+                    })
                     .push(
                         text(chain.ticker())
                             .size(P1_SIZE)
@@ -2778,6 +2781,7 @@ fn overview_body<'a>(
     let vault_card_element: Element<'a, Message> = {
         wallet_card(
             config.chain,
+            config.light_theme,
             WalletType::Vault,
             cube_id,
             &balances.display_vault_balance,

@@ -401,6 +401,7 @@ fn address_details<'a>(
 
 /// The newest generated address, presented as the card's receive output.
 fn current_address<'a>(
+    chain: crate::chain::ChainId,
     row_index: usize,
     address: &'a bitcoin::Address,
     qr: Option<&'a qr_code::Data>,
@@ -413,7 +414,7 @@ fn current_address<'a>(
         .push(
             Column::new()
                 .spacing(8)
-                .push(p2_bold(localized_copy("Bitcoin address")))
+                .push(p2_bold(localized_copy(crate::chain::address_label(chain))))
                 .push(address_field(
                     address_control_id(Scope::Generated, Control::Copy, &addr),
                     addr.clone(),
@@ -459,9 +460,15 @@ fn current_address<'a>(
 
 fn route_tile<'a>(
     caption: &'static str,
-    asset: &'static str,
+    chain: crate::chain::ChainId,
+    light: bool,
     rail: &'static str,
 ) -> Element<'a, Message> {
+    let coin: Element<'a, Message> = if chain.is_blake2b() {
+        crate::app::view::chain_coin(chain, 16.0, light)
+    } else {
+        icon::bitcoin_icon().style(accent_text).into()
+    };
     Container::new(
         Column::new()
             .spacing(6)
@@ -470,8 +477,8 @@ fn route_tile<'a>(
                 Row::new()
                     .spacing(8)
                     .align_y(Alignment::Center)
-                    .push(icon::bitcoin_icon().style(accent_text))
-                    .push(p1_bold(asset)),
+                    .push(coin)
+                    .push(p1_bold(crate::chain::asset_name(chain))),
             )
             .push(p2_regular(localized_copy("Any amount")).style(theme::text::secondary))
             .push(
@@ -597,6 +604,7 @@ fn generate_action<'a>(has_address: bool, generating: bool) -> Action<'a, Messag
 #[allow(clippy::too_many_arguments)]
 pub fn receive<'a>(
     chain: crate::chain::ChainId,
+    light: bool,
     addresses: &'a [bitcoin::Address],
     current_qr: Option<&'a qr_code::Data>,
     vault_name: &'a str,
@@ -616,7 +624,7 @@ pub fn receive<'a>(
     let body: Element<'a, Message> = if let Some((i, address)) =
         addresses.iter().enumerate().next_back()
     {
-        current_address(i, address, current_qr, labels, labels_editing)
+        current_address(chain, i, address, current_qr, labels, labels_editing)
     } else if !prev_addresses.is_empty() {
         p2_regular(
             localized_copy("Generate a new address for this deposit. Earlier addresses still awaiting a deposit are listed below."),
@@ -629,12 +637,15 @@ pub fn receive<'a>(
         placeholder(
             icon::receive_icon().size(56),
             coincube_ui::locale::copy("No addresses yet"),
-            coincube_ui::locale::copy("Generate a new address to receive bitcoin. Always generate a new address for each deposit."),
+            coincube_ui::locale::copy(if chain.is_blake2b() {
+                "Generate a new address to receive Bitcoin Blake2b. Always generate a new address for each deposit."
+            } else {
+                "Generate a new address to receive bitcoin. Always generate a new address for each deposit."
+            }),
         )
     };
 
     let generate = generate_action(!addresses.is_empty(), generating);
-    let asset = crate::chain::asset_name(chain);
 
     // Fixed sections keep every control at a stable tree position, so focus
     // survives a state change that only alters a section's contents.
@@ -652,13 +663,15 @@ pub fn receive<'a>(
                     .align_y(Alignment::Center)
                     .push(route_tile(
                         coincube_ui::locale::copy("They send"),
-                        asset,
+                        chain,
+                        light,
                         coincube_ui::locale::copy("ON-CHAIN"),
                     ))
                     .push(text("→").style(theme::text::secondary))
                     .push(route_tile(
                         coincube_ui::locale::copy("You receive"),
-                        asset,
+                        chain,
+                        light,
                         coincube_ui::locale::copy("ON-CHAIN"),
                     )),
             ))
@@ -946,6 +959,7 @@ mod tests {
     }
 
     struct Fixture {
+        chain: crate::chain::ChainId,
         addresses: Vec<Address>,
         current_qr: Option<qr_code::Data>,
         labels: HashMap<String, String>,
@@ -962,6 +976,7 @@ mod tests {
     impl Fixture {
         fn empty() -> Self {
             Self {
+                chain: crate::chain::ChainId::Bitcoin,
                 addresses: Vec::new(),
                 current_qr: None,
                 labels: HashMap::new(),
@@ -1000,7 +1015,8 @@ mod tests {
 
         fn view(&self) -> Element<'_, Message> {
             receive(
-                crate::chain::ChainId::Bitcoin,
+                self.chain,
+                false,
                 &self.addresses,
                 self.current_qr.as_ref(),
                 "Family Vault",
@@ -1100,6 +1116,30 @@ mod tests {
         assert!(ready.contains(&addr(11).to_string()));
         assert!(ready.contains("See more"));
         assert!(ready.has_focus(see_more_id()));
+    }
+
+    #[test]
+    fn a_blake2b_vault_receives_bitcoin_blake2b() {
+        let (appearance, theme) = themes()[0];
+        let mut f = Fixture::populated();
+        f.chain = crate::chain::ChainId::BitcoinBlake2b;
+        let ready = capture::inspect("vault-receive-blake2b", f.view(), WIDE, appearance, theme);
+        assert!(ready.contains("Bitcoin Blake2b"));
+        assert!(ready.contains("Bitcoin Blake2b address"));
+        assert!(!ready.contains("Bitcoin address"));
+
+        let mut empty = Fixture::empty();
+        empty.chain = crate::chain::ChainId::BitcoinBlake2b;
+        let empty = capture::inspect(
+            "vault-receive-blake2b-empty",
+            empty.view(),
+            WIDE,
+            appearance,
+            theme,
+        );
+        assert!(empty.contains(
+            "Generate a new address to receive Bitcoin Blake2b. Always generate a new address for each deposit."
+        ));
     }
 
     #[test]
