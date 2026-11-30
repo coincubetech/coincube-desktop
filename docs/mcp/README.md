@@ -243,12 +243,15 @@ and scoped inside COINCUBE Desktop, regardless of what the adapter or host claim
 
 The adapter also sends static MCP server `instructions` at initialization
 (`INSTRUCTIONS` in `coincube-mcp/src/adapter.rs`). They tell the AI to call
-`coincube_list_wallets` first and use its opaque `wallet_id`; to treat
+`coincube_list_wallets` first for wallet reads and transaction preparation and
+use its opaque `wallet_id` (wallet-setup clients cannot list wallets); to treat
 `syncing` and `sync_failing` balances as incomplete and `wallet_unavailable`
-as unreadable rather than empty; that no tool signs, broadcasts, approves or
-creates anything, so drafts are completed by the user in COINCUBE Desktop; to
-pass the paired Cube's exact network to preparation calls; and never to ask for
-seeds, keys, PINs or passwords. The text contains no wallet data, credentials or
+as unreadable rather than empty; that no tool signs, broadcasts, saves a spend,
+approves wallet creation or creates a wallet, while preparation tools create
+session drafts and a transaction preparation reserves a change address, so
+retries reuse the same `request_id` and the user completes every draft in
+COINCUBE Desktop; to pass the paired Cube's exact network to preparation calls;
+and never to ask for seeds, keys, PINs or passwords. The text contains no wallet data, credentials or
 paths. Hosts decide whether and how to show it to the model; tool descriptions
 and desktop authorization still apply on their own.
 

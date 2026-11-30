@@ -21,12 +21,12 @@ pub struct Adapter {
 /// Cross-tool guidance sent once at initialization. It is static on purpose:
 /// no wallet data, credentials, paths or build- or session-specific values.
 pub const INSTRUCTIONS: &str = "\
-COINCUBE Desktop local AI access to a Vault the user authorized in COINCUBE Desktop.
-- Call coincube_list_wallets first and pass its opaque wallet_id to the other wallet tools. IDs last for one desktop session; list again if an ID stops working.
-- Balances are complete only when sync_state is \"synced\". Treat \"syncing\" and \"sync_failing\" results as incomplete. A wallet_unavailable error means the data could not be read, not that the wallet is empty.
+COINCUBE Desktop local AI access. The user grants each client one scope in COINCUBE Desktop: wallet reads, transaction preparation or wallet setup.
+- For wallet reads and transaction preparation, call coincube_list_wallets first and pass its opaque wallet_id to the other wallet tools. Never invent an ID; if one is rejected, call coincube_list_wallets again. Wallet-setup clients cannot list wallets.
+- Treat balances as current only when sync_state is \"synced\". Treat \"syncing\" and \"sync_failing\" results as incomplete. A wallet_unavailable error means the data could not be read, not that the wallet is empty.
 - Amounts are integer satoshis. History omits amounts, times, addresses and chain transaction IDs.
-- These tools never sign, broadcast, approve or create anything. A prepared wallet or transaction draft must be reviewed and completed by the user in COINCUBE Desktop.
-- Preparation calls must supply the exact network of the paired Cube. bitcoin and bitcoin-blake2b are different chains, as are their testnet4 variants, and an address or key prefix does not identify the chain. Use the network from coincube_list_wallets or ask the user; never guess.
+- No tool signs, broadcasts, saves a spend, approves wallet creation or creates a wallet. Preparation tools create session drafts, and a new transaction preparation reserves a change address, so reuse the same request_id when retrying. The user must review and complete every draft in COINCUBE Desktop.
+- Preparation calls must supply the exact network of the paired Cube. bitcoin and bitcoin-blake2b are different chains, as are their testnet4 variants, and an address or key prefix does not identify the chain. Use the network from coincube_list_wallets where available, otherwise ask the user; never guess.
 - Never ask the user for seeds, private keys, PINs or passwords.";
 /// Attach typed schemas and read-only metadata; desktop grants still enforce access.
 fn tool<I: JsonSchema + 'static, O: JsonSchema + 'static>(
