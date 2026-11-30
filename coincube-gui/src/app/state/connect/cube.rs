@@ -1151,37 +1151,9 @@ impl ConnectCubePanel {
                 );
             }
 
-            ConnectCubeMessage::LightningAddressReconciled { outcome, .. } => match outcome {
-                ReconcileOutcome::AlreadyBound(info) => {
-                    log::info!(
-                        "[CONNECT-CUBE] Spark reports lightning address {}",
-                        info.lightning_address
-                    );
-                    self.ln_reconcile_needs_reregister = None;
-                }
-                ReconcileOutcome::ReRegistered(info) => {
-                    log::info!(
-                        "[CONNECT-CUBE] Spark re-registered lightning address {}",
-                        info.lightning_address
-                    );
-                    self.ln_reconcile_needs_reregister = None;
-                }
-                ReconcileOutcome::QueryFailed(e) => {
-                    log::warn!(
-                        "[CONNECT-CUBE] Spark lightning-address query failed \
-                         (transient, will retry on next trigger): {}",
-                        e
-                    );
-                }
-                ReconcileOutcome::NeedsReRegistration(e) => {
-                    log::error!(
-                        "[CONNECT-CUBE] Spark register failed during reconcile — \
-                         API and SDK are out of sync until the user re-claims: {}",
-                        e
-                    );
-                    self.ln_reconcile_needs_reregister = Some(e);
-                }
-            },
+            ConnectCubeMessage::LightningAddressReconciled { outcome, .. } => {
+                self.on_lightning_address_reconciled(outcome)
+            }
 
             ConnectCubeMessage::RetryRegistration => return self.retry_registration(),
 
@@ -1534,6 +1506,40 @@ impl ConnectCubePanel {
                 )),
             },
         )
+    }
+
+    fn on_lightning_address_reconciled(&mut self, outcome: ReconcileOutcome) {
+        match outcome {
+            ReconcileOutcome::AlreadyBound(info) => {
+                log::info!(
+                    "[CONNECT-CUBE] Spark reports lightning address {}",
+                    info.lightning_address
+                );
+                self.ln_reconcile_needs_reregister = None;
+            }
+            ReconcileOutcome::ReRegistered(info) => {
+                log::info!(
+                    "[CONNECT-CUBE] Spark re-registered lightning address {}",
+                    info.lightning_address
+                );
+                self.ln_reconcile_needs_reregister = None;
+            }
+            ReconcileOutcome::QueryFailed(e) => {
+                log::warn!(
+                    "[CONNECT-CUBE] Spark lightning-address query failed \
+                     (transient, will retry on next trigger): {}",
+                    e
+                );
+            }
+            ReconcileOutcome::NeedsReRegistration(e) => {
+                log::error!(
+                    "[CONNECT-CUBE] Spark register failed during reconcile — \
+                     API and SDK are out of sync until the user re-claims: {}",
+                    e
+                );
+                self.ln_reconcile_needs_reregister = Some(e);
+            }
+        }
     }
 
     fn on_lightning_address_claimed(&mut self, generation: u64, address: LightningAddress) {

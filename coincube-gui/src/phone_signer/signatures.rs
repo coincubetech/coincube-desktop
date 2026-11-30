@@ -101,52 +101,7 @@ pub(super) fn merge_verified_for(
         return Err(reject());
     }
     let descriptor = CoincubeDescriptor::from_str(descriptor).map_err(|_| reject())?;
-    let secp = Secp256k1::verification_only();
-    // Only request UTXOs enter the sighash; response UTXO/derivation edits are
-    // ignored. Each prevout comes from the input's complete previous transaction
-    // (P2-A): a `witness_utxo` alone is requester-supplied and never accepted.
-    let prevouts = authenticated_prevouts(original).map_err(|_| reject())?;
-    let mut cache = SighashCache::new(&original.unsigned_tx);
-    let mut additions = 0;
-    for (i, (before, after)) in original.inputs.iter().zip(&returned.inputs).enumerate() {
-        validate_retained_vault_signatures(before, after)?;
-        let added_unified = added_unified_records(before, after)?;
-        let legacy_changed = before.partial_sigs != after.partial_sigs
-            || before.tap_key_sig != after.tap_key_sig
-            || before.tap_script_sigs != after.tap_script_sigs;
-        if !legacy_changed && added_unified.is_empty() {
-            continue;
-        }
-        // Each chain admits one kind of addition only.
-        if (unified && legacy_changed) || (!unified && !added_unified.is_empty()) {
-            return Err(reject());
-        }
-
-        let (expected, owned) =
-            resolve_vault_input(&descriptor, &secp, before, &prevouts[i], binding)
-                .ok_or_else(reject)?;
-        let owned_xonly: BTreeSet<_> = owned
-            .iter()
-            .map(|p| p.inner.x_only_public_key().0)
-            .collect();
-        let mut input = VaultInputVerifier {
-            index: i,
-            before,
-            prevouts: &prevouts,
-            secp: &secp,
-            cache: &mut cache,
-        };
-        if unified {
-            input.check_unified_additions(&added_unified, &expected, &owned, &mut additions)?;
-            continue;
-        }
-        input.verify_ecdsa_additions(after, &expected, &owned, &mut additions)?;
-        input.verify_tap_key_addition(after, &expected, &owned_xonly, &mut additions)?;
-        input.verify_tap_leaf_additions(after, &expected, &owned_xonly, &mut additions)?;
-    }
-    if additions == 0 {
-        return Err(reject());
-    }
+    verify_vault_signature_additions(unified, original, returned, &descriptor, binding)?;
     if unified {
         // Only the unified records cross over; everything else stays the
         // request's. Verified on the merged PSBT, which carries the prevouts
@@ -177,6 +132,63 @@ pub(super) fn merge_verified_for(
         before.partial_sigs = after.partial_sigs.clone();
         before.tap_key_sig = after.tap_key_sig;
         before.tap_script_sigs = after.tap_script_sigs.clone();
+    }
+    Ok(())
+}
+
+fn verify_vault_signature_additions(
+    unified: bool,
+    original: &Psbt,
+    returned: &Psbt,
+    descriptor: &CoincubeDescriptor,
+    binding: &SignerBinding,
+) -> Result<(), String> {
+    let reject = reject_vault_delta;
+    let secp = Secp256k1::verification_only();
+    // Only request UTXOs enter the sighash; response UTXO/derivation edits are
+    // ignored. Each prevout comes from the input's complete previous transaction
+    // (P2-A): a `witness_utxo` alone is requester-supplied and never accepted.
+    let prevouts = authenticated_prevouts(original).map_err(|_| reject())?;
+    let mut cache = SighashCache::new(&original.unsigned_tx);
+    let mut additions = 0;
+    for (i, (before, after)) in original.inputs.iter().zip(&returned.inputs).enumerate() {
+        validate_retained_vault_signatures(before, after)?;
+        let added_unified = added_unified_records(before, after)?;
+        let legacy_changed = before.partial_sigs != after.partial_sigs
+            || before.tap_key_sig != after.tap_key_sig
+            || before.tap_script_sigs != after.tap_script_sigs;
+        if !legacy_changed && added_unified.is_empty() {
+            continue;
+        }
+        // Each chain admits one kind of addition only.
+        if (unified && legacy_changed) || (!unified && !added_unified.is_empty()) {
+            return Err(reject());
+        }
+
+        let (expected, owned) =
+            resolve_vault_input(descriptor, &secp, before, &prevouts[i], binding)
+                .ok_or_else(reject)?;
+        let owned_xonly: BTreeSet<_> = owned
+            .iter()
+            .map(|p| p.inner.x_only_public_key().0)
+            .collect();
+        let mut input = VaultInputVerifier {
+            index: i,
+            before,
+            prevouts: &prevouts,
+            secp: &secp,
+            cache: &mut cache,
+        };
+        if unified {
+            input.check_unified_additions(&added_unified, &expected, &owned, &mut additions)?;
+            continue;
+        }
+        input.verify_ecdsa_additions(after, &expected, &owned, &mut additions)?;
+        input.verify_tap_key_addition(after, &expected, &owned_xonly, &mut additions)?;
+        input.verify_tap_leaf_additions(after, &expected, &owned_xonly, &mut additions)?;
+    }
+    if additions == 0 {
+        return Err(reject());
     }
     Ok(())
 }
