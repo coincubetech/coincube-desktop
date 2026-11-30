@@ -93,6 +93,11 @@ class Journal:
         self.data["artifacts"][name] = value
         self.save()
 
+    def checkpoint_artifacts(self, values):
+        """Checkpoint several artifacts in one atomic write."""
+        self.data["artifacts"].update(values)
+        self.save()
+
     def outcome(self, stage, status, code=""):
         self.data["stages"][stage] = {"status": status, "code": code, "at": int(time.time())}
         self.save()

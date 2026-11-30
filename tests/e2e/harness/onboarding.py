@@ -36,11 +36,11 @@ class Onboarding:
         self.store = store
         self.identity = identity + ":" + phone.device_digest
 
-    def wait(self, *choices):
+    def wait(self, *choices, accept=None):
         until = time.monotonic() + self.deadline
         while True:
             labels = self.phone.labels()
-            if any(label in labels for label in choices):
+            if any(label in labels for label in choices) or (accept is not None and accept(labels)):
                 return labels
             if time.monotonic() >= until:
                 raise Blocked("PHONE_FLOW", "The expected Keychain setup screen did not appear.")
@@ -233,8 +233,9 @@ class Onboarding:
         if state and state.get("verified"):
             self.phone.restore_navigation()
             return state["pin"]
-        if (self.phone.public_home(labels) if getattr(self.phone, "v3", False)
-                else {"Home", "Cubes", "Settings"} <= labels):
+        v3 = getattr(self.phone, "v3", False)
+        home = self.phone.public_home if v3 else (lambda found: {"Home", "Cubes", "Settings"} <= found)
+        if home(labels):
             # SetupDone can auto-route Home before a restarted process sees
             # it. Only recover a ceremony whose words and challenge-submit
             # intent were already durably saved by this account/device.
@@ -309,15 +310,20 @@ class Onboarding:
             self.save(state)
             self.phone.labels()  # Stop if an OS/auth prompt took foreground.
             button.click()  # Exactly one dispatch; every click error is uncertain.
-            labels = self.wait("Go to home", "Home")
-        if "Go to home" in labels or {"Home", "Cubes", "Settings"} <= labels:
+            # V3 can auto-route to its Home, which has neither "Go to home"
+            # nor the legacy tab labels; use the same Home contract as entry.
+            labels = self.wait("Go to home", *(() if v3 else ("Home",)), accept=home)
+        if "Go to home" in labels or home(labels):
             if not self.recovery_submitted(state):
                 raise Blocked("RECOVERY_UNVERIFIED", "Setup completion requires the saved phrase, both PIN entries and recovery submission intent.")
             state["verified"] = True
             self.save(state)
             if "Go to home" in labels:
                 self.phone.click("Go to home")
-                self.wait("Home")
+                if v3:
+                    self.wait(accept=home)
+                else:
+                    self.wait("Home")
             return state["pin"]
         raise Blocked("PHONE_SETUP_STATE", "Keychain setup did not reach its verified recovery completion state.")
 

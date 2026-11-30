@@ -346,15 +346,37 @@ class Phone:
                 or validation.get("cube_id") != artifacts.get("cube_id")
                 or not self.public_home(labels) or not self.current_v3_cube(artifacts["cube_name"], labels)):
             raise Blocked("REQUEST_QUEUE_CONTEXT", "Queue entry requires the same process and intended Testnet4 Cube.")
-        actions = [v for v in ("Review", "This Cube needs your approval") if v in labels]
-        if len(actions) != 1:
-            raise Blocked("REQUEST_QUEUE_CONTEXT", "Exactly one source-backed current-Cube review entry is required.")
+        # Only Home's approval-face Review button opens /signing (QA51
+        # home_v3.dart HomeFace.approval). The "This Cube needs your approval"
+        # alert merely turns the current Cube to that face. A merged node can
+        # expose both strings, so the flattened label set is not a route choice.
         receipt = {"request_id": request_id, "session_id": session_id, "process": process,
-                   "cube_uuid": artifacts["cube_uuid"], "phase": "review_dispatched"}
+                   "cube_uuid": artifacts["cube_uuid"]}
+        reviews = self.matching_controls("Review", button=True)
+        if len(reviews) > 1:
+            raise Blocked("REQUEST_QUEUE_CONTEXT", "The current-Cube Review control is ambiguous; no tap was sent.")
+        if not reviews:
+            if "This Cube needs your approval" not in labels:
+                raise Blocked("REQUEST_QUEUE_CONTEXT", "Exactly one source-backed current-Cube review entry is required.")
+            if time.monotonic() >= until:
+                raise Blocked("REQUEST_DELIVERY", "Queue prechecks consumed the original discovery interval.")
+            journal.artifact("v3_queue_entry", {**receipt, "phase": "face_turn_dispatched"})
+            self.click("This Cube needs your approval", deadline=until)
+            while True:
+                labels = self.labels()
+                if (self.process_identity() != process or not self.public_home(labels)
+                        or not self.current_v3_cube(artifacts["cube_name"], labels)):
+                    raise Blocked("REQUEST_QUEUE_CONTEXT", "Turning the Cube left Home, the process or the intended Cube.")
+                if self.matching_controls("Review", button=True):
+                    break
+                if time.monotonic() >= until:
+                    raise Blocked("REQUEST_QUEUE_UNCERTAIN", "The approval face did not appear; no turn is repeated.")
+                time.sleep(.25)
         if time.monotonic() >= until:
             raise Blocked("REQUEST_DELIVERY", "Queue prechecks consumed the original discovery interval.")
+        receipt["phase"] = "review_dispatched"
         journal.artifact("v3_queue_entry", dict(receipt))
-        self.click(actions[0], timeout=max(0, until - time.monotonic()))
+        self.click("Review", deadline=until, button=True)
         while True:
             labels = self.labels()
             if self.process_identity() != process or labels & {"Enter PIN", "Enter your PIN"}:
@@ -372,7 +394,7 @@ class Phone:
         if time.monotonic() >= until:
             raise Blocked("REQUEST_DELIVERY", "Candidate review consumed the original discovery interval.")
         journal.artifact("v3_queue_entry", dict(receipt))
-        self.click("Back", timeout=max(0, until - time.monotonic()))
+        self.click("Back", deadline=until)
         while True:
             labels = self.labels()
             if self.process_identity() != process or labels & {"Approve this payment?", "Enter PIN", "Enter your PIN"}:
@@ -397,21 +419,27 @@ class Phone:
             raise Blocked("SIGNER_LIMIT", "The QA account has reached Keychain's signer-key limit; creation requires available account capacity.")
         return labels
 
-    def matching_controls(self, label):
+    def matching_controls(self, label, *, button=False):
         from appium.webdriver.common.appiumby import AppiumBy
         # Values are JSON-quoted rather than interpolated into predicate syntax.
         predicate = "visible == true AND enabled == true AND (label == %s OR name == %s)" % (json.dumps(label), json.dumps(label))
+        if button:
+            predicate += ' AND type == "XCUIElementTypeButton"'
         return self.driver.find_elements(AppiumBy.IOS_PREDICATE, predicate)
 
-    def click(self, label, timeout=15):
+    def click(self, label, timeout=15, *, deadline=None, button=False):
         # Flutter may publish the next screen's heading before its action is
         # enabled. Wait only for absence; never choose among duplicates or
         # retry a dispatched click whose response may have been lost.
-        until = time.monotonic() + timeout
+        # An absolute deadline is tested after the lookup, immediately before
+        # dispatch, so an expired interval never sends the tap.
+        until = time.monotonic() + timeout if deadline is None else deadline
         while True:
             self.labels()  # Preserve foreground/auth/capacity guards while waiting.
-            elements = self.matching_controls(label)
+            elements = self.matching_controls(label, button=button) if button else self.matching_controls(label)
             if len(elements) == 1:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise Blocked("REQUEST_DELIVERY", "The interval expired before dispatch; no tap was sent.")
                 elements[0].click()
                 return
             if len(elements) > 1 or time.monotonic() >= until:
@@ -856,6 +884,45 @@ class Phone:
         # whitespace/commas. Preserve every digit/unit/address character.
         return {re.sub(r"[ \u2009\u202f\u00a0]", "", value).casefold() for value in labels}
 
+    def v3_review_rows(self):
+        """Each visible node's own label/name lines. Mobile wraps every output,
+        Details output and fee line in its own MergeSemantics node, so one
+        node's lines are one row. Read right after labels() (foreground guard)."""
+        root = ElementTree.fromstring(self.driver.page_source)
+        return [[line for key in ("label", "name") for line in n.get(key, "").splitlines()]
+                for n in root.iter() if n.get("visible") == "true"]
+
+    @classmethod
+    def v3_review_bound(cls, rows, intent, fee_sats):
+        """Bind each expected address to its amount within one output row and
+        the fee within its own row (QA51 signing_review_v3.dart _Outputs,
+        _VaultOutputRow, V3KeyValueList). Proven change shows its address only
+        under Details, joined to its amount by the source-defined position
+        "Output N" (intent outputs are in transaction order)."""
+        norm = lambda v: re.sub(r"[ \u2009\u202f\u00a0]", "", v).casefold()
+        rows = [set(r) for r in {frozenset(norm(v) for v in row if v.strip()) for row in rows}]
+        outputs = intent["outputs"]
+        numbered = len(outputs) > 1
+        addresses = {norm(o["address"]) for o in outputs}
+        details = [r for r in rows if any(re.fullmatch(r"output[0-9]+(goesbacktothisvaultat|isoneofthisvault.sownaddresses)", v)
+                                          for v in r)]
+        main = [r for r in rows if r not in details]
+        for index, output in enumerate(outputs):
+            address, amounts, position = norm(output["address"]), cls.v3_amount_values(output["sats"]), f"output{index + 1}"
+            owners = [r for r in main if address in r]
+            if owners:
+                if (len(owners) != 1 or (addresses - {address}) & owners[0] or not amounts & owners[0]
+                        or (numbered and position not in owners[0])):
+                    return False
+                continue
+            back = [r for r in details if norm(f"Output {index + 1} goes back to this Vault at") in r]
+            change = [r for r in main if position in r and "backtothisvault" in r]
+            if (not numbered or len(back) != 1 or address not in back[0] or (addresses - {address}) & back[0]
+                    or len(change) != 1 or addresses & change[0] or not amounts & change[0]):
+                return False
+        fee = [r for r in main if "networkfee" in r]
+        return len(fee) == 1 and bool(cls.v3_amount_values(fee_sats) & fee[0])
+
     @staticmethod
     def v3_amount_values(sats):
         btc = f"{sats // 100000000}.{sats % 100000000:08d}".rstrip("0").rstrip(".")
@@ -986,14 +1053,15 @@ class Phone:
         required.update(out["address"] for out in intent["outputs"])
         required.update(f'{out["sats"]} sats' for out in intent["outputs"])
         seen = set()
+        rows = []
         details_opened = False
         for _ in range(8):
             seen.update(self.labels())
             if self.v3:
+                rows.extend(self.v3_review_rows())
                 normalized = self.v3_review_values(seen)
                 ready = ("Approve this payment?" in seen and "testnet4" in normalized
-                         and all(self.v3_amount_values(n) & normalized for n in [fee_sats] + [o["sats"] for o in intent["outputs"]])
-                         and all(o["address"].casefold() in normalized for o in intent["outputs"]))
+                         and self.v3_review_bound(rows, intent, fee_sats))
                 if not ready and not details_opened and len(self.matching_controls("Details")) == 1:
                     self.click("Details")  # Reveals change addresses; never approve a hidden output.
                     details_opened = True

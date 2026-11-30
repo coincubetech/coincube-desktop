@@ -8,7 +8,11 @@ delivery, correlated refresh, one PIN attempt and cryptographic verification
 remain mandatory. Missing or ambiguous accessibility refuses the run.
 
 V3 Home is its actual enabled More button without a Back/auth/modal surface.
-More → Account verifies the configured email. Advanced's positively observed
+More → Account verifies the configured email; the receipt names the process
+captured before that check and still present after it. A resumed run past
+the strict request boundary does not navigate to re-prove the Cube: it reuses
+only the pinned proof that the strict request was bound to. Setup completion
+accepts V3 Home by the same contract as entry. Advanced's positively observed
 `Test network Cubes` switch can be enabled once if off, but this is only
 visibility. Network proof waits for the new run's Cube: one unique owned API
 name matching ID, UUID, account, active status and Testnet4, plus the visible
@@ -20,7 +24,10 @@ names identify a Cube. Native-generated QA names fit this subset. The bounded Pr
 select an arbitrary personal Cube as the run's identity. Funding and request
 creation require the Cube proof; funding refreshes it before any sponsor step.
 
-Create uses that Cube's Add your key → Create key. V3 generates the name; the
+Create uses that Cube's Add your key → Create key, after a read-only fresh
+capacity check of the QA plan and active Testnet4 Keychain (no legacy
+recovery receipt is involved). The creation record and its key-ID baseline
+are saved in one checkpoint. V3 generates the name; the
 runner never renames an existing key. A complete pre-creation key-ID snapshot,
 one durable dispatch and exactly one new active Cube-bound Testnet4 BIP48 row
 establish the identity. Extra concurrent rows, stale IDs, changed process or
@@ -44,14 +51,26 @@ independent exported-public-key equality. Public descriptor equality and the
 eventual independently checked signature/transaction remain required.
 
 After passive delivery, the existing Incoming transaction sheet is dismissed
-with Not now. V3's source-backed current-Cube Review opens `/signing`; a
-durably recorded single Back returns its candidate review to Pending Requests
-without approving/rejecting. Only then is the exact run note selected. This
-is ordinary queue correlation, not a restart/recovery allowance. Lost results,
-missing Back, wrong process/Cube/note, or replay refuse. The V3 review must show
-all exact destinations, amounts, fee and Testnet4; Details reveals hidden change
-addresses. Formatting normalization preserves every address character and
-numeric digit/unit.
+with Not now. V3's source-backed current-Cube Review button (the approval
+face's only route to `/signing`) is selected as one enabled Button control,
+never from the flattened label set, which a merged node can fill with both
+`Review` and the alert text. The "This Cube needs your approval" alert only
+turns the Cube to that face: it is tapped at most once, recorded first, and
+Review must then appear on the same Home, process and Cube. A durably recorded
+single Back returns the candidate review to Pending Requests without
+approving/rejecting. Only then is the exact run note selected. Each tap checks
+the original discovery deadline after its control lookup, immediately before
+dispatch. This is ordinary queue correlation, not a restart/recovery allowance.
+Lost results, missing Back, wrong process/Cube/note, or replay refuse.
+
+The V3 review must show Testnet4 and bind each destination to its own amount
+inside one output row (one accessibility node per output); the fee must sit
+in its own Network fee row. A proven change output shows its address only
+under Details, so Details is opened and that address is joined to its amount
+solely by the source-defined position "Output N" (intent outputs are in
+transaction order). Swapped amounts, an address in another row, or a missing
+change address refuse. Formatting normalization preserves every address
+character and numeric digit/unit.
 
 The QA define intentionally keeps Mobile's existing full-screen approval PIN
 and `QaSigningPinRefreshProbe` (`signing_request_screen.dart:640–642,793–800`).
