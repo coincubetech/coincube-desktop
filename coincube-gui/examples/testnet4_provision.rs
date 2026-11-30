@@ -111,6 +111,7 @@ mod run {
         target_key_id: Option<String>,
         target_fingerprint: Option<String>,
         phone_key_file: Option<PathBuf>,
+        phone_key_enrollment: Option<FreshCubeEnrollment>,
         funding_tx_file: Option<PathBuf>,
         funding_vout: Option<u32>,
         amount_sats: Option<u64>,
@@ -121,6 +122,22 @@ mod run {
         expected_previous_sha256: Option<String>,
         expected_email: Option<String>,
         session_namespace: Option<String>,
+    }
+
+    // Caller-supplied ceremony evidence, bound to this native run on first
+    // use. It is not an independent native observation of the phone.
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct FreshCubeEnrollment {
+        mode: String,
+        run_id: String,
+        cube_uuid: String,
+        cube_id: u64,
+        key_id: String,
+        fingerprint: String,
+        derivation_path: String,
+        baseline_key_ids: Vec<String>,
+        phone_context_sha256: String,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -161,6 +178,8 @@ mod run {
         target_key_id: Option<String>,
         target_fingerprint: Option<String>,
         phone_descriptor_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phone_key_enrollment: Option<FreshCubeEnrollment>,
         vault_id: Option<u64>,
         descriptor_id: Option<String>,
         spend: Option<Spend>,
@@ -271,6 +290,16 @@ mod run {
 
     fn validate_input(input: &Input) -> Result<()> {
         check(input.network == "testnet4", "wrong_network")?;
+        check(
+            input.phone_key_enrollment.is_none() || input.action == "vault",
+            "phone_enrollment_wrong_action",
+        )?;
+        if let Some(e) = &input.phone_key_enrollment {
+            check(
+                e.mode == "fresh_cube_v3" && input.phone_key_file.is_none(),
+                "phone_enrollment_source_mismatch",
+            )?;
+        }
         check(
             matches!(
                 input.action.as_str(),
@@ -493,6 +522,7 @@ mod run {
                 target_key_id: None,
                 target_fingerprint: None,
                 phone_descriptor_key: None,
+                phone_key_enrollment: None,
                 vault_id: None,
                 descriptor_id: None,
                 spend: None,
@@ -742,6 +772,35 @@ mod run {
         exported: Option<&PhoneKey>,
         saved: Option<&str>,
     ) -> Result<String> {
+        bound_phone_descriptor_mode(
+            rows,
+            target,
+            fingerprint,
+            encryption,
+            cube_id,
+            saved,
+            PhoneBinding::Legacy(exported),
+        )
+    }
+
+    enum PhoneBinding<'a> {
+        Legacy(Option<&'a PhoneKey>),
+        Fresh(&'a FreshCubeEnrollment),
+    }
+
+    fn bound_phone_descriptor_mode(
+        rows: &[CubeKeyRaw],
+        target: &str,
+        fingerprint: &str,
+        encryption: &CubeEncryptionKey,
+        cube_id: u64,
+        saved: Option<&str>,
+        binding: PhoneBinding<'_>,
+    ) -> Result<String> {
+        let (exported, enrollment) = match binding {
+            PhoneBinding::Legacy(exported) => (exported, None),
+            PhoneBinding::Fresh(e) => (None, Some(e)),
+        };
         let matches: Vec<_> = rows
             .iter()
             .filter(|row| row.id.to_string() == target)
@@ -762,11 +821,20 @@ mod run {
             .xpub_envelope
             .as_ref()
             .ok_or("phone_key_envelope_required")?;
-        // This scenario attaches an already-existing personal key, so resealing
-        // must bind its real row ID, not the legacy enrol-time zero ID.
-        encryption
-            .open(envelope, cube_id, row.id)
-            .map_err(|_| "phone_key_envelope_binding")?;
+        if let Some(enrolled) = enrollment {
+            check(
+                exported.is_none()
+                    && row.xpub.is_empty()
+                    && row.status == "active"
+                    && row.derivation_path == enrolled.derivation_path,
+                "phone_enrollment_source_mismatch",
+            )?;
+        } else {
+            // Legacy personal-key attachment must still bind the real row ID.
+            encryption
+                .open(envelope, cube_id, row.id)
+                .map_err(|_| "phone_key_envelope_binding")?;
+        }
         let phone = phone_descriptor(row, encryption, cube_id)?;
         if let Some(exported) = exported {
             check(
@@ -792,6 +860,61 @@ mod run {
             check(saved == phone, "phone_key_changed")?;
         }
         Ok(phone)
+    }
+
+    fn validate_phone_enrollment(input: &Input, state: &State) -> Result<()> {
+        let current = input.phone_key_enrollment.as_ref();
+        if let Some(saved) = &state.phone_key_enrollment {
+            check(current == Some(saved), "phone_enrollment_changed")?;
+        } else if state.target_key_id.is_some()
+            || state.phone_descriptor_key.is_some()
+            || state.descriptor_id.is_some()
+            || state.wallet_id.is_some()
+            || state.vault_id.is_some()
+        {
+            check(current.is_none(), "phone_enrollment_changed")?;
+        }
+        if let Some(e) = current {
+            let path = DerivationPath::from_str(&e.derivation_path)
+                .map_err(|_| "phone_enrollment_identity_mismatch")?;
+            let parts: &[bitcoin::bip32::ChildNumber] = path.as_ref();
+            check(
+                parts.len() == 4
+                    && parts[0] == bitcoin::bip32::ChildNumber::from_hardened_idx(48).unwrap()
+                    && parts[1] == bitcoin::bip32::ChildNumber::from_hardened_idx(1).unwrap()
+                    && parts[2].is_hardened()
+                    && parts[3] == bitcoin::bip32::ChildNumber::from_hardened_idx(2).unwrap(),
+                "phone_enrollment_identity_mismatch",
+            )?;
+            check(
+                input.phone_key_file.is_none()
+                    && e.mode == "fresh_cube_v3"
+                    && e.run_id == input.run_id
+                    && e.cube_uuid == state.cube_uuid
+                    && Some(e.cube_id) == state.cube_id
+                    && e.cube_id > 0
+                    && input.target_key_id.as_ref() == Some(&e.key_id)
+                    && input.target_fingerprint.as_ref() == Some(&e.fingerprint)
+                    && e.key_id.parse::<u64>().is_ok_and(|id| id > 0)
+                    && !e.baseline_key_ids.contains(&e.key_id)
+                    && e.baseline_key_ids
+                        .iter()
+                        .all(|id| id.parse::<u64>().is_ok_and(|id| id > 0))
+                    && e.baseline_key_ids
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                        == e.baseline_key_ids.len()
+                    && e.phone_context_sha256.len() == 64
+                    && e.phone_context_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())
+                    && Fingerprint::from_str(&e.fingerprint).is_ok()
+                    && DerivationPath::from_str(&e.derivation_path).is_ok(),
+                "phone_enrollment_identity_mismatch",
+            )?;
+        }
+        Ok(())
     }
     fn origin_suffix(path: &DerivationPath) -> String {
         if path.as_ref().is_empty() {
@@ -843,6 +966,7 @@ mod run {
     }
 
     async fn vault(input: &Input, secrets: &Secrets, state: &mut State) -> Result<Value> {
+        validate_phone_enrollment(input, state)?;
         let client = client(input)?;
         let user = client.get_user().await.map_err(rest_error)?;
         check(state.owner_user_id == Some(user.id), "run_account_changed")?;
@@ -868,15 +992,28 @@ mod run {
                 serde_json::from_str(&private_read(path)?).map_err(|_| "invalid_phone_key_file")
             })
             .transpose()?;
-        let phone = bound_phone_descriptor(
-            &rows,
-            target,
-            fp,
-            &CubeEncryptionKey::derive(&master, NETWORK),
-            cube_id,
-            exported.as_ref(),
-            state.phone_descriptor_key.as_deref(),
-        )?;
+        let encryption = CubeEncryptionKey::derive(&master, NETWORK);
+        let phone = if let Some(enrollment) = input.phone_key_enrollment.as_ref() {
+            bound_phone_descriptor_mode(
+                &rows,
+                target,
+                fp,
+                &encryption,
+                cube_id,
+                state.phone_descriptor_key.as_deref(),
+                PhoneBinding::Fresh(enrollment),
+            )?
+        } else {
+            bound_phone_descriptor(
+                &rows,
+                target,
+                fp,
+                &encryption,
+                cube_id,
+                exported.as_ref(),
+                state.phone_descriptor_key.as_deref(),
+            )?
+        };
         let descriptor = descriptor(secrets, &phone)?;
         let descriptor_id = descriptor_id_fingerprint(&descriptor).to_string();
         if let Some(saved) = &state.descriptor_id {
@@ -885,6 +1022,7 @@ mod run {
         state.target_key_id = Some(target.clone());
         state.target_fingerprint = Some(fp.clone());
         state.phone_descriptor_key = Some(phone);
+        state.phone_key_enrollment = input.phone_key_enrollment.clone();
         state.descriptor_id = Some(descriptor_id.clone());
         if state.wallet_id.is_none() {
             state.wallet_id = Some(WalletId::generate(&descriptor));
@@ -1448,7 +1586,10 @@ mod run {
             );
             row.fingerprint = exported.fingerprint.clone();
             row.cube_id = 0; // W3 omits the legacy field; the scoped row is still required.
-            assert_eq!(resolve(&[row.clone()], &exported, None), Ok(original));
+            assert_eq!(
+                resolve(&[row.clone()], &exported, None),
+                Ok(original.clone())
+            );
             let bound = row.xpub_envelope.clone();
             row.xpub_envelope = Some(serde_json::from_value(json!({
                 "scheme":coincube_gui::services::inheritance::ecies::SCHEME,
@@ -1459,7 +1600,47 @@ mod run {
                 resolve(&[row.clone()], &exported, None),
                 Err("phone_key_envelope_binding")
             );
+            // The reviewed V3 mode alone permits production's enrol-time
+            // binding. It still resolves the exact scoped row and origin.
+            let enrollment = FreshCubeEnrollment {
+                mode: "fresh_cube_v3".into(),
+                run_id: "test".into(),
+                cube_uuid: "test".into(),
+                cube_id: 42,
+                key_id: "7".into(),
+                fingerprint: row.fingerprint.clone(),
+                derivation_path: row.derivation_path.clone(),
+                baseline_key_ids: vec![],
+                phone_context_sha256: "a".repeat(64),
+            };
+            let plaintext = row.xpub.clone();
+            row.xpub.clear();
+            let v3 = |row: CubeKeyRaw, e: &FreshCubeEnrollment| {
+                bound_phone_descriptor_mode(
+                    &[row],
+                    "7",
+                    &exported.fingerprint,
+                    &encryption,
+                    42,
+                    None,
+                    PhoneBinding::Fresh(e),
+                )
+            };
+            assert_eq!(v3(row.clone(), &enrollment), Ok(original.clone()));
+            let mut wrong_path = enrollment.clone();
+            wrong_path.derivation_path = "m/48'/1'/1'/2'".into();
+            assert_eq!(
+                v3(row.clone(), &wrong_path),
+                Err("phone_enrollment_source_mismatch")
+            );
+            row.xpub = plaintext;
+            assert_eq!(
+                v3(row.clone(), &enrollment),
+                Err("phone_enrollment_source_mismatch")
+            );
+            row.xpub.clear();
             row.xpub_envelope = bound;
+            assert_eq!(v3(row.clone(), &enrollment), Ok(original));
             assert_eq!(
                 bound_phone_descriptor(
                     &[row.clone()],
@@ -1512,6 +1693,7 @@ mod run {
                 target_key_id: None,
                 target_fingerprint: None,
                 phone_key_file: None,
+                phone_key_enrollment: None,
                 funding_tx_file: None,
                 funding_vout: None,
                 amount_sats: None,
@@ -1523,6 +1705,88 @@ mod run {
                 expected_email: None,
                 session_namespace: None,
             }
+        }
+        #[test]
+        fn fresh_cube_enrollment_is_explicit_run_bound_and_cannot_retrofit_legacy() {
+            let dir = Temp::new();
+            let mut request = input(&dir);
+            request.action = "vault".into();
+            request.target_key_id = Some("7".into());
+            request.target_fingerprint = Some("deadbeef".into());
+            let mut state: State = serde_json::from_value(json!({
+                "version":1,"run_id":request.run_id,"profile_dir":request.profile_dir,
+                "cube_uuid":request.run_id,"cube_name":"QA","cube_id":42,"registration_started":true
+            }))
+            .unwrap();
+            let enrollment = FreshCubeEnrollment {
+                mode: "fresh_cube_v3".into(),
+                run_id: request.run_id.clone(),
+                cube_uuid: state.cube_uuid.clone(),
+                cube_id: 42,
+                key_id: "7".into(),
+                fingerprint: "deadbeef".into(),
+                derivation_path: "m/48'/1'/0'/2'".into(),
+                baseline_key_ids: vec!["6".into()],
+                phone_context_sha256: "a".repeat(64),
+            };
+            request.phone_key_enrollment = Some(enrollment.clone());
+            assert_eq!(validate_phone_enrollment(&request, &state), Ok(()));
+            for field in [
+                "mode",
+                "run_id",
+                "cube_uuid",
+                "cube_id",
+                "key_id",
+                "fingerprint",
+                "derivation_path",
+                "baseline_key_ids",
+                "phone_context_sha256",
+            ] {
+                let mut value = serde_json::to_value(&enrollment).unwrap();
+                value[field] = match field {
+                    "cube_id" => json!(43),
+                    "baseline_key_ids" => json!(["7"]),
+                    "derivation_path" => json!("m/44'/1'/0'/2'"),
+                    _ => json!("wrong"),
+                };
+                request.phone_key_enrollment = Some(serde_json::from_value(value).unwrap());
+                assert!(
+                    validate_phone_enrollment(&request, &state).is_err(),
+                    "{}",
+                    field
+                );
+            }
+            request.phone_key_enrollment = Some(enrollment.clone());
+            let mut unknown = serde_json::to_value(&enrollment).unwrap();
+            unknown["alternate_source"] = json!(true);
+            assert!(serde_json::from_value::<FreshCubeEnrollment>(unknown).is_err());
+            request.phone_key_enrollment.as_mut().unwrap().mode = "legacy".into();
+            assert_eq!(
+                validate_input(&request),
+                Err("phone_enrollment_source_mismatch")
+            );
+            request.phone_key_enrollment = Some(enrollment.clone());
+            request.phone_key_file = Some(dir.0.join("export"));
+            assert!(validate_phone_enrollment(&request, &state).is_err());
+            request.phone_key_file = None;
+            state.phone_descriptor_key = Some("legacy descriptor".into());
+            assert_eq!(
+                validate_phone_enrollment(&request, &state),
+                Err("phone_enrollment_changed")
+            );
+            state.phone_descriptor_key = None;
+            state.target_key_id = Some("7".into());
+            assert_eq!(
+                validate_phone_enrollment(&request, &state),
+                Err("phone_enrollment_changed")
+            );
+            state.phone_key_enrollment = Some(enrollment);
+            assert_eq!(validate_phone_enrollment(&request, &state), Ok(()));
+            request.phone_key_enrollment = None;
+            assert_eq!(
+                validate_phone_enrollment(&request, &state),
+                Err("phone_enrollment_changed")
+            );
         }
         #[test]
         fn rejects_other_network_and_unbounded_spend_before_side_effects() {
