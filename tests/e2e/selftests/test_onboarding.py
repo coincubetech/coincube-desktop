@@ -763,3 +763,21 @@ def test_uncertain_attachment_selection_is_never_repeated():
     assert error.value.code == 'KEY_ATTACHMENT_PENDING'
     assert calls == original
     assert calls.count('selection') == 1
+
+
+def test_v3_recovery_completion_wait_accepts_only_real_public_home(monkeypatch):
+    flow = controller(Store())
+    flow.phone.v3 = True
+    flow.phone.public_home = lambda labels: labels == {'More', 'Cube details'}
+    views = iter([{'More'}, {'More', 'Cube details'}])
+    flow.phone.labels = lambda: next(views)
+    monkeypatch.setattr('harness.onboarding.time.sleep', lambda _: None)
+    assert flow.wait('Go to home', public_home=True) == {'More', 'Cube details'}
+
+
+def test_v3_home_does_not_replace_saved_recovery_submission():
+    flow = controller(Store({'identity': 'account:device', 'pin': '123456', 'verified': False, 'words': WORDS}), {'More', 'Cube details'})
+    flow.phone.v3 = True
+    flow.phone.public_home = lambda labels: labels == {'More', 'Cube details'}
+    with pytest.raises(Blocked) as error: flow.setup()
+    assert error.value.code == 'PHONE_MASTER_NOT_OWNED'

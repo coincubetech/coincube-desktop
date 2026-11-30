@@ -25,7 +25,7 @@ select an arbitrary personal Cube as the run's identity. Funding and request
 creation require the Cube proof; funding refreshes it before any sponsor step.
 
 Create uses that Cube's Add your key → Create key, after a read-only fresh
-capacity check of the QA plan and active Testnet4 Keychain (no legacy
+capacity check of the QA plan and exact network keychain list (no legacy
 recovery receipt is involved). The creation record and its key-ID baseline
 are saved in one checkpoint. V3 generates the name; the
 runner never renames an existing key. A complete pre-creation key-ID snapshot,
@@ -78,3 +78,28 @@ The original session-bound empty-entry markers and correlated refresh gates are
 unchanged. The production V3 PIN sheet is not substituted or certified by this
 adapter. Screenshot protection stays enabled; no raw UI tree, PIN or screenshots
 are logged by these changes. Source/synthetic checks do not claim a live pass.
+
+Fresh V3 capacity is read from the authenticated `/keychains` list wrapper and
+Connect plan, bound to the QA owner and intended Testnet4 network. It does not
+require a previous QA signer or recovery label. A sole positively empty
+networkless signup row is supported, matching Mobile's enrollment resolver;
+otherwise a missing Testnet4 keychain refuses rather than creating or guessing
+one. The selected keychain ID is checkpointed atomically with the fresh key
+baseline and must match the resulting API key. Cleanup cannot run after that
+baseline is recorded.
+
+Review checks pair each destination and amount within its minimal AX output
+row, and require a separate Network fee row. Hidden change addresses may join
+only the matching source-defined one-based Output position in Details.
+Conflicting observations, duplicate positions, cross-process frames and swapped
+amounts refuse. Public V3 navigation uses enabled Buttons only; selector failures
+carry a fixed public phase code, never arbitrary labels or UI content. Back
+transition waits observe the acknowledged destination without replaying a tap.
+
+V3 setup completion is recorded only after its account observation and every
+configured capacity/funding preflight return successfully. Strict request
+resume reuses that immutable run/config/process-bound completion proof, not the
+mutable latest stage status. Historical checkpoints without this proof refuse;
+a passed status from deferred setup is insufficient and is never upgraded into
+completion evidence. Recoverable current observations can change the latest
+stage outcome without erasing the original positive proof.

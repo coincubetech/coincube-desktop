@@ -554,6 +554,12 @@ class FreshRunner(Runner):
                 "id": self.artifacts["cube_id"], "uuid": self.artifacts["cube_uuid"],
                 "network": "testnet4", "userId": self.account_user_id, "status": "active"}.items())):
             raise Failed("PHONE_CUBE_API", "The unique visible Cube must be this run's owned active Testnet4 Cube.")
+        if self.strict and self.strict.requested:
+            self.require_v3_cube_validation()
+            pinned = self.artifacts.get("strict_request", {}).get("binding", {}).get("phone_validation")
+            if self.artifacts.get("phone_validation") != pinned:
+                raise Failed("PHONE_NETWORK", "The resumed Cube proof differs from the strict request boundary.")
+            return  # Fresh API identity + unchanged proof/process, never restore navigation after request.
         before = self.phone.process_identity()
         self.phone.check_fixture(self.artifacts["cube_name"], self.deadline)
         if self.phone.process_identity() != before:
@@ -815,20 +821,34 @@ class FreshRunner(Runner):
         self.deferred_phone_purpose = None
         self.stage_phone_setup()
 
+    def v3_setup_completion(self):
+        return {"run_id": self.run_id,
+                "account_validation": deepcopy(self.artifacts.get("phone_account_validation")),
+                "config_binding": self.journal.data["binding"],
+                "capacity_preflight": bool(self.config["ios"].get("qa_build")),
+                "funding_preflight": "qa_funding" in self.config}
+
     def stage_phone_setup(self):
         if self.strict and self.strict.requested:
             self.strict.observe()
+            if getattr(self.phone, "v3", False):
+                self.require_v3_cube_validation()
+                expected_account = {"account": self.artifacts["account_identity"], "device": self.phone.device_digest,
+                                    "process": self.phone.process_identity(), "source": "v3_account_ui"}
+                pinned = self.artifacts["strict_request"].get("binding", {}).get("phone_validation")
+                if (self.artifacts.get("v3_phone_setup_completed") != self.v3_setup_completion()
+                        or self.artifacts.get("phone_account_validation") != expected_account
+                        or self.artifacts.get("phone_validation") != pinned):
+                    raise Failed("PHONE_VALIDATION_CHANGED", "Post-request setup can only reuse its completed same-process account, preflights and pinned Cube proof.")
             return
         if self.deferred_phone_purpose:
             return  # Historical validation receipt is retained, not re-observed.
         self.pin = self.onboarding.setup()
         if getattr(self.phone, "v3", False):
-            # Bind the receipt to the process that displayed the email: capture
-            # it before the check and require the same one after navigation.
             process = self.phone.process_identity()
             self.phone.check_account(self.account["email"])
             if self.phone.process_identity() != process:
-                raise Failed("PHONE_PROCESS", "Mobile restarted during the V3 account check.")
+                raise Failed("PHONE_PROCESS", "Mobile restarted across the V3 account observation.")
             # No global network switch exists in V3. This receipt establishes
             # account/device only; Cube-specific proof is mandatory later.
             self.journal.artifact("phone_account_validation", {
@@ -838,6 +858,7 @@ class FreshRunner(Runner):
                 self.preflight_capacity()
             if "qa_funding" in self.config:
                 qa_funding.preflight(self)
+            self.pin_artifact("v3_phone_setup_completed", self.v3_setup_completion())
             return
         self.phone.restore_navigation()
         self.phone.click("Settings")
@@ -860,6 +881,23 @@ class FreshRunner(Runner):
             qa_funding.preflight(self)
 
     def preflight_capacity(self, *, cleaned=False):
+        if getattr(self.phone, "v3", False):
+            if "baseline_key_ids" in self.artifacts:
+                if self.artifacts.get("phone_key_creation_started"):
+                    # Capacity was consumed by this durable attempt. Reconcile
+                    # its exact row/context, never demand or create another slot.
+                    self.stage_v3_phone_key()
+                    return self.artifacts["v3_key_creation"]["keychain_id"]
+                return self.require_v3_creation_capacity(self.keys())
+            if "qa_cleanup" in self.config and not cleaned and qa_cleanup.reconcile_capacity(self):
+                return self.preflight_capacity(cleaned=True)
+            try:
+                return self.require_v3_creation_capacity(self.keys())
+            except Blocked as error:
+                if error.code == "SIGNER_LIMIT" and "qa_cleanup" in self.config and not cleaned:
+                    qa_cleanup.ensure_capacity(self)
+                    return self.preflight_capacity(cleaned=True)
+                raise
         keys = self.keys()
         if "qa_cleanup" not in self.config:
             matches = [key for key in keys if key.get("name") == self.phone_key_label() and key.get("network") == "testnet4"]
@@ -892,6 +930,53 @@ class FreshRunner(Runner):
                 return self.preflight_capacity(cleaned=True)
             raise Blocked("SIGNER_LIMIT", "The disposable QA account has no capacity for a fresh signer.")
 
+    def require_v3_creation_capacity(self, keys):
+        """The Cube's network, not the account's unrelated active keychain.
+
+        Mirrors Mobile's GET /keychains lookup and its sole empty networkless
+        signup-row adoption. Creating a new keychain is not inferred here.
+        """
+        headers = {"Authorization": "Bearer " + self.account["tokens"]["access_token"]}
+        plan = json.loads(http(REST + "/api/v1/connect/plan", headers=headers))
+        chains = json.loads(http(REST + "/api/v1/keychains", headers=headers))
+        if not isinstance(plan, dict) or not isinstance(chains, dict):
+            raise Blocked("SIGNER_CAPACITY", "Capacity responses must be typed account-bound API objects.")
+        data = chains.get("data")
+        rows = data.get("keychains") if isinstance(data, dict) else None
+        plan_data = plan.get("data")
+        entitlements = plan_data.get("entitlements") if isinstance(plan_data, dict) else None
+        limit = entitlements.get("personalKeyLimit") if isinstance(entitlements, dict) else None
+        known = {"", "mainnet", "testnet", "testnet4", "signet", "regtest", "bitcoin-blake2b", "bitcoin-blake2b-testnet4"}
+        if (plan.get("success") is not True or type(limit) is not int or limit < 0
+                or chains.get("success") is not True or not isinstance(rows, list)
+                or type(data.get("count")) is not int or data["count"] != len(rows)
+                or any(not isinstance(r, dict) or type(r.get("id")) is not int or r["id"] <= 0
+                       or type(r.get("userId")) is not int or r["userId"] != self.account_user_id
+                       or not isinstance(r.get("network"), str) or r["network"] not in known
+                       or any(type(r.get(k)) is not int or r[k] < 0 for k in ("noOfKeys", "keyLimit")) for r in rows)
+                or len({r["id"] for r in rows}) != len(rows)
+                or not isinstance(keys, list)
+                or any(not isinstance(k, dict) or type(k.get("id")) is not int or k["id"] <= 0
+                       or type(k.get("keychainId")) is not int or k["keychainId"] <= 0
+                       or not isinstance(k.get("network"), str) or k["network"] not in known - {""} for k in keys)
+                or len({k["id"] for k in keys}) != len(keys)):
+            raise Blocked("SIGNER_CAPACITY", "Account-bound plan and network keychain limits are not verified.")
+        candidates = [r for r in rows if r["network"] == "testnet4"]
+        if not candidates:
+            spare = [r for r in rows if r["network"] == ""]
+            candidates = spare if len(spare) == 1 and spare[0]["noOfKeys"] == 0 else []
+        if len(candidates) != 1:
+            raise Blocked("SIGNER_KEYCHAIN", "One Testnet4 keychain or one empty networkless signup keychain is required; no keychain is guessed or created.")
+        chain = candidates[0]
+        network_keys = [k for k in keys if k.get("network") == "testnet4"]
+        if (any(k.get("keychainId") != chain["id"] for k in network_keys)
+                or (chain["network"] == "" and any(k.get("keychainId") == chain["id"] for k in keys))):
+            raise Failed("SIGNER_KEYCHAIN", "Existing keys contradict the selected network keychain.")
+        if (chain["noOfKeys"] >= chain["keyLimit"] or len(network_keys) >= chain["keyLimit"]
+                or len(network_keys) >= limit):
+            raise Blocked("SIGNER_LIMIT", "The disposable account lacks verified fresh Testnet4 capacity.")
+        return chain["id"]
+
     def stage_cube_creation(self):
         # Native temporary Cubes are retired before consuming the mobile slot.
         # phone_setup has already established the real mobile admission.
@@ -902,45 +987,11 @@ class FreshRunner(Runner):
         for key in ("cube_id", "cube_uuid", "cube_name"):
             self.pin_artifact(key, result[key])
         if getattr(self.phone, "v3", False):
-            if self.strict and self.strict.requested:
-                # A resumed run past the request boundary may not navigate.
-                # Reuse only the pinned proof the strict request was bound to.
-                self.strict.observe()
-                self.require_v3_cube_validation()
-                if self.artifacts["phone_validation"] != self.artifacts["strict_request"]["binding"].get("phone_validation"):
-                    raise Failed("STRICT_PHONE_VALIDATION", "The V3 Cube proof differs from the strict request binding.")
-                return
             self.validate_v3_cube()
 
     def keys(self):
         raw = http(REST + "/api/v1/keys", headers={"Authorization": "Bearer " + self.account["tokens"]["access_token"]})
         return json.loads(raw)["data"]["keys"]
-
-    def require_v3_key_capacity(self):
-        """Fresh V3 enrollment capacity. Unlike the legacy recovery check, no
-        key_generation_recovery receipt exists or is required; read-only."""
-        headers = {"Authorization": "Bearer " + self.account["tokens"]["access_token"]}
-        plan = json.loads(http(REST + "/api/v1/connect/plan", headers=headers))
-        reply = json.loads(http(REST + "/api/v1/keychains/active", headers=headers))
-        plan, reply = (v if isinstance(v, dict) else {} for v in (plan, reply))
-        data = plan.get("data") if isinstance(plan.get("data"), dict) else {}
-        active = reply.get("data") if isinstance(reply.get("data"), dict) else {}
-        entitlements = data.get("entitlements") if isinstance(data.get("entitlements"), dict) else {}
-        keys = self.keys()
-        if not isinstance(keys, list) or any(not isinstance(k, dict) for k in keys):
-            raise Blocked("SIGNER_CAPACITY", "The QA account's keys could not be verified.")
-        network_keys = [key for key in keys if key.get("network") == "testnet4"]
-        limit = entitlements.get("personalKeyLimit")
-        count, key_limit = active.get("noOfKeys"), active.get("keyLimit")
-        if (plan.get("success") is not True or reply.get("success") is not True
-                or data.get("status") != "active"
-                or type(active.get("id")) is not int or active["id"] <= 0
-                or active.get("userId") != self.account_user_id or active.get("network") != "testnet4"
-                or any(type(v) is not int or v < 0 for v in (limit, count, key_limit))):
-            raise Blocked("SIGNER_CAPACITY", "Authenticated QA signer capacity or active Testnet4 Keychain could not be verified.")
-        if count >= key_limit or len(network_keys) >= limit:
-            raise Blocked("SIGNER_LIMIT", "The QA account has no Testnet4 capacity for a fresh V3 key; no Create is sent.")
-        return {"keychain_id": active["id"], "personal_key_limit": limit, "network_key_count": len(network_keys)}
 
     def stage_v3_phone_key(self):
         self.require_v3_cube_validation()
@@ -958,17 +1009,18 @@ class FreshRunner(Runner):
         if creation is None:
             if self.artifacts.get("phone_key_creation_started") or self.artifacts.get("target_key_id"):
                 raise Failed("KEY_NOT_FRESH", "V3 enrollment cannot adopt an older key attempt.")
-            creation = {"context": context, "baseline": sorted(str(k["id"]) for k in keys)}
-            previous = self.artifacts.get("baseline_key_ids")
-            if previous is not None and previous != creation["baseline"]:
-                raise Failed("PROVISION_CHANGED", "A previously checkpointed generated identity changed.")
-            # One checkpoint: a stop between two writes must not strand a
-            # creation record without its baseline (or the reverse).
-            self.journal.checkpoint_artifacts({"v3_key_creation": creation, "baseline_key_ids": creation["baseline"]})
+            baseline = sorted(str(k["id"]) for k in keys)
+            if self.artifacts.get("baseline_key_ids") not in (None, baseline):
+                raise Failed("KEY_CHANGED", "An existing baseline cannot be replaced by V3 enrollment.")
+            creation = {"context": context, "baseline": baseline,
+                        "keychain_id": self.require_v3_creation_capacity(keys)}
+            self.journal.artifact_batch({"v3_key_creation": creation, "baseline_key_ids": baseline})
         if creation.get("context") != context or creation.get("baseline") != self.artifacts.get("baseline_key_ids"):
             raise Failed("KEY_CHANGED", "The V3 creation process, Cube or snapshot changed.")
         if not self.artifacts.get("phone_key_creation_started"):
-            self.require_v3_key_capacity()
+            if (sorted(str(k["id"]) for k in keys) != creation["baseline"]
+                    or self.require_v3_creation_capacity(keys) != creation["keychain_id"]):
+                raise Failed("KEY_CHANGED", "Fresh enrollment capacity or key inventory changed before Create.")
             self.onboarding.create_v3_key(self.artifacts["cube_name"], "key:QA " + self.run_id, self.journal)
         # Never replay Create/PIN, including after a lost response. Reconcile
         # only one new row attached to the exact fresh Cube; names may repeat.
@@ -985,6 +1037,7 @@ class FreshRunner(Runner):
                 raise Blocked("KEY_REGISTRATION", "The first V3 creation is unresolved; no duplicate key or PIN is allowed.")
             time.sleep(2)
         if (len(new) != 1 or new[0].get("cubeId") != self.artifacts["cube_id"]
+                or new[0].get("keychainId") != creation["keychain_id"]
                 or new[0].get("network") != "testnet4" or new[0].get("status") != "active"
                 or not isinstance(new[0].get("name"), str) or not new[0]["name"]
                 or not re.fullmatch(r"[0-9a-fA-F]{8}", str(new[0].get("fingerprint", "")))

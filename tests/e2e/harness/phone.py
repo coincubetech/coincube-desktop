@@ -346,13 +346,11 @@ class Phone:
                 or validation.get("cube_id") != artifacts.get("cube_id")
                 or not self.public_home(labels) or not self.current_v3_cube(artifacts["cube_name"], labels)):
             raise Blocked("REQUEST_QUEUE_CONTEXT", "Queue entry requires the same process and intended Testnet4 Cube.")
-        # Only Home's approval-face Review button opens /signing (QA51
-        # home_v3.dart HomeFace.approval). The "This Cube needs your approval"
-        # alert merely turns the current Cube to that face. A merged node can
-        # expose both strings, so the flattened label set is not a route choice.
+        # The alert only turns the Cube. Only the actual Review button opens
+        # /signing; label-set cardinality is not control/route identity.
         receipt = {"request_id": request_id, "session_id": session_id, "process": process,
                    "cube_uuid": artifacts["cube_uuid"]}
-        reviews = self.matching_controls("Review", button=True)
+        reviews = self.matching_buttons("Review")
         if len(reviews) > 1:
             raise Blocked("REQUEST_QUEUE_CONTEXT", "The current-Cube Review control is ambiguous; no tap was sent.")
         if not reviews:
@@ -367,7 +365,10 @@ class Phone:
                 if (self.process_identity() != process or not self.public_home(labels)
                         or not self.current_v3_cube(artifacts["cube_name"], labels)):
                     raise Blocked("REQUEST_QUEUE_CONTEXT", "Turning the Cube left Home, the process or the intended Cube.")
-                if self.matching_controls("Review", button=True):
+                reviews = self.matching_buttons("Review")
+                if len(reviews) > 1:
+                    raise Blocked("REQUEST_QUEUE_CONTEXT", "The turned Cube has ambiguous Review controls.")
+                if len(reviews) == 1:
                     break
                 if time.monotonic() >= until:
                     raise Blocked("REQUEST_QUEUE_UNCERTAIN", "The approval face did not appear; no turn is repeated.")
@@ -388,13 +389,13 @@ class Phone:
             time.sleep(.25)
         # /signing owns this review. Back only pops it to the authenticated
         # queue; it never approves/rejects. This is NOT IncomingSheet.onView.
-        if len(self.matching_controls("Back")) != 1:
+        if len(self.matching_buttons("Back")) != 1:
             raise Blocked("REQUEST_QUEUE_UNCERTAIN", "Candidate review needs one exact Back control before correlation.")
         receipt["phase"] = "back_dispatched"
         if time.monotonic() >= until:
             raise Blocked("REQUEST_DELIVERY", "Candidate review consumed the original discovery interval.")
         journal.artifact("v3_queue_entry", dict(receipt))
-        self.click("Back", deadline=until)
+        self.click("Back", deadline=until, button=True)
         while True:
             labels = self.labels()
             if self.process_identity() != process or labels & {"Approve this payment?", "Enter PIN", "Enter your PIN"}:
@@ -419,31 +420,40 @@ class Phone:
             raise Blocked("SIGNER_LIMIT", "The QA account has reached Keychain's signer-key limit; creation requires available account capacity.")
         return labels
 
-    def matching_controls(self, label, *, button=False):
+    def matching_controls(self, label):
         from appium.webdriver.common.appiumby import AppiumBy
         # Values are JSON-quoted rather than interpolated into predicate syntax.
         predicate = "visible == true AND enabled == true AND (label == %s OR name == %s)" % (json.dumps(label), json.dumps(label))
-        if button:
-            predicate += ' AND type == "XCUIElementTypeButton"'
         return self.driver.find_elements(AppiumBy.IOS_PREDICATE, predicate)
 
-    def click(self, label, timeout=15, *, deadline=None, button=False):
+    def matching_buttons(self, label):
+        from appium.webdriver.common.appiumby import AppiumBy
+        predicate = ('visible == true AND enabled == true AND type == "XCUIElementTypeButton" '
+                     'AND (label == %s OR name == %s)' % (json.dumps(label), json.dumps(label)))
+        return self.driver.find_elements(AppiumBy.IOS_PREDICATE, predicate)
+
+    def click(self, label, timeout=15, *, deadline=None, button=False, before_dispatch=None):
         # Flutter may publish the next screen's heading before its action is
         # enabled. Wait only for absence; never choose among duplicates or
         # retry a dispatched click whose response may have been lost.
-        # An absolute deadline is tested after the lookup, immediately before
-        # dispatch, so an expired interval never sends the tap.
         until = time.monotonic() + timeout if deadline is None else deadline
+        phase = ({"More": "more", "Account": "account", "Advanced": "advanced",
+                  "Back": "back", "Back, More": "back_more"}.get(label) if self.v3 else None)
+        context = " [public_v3=" + phase + "]" if phase else ""
         while True:
             self.labels()  # Preserve foreground/auth/capacity guards while waiting.
-            elements = self.matching_controls(label, button=button) if button else self.matching_controls(label)
+            elements = self.matching_buttons(label) if button or phase else self.matching_controls(label)
             if len(elements) == 1:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise Blocked("REQUEST_DELIVERY", "The interval expired before dispatch; no tap was sent.")
+                if time.monotonic() >= until:
+                    raise Blocked("PHONE_SELECTOR", "The control lookup consumed the original dispatch interval; no tap was sent." + context)
+                if before_dispatch is not None:
+                    before_dispatch()
+                    if time.monotonic() >= until:
+                        raise Blocked("PHONE_SELECTOR", "The final dispatch check consumed the original interval; no tap was sent." + context)
                 elements[0].click()
                 return
             if len(elements) > 1 or time.monotonic() >= until:
-                raise Blocked("PHONE_SELECTOR", "Expected one visible, enabled Keychain control; the UI needs a selector update.")
+                raise Blocked("PHONE_SELECTOR", "Expected one visible, enabled Keychain control; the UI needs a selector update." + context)
             time.sleep(.25)
 
     def refresh(self):
@@ -616,11 +626,31 @@ class Phone:
                 self.driver.activate_app(BUNDLE)
                 restarted = True
             elif self.v3 and len(backs := {v for v in labels if v.startswith("Back, ")}) == 1:
-                self.click(next(iter(backs)))
+                label = next(iter(backs))
+                self.click(label)
+                if label == "Back, More":
+                    self.wait_v3_public_route(home=False)
             elif "Back" in labels:
                 self.click("Back")
+                if self.v3 and "More" in labels:
+                    self.wait_v3_public_route(home=True)
             time.sleep(.5)
         raise Blocked("PHONE_NAVIGATION", "Keychain could not safely return to its main navigation; no approval or PIN was retried.")
+
+    def wait_v3_public_route(self, *, home):
+        until = time.monotonic() + 15
+        while True:
+            labels = self.labels()
+            if home:
+                ready = self.public_home(labels)
+            else:
+                ready = ("More" in labels and "Back, More" not in labels
+                         and len(self.matching_buttons("Back")) == 1)
+            if time.monotonic() >= until:
+                raise Blocked("PHONE_NAVIGATION", "The acknowledged public Back transition was not established; no Back is repeated.")
+            if ready:
+                return
+            time.sleep(.25)
 
     def check_fixture(self, cube_label, timeout=0):
         if self.v3:
@@ -884,50 +914,154 @@ class Phone:
         # whitespace/commas. Preserve every digit/unit/address character.
         return {re.sub(r"[ \u2009\u202f\u00a0]", "", value).casefold() for value in labels}
 
-    def v3_review_rows(self):
-        """Each visible node's own label/name lines. Mobile wraps every output,
-        Details output and fee line in its own MergeSemantics node, so one
-        node's lines are one row. Read right after labels() (foreground guard)."""
-        root = ElementTree.fromstring(self.driver.page_source)
-        return [[line for key in ("label", "name") for line in n.get(key, "").splitlines()]
-                for n in root.iter() if n.get("visible") == "true"]
-
-    @classmethod
-    def v3_review_bound(cls, rows, intent, fee_sats):
-        """Bind each expected address to its amount within one output row and
-        the fee within its own row (QA51 signing_review_v3.dart _Outputs,
-        _VaultOutputRow, V3KeyValueList). Proven change shows its address only
-        under Details, joined to its amount by the source-defined position
-        "Output N" (intent outputs are in transaction order)."""
-        norm = lambda v: re.sub(r"[ \u2009\u202f\u00a0]", "", v).casefold()
-        rows = [set(r) for r in {frozenset(norm(v) for v in row if v.strip()) for row in rows}]
-        outputs = intent["outputs"]
-        numbered = len(outputs) > 1
-        addresses = {norm(o["address"]) for o in outputs}
-        details = [r for r in rows if any(re.fullmatch(r"output[0-9]+(goesbacktothisvaultat|isoneofthisvault.sownaddresses)", v)
-                                          for v in r)]
-        main = [r for r in rows if r not in details]
-        for index, output in enumerate(outputs):
-            address, amounts, position = norm(output["address"]), cls.v3_amount_values(output["sats"]), f"output{index + 1}"
-            owners = [r for r in main if address in r]
-            if owners:
-                if (len(owners) != 1 or (addresses - {address}) & owners[0] or not amounts & owners[0]
-                        or (numbered and position not in owners[0])):
-                    return False
-                continue
-            back = [r for r in details if norm(f"Output {index + 1} goes back to this Vault at") in r]
-            change = [r for r in main if position in r and "backtothisvault" in r]
-            if (not numbered or len(back) != 1 or address not in back[0] or (addresses - {address}) & back[0]
-                    or len(change) != 1 or addresses & change[0] or not amounts & change[0]):
-                return False
-        fee = [r for r in main if "networkfee" in r]
-        return len(fee) == 1 and bool(cls.v3_amount_values(fee_sats) & fee[0])
-
     @staticmethod
     def v3_amount_values(sats):
         btc = f"{sats // 100000000}.{sats % 100000000:08d}".rstrip("0").rstrip(".")
         unit = "sat" if sats == 1 else "sats"
         return {str(sats) + unit, f"{sats:,}" + unit, btc + "btc"}
+
+    @staticmethod
+    def v3_review_rows(xml, outputs):
+        """Read minimal AX rows, not a union of unrelated payment fields.
+
+        Mobile470 MergeSemantics defines each output and Network fee row.
+        Proven change hides its address in the main row; Details supplies the
+        same source-documented one-based output position, never another row.
+        """
+        try:
+            root = ElementTree.fromstring(xml)
+        except ElementTree.ParseError:
+            raise Blocked("PHONE_REVIEW", "The review hierarchy could not be verified.") from None
+        expected_addresses = {o["address"].casefold() for o in outputs}
+
+        def amounts(values):
+            result = set()
+            for v in values:
+                if re.fullmatch(r"(?:[0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+)sats?", v):
+                    result.add(int(re.sub(r"sats?$", "", v).replace(",", "")))
+                elif m := re.fullmatch(r"([0-9]+)(?:\.([0-9]{1,8}))?btc", v):
+                    result.add(int(m[1]) * 100000000 + int((m[2] or "").ljust(8, "0")))
+            return result
+
+        def semantics(node):
+            return Phone.v3_review_values({v.strip() for k in ("label", "name", "value")
+                                          for v in node.get(k, "").splitlines() if v.strip()})
+
+        def payment_facts(node):
+            values = semantics(node)
+            facts = {("amount", n) for n in amounts(values)}
+            for v in values:
+                if (v in expected_addresses or re.fullmatch(r"tb1[a-z0-9]+", v)
+                        or re.fullmatch(r"output[1-9][0-9]*(?:goesbacktothisvaultat)?", v)
+                        or v in {"backtothisvault", "networkfee", "network", "testnet4", "testnet",
+                                 "signet", "regtest", "bitcoin(mainnet)", "bitcoinblake2btestnet4"}):
+                    facts.add(("semantic", v))
+            # A network-only row's value is itself payment evidence, including
+            # an unknown value; it cannot disappear behind a valid child row.
+            if "network" in values and not amounts(values) and not any(
+                    re.fullmatch(r"output[1-9][0-9]*(?:goesbacktothisvaultat)?", v)
+                    or v in expected_addresses or re.fullmatch(r"tb1[a-z0-9]+", v) for v in values):
+                facts.update(("network_value", v) for v in values - {"network"})
+            return facts
+
+        def classify(node):
+            if node.get("visible") != "true":
+                return None
+            # Mobile explicitly merges each row. Only this node's own
+            # semantics may pair fields; a common ancestor is not a row.
+            values = semantics(node)
+            main = {int(m[1]) for v in values if (m := re.fullmatch(r"output([1-9][0-9]*)", v))}
+            details = {int(m[1]) for v in values if (m := re.fullmatch(r"output([1-9][0-9]*)goesbacktothisvaultat", v))}
+            sats = amounts(values)
+            addresses = {v for v in values if v in expected_addresses or re.fullmatch(r"tb1[a-z0-9]+", v)}
+            if len(main) == 1 and not details and "networkfee" not in values and len(sats) == 1:
+                return ("main", next(iter(main))), (next(iter(sats)), frozenset(addresses), "backtothisvault" in values)
+            if len(details) == 1 and not main and "networkfee" not in values and len(addresses) == 1 and not sats:
+                return ("detail", next(iter(details))), frozenset(addresses)
+            if "networkfee" in values and "network" not in values and not main and not details and len(sats) == 1 and not addresses:
+                return ("fee", 0), next(iter(sats))
+            if "network" in values and "networkfee" not in values and not main and not details and not sats and not addresses:
+                networks = values & {"testnet4", "testnet", "signet", "regtest", "bitcoin(mainnet)", "bitcoinblake2btestnet4"}
+                if len(networks) == 1 and values <= {"network"} | networks:
+                    return ("network", 0), frozenset(networks)
+            if len(outputs) == 1 and not main and not details and "networkfee" not in values and len(sats) == 1 and len(addresses) == 1:
+                return ("main", 1), (next(iter(sats)), frozenset(addresses), False)
+            recognized = ({("main", i) for i in main} | {("detail", i) for i in details}
+                          | ({("fee", 0)} if "networkfee" in values else set())
+                          | ({("network", 0)} if "network" in values else set()))
+            if len(outputs) == 1 and addresses and not recognized:
+                recognized = {("main", 1)}
+            if recognized:
+                return ("malformed", frozenset(recognized)), len(values) == 1
+            return None
+
+        candidates = [(n, value) for n in root.iter() if (value := classify(n)) is not None]
+        rows = {}
+        for node, (key, value) in candidates:
+            if key[0] == "malformed":
+                # Aggregate AX ancestors may repeat many valid child rows;
+                # standalone headings inside a merged row are not extra rows.
+                children = [(child, other) for child, other in candidates
+                            if child is not node and child in node.iter() and other[0] in key[1]]
+                child_keys = {other[0] for _, other in children}
+                explained = set().union(*(payment_facts(child) for child, _ in children))
+                if key[1] <= child_keys and payment_facts(node) <= explained:
+                    continue
+                if value and any(other[0] in key[1] and node is not parent and node in parent.iter()
+                                 and payment_facts(node) <= payment_facts(parent)
+                                 for parent, other in candidates if other[0][0] != "malformed"):
+                    continue
+                raise Failed("PHONE_REVIEW", "A recognized payment row is malformed or contradictory.")
+            # A container above a complete row is not a second observation.
+            same_rows = [child for child, other in candidates
+                         if child is not node and child in node.iter() and other[0] == key]
+            if same_rows:
+                if not payment_facts(node) <= set().union(*(payment_facts(child) for child in same_rows)):
+                    raise Failed("PHONE_REVIEW", "An ancestor contradicts its merged payment row.")
+                continue
+            if key in rows:
+                raise Failed("PHONE_REVIEW", "Duplicate payment rows are ambiguous.")
+            rows[key] = value
+        return rows
+
+    def read_v3_review(self, outputs, fee_sats, observed):
+        process = self.process_identity()
+        if observed.get(("process", 0), process) != process:
+            raise Failed("PHONE_PROCESS", "Review observations cannot span Mobile processes.")
+        observed[("process", 0)] = process
+        rows = self.v3_review_rows(self.driver.page_source, outputs)
+        if self.process_identity() != process:
+            raise Failed("PHONE_PROCESS", "Mobile restarted while payment rows were read.")
+        for key, value in rows.items():
+            if key in observed and observed[key] != value:
+                raise Failed("PHONE_REVIEW", "Payment rows changed across review observations.")
+            if key[0] in ("main", "detail") and not 1 <= key[1] <= len(outputs):
+                raise Failed("PHONE_REVIEW", "The review contains an unexpected output position.")
+            observed[key] = value
+        if observed.get(("fee", 0)) not in (None, fee_sats) or observed.get(("network", 0)) not in (None, frozenset({"testnet4"})):
+            raise Failed("PHONE_REVIEW", "The fee or network row differs from the intended payment.")
+        ready = observed.get(("fee", 0)) == fee_sats and observed.get(("network", 0)) == frozenset({"testnet4"})
+        for index, output in enumerate(outputs, 1):
+            main = observed.get(("main", index))
+            if main is None:
+                ready = False
+                continue
+            amount, addresses, change = main
+            if amount != output["sats"]:
+                raise Failed("PHONE_REVIEW", "An output row shows the wrong amount.")
+            expected = frozenset({output["address"].casefold()})
+            if change:
+                address = observed.get(("detail", index))
+                if address is not None and address != expected:
+                    raise Failed("PHONE_REVIEW", "The change address position differs from the intended output.")
+                ready = ready and address == expected and not addresses
+            else:
+                if ("detail", index) in observed:
+                    raise Failed("PHONE_REVIEW", "A change-detail position contradicts the ordinary output row.")
+                if addresses and addresses != expected:
+                    raise Failed("PHONE_REVIEW", "An output address and amount are paired incorrectly.")
+                ready = ready and addresses == expected
+        return ready
 
     def enter_first_pin(self, request_id, session_id, intent, fee_sats, journal, pin_provider, before_pin):
         artifacts = journal.data["artifacts"]
@@ -1053,15 +1187,13 @@ class Phone:
         required.update(out["address"] for out in intent["outputs"])
         required.update(f'{out["sats"]} sats' for out in intent["outputs"])
         seen = set()
-        rows = []
         details_opened = False
+        payment_rows = {}
         for _ in range(8):
             seen.update(self.labels())
             if self.v3:
-                rows.extend(self.v3_review_rows())
-                normalized = self.v3_review_values(seen)
-                ready = ("Approve this payment?" in seen and "testnet4" in normalized
-                         and self.v3_review_bound(rows, intent, fee_sats))
+                ready = self.read_v3_review(intent["outputs"], fee_sats, payment_rows)
+                ready = ready and "Approve this payment?" in seen
                 if not ready and not details_opened and len(self.matching_controls("Details")) == 1:
                     self.click("Details")  # Reveals change addresses; never approve a hidden output.
                     details_opened = True
@@ -1081,7 +1213,11 @@ class Phone:
         if session_id:
             if not before_approve():
                 return
+            if self.v3 and self.process_identity() != payment_rows[("process", 0)]:
+                raise Failed("PHONE_PROCESS", "Mobile changed after the verified payment review.")
             context = self.approval_context(request_id, session_id, intent, fee_sats, journal)
+            if self.v3 and context["process"] != payment_rows[("process", 0)]:
+                raise Failed("PHONE_PROCESS", "Approval context does not belong to the reviewed Mobile process.")
             if reapproval:
                 if context["process"] != receipt["current_process"]:
                     raise Blocked("APPROVAL_RECOVERY", "Keychain restarted during the recovered transaction review.")
@@ -1089,7 +1225,15 @@ class Phone:
                 journal.artifact("approval_upgrade_recovery", deepcopy(receipt))
             journal.artifact("approval_context", context)
         journal.artifact("approval_started", True)
-        self.click("Approve")
+        if self.v3 and self.process_identity() != payment_rows[("process", 0)]:
+            raise Failed("PHONE_PROCESS", "Mobile changed before approval dispatch.")
+        if self.v3:
+            def same_review_process():
+                if self.process_identity() != payment_rows[("process", 0)]:
+                    raise Failed("PHONE_PROCESS", "Mobile changed during approval control lookup.")
+            self.click("Approve", before_dispatch=same_review_process)
+        else:
+            self.click("Approve")
         until = time.monotonic() + timeout
         pin_entered = False
         while time.monotonic() < until:

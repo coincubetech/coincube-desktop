@@ -756,3 +756,34 @@ def test_real_controller_binds_loopback_in_every_ordinary_request_but_not_B2(con
             assert row['ordinary_backend'] == 'qa_loopback_31004'
         else:
             assert 'ordinary_backend' not in row
+
+
+@pytest.mark.parametrize('remote', [
+    'git@github.com:coincubetech/coincube-desktop.git',
+    'https://github.com/coincubetech/coincube-desktop.git',
+    'git@github.com:coincubetech/coincube.git',
+    'https://github.com/coincubetech/coincube.git',
+    'https://github.com/foreign/coincube-desktop.git',
+    'https://github.com/coincubetech/coincube-desktop.git/foreign',
+    'https://github.com.evil.invalid/coincubetech/coincube-desktop.git',
+])
+@pytest.mark.parametrize('guard', ['valid', 'wrong_revision', 'dirty', 'missing_prerequisite'])
+def test_native_source_canonical_migration_preserves_all_source_guards(config, monkeypatch, remote, guard):
+    head, tree = 'a' * 40, 'b' * 40
+    def output(argv, **kwargs):
+        if 'get-url' in argv: return (remote + '\n').encode()
+        if 'status' in argv: return b' M tracked\n' if guard == 'dirty' else b''
+        return ((tree if 'HEAD^{tree}' in argv else head) + '\n').encode()
+    monkeypatch.setattr(native.subprocess, 'check_output', output)
+    monkeypatch.setattr(native.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=int(guard == 'missing_prerequisite')))
+    config['revision'] = 'c' * 40 if guard == 'wrong_revision' else head
+    allowed = remote in {
+        'git@github.com:coincubetech/coincube-desktop.git',
+        'https://github.com/coincubetech/coincube-desktop.git',
+        'git@github.com:coincubetech/coincube.git',
+        'https://github.com/coincubetech/coincube.git',
+    }
+    if allowed and guard == 'valid':
+        assert native.source(config) == {'head': head, 'tree': tree, 'prerequisite': native.PREREQUISITE}
+    else:
+        with pytest.raises(Blocked): native.source(config)
