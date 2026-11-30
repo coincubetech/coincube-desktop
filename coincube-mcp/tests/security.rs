@@ -604,6 +604,10 @@ async fn stdio_companion(binary: &std::ffi::OsStr) {
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(value["result"]["serverInfo"]["name"], "coincube-mcp");
+    assert_eq!(
+        value["result"]["instructions"],
+        coincube_mcp::adapter::INSTRUCTIONS
+    );
     stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"coincube_get_capabilities\",\"arguments\":{}}}\n").await.unwrap();
     let response = tokio::time::timeout(Duration::from_secs(3), stdout.next_line())
         .await

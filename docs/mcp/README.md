@@ -241,6 +241,17 @@ Tool discovery and `coincube_get_capabilities` are public static build metadata.
 They do not inspect installed wallets or grant authority. Every wallet-data call is authenticated
 and scoped inside COINCUBE Desktop, regardless of what the adapter or host claims.
 
+The adapter also sends static MCP server `instructions` at initialization
+(`INSTRUCTIONS` in `coincube-mcp/src/adapter.rs`). They tell the AI to call
+`coincube_list_wallets` first and use its opaque `wallet_id`; to treat
+`syncing` and `sync_failing` balances as incomplete and `wallet_unavailable`
+as unreadable rather than empty; that no tool signs, broadcasts, approves or
+creates anything, so drafts are completed by the user in COINCUBE Desktop; to
+pass the paired Cube's exact network to preparation calls; and never to ask for
+seeds, keys, PINs or passwords. The text contains no wallet data, credentials or
+paths. Hosts decide whether and how to show it to the model; tool descriptions
+and desktop authorization still apply on their own.
+
 | Tool | Input | Result / limitations |
 |---|---|---|
 | `coincube_get_capabilities` | `{}` | Public static build metadata only; no installed-wallet inventory or live consent. Schema version 2 reports supported exact chains and build capabilities; direct MCP wallet creation is prohibited by design. |

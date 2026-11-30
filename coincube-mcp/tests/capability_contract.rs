@@ -135,3 +135,50 @@ async fn tools_use_the_coincube_prefix_and_old_names_are_unknown() {
     }
     assert_eq!(reader.0.load(Ordering::SeqCst), 0);
 }
+
+/// Server instructions are the clients' cross-tool guidance. They must carry
+/// the safety rules, name only tools this build advertises, and stay static.
+#[test]
+fn server_instructions_carry_safe_use_guidance_without_session_data() {
+    use rmcp::ServerHandler;
+    let credential = "c".repeat(64);
+    let adapter = Adapter {
+        socket: "/tmp/coincube-instructions-test.sock".into(),
+        credential: credential.clone(),
+        pairing: Some("/tmp/coincube-instructions-pairing".into()),
+    };
+    let instructions = adapter.get_info().instructions.unwrap();
+    assert_eq!(instructions, adapter::INSTRUCTIONS);
+    assert!(!instructions.contains(&credential));
+    assert!(!instructions.contains("/tmp/"));
+
+    for required in [
+        "Call coincube_list_wallets first",
+        "opaque wallet_id",
+        "sync_state is \"synced\"",
+        "\"syncing\" and \"sync_failing\"",
+        "wallet_unavailable error means the data could not be read, not that the wallet is empty",
+        "never sign, broadcast, approve or create",
+        "reviewed and completed by the user in COINCUBE Desktop",
+        "exact network of the paired Cube",
+        "never guess",
+        "Never ask the user for seeds, private keys, PINs or passwords",
+    ] {
+        assert!(instructions.contains(required), "missing: {required}");
+    }
+
+    let advertised: Vec<_> = adapter::tools()
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    let mentioned: Vec<_> = instructions
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| word.starts_with("coincube_"))
+        .collect();
+    assert!(!mentioned.is_empty());
+    for name in mentioned {
+        assert!(advertised.iter().any(|tool| tool == name), "{name}");
+    }
+    // Hosts surface instructions verbatim; keep them short enough to read.
+    assert!(instructions.len() <= 1500, "{}", instructions.len());
+}

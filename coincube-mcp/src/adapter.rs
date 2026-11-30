@@ -18,6 +18,16 @@ pub struct Adapter {
     /// Stable private locator for a paired client; resolved for each operation.
     pub pairing: Option<PathBuf>,
 }
+/// Cross-tool guidance sent once at initialization. It is static on purpose:
+/// no wallet data, credentials, paths or build- or session-specific values.
+pub const INSTRUCTIONS: &str = "\
+COINCUBE Desktop local AI access to a Vault the user authorized in COINCUBE Desktop.
+- Call coincube_list_wallets first and pass its opaque wallet_id to the other wallet tools. IDs last for one desktop session; list again if an ID stops working.
+- Balances are complete only when sync_state is \"synced\". Treat \"syncing\" and \"sync_failing\" results as incomplete. A wallet_unavailable error means the data could not be read, not that the wallet is empty.
+- Amounts are integer satoshis. History omits amounts, times, addresses and chain transaction IDs.
+- These tools never sign, broadcast, approve or create anything. A prepared wallet or transaction draft must be reviewed and completed by the user in COINCUBE Desktop.
+- Preparation calls must supply the exact network of the paired Cube. bitcoin and bitcoin-blake2b are different chains, as are their testnet4 variants, and an address or key prefix does not identify the chain. Use the network from coincube_list_wallets or ask the user; never guess.
+- Never ask the user for seeds, private keys, PINs or passwords.";
 /// Attach typed schemas and read-only metadata; desktop grants still enforce access.
 fn tool<I: JsonSchema + 'static, O: JsonSchema + 'static>(
     name: &'static str,
@@ -167,11 +177,14 @@ impl Adapter {
     }
 }
 impl ServerHandler for Adapter {
-    /// Negotiate the SDK lifecycle while advertising only tool capabilities.
+    /// Negotiate the SDK lifecycle, advertising tool capabilities and static guidance.
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("coincube-mcp", env!("CARGO_PKG_VERSION")),
-        )
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "coincube-mcp",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(INSTRUCTIONS)
     }
     /// Return public discovery metadata without granting wallet-read authority.
     async fn list_tools(
