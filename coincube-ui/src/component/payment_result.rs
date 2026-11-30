@@ -134,6 +134,7 @@ pub struct PaymentResult<'a, M> {
     voice: Option<&'a str>,
     on_done: M,
     on_activity: Option<M>,
+    reveal: Option<(&'static str, M)>,
     dialog: bool,
 }
 
@@ -155,6 +156,7 @@ pub fn payment_result<'a, M>(
         voice: None,
         on_done,
         on_activity: None,
+        reveal: None,
         dialog: false,
     }
 }
@@ -197,6 +199,13 @@ impl<'a, M> PaymentResult<'a, M> {
 
     pub fn on_activity_maybe(mut self, message: Option<M>) -> Self {
         self.on_activity = message;
+        self
+    }
+
+    /// A link under a masked amount that shows it (the same change as the
+    /// top bar's eye, which a dialog covers).
+    pub fn reveal(mut self, label: &'static str, message: M) -> Self {
+        self.reveal = Some((label, message));
         self
     }
 
@@ -295,6 +304,7 @@ fn receipt_body<'a, M: Clone + 'a>(
     amount: &str,
     detail: Option<Cow<'a, str>>,
     rows: Vec<ReceiptRow<'a, M>>,
+    reveal: Option<(&'static str, M)>,
     label_width: f32,
 ) -> Column<'a, M> {
     let tone = outcome.tone();
@@ -341,6 +351,16 @@ fn receipt_body<'a, M: Clone + 'a>(
     let mut col = Column::new().width(Length::Fill).push(status);
     if !amount.trim().is_empty() {
         col = col.push(Container::new(figure).padding(iced::Padding::ZERO.top(14)));
+    }
+    if let Some((label, message)) = reveal {
+        col = col.push(
+            Container::new(
+                button::link(Some(icon::eye_icon()), label)
+                    .padding(0)
+                    .on_press(message),
+            )
+            .padding(iced::Padding::ZERO.top(6)),
+        );
     }
     if let Some(detail) = detail {
         col = col
@@ -516,6 +536,7 @@ impl<'a, M: Clone + 'a> From<PaymentResult<'a, M>> for Element<'a, M> {
             voice,
             on_done,
             on_activity,
+            reveal,
             dialog,
         } = page;
         let headline = headline.unwrap_or(Cow::Borrowed(outcome.headline()));
@@ -523,14 +544,29 @@ impl<'a, M: Clone + 'a> From<PaymentResult<'a, M>> for Element<'a, M> {
         let side = frame(quote, voice);
 
         if dialog {
-            let body = receipt_body(outcome, headline, &amount, detail, rows, DIALOG_LABEL_WIDTH);
+            let body = receipt_body(
+                outcome,
+                headline,
+                &amount,
+                detail,
+                rows,
+                reveal,
+                DIALOG_LABEL_WIDTH,
+            );
             return closing_keys(dialog_card(body, side, footer), on_done);
         }
 
-        let lead: Element<'a, M> =
-            receipt_body(outcome, headline, &amount, detail, rows, LABEL_WIDTH)
-                .push(Container::new(footer).padding(iced::Padding::ZERO.top(28)))
-                .into();
+        let lead: Element<'a, M> = receipt_body(
+            outcome,
+            headline,
+            &amount,
+            detail,
+            rows,
+            reveal,
+            LABEL_WIDTH,
+        )
+        .push(Container::new(footer).padding(iced::Padding::ZERO.top(28)))
+        .into();
 
         let body = arranged(
             vec![lead, side],

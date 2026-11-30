@@ -18326,6 +18326,15 @@ mod received_dialog_tests {
                 );
             }
         }
+        // With balances hidden, the amount is masked and the dialog offers
+        // to show it.
+        app.cache.balance_privacy = Some(crate::app::state::preferences::BalancePrivacyChrome {
+            privacy: crate::app::state::preferences::BalancePrivacy::Hidden,
+            busy: false,
+            interactive: true,
+        });
+        render_pixels_with_overlay(app.view(), (1440, 900), &coincube_ui::theme::Theme::dark())
+            .save_if("RECEIVED_DIALOG_CAPTURE_DIR", "received-dialog-hidden-dark");
         let _ = std::fs::remove_dir_all(&root);
     }
 

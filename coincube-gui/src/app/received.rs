@@ -121,10 +121,7 @@ impl ReceivedDialog {
                     ),
                 };
                 let detail = if masked {
-                    format!(
-                        "{detail}. {}",
-                        localized_copy("Amounts are hidden. The eye in the top bar shows them.")
-                    )
+                    format!("{detail}. {}", localized_copy("Amounts are hidden."))
                 } else {
                     detail
                 };
@@ -149,12 +146,30 @@ impl ReceivedDialog {
                 .rows(rows)
             }
         };
+        // The dialog covers the top bar's eye, so it offers the eye's own
+        // "show balances" change under a masked amount, when the eye would.
+        let dialog = match show_balances(cache) {
+            Some(change) if masked => dialog.reveal(
+                localized_copy("Show amounts"),
+                view::Message::ChangeDevicePreference(change),
+            ),
+            _ => dialog,
+        };
         dialog
             .voice(coincube_ui::worldview_copy::VoiceLine::PaymentReceived.get())
             .on_activity(view::Message::ReceivedCelebrationActivity)
             .dialog()
             .into()
     }
+}
+
+/// The eye's change now, when it is the one that shows balances.
+fn show_balances(cache: &Cache) -> Option<crate::app::settings::preferences::PreferenceChange> {
+    use crate::app::settings::preferences::PreferenceChange;
+    cache
+        .balance_privacy
+        .and_then(|chrome| chrome.intent())
+        .filter(|change| *change == PreferenceChange::HideBalances(false))
 }
 
 fn wallet_name(wallet: ReceivedWallet) -> &'static str {
@@ -339,6 +354,33 @@ mod tests {
         assert!(!several.contains("87,654,321"));
         assert!(!several.contains("12,000"));
         assert!(several.contains("Amounts are hidden"));
+    }
+
+    /// The dialog covers the top bar's eye, so a masked amount offers the
+    /// eye's "show balances" change itself, only while the eye would.
+    #[test]
+    fn a_masked_amount_offers_to_show_it_when_the_eye_would() {
+        let mut cache = Cache::default();
+        let dialog = ReceivedDialog::new(sats(ReceivedWallet::Spark, 87_654_321, "a"));
+        for (privacy, interactive, offered) in [
+            (BalancePrivacy::Hidden, true, true),
+            (BalancePrivacy::Unresolved, true, true),
+            (BalancePrivacy::Hidden, false, false),
+            (BalancePrivacy::HiddenLocally, true, false),
+            (BalancePrivacy::Shown, true, false),
+        ] {
+            cache.balance_privacy = Some(BalancePrivacyChrome {
+                privacy,
+                busy: false,
+                interactive,
+            });
+            assert_eq!(
+                mounted(&dialog, &cache).contains("Show amounts"),
+                offered,
+                "{privacy:?}, interactive {interactive}"
+            );
+            assert_eq!(show_balances(&cache).is_some(), offered);
+        }
     }
 
     #[test]
