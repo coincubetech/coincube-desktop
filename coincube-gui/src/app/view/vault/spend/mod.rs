@@ -26,6 +26,7 @@ use coincube_ui::{
     widget::{action::Action, Button, ColumnExt, Element, RowExt},
 };
 
+use crate::chain::{ChainId, ChainIdExt};
 use crate::{
     app::{
         cache::Cache,
@@ -528,10 +529,19 @@ pub fn create_spend_tx<'a>(
     let fiat_unconfirmed = fiat_converter.map(|c| c.convert(*unconfirmed_balance));
     // Keep actual balances for draft validation; mask only passive context.
     let mask_amounts = cache.balance_amounts_masked();
+    let chain = cache.chain();
+    // "BTCB2" in place of "BTC" on a Bitcoin Blake2b Cube; "SATS" either way.
+    let unit_text = bitcoin_unit.label_for(chain.ticker());
     let unconfirmed_display: Element<'a, Message> = if mask_amounts {
         text("••••••").size(H3_SIZE).into()
     } else {
-        unconfirmed_amount_with_size_and_unit(unconfirmed_balance, H3_SIZE, bitcoin_unit).into()
+        unconfirmed_amount_with_size_and_unit_labelled(
+            unconfirmed_balance,
+            H3_SIZE,
+            bitcoin_unit,
+            unit_text,
+        )
+        .into()
     };
 
     // A preset's estimate on its way replaces the rate in the field, so the
@@ -578,6 +588,7 @@ pub fn create_spend_tx<'a>(
             sync_status,
             fiat_balance,
             bitcoin_unit,
+            unit_text,
         ))
         .push_maybe(
             if unconfirmed_balance.to_sat() != 0 && sync_status.is_synced() {
@@ -625,6 +636,7 @@ pub fn create_spend_tx<'a>(
         feerate,
         fee_amount,
         fiat_converter,
+        chain,
     );
 
     // A payment can pick its coins automatically or from the list: a radio
@@ -653,6 +665,7 @@ pub fn create_spend_tx<'a>(
                     is_valid,
                     feerate,
                     max_under_dust,
+                    chain,
                 )),
         )
         .push(spend_coin_scroll(
@@ -661,6 +674,7 @@ pub fn create_spend_tx<'a>(
             timelock,
             cache,
             bitcoin_unit,
+            unit_text,
         ));
     let coins_section: Element<'a, Message> = if automatic_available {
         Column::new()
@@ -716,6 +730,7 @@ pub fn create_spend_tx<'a>(
                         fee_amount,
                         mask_amounts,
                         bitcoin_unit,
+                        chain,
                     )),
             ),
         ),
@@ -735,6 +750,7 @@ fn spend_summary<'a>(
     fee: Option<&Amount>,
     mask_amounts: bool,
     bitcoin_unit: BitcoinDisplayUnit,
+    chain: ChainId,
 ) -> Element<'a, Message> {
     let line = |name: &'static str, value: String| {
         Row::new()
@@ -781,7 +797,7 @@ fn spend_summary<'a>(
                     "{} {}",
                     fee.to_formatted_string_with_unit(bitcoin_unit),
                     if matches!(bitcoin_unit, BitcoinDisplayUnit::BTC) {
-                        "BTC"
+                        chain.ticker()
                     } else {
                         "sats"
                     }
@@ -804,6 +820,7 @@ pub fn recipient_view<'a>(
     dust_warning: &'a Option<String>,
     max_estimated_amount: Option<Amount>,
     bitcoin_unit: BitcoinDisplayUnit,
+    chain: ChainId,
     // Flag the amount input red when the draft can't be funded, mirroring the
     // "Insufficient funds." disabled-action hint.
     insufficient: bool,
@@ -887,6 +904,7 @@ pub fn recipient_view<'a>(
             .push(
                 Column::new().spacing(4)
                     .push(p1_bold(match bitcoin_unit {
+                        BitcoinDisplayUnit::BTC if chain.is_blake2b() => localized_copy("Amount BTCB2"),
                         BitcoinDisplayUnit::BTC => localized_copy("Amount BTC"),
                         BitcoinDisplayUnit::Sats => localized_copy("Amount (sats)"),
                     }))
@@ -898,7 +916,7 @@ pub fn recipient_view<'a>(
                         Row::new()
                             .align_y(Alignment::Center)
                             .spacing(5)
-                            .push(recipient_bitcoin_input(index, amount, is_max_selected, btc_amt, bitcoin_unit, insufficient))
+                            .push(recipient_bitcoin_input(index, amount, is_max_selected, btc_amt, bitcoin_unit, chain, insufficient))
                             .push(recipient_fiat_input(index, fiat_converter, is_max_selected, btc_amt, fiat_form_value)),
                     )
                     .push(
@@ -920,6 +938,7 @@ pub fn recipient_view<'a>(
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn coin_list_view<'a>(
     i: usize,
     coin: &Coin,
@@ -928,6 +947,7 @@ fn coin_list_view<'a>(
     blockheight: u32,
     selected: bool,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
 ) -> Element<'a, Message> {
     let outpoint = coin.outpoint.to_string();
     let identity: Element<'a, Message> = if let Some(label) = coins_labels.get(&outpoint) {
@@ -976,12 +996,17 @@ fn coin_list_view<'a>(
             })
         })
         .push(
-            Container::new(amount_with_unit(&coin.amount, bitcoin_unit))
-                // BTC uses grouped decimal text plus a separate unit. Let the
-                // amount take its measured width before the identity fills the
-                // remainder, so the coin scroll does not clip the unit.
-                .width(Length::Shrink)
-                .align_x(iced::alignment::Horizontal::Right),
+            Container::new(amount_with_size_and_unit_labelled(
+                &coin.amount,
+                P1_SIZE,
+                bitcoin_unit,
+                unit_text,
+            ))
+            // BTC uses grouped decimal text plus a separate unit. Let the
+            // amount take its measured width before the identity fills the
+            // remainder, so the coin scroll does not clip the unit.
+            .width(Length::Shrink)
+            .align_x(iced::alignment::Horizontal::Right),
         );
     Container::new(row)
         .padding([10, 8])
@@ -1083,6 +1108,7 @@ fn spend_available_balance<'a>(
     sync_status: &SyncStatus,
     fiat_balance: Option<crate::app::view::vault::fiat::FiatAmount>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
 ) -> coincube_ui::widget::Column<'a, Message> {
     Column::new()
         .spacing(8)
@@ -1093,7 +1119,12 @@ fn spend_available_balance<'a>(
             } else if sync_status.is_synced() {
                 Column::new()
                     .spacing(5)
-                    .push(amount_with_size_and_unit(balance, H2_SIZE, bitcoin_unit))
+                    .push(amount_with_size_and_unit_labelled(
+                        balance,
+                        H2_SIZE,
+                        bitcoin_unit,
+                        unit_text,
+                    ))
                     .push_maybe(
                         fiat_balance
                             .map(|fiat| fiat.to_text().size(P2_SIZE).style(theme::text::secondary)),
@@ -1102,13 +1133,19 @@ fn spend_available_balance<'a>(
                 Column::new().push(Row::new().push(spinner::Carousel::new(
                     Duration::from_millis(1000),
                     vec![
-                        amount_with_size_and_unit(balance, H2_SIZE, bitcoin_unit),
-                        amount_with_size_colors_and_unit(
+                        amount_with_size_and_unit_labelled(
+                            balance,
+                            H2_SIZE,
+                            bitcoin_unit,
+                            unit_text,
+                        ),
+                        amount_with_size_colors_and_unit_labelled(
                             balance,
                             H2_SIZE,
                             color::GREY_3,
                             Some(color::GREY_3),
                             bitcoin_unit,
+                            unit_text,
                         ),
                     ],
                 )))
@@ -1233,6 +1270,7 @@ fn spend_fee_section<'a>(
     feerate: &form::Value<String>,
     fee_amount: Option<&Amount>,
     fiat_converter: Option<&FiatAmountConverter>,
+    chain: ChainId,
 ) -> coincube_ui::widget::Column<'a, Message> {
     let fee_section = Column::new()
         .spacing(10)
@@ -1312,7 +1350,7 @@ fn spend_fee_section<'a>(
                     p2_regular(localized_copy("Fee for this transaction"))
                         .style(theme::text::secondary),
                 )
-                .push(amount_with_size(fee, P1_SIZE))
+                .push(btc_amount(fee, P1_SIZE, chain))
                 .push(fiat_converter.map(|conv| {
                     conv.convert(*fee)
                         .to_text()
@@ -1325,6 +1363,7 @@ fn spend_fee_section<'a>(
     fee_section
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spend_coin_selection_status<'a>(
     is_self_send: bool,
     recovery_timelock: Option<u16>,
@@ -1333,11 +1372,12 @@ fn spend_coin_selection_status<'a>(
     is_valid: bool,
     feerate: &form::Value<String>,
     max_under_dust: bool,
+    chain: ChainId,
 ) -> coincube_ui::widget::Row<'a, Message> {
     if is_self_send || recovery_timelock.is_some() {
         Row::new()
             .spacing(5)
-            .push(amount_with_size(
+            .push(btc_amount(
                 &Amount::from_sat(
                     coins
                         .iter()
@@ -1351,10 +1391,11 @@ fn spend_coin_selection_status<'a>(
                         .sum(),
                 ),
                 P2_SIZE,
+                chain,
             ))
             .push(p2_regular("selected").style(theme::text::secondary))
     } else if let Some(amount_left) = amount_left {
-        remaining_coin_selection_status(amount_left, is_valid, coins)
+        remaining_coin_selection_status(amount_left, is_valid, coins, chain)
     } else {
         Row::new().push(
             text(if feerate.value.is_empty() || !feerate.valid {
@@ -1373,6 +1414,7 @@ fn remaining_coin_selection_status<'a>(
     amount_left: &Amount,
     is_valid: bool,
     coins: &[(Coin, bool)],
+    chain: ChainId,
 ) -> coincube_ui::widget::Row<'a, Message> {
     if amount_left.to_sat() == 0 && !is_valid {
         // If amount left is set, the current configuration must be redraftable.
@@ -1394,7 +1436,7 @@ fn remaining_coin_selection_status<'a>(
     } else {
         Row::new()
             .spacing(5)
-            .push(amount_with_size(amount_left, P2_SIZE))
+            .push(btc_amount(amount_left, P2_SIZE, chain))
             .push(p2_regular(localized_copy("left to select")).style(theme::text::secondary))
     }
 }
@@ -1405,6 +1447,7 @@ fn recipient_bitcoin_input<'a>(
     is_max_selected: bool,
     btc_amt: Option<Amount>,
     bitcoin_unit: BitcoinDisplayUnit,
+    chain: ChainId,
     insufficient: bool,
 ) -> coincube_ui::widget::Container<'a, CreateSpendMessage> {
     if is_max_selected {
@@ -1415,6 +1458,14 @@ fn recipient_bitcoin_input<'a>(
             .width(Length::Fill)
     } else {
         let form = match bitcoin_unit {
+            BitcoinDisplayUnit::BTC if chain.is_blake2b() => form::Form::new_amount_btc(
+                coincube_ui::locale::copy("0.001 (in BTCB2)"),
+                amount,
+                move |msg| CreateSpendMessage::RecipientEdited(index, "amount", msg),
+            )
+            .warning(localized_copy(
+                "Invalid amount. (Note amounts lower than 0.000005 BTCB2 are invalid.)",
+            )),
             BitcoinDisplayUnit::BTC => form::Form::new_amount_btc(
                 coincube_ui::locale::copy("0.001 (in BTC)"),
                 amount,
@@ -1574,12 +1625,23 @@ fn spend_recipient_groups<'a>(
     recipient_groups
 }
 
+/// An amount always in whole coins, named by this chain's ticker: "BTC",
+/// or "BTCB2" on Bitcoin Blake2b.
+fn btc_amount<'a, T: 'a>(
+    amount: &Amount,
+    size: u32,
+    chain: ChainId,
+) -> coincube_ui::widget::Row<'a, T> {
+    amount_with_size_and_unit_labelled(amount, size, BitcoinDisplayUnit::BTC, chain.ticker())
+}
+
 fn spend_coin_scroll<'a>(
     coins: &[(Coin, bool)],
     coins_labels: &'a HashMap<String, String>,
     timelock: Option<u16>,
     cache: &Cache,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
 ) -> coincube_ui::widget::Container<'a, Message> {
     Container::new(
         scrollable(coins.iter().enumerate().fold(
@@ -1598,6 +1660,7 @@ fn spend_coin_scroll<'a>(
                     cache.blockheight() as u32,
                     *selected,
                     bitcoin_unit,
+                    unit_text,
                 ))
             },
         ))
@@ -1941,6 +2004,7 @@ mod tests {
                     &fixture.dust_warning,
                     s.max_estimated.map(Amount::from_sat),
                     s.unit,
+                    fixture.cache.chain(),
                     s.insufficient,
                 )
                 .map(Message::CreateSpend)
@@ -3064,7 +3128,17 @@ mod tests {
         let render = |fee: Option<&Amount>, masked: bool, unit: BitcoinDisplayUnit| {
             capture::inspect(
                 "vault-spend-summary",
-                spend_summary(1, false, &feerate, false, None, fee, masked, unit),
+                spend_summary(
+                    1,
+                    false,
+                    &feerate,
+                    false,
+                    None,
+                    fee,
+                    masked,
+                    unit,
+                    crate::chain::ChainId::Bitcoin,
+                ),
                 (1440, 900),
                 "dark",
                 theme::Theme::dark(),
@@ -4358,5 +4432,122 @@ mod tests {
                 )
             });
         (leading, significant, amount, leading_bounds, unit_bounds)
+    }
+
+    /// A Bitcoin Blake2b Vault's compose form names its coin BTCB2 wherever
+    /// it shows a whole-coin amount: balance, unconfirmed, coins, fee, the
+    /// amount field and its placeholder. A Bitcoin Vault's reads BTC as
+    /// before, and SATS is shared.
+    #[test]
+    fn compose_names_the_chains_coin() {
+        use crate::chain::ChainId;
+        for (chain, ticker, other) in [
+            (ChainId::Bitcoin, "BTC", "BTCB2"),
+            (ChainId::BitcoinBlake2b, "BTCB2", "BTC"),
+        ] {
+            let mut fixture = Fixture::new(ThemeMode::Dark, 3);
+            fixture.cache.fiat_chain = chain;
+            // Shown, so the passive balance, unconfirmed and fee rows draw.
+            fixture.cache.balance_privacy =
+                Some(crate::app::state::preferences::BalancePrivacyChrome {
+                    privacy: crate::app::state::preferences::BalancePrivacy::Shown,
+                    busy: false,
+                    interactive: false,
+                });
+            fixture.unconfirmed = Amount::from_sat(5_000);
+            fixture.amounts[0] = value("", true);
+            let scenario = Scenario {
+                unit: BitcoinDisplayUnit::BTC,
+                fee: true,
+                ..Scenario::valid_send()
+            };
+            let probe = Harness::new(compose(&fixture, &scenario), TALL).probe();
+            let count = |w: &str| probe.text.iter().filter(|(value, _)| value == w).count();
+            // Available, unconfirmed, three coins, the fee and what is left
+            // to select: each figure is followed by its unit as its own run.
+            assert_eq!(count(ticker), 7, "{chain:?}: {:?}", probe.text);
+            assert_eq!(count(other), 0, "{chain:?}: {:?}", probe.text);
+            assert_eq!(count(&format!("Amount {ticker}")), 1, "{chain:?}");
+            assert_eq!(count(&format!("Amount {other}")), 0, "{chain:?}");
+            let fee = format!(
+                "{} {}",
+                fixture
+                    .fee
+                    .to_formatted_string_with_unit(BitcoinDisplayUnit::BTC),
+                ticker
+            );
+            assert_eq!(count(&fee), 1, "{chain:?}: {:?}", probe.text);
+            let placeholder = format!("0.001 (in {ticker})");
+            assert!(
+                probe.inputs().contains(&placeholder.as_str()),
+                "{chain:?}: {:?}",
+                probe.inputs()
+            );
+
+            let sats = Harness::new(
+                compose(
+                    &fixture,
+                    &Scenario {
+                        unit: BitcoinDisplayUnit::Sats,
+                        fee: true,
+                        ..Scenario::valid_send()
+                    },
+                ),
+                TALL,
+            )
+            .probe();
+            let in_sats = |w: &str| sats.text.iter().filter(|(value, _)| value == w).count();
+            // The fee and what is left to select are always in whole coins.
+            assert_eq!(in_sats("SATS"), 5, "{chain:?}: {:?}", sats.text);
+            assert_eq!(in_sats(ticker), 2, "{chain:?}: {:?}", sats.text);
+            assert_eq!(in_sats(other), 0, "{chain:?}: {:?}", sats.text);
+            assert_eq!(in_sats("1,234 sats"), 1, "{chain:?}: {:?}", sats.text);
+        }
+    }
+
+    /// The amount field's invalid-amount warning names the chain's coin.
+    #[test]
+    fn recipient_amount_warning_names_the_chains_coin() {
+        use crate::chain::ChainId;
+        for (chain, warning) in [
+            (
+                ChainId::Bitcoin,
+                "Invalid amount. (Note amounts lower than 0.000005 BTC are invalid.)",
+            ),
+            (
+                ChainId::BitcoinBlake2b,
+                "Invalid amount. (Note amounts lower than 0.000005 BTCB2 are invalid.)",
+            ),
+        ] {
+            let amount = form::Value {
+                value: "0.000001".to_string(),
+                warning: None,
+                valid: false,
+            };
+            let probe = Harness::new(
+                Element::from(recipient_bitcoin_input(
+                    0,
+                    &amount,
+                    false,
+                    None,
+                    BitcoinDisplayUnit::BTC,
+                    chain,
+                    false,
+                ))
+                .map(Message::CreateSpend),
+                (600, 200),
+            )
+            .probe();
+            assert_eq!(
+                probe
+                    .text
+                    .iter()
+                    .filter(|(value, _)| value == warning)
+                    .count(),
+                1,
+                "{chain:?}: {:?}",
+                probe.text
+            );
+        }
     }
 }

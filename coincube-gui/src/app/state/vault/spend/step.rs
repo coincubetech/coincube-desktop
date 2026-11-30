@@ -1650,6 +1650,7 @@ impl Step for DefineSpend {
                             self.send_max_to_recipient == Some(i),
                             converter.as_ref(),
                             self.bitcoin_unit,
+                            cache.chain(),
                             insufficient,
                         )
                         .map(view::Message::CreateSpend)
@@ -2100,6 +2101,7 @@ impl Recipient {
         is_max_selected: bool,
         fiat_converter: Option<&view::FiatAmountConverter>,
         bitcoin_unit: BitcoinDisplayUnit,
+        chain: crate::chain::ChainId,
         insufficient: bool,
     ) -> Element<view::CreateSpendMessage> {
         let mut fiat_form_value = self.fiat_amount.as_ref();
@@ -2132,6 +2134,7 @@ impl Recipient {
             &self.dust_warning,
             self.estimated_max,
             bitcoin_unit,
+            chain,
             insufficient,
         )
     }

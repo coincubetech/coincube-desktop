@@ -1223,13 +1223,16 @@ impl PsbtState {
                 } else {
                     self.tx.spend_amount
                 };
-                // Include the unit label ("SATS" / "BTC") so the success
-                // screen reads e.g. "149,794 SATS has been sent successfully"
-                // rather than a bare number.
+                // Include the unit label ("SATS" / "BTC", or "BTCB2" on Bitcoin
+                // Blake2b) so the success screen reads e.g. "149,794 SATS has
+                // been sent successfully" rather than a bare number.
+                let unit_text = cache
+                    .bitcoin_unit
+                    .label_for(crate::chain::ChainIdExt::ticker(self.wallet.chain));
                 let amount_display = format!(
                     "{} {}",
                     display_amount.to_formatted_string_with_unit(cache.bitcoin_unit),
-                    cache.bitcoin_unit.label(),
+                    unit_text,
                 );
                 self.modal = Some(PsbtModal::Broadcast(BroadcastModal {
                     conflicting_txids,
@@ -1242,7 +1245,7 @@ impl PsbtState {
                         format!(
                             "{} {}",
                             fee.to_formatted_string_with_unit(cache.bitcoin_unit),
-                            cache.bitcoin_unit.label(),
+                            unit_text,
                         )
                     }),
                     txid: self.tx.psbt.unsigned_tx.compute_txid(),
@@ -1824,6 +1827,8 @@ impl Modal for BroadcastModal {
                     &self.recipient_outputs,
                     self.network,
                     self.bitcoin_unit,
+                    self.bitcoin_unit
+                        .label_for(crate::chain::ChainIdExt::ticker(self.wallet.chain)),
                     self.theme_mode,
                 )
             });
