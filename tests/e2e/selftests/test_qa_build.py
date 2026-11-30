@@ -62,14 +62,18 @@ def test_build_source_must_be_pinned(config, field, value):
 
 
 @pytest.fixture
-def build(tmp_path, config, monkeypatch):
+def build(tmp_path, config, monkeypatch, request):
     journal = Journal(tmp_path / "run", config)
     policy = StrictPolicy(journal)
     device = {"identifier": "synthetic-device", "hardwareProperties": {"udid": "synthetic-udid"}}
     calls = []
     archive = io.BytesIO()
+    files = {".fvmrc": b'{"flutter":"3.41.9"}', "lib/main.dart": b"reviewed source"}
+    if getattr(request, "param", False):
+        files["tool/keychain_ffi.sh"] = b"synthetic pinned recipe"
+        files["tool/link_keychain_ffi_ios.rb"] = b"synthetic link gate"
     with tarfile.open(fileobj=archive, mode="w") as stream:
-        for name, content in {".fvmrc": b'{"flutter":"3.41.9"}', "lib/main.dart": b"reviewed source"}.items():
+        for name, content in files.items():
             item = tarfile.TarInfo(name)
             item.size = len(content)
             stream.addfile(item, io.BytesIO(content))
@@ -115,6 +119,7 @@ def test_build_defines_qa_hook_before_install_and_resume_never_relaunches(build)
     prepare(build)
     calls = build.calls
     assert any("--dart-define=COINCUBE_QA_HOME_REFRESH=true" in args for args in calls)
+    assert not any("keychain_ffi.sh" in " ".join(args) for args in calls)
     install = next(i for i, args in enumerate(calls) if args[:3] == ["device", "install", "app"])
     launch = next(i for i, args in enumerate(calls) if args[:3] == ["device", "process", "launch"])
     assert install < launch
@@ -126,6 +131,52 @@ def test_build_defines_qa_hook_before_install_and_resume_never_relaunches(build)
     prepare(build)
     assert calls == [["device", "info", "apps", "--device", "synthetic-device", "--bundle-id",
                       qa_build.BUNDLE, "--include-removable-apps", "--include-default-apps"]]
+
+
+@pytest.mark.parametrize("build", [True], indirect=True)
+def test_unified_ffi_recipe_and_both_artifact_gates_precede_install(build):
+    prepare(build)
+    calls = build.calls
+    source = build.journal.directory / "qa-build/source"
+    ffi = str(source / "tool/keychain_ffi.sh")
+    recipe = calls.index(["bash", ffi, "ios"])
+    link = calls.index(["ruby", "tool/link_keychain_ffi_ios.rb", "--check"])
+    pub = next(i for i, args in enumerate(calls) if args[1:3] == ["pub", "get"])
+    archive = next(i for i, args in enumerate(calls) if args[-1:] == ["archive"])
+    gates = [i for i, args in enumerate(calls) if args[:3] == ["bash", ffi, "check-ios"]]
+    export = next(i for i, args in enumerate(calls) if "-exportArchive" in args)
+    install = next(i for i, args in enumerate(calls) if args[:3] == ["device", "install", "app"])
+    assert recipe < link < pub < archive < gates[0] < export < gates[1] < install
+    assert calls[gates[0]][3].endswith("Runner.xcarchive")
+    assert calls[gates[1]][3].endswith("Keychain.ipa")
+    calls.clear()
+    prepare(build)
+    assert len(calls) == 1 and calls[0][:3] == ["device", "info", "apps"]
+
+
+@pytest.mark.parametrize("build", [True], indirect=True)
+@pytest.mark.parametrize("failure", ["ios", "link", "archive", "ipa"])
+def test_unified_ffi_failure_never_installs_or_records_success(build, monkeypatch, failure):
+    original = qa_build.command
+
+    def command(args, **kwargs):
+        argv = [str(a) for a in args]
+        failing = ((failure == "ios" and argv[-1] == "ios")
+                   or (failure == "link" and argv[0] == "ruby")
+                   or (failure in ("archive", "ipa") and "check-ios" in argv
+                       and argv[-1].endswith(".xcarchive" if failure == "archive" else ".ipa")))
+        if failing:
+            assert kwargs["cwd"] == build.journal.directory / "qa-build/source"
+            assert kwargs["log"] is not None
+            raise Blocked("QA_BUILD", "synthetic FFI release gate failure")
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(qa_build, "command", command)
+    with pytest.raises(Blocked):
+        prepare(build)
+    assert "qa_build" not in build.journal.data["artifacts"]
+    assert not (build.journal.directory / "qa-build/receipt.json").exists()
+    assert not any(args[:3] == ["device", "install", "app"] for args in build.calls)
 
 
 @pytest.mark.parametrize("origin,accepted", [

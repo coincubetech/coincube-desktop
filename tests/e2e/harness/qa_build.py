@@ -157,7 +157,14 @@ def prepare(config, strict, device, minimum_build, query):
     atomic_write(source / ".env", b"API_URL=https://api.coincube.io/api/v1/\nPASSKEY_RP_ID=coincube.io\nNETWORK_ENV=mainnet\nGRPC_HOST=grpc.coincube.io\nGRPC_PORT=443\nGRPC_TLS=true\n")
     atomic_write(root / "ExportOptions.plist", plistlib.dumps({"method": "release-testing", "signingStyle": "automatic", "teamID": TEAM}))
     archive_path = root / "Runner.xcarchive"
+    # Newer Mobile revisions link the unified signing staticlib. Use their
+    # pinned recipe and release gates; older revisions predate this tool.
+    ffi = source / "tool/keychain_ffi.sh"
+    has_ffi = ffi.is_file()
     with (root / "build.log").open("wb") as log:
+        if has_ffi:
+            command(["bash", ffi, "ios"], cwd=source, log=log, timeout=1800)
+            command(["ruby", "tool/link_keychain_ffi_ios.rb", "--check"], cwd=source, log=log)
         command([flutter, "pub", "get"], cwd=source, log=log, timeout=600)
         command([flutter, "build", "ios", "--release", "--no-codesign", "--no-pub", "--config-only",
                  "--dart-define=" + DEFINE], cwd=source, log=log)
@@ -166,6 +173,8 @@ def prepare(config, strict, device, minimum_build, query):
                  "-destination", "generic/platform=iOS", "-archivePath", archive_path, "-derivedDataPath", root / "derived",
                  "-quiet", "CODE_SIGNING_ALLOWED=NO", "IPHONEOS_DEPLOYMENT_TARGET=16.0", "archive"],
                 cwd=source, log=log, timeout=1800)
+        if has_ffi:
+            command(["bash", ffi, "check-ios", archive_path], cwd=source, log=log)
         command(["codesign", "--force", "--sign", "-", "--entitlements", source / "ios/Runner/Runner.entitlements",
                  "--generate-entitlement-der", archive_path / "Products/Applications/Runner.app"], log=log)
         command(["xcodebuild", "-exportArchive", "-archivePath", archive_path, "-exportPath", root / "export",
@@ -173,6 +182,9 @@ def prepare(config, strict, device, minimum_build, query):
     ipas = list((root / "export").glob("*.ipa"))
     if len(ipas) != 1:
         raise Failed("QA_BUILD_EXPORT", "The build did not produce exactly one signed QA IPA.")
+    if has_ffi:
+        with (root / "build.log").open("ab") as log:
+            command(["bash", ffi, "check-ios", ipas[0]], cwd=source, log=log)
     command(["ditto", "-x", "-k", ipas[0], root / "validated"])
     app = root / "validated/Payload/Runner.app"
     observed = validate_app(app, device, minimum_build)
