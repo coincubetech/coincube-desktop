@@ -215,6 +215,7 @@ impl VaultOverview {
             recent_activity,
             &cache.cube_id,
             cache.chain(),
+            view::light_theme(cache),
             &self.sync_status,
             self.show_rescan_prompt,
             self.awaiting_rescan_date,
@@ -239,40 +240,16 @@ impl VaultOverview {
                 return Task::done(Message::View(view::Message::ShowError(err_msg)));
             }
             Ok(events) => {
+                // A payment that arrives is spotted by the App's daemon poll,
+                // on whichever screen is open (`App::vault_arrivals`).
                 self.payments.refresh_in_flight = false;
                 self.payments.history_loaded = true;
                 self.payments.last_error = None;
                 self.warning = None;
-                // Detect a new incoming payment by comparing the newest tx,
-                // and hand it to the App's "payment received" dialog.
-                let mut arrival = None;
-                if let Some(newest) = events.first() {
-                    use crate::daemon::model::PaymentKind;
-                    let is_incoming = matches!(newest.kind, PaymentKind::Incoming);
-                    let is_new = self
-                        .payments
-                        .list
-                        .first()
-                        .is_none_or(|prev| prev.outpoint != newest.outpoint);
-                    if is_incoming && is_new && !self.payments.list.is_empty() {
-                        arrival = Some(crate::app::message::ReceivedPayment {
-                            wallet: crate::app::message::ReceivedWallet::Vault,
-                            amount: crate::app::message::ReceivedAmount::Sats(
-                                newest.amount.to_sat(),
-                            ),
-                            id: Some(newest.outpoint.txid.to_string()),
-                            context: "bitcoin-receive".to_string(),
-                            claim: false,
-                        });
-                    }
-                }
                 self.payments.list = events;
                 self.payments.loaded_page_count = 1;
                 self.payments.is_last_page =
                     (self.payments.list.len() as u64) < HISTORY_EVENT_PAGE_SIZE;
-                if let Some(arrival) = arrival {
-                    return Task::done(Message::ShowReceivedCelebration(arrival));
-                }
             }
         }
         Task::none()

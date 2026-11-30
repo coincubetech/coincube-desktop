@@ -473,9 +473,17 @@ fn every_cube_loader_turns_the_cube_above_the_quote_and_status() {
                             let shown = capture::inspect_rendered_filled(
                                 &at, view, size, appearance, theme,
                             );
+                            // The Cube follows its frame's height: full size, or
+                            // compact once a banner or the rail leaves under 640 px.
+                            let frame = shown
+                                .containers
+                                .iter()
+                                .find(|(id, _)| *id == crate::loader::cube_loader_frame_id())
+                                .map(|(_, bounds)| *bounds)
+                                .unwrap_or_else(|| panic!("{}: no Cube loader frame", at));
                             shown.assert_cube_loader(
                                 &at,
-                                crate::loader::CUBE_LOADER_SIZE,
+                                crate::loader::cube_loader_size(frame.height),
                                 &quote.text,
                                 attribution,
                                 status,
@@ -521,4 +529,62 @@ fn the_drawn_image_counter_sees_raster_and_svg() {
     .drawn_images();
     assert_eq!(drawn.raster, 1);
     assert_eq!(drawn.vector, 1);
+}
+
+/// The startup error keeps its actions on screen at the shortest stage a
+/// loader gets: the 768-point minimum window at 150% zoom is 512 px tall, so
+/// the Cube steps down to its compact size there and the Back and Retry
+/// buttons stay whole (review of coincube-desktop#72).
+#[test]
+fn startup_error_keeps_its_actions_on_a_short_zoomed_window() {
+    let short = fixture_quote("loading");
+    let mut long = fixture_quote("loading");
+    long.text = "A much longer source quote that wraps onto a second line and a third \
+                 on the startup error screen, as the longest loading quotes do."
+        .into();
+    let error = crate::loader::Step::Error(Box::new(crate::loader::Error::Unexpected(
+        "Fixture startup error".into(),
+    )));
+    for language in [Language::English, Language::Spanish] {
+        for quote in [&short, &long] {
+            for (height, side) in [
+                (512, crate::loader::CUBE_LOADER_COMPACT_SIZE),
+                (768, crate::loader::CUBE_LOADER_SIZE),
+            ] {
+                let at = format!("startup-error-{language:?}-{height}-{}", quote.text.len());
+                let shown = capture::inspect_rendered_filled(
+                    &at,
+                    render_in(language, || crate::loader::view(&error, quote)),
+                    (1024, height),
+                    "dark",
+                    Theme::dark(),
+                );
+                let cubes = shown.turning_cubes();
+                assert_eq!(cubes.len(), 1, "{at}: {cubes:?}");
+                assert_eq!(cubes[0].width, side, "{at}");
+                for action in [
+                    render_in(language, || coincube_ui::locale::Text::Back.get()),
+                    render_in(language, || coincube_ui::locale::Text::Retry.get()),
+                ] {
+                    let bounds = shown
+                        .text_bounds(action)
+                        .unwrap_or_else(|| panic!("{}: {} missing", at, action));
+                    assert!(
+                        bounds.height >= 16.0,
+                        "{}: {} squeezed: {:?}",
+                        at,
+                        action,
+                        bounds
+                    );
+                    assert!(
+                        bounds.y + bounds.height <= height as f32,
+                        "{}: {} below the window: {:?}",
+                        at,
+                        action,
+                        bounds
+                    );
+                }
+            }
+        }
+    }
 }

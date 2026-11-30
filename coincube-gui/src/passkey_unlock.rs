@@ -495,14 +495,14 @@ impl PasskeyUnlock {
             // capture, or a frame after the tab dropped its opening), it is
             // the same Cube loader the full-page loader shows, at the stage
             // the opening face starts on.
-            return crate::loader::cover(
-                None,
+            return crate::loader::cover(None, move |side| {
                 crate::loader::cube_loader(
+                    side,
                     &self.loading_quote,
                     coincube_ui::component::text::text(self.on_success.opening_stage().text())
                         .style(theme::text::secondary),
-                ),
-            );
+                )
+            });
         }
 
         if let Some(floor) = floor {

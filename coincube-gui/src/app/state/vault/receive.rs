@@ -140,6 +140,7 @@ fn no_pending_restore_rescan(data_dir: &CoincubeDirectory, wallet: &Wallet) -> b
 fn balance_label(
     balance: Amount,
     unit: BitcoinDisplayUnit,
+    btc_ticker: &'static str,
     masked: bool,
     zero_known: bool,
 ) -> String {
@@ -149,7 +150,7 @@ fn balance_label(
         format!(
             "{} {}",
             balance.to_formatted_string_with_unit(unit),
-            unit.label()
+            unit.label_for(btc_ticker)
         )
     } else {
         coincube_ui::locale::copy("Check balance on Vault Overview").to_string()
@@ -393,7 +394,13 @@ impl State for VaultReceivePanel {
         let zero_known =
             zero_balance_eligible(balance, masked, self.daemon_backend.as_ref(), cache)
                 && self.restore_rescan_clear;
-        let balance_display = balance_label(balance, cache.bitcoin_unit, masked, zero_known);
+        let balance_display = balance_label(
+            balance,
+            cache.bitcoin_unit,
+            crate::chain::ChainIdExt::ticker(self.wallet.chain),
+            masked,
+            zero_known,
+        );
         let content = view::dashboard_headed(
             menu,
             cache,
@@ -766,20 +773,24 @@ mod tests {
     fn receive_aside_masks_a_known_balance_and_avoids_an_unverified_zero() {
         let balance = Amount::from_sat(250_000);
         assert_eq!(
-            balance_label(balance, BitcoinDisplayUnit::Sats, false, false),
+            balance_label(balance, BitcoinDisplayUnit::Sats, "BTC", false, false),
             "250,000 SATS"
         );
         assert_eq!(
-            balance_label(balance, BitcoinDisplayUnit::Sats, true, true),
+            balance_label(balance, BitcoinDisplayUnit::Sats, "BTC", true, true),
             "••••••"
         );
         assert_eq!(
-            balance_label(Amount::ZERO, BitcoinDisplayUnit::Sats, false, false),
+            balance_label(Amount::ZERO, BitcoinDisplayUnit::Sats, "BTC", false, false),
             "Check balance on Vault Overview"
         );
         assert_eq!(
-            balance_label(Amount::ZERO, BitcoinDisplayUnit::Sats, false, true),
+            balance_label(Amount::ZERO, BitcoinDisplayUnit::Sats, "BTC", false, true),
             "0 SATS"
+        );
+        assert_eq!(
+            balance_label(balance, BitcoinDisplayUnit::BTC, "BTCB2", false, false),
+            "0.00 250 000 BTCB2"
         );
     }
 

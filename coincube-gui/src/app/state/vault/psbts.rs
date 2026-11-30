@@ -340,6 +340,9 @@ impl State for PsbtsPanel {
                 view::vault::psbts::psbts_view(
                     &self.spend_txs,
                     cache.bitcoin_unit,
+                    cache
+                        .bitcoin_unit
+                        .label_for(crate::chain::ChainIdExt::ticker(cache.chain())),
                     cache.balance_amounts_masked(),
                     view::vault::psbts::ListView {
                         closed_expanded: self.closed_expanded,
@@ -583,6 +586,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// The PSBT list names a Bitcoin Blake2b Cube's coin BTCB2, as the
+    /// proposal it opens does; a Bitcoin Cube's list reads BTC as before.
+    #[test]
+    fn psbt_list_amounts_name_the_chains_coin() {
+        use crate::chain::ChainId;
+        let mut tx = spend_tx();
+        tx.kind = TransactionKind::OutgoingPaymentBatch(vec![]);
+        tx.status = crate::daemon::model::SpendStatus::Pending;
+        tx.spend_amount = Amount::from_sat(100_000);
+        for (chain, ticker, other) in [
+            (ChainId::Bitcoin, "BTC", "BTCB2"),
+            (ChainId::BitcoinBlake2b, "BTCB2", "BTC"),
+        ] {
+            let mut panel = PsbtsPanel::new(spend_wallet());
+            panel.spend_txs = vec![tx.clone()];
+            let mut cache = Cache {
+                fiat_chain: chain,
+                bitcoin_unit: BitcoinDisplayUnit::BTC,
+                ..Default::default()
+            };
+            cache.balance_privacy = Some(crate::app::state::preferences::BalancePrivacyChrome {
+                privacy: crate::app::state::preferences::BalancePrivacy::Shown,
+                busy: false,
+                interactive: false,
+            });
+            let menu = crate::app::menu::Menu::Vault(crate::app::menu::VaultSubMenu::PSBTs(None));
+            let mounted = capture::inspect(
+                "vault-psbts-chain-coin",
+                panel.view(&menu, &cache),
+                (1440, 900),
+                "dark",
+                theme::Theme::dark(),
+            );
+            let count = |w: &str| mounted.text.iter().filter(|(value, _)| value == w).count();
+            assert_eq!(count(ticker), 1, "{chain:?}: {:?}", mounted.text);
+            assert_eq!(count(other), 0, "{chain:?}: {:?}", mounted.text);
+        }
+    }
+
     fn assert_psbt_privacy_view(
         rows: &[SpendTx],
         raw_spend: &str,
@@ -601,6 +643,7 @@ pub(crate) mod tests {
             view::vault::psbts::psbts_view(
                 rows,
                 BitcoinDisplayUnit::Sats,
+                "SATS",
                 masked,
                 view::vault::psbts::ListView::default(),
             ),
@@ -626,7 +669,7 @@ pub(crate) mod tests {
     fn mounted_list(rows: &[SpendTx], list: view::vault::psbts::ListView) -> String {
         let mounted = capture::inspect(
             "vault-psbts-list",
-            view::vault::psbts::psbts_view(rows, BitcoinDisplayUnit::Sats, false, list),
+            view::vault::psbts::psbts_view(rows, BitcoinDisplayUnit::Sats, "SATS", false, list),
             (1440, 900),
             "dark",
             theme::Theme::dark(),
