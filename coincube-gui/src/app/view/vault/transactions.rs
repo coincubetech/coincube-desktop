@@ -751,6 +751,7 @@ fn history_io<'a>(
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
 ) -> Column<'a, Message> {
+    let unit_text = bitcoin_unit.label_for(cache.chain().ticker());
     Column::new()
         .spacing(20)
         // We do not need to display inputs for external incoming transactions
@@ -763,6 +764,7 @@ fn history_io<'a>(
                 &tx.labels,
                 labels_editing,
                 bitcoin_unit,
+                unit_text,
                 cache.balance_amounts_masked(),
             ))
         })
@@ -773,6 +775,7 @@ fn history_io<'a>(
             &tx.labels,
             labels_editing,
             bitcoin_unit,
+            unit_text,
             tx.is_single_payment().is_some(),
             tx.is_external(),
             cache.balance_amounts_masked(),
@@ -1193,6 +1196,82 @@ mod rbf_view_tests {
             (1440, 1000),
         );
         assert!(back.iter().any(|message| matches!(message, Message::Close)));
+    }
+
+    /// A Bitcoin Blake2b Vault names its asset and ticker on the row and the
+    /// detail; a Bitcoin Vault keeps "Bitcoin" and "BTC".
+    #[test]
+    fn blake2b_history_names_its_asset_and_ticker() {
+        let tx = synthetic_history(false, false, true);
+        for (chain, title, rail, ticker, other) in [
+            (
+                crate::chain::ChainId::Bitcoin,
+                "Sent Bitcoin",
+                "Bitcoin on-chain",
+                "BTC",
+                "BTCB2",
+            ),
+            (
+                crate::chain::ChainId::BitcoinBlake2b,
+                "Sent Bitcoin Blake2b",
+                "Bitcoin Blake2b on-chain",
+                "BTCB2",
+                "BTC",
+            ),
+        ] {
+            let cache = Cache {
+                has_vault: true,
+                fiat_chain: chain,
+                balance_privacy: Some(crate::app::state::preferences::BalancePrivacyChrome {
+                    privacy: crate::app::state::preferences::BalancePrivacy::Shown,
+                    busy: false,
+                    interactive: false,
+                }),
+                ..Cache::default()
+            };
+            let row = capture::inspect_full_window(
+                "vault-row-chain",
+                tx_list_view(
+                    7,
+                    &tx,
+                    cache.chain(),
+                    false,
+                    BitcoinDisplayUnit::BTC,
+                    None,
+                    true,
+                    false,
+                ),
+                (1440, 1000),
+                "dark",
+                theme::Theme::dark(),
+            );
+            let menu = Menu::Vault(VaultSubMenu::Transactions(None));
+            let editing = HashMap::new();
+            let detail = capture::inspect_full_window(
+                "vault-detail-chain",
+                transaction_detail_view(
+                    &menu,
+                    &cache,
+                    &tx,
+                    &editing,
+                    BitcoinDisplayUnit::BTC,
+                    true,
+                ),
+                (1440, 1000),
+                "dark",
+                theme::Theme::dark(),
+            );
+            let exact =
+                |i: &capture::Inspection, w: &str| i.text.iter().filter(|(v, _)| v == w).count();
+            assert_eq!(exact(&row, title), 1, "{chain:?}: {:?}", row.text);
+            assert_eq!(exact(&row, rail), 1, "{chain:?}: {:?}", row.text);
+            assert!(exact(&row, ticker) > 0, "{chain:?}: {:?}", row.text);
+            assert_eq!(exact(&row, other), 0, "{chain:?}: {:?}", row.text);
+            assert!(exact(&detail, title) > 0, "{chain:?}: {:?}", detail.text);
+            // The amount and the miner fee both carry the ticker.
+            assert!(exact(&detail, ticker) >= 2, "{chain:?}: {:?}", detail.text);
+            assert_eq!(exact(&detail, other), 0, "{chain:?}: {:?}", detail.text);
+        }
     }
 
     #[test]

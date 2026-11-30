@@ -524,7 +524,15 @@ pub fn payment_view<'a>(
             .push(Container::new(if cache.balance_amounts_masked() {
                 Row::new().push(text("••••••").size(H3_SIZE))
             } else {
-                amount_with_size(&tx.tx.output[output_index].value, H3_SIZE)
+                coincube_ui::component::amount::amount_with_size_colors_and_unit_labelled(
+                    &tx.tx.output[output_index].value,
+                    H3_SIZE,
+                    coincube_ui::color::GREY_3,
+                    None,
+                    BitcoinDisplayUnit::BTC,
+                    BitcoinDisplayUnit::BTC
+                        .label_for(crate::chain::ChainIdExt::ticker(cache.chain())),
+                )
             }))
             .push(Space::new().height(H3_SIZE))
             .push(Container::new(h3(localized_copy("Transaction"))).width(Length::Fill))
@@ -536,7 +544,15 @@ pub fn payment_view<'a>(
                     .push(if cache.balance_amounts_masked() {
                         Row::new().push(text("••••••").size(H3_SIZE))
                     } else {
-                        amount_with_size(&fee_amount, H3_SIZE)
+                        coincube_ui::component::amount::amount_with_size_colors_and_unit_labelled(
+                            &fee_amount,
+                            H3_SIZE,
+                            coincube_ui::color::GREY_3,
+                            None,
+                            BitcoinDisplayUnit::BTC,
+                            BitcoinDisplayUnit::BTC
+                                .label_for(crate::chain::ChainIdExt::ticker(cache.chain())),
+                        )
                     })
                     .push(text(" ").size(H3_SIZE))
                     .push(

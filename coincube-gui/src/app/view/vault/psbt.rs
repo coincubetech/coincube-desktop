@@ -1835,7 +1835,15 @@ pub fn inputs_view<'a>(
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
 ) -> Element<'a, Message> {
-    history_inputs_view(coins, tx, labels, labels_editing, bitcoin_unit, false)
+    history_inputs_view(
+        coins,
+        tx,
+        labels,
+        labels_editing,
+        bitcoin_unit,
+        bitcoin_unit.label(),
+        false,
+    )
 }
 
 /// History detail can hide passive coin values without changing the PSBT
@@ -1846,6 +1854,7 @@ pub fn history_inputs_view<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
 ) -> Element<'a, Message> {
     Container::new(
@@ -1869,6 +1878,7 @@ pub fn history_inputs_view<'a>(
                         labels,
                         labels_editing,
                         bitcoin_unit,
+                        unit_text,
                         mask_amounts,
                     ))
                 },
@@ -1900,6 +1910,7 @@ pub fn outputs_view<'a>(
         labels,
         labels_editing,
         bitcoin_unit,
+        bitcoin_unit.label(),
         is_single_payment,
         is_external,
         false,
@@ -1914,6 +1925,7 @@ pub fn history_outputs_view<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     is_single_payment: bool,
     is_external: bool,
     mask_amounts: bool,
@@ -1925,6 +1937,7 @@ pub fn history_outputs_view<'a>(
         labels,
         labels_editing,
         bitcoin_unit,
+        unit_text,
         is_single_payment,
         is_external,
         &[],
@@ -1953,6 +1966,7 @@ pub fn outputs_view_with_identities<'a>(
         labels,
         labels_editing,
         bitcoin_unit,
+        bitcoin_unit.label(),
         is_single_payment,
         is_external,
         identities,
@@ -1969,6 +1983,7 @@ fn outputs_view_with_identities_masked<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     is_single_payment: bool,
     is_external: bool,
     identities: &'a [(usize, crate::services::branta::LookupResult)],
@@ -2022,6 +2037,7 @@ fn outputs_view_with_identities_masked<'a>(
                                             labels,
                                             labels_editing,
                                             bitcoin_unit,
+                                            unit_text,
                                             is_single_payment,
                                             is_editable,
                                             mask_amounts,
@@ -2112,6 +2128,7 @@ fn input_view<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
 ) -> Element<'a, Message> {
     let outpoint = outpoint.to_string();
@@ -2138,7 +2155,13 @@ fn input_view<'a>(
                         if let Some(redaction) = history_amount_redaction(mask_amounts) {
                             text(redaction).into()
                         } else {
-                            amount_with_unit(&c.amount, bitcoin_unit).into()
+                            coincube_ui::component::amount::amount_with_size_and_unit_labelled(
+                                &c.amount,
+                                coincube_ui::component::text::P1_SIZE,
+                                bitcoin_unit,
+                                unit_text,
+                            )
+                            .into()
                         };
                     value
                 })),
@@ -2213,6 +2236,7 @@ fn payment_view<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     is_single_payment: bool,
     is_editable: bool,
     mask_amounts: bool,
@@ -2249,7 +2273,13 @@ fn payment_view<'a>(
         if let Some(redaction) = history_amount_redaction(mask_amounts) {
             text(redaction).into()
         } else {
-            amount_with_unit(&output.value, bitcoin_unit).into()
+            coincube_ui::component::amount::amount_with_size_and_unit_labelled(
+                &output.value,
+                coincube_ui::component::text::P1_SIZE,
+                bitcoin_unit,
+                unit_text,
+            )
+            .into()
         };
     Column::new()
         .width(Length::Fill)
@@ -4219,6 +4249,7 @@ mod tests {
             &labels,
             &labels_editing,
             BitcoinDisplayUnit::Sats,
+            BitcoinDisplayUnit::Sats.label(),
             true,
         );
         let _ = history_outputs_view(
@@ -4228,6 +4259,7 @@ mod tests {
             &labels,
             &labels_editing,
             BitcoinDisplayUnit::Sats,
+            BitcoinDisplayUnit::Sats.label(),
             true,
             false,
             true,

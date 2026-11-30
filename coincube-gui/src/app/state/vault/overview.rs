@@ -276,7 +276,9 @@ impl VaultOverview {
                             newest
                                 .amount
                                 .to_formatted_string_with_unit(cache.bitcoin_unit),
-                            cache.bitcoin_unit.label()
+                            cache
+                                .bitcoin_unit
+                                .label_for(crate::chain::ChainIdExt::ticker(cache.chain()))
                         );
                         self.received_quote =
                             coincube_ui::component::quote_display::random_quote("bitcoin-receive");
