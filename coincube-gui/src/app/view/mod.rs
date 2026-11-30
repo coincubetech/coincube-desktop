@@ -31,7 +31,7 @@ use iced::{
     Alignment, Length,
 };
 
-use coincube_ui::component::tenshu::{
+use coincube_ui::component::design::{
     gutter_for_window,
     page::{PAGE_BOTTOM, PAGE_TOP},
     page_head::BODY_TOP,
@@ -183,7 +183,7 @@ pub fn page_head<'a>(
     cache: &Cache,
     title: impl iced::widget::text::IntoFragment<'a>,
 ) -> PageHead<'a, Message> {
-    coincube_ui::component::tenshu::page_head(title, Message::FocusAction)
+    coincube_ui::component::design::page_head(title, Message::FocusAction)
         .context(cube_coin(cache), cube_display_name(cache))
 }
 
@@ -206,7 +206,7 @@ pub fn wallet_sub_page_head<'a>(
     name: Option<&str>,
     title: impl iced::widget::text::IntoFragment<'a>,
 ) -> PageHead<'a, Message> {
-    coincube_ui::component::tenshu::page_head(title, Message::FocusAction).context(
+    coincube_ui::component::design::page_head(title, Message::FocusAction).context(
         cube_coin(cache),
         format!(
             "{} · {}",
@@ -303,8 +303,8 @@ pub fn page_gutter(pane_width: f32) -> f32 {
 pub fn page<'a, T: Into<Element<'a, Message>>>(
     content: T,
     width: PageWidth,
-) -> coincube_ui::component::tenshu::Page<'a, Message> {
-    coincube_ui::component::tenshu::page(content, width, page_gutter)
+) -> coincube_ui::component::design::Page<'a, Message> {
+    coincube_ui::component::design::page(content, width, page_gutter)
 }
 
 pub fn dashboard_with_info<'a, T: Into<Element<'a, Message>>>(
@@ -445,7 +445,7 @@ fn dashboard_layout<'a, T: Into<Element<'a, Message>>>(
 pub(crate) fn responsive<'a, M: 'a>(
     build: impl Fn(iced::Size) -> Element<'a, M> + 'a,
 ) -> iced::widget::Responsive<'a, M, theme::Theme, iced::Renderer> {
-    use coincube_ui::component::tenshu::turning_cube;
+    use coincube_ui::component::design::turning_cube;
     let language = coincube_ui::locale::language();
     let mode = coincube_ui::worldview_copy::mode();
     let reduced = turning_cube::motion_reduced();
@@ -726,7 +726,7 @@ pub fn loading_placeholder<'a, T: Into<Element<'a, Message>>>(
     let content = Column::new()
         .push(icon)
         .push(text(title).style(theme::text::secondary).bold())
-        .push(coincube_ui::component::tenshu::turning_cube::loading_cube(
+        .push(coincube_ui::component::design::turning_cube::loading_cube(
             PANEL_LOADING_CUBE,
         ))
         .spacing(16)
@@ -767,10 +767,10 @@ fn toast_card<'a>(
     detail: Option<String>,
     on_dismiss: Option<Message>,
 ) -> Container<'a, Message> {
-    use coincube_ui::component::tenshu::text as tenshu_text;
+    use coincube_ui::component::design::text as design_text;
     use coincube_ui::icon;
+    use coincube_ui::theme::design::button::{action, ActionKind, ActionShape};
     use coincube_ui::theme::notification::{self, ToastTone};
-    use coincube_ui::theme::tenshu::button::{action, ActionKind, ActionShape};
 
     let glyph = match tone {
         ToastTone::Info => icon::tooltip_icon(),
@@ -796,15 +796,15 @@ fn toast_card<'a>(
     // `Word` wrapping never breaks inside a word, so a txid, address or URL
     // would run past the card; fall back to breaking between glyphs.
     let title = if tone == ToastTone::Debug {
-        tenshu_text::mono(title)
+        design_text::mono(title)
     } else {
-        tenshu_text::label(title)
+        design_text::label(title)
     }
     .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
     let detail = detail.map(|detail| {
-        tenshu_text::body(detail)
+        design_text::body(detail)
             .size(TOAST_DETAIL_SIZE)
-            .style(coincube_ui::theme::tenshu::text::muted)
+            .style(coincube_ui::theme::design::text::muted)
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
     });
 
@@ -928,7 +928,7 @@ pub fn toast_overlay<
     ]
     .into();
 
-    coincube_ui::component::tenshu::arranged(
+    coincube_ui::component::design::arranged(
         vec![lane],
         iced::Size::new(Length::Fill, Length::Fill),
         |children: &mut [coincube_ui::widget::Element<'a, Message>],
@@ -1369,7 +1369,7 @@ mod toast_overlay_tests {
                 // Inside the top padding, clear of the copy and the corners.
                 let fill = pixels.at(200, 5);
                 let border = pixels.at(200, 0);
-                let washed = eight_bit(coincube_ui::theme::tenshu::mix(
+                let washed = eight_bit(coincube_ui::theme::design::mix(
                     shell.panel,
                     tone.color(&palette),
                     coincube_ui::theme::notification::ATTENTION_WASH,
@@ -1518,7 +1518,7 @@ mod unavailable_panel_tests {
 #[cfg(test)]
 mod page_tests {
     use super::{nav::split::sidebar_width_for_window, page_gutter};
-    use coincube_ui::component::tenshu::gutter_for_window;
+    use coincube_ui::component::design::gutter_for_window;
 
     #[test]
     fn page_gutter_is_the_window_clamp_seen_from_the_pane() {
@@ -1552,7 +1552,7 @@ mod page_head_tests {
     };
     use crate::app::cache::{Cache, WalletNames};
     use crate::app::menu::{CubeSettingsOption, CubeSubMenu, Menu, VaultSubMenu};
-    use coincube_ui::component::tenshu::PageHead;
+    use coincube_ui::component::design::PageHead;
     use coincube_ui::widget::{Column, Element};
     use iced::advanced::widget::operation::{Focusable, Scrollable};
     use iced::advanced::widget::{Id, Operation, Tree};

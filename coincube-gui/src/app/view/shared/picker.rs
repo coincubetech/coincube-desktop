@@ -1,4 +1,5 @@
 use coincube_ui::component::text::Text;
+use coincube_ui::theme::design::{self, button::OutlineState, radius};
 use coincube_ui::widget::{Column as UiColumn, Container as UiContainer, Row as UiRow};
 use coincube_ui::{color, component::text::*, icon, theme, widget::*};
 use iced::{
@@ -215,7 +216,7 @@ pub fn dropdown_menu_style(theme: &theme::Theme) -> container::Style {
         border: iced::Border {
             color: shell.rule,
             width: 1.0,
-            radius: 12.0.into(),
+            radius: radius::DROPDOWN.into(),
         },
         shadow: iced::Shadow {
             color: shell.shadow,
@@ -346,20 +347,23 @@ where
     )
     .padding(0)
     .width(Length::Fill)
-    .focus_radius(6.0)
-    .style(move |theme: &theme::Theme, status| dropdown_option_style(theme, status, selected))
+    .focus_radius(radius::DROPDOWN_ROW)
+    .style(move |theme: &theme::Theme, status| menu_row_style(theme, status, selected))
     .on_press_maybe(on_press)
     .into()
 }
 
-fn dropdown_option_style(
+/// A dropdown menu row, shared by [`dropdown_option`] and [`route_option`]:
+/// no fill at rest, the light ink fill on hover, and the neutral selected
+/// fill while selected. Never an accent.
+pub fn menu_row_style(
     theme: &theme::Theme,
     status: iced_button::Status,
     selected: bool,
 ) -> iced_button::Style {
     let background = match (selected, status) {
         (_, iced_button::Status::Disabled) => color::TRANSPARENT,
-        (true, _) => selected_row_fill(theme),
+        (true, _) => design::selected_row_fill(theme),
         (false, iced_button::Status::Hovered | iced_button::Status::Pressed) => {
             theme.colors.shell.hover
         }
@@ -367,19 +371,13 @@ fn dropdown_option_style(
     };
     iced_button::Style {
         background: Some(Background::Color(background)),
+        text_color: theme.colors.shell.ink,
         border: iced::Border {
-            radius: 6.0.into(),
+            radius: radius::DROPDOWN_ROW.into(),
             ..Default::default()
         },
         ..Default::default()
     }
-}
-
-/// The selected row's fill: ink at 7% (`.nrow.sel`), neutral rather than the
-/// accent-tinted `selected`, so a menu never reads as orange.
-pub fn selected_row_fill(theme: &theme::Theme) -> iced::Color {
-    let ink = theme.colors.shell.ink;
-    iced::Color { a: 0.07, ..ink }
 }
 
 /// The selected row's tick, in ink. An unselected row keeps the same room so
@@ -519,36 +517,10 @@ where
     )
     .padding(0)
     .width(Length::Fill)
-    .focus_radius(8.0)
-    .style(move |theme: &theme::Theme, status| route_option_style(theme, status, selected))
+    .focus_radius(radius::DROPDOWN_ROW)
+    .style(move |theme: &theme::Theme, status| menu_row_style(theme, status, selected))
     .on_press_maybe(on_press)
     .into()
-}
-
-/// A route list row: no fill at rest, a light ink fill on hover, and the
-/// neutral selected fill while selected. Never an accent.
-pub fn route_option_style(
-    theme: &theme::Theme,
-    status: iced_button::Status,
-    selected: bool,
-) -> iced_button::Style {
-    let background = match (selected, status) {
-        (_, iced_button::Status::Disabled) => color::TRANSPARENT,
-        (true, _) => selected_row_fill(theme),
-        (false, iced_button::Status::Hovered | iced_button::Status::Pressed) => {
-            theme.colors.shell.hover
-        }
-        (false, _) => color::TRANSPARENT,
-    };
-    iced_button::Style {
-        background: Some(Background::Color(background)),
-        text_color: theme.colors.shell.ink,
-        border: iced::Border {
-            radius: 8.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
 }
 
 /// A coin's row with its networks as chips (`.nrow.chips`): the row itself
@@ -591,9 +563,10 @@ pub fn route_chip_row<'a, M: 'a>(
     .into()
 }
 
-/// A network chip in a coin's row (`.nch`). It is a content button, so it is
-/// outlined in ink (the button rule) and reads as clickable; hover adds the
-/// light fill. The picked chip is filled ink with the page colour for text.
+/// A network chip in a coin's row (`.nch`). It is a content button, so it
+/// takes the shared ink outline (the button rule) and reads as clickable;
+/// hover adds the light fill. The picked chip is filled ink with the page
+/// colour for text ([`OutlineState::Picked`]).
 pub fn route_chip<'a, M>(
     id: impl Into<iced::advanced::widget::Id>,
     label: &str,
@@ -612,44 +585,17 @@ where
         focus_intent,
     )
     .padding([0, 8])
-    .focus_radius(8.0)
-    .style(move |theme: &theme::Theme, status| route_chip_style(theme, status, selected))
+    .focus_radius(radius::CONTROL)
+    .style(move |theme: &theme::Theme, status| {
+        let state = if selected {
+            OutlineState::Picked
+        } else {
+            OutlineState::Rest
+        };
+        design::button::outline(theme, status, state)
+    })
     .on_press(on_press)
     .into()
-}
-
-/// The chip's look: 1px ink outline, radius 8, ink text; hover adds the
-/// light fill; the picked chip is filled ink.
-pub fn route_chip_style(
-    theme: &theme::Theme,
-    status: iced_button::Status,
-    selected: bool,
-) -> iced_button::Style {
-    let shell = &theme.colors.shell;
-    let background = if selected {
-        Some(Background::Color(shell.ink))
-    } else if matches!(
-        status,
-        iced_button::Status::Hovered | iced_button::Status::Pressed
-    ) {
-        Some(Background::Color(shell.hover))
-    } else {
-        None
-    };
-    iced_button::Style {
-        background,
-        text_color: if selected {
-            shell.background
-        } else {
-            shell.ink
-        },
-        border: iced::Border {
-            color: shell.ink,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    }
 }
 
 #[cfg(test)]
@@ -669,6 +615,39 @@ mod menu_style_tests {
             assert_eq!(style.border.width, 1.0);
             assert_eq!(style.border.color, theme.colors.shell.rule);
             assert!(style.shadow.color.a > 0.0 && style.shadow.blur_radius > 0.0);
+            assert_eq!(style.border.radius.top_left, radius::DROPDOWN);
+        }
+    }
+
+    /// Global Home's and Send/Receive's menu rows share one look: the
+    /// neutral selected fill, the light hover fill, the 8px row corner.
+    #[test]
+    fn menu_rows_share_the_neutral_selected_fill_and_row_corner() {
+        use iced_button::Status;
+        for theme in [theme::Theme::dark(), theme::Theme::light()] {
+            let shell = theme.colors.shell;
+            let fill = |selected, status| menu_row_style(&theme, status, selected).background;
+            for status in [Status::Active, Status::Hovered, Status::Pressed] {
+                assert_eq!(
+                    fill(true, status),
+                    Some(Background::Color(design::selected_row_fill(&theme)))
+                );
+            }
+            assert_eq!(
+                fill(false, Status::Active),
+                Some(Background::Color(color::TRANSPARENT))
+            );
+            assert_eq!(
+                fill(false, Status::Hovered),
+                Some(Background::Color(shell.hover))
+            );
+            assert_eq!(
+                fill(true, Status::Disabled),
+                Some(Background::Color(color::TRANSPARENT))
+            );
+            let style = menu_row_style(&theme, Status::Active, false);
+            assert_eq!(style.border.radius.top_left, radius::DROPDOWN_ROW);
+            assert_eq!(style.text_color, shell.ink);
         }
     }
 }

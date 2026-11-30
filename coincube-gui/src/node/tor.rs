@@ -874,12 +874,25 @@ pub fn duress_identifying_targets(coincube_datadir_root: &Path) -> Vec<PathBuf> 
         targets.push(tor_data);
     }
 
-    // Each node's onion-service key(s), in its datadir root and per-network dirs.
     const ONION_KEY_FILES: &[&str] = &["onion_v3_private_key", "onion_private_key"];
+    for dir in managed_node_key_directories(&coincube_datadir) {
+        for name in ONION_KEY_FILES {
+            let key = dir.join(name);
+            if key.exists() {
+                targets.push(key);
+            }
+        }
+    }
+
+    targets
+}
+
+fn managed_node_key_directories(coincube_datadir: &CoincubeDirectory) -> Vec<PathBuf> {
+    // Each node's onion-service key(s), in its datadir root and per-network dirs.
     let mut search_dirs = Vec::new();
     for family in crate::node::bitcoind::NodeChainFamily::ALL {
         let datadir =
-            crate::node::bitcoind::internal_bitcoind_datadir_for(&coincube_datadir, family);
+            crate::node::bitcoind::internal_bitcoind_datadir_for(coincube_datadir, family);
         if let Ok(entries) = std::fs::read_dir(&datadir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -890,16 +903,7 @@ pub fn duress_identifying_targets(coincube_datadir_root: &Path) -> Vec<PathBuf> 
         }
         search_dirs.push(datadir);
     }
-    for dir in search_dirs {
-        for name in ONION_KEY_FILES {
-            let key = dir.join(name);
-            if key.exists() {
-                targets.push(key);
-            }
-        }
-    }
-
-    targets
+    search_dirs
 }
 
 #[cfg(test)]

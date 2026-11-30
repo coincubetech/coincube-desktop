@@ -14,9 +14,9 @@ use iced::{
 use coincube_ui::{
     component::{
         cube_mark,
+        design::{self, top_bar, ActionButton, ActionKind},
         quote_display::Quote,
         ring_mark,
-        tenshu::{self, top_bar, ActionButton, ActionKind},
     },
     icon, theme,
     widget::{action::Action, text_input, Column, ColumnExt, Container, Element, Row, TextInput},
@@ -197,11 +197,11 @@ pub(super) fn backup_mark(cube: &crate::app::settings::CubeSettings) -> BackupMa
     }
 }
 
-pub(super) fn backup(cube: &crate::app::settings::CubeSettings) -> (&'static str, tenshu::Tone) {
+pub(super) fn backup(cube: &crate::app::settings::CubeSettings) -> (&'static str, design::Tone) {
     match backup_mark(cube) {
-        BackupMark::Confirmed => (CopyText::Confirmed.get(), tenshu::Tone::Good),
-        BackupMark::NotConfirmed => ("Not confirmed", tenshu::Tone::Warn),
-        BackupMark::Unknown => ("Status unknown", tenshu::Tone::Muted),
+        BackupMark::Confirmed => (CopyText::Confirmed.get(), design::Tone::Good),
+        BackupMark::NotConfirmed => ("Not confirmed", design::Tone::Warn),
+        BackupMark::Unknown => ("Status unknown", design::Tone::Muted),
     }
 }
 
@@ -222,8 +222,8 @@ pub(super) fn unlock_prompt(cube: &crate::app::settings::CubeSettings) -> &'stat
     }
 }
 
-fn text_tone(tone: tenshu::Tone) -> impl Fn(&theme::Theme) -> iced::widget::text::Style {
-    move |theme| theme::tenshu::text::tone(theme, tone)
+fn text_tone(tone: design::Tone) -> impl Fn(&theme::Theme) -> iced::widget::text::Style {
+    move |theme| theme::design::text::tone(theme, tone)
 }
 
 fn network_coin(
@@ -266,7 +266,7 @@ fn network_label<'a>(
         .spacing(6)
         .align_y(Alignment::Center)
         .push(network_coin(chain, size, light))
-        .push(tenshu::caption(label).wrapping(Wrapping::WordOrGlyph))
+        .push(design::caption(label).wrapping(Wrapping::WordOrGlyph))
         .into()
 }
 
@@ -283,13 +283,13 @@ fn local_facts<'a>(
             .spacing(2)
             .width(Length::Fill)
             .push(
-                tenshu::label(row.name.clone())
+                design::label(row.name.clone())
                     .width(Length::Fill)
                     .wrapping(Wrapping::WordOrGlyph),
             )
-            .push(tenshu::caption(lock_state(row.open)))
+            .push(design::caption(lock_state(row.open)))
             .push(row.sync_warning.as_ref().map(|warning| {
-                tenshu::caption(warning.clone()).style(text_tone(tenshu::Tone::Warn))
+                design::caption(warning.clone()).style(text_tone(design::Tone::Warn))
             }))
             .push(row.connect_off.map(|_| launcher_catalog::connect_off_tag()));
     if table {
@@ -310,12 +310,12 @@ fn local_facts<'a>(
                     .width(Length::Fixed(NETWORK_WIDTH)),
             )
             .push(
-                tenshu::caption(row.wallets.clone())
+                design::caption(row.wallets.clone())
                     .width(Length::Fixed(WALLETS_WIDTH))
                     .wrapping(Wrapping::WordOrGlyph),
             )
             .push(
-                tenshu::body(backup_text)
+                design::body(backup_text)
                     .style(text_tone(backup_tone))
                     .width(Length::Fixed(BACKUP_WIDTH))
                     .wrapping(Wrapping::WordOrGlyph),
@@ -338,7 +338,7 @@ fn local_facts<'a>(
             )
             .push(network_label(row.key.chain, network, 16.0, light))
             .push(
-                tenshu::caption(format!(
+                design::caption(format!(
                     "Wallets: {} · Backup: {}",
                     row.wallets, backup_text
                 ))
@@ -398,7 +398,7 @@ fn detail_line<'a>(
     Row::new()
         .spacing(16)
         .width(Length::Fill)
-        .push(tenshu::caption(label).width(Length::Fixed(88.0)))
+        .push(design::caption(label).width(Length::Fixed(88.0)))
         .push(value)
         .into()
 }
@@ -417,7 +417,7 @@ fn details<'a>(row: &launcher_catalog::LocalRow<'_>, light: bool) -> Element<'a,
                     34.0,
                 ))
                 .push(
-                    tenshu::section(row.name.clone())
+                    design::section(row.name.clone())
                         .width(Length::Fill)
                         .wrapping(Wrapping::WordOrGlyph),
                 )
@@ -443,44 +443,44 @@ fn details<'a>(row: &launcher_catalog::LocalRow<'_>, light: bool) -> Element<'a,
         ))
         .push(detail_line(
             localized_copy("Lock"),
-            tenshu::body(lock_state(row.open)).into(),
+            design::body(lock_state(row.open)).into(),
         ))
         .push(detail_line(
             localized_copy("Seed phrase"),
-            tenshu::body(backup_text)
+            design::body(backup_text)
                 .style(text_tone(backup_tone))
                 .into(),
         ))
         .push(detail_line(
             "Vault",
-            tenshu::body(row.vault.clone())
+            design::body(row.vault.clone())
                 .wrapping(Wrapping::WordOrGlyph)
                 .into(),
         ))
         .push(detail_line(
             localized_copy("Wallets"),
-            tenshu::body(row.wallets.clone()).into(),
+            design::body(row.wallets.clone()).into(),
         ))
         .push(detail_line(
             localized_copy("Recovery Kit"),
-            tenshu::body(row.connect.1.clone())
+            design::body(row.connect.1.clone())
                 .wrapping(Wrapping::WordOrGlyph)
                 .into(),
         ))
         .push(row.connect_off.map(|note| {
             detail_line(
                 "Connect",
-                tenshu::body(localized_copy(note))
-                    .style(text_tone(tenshu::Tone::Muted))
+                design::body(localized_copy(note))
+                    .style(text_tone(design::Tone::Muted))
                     .wrapping(Wrapping::WordOrGlyph)
                     .into(),
             )
         }));
     content = content.push(detail_line(
         localized_copy("Next step"),
-        tenshu::body(unlock_prompt(row.cube)).into(),
+        design::body(unlock_prompt(row.cube)).into(),
     ));
-    content = content.push(tenshu::caption(localized_copy(
+    content = content.push(design::caption(localized_copy(
         "The next screen checks access before this Cube opens.",
     )));
     content = content.push(
@@ -517,7 +517,7 @@ fn details<'a>(row: &launcher_catalog::LocalRow<'_>, light: bool) -> Element<'a,
                 .on_press(ViewMessage::DeleteCatalog(row.key.clone())),
             ),
     );
-    tenshu::card(content).max_width(DETAILS_WIDTH).into()
+    design::card(content).max_width(DETAILS_WIDTH).into()
 }
 
 /// The floor face has a fixed 420px rectangle. Keep its content deliberately
@@ -677,11 +677,11 @@ pub(crate) fn face_primary_style(
     theme: &theme::Theme,
     status: iced_button::Status,
 ) -> iced_button::Style {
-    theme::tenshu::button::action(
+    theme::design::button::action(
         theme,
         status,
-        theme::tenshu::button::ActionKind::Primary,
-        theme::tenshu::button::ActionShape::Compact,
+        theme::design::button::ActionKind::Primary,
+        theme::design::button::ActionShape::Compact,
     )
 }
 
@@ -848,27 +848,27 @@ pub(super) fn ghost_avatar<'a, M: 'a>(
 }
 
 /// The Recovery fact on a ghost's face, and the note under the facts.
-fn ghost_copy(cube: &super::RemoteCube) -> (&'static str, tenshu::Tone, &'static str) {
+fn ghost_copy(cube: &super::RemoteCube) -> (&'static str, design::Tone, &'static str) {
     let restore = launcher_catalog::remote_restore(cube);
     match restore.action {
         Some((ViewMessage::RestoreWithPhone { .. }, _)) => (
             restore.status,
-            tenshu::Tone::Good,
+            design::Tone::Good,
             localized_copy("Restore brings this Cube onto this device with your phone. You'll set a PIN for it here."),
         ),
         Some(_) => (
             restore.status,
-            tenshu::Tone::Good,
+            design::Tone::Good,
             localized_copy("Restore brings this Cube onto this device from its Recovery Kit. You'll set a PIN for it here."),
         ),
         None if cube.has_recovery_kit => (
             localized_copy("Recovery Kit has no Master Seed"),
-            tenshu::Tone::Warn,
+            design::Tone::Warn,
             localized_copy("Its Recovery Kit holds no Master Seed, so it can't be restored from here. Restore it on the device where it was backed up, or import it with its recovery phrase."),
         ),
         None => (
             localized_copy("No Recovery Kit in Connect"),
-            tenshu::Tone::Warn,
+            design::Tone::Warn,
             localized_copy("Connect has this Cube's registration but not its keys, so it can't be restored from here. If another device still has this Cube, open it there and add a Recovery Kit, or import it with its recovery phrase."),
         ),
     }
@@ -1098,10 +1098,10 @@ fn remote_row<'a>(cube: &super::RemoteCube) -> Element<'a, ViewMessage> {
                 .spacing(4)
                 .width(Length::Fill)
                 .push(
-                    tenshu::label(super::catalog_display_name(&cube.name))
+                    design::label(super::catalog_display_name(&cube.name))
                         .wrapping(Wrapping::WordOrGlyph),
                 )
-                .push(tenshu::caption(restore.status).wrapping(Wrapping::WordOrGlyph)),
+                .push(design::caption(restore.status).wrapping(Wrapping::WordOrGlyph)),
         )
         .push(restore.action.map(|(message, label)| {
             ActionButton::new(
@@ -1132,8 +1132,8 @@ fn section_heading<'a>(label: &'static str, count: usize) -> Element<'a, ViewMes
     Row::new()
         .spacing(8)
         .align_y(Alignment::Center)
-        .push(tenshu::label(label))
-        .push(tenshu::caption(count.to_string()))
+        .push(design::label(label))
+        .push(design::caption(count.to_string()))
         .into()
 }
 
@@ -1142,10 +1142,10 @@ fn table_header<'a>() -> Element<'a, ViewMessage> {
         .spacing(CELL_GAP)
         .align_y(Alignment::Center)
         .push(Space::new().width(Length::Fixed(AVATAR_WIDTH)))
-        .push(tenshu::caption("Cube").width(Length::Fill))
-        .push(tenshu::caption(CopyText::Network.get()).width(Length::Fixed(NETWORK_WIDTH)))
-        .push(tenshu::caption(localized_copy("Wallets")).width(Length::Fixed(WALLETS_WIDTH)))
-        .push(tenshu::caption(localized_copy("Seed phrase")).width(Length::Fixed(BACKUP_WIDTH)))
+        .push(design::caption("Cube").width(Length::Fill))
+        .push(design::caption(CopyText::Network.get()).width(Length::Fixed(NETWORK_WIDTH)))
+        .push(design::caption(localized_copy("Wallets")).width(Length::Fixed(WALLETS_WIDTH)))
+        .push(design::caption(localized_copy("Seed phrase")).width(Length::Fixed(BACKUP_WIDTH)))
         .push(Space::new().width(Length::Fixed(ACTION_WIDTH)))
         .into()
 }
@@ -1211,7 +1211,7 @@ fn list_layout<'a>(
         }
     }
     if scene.local_total + scene.remote_total == 0 && !projection.no_matches() {
-        list = list.push(tenshu::card(tenshu::body(localized_copy(
+        list = list.push(design::card(design::body(localized_copy(
             "No Cubes on this network.",
         ))));
     }
@@ -1243,12 +1243,12 @@ fn append_list_search_feedback<'a>(
     scene: &LauncherScene,
 ) -> Column<'a, ViewMessage> {
     if projection.no_matches() && projection.query.trim().is_empty() {
-        list = list.push(tenshu::card(no_match(projection.filter)));
+        list = list.push(design::card(no_match(projection.filter)));
     } else if projection.no_matches() {
-        list = list.push(tenshu::card(
+        list = list.push(design::card(
             Column::new()
                 .spacing(8)
-                .push(tenshu::body(localized_format!(
+                .push(design::body(localized_format!(
                     "No Cubes match “{}”.",
                     "No Cubes coinciden con “{}”.",
                     scene.query.trim()
@@ -1456,7 +1456,7 @@ fn arrow_style(theme: &theme::Theme, enabled: bool, hovered: bool) -> iced_butto
     };
     iced_button::Style {
         background: Some(iced::Background::Color(fade(if enabled && hovered {
-            theme::tenshu::over(shell.panel, shell.hover)
+            theme::design::over(shell.panel, shell.hover)
         } else {
             shell.panel
         }))),
@@ -1513,7 +1513,7 @@ fn resting_arrow<'a, M: 'a>(previous: bool, enabled: bool) -> Element<'a, M> {
 fn page_caption<'a, M: 'a>(page: usize, pages: usize) -> Element<'a, M> {
     Row::new()
         .push(Space::new().width(Length::Fixed(14.0)))
-        .push(tenshu::caption(localized_format!(
+        .push(design::caption(localized_format!(
             "Page {} of {} · swipe, scroll sideways or use the arrow keys", "Página {} de {} · deslizamiento, desplazamiento laterales o utilizar las teclas de flecha",
             page + 1,
             pages
@@ -1585,7 +1585,7 @@ pub(super) fn stage_foot<'a, M: 'a>(
 ) -> Row<'a, M> {
     let mut foot = Row::new()
         .align_y(Alignment::Center)
-        .push(tenshu::caption(count));
+        .push(design::caption(count));
     if let Some((dots, caption)) = pager {
         // `gap: 16px`, less the 4px hit padding before the first dot.
         foot = foot
@@ -1752,7 +1752,7 @@ fn empty_floor<'a>(home: &'a Home, width: f32, available: f32) -> Element<'a, Vi
                             text_color: Some(if at_limit {
                                 theme.colors.shell.muted
                             } else {
-                                theme::tenshu::ON_ACCENT
+                                theme::design::ON_ACCENT
                             }),
                             border: iced::Border {
                                 radius: 22.0.into(),
@@ -2761,7 +2761,7 @@ fn opening_content<'a, M: 'a>(
     let gap = crate::loader::CUBE_LOADER_GAP;
     let mut body = Column::new()
         .align_x(Alignment::Center)
-        .push(tenshu::turning_cube::turning_cube_faded(
+        .push(design::turning_cube::turning_cube_faded(
             cube_size,
             face.reduced,
             alpha,
@@ -2974,7 +2974,7 @@ pub(crate) fn opening_rail<'a, M: 'a>(scene: &OpeningScene) -> Element<'a, M> {
     // split the row with it and strand the network mid-bar.
     .lead(
         Container::new(
-            tenshu::body(
+            design::body(
                 CopyText::OpeningCube
                     .get()
                     .replacen("{cube_name}", &scene.cube_name, 1),
@@ -2983,7 +2983,7 @@ pub(crate) fn opening_rail<'a, M: 'a>(scene: &OpeningScene) -> Element<'a, M> {
         )
         .max_width(OPENING_RAIL_NAME),
     )
-    .lead(tenshu::caption(scene.network.label()))
+    .lead(design::caption(scene.network.label()))
     .into()
 }
 
@@ -3792,13 +3792,13 @@ mod tests {
         // No master seed recorded for this Cube: this device cannot tell.
         let unknown_backup = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
         assert_eq!(unlock_prompt(&cube), "PIN prompt");
-        assert_eq!(backup(&cube), ("Status unknown", tenshu::Tone::Muted));
+        assert_eq!(backup(&cube), ("Status unknown", design::Tone::Muted));
         assert!(unknown_backup.contains(lock));
         assert!(unknown_backup.contains(question) && !unknown_backup.contains(attention));
 
         cube.master_signer_fingerprint = Some([1, 2, 3, 4].into());
         let unconfirmed = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
-        assert_eq!(backup(&cube), ("Not confirmed", tenshu::Tone::Warn));
+        assert_eq!(backup(&cube), ("Not confirmed", design::Tone::Warn));
         assert!(unconfirmed.contains(attention) && !unconfirmed.contains(question));
         // A Recovery Kit is not the seed phrase backup the Cube asks for.
         cube.recovery_kit_password_backed_up = true;
@@ -4393,7 +4393,7 @@ mod tests {
         ] {
             let mounted = capture::inspect_full_window::<ViewMessage>(
                 "v113-unlock-face-identity",
-                unlock_face(&cube, mode, || tenshu::body("Unlock controls").into()),
+                unlock_face(&cube, mode, || design::body("Unlock controls").into()),
                 (1024, 768),
                 appearance,
                 palette,

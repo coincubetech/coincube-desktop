@@ -83,6 +83,9 @@ pub struct ReplayPill<'a> {
     /// The spend screen is re-checking the inputs against the twin chain
     /// right now; Broadcast waits for the answer.
     pub checking: bool,
+    /// The split key of this spend is being re-qualified right now; until the
+    /// answer lands the spend reads as replayable but may turn out *Split*.
+    pub split_checking: bool,
     /// Inputs (by index) the re-check could not get an answer for.
     pub unresolved: Vec<usize>,
 }
@@ -92,25 +95,57 @@ pub struct ReplayPill<'a> {
 /// also exist on Bitcoin (`#276` I13), a warning above it names the input and
 /// offers **Split first**; sending anyway stays the user's choice.
 fn replay_status_view<'a>(pill: &ReplayPill<'a>) -> Element<'a, Message> {
-    let (label, tone) = replay::pill_copy(&pill.review.status(), &pill.entangled);
-    let confirmed = replay::confirmed_entangled_inputs(&pill.review.status(), &pill.entangled);
-    let style: fn(&theme::Theme) -> iced::widget::container::Style = match tone {
-        PillTone::Success => theme::pill::success,
-        PillTone::Warning => theme::pill::warning,
-        PillTone::Neutral => theme::pill::simple,
-    };
-    let mut column = Column::new().spacing(10).padding(15).push(
-        Row::new()
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .push(p1_bold(localized_copy("Replay")))
-            .push(
-                Container::new(p2_regular(label))
-                    .padding(10)
-                    .center_x(Length::Shrink)
-                    .style(style),
+    use coincube_ui::component::design::{status_chip, text as tt};
+    use coincube_ui::theme::design::{text as tone_text, Tone};
+    let status = pill.review.status();
+    // A split-key re-qualification can still turn a replayable spend into a
+    // split one: say it is being checked rather than flash the warning.
+    let split_checking =
+        pill.split_checking && matches!(status, replay::ReplayStatus::Replayable { .. });
+    let (state, detail, tone) = if split_checking {
+        (
+            localized_format!("Checking", "Comprobando"),
+            localized_format!(
+                "Checking whether this spends a split coin. This can take a minute.",
+                "Comprobando si este gasto usa una moneda separada. Puede tardar un minuto."
             ),
-    );
+            Tone::Muted,
+        )
+    } else {
+        let (state, detail, tone) = replay::card_copy(&status, &pill.entangled);
+        let tone = match tone {
+            PillTone::Success => Tone::Good,
+            PillTone::Warning => Tone::Warn,
+            PillTone::Neutral => Tone::Muted,
+        };
+        (state, detail, tone)
+    };
+    let detail_row = Row::new()
+        .align_y(Alignment::End)
+        .push(
+            tt::caption(detail)
+                .style(tone_text::muted)
+                .wrapping(Wrapping::Word),
+        )
+        .push_maybe(
+            split_checking
+                .then(|| spinner::ellipsis(|dots| tt::caption(dots).style(tone_text::muted))),
+        );
+    let mut column = Column::new()
+        .spacing(12)
+        .push(
+            Row::new()
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .push(tt::section(localized_copy("Replay")).width(Length::Fill))
+                .push(status_chip(None, state, tone)),
+        )
+        .push(detail_row);
+    if split_checking {
+        // The acknowledgement and entanglement copy wait for the verdict.
+        return column.into();
+    }
+    let confirmed = replay::confirmed_entangled_inputs(&status, &pill.entangled);
     if let Some(warning) = replay::confirmed_entangled_copy(&confirmed) {
         column = column
             .push(p2_regular(warning).style(theme::text::warning))
@@ -122,7 +157,16 @@ fn replay_status_view<'a>(pill: &ReplayPill<'a>) -> Element<'a, Message> {
     if pill.review.status().needs_acknowledgement() {
         if pill.checking {
             column = column.push(
-                p2_regular(localized_copy(replay::CHECKING_COPY)).style(theme::text::secondary),
+                Row::new()
+                    .align_y(Alignment::End)
+                    .push(
+                        p2_regular(localized_copy(replay::CHECKING_COPY))
+                            .style(theme::text::secondary)
+                            .wrapping(Wrapping::Word),
+                    )
+                    .push(spinner::ellipsis(|dots| {
+                        p2_regular(dots).style(theme::text::secondary)
+                    })),
             );
         } else if !pill.unresolved.is_empty() {
             let (noun, verb) = if pill.unresolved.len() == 1 {
@@ -225,7 +269,7 @@ pub fn proposal_sections<'a>(
     recipient_identities: &'a [(usize, crate::services::branta::LookupResult)],
     mode: BodyMode,
 ) -> Column<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
+    use coincube_ui::component::design::text as tt;
     // A pending PSBT is an authorization screen: Sign and Broadcast must
     // always show the exact amounts the user is approving. Once the proposal
     // is terminal, its detail is passive and follows the global privacy eye.
@@ -285,7 +329,7 @@ pub fn proposal_sections<'a>(
             Container::new(replay_status_view(pill))
                 .padding([16, 18])
                 .width(Length::Fill)
-                .style(theme::tenshu::surface::card)
+                .style(theme::design::surface::card)
         }))
         .push(share_card(action_scope, tx, saved, currently_signing));
     let actions = allow_signing
@@ -402,7 +446,7 @@ pub fn psbt_view<'a>(
 
 /// A quiet "‹ Where you came from" link above the detail.
 fn back_link<'a>(id: Id, label: &'static str) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
+    use coincube_ui::component::design::text as tt;
     Row::new()
         .push(
             coincube_ui::widget::action::Action::new(
@@ -432,9 +476,9 @@ fn detail_head<'a>(
     signatures_complete: bool,
     actions: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
-    use coincube_ui::theme::tenshu::text as tone_text;
-    use coincube_ui::theme::tenshu::type_size;
+    use coincube_ui::component::design::text as tt;
+    use coincube_ui::theme::design::text as tone_text;
+    use coincube_ui::theme::design::type_size;
     let txid = tx.psbt.unsigned_tx.compute_txid().to_string();
     let short_txid: String = txid.chars().take(8).collect();
     let label_keys = match tx.is_single_payment() {
@@ -475,7 +519,7 @@ fn detail_head<'a>(
     let amount: Element<'a, Message> = if mask_amounts {
         tt::title("••••").size(type_size::AMOUNT_HERO).into()
     } else {
-        // Tenshu sizes are whole pixels; the legacy amount row takes a `u32`.
+        // Design-system sizes are whole pixels; the legacy amount row takes a `u32`.
         amount_with_size_and_unit(&moved, type_size::AMOUNT_HERO as u32, bitcoin_unit).into()
     };
     let fee: Option<Element<'a, Message>> = tx.fee_amount.map(|fee| {
@@ -549,8 +593,8 @@ fn headline_amount(tx: &SpendTx) -> (coincube_core::miniscript::bitcoin::Amount,
 fn detail_status(
     tx: &SpendTx,
     signatures_complete: bool,
-) -> (String, coincube_ui::theme::tenshu::Tone) {
-    use coincube_ui::theme::tenshu::Tone;
+) -> (String, coincube_ui::theme::design::Tone) {
+    use coincube_ui::theme::design::Tone;
     match tx.status {
         SpendStatus::Pending if signatures_complete => {
             (localized_copy("Ready to broadcast").to_string(), Tone::Good)
@@ -565,7 +609,7 @@ fn detail_status(
 /// The proposal's name (its label, or a derived one) with a quiet edit
 /// pencil; `current` seeds the editor.
 fn titled_label<'a>(items: Vec<String>, title: String, current: String) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
+    use coincube_ui::component::design::text as tt;
     Row::new()
         .spacing(8)
         .align_y(Alignment::Center)
@@ -629,7 +673,7 @@ fn detail_note<'a>(
     match tx.status {
         SpendStatus::Deprecated => Some(note(
             icon::warning_icon(),
-            coincube_ui::theme::tenshu::Tone::Warn,
+            coincube_ui::theme::design::Tone::Warn,
             localized_copy("This PSBT can't be broadcast any more"),
             localized_copy(
                 "A coin it spends was already used by another transaction, so it can't be signed or sent. Delete it when you no longer need it.",
@@ -637,7 +681,7 @@ fn detail_note<'a>(
         )),
         SpendStatus::Pending if signatures_complete && broadcast_ready => Some(note(
             icon::check_icon(),
-            coincube_ui::theme::tenshu::Tone::Good,
+            coincube_ui::theme::design::Tone::Good,
             localized_copy("Enough keys have signed"),
             localized_copy("Broadcast it when you're ready. Nothing is sent until you do."),
         )),
@@ -647,12 +691,12 @@ fn detail_note<'a>(
 
 fn note<'a>(
     glyph: coincube_ui::widget::Text<'a>,
-    tone: coincube_ui::theme::tenshu::Tone,
+    tone: coincube_ui::theme::design::Tone,
     title: &'static str,
     body: &'static str,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
-    use coincube_ui::theme::tenshu::text as tone_text;
+    use coincube_ui::component::design::text as tt;
+    use coincube_ui::theme::design::text as tone_text;
     Container::new(
         Row::new()
             .spacing(10)
@@ -672,7 +716,7 @@ fn note<'a>(
     )
     .padding([10, 14])
     .width(Length::Fill)
-    .style(theme::tenshu::surface::card)
+    .style(theme::design::surface::card)
     .into()
 }
 
@@ -771,8 +815,8 @@ fn ledger_view<'a>(
     column = push_ledger_change(column, tx, network, self_transfer, &value);
 
     if let Some(fee) = tx.fee_amount {
-        use coincube_ui::component::tenshu::text as tt;
-        use coincube_ui::theme::tenshu::text as tone_text;
+        use coincube_ui::component::design::text as tt;
+        use coincube_ui::theme::design::text as tone_text;
         column = column.push(ledger_row(
             tt::label(localized_copy("Network fee")).into(),
             tx.min_feerate_vb().map(|rate| {
@@ -792,7 +836,7 @@ fn ledger_amount<'a>(
     mask_amounts: bool,
 ) -> Element<'a, Message> {
     if mask_amounts {
-        coincube_ui::component::tenshu::text::label("••••").into()
+        coincube_ui::component::design::text::label("••••").into()
     } else {
         amount_with_size_and_unit(&amount, 14, bitcoin_unit).into()
     }
@@ -917,8 +961,8 @@ fn ledger_group<'a>(
     title: String,
     spaced: bool,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
-    use coincube_ui::theme::tenshu::text as tone_text;
+    use coincube_ui::component::design::text as tt;
+    use coincube_ui::theme::design::text as tone_text;
     Container::new(
         Row::new()
             .spacing(8)
@@ -978,7 +1022,7 @@ fn ledger_title<'a>(
     editable: bool,
     tag: Option<&'static str>,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
+    use coincube_ui::component::design::text as tt;
     if let (true, Some(value)) = (editable, editing) {
         return label::label_editing(keys, value, 14);
     }
@@ -1000,8 +1044,8 @@ fn ledger_title<'a>(
 }
 
 fn ledger_tag<'a>(text: &'static str) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
-    use coincube_ui::theme::tenshu::text as tone_text;
+    use coincube_ui::component::design::text as tt;
+    use coincube_ui::theme::design::text as tone_text;
     Container::new(tt::caption(text).style(tone_text::muted))
         .padding([1, 7])
         .style(|t: &theme::Theme| iced::widget::container::Style {
@@ -1018,8 +1062,8 @@ fn ledger_tag<'a>(text: &'static str) -> Element<'a, Message> {
 
 /// A muted mono value with a copy button.
 fn copyable<'a>(value: String) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
-    use coincube_ui::theme::tenshu::text as tone_text;
+    use coincube_ui::component::design::text as tt;
+    use coincube_ui::theme::design::text as tone_text;
     Row::new()
         .spacing(4)
         .align_y(Alignment::Center)
@@ -1043,8 +1087,8 @@ fn copyable<'a>(value: String) -> Element<'a, Message> {
 }
 
 fn unknown_script<'a>() -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
-    use coincube_ui::theme::tenshu::text as tone_text;
+    use coincube_ui::component::design::text as tt;
+    use coincube_ui::theme::design::text as tone_text;
     tt::caption(localized_copy("Not a standard address"))
         .style(tone_text::muted)
         .into()
@@ -1058,8 +1102,8 @@ fn signatures_card<'a>(
     key_aliases: &'a HashMap<Fingerprint, String>,
     signatures_complete: bool,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
-    use coincube_ui::theme::tenshu::{text as tone_text, Tone};
+    use coincube_ui::component::design::text as tt;
+    use coincube_ui::theme::design::{text as tone_text, Tone};
     let primary_sigs = tx.sigs.primary_path();
     let (threshold, origins) = desc_info.primary_path().thresh_origins();
     let mut keys: Vec<Fingerprint> = origins.into_keys().collect();
@@ -1181,7 +1225,7 @@ fn signatures_card<'a>(
     Container::new(card)
         .padding([16, 18])
         .width(Length::Fill)
-        .style(theme::tenshu::surface::card)
+        .style(theme::design::surface::card)
         .into()
 }
 
@@ -1192,7 +1236,7 @@ fn share_card<'a>(
     saved: bool,
     currently_signing: bool,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
+    use coincube_ui::component::design::text as tt;
     let closed =
         !crate::app::view::vault::psbts::is_open(&tx.status) || tx.status == SpendStatus::Broadcast;
     // Force the user to save (which commits the derivation-index increment
@@ -1258,7 +1302,7 @@ fn share_card<'a>(
                     .width(Length::Fill)
                     .push(
                         tt::caption(localized_copy("Transaction ID"))
-                            .style(coincube_ui::theme::tenshu::text::muted),
+                            .style(coincube_ui::theme::design::text::muted),
                     )
                     .push(tt::mono(txid.clone()).size(12).wrapping(Wrapping::Glyph)),
             )
@@ -1278,7 +1322,7 @@ fn share_card<'a>(
     Container::new(card)
         .padding([16, 18])
         .width(Length::Fill)
-        .style(theme::tenshu::surface::card)
+        .style(theme::design::surface::card)
         .into()
 }
 
@@ -1302,7 +1346,7 @@ pub fn delete_section<'a>(
     currently_signing: bool,
     delete: DeleteState,
 ) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::text as tt;
+    use coincube_ui::component::design::text as tt;
     if delete == DeleteState::Idle {
         return Row::new()
             .push(
@@ -1338,10 +1382,10 @@ pub fn delete_section<'a>(
                 Row::new()
                     .spacing(8)
                     .push(
-                        coincube_ui::component::tenshu::action::ActionButton::new(
+                        coincube_ui::component::design::action::ActionButton::new(
                             action_id(action_scope, "overview.delete.confirm"),
                             localized_copy(if deleting { "Deleting…" } else { "Delete PSBT" }),
-                            coincube_ui::theme::tenshu::button::ActionKind::Destructive,
+                            coincube_ui::theme::design::button::ActionKind::Destructive,
                             Message::FocusAction,
                         )
                         .on_press_maybe(
@@ -1349,10 +1393,10 @@ pub fn delete_section<'a>(
                         ),
                     )
                     .push(
-                        coincube_ui::component::tenshu::action::ActionButton::new(
+                        coincube_ui::component::design::action::ActionButton::new(
                             action_id(action_scope, "overview.delete.keep"),
                             localized_copy("Keep it"),
-                            coincube_ui::theme::tenshu::button::ActionKind::Secondary,
+                            coincube_ui::theme::design::button::ActionKind::Secondary,
                             Message::FocusAction,
                         )
                         .on_press_maybe(
@@ -1363,7 +1407,7 @@ pub fn delete_section<'a>(
     )
     .padding([16, 18])
     .max_width(640)
-    .style(theme::tenshu::surface::card)
+    .style(theme::design::surface::card)
     .into()
 }
 

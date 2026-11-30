@@ -566,7 +566,7 @@ pub struct Home {
     pub(crate) reduce_motion: bool,
     /// The pulsing Connect light's dim phase.
     pub(crate) connect_light_dim: bool,
-    /// Last native accessibility observation used by Follow system motion.
+    /// Last native accessibility observation; motion follows the OS.
     system_reduces_motion: Option<bool>,
     /// Whether the user has chosen to create a passkey-derived Cube (no PIN).
     passkey_mode: bool,
@@ -14469,12 +14469,12 @@ mod tests {
             assert_eq!(active.text_color, bad, "{name} action ink");
             assert_eq!(active.border.color, bad, "{name} action border");
             assert!(
-                theme::tenshu::contrast(active.text_color, panel) >= 4.5,
+                theme::design::contrast(active.text_color, panel) >= 4.5,
                 "{} action label on panel",
                 name
             );
             assert!(
-                theme::tenshu::contrast(hovered.text_color, bad) >= 4.5,
+                theme::design::contrast(hovered.text_color, bad) >= 4.5,
                 "{} hovered action label on danger fill",
                 name
             );
@@ -17844,9 +17844,7 @@ mod chain_identity_open_tests {
 
     #[test]
     fn launcher_motion_observation_updates_open_home_without_overwriting_choice() {
-        use crate::app::settings::preferences::{
-            LauncherStyle, MotionPreference, PreferenceChange,
-        };
+        use crate::app::settings::preferences::{LauncherStyle, PreferenceChange};
 
         let dir = tmp_datadir("launcher-system-motion");
         let root = CoincubeDirectory::new(dir.clone());
@@ -17870,18 +17868,11 @@ mod chain_identity_open_tests {
             LauncherStyle::Cubes
         );
 
-        GlobalSettings::save_preference(&path, PreferenceChange::Motion(MotionPreference::Reduced))
-            .unwrap();
-        drop(home.reload_global_settings());
-        assert_eq!(home.catalog.mode, launcher_catalog::LauncherMode::List);
-        home.set_system_reduces_motion(Some(false));
-        assert_eq!(home.catalog.mode, launcher_catalog::LauncherMode::List);
-
-        GlobalSettings::save_preference(
-            &path,
-            PreferenceChange::Motion(MotionPreference::FollowSystem),
-        )
-        .unwrap();
+        // A `motion_preference` saved by an older build no longer overrides the OS.
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["motion_preference"] = "reduced".into();
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         drop(home.reload_global_settings());
         assert_eq!(home.catalog.mode, launcher_catalog::LauncherMode::Cubes);
         std::fs::remove_dir_all(dir).unwrap();

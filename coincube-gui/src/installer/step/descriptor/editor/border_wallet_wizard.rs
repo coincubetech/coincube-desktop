@@ -445,9 +445,9 @@ impl BorderWalletWizard {
                     .push(
                         icon::previous_icon()
                             .size(14)
-                            .style(theme::tenshu::text::ink),
+                            .style(theme::design::text::ink),
                     )
-                    .push(coincube_ui::component::tenshu::text::label(localized_copy(
+                    .push(coincube_ui::component::design::text::label(localized_copy(
                         "Back",
                     ))),
             )
@@ -457,11 +457,11 @@ impl BorderWalletWizard {
         .height(Length::Fixed(FOOTER_ACTION_HEIGHT))
         .padding([0, 12])
         .style(|theme, status| {
-            theme::tenshu::button::action(
+            theme::design::button::action(
                 theme,
                 status,
-                theme::tenshu::button::ActionKind::Secondary,
-                theme::tenshu::button::ActionShape::Compact,
+                theme::design::button::ActionKind::Secondary,
+                theme::design::button::ActionShape::Compact,
             )
         })
         .on_press(message)
@@ -480,7 +480,7 @@ impl BorderWalletWizard {
                 shell.panel
             })),
             text_color: if selected {
-                theme::tenshu::ON_ACCENT
+                theme::design::ON_ACCENT
             } else {
                 shell.ink
             },

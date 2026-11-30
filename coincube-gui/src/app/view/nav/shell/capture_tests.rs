@@ -544,7 +544,7 @@ fn hover_capture() {
         type Button = fn(fn() -> Message) -> Element<'static, Message>;
         let pages: [(&str, Button); 4] = [
             ("receive", |go| {
-                coincube_ui::component::tenshu::action::receive_action(
+                coincube_ui::component::design::action::receive_action(
                     "capture.receive",
                     Message::FocusAction,
                     Some(go()),
@@ -552,7 +552,7 @@ fn hover_capture() {
                 .into()
             }),
             ("send", |go| {
-                coincube_ui::component::tenshu::action::send_action(
+                coincube_ui::component::design::action::send_action(
                     "capture.send",
                     Message::FocusAction,
                     Some(go()),

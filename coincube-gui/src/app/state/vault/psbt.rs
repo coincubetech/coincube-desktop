@@ -1586,8 +1586,18 @@ impl PsbtState {
                 entangled: self.entangled_inputs(cache),
                 broadcast_ready: self.broadcast_ready(cache),
                 checking: self.entangled_check.in_flight(),
+                split_checking: self.split_key_checking(cache),
                 unresolved: self.unresolved_inputs(),
             })
+    }
+
+    /// A re-qualification of this spend's split-key candidate is running: the
+    /// review reads as replayable until it lands, and may turn to *Split*.
+    fn split_key_checking(&self, cache: &Cache) -> bool {
+        match (&self.split_key_check, self.split_key_candidate(cache)) {
+            (SplitKeyCheck::InFlight { key, .. }, Some((_, candidate))) => *key == candidate,
+            _ => false,
+        }
     }
 
     pub fn view<'a>(&'a self, cache: &'a Cache) -> Element<'a, view::Message> {
@@ -3403,6 +3413,30 @@ impl SignModal {
         }
         Task::none()
     }
+
+    fn signature_update_result(
+        &mut self,
+        result: Result<(), Error>,
+        tx: &mut SpendTx,
+    ) -> Task<Message> {
+        let result = result.and_then(|()| {
+            // Keep the typed descriptor error so reporting can name the
+            // failing part of the descriptor.
+            replay::spend_info_for_chain(self.wallet.chain, &self.wallet.main_descriptor, &tx.psbt)
+                .map_err(Error::Desc)
+        });
+        match result {
+            Ok(sigs) => {
+                tx.sigs = sigs;
+                Task::none()
+            }
+            Err(e) => {
+                let err_msg = crate::user_error::report(&e);
+                self.error = Some(e);
+                Task::done(Message::View(view::Message::ShowError(err_msg)))
+            }
+        }
+    }
 }
 
 impl Modal for SignModal {
@@ -3481,30 +3515,7 @@ impl Modal for SignModal {
                     Ok(psbt) => self.persist_local_signature(&daemon, fingerprint, psbt, tx),
                 };
             }
-            Message::Updated(res) => match res {
-                Ok(()) => match replay::spend_info_for_chain(
-                    self.wallet.chain,
-                    &self.wallet.main_descriptor,
-                    &tx.psbt,
-                ) {
-                    Ok(sigs) => tx.sigs = sigs,
-                    Err(e) => {
-                        // Keep the descriptor error as itself rather than
-                        // flattening it into `Unexpected(String)`: `Desc` has
-                        // copy that names the failing part of the descriptor,
-                        // and flattening threw that away along with the class.
-                        let e = Error::Desc(e);
-                        let err_msg = crate::user_error::report(&e);
-                        self.error = Some(e);
-                        return Task::done(Message::View(view::Message::ShowError(err_msg)));
-                    }
-                },
-                Err(e) => {
-                    let err_msg = crate::user_error::report(&e);
-                    self.error = Some(e);
-                    return Task::done(Message::View(view::Message::ShowError(err_msg)));
-                }
-            },
+            Message::Updated(res) => return self.signature_update_result(res, tx),
 
             Message::HardwareWallets(msg) => match self.hws.update(msg) {
                 Ok(cmd) => {

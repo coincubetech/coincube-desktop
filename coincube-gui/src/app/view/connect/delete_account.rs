@@ -3,10 +3,10 @@
 
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
-    component::tenshu::text as tenshu_text,
+    component::design::text as design_text,
     icon::*,
     localized_format,
-    theme::tenshu::{button::ActionKind, Tone},
+    theme::design::{button::ActionKind, Tone},
     widget::*,
 };
 use iced::{widget::container, Alignment, Length};
@@ -67,14 +67,14 @@ pub(super) fn entry<'a>() -> Element<'a, ConnectAccountMessage> {
 
 fn bullet<'a>(line: &'a str) -> Element<'a, ConnectAccountMessage> {
     Row::new()
-        .push(tenshu_text::body("•").size(13))
-        .push(tenshu_text::body(localized_copy(line)).size(13))
+        .push(design_text::body("•").size(13))
+        .push(design_text::body(localized_copy(line)).size(13))
         .spacing(8)
         .into()
 }
 
 fn paragraph<'a>(line: &'a str) -> Element<'a, ConnectAccountMessage> {
-    tenshu_text::body(localized_copy(line)).size(13).into()
+    design_text::body(localized_copy(line)).size(13).into()
 }
 
 /// The page that replaces the Account overview while it is open.
@@ -201,10 +201,10 @@ fn confirm_step<'a>(
                 Column::new()
                     .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
                     .push(
-                        tenshu_text::body(localized_copy(REQUEST_FAILED))
+                        design_text::body(localized_copy(REQUEST_FAILED))
                             .size(13)
                             .style(|theme| {
-                                coincube_ui::theme::tenshu::text::tone(theme, Tone::Bad)
+                                coincube_ui::theme::design::text::tone(theme, Tone::Bad)
                             }),
                     )
             }))

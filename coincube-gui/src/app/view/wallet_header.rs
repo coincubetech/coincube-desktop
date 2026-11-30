@@ -23,8 +23,8 @@ use coincube_ui::{
             amount_with_size_colors_and_unit_labelled,
             unconfirmed_amount_with_size_and_unit_labelled, BitcoinDisplayUnit, DisplayAmount,
         },
+        design::BalanceTier,
         spinner,
-        tenshu::BalanceTier,
         text::{text, H3_SIZE, H4_SIZE, P1_SIZE, P2_SIZE},
     },
     font,
@@ -45,7 +45,7 @@ use crate::services::fiat::Currency;
 
 /// Typography tier. Jumbo drives the Overview's Total balance; Card drives
 /// the Overview's wallet cards; Landing drives the main amount of the Spark
-/// and Vault pages. The sizes are the Tenshu [`BalanceTier`]'s.
+/// and Vault pages. The sizes are the design system's [`BalanceTier`].
 #[derive(Clone, Copy)]
 pub enum HeaderVariant {
     Jumbo,
@@ -56,7 +56,7 @@ pub enum HeaderVariant {
 }
 
 impl HeaderVariant {
-    /// The Tenshu tier whose size and line height the primary value takes.
+    /// The design-system tier whose size and line height the primary value takes.
     pub fn tier(self) -> BalanceTier {
         match self {
             HeaderVariant::Jumbo | HeaderVariant::Landing => BalanceTier::Hero,
@@ -225,7 +225,7 @@ pub fn wallet_header<'a, M: Clone + 'static>(props: WalletHeaderProps<M>) -> Col
     // zeros, the unit) keeps it.
     let primary: Element<'a, M> = iced::widget::container(primary)
         .style(|theme: &theme::Theme| iced::widget::container::Style {
-            text_color: theme::tenshu::text::ink(theme).color,
+            text_color: theme::design::text::ink(theme).color,
             ..Default::default()
         })
         .into();

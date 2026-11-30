@@ -2,7 +2,7 @@ use chrono::{DateTime, Local, Utc};
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::locale::Text as CopyText;
 use coincube_ui::localized_format;
-use coincube_ui::{component::tenshu::ActionButton, theme::tenshu::button::ActionKind};
+use coincube_ui::{component::design::ActionButton, theme::design::button::ActionKind};
 use std::{collections::HashMap, time::Duration, vec};
 
 use iced::{
@@ -12,8 +12,8 @@ use iced::{
 };
 
 use coincube_core::miniscript::bitcoin;
-use coincube_ui::component::tenshu::{asset_row, AmountVisibility, BalanceValue, Figure};
-use coincube_ui::theme::tenshu::size;
+use coincube_ui::component::design::{asset_row, AmountVisibility, BalanceValue, Figure};
+use coincube_ui::theme::design::size;
 use coincube_ui::{
     component::{amount::*, button, card, form, spinner, text::*},
     icon::{self, cross_icon},
@@ -402,13 +402,13 @@ pub fn vault_overview_view<'a>(
             AmountVisibility::Shown
         },
         [
-            coincube_ui::component::tenshu::receive_action(
+            coincube_ui::component::design::receive_action(
                 landing_control_id(cube_id, "Vault", "receive-btc"),
                 Message::FocusAction,
                 Some(Message::Menu(Menu::Vault(VaultSubMenu::Receive))),
             )
             .into(),
-            coincube_ui::component::tenshu::send_action(
+            coincube_ui::component::design::send_action(
                 landing_control_id(cube_id, "Vault", "send-btc"),
                 Message::FocusAction,
                 Some(Message::Menu(Menu::Vault(VaultSubMenu::Send))),

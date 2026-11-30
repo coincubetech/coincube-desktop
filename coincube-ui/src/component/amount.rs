@@ -182,7 +182,7 @@ pub fn amount_with_size_colors_and_unit_labelled<'a, T: 'a>(
     )
 }
 
-/// A headline bitcoin amount on a Tenshu balance tier: the figure at `size`
+/// A headline bitcoin amount on a design-system balance tier: the figure at `size`
 /// and `line_height` in `weight`, the leading zeros and the unit muted, so it
 /// takes the same line box as the same tier's fiat figure. The figure names
 /// no colour of its own; the caller sets it (ink, on the balance boards).

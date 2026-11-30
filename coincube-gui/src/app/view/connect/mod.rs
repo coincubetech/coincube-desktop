@@ -22,8 +22,8 @@ use coincube_ui::{
     widget::{action::Action as FocusableAction, *},
 };
 use coincube_ui::{
-    component::tenshu::text as tenshu_text,
-    theme::tenshu::{
+    component::design::text as design_text,
+    theme::design::{
         button::{ActionKind, ActionShape},
         Tone,
     },
@@ -335,7 +335,7 @@ fn sheet_button_style(
     status: iced::widget::button::Status,
     kind: ActionKind,
 ) -> iced::widget::button::Style {
-    theme::tenshu::button::action(theme, status, kind, ActionShape::Compact)
+    theme::design::button::action(theme, status, kind, ActionShape::Compact)
 }
 
 /// Label ink for a sheet button; the theme's default text class would
@@ -343,7 +343,7 @@ fn sheet_button_style(
 fn action_ink(kind: ActionKind) -> impl Fn(&theme::Theme) -> iced::widget::text::Style {
     move |theme| iced::widget::text::Style {
         color: Some(match kind {
-            ActionKind::Primary => theme::tenshu::ON_ACCENT,
+            ActionKind::Primary => theme::design::ON_ACCENT,
             ActionKind::Quiet => theme.colors.shell.accent_ink,
             ActionKind::Destructive => theme.colors.shell.bad,
             ActionKind::Secondary => theme.colors.shell.ink,
@@ -393,31 +393,31 @@ fn sheet_link<'a, M: Clone + 'a>(
 
 /// Section heading (`.sec h3`), 20px semibold.
 fn sheet_title<'a>(label: impl IntoFragment<'a>) -> iced::widget::Text<'a, theme::Theme> {
-    tenshu_text::heading(label)
+    design_text::heading(label)
 }
 
 /// Group heading (`.grp h4`), 14px semibold.
 fn group_title<'a>(label: impl IntoFragment<'a>) -> iced::widget::Text<'a, theme::Theme> {
-    tenshu_text::body(label).font(coincube_ui::font::SEMIBOLD)
+    design_text::body(label).font(coincube_ui::font::SEMIBOLD)
 }
 
 /// Muted 13px line under a heading (`.lead`, `.s`, `.conseq`).
 fn lead<'a>(label: impl IntoFragment<'a>) -> iced::widget::Text<'a, theme::Theme> {
-    tenshu_text::body(label)
+    design_text::body(label)
         .size(13)
-        .style(theme::tenshu::text::muted)
+        .style(theme::design::text::muted)
 }
 
 /// 12px muted footnote (`.fnote`).
 fn footnote<'a>(label: impl IntoFragment<'a>) -> iced::widget::Text<'a, theme::Theme> {
-    tenshu_text::caption(label)
+    design_text::caption(label)
 }
 
 fn horizontal_rule<'a, M: 'a>() -> Element<'a, M> {
     container(iced::widget::Space::new())
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
-        .style(theme::tenshu::control::divider)
+        .style(theme::design::control::divider)
         .into()
 }
 
@@ -425,7 +425,7 @@ fn vertical_rule<'a, M: 'a>() -> Element<'a, M> {
     container(iced::widget::Space::new())
         .width(Length::Fixed(1.0))
         .height(Length::Fill)
-        .style(theme::tenshu::control::divider)
+        .style(theme::design::control::divider)
         .into()
 }
 
@@ -460,12 +460,12 @@ fn status_line<'a, M: 'a>(
     Row::new()
         .push(
             icon.size(16)
-                .style(move |t| theme::tenshu::text::tone(t, tone)),
+                .style(move |t| theme::design::text::tone(t, tone)),
         )
         .push(
-            tenshu_text::body(label)
+            design_text::body(label)
                 .size(13)
-                .style(move |t| theme::tenshu::text::tone(t, tone)),
+                .style(move |t| theme::design::text::tone(t, tone)),
         )
         .spacing(6)
         .align_y(Alignment::Center)
@@ -478,7 +478,7 @@ fn row_tag<'a, M: 'a>(label: impl IntoFragment<'a>, current: bool) -> Element<'a
         iced::widget::text(label)
             .size(12)
             .font(coincube_ui::font::MEDIUM)
-            .style(theme::tenshu::text::ink),
+            .style(theme::design::text::ink),
     )
     .padding([1, 6])
     .style(move |theme: &theme::Theme| {
@@ -683,7 +683,7 @@ fn sheet_account_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAc
                 .push(avatar)
                 .push(
                     Column::new()
-                        .push(tenshu_text::section(email).width(Length::Fill))
+                        .push(design_text::section(email).width(Length::Fill))
                         .push(lead(localized_copy("Signed in on this device")))
                         .width(Length::Fill),
                 )
@@ -694,7 +694,7 @@ fn sheet_account_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAc
         .push(iced::widget::Space::new().height(Length::Fixed(24.0)))
         .push(ruled_list([key_value_row(
             "Sign-in method",
-            tenshu_text::body(localized_copy("Email · one-time code")).into(),
+            design_text::body(localized_copy("Email · one-time code")).into(),
         )]));
     let column = match your_name::section(state) {
         Some(your_name) => column
@@ -718,7 +718,7 @@ fn sheet_account_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAc
                         "¿Señalar {email} en este dispositivo?"
                     )))
                     .push(iced::widget::Space::new().height(Length::Fixed(4.0)))
-                    .push(tenshu_text::body(consequence).size(13))
+                    .push(design_text::body(consequence).size(13))
                     .push(iced::widget::Space::new().height(Length::Fixed(12.0)))
                     .push(
                         Row::new()
@@ -757,8 +757,8 @@ fn signed_out_section_ux<'a>(section: ConnectSheetSection) -> Element<'a, Connec
         .push(sheet_title(section_label(section)))
         .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
         .push(
-            tenshu_text::body(localized_copy("Sign in to see this"))
-                .style(theme::tenshu::text::muted),
+            design_text::body(localized_copy("Sign in to see this"))
+                .style(theme::design::text::muted),
         )
         .push(iced::widget::Space::new().height(Length::Fixed(16.0)))
         .push(sheet_action(
@@ -941,18 +941,18 @@ fn connect_benefits<'a>(compact: bool) -> Element<'a, ConnectAccountMessage> {
     let mut list = Column::new().spacing(gap);
     for (icon, benefit, coming_soon) in connect_benefit_rows() {
         let mut copy = Row::new()
-            .push(tenshu_text::body(benefit).size(size))
+            .push(design_text::body(benefit).size(size))
             .spacing(8)
             .align_y(Alignment::Center);
         if coming_soon {
-            copy = copy.push(coincube_ui::component::tenshu::status_badge(
+            copy = copy.push(coincube_ui::component::design::status_badge(
                 "Coming soon",
                 Tone::Muted,
             ));
         }
         list = list.push(
             Row::new()
-                .push(icon.size(18).style(theme::tenshu::text::muted))
+                .push(icon.size(18).style(theme::design::text::muted))
                 .push(copy.width(Length::Fill).wrap())
                 .spacing(10)
                 .align_y(Alignment::Start),
@@ -1331,13 +1331,13 @@ pub fn recovery_services_ux<'a>(
                 container(content).width(Length::FillPortion(1))
             };
             let header = Row::new()
-                .push(cell(tenshu_text::caption("Cube").into()))
-                .push(cell(tenshu_text::caption(localized_copy("Network")).into()))
+                .push(cell(design_text::caption("Cube").into()))
+                .push(cell(design_text::caption(localized_copy("Network")).into()))
                 .push(cell(
-                    tenshu_text::caption(localized_copy("Recovery Kit")).into(),
+                    design_text::caption(localized_copy("Recovery Kit")).into(),
                 ))
                 .push(cell(
-                    tenshu_text::caption(localized_copy("Recovery alerts")).into(),
+                    design_text::caption(localized_copy("Recovery alerts")).into(),
                 ))
                 .spacing(12);
             col = col
@@ -1358,10 +1358,10 @@ pub fn recovery_services_ux<'a>(
                         container(
                             Row::new()
                                 .push(cell(
-                                    tenshu_text::label(crate::cube_display::name(&row.name)).into(),
+                                    design_text::label(crate::cube_display::name(&row.name)).into(),
                                 ))
                                 .push(cell(
-                                    tenshu_text::body(network_label(&row.target.network)).into(),
+                                    design_text::body(network_label(&row.target.network)).into(),
                                 ))
                                 .push(cell(status_line(kit_icon, kit, kit_tone)))
                                 .push(cell(alerts_status()))
@@ -1892,7 +1892,7 @@ fn duress_enrolled_kit_warning<'a>(
 fn divider_line<'a>() -> Element<'a, ConnectAccountMessage> {
     container(iced::widget::Space::new().height(Length::Fixed(1.0)))
         .width(Length::Fill)
-        .style(theme::tenshu::control::divider)
+        .style(theme::design::control::divider)
         .into()
 }
 
@@ -1905,13 +1905,13 @@ fn sheet_heading<'a>(
             iced::widget::text(localized_copy(title))
                 .size(24)
                 .font(coincube_ui::font::SEMIBOLD)
-                .style(theme::tenshu::text::ink),
+                .style(theme::design::text::ink),
         )
         .spacing(16)
         .align_y(Alignment::Center)
         .width(Length::Fill);
     if let Some(email) = identity {
-        heading = heading.push(tenshu_text::body(email).style(theme::tenshu::text::muted));
+        heading = heading.push(design_text::body(email).style(theme::design::text::muted));
     }
     heading = heading
         .push(iced::widget::Space::new().width(Length::Fill))
@@ -1920,8 +1920,8 @@ fn sheet_heading<'a>(
                 CLOSE_ID,
                 centred(
                     Row::new()
-                        .push(cross_icon().size(14).style(theme::tenshu::text::ink))
-                        .push(tenshu_text::label(localized_copy("Close")))
+                        .push(cross_icon().size(14).style(theme::design::text::ink))
+                        .push(design_text::label(localized_copy("Close")))
                         .spacing(6)
                         .align_y(Alignment::Center),
                 ),
@@ -2115,16 +2115,16 @@ fn sheet_navigation<'a>(
             ConnectSheetSection::Duress => shield_check_icon(),
             ConnectSheetSection::RecoveryServices => shield_check_icon(),
         };
-        let label = tenshu_text::body(section_label(section));
+        let label = design_text::body(section_label(section));
         navigation = navigation.push(
             FocusableAction::new(
                 id,
                 centred(
                     Row::new()
                         .push(icon.size(18).style(if selected {
-                            theme::tenshu::text::accent
+                            theme::design::text::accent
                         } else {
-                            theme::tenshu::text::muted
+                            theme::design::text::muted
                         }))
                         .push(if selected {
                             label.font(coincube_ui::font::SEMIBOLD)
@@ -2137,9 +2137,9 @@ fn sheet_navigation<'a>(
                 ConnectSheetMessage::FocusAction,
             )
             .width(Length::Fill)
-            .height(Length::Fixed(theme::tenshu::size::NAV_ITEM_HEIGHT))
+            .height(Length::Fixed(theme::design::size::NAV_ITEM_HEIGHT))
             .padding([0, 12])
-            .style(move |theme, status| theme::tenshu::control::nav_item(theme, status, selected))
+            .style(move |theme, status| theme::design::control::nav_item(theme, status, selected))
             .on_press(ConnectSheetMessage::SelectSection(section)),
         );
     }
@@ -2159,14 +2159,14 @@ fn append_verified_device<'a>(
     };
 
     let mut title = Row::new()
-        .push(tenshu_text::label(name))
+        .push(design_text::label(name))
         .spacing(8)
         .align_y(Alignment::Center);
     if d.is_current {
         title = title.push(row_tag("Current", true));
     }
     let mut row = Row::new()
-        .push(laptop_icon().size(20).style(theme::tenshu::text::muted))
+        .push(laptop_icon().size(20).style(theme::design::text::muted))
         .push(
             Column::new()
                 .push(title)
@@ -2204,7 +2204,7 @@ fn append_verified_device<'a>(
                     )))
                     .push(iced::widget::Space::new().height(Length::Fixed(4.0)))
                     .push(
-                        tenshu_text::body(localized_copy(
+                        design_text::body(localized_copy(
                             "This removes the device from your verified devices.",
                         ))
                         .size(13),
@@ -2264,7 +2264,7 @@ fn login_activity_row<'a>(
 
     Row::new()
         .push(container(status_line(icon, status, tone)).width(Length::Fixed(120.0)))
-        .push(tenshu_text::body(ip_and_ua).width(Length::Fill))
+        .push(design_text::body(ip_and_ua).width(Length::Fill))
         .push(lead(format_datetime(&a.created_at)))
         .spacing(16)
         .align_y(Alignment::Center)

@@ -1132,6 +1132,15 @@ mod pairing_code_tests {
         if !is_lower_hex(wfp, 8) {
             return Err("wfp must be 8 lowercase hex chars".into());
         }
+        validate_phone_certificate_and_expiry(cert, cert_fp, exp, now_unix)
+    }
+
+    fn validate_phone_certificate_and_expiry(
+        cert: &str,
+        cert_fp: &str,
+        exp: i64,
+        now_unix: u64,
+    ) -> Result<(), String> {
         let cert_bytes = URL_SAFE_NO_PAD
             .decode(cert.trim_end_matches('='))
             .map_err(|e| format!("cert is not valid base64url: {e}"))?;

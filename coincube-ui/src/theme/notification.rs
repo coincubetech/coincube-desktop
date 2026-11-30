@@ -56,7 +56,7 @@ impl From<log::Level> for ToastTone {
 impl ToastTone {
     /// Tone colour for the icon and, on toasts that need attention, the wash.
     pub fn color(self, theme: &Theme) -> iced::Color {
-        use super::tenshu::Tone;
+        use super::design::Tone;
         match self {
             // Info has no chip tone of its own; it borrows the focus blue.
             ToastTone::Info => theme.colors.shell.focus,
@@ -85,17 +85,17 @@ const TOAST_TILE_ALPHA: f32 = 0.13;
 pub fn toast_fill(theme: &Theme, tone: ToastTone) -> iced::Color {
     let panel = theme.colors.shell.panel;
     if tone.needs_attention() {
-        super::tenshu::mix(panel, tone.color(theme), ATTENTION_WASH)
+        super::design::mix(panel, tone.color(theme), ATTENTION_WASH)
     } else {
         panel
     }
 }
 
 /// Toast surface (`/* cc-toasts v1 */`, option D): the menu/popover panel
-/// (`tenshu::surface::panel`) with a 1px line border on every tone. A
+/// (`design::surface::panel`) with a 1px line border on every tone. A
 /// warning or error washes its fill in its tone instead of a tone edge.
 pub fn toast(theme: &Theme, tone: ToastTone) -> Style {
-    let mut style = super::tenshu::surface::panel(theme);
+    let mut style = super::design::surface::panel(theme);
     style.background = Some(Background::Color(toast_fill(theme, tone)));
     style.border.width = 1.0;
     style.border.color = theme.colors.shell.line;
@@ -106,12 +106,12 @@ pub fn toast(theme: &Theme, tone: ToastTone) -> Style {
 pub fn toast_icon_tile(theme: &Theme, tone: ToastTone) -> Style {
     Style {
         text_color: Some(tone.color(theme)),
-        background: Some(Background::Color(super::tenshu::faded(
+        background: Some(Background::Color(super::design::faded(
             tone.color(theme),
             TOAST_TILE_ALPHA,
         ))),
         border: Border {
-            radius: super::tenshu::radius::ROW.into(),
+            radius: super::design::radius::ROW.into(),
             ..Border::default()
         },
         ..Style::default()
@@ -144,12 +144,12 @@ pub fn notice(theme: &Theme, tone: ToastTone) -> Style {
 pub fn notice_icon_tile(theme: &Theme, tone: ToastTone) -> Style {
     Style {
         text_color: Some(tone.color(theme)),
-        background: Some(Background::Color(super::tenshu::faded(
+        background: Some(Background::Color(super::design::faded(
             tone.color(theme),
             NOTICE_TILE_ALPHA,
         ))),
         border: Border {
-            radius: super::tenshu::radius::CONTROL.into(),
+            radius: super::design::radius::CONTROL.into(),
             ..Border::default()
         },
         ..Style::default()
@@ -159,7 +159,7 @@ pub fn notice_icon_tile(theme: &Theme, tone: ToastTone) -> Style {
 #[cfg(test)]
 mod toast_tests {
     use super::{toast, toast_fill, ToastTone, ATTENTION_WASH};
-    use crate::theme::tenshu::contrast;
+    use crate::theme::design::contrast;
     use crate::theme::Theme;
     use iced::Background;
 
@@ -248,7 +248,7 @@ mod toast_tests {
                 let ratio = contrast(tone.color(&theme), panel);
                 assert!(ratio >= 3.0, "{tone:?} is {ratio:.2}:1 on the panel");
             }
-            // The dismiss cross is drawn in `shell.muted` (Tenshu icon action).
+            // The dismiss cross is drawn in `shell.muted` (design-system icon action).
             let cross = contrast(theme.colors.shell.muted, panel);
             assert!(cross >= 3.0, "dismiss cross is {cross:.2}:1 on the panel");
         }

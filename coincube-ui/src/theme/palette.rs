@@ -1,4 +1,4 @@
-use super::tenshu::ACCENT_HOVER;
+use super::design::ACCENT_HOVER;
 use crate::color;
 
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -11,7 +11,7 @@ pub enum ThemeMode {
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct Palette {
-    /// Approved Tenshu redesign tokens, shared by the shell and screen families.
+    /// Approved design-system tokens, shared by the shell and screen families.
     pub shell: ShellPalette,
     pub general: General,
     pub text: Text,
@@ -294,7 +294,7 @@ impl std::default::Default for Palette {
             },
             buttons: Buttons {
                 // Primary: ORANGE on idle, the app's one primary hover
-                // (`tenshu::ACCENT_HOVER`) on hover and press.
+                // (`design::ACCENT_HOVER`) on hover and press.
                 primary: Button {
                     active: ButtonPalette {
                         background: color::ORANGE,

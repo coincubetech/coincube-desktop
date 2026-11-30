@@ -7,9 +7,9 @@ use coincube_spark_protocol::PaymentSummary;
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
 use coincube_ui::{
-    component::tenshu::{self, page_head, FieldSize, PageWidth},
+    component::design::{self, page_head, FieldSize, PageWidth},
     font, theme,
-    theme::tenshu::type_size,
+    theme::design::type_size,
     widget::{action::Action, Column, ColumnExt, Element, Row},
 };
 #[allow(deprecated)]
@@ -764,13 +764,13 @@ struct Frame {
 }
 
 /// Activity's header, filters and rows share the page column every Cube page
-/// uses (`tenshu::page`), centred. A detail pane beside the list sits at the
+/// uses (`design::page`), centred. A detail pane beside the list sits at the
 /// pane's right edge. The column keeps its place while it clears the pane by a
 /// gutter, then slides left, then narrows once it reaches the left gutter, so
 /// it never jumps as the window is resized.
 fn column_frame(width: f32, detail_beside: bool) -> Frame {
     let gutter = super::page_gutter(width);
-    let (centred_left, centred_column) = tenshu::content_frame(width, PageWidth::Reading, gutter);
+    let (centred_left, centred_column) = design::content_frame(width, PageWidth::Reading, gutter);
     let (left, column) = if detail_beside {
         let space = width - DETAIL_SPAN;
         let column = centred_column.min((space - 2.0 * gutter).max(0.0));
@@ -1055,7 +1055,7 @@ fn wallet_filters() -> Vec<WalletFilter> {
 }
 
 fn filters_bar<'a>(activity: &'a Activity, frame: Frame) -> Element<'a, Message> {
-    let wallet = tenshu::select(
+    let wallet = design::select(
         "tenshu.activity.filter.wallet",
         coincube_ui::locale::copy("Wallet"),
         wallet_filters()
@@ -1066,7 +1066,7 @@ fn filters_bar<'a>(activity: &'a Activity, frame: Frame) -> Element<'a, Message>
     )
     .width(Length::Fixed(180.0))
     .on_select(|value| Message::Activity(ActivityMessage::Wallet(value)));
-    let direction = tenshu::select(
+    let direction = design::select(
         "tenshu.activity.filter.direction",
         coincube_ui::locale::copy("Direction"),
         [
@@ -1081,7 +1081,7 @@ fn filters_bar<'a>(activity: &'a Activity, frame: Frame) -> Element<'a, Message>
     )
     .width(Length::Fixed(140.0))
     .on_select(|value| Message::Activity(ActivityMessage::Direction(value)));
-    let status = tenshu::select(
+    let status = design::select(
         "tenshu.activity.filter.status",
         coincube_ui::locale::copy("Status"),
         [
@@ -1096,7 +1096,7 @@ fn filters_bar<'a>(activity: &'a Activity, frame: Frame) -> Element<'a, Message>
     )
     .width(Length::Fixed(140.0))
     .on_select(|value| Message::Activity(ActivityMessage::Status(value)));
-    let dates = tenshu::text_field(
+    let dates = design::text_field(
         "tenshu.activity.filter.dates",
         "Date range",
         &activity.filters.date_range,
@@ -1114,7 +1114,7 @@ fn filters_bar<'a>(activity: &'a Activity, frame: Frame) -> Element<'a, Message>
     .width(Length::Fixed(220.0))
     .on_input(|value| Message::Activity(ActivityMessage::DateRange(value)));
     let search = container(
-        tenshu::search_field(
+        design::search_field(
             "tenshu.activity.filter.search",
             "Search label or id",
             &activity.filters.search,
@@ -1733,7 +1733,7 @@ pub fn recent_activity<'a>(
     }
     rows = push_recent_rows(rows, &entries, scope, selected, masked, today);
     content
-        .push(tenshu::bleed(ROW_INSET, rows))
+        .push(design::bleed(ROW_INSET, rows))
         .width(Length::Fill)
         .into()
 }
@@ -1777,7 +1777,7 @@ pub fn detail_column<'a>(detail: Element<'a, Message>) -> Element<'a, Message> {
 }
 
 fn identifier_row<'a>(index: usize, name: &'static str, value: &str) -> Element<'a, Message> {
-    use coincube_ui::component::tenshu::copy_icon;
+    use coincube_ui::component::design::copy_icon;
     let copy = Action::new(
         Id::from(format!("tenshu.activity.detail.copy.{index}")),
         copy_icon::content(),
@@ -1929,7 +1929,7 @@ fn push_detail_label_editor<'a>(
         let saving = activity.label_saving_for(&entry.id);
         let mut field = column![
             words("Label", 13.5, font::SEMIBOLD, glyph::ink),
-            tenshu::text_field(DETAIL_LABEL_ID, "Label", value, Message::FocusAction)
+            design::text_field(DETAIL_LABEL_ID, "Label", value, Message::FocusAction)
                 .size(FieldSize::Compact)
                 .hide_label()
                 .placeholder("Add a note for this transaction")
@@ -2887,7 +2887,7 @@ mod tests {
             .clone();
         let shared = mount(
             "shared-page-head",
-            tenshu::page_head("Overview", Message::FocusAction)
+            design::page_head("Overview", Message::FocusAction)
                 .context(Space::new(), cube_line.0.clone())
                 .view(super::super::page_gutter),
             (1440, 900),
@@ -2947,7 +2947,7 @@ mod tests {
     fn activity_sits_on_the_same_column_as_every_page() {
         for pane in [816.0, 952.0, 1192.0, 2312.0] {
             let (left, column) =
-                tenshu::content_frame(pane, PageWidth::Reading, super::super::page_gutter(pane));
+                design::content_frame(pane, PageWidth::Reading, super::super::page_gutter(pane));
             assert_eq!(
                 column_frame(pane, false),
                 Frame {

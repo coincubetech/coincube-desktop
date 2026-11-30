@@ -305,7 +305,7 @@ impl std::fmt::Debug for XpubEnvelope {
 /// `keychain_shared_key` does.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn seal_to_cube_pubkey(
+pub(crate) fn seal_to_cube_pubkey(
     recipient_pub: &PublicKey,
     eph_sk: &SecretKey,
     nonce: &[u8; NONCE_LEN],

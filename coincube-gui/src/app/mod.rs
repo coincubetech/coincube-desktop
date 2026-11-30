@@ -6,6 +6,8 @@ mod daemon_cache;
 mod daemon_lifecycle;
 mod fiat_updates;
 mod node_sync;
+#[cfg(all(test, target_os = "macos"))]
+mod recovery_monitoring_live;
 mod recovery_settings;
 mod settings_refresh;
 
@@ -11714,7 +11716,7 @@ pub(crate) mod tests {
     /// the page under the dialog is dimmed. Drawn, in both themes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dialog_over_a_cube_page_leaves_the_test_network_tag_undimmed() {
-        use coincube_ui::theme::tenshu::separation::delta_e;
+        use coincube_ui::theme::design::separation::delta_e;
         let root = tempfile::tempdir().unwrap();
         let (mut app, _) = {
             let _guard = crate::app::session::test_guard();
@@ -22174,3 +22176,6 @@ mod cube_mark_tests;
 
 #[cfg(test)]
 mod local_fork_pipeline_tests;
+
+#[cfg(test)]
+mod recovery_monitoring_e2e;

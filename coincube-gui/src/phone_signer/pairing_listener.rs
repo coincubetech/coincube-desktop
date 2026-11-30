@@ -37,7 +37,7 @@ use crate::phone_signer::errors::PairingError;
 use crate::phone_signer::identity::DesktopIdentity;
 use crate::phone_signer::mdns;
 use crate::phone_signer::pairing::PairingOffer;
-use crate::phone_signer::pairing_store::PairedPhone;
+use crate::phone_signer::pairing_store::{PairedPhone, SignerBinding};
 use crate::phone_signer::protocol::{local_v1, LocalEnvelope};
 use crate::phone_signer::transport::PairedTransport;
 
@@ -371,76 +371,13 @@ async fn try_pair_once(
         ));
     }
 
-    // The v3 proof authenticates this TLS peer. It must report the one key
-    // selected in the scanned QR; only the phone's local record supplies ID.
-    let reported = complete.signer_binding.as_ref().ok_or_else(|| {
-        PairingError::InternalError(
-            "Pair again with an updated COINCUBE Mobile and select its exact vault key.".into(),
-        )
-    })?;
-    if reported.xpub != offer.signer_xpub
-        || reported.descriptor_sha256.len() != 32
-        || hex::encode(&reported.descriptor_sha256) != offer.descriptor_sha256
-        || reported
-            .key_id
-            .parse::<u64>()
-            .ok()
-            .filter(|id| *id > 0)
-            .is_none()
-    {
-        return Err(PairingError::InternalError(
-            "Exact pairing identity mismatch; pair again.".into(),
-        ));
-    }
-    // The chain of the phone's selected record (contract §4.5): required on
-    // a v3 offer (R2.5) and equal to the offer's (R2.4).
-    if reported.network.is_empty() {
-        return Err(PairingError::InternalError(
-            "Update COINCUBE Mobile and pair again.".into(),
-        ));
-    }
-    if reported.network != offer.network {
-        return Err(PairingError::InternalError(
-            "Exact pairing identity mismatch; pair again.".into(),
-        ));
-    }
-    let fingerprint: Fingerprint = reported
-        .fingerprint
-        .parse()
-        .map_err(|_| PairingError::InternalError("Invalid signer fingerprint".into()))?;
-    if !signer_fingerprints.contains(&fingerprint) {
-        return Err(PairingError::InternalError(
-            "Selected key is not in this vault; pair again.".into(),
-        ));
-    }
-    // Membership only proves the reported fingerprint names *some* key in
-    // this vault — not the one the QR selected. Without this, a phone could
-    // report the selected xpub alongside a different vault signer's
-    // fingerprint and pass every check above, and we'd persist a
-    // `SignerBinding` whose two halves identify different keys plus a
-    // `wallet_fingerprints` entry advertising the phone for a key it can't
-    // sign for. Bind them: the caller resolved this fingerprint from the
-    // local descriptor entry for `offer.signer_xpub` (checked equal to
-    // `reported.xpub` above), so requiring equality here ties the reported
-    // xpub and fingerprint to the same key.
-    if fingerprint != expected_signer_fp {
-        tracing::warn!(
-            target: "phone_signer::pairing",
-            reported = %fingerprint,
-            expected = %expected_signer_fp,
-            "phone reported a fingerprint that isn't the selected key's — refusing to pair",
-        );
-        return Err(PairingError::InternalError(
-            "Reported key fingerprint doesn't match the selected key; pair again.".into(),
-        ));
-    }
-    let signer_binding = Some(crate::phone_signer::pairing_store::SignerBinding {
-        key_id: reported.key_id.clone(),
-        xpub: reported.xpub.clone(),
-        fingerprint,
-        descriptor_sha256: reported.descriptor_sha256.clone(),
-        imported_scope: None,
-    });
+    let signer_binding = validate_reported_signer_binding(
+        offer,
+        &complete,
+        signer_fingerprints,
+        expected_signer_fp,
+    )?;
+    let fingerprint = signer_binding.fingerprint;
 
     let name = if complete.device_name.is_empty() {
         "Phone".to_string()
@@ -452,7 +389,7 @@ async fn try_pair_once(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let paired = PairedPhone {
-        signer_binding,
+        signer_binding: Some(signer_binding),
         cert_pin: phone_pin,
         name,
         paired_at_unix: now,
@@ -525,6 +462,84 @@ async fn try_pair_once(
     // Once staged, a failed handshake requires a fresh explicit offer.
     result.map_err(|error| {
         PairingError::InternalError(format!("Pairing incomplete: {}. Pair again.", error))
+    })
+}
+
+fn validate_reported_signer_binding(
+    offer: &PairingOffer,
+    complete: &local_v1::PairingComplete,
+    signer_fingerprints: &[Fingerprint],
+    expected_signer_fp: Fingerprint,
+) -> Result<SignerBinding, PairingError> {
+    // The v3 proof authenticates this TLS peer. It must report the one key
+    // selected in the scanned QR; only the phone's local record supplies ID.
+    let reported = complete.signer_binding.as_ref().ok_or_else(|| {
+        PairingError::InternalError(
+            "Pair again with an updated COINCUBE Mobile and select its exact vault key.".into(),
+        )
+    })?;
+    if reported.xpub != offer.signer_xpub
+        || reported.descriptor_sha256.len() != 32
+        || hex::encode(&reported.descriptor_sha256) != offer.descriptor_sha256
+        || reported
+            .key_id
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .is_none()
+    {
+        return Err(PairingError::InternalError(
+            "Exact pairing identity mismatch; pair again.".into(),
+        ));
+    }
+    // The chain of the phone's selected record (contract §4.5): required on
+    // a v3 offer (R2.5) and equal to the offer's (R2.4).
+    if reported.network.is_empty() {
+        return Err(PairingError::InternalError(
+            "Update COINCUBE Mobile and pair again.".into(),
+        ));
+    }
+    if reported.network != offer.network {
+        return Err(PairingError::InternalError(
+            "Exact pairing identity mismatch; pair again.".into(),
+        ));
+    }
+    let fingerprint: Fingerprint = reported
+        .fingerprint
+        .parse()
+        .map_err(|_| PairingError::InternalError("Invalid signer fingerprint".into()))?;
+    if !signer_fingerprints.contains(&fingerprint) {
+        return Err(PairingError::InternalError(
+            "Selected key is not in this vault; pair again.".into(),
+        ));
+    }
+    // Membership only proves the reported fingerprint names *some* key in
+    // this vault — not the one the QR selected. Without this, a phone could
+    // report the selected xpub alongside a different vault signer's
+    // fingerprint and pass every check above, and we'd persist a
+    // `SignerBinding` whose two halves identify different keys plus a
+    // `wallet_fingerprints` entry advertising the phone for a key it can't
+    // sign for. Bind them: the caller resolved this fingerprint from the
+    // local descriptor entry for `offer.signer_xpub` (checked equal to
+    // `reported.xpub` above), so requiring equality here ties the reported
+    // xpub and fingerprint to the same key.
+    if fingerprint != expected_signer_fp {
+        tracing::warn!(
+            target: "phone_signer::pairing",
+            reported = %fingerprint,
+            expected = %expected_signer_fp,
+            "phone reported a fingerprint that isn't the selected key's — refusing to pair",
+        );
+        return Err(PairingError::InternalError(
+            "Reported key fingerprint doesn't match the selected key; pair again.".into(),
+        ));
+    }
+    Ok(SignerBinding {
+        key_id: reported.key_id.clone(),
+        xpub: reported.xpub.clone(),
+        fingerprint,
+        descriptor_sha256: reported.descriptor_sha256.clone(),
+        imported_scope: None,
     })
 }
 

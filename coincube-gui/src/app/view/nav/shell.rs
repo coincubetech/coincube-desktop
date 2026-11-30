@@ -18,7 +18,7 @@ use crate::{
 };
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
-    component::{cube_mark, tenshu::top_bar as bar},
+    component::{cube_mark, design::top_bar as bar},
     font,
     icon::shop_icon,
     theme,
@@ -796,7 +796,7 @@ fn switcher_name<'a>(cube_name: &str) -> Element<'a, Message> {
 
 /// The Cube menu's surface: the floating panel, shadowed and unoutlined.
 const SWITCHER_MENU_STYLE: fn(&theme::Theme) -> iced::widget::container::Style =
-    theme::tenshu::surface::panel;
+    theme::design::surface::panel;
 
 fn switcher_menu<'a>(ctx: &NavContext<'a>, state: ShellState) -> Element<'a, Message> {
     let mut items: Column<Message> =
@@ -1241,7 +1241,7 @@ pub(crate) fn test_draw(
 #[cfg(test)]
 mod menu_style_tests {
     use super::*;
-    use coincube_ui::theme::tenshu::contrast;
+    use coincube_ui::theme::design::contrast;
 
     /// `.menu{border:0}`: the Cube menu keeps its shadow and drops its outline.
     #[test]
@@ -1266,8 +1266,8 @@ mod menu_style_tests {
         };
         assert_ne!(fill, shell.rail);
         assert!(
-            coincube_ui::theme::tenshu::luminance(fill)
-                > coincube_ui::theme::tenshu::luminance(shell.rail),
+            coincube_ui::theme::design::luminance(fill)
+                > coincube_ui::theme::design::luminance(shell.rail),
             "the menu is lighter than the rail"
         );
         assert!(contrast(shell.ink, fill) >= 7.0);
@@ -1434,7 +1434,7 @@ mod backup_strip_style_tests {
             for (x, y) in [(14u32, 3u32), (14, 30), (120, 2), (200, 3), (200, 31)] {
                 let drawn = pixels.at(x, y);
                 assert!(
-                    coincube_ui::theme::tenshu::separation::delta_e(drawn, rail) < 1.0,
+                    coincube_ui::theme::design::separation::delta_e(drawn, rail) < 1.0,
                     "{}: ({}, {}) is {:?}, not the rail {:?}",
                     name,
                     x,
@@ -1447,7 +1447,7 @@ mod backup_strip_style_tests {
             // the 8 + 17 + 8 row.
             let dot = pixels.at(24, 16);
             assert!(
-                coincube_ui::theme::tenshu::separation::delta_e(dot, theme.colors.shell.warn) < 3.0,
+                coincube_ui::theme::design::separation::delta_e(dot, theme.colors.shell.warn) < 3.0,
                 "{}: the dot is {:?}, not the warn {:?}",
                 name,
                 dot,

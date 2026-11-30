@@ -69,12 +69,22 @@ pub struct Keychain;
 #[cfg(target_os = "macos")]
 impl Backend for Keychain {
     fn load(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        coincube_gui::services::unlock::device_secret::integration::load(account)
-            .map_err(|_| "keychain_unavailable")
+        coincube_gui::services::unlock::device_secret::integration::load(account).map_err(
+            |_error| {
+                #[cfg(test)]
+                eprintln!("signed integration Keychain read refused: {_error}");
+                "keychain_unavailable"
+            },
+        )
     }
     fn add(&self, account: &str, bytes: &[u8]) -> Result<bool> {
-        coincube_gui::services::unlock::device_secret::integration::add(account, bytes)
-            .map_err(|_| "keychain_unavailable")
+        coincube_gui::services::unlock::device_secret::integration::add(account, bytes).map_err(
+            |_error| {
+                #[cfg(test)]
+                eprintln!("signed integration Keychain add refused: {_error}");
+                "keychain_unavailable"
+            },
+        )
     }
     fn update(&self, account: &str, bytes: &[u8]) -> Result<()> {
         coincube_gui::services::unlock::device_secret::integration::update(account, bytes)

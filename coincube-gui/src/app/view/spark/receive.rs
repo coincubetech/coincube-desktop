@@ -1,6 +1,6 @@
 //! View renderer for [`crate::app::state::spark::receive::SparkReceive`].
 
-use coincube_ui::component::tenshu::{ActionButton, ActionKind};
+use coincube_ui::component::design::{ActionButton, ActionKind};
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::locale::Text as CopyText;
 use coincube_ui::localized_format;
@@ -1171,7 +1171,6 @@ fn receiver_route_tile<'a>(
     receiver_open: bool,
     receive_usd: bool,
 ) -> Element<'a, Message> {
-    use super::PAGE_TILE_RADIUS;
     use crate::app::view::shared::picker::anchored_dropdown_min as anchored_dropdown;
     use crate::app::view::spark::send::{page_tile_button_style, page_tile_fixed_style};
     // The button draws the tile when it is a choice, as on Send, so hover and
@@ -1201,7 +1200,7 @@ fn receiver_route_tile<'a>(
             )
             .padding(0)
             .width(Length::Fill)
-            .focus_radius(PAGE_TILE_RADIUS)
+            .focus_radius(coincube_ui::theme::design::radius::DROPDOWN)
             .style(move |theme, status| page_tile_button_style(theme, status, receiver_open))
             .on_press(Message::SparkReceive(
                 SparkReceiveMessage::OpenReceiverPicker,
@@ -1221,7 +1220,6 @@ fn sender_route_tile<'a>(
     sender_open: bool,
     network: Network,
 ) -> Element<'a, Message> {
-    use super::PAGE_TILE_RADIUS;
     use crate::app::view::shared::picker::anchored_dropdown_min as anchored_dropdown;
     use crate::app::view::spark::send::page_tile_button_style;
     // THEY SEND reflects the current pick: a Bitcoin rail, or a cross-network
@@ -1260,7 +1258,7 @@ fn sender_route_tile<'a>(
         )
         .padding(0)
         .width(Length::Fill)
-        .focus_radius(PAGE_TILE_RADIUS)
+        .focus_radius(coincube_ui::theme::design::radius::DROPDOWN)
         .style(move |theme, status| page_tile_button_style(theme, status, sender_open))
         .on_press(Message::SparkReceive(SparkReceiveMessage::OpenSenderPicker)),
         sender_open.then(|| sender_picker_menu(method, cross, network)),
@@ -1404,7 +1402,7 @@ fn generated_receive_body<'a>(
 #[cfg(test)]
 mod notice_style_tests {
     use super::*;
-    use coincube_ui::theme::tenshu::separation::{delta_e, JUST_NOTICEABLE_DELTA_E};
+    use coincube_ui::theme::design::separation::{delta_e, JUST_NOTICEABLE_DELTA_E};
 
     /// Receive has no card around its form, so its own boxes (the generated
     /// request, an error, the SideShift refund and disclosure boxes, the
@@ -1471,7 +1469,7 @@ mod notice_style_tests {
                 .padding(20)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(theme::tenshu::surface::page)
+                .style(theme::design::surface::page)
                 .into(),
                 (600, 160),
                 &theme,
@@ -1672,7 +1670,7 @@ mod tests {
     /// Runs of rows, down the column at `x`, that are the panel fill: each
     /// run is a box that stands apart from the page.
     fn panel_runs(pixels: &capture::Pixels, x: u32, height: u32, panel: iced::Color) -> usize {
-        use coincube_ui::theme::tenshu::separation::delta_e;
+        use coincube_ui::theme::design::separation::delta_e;
         let mut runs = 0;
         let mut length = 0;
         for y in 0..height {
@@ -1750,7 +1748,7 @@ mod tests {
                 .padding(20)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(theme::tenshu::surface::page)
+                .style(theme::design::surface::page)
                 .into(),
             (1100, 900),
             theme,
@@ -1950,7 +1948,7 @@ mod tests {
             chip.center_y().round() as u32,
         );
         assert!(
-            coincube_ui::theme::tenshu::separation::delta_e(
+            coincube_ui::theme::design::separation::delta_e(
                 inside,
                 theme::Theme::dark().colors.shell.ink
             ) < 3.0,
@@ -2076,12 +2074,12 @@ mod tests {
     #[test]
     fn selected_rows_are_neutral_with_an_ink_tick_never_orange() {
         use crate::app::state::spark::send::SparkSendTarget;
-        use crate::app::view::shared::picker::selected_row_fill;
         use crate::app::view::spark::send::{
             pay_from_picker_menu, send_target_picker_menu, PAY_FROM_BITCOIN_ID,
         };
         use coincube_spark_protocol::WalletAsset;
-        use coincube_ui::theme::tenshu::separation::delta_e;
+        use coincube_ui::theme::design::selected_row_fill;
+        use coincube_ui::theme::design::separation::delta_e;
         for (name, theme) in [
             ("dark", theme::Theme::dark()),
             ("light", theme::Theme::light()),
@@ -2132,7 +2130,7 @@ mod tests {
                 // The fill, in the row's left padding: ink at 7% over the menu.
                 let fill = pixels.at((row.x + 4.0).round() as u32, y);
                 let neutral =
-                    coincube_ui::theme::tenshu::over(shell.panel, selected_row_fill(&theme));
+                    coincube_ui::theme::design::over(shell.panel, selected_row_fill(&theme));
                 assert!(
                     delta_e(fill, neutral) < 2.0,
                     "{} {}: the selected fill is not neutral: {:?}",
@@ -2518,7 +2516,7 @@ mod tests {
     /// page background.
     #[test]
     fn receive_route_tiles_are_fills_on_the_page_outlined_only_while_open() {
-        use coincube_ui::theme::tenshu::separation::{delta_e, JUST_NOTICEABLE_DELTA_E};
+        use coincube_ui::theme::design::separation::{delta_e, JUST_NOTICEABLE_DELTA_E};
         let render = |theme: &theme::Theme, open, pointer: Option<&'static str>| {
             // Inset from the frame so the scan has page pixels outside each tile.
             let cards = |open| {
@@ -2532,7 +2530,7 @@ mod tests {
                 .padding(20)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(theme::tenshu::surface::page)
+                .style(theme::design::surface::page)
             };
             let probe = capture::render_pixels(cards(None).into(), (900, 200), theme, None);
             let pointer =
