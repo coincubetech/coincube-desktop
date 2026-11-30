@@ -770,9 +770,16 @@ def test_split_confirmation_view_blocks_without_claiming_reorg(runner, monkeypat
     assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_FUNDING_VIEW"
 
 
-def test_discovery_straddling_maturity_is_unresolved_not_accepted(runner, monkeypatch):
+@pytest.mark.parametrize("before,after", [
+    ([200143, 200143], [200144, 200144]),
+    ([200143, 200143], [200143, 200144]),
+    ([200143, 200144], [200144, 200144]),
+    ([200143, 200144], [200143, 200144]),
+    ([200144, 200144], [200143, 200144]),
+])
+def test_discovery_straddling_maturity_is_unresolved_not_accepted(runner, monkeypatch, before, after):
     observation(runner, monkeypatch, tips=[], state="available", recoverable=True)
-    tips = iter(([200143, 200143], [200144, 200144]))
+    tips = iter((before, after))
     runner.tips = lambda: next(tips)
     with pytest.raises(Blocked) as error: runner.observe()
     assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_TIMING_UNCERTAIN"

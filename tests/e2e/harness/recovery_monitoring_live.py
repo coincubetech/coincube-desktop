@@ -686,7 +686,8 @@ class LiveMonitoring:
             before = tips
             if opened:
                 tips = self.tips()
-                if (min(before) >= maturity) != (min(tips) >= maturity):
+                surrounding = before + tips
+                if min(surrounding) < maturity <= max(surrounding):
                     raise Blocked("RECOVERY_LIVE_TIMING_UNCERTAIN", "Discovery tip reads straddle maturity; repeat read-only observation without accepting release timing.")
             require(not (opened and max(tips) < maturity), "EARLY_RELEASE", "Recovery became available while both real Testnet4 tips were below maturity.")
             self.save("latest_observation", {"tips": tips, "tips_before_discovery": before, "wrong_chain_tips": wrong, "state": item["state"], "at": time.time()})
