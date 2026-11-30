@@ -53,6 +53,7 @@ fn secondary_action<'a>(
     button::secondary_action(id, None, label, Message::FocusAction)
 }
 
+use crate::chain::ChainIdExt;
 use crate::{
     app::{
         cache::Cache,
@@ -275,11 +276,14 @@ pub fn proposal_sections<'a>(
     // is terminal, its detail is passive and follows the global privacy eye.
     let mask_amounts = mode == BodyMode::Detail
         && mask_passive_psbt_detail(cache.balance_amounts_masked(), &tx.status);
+    // "BTCB2" in place of "BTC" on a Bitcoin Blake2b Cube; "SATS" either way.
+    let unit_text = bitcoin_unit.label_for(cache.chain().ticker());
     let identity_summary = if mode == BodyMode::Detail {
         recipient_identity_summary(
             tx,
             network,
             bitcoin_unit,
+            unit_text,
             broadcast_ready,
             recipient_identities,
             cache.theme_mode,
@@ -312,6 +316,7 @@ pub fn proposal_sections<'a>(
             network,
             labels_editing,
             bitcoin_unit,
+            unit_text,
             mask_amounts,
             output_identities,
             cache.theme_mode,
@@ -346,10 +351,11 @@ pub fn proposal_sections<'a>(
     Column::new()
         .spacing(20)
         .push(detail_head(
-            cache,
             tx,
             labels_editing,
+            cache.chain(),
             bitcoin_unit,
+            unit_text,
             mask_amounts,
             signatures_complete,
             actions,
@@ -467,11 +473,13 @@ fn back_link<'a>(id: Id, label: &'static str) -> Element<'a, Message> {
 
 /// Title (the editable label) and status line, then the amount, where it
 /// goes and the fee; the proposal's one action sits to the right.
+#[allow(clippy::too_many_arguments)]
 fn detail_head<'a>(
-    cache: &'a Cache,
     tx: &'a SpendTx,
     labels_editing: &'a HashMap<String, form::Value<String>>,
+    chain: crate::chain::ChainId,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
     signatures_complete: bool,
     actions: Option<Element<'a, Message>>,
@@ -507,9 +515,7 @@ fn detail_head<'a>(
         .push(dot())
         .push(tt::body(format!("PSBT {short_txid}")).style(tone_text::muted))
         .push(dot())
-        .push(
-            tt::body(crate::chain::canonical_network_name(cache.chain())).style(tone_text::muted),
-        );
+        .push(tt::body(crate::chain::canonical_network_name(chain)).style(tone_text::muted));
     if !tx.sigs.recovery_paths().is_empty() {
         status_line = status_line
             .push(dot())
@@ -520,7 +526,13 @@ fn detail_head<'a>(
         tt::title("••••").size(type_size::AMOUNT_HERO).into()
     } else {
         // Design-system sizes are whole pixels; the legacy amount row takes a `u32`.
-        amount_with_size_and_unit(&moved, type_size::AMOUNT_HERO as u32, bitcoin_unit).into()
+        amount_with_size_and_unit_labelled(
+            &moved,
+            type_size::AMOUNT_HERO as u32,
+            bitcoin_unit,
+            unit_text,
+        )
+        .into()
     };
     let fee: Option<Element<'a, Message>> = tx.fee_amount.map(|fee| {
         Row::new()
@@ -531,7 +543,7 @@ fn detail_head<'a>(
                 let fee: Element<'a, Message> = if mask_amounts {
                     tt::body("••••").into()
                 } else {
-                    amount_with_size_and_unit(&fee, 14, bitcoin_unit).into()
+                    amount_with_size_and_unit_labelled(&fee, 14, bitcoin_unit, unit_text).into()
                 };
                 fee
             })
@@ -728,6 +740,7 @@ fn ledger_view<'a>(
     network: Network,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
     identities: &'a [(usize, crate::services::branta::LookupResult)],
     theme_mode: coincube_ui::theme::palette::ThemeMode,
@@ -735,7 +748,7 @@ fn ledger_view<'a>(
     let unsigned = &tx.psbt.unsigned_tx;
     let txid = unsigned.compute_txid();
     let labels = &tx.labels;
-    let value = move |amount| ledger_amount(amount, bitcoin_unit, mask_amounts);
+    let value = move |amount| ledger_amount(amount, bitcoin_unit, unit_text, mask_amounts);
 
     let mut column = Column::new().width(Length::Fill).push(hairline());
 
@@ -833,12 +846,13 @@ fn ledger_view<'a>(
 fn ledger_amount<'a>(
     amount: coincube_core::miniscript::bitcoin::Amount,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
 ) -> Element<'a, Message> {
     if mask_amounts {
         coincube_ui::component::design::text::label("••••").into()
     } else {
-        amount_with_size_and_unit(&amount, 14, bitcoin_unit).into()
+        amount_with_size_and_unit_labelled(&amount, 14, bitcoin_unit, unit_text).into()
     }
 }
 
@@ -1418,10 +1432,12 @@ fn mask_passive_psbt_detail(balance_amounts_masked: bool, status: &SpendStatus) 
 /// The detail screen shows a current Branta association for a single external
 /// recipient beside the signing controls. Readiness comes from the spend state;
 /// Branta only identifies the recipient and never asserts that a PSBT is safe.
+#[allow(clippy::too_many_arguments)]
 fn recipient_identity_summary<'a>(
     tx: &'a SpendTx,
     network: Network,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     broadcast_ready: bool,
     identities: &'a [(usize, crate::services::branta::LookupResult)],
     theme_mode: coincube_ui::theme::palette::ThemeMode,
@@ -1493,9 +1509,14 @@ fn recipient_identity_summary<'a>(
                         let amount: Element<'a, Message> = if mask_amounts {
                             p2_regular("••••").into()
                         } else {
-                            amount_with_unit(&output.value, bitcoin_unit)
-                                .width(Length::Shrink)
-                                .into()
+                            amount_with_size_and_unit_labelled(
+                                &output.value,
+                                P1_SIZE,
+                                bitcoin_unit,
+                                unit_text,
+                            )
+                            .width(Length::Shrink)
+                            .into()
                         };
                         amount
                     }),
@@ -1685,6 +1706,7 @@ pub fn broadcast_recipient_identities<'a>(
     outputs: &'a [TxOut],
     network: Network,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     theme_mode: coincube_ui::theme::palette::ThemeMode,
 ) -> Element<'a, Message> {
     let content = identities
@@ -1699,9 +1721,9 @@ pub fn broadcast_recipient_identities<'a>(
             let Ok(address) = Address::from_script(&output.script_pubkey, network) else {
                 return column;
             };
-            let column = column
-                .push(text(address.to_string()).size(12))
-                .push(amount_with_unit(&output.value, bitcoin_unit));
+            let column = column.push(text(address.to_string()).size(12)).push(
+                amount_with_size_and_unit_labelled(&output.value, P1_SIZE, bitcoin_unit, unit_text),
+            );
             matches
                 .iter()
                 .enumerate()
@@ -1879,7 +1901,15 @@ pub fn inputs_view<'a>(
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
 ) -> Element<'a, Message> {
-    history_inputs_view(coins, tx, labels, labels_editing, bitcoin_unit, false)
+    history_inputs_view(
+        coins,
+        tx,
+        labels,
+        labels_editing,
+        bitcoin_unit,
+        bitcoin_unit.label(),
+        false,
+    )
 }
 
 /// History detail can hide passive coin values without changing the PSBT
@@ -1890,6 +1920,7 @@ pub fn history_inputs_view<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
 ) -> Element<'a, Message> {
     Container::new(
@@ -1913,6 +1944,7 @@ pub fn history_inputs_view<'a>(
                         labels,
                         labels_editing,
                         bitcoin_unit,
+                        unit_text,
                         mask_amounts,
                     ))
                 },
@@ -1944,6 +1976,7 @@ pub fn outputs_view<'a>(
         labels,
         labels_editing,
         bitcoin_unit,
+        bitcoin_unit.label(),
         is_single_payment,
         is_external,
         false,
@@ -1958,6 +1991,7 @@ pub fn history_outputs_view<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     is_single_payment: bool,
     is_external: bool,
     mask_amounts: bool,
@@ -1969,6 +2003,7 @@ pub fn history_outputs_view<'a>(
         labels,
         labels_editing,
         bitcoin_unit,
+        unit_text,
         is_single_payment,
         is_external,
         &[],
@@ -1997,6 +2032,7 @@ pub fn outputs_view_with_identities<'a>(
         labels,
         labels_editing,
         bitcoin_unit,
+        bitcoin_unit.label(),
         is_single_payment,
         is_external,
         identities,
@@ -2013,6 +2049,7 @@ fn outputs_view_with_identities_masked<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     is_single_payment: bool,
     is_external: bool,
     identities: &'a [(usize, crate::services::branta::LookupResult)],
@@ -2066,6 +2103,7 @@ fn outputs_view_with_identities_masked<'a>(
                                             labels,
                                             labels_editing,
                                             bitcoin_unit,
+                                            unit_text,
                                             is_single_payment,
                                             is_editable,
                                             mask_amounts,
@@ -2136,7 +2174,7 @@ fn outputs_view_with_identities_masked<'a>(
                                 Column::new().padding(20),
                                 |col: Column<'a, Message>, (_, output)| {
                                     col.spacing(10)
-                                        .push(change_view(output, network, bitcoin_unit, mask_amounts))
+                                        .push(change_view(output, network, bitcoin_unit, unit_text, mask_amounts))
                                 },
                             )
                             .into()
@@ -2156,6 +2194,7 @@ fn input_view<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
 ) -> Element<'a, Message> {
     let outpoint = outpoint.to_string();
@@ -2182,7 +2221,13 @@ fn input_view<'a>(
                         if let Some(redaction) = history_amount_redaction(mask_amounts) {
                             text(redaction).into()
                         } else {
-                            amount_with_unit(&c.amount, bitcoin_unit).into()
+                            coincube_ui::component::amount::amount_with_size_and_unit_labelled(
+                                &c.amount,
+                                coincube_ui::component::text::P1_SIZE,
+                                bitcoin_unit,
+                                unit_text,
+                            )
+                            .into()
                         };
                     value
                 })),
@@ -2257,6 +2302,7 @@ fn payment_view<'a>(
     labels: &'a HashMap<String, String>,
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     is_single_payment: bool,
     is_editable: bool,
     mask_amounts: bool,
@@ -2293,7 +2339,13 @@ fn payment_view<'a>(
         if let Some(redaction) = history_amount_redaction(mask_amounts) {
             text(redaction).into()
         } else {
-            amount_with_unit(&output.value, bitcoin_unit).into()
+            coincube_ui::component::amount::amount_with_size_and_unit_labelled(
+                &output.value,
+                coincube_ui::component::text::P1_SIZE,
+                bitcoin_unit,
+                unit_text,
+            )
+            .into()
         };
     Column::new()
         .width(Length::Fill)
@@ -2350,21 +2402,23 @@ fn payment_view<'a>(
         .into()
 }
 
-fn change_view(
-    output: &TxOut,
+fn change_view<'a>(
+    output: &'a TxOut,
     network: Network,
     bitcoin_unit: BitcoinDisplayUnit,
+    unit_text: &'static str,
     mask_amounts: bool,
-) -> Element<Message> {
+) -> Element<'a, Message> {
     let addr = Address::from_script(&output.script_pubkey, network)
         .unwrap()
         .to_string();
-    let amount_value: Element<'_, Message> =
-        if let Some(redaction) = history_amount_redaction(mask_amounts) {
-            text(redaction).into()
-        } else {
-            amount_with_unit(&output.value, bitcoin_unit).into()
-        };
+    let amount_value: Element<'_, Message> = if let Some(redaction) =
+        history_amount_redaction(mask_amounts)
+    {
+        text(redaction).into()
+    } else {
+        amount_with_size_and_unit_labelled(&output.value, P1_SIZE, bitcoin_unit, unit_text).into()
+    };
     Column::new()
         .width(Length::Fill)
         .spacing(5)
@@ -3718,6 +3772,7 @@ mod tests {
                 &tx,
                 Network::Signet,
                 BitcoinDisplayUnit::Sats,
+                "SATS",
                 true,
                 &identities,
                 mode,
@@ -3740,6 +3795,7 @@ mod tests {
                     &tx,
                     Network::Signet,
                     BitcoinDisplayUnit::Sats,
+                    "SATS",
                     true,
                     &identities,
                     mode,
@@ -3757,6 +3813,7 @@ mod tests {
             &tx,
             Network::Signet,
             BitcoinDisplayUnit::Sats,
+            "SATS",
             false,
             &identities,
             coincube_ui::theme::palette::ThemeMode::Dark,
@@ -3768,12 +3825,95 @@ mod tests {
             &tx,
             Network::Signet,
             BitcoinDisplayUnit::Sats,
+            "SATS",
             true,
             &identities,
             coincube_ui::theme::palette::ThemeMode::Dark,
             false,
         )
         .is_none());
+    }
+
+    /// On a Bitcoin Blake2b Cube the PSBT review and signing body (the
+    /// headline amount, the fee and every ledger row) names the coin BTCB2;
+    /// on Bitcoin it reads BTC as before. SATS is shared.
+    #[test]
+    fn proposal_amounts_name_the_chains_coin() {
+        use crate::chain::ChainId;
+        let fixture = crate::app::state::vault::test_support::unified::fixture();
+        let policy = fixture.descriptor.policy();
+        let mut input_coin = coin(1, 50_000, false);
+        input_coin.outpoint = fixture.psbt.unsigned_tx.input[0].previous_output;
+        let tx = SpendTx::new(
+            None,
+            fixture.psbt.clone(),
+            vec![input_coin],
+            &fixture.descriptor,
+            &coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::verification_only(),
+            Network::Signet,
+        );
+        let aliases = HashMap::new();
+        let labels_editing = HashMap::new();
+        for (chain, ticker, other) in [
+            (ChainId::Bitcoin, "BTC", "BTCB2"),
+            (ChainId::BitcoinBlake2b, "BTCB2", "BTC"),
+        ] {
+            let cache = Cache {
+                fiat_chain: chain,
+                ..Default::default()
+            };
+            for (unit, shown) in [
+                (BitcoinDisplayUnit::BTC, ticker),
+                (BitcoinDisplayUnit::Sats, "SATS"),
+            ] {
+                for mode in [
+                    BodyMode::Detail,
+                    BodyMode::Review {
+                        allow_signing: true,
+                    },
+                ] {
+                    let body = proposal_sections(
+                        95,
+                        &cache,
+                        &tx,
+                        true,
+                        &policy,
+                        &aliases,
+                        &labels_editing,
+                        Network::Signet,
+                        false,
+                        unit,
+                        None,
+                        false,
+                        &[],
+                        mode,
+                    );
+                    let mounted = capture::inspect_wide_content(
+                        "psbt-chain-coin",
+                        body.into(),
+                        (1440, 1300),
+                        "dark",
+                        theme::Theme::dark(),
+                        1120,
+                    );
+                    let count =
+                        |w: &str| mounted.text.iter().filter(|(value, _)| value == w).count();
+                    // The headline, the fee beside it, the coin spent, each
+                    // output and the ledger's fee row: one unit run each.
+                    let amounts = 4 + tx.psbt.unsigned_tx.output.len();
+                    assert_eq!(
+                        count(shown),
+                        amounts,
+                        "{chain:?} {unit:?}: {:?}",
+                        mounted.text
+                    );
+                    assert_eq!(count(other), 0, "{chain:?} {unit:?}");
+                    if unit == BitcoinDisplayUnit::Sats {
+                        assert_eq!(count("BTC") + count("BTCB2"), 0, "{chain:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -4263,6 +4403,7 @@ mod tests {
             &labels,
             &labels_editing,
             BitcoinDisplayUnit::Sats,
+            BitcoinDisplayUnit::Sats.label(),
             true,
         );
         let _ = history_outputs_view(
@@ -4272,6 +4413,7 @@ mod tests {
             &labels,
             &labels_editing,
             BitcoinDisplayUnit::Sats,
+            BitcoinDisplayUnit::Sats.label(),
             true,
             false,
             true,

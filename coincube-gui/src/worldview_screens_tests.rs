@@ -473,13 +473,18 @@ fn every_cube_loader_turns_the_cube_above_the_quote_and_status() {
                             let shown = capture::inspect_rendered_filled(
                                 &at, view, size, appearance, theme,
                             );
-                            shown.assert_cube_loader(
-                                &at,
-                                crate::loader::CUBE_LOADER_SIZE,
-                                &quote.text,
-                                attribution,
-                                status,
-                            );
+                            // Full size, except the error under the opening rail:
+                            // its banner and the rail leave the frame under 640 px
+                            // on the 768 px window, so the Cube is compact there.
+                            let side = if screen == "launcher-opening"
+                                && matches!(step, crate::loader::Step::Error(_))
+                                && size.1 == 768
+                            {
+                                crate::loader::CUBE_LOADER_COMPACT_SIZE
+                            } else {
+                                crate::loader::CUBE_LOADER_SIZE
+                            };
+                            shown.assert_cube_loader(&at, side, &quote.text, attribution, status);
                             assert_eq!(
                                 shown.drawn_images(),
                                 capture::DrawnImages {
@@ -521,4 +526,88 @@ fn the_drawn_image_counter_sees_raster_and_svg() {
     .drawn_images();
     assert_eq!(drawn.raster, 1);
     assert_eq!(drawn.vector, 1);
+}
+
+/// The startup error keeps its actions whole at the shortest stage a loader
+/// gets: the 768-point minimum window at 150% zoom is 512 px tall (review of
+/// coincube-desktop#72). On the full-page loader the Cube steps down to its
+/// compact size and Back and Retry sit inside the window. Under the
+/// Launcher's opening rail even the compact group is taller than the stage,
+/// so it scrolls: the buttons keep their height instead of being squeezed.
+#[test]
+fn startup_error_keeps_its_actions_on_a_short_zoomed_window() {
+    let short = fixture_quote("loading");
+    let mut long = fixture_quote("loading");
+    long.text = "A much longer source quote that wraps onto a second line and a third \
+                 on the startup error screen, as the longest loading quotes do."
+        .into();
+    let error = crate::loader::Step::Error(Box::new(crate::loader::Error::Unexpected(
+        "Fixture startup error".into(),
+    )));
+    for language in [Language::English, Language::Spanish] {
+        for quote in [&short, &long] {
+            for (height, side) in [
+                (512, crate::loader::CUBE_LOADER_COMPACT_SIZE),
+                (768, crate::loader::CUBE_LOADER_SIZE),
+            ] {
+                for screen in ["loader", "launcher-opening"] {
+                    let at = format!(
+                        "startup-error-{:?}-{}-{}-{}",
+                        language,
+                        screen,
+                        height,
+                        quote.text.len()
+                    );
+                    let view = render_in(language, || {
+                        if screen == "loader" {
+                            crate::loader::view(&error, quote)
+                        } else {
+                            opening_body(
+                                project_opening("Everyday", ChainId::Bitcoin),
+                                &error,
+                                quote,
+                                false,
+                            )
+                        }
+                    });
+                    let shown = capture::inspect_rendered_filled(
+                        &at,
+                        view,
+                        (1024, height),
+                        "dark",
+                        Theme::dark(),
+                    );
+                    let cubes = shown.turning_cubes();
+                    assert_eq!(cubes.len(), 1, "{}: {:?}", at, cubes);
+                    if screen == "loader" {
+                        assert_eq!(cubes[0].width, side, "{}", at);
+                    }
+                    for action in [
+                        render_in(language, || coincube_ui::locale::Text::Back.get()),
+                        render_in(language, || coincube_ui::locale::Text::Retry.get()),
+                    ] {
+                        let bounds = shown
+                            .text_bounds(action)
+                            .unwrap_or_else(|| panic!("{}: {} missing", at, action));
+                        assert!(
+                            bounds.height >= 16.0,
+                            "{}: {} squeezed: {:?}",
+                            at,
+                            action,
+                            bounds
+                        );
+                        if screen == "loader" {
+                            assert!(
+                                bounds.y + bounds.height <= height as f32,
+                                "{}: {} below the window: {:?}",
+                                at,
+                                action,
+                                bounds
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
