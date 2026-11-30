@@ -162,3 +162,12 @@ def test_local_launcher_retains_each_invocations_build_and_results(tmp_path, mon
         assert command[command.index("--qa-recovery-run-dir") + 1] == str(directory)
         for name in ("build.json", "desktop-build.log", "api-build.log", "results.xml"):
             assert (directory / name).read_text() == str(index)
+
+
+def test_invocation_creates_a_fresh_nested_run_root(tmp_path):
+    from harness.recovery_monitoring import retained_invocation_directory
+    root = tmp_path / "new-parent" / "run"
+    directory = retained_invocation_directory(root)
+    assert directory.parent == root / "invocations"
+    assert root.stat().st_mode & 0o077 == 0
+    assert directory.stat().st_mode & 0o077 == 0

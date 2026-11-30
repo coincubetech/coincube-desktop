@@ -22,7 +22,7 @@ def _retained_directory(directory, collection, prefix):
     """Allocate private evidence without replacing any previous attempt."""
     root = Path(directory).absolute()
     for path in (root, root / collection):
-        path.mkdir(mode=0o700, exist_ok=True)
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = path.stat()
         if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("recovery evidence directory must be owned, private and not a symlink")
