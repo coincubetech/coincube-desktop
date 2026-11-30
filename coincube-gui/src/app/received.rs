@@ -20,6 +20,7 @@ use crate::app::breez_spark::assets::format_token_display_u128;
 use crate::app::cache::Cache;
 use crate::app::message::{ReceivedAmount, ReceivedPayment, ReceivedWallet};
 use crate::app::view;
+use crate::daemon::model::Coin;
 
 /// What a masked amount shows; the dialog never reveals what the eye hid.
 const MASK: &str = "••••••";
@@ -57,11 +58,18 @@ impl ReceivedDialog {
     pub fn view<'a>(&'a self, cache: &Cache) -> Element<'a, view::Message> {
         let masked = cache.balance_amounts_masked();
         let unit = cache.bitcoin_unit;
-        let show = |amount: &ReceivedAmount| -> String {
+        // The Vault's coin is the Cube's chain's (BTCB2 on Bitcoin Blake2b);
+        // Spark is always bitcoin.
+        let vault_ticker = crate::chain::ChainIdExt::ticker(cache.chain());
+        let show_in = |wallet: ReceivedWallet, amount: &ReceivedAmount| -> String {
             if masked {
                 MASK.to_string()
             } else {
-                format_amount(amount, unit)
+                let label = match wallet {
+                    ReceivedWallet::Vault => unit.label_for(vault_ticker),
+                    ReceivedWallet::Spark => unit.label(),
+                };
+                format_amount(amount, unit, label)
             }
         };
 
@@ -78,7 +86,7 @@ impl ReceivedDialog {
                 });
                 payment_result(
                     Outcome::Received,
-                    show(&one.amount),
+                    show_in(one.wallet, &one.amount),
                     &self.quote,
                     view::Message::DismissReceivedCelebration,
                 )
@@ -89,7 +97,12 @@ impl ReceivedDialog {
                 let count = several.len();
                 // One figure only when the payments share a unit; otherwise
                 // each row carries its own amount and there is no total.
-                let total = total(several).map(|amount| show(&amount));
+                let total = total(several).map(|amount| {
+                    show_in(
+                        same_wallet(several).unwrap_or(ReceivedWallet::Spark),
+                        &amount,
+                    )
+                });
                 let detail = match same_wallet(several) {
                     Some(ReceivedWallet::Spark) => coincube_ui::localized_format!(
                         "Into Spark · {} payments",
@@ -118,7 +131,7 @@ impl ReceivedDialog {
                 let rows = several.iter().map(|payment| {
                     ReceiptRow::new(
                         localized_copy(wallet_name(payment.wallet)),
-                        show(&payment.amount),
+                        show_in(payment.wallet, &payment.amount),
                     )
                 });
                 payment_result(
@@ -165,15 +178,44 @@ fn id_label(wallet: ReceivedWallet) -> &'static str {
     }
 }
 
+/// Payments that just arrived in the Vault, between two daemon polls: coins
+/// the earlier poll did not have, leaving out change and coins of a
+/// transaction the Vault paid itself, one payment per transaction.
+pub fn vault_arrivals(before: &[Coin], after: &[Coin]) -> Vec<ReceivedPayment> {
+    let known: std::collections::HashSet<_> = before.iter().map(|coin| coin.outpoint).collect();
+    let mut arrivals: Vec<(bitcoin::Txid, u64)> = Vec::new();
+    for coin in after {
+        if known.contains(&coin.outpoint) || coin.is_change || coin.is_from_self {
+            continue;
+        }
+        let txid = coin.outpoint.txid;
+        let sats = coin.amount.to_sat();
+        match arrivals.iter_mut().find(|(id, _)| *id == txid) {
+            Some((_, total)) => *total = total.saturating_add(sats),
+            None => arrivals.push((txid, sats)),
+        }
+    }
+    arrivals
+        .into_iter()
+        .map(|(txid, sats)| ReceivedPayment {
+            wallet: ReceivedWallet::Vault,
+            amount: ReceivedAmount::Sats(sats),
+            id: Some(txid.to_string()),
+            context: "bitcoin-receive".to_string(),
+            claim: false,
+        })
+        .collect()
+}
+
 fn format_amount(
     amount: &ReceivedAmount,
     unit: coincube_ui::component::amount::BitcoinDisplayUnit,
+    label: &str,
 ) -> String {
     match amount {
         ReceivedAmount::Sats(sats) => format!(
-            "{} {}",
+            "{} {label}",
             bitcoin::Amount::from_sat(*sats).to_formatted_string_with_unit(unit),
-            unit.label()
         ),
         ReceivedAmount::Token {
             units,
@@ -324,6 +366,27 @@ mod tests {
         dialog.push(ReceivedPayment::spark_claim(10_000, None));
         dialog.push(sats(ReceivedWallet::Vault, 28_253, "tx-1"));
         assert_eq!(dialog.payments().len(), 3);
+    }
+
+    /// On a Bitcoin Blake2b Cube a Vault payment is in BTCB2; Spark is
+    /// always bitcoin.
+    #[test]
+    fn a_vault_payment_takes_the_chains_ticker() {
+        let mut cache = Cache::default();
+        privacy(&mut cache, Some(BalancePrivacy::Shown));
+        cache.bitcoin_unit = coincube_ui::component::amount::BitcoinDisplayUnit::BTC;
+        cache.fiat_chain = crate::chain::ChainId::BitcoinBlake2b;
+        let vault = mounted(
+            &ReceivedDialog::new(sats(ReceivedWallet::Vault, 2_000, "tx")),
+            &cache,
+        );
+        assert!(vault.contains("BTCB2"));
+        let spark = mounted(
+            &ReceivedDialog::new(sats(ReceivedWallet::Spark, 2_000, "pay")),
+            &cache,
+        );
+        assert!(!spark.contains("BTCB2"));
+        assert!(spark.contains("BTC"));
     }
 
     #[test]

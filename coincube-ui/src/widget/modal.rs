@@ -17,10 +17,8 @@ pub struct Modal<'a, Message, Theme, Renderer> {
     modal: Option<Element<'a, Message, Theme, Renderer>>,
     on_blur: Option<Message>,
     cover_window: bool,
-    /// The gap a window-covering modal keeps from the window's edges.
-    margin: f32,
-    /// The scrim takes every pointer event, so nothing outside the modal (a
-    /// toast, a sibling layer, pane chrome) can be clicked through the dim.
+    /// The scrim takes every pointer event over it, so nothing beneath (a
+    /// sibling layer, pane chrome) can be clicked through the dim.
     opaque: bool,
 }
 
@@ -107,7 +105,6 @@ impl<'a, Message, Theme, Renderer> Modal<'a, Message, Theme, Renderer> {
             modal: modal.map(Into::into),
             on_blur: None,
             cover_window: false,
-            margin: WINDOW_MARGIN,
             opaque: false,
         }
     }
@@ -123,16 +120,10 @@ impl<'a, Message, Theme, Renderer> Modal<'a, Message, Theme, Renderer> {
         }
     }
 
-    /// The gap a [`Self::cover_window`] modal keeps from the window's edges,
-    /// [`WINDOW_MARGIN`] by default. Zero lets the modal lay out layers of its
-    /// own against the whole window (a toast layer drawn above the scrim).
-    pub fn window_margin(self, margin: f32) -> Self {
-        Self { margin, ..self }
-    }
-
-    /// Makes the scrim take every pointer event outside the modal, instead
-    /// of letting a click reach whatever the window draws outside the base
-    /// (sibling layers, pane chrome).
+    /// Makes the scrim take every pointer event over it that the modal
+    /// leaves, instead of letting a click reach whatever the window draws
+    /// beneath (sibling layers of the base, pane chrome). Events outside the
+    /// scrim (another pane, when it covers only its base) are left alone.
     pub fn opaque_backdrop(self) -> Self {
         Self {
             opaque: true,
@@ -261,7 +252,6 @@ where
             size: layout.bounds().size(),
             on_blur: self.on_blur.clone(),
             cover_window: self.cover_window,
-            margin: self.margin,
             opaque: self.opaque,
         })))
     }
@@ -312,7 +302,6 @@ struct Overlay<'a, 'b, Message, Theme, Renderer> {
     size: Size,
     on_blur: Option<Message>,
     cover_window: bool,
-    margin: f32,
     opaque: bool,
 }
 
@@ -325,8 +314,8 @@ where
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
         if self.cover_window {
             let inner = Size::new(
-                (bounds.width - 2.0 * self.margin).max(0.0),
-                (bounds.height - 2.0 * self.margin).max(0.0),
+                (bounds.width - 2.0 * WINDOW_MARGIN).max(0.0),
+                (bounds.height - 2.0 * WINDOW_MARGIN).max(0.0),
             );
             let limits = layout::Limits::new(Size::ZERO, inner)
                 .width(Length::Fill)
@@ -336,7 +325,7 @@ where
                 .as_widget_mut()
                 .layout(self.tree, renderer, &limits)
                 .align(Alignment::Center, Alignment::Center, inner)
-                .translate(Vector::new(self.margin, self.margin));
+                .translate(Vector::new(WINDOW_MARGIN, WINDOW_MARGIN));
             return layout::Node::with_children(bounds, vec![child]);
         }
 
@@ -390,6 +379,7 @@ where
         if self.opaque
             && !shell.is_event_captured()
             && matches!(event, Event::Mouse(_) | Event::Touch(_))
+            && cursor.is_over(layout.bounds())
         {
             shell.capture_event();
         }
@@ -475,7 +465,8 @@ where
         );
         // Claiming the pointer over the scrim keeps hover and clicks from
         // reaching the window's other layers through it.
-        if self.opaque && interaction == mouse::Interaction::None {
+        if self.opaque && interaction == mouse::Interaction::None && cursor.is_over(layout.bounds())
+        {
             mouse::Interaction::Idle
         } else {
             interaction
@@ -659,7 +650,6 @@ mod tests {
                 size: base,
                 on_blur: None,
                 cover_window,
-                margin: WINDOW_MARGIN,
                 opaque: false,
             };
             let node = overlay.layout(&renderer, window);
@@ -700,7 +690,6 @@ mod tests {
                 size: window,
                 on_blur: None,
                 cover_window: true,
-                margin: WINDOW_MARGIN,
                 opaque,
             };
             let node = overlay.layout(&renderer, window);
@@ -720,6 +709,34 @@ mod tests {
                 != mouse::Interaction::None;
             assert_eq!(claimed, opaque);
         }
+
+        // Laid over its base only, the scrim leaves a press beside the base
+        // (another pane) alone.
+        let mut content: Element<'static, Message, Theme, crate::widget::Renderer> =
+            container(text("Sheet")).into();
+        let mut tree = Tree::new(&content);
+        let mut overlay = Overlay {
+            undimmed: None,
+            position: Point::new(200.0, 300.0),
+            content: &mut content,
+            tree: &mut tree,
+            size: Size::new(600.0, 400.0),
+            on_blur: None,
+            cover_window: false,
+            opaque: true,
+        };
+        let node = overlay.layout(&renderer, window);
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        overlay.update(
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Layout::new(&node),
+            corner,
+            &renderer,
+            &mut advanced::clipboard::Null,
+            &mut shell,
+        );
+        assert!(!shell.is_event_captured());
     }
 
     /// A closed `optional` modal is its base: focus traversal and keyboard

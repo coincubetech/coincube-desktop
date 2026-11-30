@@ -834,6 +834,10 @@ pub struct App {
     /// The "payment received" dialog, laid over whatever screen is open.
     /// `None` while closed; arrivals while it is open join it.
     received_dialog: Option<received::ReceivedDialog>,
+    /// The last daemon poll was taken with the Vault synced and no rescan
+    /// running, so the next one's new coins are payments that just arrived
+    /// (`received::vault_arrivals`), not history being filled in.
+    vault_arrivals_armed: bool,
     /// One-time "turn on recovery alerts?" consent prompt overlay
     /// (PLAN-recovery-alerts-cleanup PR 3). Set once per session when a Vault
     /// with keyholders has no monitoring and the prompt hasn't been answered for
@@ -3872,6 +3876,7 @@ impl App {
             unswept_session: None,
             seen_session: None,
             received_dialog: None,
+            vault_arrivals_armed: false,
             show_recovery_alerts_prompt: false,
             spark_stable_balance_reconciled: false,
             spark_nickname_in_flight: None,
@@ -4171,6 +4176,7 @@ impl App {
                 unswept_session: None,
                 seen_session: None,
                 received_dialog: None,
+                vault_arrivals_armed: false,
                 show_recovery_alerts_prompt: false,
                 spark_stable_balance_reconciled: false,
                 spark_nickname_in_flight: None,
@@ -10607,7 +10613,7 @@ impl App {
         } else {
             view
         };
-        // A payment that arrives is a dialog over the whole window, whatever
+        // A payment that arrives is a dialog over this Cube's pane, whatever
         // screen is open; the page beneath keeps its state and takes no input
         // until the dialog closes. `optional` keeps the page at the same tree
         // position whether or not the dialog is open, so text typed into a
@@ -10629,8 +10635,6 @@ impl App {
                     .push(view::toast_overlay(self.displayed_toasts()))
             }),
         )
-        .cover_window()
-        .window_margin(0.0)
         .opaque_backdrop()
         .into();
         let content = view.map(Message::View);

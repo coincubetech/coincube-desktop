@@ -16,6 +16,23 @@ impl App {
         }
     }
 
+    /// The payments that reached the Vault between the published poll and
+    /// `next`. Only between two polls taken while synced with no rescan
+    /// running: coins a sync or rescan fills in are history, not arrivals.
+    pub(super) fn take_vault_arrivals(
+        &mut self,
+        next: &DaemonCache,
+    ) -> Vec<crate::app::message::ReceivedPayment> {
+        let settled = next.rescan_progress.is_none() && next.sync_progress >= 1.0;
+        let arrivals = if self.vault_arrivals_armed && settled {
+            super::received::vault_arrivals(&self.cache.daemon_cache.coins, &next.coins)
+        } else {
+            Vec::new()
+        };
+        self.vault_arrivals_armed = settled;
+        arrivals
+    }
+
     fn publish_daemon_cache(&mut self, mut daemon_cache: DaemonCache) -> Task<Message> {
         // Apply optimistic-broadcast overrides before the
         // cache is published: reconcile drops entries the
@@ -41,6 +58,9 @@ impl App {
         };
         let vault_changed =
             overview_activity_vault_changed(&self.cache.daemon_cache, &daemon_cache);
+        // A payment that reached the Vault since the last poll opens the
+        // "payment received" dialog over whatever screen is open.
+        let arrivals = self.take_vault_arrivals(&daemon_cache);
         self.cache.daemon_cache = daemon_cache;
         // The Vault page's rows follow its own reload
         // (`Message::Payments`).
@@ -74,6 +94,11 @@ impl App {
             unswept,
             retire_obligation.unwrap_or_else(Task::none),
             recent,
+            Task::batch(
+                arrivals
+                    .into_iter()
+                    .map(|payment| Task::done(Message::ShowReceivedCelebration(payment))),
+            ),
             Task::done(Message::CacheUpdated),
         ])
     }
@@ -167,6 +192,74 @@ mod tests {
             is_change: false,
             is_from_self: false,
         }
+    }
+
+    /// A coin that reaches the Vault between two synced polls is a payment
+    /// that just arrived, whatever screen is open; change, coins the Vault
+    /// paid itself, and coins a sync or rescan fills in are not.
+    #[test]
+    fn new_coins_between_synced_polls_are_vault_arrivals() {
+        use crate::app::message::{ReceivedAmount, ReceivedWallet};
+        use bitcoin::hashes::Hash;
+        with_app(|app, _| {
+            let at = |byte: u8, vout: u32| {
+                bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([byte; 32]), vout)
+            };
+            let with = |outpoint, sats, change, from_self| {
+                let mut coin = coin();
+                coin.outpoint = outpoint;
+                coin.amount = bitcoin::Amount::from_sat(sats);
+                coin.is_change = change;
+                coin.is_from_self = from_self;
+                coin
+            };
+            let poll = |coins: Vec<Coin>, sync: f64, rescan: Option<f64>| DaemonCache {
+                coins,
+                sync_progress: sync,
+                rescan_progress: rescan,
+                ..Default::default()
+            };
+            let held = with(at(1, 0), 10_000, false, false);
+            app.panels.current = Menu::Vault(menu::VaultSubMenu::Send);
+
+            // Coins a sync fills in are history; the first synced poll only
+            // arms detection.
+            let syncing = poll(vec![held.clone()], 0.5, None);
+            assert!(app.take_vault_arrivals(&syncing).is_empty());
+            app.cache.daemon_cache = syncing;
+            let synced = poll(vec![held.clone()], 1.0, None);
+            assert!(app.take_vault_arrivals(&synced).is_empty());
+            app.cache.daemon_cache = synced;
+
+            // Two outputs of one payment are one arrival; change and a
+            // self-transfer are none.
+            let next = poll(
+                vec![
+                    held.clone(),
+                    with(at(2, 0), 20_000, false, false),
+                    with(at(2, 1), 5_000, false, false),
+                    with(at(3, 0), 7_000, true, false),
+                    with(at(4, 0), 9_000, false, true),
+                ],
+                1.0,
+                None,
+            );
+            let arrivals = app.take_vault_arrivals(&next);
+            assert_eq!(arrivals.len(), 1);
+            assert_eq!(arrivals[0].wallet, ReceivedWallet::Vault);
+            assert_eq!(arrivals[0].amount, ReceivedAmount::Sats(25_000));
+            assert_eq!(arrivals[0].id, Some(at(2, 0).txid.to_string()));
+            app.cache.daemon_cache = next.clone();
+
+            // During a rescan nothing counts, and the poll after it re-arms.
+            let mut rescanning = next.clone();
+            rescanning.rescan_progress = Some(0.4);
+            rescanning.coins.push(with(at(5, 0), 1_000, false, false));
+            assert!(app.take_vault_arrivals(&rescanning).is_empty());
+            app.cache.daemon_cache = rescanning.clone();
+            rescanning.rescan_progress = None;
+            assert!(app.take_vault_arrivals(&rescanning).is_empty());
+        });
     }
 
     #[test]
