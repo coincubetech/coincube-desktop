@@ -98,7 +98,12 @@ def source(value):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         raise Blocked('NATIVE_RECOVERY_SOURCE', 'The native source binding could not be verified.') from None
-    require(remote in ('git@github.com:coincubetech/coincube.git', 'https://github.com/coincubetech/coincube.git')
+    # Canonical repository after migration; retain exact historical aliases
+    # for existing reviewed source bindings, never prefix-match a remote.
+    require(remote in ('git@github.com:coincubetech/coincube-desktop.git',
+                       'https://github.com/coincubetech/coincube-desktop.git',
+                       'git@github.com:coincubetech/coincube.git',
+                       'https://github.com/coincubetech/coincube.git')
             and (cfg['revision'] == 'current' or cfg['revision'] == head), 'SOURCE_BINDING')
     if result.returncode:
         raise Blocked('NATIVE_RECOVERY_PR1174', 'Reviewed Recovery Kit cold-loader prerequisite is not integrated; no credentials or fixtures accessed.')
