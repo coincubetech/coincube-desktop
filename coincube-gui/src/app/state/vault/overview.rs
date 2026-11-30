@@ -231,6 +231,7 @@ impl VaultOverview {
             recent_activity,
             &cache.cube_id,
             cache.chain(),
+            view::light_theme(cache),
             &self.sync_status,
             self.show_rescan_prompt,
             self.awaiting_rescan_date,
@@ -275,7 +276,9 @@ impl VaultOverview {
                             newest
                                 .amount
                                 .to_formatted_string_with_unit(cache.bitcoin_unit),
-                            cache.bitcoin_unit.label()
+                            cache
+                                .bitcoin_unit
+                                .label_for(crate::chain::ChainIdExt::ticker(cache.chain()))
                         );
                         self.received_quote =
                             coincube_ui::component::quote_display::random_quote("bitcoin-receive");

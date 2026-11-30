@@ -293,7 +293,12 @@ fn wallet_card<'a>(
                             |content| text(content).size(P1_SIZE).style(theme::text::secondary),
                         ))
                     } else {
-                        amount_with_size_and_unit(balance, P1_SIZE, bitcoin_unit)
+                        amount_with_size_and_unit_labelled(
+                            balance,
+                            P1_SIZE,
+                            bitcoin_unit,
+                            bitcoin_unit.label_for(chain.ticker()),
+                        )
                     })
                     .push_maybe(
                         (!balance_masked && loaded)
@@ -326,6 +331,7 @@ fn wallet_card<'a>(
                     fiat: fiat_balance,
                     balance_masked,
                     bitcoin_unit,
+                    btc_ticker: chain.ticker(),
                     variant: HeaderVariant::Card,
                     sync: SyncState::Synced,
                     unconfirmed: None,
@@ -512,6 +518,8 @@ struct TransferCtx<'a> {
     cube_id: &'a str,
     cube_name: &'a str,
     chain: ChainId,
+    /// Light theme, for the Blake2b coin's ring.
+    light: bool,
     direction: TransferDirection,
     has_vault: bool,
     has_spark: bool,
@@ -536,6 +544,35 @@ impl TransferCtx<'_> {
         }
     }
 
+    /// The whole-coin ticker a wallet holds: a Vault holds its chain's coin
+    /// ("BTCB2" on Bitcoin Blake2b); Spark always holds BTC.
+    fn ticker(&self, kind: WalletKind) -> &'static str {
+        match kind {
+            WalletKind::Vault => self.chain.ticker(),
+            WalletKind::Spark => "BTC",
+        }
+    }
+
+    /// The ticker for the rail's total of this Cube's wallets. Bitcoin
+    /// Blake2b has no Spark, so a Blake2b Cube's total is all Vault.
+    fn total_ticker(&self) -> &'static str {
+        self.ticker(if self.has_vault {
+            WalletKind::Vault
+        } else {
+            WalletKind::Spark
+        })
+    }
+
+    /// A wallet's logo: the gold Bitcoin Blake2b coin for a Blake2b Vault,
+    /// else bitcoin badged with where it lives.
+    fn logo<'a>(&self, kind: WalletKind, size: f32) -> Element<'a, Message> {
+        if kind == WalletKind::Vault && self.chain.is_blake2b() {
+            crate::app::view::chain_coin(self.chain, size, self.light)
+        } else {
+            wallet_logo(kind, size)
+        }
+    }
+
     fn steps(&self) -> &'static [&'static str] {
         &TRANSFER_STEPS
     }
@@ -545,22 +582,21 @@ impl TransferCtx<'_> {
     }
 }
 
-fn unit_label(unit: BitcoinDisplayUnit) -> &'static str {
-    match unit {
-        BitcoinDisplayUnit::BTC => "BTC",
-        BitcoinDisplayUnit::Sats => "SATS",
-    }
-}
-
-/// "25,053 SATS", or the mask.
-fn bitcoin_text(amount: Amount, unit: BitcoinDisplayUnit, masked: bool) -> String {
+/// "25,053 SATS", or the mask. `ticker` names the whole coin: "BTC", or
+/// "BTCB2" for a Bitcoin Blake2b Vault ([`TransferCtx::ticker`]).
+fn bitcoin_text(
+    amount: Amount,
+    unit: BitcoinDisplayUnit,
+    ticker: &'static str,
+    masked: bool,
+) -> String {
     if masked {
         "••••••".to_string()
     } else {
         format!(
             "{} {}",
             amount.to_formatted_string_with_unit(unit),
-            unit_label(unit)
+            unit.label_for(ticker)
         )
     }
 }
@@ -939,16 +975,16 @@ fn from_menu<'a>(ctx: &TransferCtx<'a>) -> Element<'a, Message> {
         let empty = balance == Amount::ZERO && !ctx.balance_masked;
         list = list.push(dropdown_option(
             from_option_id(kind),
-            wallet_logo(kind, DROPDOWN_LOGO),
+            ctx.logo(kind, DROPDOWN_LOGO),
             kind.label(),
-            "BTC",
+            ctx.ticker(kind),
             Some(if empty {
                 localized_copy("Empty · nothing to transfer").to_string()
             } else {
                 localized_format!(
                     "Available {}",
                     "{} disponible",
-                    bitcoin_text(balance, ctx.unit, ctx.balance_masked)
+                    bitcoin_text(balance, ctx.unit, ctx.ticker(kind), ctx.balance_masked)
                 )
             }),
             kind == source,
@@ -979,13 +1015,18 @@ fn to_menu<'a>(ctx: &TransferCtx<'a>) -> Element<'a, Message> {
     for kind in cube_wallets(ctx).into_iter().filter(|kind| *kind != source) {
         list = list.push(dropdown_option(
             to_option_id(kind),
-            wallet_logo(kind, DROPDOWN_LOGO),
+            ctx.logo(kind, DROPDOWN_LOGO),
             kind.label(),
-            "BTC",
+            ctx.ticker(kind),
             Some(localized_format!(
                 "Balance {}",
                 "Saldo {}",
-                bitcoin_text(ctx.balance(kind), ctx.unit, ctx.balance_masked)
+                bitcoin_text(
+                    ctx.balance(kind),
+                    ctx.unit,
+                    ctx.ticker(kind),
+                    ctx.balance_masked
+                )
             )),
             !other && ctx.direction.to_kind() == kind,
             Some(Message::Home(HomeMessage::SelectTransferWallet(
@@ -1025,7 +1066,7 @@ fn append_other_cube_options<'a>(
             // One row that says why this Cube can't receive.
             list = list.push(dropdown_option(
                 format!("transfer-to-cube-{}", choice.cube_id),
-                wallet_logo(WalletKind::Spark, DROPDOWN_LOGO),
+                ctx.logo(WalletKind::Spark, DROPDOWN_LOGO),
                 &choice.name,
                 "Can't receive",
                 Some(
@@ -1048,7 +1089,7 @@ fn append_other_cube_options<'a>(
                 && ctx.direction.to_kind() == kind;
             list = list.push(dropdown_option(
                 format!("transfer-to-{}-{}", choice.cube_id, kind.label()),
-                wallet_logo(kind, DROPDOWN_LOGO),
+                ctx.logo(kind, DROPDOWN_LOGO),
                 &localized_format!("{} in {}", "{} en {}", kind.label(), choice.name),
                 if choice.passkey { "Passkey" } else { "PIN" },
                 Some(localized_copy("Locked · unlocks for this transfer").to_string()),
@@ -1100,7 +1141,7 @@ fn transfer_route_tiles<'a>(ctx: &TransferCtx<'a>, page: TransferPage) -> Elemen
     let from = route_tile(
         TRANSFER_FROM_TILE_ID,
         route_tile_body_with_detail(
-            wallet_logo(source, 36.0),
+            ctx.logo(source, 36.0),
             "From",
             None,
             source.label().to_string(),
@@ -1108,7 +1149,12 @@ fn transfer_route_tiles<'a>(ctx: &TransferCtx<'a>, page: TransferPage) -> Elemen
             Some(localized_format!(
                 "Available {}",
                 "{} disponible",
-                bitcoin_text(ctx.balance(source), ctx.unit, ctx.balance_masked)
+                bitcoin_text(
+                    ctx.balance(source),
+                    ctx.unit,
+                    ctx.ticker(source),
+                    ctx.balance_masked
+                )
             )),
             Some(from_open),
         ),
@@ -1118,7 +1164,7 @@ fn transfer_route_tiles<'a>(ctx: &TransferCtx<'a>, page: TransferPage) -> Elemen
     let to_body = if !direction.is_other_cube() {
         let kind = direction.to_kind();
         route_tile_body_with_detail(
-            wallet_logo(kind, 36.0),
+            ctx.logo(kind, 36.0),
             "To",
             None,
             kind.label().to_string(),
@@ -1126,14 +1172,19 @@ fn transfer_route_tiles<'a>(ctx: &TransferCtx<'a>, page: TransferPage) -> Elemen
             Some(localized_format!(
                 "Balance {}",
                 "Saldo {}",
-                bitcoin_text(ctx.balance(kind), ctx.unit, ctx.balance_masked)
+                bitcoin_text(
+                    ctx.balance(kind),
+                    ctx.unit,
+                    ctx.ticker(kind),
+                    ctx.balance_masked
+                )
             )),
             Some(to_open),
         )
     } else if let Some(choice) = ctx.other.choice().filter(|_| page != TransferPage::Wallets) {
         let unlocked = page == TransferPage::Amount;
         route_tile_body_with_detail(
-            wallet_logo(direction.to_kind(), 36.0),
+            ctx.logo(direction.to_kind(), 36.0),
             "To",
             Some(if unlocked { "Unlocked" } else { "Locked" }),
             direction.to_wallet().to_string(),
@@ -1147,7 +1198,7 @@ fn transfer_route_tiles<'a>(ctx: &TransferCtx<'a>, page: TransferPage) -> Elemen
         )
     } else {
         route_tile_body_with_detail(
-            wallet_logo(direction.to_kind(), 36.0),
+            ctx.logo(direction.to_kind(), 36.0),
             "To",
             None,
             localized_copy("Another Cube").to_string(),
@@ -1324,11 +1375,11 @@ fn quoted_fees(
 }
 
 /// A fee for display: "None" when the rail charges nothing.
-fn fee_text(fee: Amount, unit: BitcoinDisplayUnit, masked: bool) -> String {
+fn fee_text(fee: Amount, unit: BitcoinDisplayUnit, ticker: &'static str, masked: bool) -> String {
     if fee == Amount::ZERO {
         localized_copy("None").to_string()
     } else {
-        bitcoin_text(fee, unit, masked)
+        bitcoin_text(fee, unit, ticker, masked)
     }
 }
 
@@ -1414,6 +1465,7 @@ fn transfer_rail<'a>(
                     text(bitcoin_text(
                         ctx.balance(kind),
                         ctx.unit,
+                        ctx.ticker(kind),
                         ctx.balance_masked,
                     ))
                     .size(15),
@@ -1423,7 +1475,7 @@ fn transfer_rail<'a>(
     let total_text = match fiat_estimate(total, ctx.fiat_converter) {
         _ if ctx.balance_masked => "••••••".to_string(),
         Some(fiat) => fiat.trim_start_matches("≈ ").to_string(),
-        None => bitcoin_text(total, ctx.unit, false),
+        None => bitcoin_text(total, ctx.unit, ctx.total_ticker(), false),
     };
     holdings = holdings.push(iced::widget::rule::horizontal(1)).push(
         Row::new()
@@ -1441,20 +1493,31 @@ fn transfer_rail<'a>(
     let source = direction.from_kind();
     let spent = amount.map(|amount| amount + fees.unwrap_or(Amount::ZERO));
     let fee_value = match fees {
-        Some(fee) => (fee_text(fee, ctx.unit, ctx.balance_masked), false),
+        Some(fee) => (
+            fee_text(fee, ctx.unit, ctx.ticker(source), ctx.balance_masked),
+            false,
+        ),
         None => match expected_fee_text(direction) {
             Some(fee) => (localized_copy(fee).to_string(), false),
             None => (localized_copy("Quoted at Prepare").to_string(), true),
         },
     };
     let source_after = spent.map_or_else(
-        || bitcoin_text(ctx.balance(source), ctx.unit, ctx.balance_masked),
+        || {
+            bitcoin_text(
+                ctx.balance(source),
+                ctx.unit,
+                ctx.ticker(source),
+                ctx.balance_masked,
+            )
+        },
         |spent| {
             bitcoin_text(
                 ctx.balance(source)
                     .checked_sub(spent)
                     .unwrap_or(Amount::ZERO),
                 ctx.unit,
+                ctx.ticker(source),
                 ctx.balance_masked,
             )
         },
@@ -1469,7 +1532,15 @@ fn transfer_rail<'a>(
             ),
             match amount {
                 Some(amount) if ctx.other.unlocked => {
-                    format!("+{}", bitcoin_text(amount, ctx.unit, ctx.balance_masked))
+                    format!(
+                        "+{}",
+                        bitcoin_text(
+                            amount,
+                            ctx.unit,
+                            ctx.ticker(direction.to_kind()),
+                            ctx.balance_masked
+                        )
+                    )
                 }
                 _ => localized_copy("Locked").to_string(),
             },
@@ -1482,6 +1553,7 @@ fn transfer_rail<'a>(
             bitcoin_text(
                 ctx.balance(to) + amount.unwrap_or(Amount::ZERO),
                 ctx.unit,
+                ctx.ticker(to),
                 ctx.balance_masked,
             ),
             false,
@@ -1492,13 +1564,13 @@ fn transfer_rail<'a>(
         .push(text(localized_copy("This transfer")).size(15).bold())
         .push(kv_row(
             localized_copy("Route"),
-            route_text(direction),
+            route_text(direction, ctx.chain),
             false,
         ))
         .push(match amount {
             Some(amount) => kv_row(
                 localized_copy("Amount"),
-                bitcoin_text(amount, ctx.unit, ctx.balance_masked),
+                bitcoin_text(amount, ctx.unit, ctx.ticker(source), ctx.balance_masked),
                 false,
             ),
             None => kv_row(localized_copy("Amount"), localized_copy("Not set"), true),
@@ -1536,7 +1608,7 @@ fn details_page<'a>(
 
     let effective_min = crate::app::state::effective_transfer_min_sat(direction);
     let effective_max = crate::app::state::effective_transfer_max_sat(direction);
-    let limit = |sat| bitcoin_text(Amount::from_sat(sat), ctx.unit, false);
+    let limit = |sat| bitcoin_text(Amount::from_sat(sat), ctx.unit, ctx.ticker(source), false);
     let limits = match (effective_min, effective_max) {
         (Some(min), Some(max)) => format!("Minimum {} · Maximum {}", limit(min), limit(max)),
         (Some(min), None) => format!("Minimum {}", limit(min)),
@@ -1559,14 +1631,14 @@ fn details_page<'a>(
         .push(match parsed {
             Some(parsed) => kv_row(
                 localized_copy("They receive about"),
-                bitcoin_text(parsed, ctx.unit, ctx.balance_masked),
+                bitcoin_text(parsed, ctx.unit, ctx.ticker(source), ctx.balance_masked),
                 false,
             ),
             None => kv_row(localized_copy("They receive about"), "—", true),
         })
         .push(kv_row(
             localized_copy("Route"),
-            route_text(direction),
+            route_text(direction, ctx.chain),
             false,
         ))
         .push(kv_row(localized_copy("Fee"), fee.0, fee.1));
@@ -1700,7 +1772,7 @@ fn transfer_details_amount<'a>(
                     .spacing(10)
                     .align_y(Alignment::Center)
                     .push(Container::new(input).width(Length::Fill))
-                    .push(muted(unit_label(ctx.unit)))
+                    .push(muted(ctx.unit.label_for(ctx.ticker(source))))
                     .push(
                         button::secondary_compact(None, localized_copy("Max"))
                             .padding([10, 16])
@@ -1731,11 +1803,13 @@ fn transfer_details_amount<'a>(
 }
 
 /// The route a direction takes, for Review.
-fn route_text(direction: TransferDirection) -> &'static str {
+fn route_text(direction: TransferDirection, chain: ChainId) -> &'static str {
     match direction {
+        // Vault to another Cube's Vault: on Bitcoin Blake2b, the one route
+        // there, the rail is Blake2b's own chain.
+        TransferDirection::VaultToOtherCube => crate::chain::onchain_rail(chain),
         TransferDirection::VaultToSpark
         | TransferDirection::SparkToVault
-        | TransferDirection::VaultToOtherCube
         | TransferDirection::SparkToOtherCube
         | TransferDirection::VaultToOtherSpark => "Bitcoin on-chain",
         TransferDirection::SparkToOtherSpark => "Spark → Spark",
@@ -1871,10 +1945,11 @@ fn review_page<'a>(
 ) -> TransferScreen<'a> {
     let direction = ctx.direction;
     let unit = ctx.unit;
+    let ticker = ctx.ticker(direction.from_kind());
     let parsed = parse_amount(amount, unit);
     let fees = quoted_fees(direction, vault_fees, spark_send_fee_sat);
     let with_fiat = |value: Amount| -> String {
-        let bitcoin = bitcoin_text(value, unit, ctx.balance_masked);
+        let bitcoin = bitcoin_text(value, unit, ticker, ctx.balance_masked);
         match fiat_estimate(value, ctx.fiat_converter).filter(|_| !ctx.balance_masked) {
             Some(fiat) => format!("{bitcoin} · {fiat}"),
             None => bitcoin,
@@ -1897,7 +1972,7 @@ fn review_page<'a>(
             false,
         ),
         dl_row(localized_copy("Receiving wallet"), text(receiving), false),
-        dl_row("Route", text(route_text(direction)), false),
+        dl_row("Route", text(route_text(direction, ctx.chain)), false),
         dl_row(
             CopyText::BitcoinNetwork.get(),
             text(crate::chain::canonical_network_name(ctx.chain)),
@@ -1914,7 +1989,7 @@ fn review_page<'a>(
     rows.push(dl_row(
         localized_copy("Fees"),
         match fees {
-            Some(fees) => text(fee_text(fees, unit, ctx.balance_masked)),
+            Some(fees) => text(fee_text(fees, unit, ticker, ctx.balance_masked)),
             None => muted(localized_copy("Calculating…")),
         },
         false,
@@ -1922,7 +1997,13 @@ fn review_page<'a>(
     if let (Some(fees), Some(parsed)) = (fees, parsed) {
         rows.push(dl_row(
             "Total",
-            text(bitcoin_text(fees + parsed, unit, ctx.balance_masked)).bold(),
+            text(bitcoin_text(
+                fees + parsed,
+                unit,
+                ticker,
+                ctx.balance_masked,
+            ))
+            .bold(),
             true,
         ));
     }
@@ -1994,7 +2075,7 @@ fn review_page<'a>(
             .push(
                 text(value.map_or_else(
                     || "—".to_string(),
-                    |value| bitcoin_text(value, unit, ctx.balance_masked),
+                    |value| bitcoin_text(value, unit, ticker, ctx.balance_masked),
                 ))
                 .size(22)
                 .bold(),
@@ -2144,7 +2225,12 @@ fn done_page<'a>(ctx: &TransferCtx<'a>, amount: &'a form::Value<String>) -> Tran
     if let Some(parsed) = parse_amount(amount, ctx.unit) {
         rows.push(dl_row(
             localized_copy("Amount"),
-            text(bitcoin_text(parsed, ctx.unit, ctx.balance_masked)),
+            text(bitcoin_text(
+                parsed,
+                ctx.unit,
+                ctx.ticker(ctx.direction.from_kind()),
+                ctx.balance_masked,
+            )),
             false,
         ));
     }
@@ -2612,6 +2698,7 @@ fn active_transfer<'a>(config: &GlobalViewConfig<'a>) -> Option<TransferScreen<'
         transfer_feerate_loading,
         transfer_feerate_preset,
         spark_send_fee_sat,
+        light_theme,
         ..
     } = *config;
     // Step machine:
@@ -2626,6 +2713,7 @@ fn active_transfer<'a>(config: &GlobalViewConfig<'a>) -> Option<TransferScreen<'
             cube_id,
             cube_name,
             chain,
+            light: light_theme,
             direction,
             has_vault,
             has_spark,
@@ -3248,6 +3336,7 @@ fn overview_total<'a>(
                 display_mode,
                 Some(Message::FlipDisplayMode),
             )
+            .with_btc_ticker(config.chain.ticker())
             .with_swap_focus(
                 landing_control_id(cube_id, "Hub", "total-flip-balance"),
                 Message::FocusAction,
@@ -5971,6 +6060,7 @@ mod tests {
             cube_id: config.cube_id,
             cube_name: config.cube_name,
             chain: config.chain,
+            light: config.light_theme,
             direction: config.transfer_direction.expect("a direction"),
             has_vault: config.has_vault,
             has_spark: config.has_spark,
@@ -6575,5 +6665,165 @@ mod tests {
                 assert!(review.contains("Sign transaction"));
             }
         }
+    }
+
+    /// A Bitcoin Blake2b Vault-to-Vault transfer names its coin BTCB2 and its
+    /// rail "Bitcoin Blake2b on-chain", and draws the gold Blake2b coin; the
+    /// same transfer on Bitcoin reads BTC and "Bitcoin on-chain" as before.
+    #[test]
+    fn blake2b_vault_transfer_names_btcb2_and_its_own_rail() {
+        let fixture = ViewFixture::new();
+        let amount = form::Value {
+            value: "0.001".to_string(),
+            valid: true,
+            warning: None,
+        };
+        let fee = Amount::from_sat(1_500);
+        let sent = Amount::from_sat(100_000);
+        for (chain, ticker, other, rail, other_rail) in [
+            (
+                ChainId::Bitcoin,
+                "BTC",
+                "BTCB2",
+                "Bitcoin on-chain",
+                "Bitcoin Blake2b on-chain",
+            ),
+            (
+                ChainId::BitcoinBlake2b,
+                "BTCB2",
+                "BTC",
+                "Bitcoin Blake2b on-chain",
+                "Bitcoin on-chain",
+            ),
+        ] {
+            let choices = [cube_choice("Archive", chain, None)];
+            let config = |step, page| {
+                let mut config =
+                    fixture.config(step, Some(TransferDirection::VaultToOtherCube), None);
+                config.chain = chain;
+                config.has_spark = false;
+                config.fiat_converter = None;
+                config.transfer_unit = BitcoinDisplayUnit::BTC;
+                config.entered_amount = &amount;
+                config.spend_tx_fees = Some(fee);
+                config.transfer_page = page;
+                config.other_cube.choices = &choices;
+                config.other_cube.selected = Some("Archive-id");
+                config.other_cube.unlocked = true;
+                config
+            };
+            let coins = |value: Amount| {
+                format!(
+                    "{} {}",
+                    value.to_formatted_string_with_unit(BitcoinDisplayUnit::BTC),
+                    ticker
+                )
+            };
+            let count = |i: &capture::Inspection, w: &str| {
+                i.text.iter().filter(|(value, _)| value == w).count()
+            };
+            // No whole-coin amount anywhere names the other chain's coin.
+            let names = |i: &capture::Inspection, coin: &str| {
+                i.text
+                    .iter()
+                    .filter(|(value, _)| value == coin || value.ends_with(&format!(" {coin}")))
+                    .count()
+            };
+
+            let details = inspect_dialog("transfer-btcb2-details", config(1, TransferPage::Amount));
+            assert_eq!(count(&details, ticker), 1, "{chain:?}: {:?}", details.text);
+            assert_eq!(
+                count(
+                    &details,
+                    &format!("Available {}", coins(Amount::from_sat(375_000)))
+                ),
+                1,
+                "{chain:?}: {:?}",
+                details.text
+            );
+            assert_eq!(count(&details, rail), 2, "{chain:?}: {:?}", details.text);
+            assert_eq!(count(&details, other_rail), 0, "{chain:?}");
+            assert_eq!(names(&details, other), 0, "{chain:?}: {:?}", details.text);
+
+            let review = inspect_dialog("transfer-btcb2-review", config(2, TransferPage::Amount));
+            assert_eq!(count(&review, rail), 2, "{chain:?}: {:?}", review.text);
+            assert_eq!(
+                count(&review, &coins(sent)),
+                3,
+                "{chain:?}: {:?}",
+                review.text
+            );
+            assert_eq!(
+                count(&review, &coins(fee)),
+                2,
+                "{chain:?}: {:?}",
+                review.text
+            );
+            assert_eq!(
+                count(&review, &coins(sent + fee)),
+                2,
+                "{chain:?}: {:?}",
+                review.text
+            );
+            assert_eq!(count(&review, other_rail), 0, "{chain:?}");
+            assert_eq!(names(&review, other), 0, "{chain:?}: {:?}", review.text);
+
+            // SATS is shared by both chains.
+            let mut sats = config(1, TransferPage::Amount);
+            sats.transfer_unit = BitcoinDisplayUnit::Sats;
+            let sats = inspect_dialog("transfer-btcb2-sats", sats);
+            assert_eq!(count(&sats, "SATS"), 1, "{chain:?}: {:?}", sats.text);
+            assert_eq!(names(&sats, "BTC") + names(&sats, "BTCB2"), 0, "{chain:?}");
+        }
+    }
+
+    /// The Vault's logo in the Transfer route tiles and menus is the gold
+    /// Bitcoin Blake2b coin on a Blake2b Cube; Spark and a Bitcoin Vault keep
+    /// the badged bitcoin logo.
+    #[test]
+    fn transfer_vault_logo_follows_the_chain() {
+        let fixture = ViewFixture::new();
+        let drawn = |chain, kind| {
+            let mut config = fixture.config(1, Some(TransferDirection::VaultToSpark), None);
+            config.chain = chain;
+            let ctx = menu_ctx(&config);
+            capture::inspect_rendered_filled(
+                "transfer-vault-logo",
+                ctx.logo(kind, 36.0),
+                (200, 200),
+                "dark",
+                theme::Theme::dark(),
+            )
+            .drawn_images()
+        };
+        let bitcoin_vault = drawn(ChainId::Bitcoin, WalletKind::Vault);
+        let blake2b_vault = drawn(ChainId::BitcoinBlake2b, WalletKind::Vault);
+        assert_ne!(bitcoin_vault, blake2b_vault);
+        assert_eq!(
+            blake2b_vault,
+            capture::inspect_rendered_filled(
+                "transfer-vault-logo-coin",
+                crate::app::view::chain_coin::<Message>(ChainId::BitcoinBlake2b, 36.0, false),
+                (200, 200),
+                "dark",
+                theme::Theme::dark(),
+            )
+            .drawn_images()
+        );
+        assert_eq!(
+            drawn(ChainId::Bitcoin, WalletKind::Spark),
+            drawn(ChainId::BitcoinBlake2b, WalletKind::Spark)
+        );
+        assert_eq!(
+            drawn(ChainId::BitcoinBlake2b, WalletKind::Spark),
+            capture::inspect_rendered_filled(
+                "transfer-spark-logo",
+                wallet_logo(WalletKind::Spark, 36.0),
+                (200, 200),
+                "dark",
+                theme::Theme::dark(),
+            )
+            .drawn_images()
+        );
     }
 }

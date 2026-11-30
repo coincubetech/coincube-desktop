@@ -2854,11 +2854,7 @@ fn opening_details<'a, M: 'a>(
 /// The Cube loader's Cube on a stage `height` px tall: compact where the
 /// quote, status and a stalled stage's action would otherwise crowd.
 fn opening_cube_size(height: f32) -> f32 {
-    if height < 640.0 {
-        crate::loader::CUBE_LOADER_COMPACT_SIZE
-    } else {
-        crate::loader::CUBE_LOADER_SIZE
-    }
+    crate::loader::cube_loader_size(height)
 }
 
 fn opening_face_content<'a, M: 'a>(

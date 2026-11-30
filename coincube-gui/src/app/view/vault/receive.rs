@@ -1124,8 +1124,11 @@ mod tests {
         let mut f = Fixture::populated();
         f.chain = crate::chain::ChainId::BitcoinBlake2b;
         let ready = capture::inspect("vault-receive-blake2b", f.view(), WIDE, appearance, theme);
-        assert!(ready.contains("Bitcoin Blake2b"));
-        assert!(ready.contains("Bitcoin Blake2b address"));
+        // Both route tiles name the asset exactly; no bare "Bitcoin" is left.
+        let exact = |needle: &str| ready.text.iter().filter(|(v, _)| v == needle).count();
+        assert_eq!(exact("Bitcoin Blake2b"), 2, "{:?}", ready.text);
+        assert_eq!(exact("Bitcoin"), 0, "{:?}", ready.text);
+        assert_eq!(exact("Bitcoin Blake2b address"), 1);
         assert!(!ready.contains("Bitcoin address"));
 
         let mut empty = Fixture::empty();
