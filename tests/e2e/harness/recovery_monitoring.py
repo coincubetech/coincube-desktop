@@ -18,15 +18,23 @@ NATIVE_TEST = "app::recovery_monitoring_e2e::posts_after_sync"
 API_TEST = "^TestRecoveryMonitoringE2EFixture$"
 
 
-def retained_case_directory(directory):
-    """Keep every attempt beneath the explicitly retained private run root."""
+def _retained_directory(directory, collection, prefix):
+    """Allocate private evidence without replacing any previous attempt."""
     root = Path(directory).absolute()
-    for path in (root, root / "cases"):
+    for path in (root, root / collection):
         path.mkdir(mode=0o700, exist_ok=True)
         info = path.stat()
         if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("recovery evidence directory must be owned, private and not a symlink")
-    return Path(tempfile.mkdtemp(prefix="case-", dir=root / "cases"))
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=root / collection))
+
+
+def retained_case_directory(directory):
+    return _retained_directory(directory, "cases", "case-")
+
+
+def retained_invocation_directory(directory):
+    return _retained_directory(directory, "invocations", "run-")
 
 
 def _git(root, *args):
@@ -42,8 +50,11 @@ def build_local(desktop, api, directory):
     sources = {}
     for name, root in (("coincube-desktop", desktop), ("coincube-api", api)):
         origin = _git(root, "remote", "get-url", "origin")
-        if origin not in (f"git@github.com:coincubetech/{name}.git",
-                          f"https://github.com/coincubetech/{name}.git"):
+        # Accept the current Desktop repository and its legacy checkout origin.
+        repositories = ("coincube-desktop", "coincube") if name == "coincube-desktop" else (name,)
+        if origin not in {prefix + repository + ".git"
+                          for repository in repositories
+                          for prefix in ("git@github.com:coincubetech/", "https://github.com/coincubetech/")}:
             raise ValueError("recovery participant has the wrong repository origin")
         sources[name] = {"sha": _git(root, "rev-parse", "HEAD"),
                          "dirty": bool(_git(root, "status", "--porcelain"))}
@@ -171,18 +182,33 @@ class LocalMonitoring:
         # another report while Connect is swept or the heir polls discovery.
         return code
 
-    def close(self):
+    def _signal_fixture(self, sig):
         if self.process.poll() is None:
             try:
-                if hasattr(self, "control"):
-                    self.request("POST", "/stop", control=True, status=204)
-                self.process.wait(timeout=5)
-            except Exception:
-                if self.process.poll() is None and os.getpgid(self.process.pid) == self.process.pid:
-                    os.killpg(self.process.pid, signal.SIGTERM)
-                self.process.wait(timeout=5)
-        code = self.process.returncode
-        self.process.stdout.close()
-        self.log.close()
+                if os.getpgid(self.process.pid) == self.process.pid:
+                    os.killpg(self.process.pid, sig)
+                else:
+                    self.process.send_signal(sig)
+            except ProcessLookupError:
+                pass  # The child exited between poll and signal.
+
+    def close(self):
+        try:
+            if self.process.poll() is None:
+                try:
+                    if hasattr(self, "control"):
+                        self.request("POST", "/stop", control=True, status=204)
+                    self.process.wait(timeout=5)
+                except Exception:
+                    self._signal_fixture(signal.SIGTERM)
+                    try:
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._signal_fixture(signal.SIGKILL)
+                        self.process.wait()
+            code = self.process.returncode
+        finally:
+            self.process.stdout.close()
+            self.log.close()
         if code:
             raise AssertionError("isolated Connect fixture failed; see private api.log")

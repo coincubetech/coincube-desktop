@@ -64,10 +64,12 @@ if "--qa-recovery-local" in args:
         if flag not in args or args.index(flag) + 1 >= len(args):
             raise SystemExit("Use --qa-recovery-local --qa-api-checkout /absolute/coincube-api --qa-recovery-run-dir /private/run.")
     sys.path.insert(0, str(root))
-    from harness.recovery_monitoring import build_local
+    from harness.recovery_monitoring import build_local, retained_invocation_directory
     directory = Path(args[args.index("--qa-recovery-run-dir") + 1]).absolute()
     os.umask(0o077)
     try:
+        directory = retained_invocation_directory(directory)
+        args[args.index("--qa-recovery-run-dir") + 1] = str(directory)
         receipt = build_local(root.parent.parent,
                               args[args.index("--qa-api-checkout") + 1], directory)
     except (OSError, ValueError, subprocess.SubprocessError):
