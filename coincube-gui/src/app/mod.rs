@@ -9947,6 +9947,17 @@ impl App {
                     Message::View(view::Message::SparkSend(msg)),
                 );
             }
+            // Receive is resident too: a payment to the address or invoice it
+            // shows, or a deposit claim it started, lands while the user is
+            // on another screen, and must still reach it so the "payment
+            // received" dialog opens there. Its own intents come only from
+            // its view, so this is the fallback while Receive is on screen.
+            msg @ Message::View(view::Message::SparkReceive(_)) => {
+                return self
+                    .panels
+                    .spark_receive
+                    .update(self.daemon.clone(), &self.cache, msg);
+            }
             msg => return self.route_current_panel_message(msg),
         }
 
@@ -18384,6 +18395,25 @@ mod received_dialog_tests {
         app.panels.spark_receive.hold_received_for_test();
         drop(app.update(arrival("a", 2_000)));
         drop(app.update(Message::View(view::Message::DismissReceivedCelebration)));
+        assert!(matches!(
+            app.panels.spark_receive.phase(),
+            state::spark::SparkReceivePhase::Idle
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Spark Receive gets its messages on any screen, so a payment it was
+    /// waiting for while the user is elsewhere still reaches it.
+    #[test]
+    fn spark_receive_hears_its_messages_off_screen() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("received-route-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        app.panels.current = Menu::Cube(menu::CubeSubMenu::Overview);
+        app.panels.spark_receive.hold_received_for_test();
+        drop(app.update(Message::View(view::Message::SparkReceive(
+            view::SparkReceiveMessage::Reset,
+        ))));
         assert!(matches!(
             app.panels.spark_receive.phase(),
             state::spark::SparkReceivePhase::Idle

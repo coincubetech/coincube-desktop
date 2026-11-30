@@ -42,11 +42,17 @@ impl ReceivedDialog {
 
     /// Adds a payment that arrived while the dialog is open. A payment
     /// already shown, reported again by another source, is not counted twice
-    /// ([`ReceivedPayment::same_payment`]).
+    /// ([`ReceivedPayment::same_payment`]); when the first report had no ID
+    /// and this one does, the shown payment takes it, so a later payment of
+    /// the same amount with another ID is still a payment of its own.
     pub fn push(&mut self, payment: ReceivedPayment) {
-        let seen = self.payments.iter().any(|p| p.same_payment(&payment));
-        if !seen {
-            self.payments.push(payment);
+        match self.payments.iter_mut().find(|p| p.same_payment(&payment)) {
+            Some(shown) => {
+                if shown.id.is_none() {
+                    shown.id = payment.id;
+                }
+            }
+            None => self.payments.push(payment),
         }
     }
 
@@ -415,6 +421,19 @@ mod tests {
         dialog.push(ReceivedPayment::spark_claim(10_000, None));
         dialog.push(sats(ReceivedWallet::Vault, 28_253, "tx-1"));
         assert_eq!(dialog.payments().len(), 3);
+    }
+
+    /// The watcher's report without an ID, then Spark Receive's with one:
+    /// the shown payment takes the ID, so a later payment of the same amount
+    /// with a different ID is not swallowed by it.
+    #[test]
+    fn a_duplicate_with_an_id_lends_it_to_the_shown_payment() {
+        let mut dialog = ReceivedDialog::new(ReceivedPayment::spark_claim(28_253, None));
+        dialog.push(sats(ReceivedWallet::Spark, 28_253, "pay-a"));
+        assert_eq!(dialog.payments().len(), 1);
+        assert_eq!(dialog.payments()[0].id.as_deref(), Some("pay-a"));
+        dialog.push(sats(ReceivedWallet::Spark, 28_253, "pay-b"));
+        assert_eq!(dialog.payments().len(), 2);
     }
 
     /// On a Bitcoin Blake2b Cube a Vault payment is in BTCB2; Spark is
