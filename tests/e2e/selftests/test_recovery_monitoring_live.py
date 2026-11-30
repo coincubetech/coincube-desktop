@@ -809,3 +809,14 @@ def test_native_report_reply_must_match_pinned_funding_block(runner, monkeypatch
     live.atomic_write(path, json.dumps({"nonce": process["nonce"], "result": report}).encode())
     with pytest.raises(Failed, match="public funding"): runner.report()
     assert "report" not in runner.artifacts
+
+
+@pytest.mark.parametrize("pending", [{}, [], None, 0, "", {"session_sha256": "invalid"}])
+def test_malformed_refresh_intent_never_retries_expired_session(runner, pending):
+    account = session(runner, "owner", "first")
+    live.atomic_write(runner.account_path("owner"), json.dumps(account).encode())
+    runner.artifacts["owner_refresh_pending"] = pending
+    runner.call = forbidden
+    with pytest.raises(Blocked) as error:
+        runner.account("owner")
+    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_AUTH_UNCERTAIN"

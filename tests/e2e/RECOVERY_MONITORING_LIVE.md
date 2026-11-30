@@ -66,9 +66,13 @@ timeout still preserves an uncertain outcome and blocks automatic owner restart.
 Once the actual owner process exits, the target is frozen. Resume never restarts
 that process or posts another heartbeat. Successful process-exit evidence and
 the nonce-bound private native reply are retained before explorer/audit reads.
-An interruption can resume those reads using the original verified binary
-archive, without the owner token or root. Missing success proof blocks rather
-than restarting the owner. The report, frozen audit set and original exit time
+An interruption can recover that durable success proof using the original
+verified binary archive without owner authentication, plan checks or the owner
+root. Public explorer reads need no owner session, but deployed audit reads
+still require an authorized owner Connect session and may refresh it. Missing
+audit authorization blocks observation; it is never treated as passed evidence.
+Resume does not restart the native owner or post a new heartbeat. Missing
+success proof blocks rather than restarting the owner. The report, frozen audit set and original exit time
 are published in one checkpoint write; retries preserve that shutdown time.
 The runner verifies public funding and
 native tip identity, premature heir denial, distinct already-mature wrong-chain
