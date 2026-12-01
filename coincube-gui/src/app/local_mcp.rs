@@ -222,6 +222,8 @@ pub struct Settings {
     /// feedback (lock, pause, revoke) drops it.
     #[cfg(any(target_os = "macos", windows))]
     claude_desktop_pending: Option<(String, std::path::PathBuf)>,
+    #[cfg(test)]
+    test_executable: Option<std::path::PathBuf>,
 }
 
 /// How a client's last Claude setup action ended, shown beside that client.
@@ -233,8 +235,7 @@ pub(crate) enum SetupStatus {
     /// The bundle could not be written or opened; nothing was copied.
     #[cfg(any(target_os = "macos", windows))]
     ClaudeDesktopFailed,
-    /// No adapter path could be derived from the running executable, so
-    /// there is nothing to register; nothing was copied.
+    /// The MCP adapter file could not be found beside the app.
     AdapterMissing,
 }
 pub(crate) struct PairingContext<'a> {
@@ -401,7 +402,7 @@ impl Settings {
     pub fn revoke(&mut self) {
         // Runtime suspension only. Explicit durable revocation is RevokePair.
         self.revoke_confirmation = None;
-        self.clear_setup_feedback();
+        self.reset_setup();
         self.paired.clear();
         self.revoke_legacy();
     }
@@ -1114,7 +1115,6 @@ impl Settings {
         None
     }
     fn set_enabled(&mut self, value: bool) {
-        self.clear_setup_feedback();
         self.revoke();
         self.clear_pairing_selection();
         self.client_name.clear();
@@ -1144,7 +1144,7 @@ impl Settings {
             return None;
         }
         self.revoke_confirmation = None;
-        self.clear_setup_feedback();
+        self.reset_setup();
         self.paired.retain(|runtime| runtime.id != id);
         if let Some(store) = &mut self.pairing_store {
             if store.remove(&id).is_err() {
@@ -1154,11 +1154,15 @@ impl Settings {
         None
     }
 
-    /// Forget which client's setup feedback is showing, so at most one
-    /// setup status is visible and none survives a pause, lock or revoke.
+    /// Clear the visible outcome without interrupting an in-flight handoff.
     fn clear_setup_feedback(&mut self) {
         self.copied = None;
         self.setup = None;
+    }
+
+    /// Clear feedback and invalidate any in-flight handoff.
+    fn reset_setup(&mut self) {
+        self.clear_setup_feedback();
         #[cfg(any(target_os = "macos", windows))]
         {
             self.claude_desktop_pending = None;
@@ -1192,28 +1196,51 @@ impl Settings {
             .find(|client| client.id == id)
     }
 
-    /// The adapter installed beside the running executable.
-    fn installed_adapter() -> Option<std::path::PathBuf> {
+    fn adapter_sibling(executable: &std::path::Path) -> Option<std::path::PathBuf> {
         Some(
-            std::env::current_exe()
-                .ok()?
+            executable
                 .parent()?
                 .join(format!("coincube-mcp{}", std::env::consts::EXE_SUFFIX)),
         )
     }
 
+    /// The adapter file installed beside the running executable.
+    fn installed_adapter(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        let executable = self
+            .test_executable
+            .clone()
+            .or_else(|| std::env::current_exe().ok())?;
+        #[cfg(not(test))]
+        let executable = std::env::current_exe().ok()?;
+        Self::adapter_sibling(&executable).filter(|adapter| adapter.is_file())
+    }
+
+    /// Model the packaged layout without writing into Cargo's output directory.
+    #[cfg(test)]
+    fn create_test_adapter(root: &std::path::Path) -> std::path::PathBuf {
+        let executable = root.join("coincube");
+        std::fs::File::create(Self::adapter_sibling(&executable).unwrap()).unwrap();
+        executable
+    }
+
     fn copy_pair(&mut self, id: String, cube_id: &str) -> Option<String> {
         let client = self.paired_client(&id, cube_id)?;
         let store = self.pairing_store.as_ref()?;
+        let Some(adapter) = self.installed_adapter() else {
+            self.reset_setup();
+            self.setup = Some((id, SetupStatus::AdapterMissing));
+            return None;
+        };
         let config = client_config(
             &server_key(&id),
             serde_json::json!({
-                "command": Self::installed_adapter()?,
+                "command": adapter,
                 "env": {"COINCUBE_MCP_PAIRING": store.location.locator(&id), "COINCUBE_MCP_CREDENTIAL": client.credential}
             }),
         );
         if config.is_some() {
-            self.clear_setup_feedback();
+            self.reset_setup();
             self.copied = Some(id);
         }
         config
@@ -1226,7 +1253,7 @@ impl Settings {
     /// error and copies nothing.
     #[cfg(any(target_os = "macos", windows))]
     fn prepare_claude_desktop(&mut self, id: String, cube_id: &str) {
-        let adapter = Self::installed_adapter();
+        let adapter = self.installed_adapter();
         if self.paired_client(&id, cube_id).is_none() {
             return;
         }
@@ -1237,7 +1264,7 @@ impl Settings {
         else {
             return;
         };
-        self.clear_setup_feedback();
+        self.reset_setup();
         let Some(adapter) = adapter else {
             self.setup = Some((id, SetupStatus::AdapterMissing));
             return;
@@ -1313,7 +1340,7 @@ impl Settings {
     /// Copy the one-line Claude Code registration command. It contains the
     /// credential, so it is only ever placed on the clipboard, never rendered.
     fn copy_claude_code(&mut self, id: String, cube_id: &str) -> Option<String> {
-        let adapter = Self::installed_adapter();
+        let adapter = self.installed_adapter();
         let client = self.paired_client(&id, cube_id)?;
         let store = self.pairing_store.as_ref()?;
         let command = adapter.map(|adapter| {
@@ -1324,7 +1351,7 @@ impl Settings {
                 &client.credential,
             )
         });
-        self.clear_setup_feedback();
+        self.reset_setup();
         self.setup = Some((
             id,
             if command.is_some() {
@@ -2473,8 +2500,10 @@ mod tests {
                 .unwrap()
             };
             let spark = spark_wallet();
+            let test_executable = Settings::create_test_adapter(&root);
             let attach = |create| Settings {
                 enabled: true,
+                test_executable: Some(test_executable.clone()),
                 pairing_location: Some(location.clone()),
                 pairing_store: Some(
                     pairings::Store::open(
@@ -3310,8 +3339,10 @@ mod tests {
             let location = pairings::Location::new(&root, chain, "mcp-paired-fixture").unwrap();
             // Synthetic native consent / test wrapping key. Actual packaged UI
             // and OS-keystore acceptance are separate signed-artifact checks.
+            let test_executable = Settings::create_test_adapter(&root);
             let attach = |create| Settings {
                 enabled: true,
+                test_executable: Some(test_executable.clone()),
                 pairing_location: Some(location.clone()),
                 pairing_store: Some(
                     pairings::Store::open(
@@ -4637,6 +4668,7 @@ mod feature_flag_tests {
             super::super::session::open_without_pin(cube);
             let mut settings = Settings {
                 enabled: true,
+                test_executable: Some(root.join("coincube")),
                 pairing_location: Some(location.clone()),
                 pairing_store: Some(
                     pairings::Store::open(location, zeroize::Zeroizing::new([29; 32]), true)
@@ -4676,6 +4708,37 @@ mod feature_flag_tests {
             let id = client.id.clone();
             let key = server_key(&id);
 
+            for message in [
+                Message::CopyPair(id.clone()),
+                Message::CopyClaudeCode(id.clone()),
+            ] {
+                assert!(settings.update(message, None, None, true, cube).is_none());
+                assert_eq!(
+                    settings.setup,
+                    Some((id.clone(), SetupStatus::AdapterMissing))
+                );
+            }
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                settings.update(
+                    Message::AddToClaudeDesktop(id.clone()),
+                    None,
+                    None,
+                    true,
+                    cube,
+                );
+                assert!(settings.pending_claude_desktop().is_none());
+                assert_eq!(
+                    settings.setup,
+                    Some((id.clone(), SetupStatus::AdapterMissing))
+                );
+            }
+
+            let executable = Settings::create_test_adapter(&root);
+            assert_eq!(
+                settings.installed_adapter(),
+                Settings::adapter_sibling(&executable)
+            );
             let command = settings
                 .update(Message::CopyClaudeCode(id.clone()), None, None, true, cube)
                 .expect("an available client copies its Claude Code command");
@@ -4715,6 +4778,9 @@ mod feature_flag_tests {
                     "only the pending bundle's answer copies the credential"
                 );
                 assert!(settings.setup.is_none());
+                assert_eq!(settings.managing.as_deref(), Some(id.as_str()));
+                settings.update(Message::ManageClient(id.clone()), None, None, true, cube);
+                assert!(settings.managing.is_none());
                 let copied = settings
                     .update(
                         open_claude_desktop_bundle(pending_id, bundle),
@@ -4779,7 +4845,7 @@ mod feature_flag_tests {
                     cube,
                 );
                 let (pending_id, bundle) = settings.pending_claude_desktop().unwrap();
-                settings.clear_setup_feedback();
+                settings.revoke();
                 assert!(settings
                     .update(
                         open_claude_desktop_bundle(pending_id, bundle),
@@ -4790,6 +4856,7 @@ mod feature_flag_tests {
                     )
                     .is_none());
                 assert!(settings.setup.is_none());
+                refresh(&mut settings);
                 for path in client_setup::test_open::opened() {
                     if path.file_name() == Some(format!("{key}.mcpb").as_ref()) {
                         let _ = std::fs::remove_dir_all(path.parent().unwrap());

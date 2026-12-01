@@ -604,7 +604,11 @@ fn client_controls<'a>(
         )),
         None => client_copy_feedback(settings, copied, available),
     });
-    finish_client_controls(body, client, runtime, available)
+    finish_client_controls(
+        body,
+        #[cfg(any(feature = "mcp-transactions", feature = "mcp-proposals"))]
+        (client, runtime, available),
+    )
 }
 
 /// The status shown once Claude Desktop setup handed the bundle off. macOS
@@ -644,9 +648,12 @@ fn client_copy_feedback(settings: &Settings, copied: bool, available: bool) -> U
 /// cards and the disclosure frame shared by every client-controls state.
 fn finish_client_controls<'a>(
     mut body: Column<'a, view::Message, theme::Theme>,
-    client: &'a pairings::Client,
-    runtime: Option<&'a super::PairedRuntime>,
-    available: bool,
+    #[cfg(any(feature = "mcp-transactions", feature = "mcp-proposals"))]
+    (client, runtime, available): (
+        &'a pairings::Client,
+        Option<&'a super::PairedRuntime>,
+        bool,
+    ),
 ) -> Ui<'a> {
     body = body.push(muted(localized_copy(
         "Maple AI Desktop: not verified yet. ChatGPT: can't connect — it supports only remote MCP servers, and COINCUBE serves AI access only on this computer."

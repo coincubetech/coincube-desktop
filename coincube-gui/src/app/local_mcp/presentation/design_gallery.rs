@@ -84,6 +84,7 @@ impl Fixture {
     fn settings(&self, cube: &str) -> Settings {
         let location = self.location(cube);
         Settings {
+            test_executable: Some(Settings::create_test_adapter(&self.root)),
             pairing_location: Some(location.clone()),
             pairing_store: Some(
                 pairings::Store::open(location, zeroize::Zeroizing::new([64; 32]), true).unwrap(),
@@ -371,14 +372,17 @@ fn ai_access_state_gallery() {
         }
     }
 
-    // 6e. No adapter path could be derived, so setup copied nothing.
+    // 6e. A missing adapter file prevents setup from copying anything.
     let mut missing = fx.paired("gallery-06e");
     fx.restore("gallery-06e", &mut missing);
     let id = missing.pairing_store.as_ref().unwrap().clients()[0]
         .id
         .clone();
     missing.managing = Some(id.clone());
-    missing.setup = Some((id, super::super::SetupStatus::AdapterMissing));
+    missing.test_executable = Some(fx.root.join("missing-install").join("coincube"));
+    assert!(missing
+        .update(Message::CopyClaudeCode(id), None, None, true, "gallery-06e")
+        .is_none());
     let missing = leak(missing);
     let page = render("06e-adapter-missing", || view_for_cube(missing, true));
     assert!(page.contains("COINCUBE's MCP adapter isn't installed next to the app."));
