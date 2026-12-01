@@ -559,63 +559,68 @@ fn startup_error_keeps_its_actions_on_a_short_zoomed_window() {
                 (768, crate::loader::CUBE_LOADER_SIZE),
             ] {
                 for screen in ["loader", "launcher-opening"] {
-                    let at = format!(
-                        "startup-error-{:?}-{}-{}-{}",
-                        language,
-                        screen,
-                        height,
-                        quote.text.len()
-                    );
-                    let view = render_in(language, || {
-                        if screen == "loader" {
-                            crate::loader::view(&error, quote)
-                        } else {
-                            opening_body(
-                                project_opening("Everyday", ChainId::Bitcoin),
-                                &error,
-                                quote,
-                                false,
-                            )
-                        }
-                    });
-                    let shown = capture::inspect_rendered_filled(
-                        &at,
-                        view,
-                        (1024, height),
-                        "dark",
-                        Theme::dark(),
-                    );
-                    let cubes = shown.turning_cubes();
-                    assert_eq!(cubes.len(), 1, "{}: {:?}", at, cubes);
-                    if screen == "loader" {
-                        assert_eq!(cubes[0].width, side, "{}", at);
-                    }
-                    for action in [
-                        render_in(language, || coincube_ui::locale::Text::Back.get()),
-                        render_in(language, || coincube_ui::locale::Text::Retry.get()),
-                    ] {
-                        let bounds = shown
-                            .text_bounds(action)
-                            .unwrap_or_else(|| panic!("{}: {} missing", at, action));
-                        assert!(
-                            bounds.height >= 16.0,
-                            "{}: {} squeezed: {:?}",
-                            at,
-                            action,
-                            bounds
-                        );
-                        if screen == "loader" {
-                            assert!(
-                                bounds.y + bounds.height <= height as f32,
-                                "{}: {} below the window: {:?}",
-                                at,
-                                action,
-                                bounds
-                            );
-                        }
-                    }
+                    assert_startup_error_actions(&error, quote, language, height, side, screen);
                 }
             }
+        }
+    }
+}
+
+fn assert_startup_error_actions(
+    error: &crate::loader::Step,
+    quote: &Quote,
+    language: Language,
+    height: u32,
+    side: f32,
+    screen: &str,
+) {
+    let at = format!(
+        "startup-error-{:?}-{}-{}-{}",
+        language,
+        screen,
+        height,
+        quote.text.len()
+    );
+    let view = render_in(language, || {
+        if screen == "loader" {
+            crate::loader::view(error, quote)
+        } else {
+            opening_body(
+                project_opening("Everyday", ChainId::Bitcoin),
+                error,
+                quote,
+                false,
+            )
+        }
+    });
+    let shown = capture::inspect_rendered_filled(&at, view, (1024, height), "dark", Theme::dark());
+    let cubes = shown.turning_cubes();
+    assert_eq!(cubes.len(), 1, "{}: {:?}", at, cubes);
+    if screen == "loader" {
+        assert_eq!(cubes[0].width, side, "{}", at);
+    }
+    for action in [
+        render_in(language, || coincube_ui::locale::Text::Back.get()),
+        render_in(language, || coincube_ui::locale::Text::Retry.get()),
+    ] {
+        let bounds = shown
+            .text_bounds(action)
+            .unwrap_or_else(|| panic!("{}: {} missing", at, action));
+        assert!(
+            bounds.height >= 16.0,
+            "{}: {} squeezed: {:?}",
+            at,
+            action,
+            bounds
+        );
+        if screen == "loader" {
+            assert!(
+                bounds.y + bounds.height <= height as f32,
+                "{}: {} below the window: {:?}",
+                at,
+                action,
+                bounds
+            );
         }
     }
 }

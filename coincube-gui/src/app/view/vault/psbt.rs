@@ -156,42 +156,7 @@ fn replay_status_view<'a>(pill: &ReplayPill<'a>) -> Element<'a, Message> {
             );
     }
     if pill.review.status().needs_acknowledgement() {
-        if pill.checking {
-            column = column.push(
-                Row::new()
-                    .align_y(Alignment::End)
-                    .push(
-                        p2_regular(localized_copy(replay::CHECKING_COPY))
-                            .style(theme::text::secondary)
-                            .wrapping(Wrapping::Word),
-                    )
-                    .push(spinner::ellipsis(|dots| {
-                        p2_regular(dots).style(theme::text::secondary)
-                    })),
-            );
-        } else if !pill.unresolved.is_empty() {
-            let (noun, verb) = if pill.unresolved.len() == 1 {
-                (localized_copy("input"), localized_copy("exists"))
-            } else {
-                (localized_copy("inputs"), localized_copy("exist"))
-            };
-            column = column.push(
-                p2_regular(localized_format!(
-                    "Could not check whether {} {} {} also on Bitcoin (Connect did not answer). \
-                     You can still send after acknowledging below; the check is retried after \
-                     the next sync.",
-                    "No se pudo comprobar si {} {} {} también en Bitcoin porque Connect no respondió. Puedes enviar después de confirmar abajo. La comprobación se repetirá tras la próxima sincronización.",
-                    noun,
-                    pill.unresolved
-                        .iter()
-                        .map(|i| i.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    verb
-                ))
-                .style(theme::text::warning),
-            );
-        }
+        column = column.push_maybe(replay_input_check_view(pill));
         let acknowledged = pill.review.acknowledgement_covers(&pill.entangled);
         column = column.push(
             checkbox(acknowledged)
@@ -225,6 +190,49 @@ fn replay_status_view<'a>(pill: &ReplayPill<'a>) -> Element<'a, Message> {
         );
     }
     column.into()
+}
+
+fn replay_input_check_view<'a>(pill: &ReplayPill<'a>) -> Option<Element<'a, Message>> {
+    if pill.checking {
+        Some(
+            Row::new()
+                .align_y(Alignment::End)
+                .push(
+                    p2_regular(localized_copy(replay::CHECKING_COPY))
+                        .style(theme::text::secondary)
+                        .wrapping(Wrapping::Word),
+                )
+                .push(spinner::ellipsis(|dots| {
+                    p2_regular(dots).style(theme::text::secondary)
+                }))
+                .into(),
+        )
+    } else if !pill.unresolved.is_empty() {
+        let (noun, verb) = if pill.unresolved.len() == 1 {
+            (localized_copy("input"), localized_copy("exists"))
+        } else {
+            (localized_copy("inputs"), localized_copy("exist"))
+        };
+        Some(
+            p2_regular(localized_format!(
+                "Could not check whether {} {} {} also on Bitcoin (Connect did not answer). \
+                 You can still send after acknowledging below; the check is retried after \
+                 the next sync.",
+                "No se pudo comprobar si {} {} {} también en Bitcoin porque Connect no respondió. Puedes enviar después de confirmar abajo. La comprobación se repetirá tras la próxima sincronización.",
+                noun,
+                pill.unresolved
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                verb
+            ))
+            .style(theme::text::warning)
+                .into(),
+        )
+    } else {
+        None
+    }
 }
 
 /// What the detail page's inline delete shows.
