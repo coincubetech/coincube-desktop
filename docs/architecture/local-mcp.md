@@ -19,8 +19,9 @@ GUI coordinates PSBT review and existing Connect/phone signing. MCP can prepare
 an unsigned transaction through a separately scoped native service; approval,
 signing and broadcasting remain native actions. PIN/passkey unlocking lives in `services/unlock`
 and `services/passkey`; `app/session` caches unlocked material. MCP never reads
-these secrets. Liquid and Spark have distinct SDK-backed interfaces through
-`app/wallets`; they are not represented as Vaults by this implementation.
+these secrets. Spark has a distinct SDK-backed interface through `app/wallets`
+and the out-of-process bridge; it is not represented as a Vault. AI access reads
+it only through `app/local_mcp/spark.rs` (see below).
 
 Tests use Rust unit/integration tests, injectable daemon backends, and pytest
 regtest tests (`tests/`). GUI build needs protoc and the existing SDK dependency
@@ -33,6 +34,8 @@ new adapter executable.
   Unix socket host; official Rust `rmcp` SDK adapter behind the `adapter` feature.
 - `coincube-gui/src/app/local_mcp.rs`: trusted settings, active-Vault service
   implementation, minimized projections from existing wallet APIs.
+- `coincube-gui/src/app/local_mcp/spark.rs`: read-only Spark projection over the
+  bridge's `GetInfo` and `ListPayments`, polled per request with no subscriptions.
 - `coincube-mcp`: STDIO binary launched by the AI host; one fixed typed request per
   authenticated local IPC connection, no wallet engine, database or AI SDK.
 - Cube Settings → AI access: opt-in, wallet scope and capability selection,
@@ -43,9 +46,11 @@ new adapter executable.
   `docs/mcp/README.md`.
 
 The service supports macOS/Linux/Windows and embedded Vault daemons on Bitcoin,
-Testnet4, Regtest, Bitcoin Blake2b and Bitcoin Blake2b Testnet4. External daemon
+Testnet4, Regtest, Bitcoin Blake2b and Bitcoin Blake2b Testnet4, and read-only
+access to the Cube's Spark wallet on Bitcoin and Regtest only. External daemon
 clients log raw RPC responses at debug level and are excluded; imported non-Vault
-policies, Liquid and Spark are also excluded. Unix sockets live in a randomly
+policies and Liquid are also excluded. No MCP operation sends, receives or
+prepares a Spark, Lightning or token payment. Unix sockets live in a randomly
 created mode-0700 session directory; no TCP/HTTP listener exists. A 256-bit random bearer secret,
 separate from all wallet/Connect credentials, authenticates each request. Client
 names are display labels, never authentication. The UI can pair up to 16 clients
@@ -90,9 +95,11 @@ registry under each network's `mcp-pairings` directory. The dedicated wrapping
 key uses the existing device-secret OS-keystore backend with a separate account
 derived from canonical datadir, chain and Cube identity; it is never the seed,
 PIN or Cube unlock key. Existing ciphertext with a missing/unavailable wrapping
-key is not reset. Context and schema are authenticated; each read pairing also
-pins the exact wallet storage ID and descriptor digest. The real reader checks
-the daemon's chain and descriptor before returning wallet data.
+key is not reset. Context and schema are authenticated; each Vault read pairing
+also pins the exact wallet storage ID and descriptor digest. The real reader checks
+the daemon's chain and descriptor before returning wallet data. A Spark read
+pairing pins a hash of the chain and the Cube's master-signer fingerprint. That
+hash is a binding, not a secret, and is stored only inside the encrypted registry.
 
 A cross-process exclusive owner lock covers registry mutation and the entire
 runtime endpoint lifetime. Atomic private-file publication gives each client a
@@ -128,24 +135,31 @@ or reset when it may have leaked.
 
 - `coincube_get_capabilities`: static build support, independent of installed
   wallets and live consent. It cannot authorize operations or reach the desktop.
-  Schema version 2 reports both preparation workflows enabled in normal builds
-  and exact supported `networks` lists, never live consent.
-- `coincube_list_wallets`: one authorized active Vault, opaque session wallet ID and
-  exact chain identity in `network`.
-- `coincube_get_wallet_summary`: current daemon balances in satoshis and sync state;
-  no promise that a policy is presently satisfiable. Identity and health are
+  Schema version 3 reports both preparation workflows enabled in normal builds,
+  exact supported `networks` lists and `spark_read_support` (read-only Spark on
+  `bitcoin` and `regtest`, no payment preparation), never live consent.
+- `coincube_list_wallets`: only the wallets the client was paired with (the
+  active Vault, the Spark wallet, or both), each with an opaque per-client wallet
+  ID, `wallet_type` and exact chain identity in `network`.
+- `coincube_get_wallet_summary`: for a Vault, current daemon balances in
+  satoshis and sync state; for Spark, `balance_sats` and any USDB balance as a
+  separate asset in base units, never satoshis. For the Vault there is
+  no promise that a policy is presently satisfiable. Vault identity and health are
   checked before and after the coin read. A pending rescan prevents `synced`;
   chain alerts and invalid sync progress report `sync_failing`. Existing
   full-scan, startup-poll and repeated-poll-failure checks also apply. Only coarse
   health is exposed, never backend messages or scan timestamps.
-- `coincube_get_transactions`: bounded confirmed history, newest-first; no labels,
-  scripts, addresses or chain transaction ids. Each row carries a session activity
+- `coincube_get_transactions`: at most 50 rows, newest-first; no labels,
+  scripts, addresses or chain transaction ids. Vault history is confirmed only;
+  Spark rows can also be `pending` or `failed` and carry no amount, time,
+  invoice, payment hash, Lightning address, txid, token id or memo. Each row carries a session activity
   id that changes on the next unlock and differs per client. Limits avoid inventing
-  unsupported cursor semantics. History returns `wallet_unavailable` unless
-  identity and health checks pass before and after the query, so an incomplete
+  unsupported cursor semantics. Vault history returns `wallet_unavailable` unless
+  identity and health checks pass before and after the query (Spark history
+  unless the wallet completes a sync first), so an incomplete
   empty result is not presented as authoritative. This is not an atomic chain
   snapshot and does not freeze subsequent updates.
-- `coincube_get_wallet_policy_summary`: script type, deterministic signing thresholds
+- `coincube_get_wallet_policy_summary`: Vault only; script type, deterministic signing thresholds
   and key counts, recovery delays in blocks. No prediction of recovery eligibility.
 
 Companion tool dispatch is gated by the same default-enabled `native-proposals`

@@ -456,12 +456,17 @@ the Spending-policy summary is Vault-only.
   wallet not loaded or changed** (a Vault and Spark client reads **Paused · Wallet
   not loaded or changed**) and answers nothing until the same wallets are loaded
   again.
+- **Downgrading.** Builds before Spark access cannot read a registry that holds
+  a Spark pairing, so downgrading below this build suspends every client of that
+  Cube until you upgrade again. Nothing is deleted. Revoke the Spark clients first
+  if you must downgrade.
 - **Summary.** `balance_sats` is the Bitcoin balance in satoshis. A USDB balance
   is reported only as a separate `assets` entry (`asset:"usdb"`, `base_units` as
   a decimal string, `decimals`, `ticker:"USDB"`); it is never added to or
   reported as satoshis. `sync_state` is `synced` when the Spark wallet completes a
-  sync within three seconds of the request. Otherwise COINCUBE Desktop returns its
-  last known balance as `syncing`, or `wallet_unavailable` when there is none.
+  sync within three seconds of the request. When the sync fails or takes longer,
+  COINCUBE Desktop returns the balance from the wallet's last sync as `syncing`,
+  or `wallet_unavailable` when there is none.
 - **History.** History is read only after a completed sync (otherwise
   `wallet_unavailable`). Rows contain only an opaque activity id, `kind` and
   `status`. A received payment that was converted between Bitcoin and USDB

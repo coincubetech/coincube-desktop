@@ -56,6 +56,8 @@ pub struct Capabilities {
     /// Version of this capability document, not the negotiated MCP version.
     pub schema_version: u32,
     /// Supported wallet/backend family, not an installed-wallet inventory.
+    /// The value predates Spark and is kept for compatibility;
+    /// `spark_read_support` extends the family with read-only Spark wallets.
     pub wallet_family: String,
     /// Whether every wallet-data read needs an existing Vault. False since
     /// schema version 3: an authorized Spark wallet is readable without one.
