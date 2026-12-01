@@ -450,6 +450,28 @@ fn client_controls<'a>(
             .load(Ordering::Relaxed)
     });
     let copied = settings.copied.as_deref() == Some(client.id.as_str());
+    let command_copied = settings.claude_code_copied.as_deref() == Some(client.id.as_str());
+    #[cfg(any(target_os = "macos", windows))]
+    let desktop_opened = settings
+        .claude_desktop
+        .as_ref()
+        .and_then(|(id, opened)| (id == &client.id).then_some(*opened));
+    let can_setup = !settings.pairing_poisoned && available;
+    #[allow(unused_mut)]
+    let mut guided = Vec::new();
+    #[cfg(any(target_os = "macos", windows))]
+    guided.push(action(
+        format!("tenshu.ai-access.client.{}.claude-desktop", client.id),
+        "Add to Claude Desktop",
+        can_setup.then(|| message(Message::AddToClaudeDesktop(client.id.clone()))),
+        theme::design::button::ActionKind::Secondary,
+    ));
+    guided.push(action(
+        format!("tenshu.ai-access.client.{}.claude-code", client.id),
+        "Copy Claude Code command",
+        can_setup.then(|| message(Message::CopyClaudeCode(client.id.clone()))),
+        theme::design::button::ActionKind::Secondary,
+    ));
     #[allow(unused_mut)]
     let mut body = Column::new()
         .spacing(10)
@@ -459,13 +481,13 @@ fn client_controls<'a>(
             "Etiqueta no verificada · {} solicitudes en esta sesión (no indica conexión)",
             calls
         )))
+        .push(iced::widget::Row::from_vec(guided).spacing(8))
         .push(
             row![
                 action(
                     format!("tenshu.ai-access.client.{}.copy", client.id),
-                    "Copy private client configuration",
-                    (!settings.pairing_poisoned && available)
-                        .then(|| message(Message::CopyPair(client.id.clone()))),
+                    "Copy configuration for other apps",
+                    can_setup.then(|| message(Message::CopyPair(client.id.clone()))),
                     theme::design::button::ActionKind::Secondary
                 ),
                 action(
@@ -476,30 +498,76 @@ fn client_controls<'a>(
                 ),
             ]
             .spacing(8),
-        )
-        .push(if copied && available {
+        );
+    #[cfg(any(target_os = "macos", windows))]
+    if let Some(opened) = desktop_opened {
+        body = body.push(Ui::from(if opened {
             column![
-                page::status(page::Status::Ok, localized_copy("Copied")),
+                page::status(page::Status::Ok, localized_copy("Opened in Claude Desktop")),
                 muted(localized_copy(
-                    "Paste into this app's MCP settings, then clear your clipboard."
+                    "Paste the credential from your clipboard into the COINCUBE pairing credential field, then clear your clipboard."
                 )),
             ]
             .spacing(4)
-            .into()
-        } else if settings.pairing_poisoned {
-            Ui::from(muted(localized_copy(
-                "Copy is unavailable after a storage error.",
-            )))
-        } else if available {
-            Ui::from(muted(localized_copy(
-                "It works like a password. Keep it out of chats.",
-            )))
         } else {
-            Ui::from(muted(localized_copy(
-                "Copy works while the client is available.",
-            )))
-        });
+            column![
+                page::status(
+                    page::Status::Bad,
+                    localized_copy("Couldn't open Claude Desktop")
+                ),
+                muted(localized_copy(
+                    "Is it installed? The copy actions work either way."
+                )),
+            ]
+            .spacing(4)
+        }));
+        return finish_client_controls(body, client, runtime, available);
+    }
+    body = body.push(if command_copied {
+        column![
+            page::status(page::Status::Ok, localized_copy("Copied")),
+            muted(localized_copy(
+                "Command copied. Run it in Terminal, then clear your clipboard. Your shell may save it in its history."
+            )),
+        ]
+        .spacing(4)
+        .into()
+    } else if copied && available {
+        column![
+            page::status(page::Status::Ok, localized_copy("Copied")),
+            muted(localized_copy(
+                "Paste into this app's MCP settings, then clear your clipboard."
+            )),
+        ]
+        .spacing(4)
+        .into()
+    } else if settings.pairing_poisoned {
+        Ui::from(muted(localized_copy(
+            "Copy is unavailable after a storage error.",
+        )))
+    } else if available {
+        Ui::from(muted(localized_copy(
+            "It works like a password. Keep it out of chats.",
+        )))
+    } else {
+        Ui::from(muted(localized_copy(
+            "Copy works while the client is available.",
+        )))
+    });
+    finish_client_controls(body, client, runtime, available)
+}
 
+/// Which local apps have a verified setup path, then the draft and proposal
+/// cards and the disclosure frame shared by every client-controls state.
+fn finish_client_controls<'a>(
+    mut body: Column<'a, view::Message, theme::Theme>,
+    client: &'a pairings::Client,
+    runtime: Option<&'a super::PairedRuntime>,
+    available: bool,
+) -> Ui<'a> {
+    body = body.push(muted(localized_copy(
+        "Maple AI Desktop: not verified yet. ChatGPT: can't connect — it supports only remote MCP servers, and COINCUBE serves AI access only on this computer."
+    )));
     #[cfg(feature = "mcp-transactions")]
     if let Some(service) = runtime
         .filter(|_| available)

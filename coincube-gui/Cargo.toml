@@ -190,13 +190,15 @@ pgp = "0.16"
 # gated to Unix.
 tar = { version = "0.4", default-features = false }
 flate2 = { version = "1.0", default-features = false }
-hostname = "0.4.2"
-
-[target.'cfg(windows)'.dependencies]
+# Windows Bitcoin Core/Knots archives are zip, and the AI access page writes a
+# stored (uncompressed) zip as a Claude Desktop .mcpb bundle on macOS/Windows.
 zip = { version = "0.6", default-features = false, features = [
 	"bzip2",
 	"deflate",
 ] }
+hostname = "0.4.2"
+
+[target.'cfg(windows)'.dependencies]
 # `webauthn.dll` bindings for the native Windows passkey backend, replacing the
 # iced_wry webview. PRF is available from WebAuthn API version 6
 # (make-credential) and version 8 (`pPRFGlobalEval` on get-assertion), probed at

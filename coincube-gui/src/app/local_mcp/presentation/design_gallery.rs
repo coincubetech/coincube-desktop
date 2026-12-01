@@ -270,8 +270,107 @@ fn ai_access_state_gallery() {
         "Copied",
         "not a connection status",
         "Unverified label",
+        "Copy Claude Code command",
+        "Copy configuration for other apps",
+        "Maple AI Desktop: not verified yet.",
+        "ChatGPT: can't connect",
     ] {
         assert!(page.contains(label), "{}", label);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    assert!(page.contains("Add to Claude Desktop"));
+    #[cfg(not(any(target_os = "macos", windows)))]
+    assert!(
+        !page.contains("Add to Claude Desktop"),
+        "Claude Desktop has no Linux build, so its setup is hidden"
+    );
+    for action in ["claude-code", "copy"] {
+        assert!(page.has_focus(iced::advanced::widget::Id::from(format!(
+            "tenshu.ai-access.client.{first}.{action}"
+        ))));
+    }
+    assert_eq!(
+        page.has_focus(iced::advanced::widget::Id::from(format!(
+            "tenshu.ai-access.client.{first}.claude-desktop"
+        ))),
+        cfg!(any(target_os = "macos", windows))
+    );
+
+    // 6b. The Claude Code command was copied: it is never shown, only the
+    // reminder to clear the clipboard and that shell history may keep it.
+    let mut command = fx.paired("gallery-06b");
+    fx.restore("gallery-06b", &mut command);
+    let client = command.pairing_store.as_ref().unwrap().clients()[0].clone();
+    command.managing = Some(client.id.clone());
+    let copied = command
+        .update(
+            Message::CopyClaudeCode(client.id.clone()),
+            None,
+            None,
+            true,
+            "gallery-06b",
+        )
+        .expect("command");
+    assert!(copied.contains(&client.credential));
+    let command = leak(command);
+    let page = render("06b-claude-code-copied", || view_for_cube(command, true));
+    assert!(page.contains("Command copied. Run it in Terminal"));
+    assert!(page.contains("Your shell may save it in its history."));
+    assert!(
+        !page.contains("claude mcp") && !page.contains(&client.credential),
+        "the command and its credential are never rendered"
+    );
+
+    // 6c–6d. Claude Desktop setup opened the bundle, or could not.
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut opened = fx.paired("gallery-06c");
+        fx.restore("gallery-06c", &mut opened);
+        let client = opened.pairing_store.as_ref().unwrap().clients()[0].clone();
+        opened.managing = Some(client.id.clone());
+        let credential = opened.update(
+            Message::AddToClaudeDesktop(client.id.clone()),
+            None,
+            None,
+            true,
+            "gallery-06c",
+        );
+        assert_eq!(credential.as_deref(), Some(client.credential.as_str()));
+        let opened = leak(opened);
+        let page = render("06c-claude-desktop-opened", || view_for_cube(opened, true));
+        assert!(page.contains("Opened in Claude Desktop"));
+        assert!(page.contains("COINCUBE pairing credential field"));
+        assert!(!page.contains(&client.credential));
+
+        let mut failed = fx.paired("gallery-06d");
+        fx.restore("gallery-06d", &mut failed);
+        let id = failed.pairing_store.as_ref().unwrap().clients()[0]
+            .id
+            .clone();
+        failed.managing = Some(id.clone());
+        super::super::client_setup::test_open::fail_next();
+        assert!(failed
+            .update(
+                Message::AddToClaudeDesktop(id),
+                None,
+                None,
+                true,
+                "gallery-06d"
+            )
+            .is_none());
+        let failed = leak(failed);
+        let page = render("06d-claude-desktop-failed", || view_for_cube(failed, true));
+        assert!(page.contains("Couldn't open Claude Desktop"));
+        assert!(page.contains("Is it installed?"));
+        for path in super::super::client_setup::test_open::opened() {
+            if path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .is_some_and(|name| name.to_string_lossy().starts_with("coincube-mcpb-"))
+            {
+                let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            }
+        }
     }
 
     // 7. The same clients while AI access is off: paused, not forgotten.
