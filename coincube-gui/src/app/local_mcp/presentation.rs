@@ -91,20 +91,6 @@ fn cube_chain(settings: &Settings) -> Option<crate::chain::ChainId> {
         .and_then(pairings::Location::chain)
 }
 
-/// The five exact chains local MCP documents and supports; the same set as
-/// `coincube_mcp::Chain` and `transactions::supported_chain`, kept here so the
-/// page needs no optional feature.
-pub(super) fn chain_supported(chain: crate::chain::ChainId) -> bool {
-    matches!(
-        chain,
-        crate::chain::ChainId::Bitcoin
-            | crate::chain::ChainId::Testnet4
-            | crate::chain::ChainId::Regtest
-            | crate::chain::ChainId::BitcoinBlake2b
-            | crate::chain::ChainId::BitcoinBlake2bTestnet4
-    )
-}
-
 /// The scope tag naming an exact supported chain. Bitcoin and Bitcoin Blake2b
 /// share address and key encodings, so the tag is never inferred from either.
 pub(super) fn chain_tag(chain: Option<crate::chain::ChainId>) -> &'static str {
@@ -198,8 +184,9 @@ fn vault_row(settings: &Settings) -> Option<Ui<'_>> {
 pub(super) fn view_for_cube(settings: &Settings, supported: bool) -> Ui<'_> {
     // Only offer pairing for a Vault on one of the documented chains, so a
     // Vault is never tagged UNSUPPORTED beside an enabled Pair action.
-    let available =
-        cfg!(any(unix, windows)) && supported && cube_chain(settings).is_none_or(chain_supported);
+    let available = cfg!(any(unix, windows))
+        && supported
+        && cube_chain(settings).is_none_or(super::chain_supported);
     let switchable =
         cfg!(any(unix, windows)) && settings.switch_focusable(supported) || settings.enabled;
     let mut cube = vec![enable_row(settings, available, switchable)];
@@ -344,6 +331,9 @@ fn client_status(
 ) -> (page::Status, &'static str, &'static str) {
     if settings.pairing_poisoned {
         (page::Status::Bad, "Suspended", "Storage error")
+    } else if cube_chain(settings).is_some_and(|chain| !super::chain_supported(chain)) {
+        // Turning AI access on cannot serve this chain, so say why first.
+        (page::Status::Off, "Paused", "Network not supported")
     } else if !settings.enabled {
         (page::Status::Off, "Paused", "AI access is off")
     } else if available {
