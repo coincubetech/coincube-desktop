@@ -201,7 +201,8 @@ def test_review_button_must_be_unique_and_alert_text_alone_never_opens_signing(r
     p.click = lambda *a, **k: pytest.fail("No tap without one Review button or the approval alert")
     with pytest.raises(Blocked) as error:
         p.open_v3_queue("request", "session", j, 5, before_queue=lambda: True)
-    assert error.value.code == "REQUEST_QUEUE_CONTEXT" and "v3_queue_entry" not in j.data["artifacts"]
+    assert error.value.code == "REQUEST_QUEUE_CONTEXT"
+    assert "v3_queue_entry" not in j.data["artifacts"]
 
 
 def test_approval_alert_only_turns_the_cube_then_review_is_tapped_once():
@@ -239,7 +240,8 @@ def test_click_tests_absolute_deadline_after_lookup_immediately_before_dispatch(
     if deadline:
         with pytest.raises(Blocked) as error:
             p.click("Review", deadline=5.0, button=True)
-        assert error.value.code == "PHONE_SELECTOR" and taps == []
+        assert error.value.code == "PHONE_SELECTOR"
+        assert taps == []
     else:
         with pytest.raises(Blocked):
             p.click("Review", timeout=0)
@@ -258,7 +260,8 @@ def test_blocking_remote_precheck_consumes_original_queue_interval(monkeypatch):
     with pytest.raises(Blocked) as error:
         p.open_v3_queue("request", "session", j, 5, before_queue=remote)
     assert error.value.code == "REQUEST_DELIVERY"
-    assert actions == [] and "v3_queue_entry" not in j.data["artifacts"]
+    assert actions == []
+    assert "v3_queue_entry" not in j.data["artifacts"]
 
 
 def test_missing_remote_pending_guard_or_swapped_cube_proof_blocks_before_dispatch():
@@ -284,11 +287,13 @@ def test_v3_wrong_note_never_approves_or_requests_pin():
     p.public_home = lambda _: False
     actions = []
     p.click = p.click_line = actions.append
+    approval_journal = journal()
     with pytest.raises(Blocked) as error:
-        p.approve("request", {"outputs": []}, 1000, None, journal(), 0,
+        p.approve("request", {"outputs": []}, 1000, None, approval_journal, 0,
                   session_id="session", before_approve=lambda: True, before_pin=lambda: True,
                   pin_provider=lambda: pytest.fail("No credential before exact note"))
-    assert error.value.code == "REQUEST_DELIVERY" and actions == []
+    assert error.value.code == "REQUEST_DELIVERY"
+    assert actions == []
 
 
 # QA51 signing_review_v3.dart: one MergeSemantics node per output, change
@@ -372,11 +377,13 @@ def test_v3_exact_note_does_not_excuse_wrong_payment_details(wrong):
         "10,001 sats" if wrong == "amount" else "10,000 sats")], fee=1001 if wrong == "fee" else 1000)
     actions = []
     p.click = p.click_line = actions.append
+    approval_journal = journal()
     with pytest.raises(Failed) as error:
         p.approve("request", {"outputs": [{"address": "tb1qaa", "sats": 10000}]}, 1000,
-            None, journal(), 1, session_id="session", before_approve=lambda: True,
+            None, approval_journal, 1, session_id="session", before_approve=lambda: True,
             before_pin=lambda: True, pin_provider=lambda: pytest.fail("Wrong review must never request a PIN"))
-    assert error.value.code == "PHONE_REVIEW" and actions == ["Testnet4 QA request"]
+    assert error.value.code == "PHONE_REVIEW"
+    assert actions == ["Testnet4 QA request"]
 
 
 def test_qa51_signing_still_requires_original_session_empty_markers():
@@ -519,7 +526,8 @@ def test_cube_network_proof_requires_exact_owned_api_identity_and_visible_contex
     else:
         with pytest.raises(Blocked):
             runner.validate_v3_cube()
-        assert visible == [] and "phone_validation" not in runner.artifacts
+        assert visible == []
+        assert "phone_validation" not in runner.artifacts
 
 
 def test_v3_missing_cube_proof_blocks_before_any_funding_or_request(runner, monkeypatch):
@@ -572,7 +580,8 @@ def test_public_navigation_uses_actual_button_not_decorative_alias(phase):
     p.matching_buttons = lambda _: [object(), object()]
     with pytest.raises(Blocked) as error:
         p.click(phase)
-    assert error.value.code == "PHONE_SELECTOR" and "public_v3=" in str(error.value)
+    assert error.value.code == "PHONE_SELECTOR"
+    assert "public_v3=" in str(error.value)
 
 
 @pytest.mark.parametrize("blocking", ["journal", "lookup"])
@@ -605,7 +614,8 @@ def test_selector_context_never_echoes_arbitrary_or_pin_labels(monkeypatch):
     for label in ("1", "private@example.invalid", "arbitrary-private-value"):
         with pytest.raises(Blocked) as error:
             p.click(label)
-        assert label not in str(error.value) and "public_v3=" not in str(error.value)
+        assert label not in str(error.value)
+        assert "public_v3=" not in str(error.value)
 
 
 @pytest.mark.parametrize("mutation", ["account", "network", "duplicate", "limit", "plan", "mixed", "count", "bool"])
@@ -664,7 +674,8 @@ def test_non_strict_account_receipt_requires_same_before_after_process(runner):
     processes = iter([PROCESS, {**PROCESS, "pid": 43}])
     runner.phone.process_identity = lambda: next(processes)
     with pytest.raises(Failed) as error: runner.stage_phone_setup()
-    assert error.value.code == "PHONE_PROCESS" and "phone_account_validation" not in runner.artifacts
+    assert error.value.code == "PHONE_PROCESS"
+    assert "phone_account_validation" not in runner.artifacts
 
 
 @pytest.mark.parametrize("mutation", [None, "swap", "wrong_detail", "duplicate", "fee_total", "crossframe"])
@@ -776,7 +787,8 @@ def test_postrequest_prepin_setup_reuses_only_passed_same_process_proof(runner, 
     if changed:
         with pytest.raises(Failed): runner.stage_phone_setup()
     else: runner.stage_phone_setup()
-    assert observed == [True] and runner.artifacts == before
+    assert observed == [True]
+    assert runner.artifacts == before
 
 
 def test_created_key_reconciliation_does_not_require_another_free_slot(runner):
@@ -873,7 +885,8 @@ def test_v3_account_receipt_binds_the_process_that_showed_the_email(runner, rest
     if restart:
         with pytest.raises(Failed) as error:
             runner.stage_phone_setup()
-        assert error.value.code == "PHONE_PROCESS" and "phone_account_validation" not in runner.artifacts
+        assert error.value.code == "PHONE_PROCESS"
+        assert "phone_account_validation" not in runner.artifacts
     else:
         runner.stage_phone_setup()
         assert runner.artifacts["phone_account_validation"]["process"] == PROCESS
@@ -996,7 +1009,8 @@ def test_candidate_back_lookup_deadline_cannot_dispatch_or_replay(monkeypatch):
     actions = []
     p.click = lambda label, **_: actions.append(label)
     with pytest.raises(Blocked): p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
-    assert actions == ['Review'] and j.data['artifacts']['v3_queue_entry']['phase'] == 'review_dispatched'
+    assert actions == ['Review']
+    assert j.data['artifacts']['v3_queue_entry']['phase'] == 'review_dispatched'
     with pytest.raises(Blocked): p.open_v3_queue('request', 'session', j, 5, before_queue=lambda: True)
     assert actions == ['Review']
 
@@ -1212,7 +1226,8 @@ def test_setup_completion_receipt_cannot_cross_same_config_run_directory(runner)
         other.journal.data['artifacts'] = deepcopy(runner.artifacts)
         other.strict = runner.strict
         other.require_v3_cube_validation = lambda: None
-        assert other.run_id != runner.run_id and other.journal.data['binding'] == binding
+        assert other.run_id != runner.run_id
+        assert other.journal.data['binding'] == binding
         with pytest.raises(Failed): other.stage_phone_setup()
         assert other.artifacts['v3_phone_setup_completed'] == original
     finally:

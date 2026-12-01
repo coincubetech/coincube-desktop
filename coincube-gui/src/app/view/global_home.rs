@@ -320,13 +320,9 @@ fn wallet_card<'a>(
                     )),
             );
 
-            // Headline — animated dots while the daemon hasn't
-            // reported a first balance. Pending send/receive counts
-            // are zeroed in the loading branch so the wallet_header's
-            // own pending indicators stay suppressed alongside the
-            // placeholder.
-            let header: Element<'a, Message> = if loaded {
-                wallet_header::<Message>(WalletHeaderProps {
+            let header = vault_card_header(
+                loaded,
+                || WalletHeaderProps {
                     sats: *balance,
                     fiat: fiat_balance,
                     balance_masked,
@@ -343,11 +339,9 @@ fn wallet_card<'a>(
                         landing_control_id(cube_id, title, "flip-balance"),
                         Message::FocusAction,
                     )),
-                })
-                .into()
-            } else {
-                wallet_loading_header(loading_status)
-            };
+                },
+                loading_status,
+            );
 
             let title_label = wallet_card_title(wallet_type, title, vault_alias);
             let title_action = Action::new(
@@ -425,6 +419,19 @@ fn wallet_card<'a>(
             .style(landing_card_style),
         overview_action,
     )
+}
+
+// Before the first balance, the loading header has no pending indicators.
+fn vault_card_header<'a>(
+    loaded: bool,
+    props: impl FnOnce() -> WalletHeaderProps<Message>,
+    loading_status: Option<String>,
+) -> Element<'a, Message> {
+    if loaded {
+        wallet_header::<Message>(props()).into()
+    } else {
+        wallet_loading_header(loading_status)
+    }
 }
 
 fn wallet_card_title(wallet_type: WalletType, title: &str, vault_alias: Option<&str>) -> String {

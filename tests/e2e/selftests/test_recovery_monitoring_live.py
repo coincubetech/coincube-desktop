@@ -113,7 +113,8 @@ def test_rejected_signup_resends_same_account_once_then_accepts_new_code(runner)
                                                               "codes": {"owner": "654321"}}).encode())
     runner.accounts()
     runner.accounts()
-    assert len(calls) == 4 and runner.account_path("owner").exists()
+    assert len(calls) == 4
+    assert runner.account_path("owner").exists()
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "other-rejection"])
@@ -161,7 +162,9 @@ def test_signed_helper_failure_blocks_before_root_access(runner, monkeypatch):
 def test_aliases_are_fresh_distinct_roles_in_one_mailbox(runner):
     owner = live.alias(runner.config["qa_mailbox"], "owner", runner.run_id)
     heir = live.alias(runner.config["qa_mailbox"], "heir", runner.run_id)
-    assert owner != heir and owner.startswith("offlineqa+") and heir.endswith("@gmail.com")
+    assert owner != heir
+    assert owner.startswith("offlineqa+")
+    assert heir.endswith("@gmail.com")
     assert live.alias(runner.config["qa_mailbox"], "owner", "other-run-uuid") != owner
 
 
@@ -172,7 +175,8 @@ def user_call(run, *, same=False, estate=True, forbid_plan=False):
             role = kwargs["role"]
             return {"id": 1 if same or role == "owner" else 2, "email_verified": True,
                     "email": live.alias(run.config["qa_mailbox"], role, run.run_id)}
-        assert path == "/connect/plan" and not forbid_plan
+        assert path == "/connect/plan"
+        assert not forbid_plan
         return {"data": {"entitlements": {name: estate for name in
                 ("recoveryAlerts", "collaborativeInvitations", "inheritanceEscrow")}}}
     return call
@@ -184,7 +188,8 @@ def test_fresh_free_owner_blocks_before_keys_fixture_or_funding(runner):
     with pytest.raises(Blocked, match="lacks actual Estate") as error:
         runner.fixture()
     assert type(error.value) is Blocked
-    assert "wallet" not in runner.artifacts and "cube" not in runner.artifacts
+    assert "wallet" not in runner.artifacts
+    assert "cube" not in runner.artifacts
 
 
 @pytest.mark.parametrize("missing", ["collaborativeInvitations", "inheritanceEscrow"])
@@ -241,7 +246,8 @@ def test_resume_never_restarts_owner_or_recomputes_target(runner):
     runner.funding = forbidden
     runner.identities = forbidden
     runner.report()
-    assert seen == [True] and runner.artifacts["report"]["maturity"] == 200144
+    assert seen == [True]
+    assert runner.artifacts["report"]["maturity"] == 200144
 
 
 @pytest.mark.parametrize("action,phase_seconds", [("report", 300), ("prepare", 1)])
@@ -265,7 +271,8 @@ def test_native_parent_allows_report_phases_without_relaxing_other_operations(ru
             return self.returncode
     monkeypatch.setattr(live.subprocess, "Popen", lambda *args, **kwargs: Child())
     assert runner.native({"action": action}) == {"finished": True}
-    assert len(budgets) == 1 and budgets[0] >= phase_seconds
+    assert len(budgets) == 1
+    assert budgets[0] >= phase_seconds
     if action != "report":
         assert budgets == [240]
     assert runner.artifacts["native_processes"][-1]["exited"]
@@ -318,7 +325,8 @@ def test_successful_exit_reply_recovers_without_owner_even_from_partial_legacy_c
     snapshots = []
     runner.journal.save = lambda: snapshots.append(deepcopy(runner.artifacts))
     runner.report()
-    assert runner.artifacts["report"] == report and runner.artifacts["offline_at"] == process["exited_at"]
+    assert runner.artifacts["report"] == report
+    assert runner.artifacts["offline_at"] == process["exited_at"]
     assert runner.artifacts["frozen_reports"][0]["id"] == 91
     if not legacy:
         assert all(all(key in row for key in ("frozen_reports", "offline_at")) for row in snapshots if "report" in row)
@@ -350,10 +358,12 @@ def test_completed_report_resumes_verification_after_interruption_without_moving
     # Model loading the last atomic on-disk snapshot after the crash.
     runner.artifacts.clear()
     runner.artifacts.update(durable)
-    assert "report_candidate" in runner.artifacts and "report" not in runner.artifacts
+    assert "report_candidate" in runner.artifacts
+    assert "report" not in runner.artifacts
     broken = False
     runner.report()
-    assert runner.artifacts["report"] == report and runner.artifacts["offline_at"] == 1234.0
+    assert runner.artifacts["report"] == report
+    assert runner.artifacts["offline_at"] == 1234.0
 
 
 @pytest.mark.parametrize("damage", ["no_exit", "nonzero", "reply_missing", "nonce", "funding", "archive"])
@@ -375,7 +385,8 @@ def test_missing_or_changed_success_proof_never_restarts_owner(runner, monkeypat
         expected = Failed
     with pytest.raises(expected) as error:
         runner.report()
-    assert type(error.value) is expected and runner.artifacts["report_started"]
+    assert type(error.value) is expected
+    assert runner.artifacts["report_started"]
 
 
 def test_auth_failure_before_native_report_does_not_publish_report_intent(runner):
@@ -410,9 +421,12 @@ def test_owned_native_timeout_records_blocked_and_stops_later_stages(runner, mon
     monkeypatch.setattr(live.os, "killpg", lambda pid, sig: killed.append(pid))
     runner.report = lambda: runner.native({"action": "report"})
     with pytest.raises(Blocked) as error: runner.run("report")
-    assert type(error.value) is Blocked and killed == [123]
-    assert runner.stop and runner.journal.data["stages"]["report"]["status"] == "blocked"
-    assert runner.artifacts["report_started"] and runner.artifacts["native_processes"][-1]["exited"]
+    assert type(error.value) is Blocked
+    assert killed == [123]
+    assert runner.stop
+    assert runner.journal.data["stages"]["report"]["status"] == "blocked"
+    assert runner.artifacts["report_started"]
+    assert runner.artifacts["native_processes"][-1]["exited"]
 
 
 def test_changed_report_invalidates_offline_acceptance(runner):
@@ -443,7 +457,8 @@ def test_natural_block_or_sweep_wait_is_blocked_not_passed(runner, monkeypatch):
     observation(runner, monkeypatch, tips=[200140, 200140], state="approaching", recoverable=False)
     with pytest.raises(Blocked, match="natural deployed sweep") as error:
         runner.observe()
-    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_WAIT"
+    assert type(error.value) is Blocked
+    assert error.value.code == "RECOVERY_LIVE_WAIT"
     assert "released" not in runner.artifacts
     assert runner.artifacts["latest_observation"]["wrong_chain_tips"] == [4000000, 4000000]
 
@@ -452,7 +467,8 @@ def test_ambiguous_explorer_tips_do_not_release(runner, monkeypatch):
     observation(runner, monkeypatch, tips=[200143, 200144], state="available", recoverable=True)
     with pytest.raises(Blocked, match="straddle maturity") as error:
         runner.observe()
-    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_TIMING_UNCERTAIN"
+    assert type(error.value) is Blocked
+    assert error.value.code == "RECOVERY_LIVE_TIMING_UNCERTAIN"
     assert "released" not in runner.artifacts
 
 
@@ -473,7 +489,8 @@ def test_live_heir_decrypt_uses_only_heir_protected_root(runner, monkeypatch):
     runner.protected_roots = roots
     runner.call = lambda method, path, role: {"data": {"envelopes": [dict(envelope, harmless_metadata=True)]}}
     def native(operation):
-        assert operation["action"] == "open_descriptor" and "owner_token" not in operation
+        assert operation["action"] == "open_descriptor"
+        assert "owner_token" not in operation
         return {"plaintext_sha256": "offline-plaintext"}
     runner.native = native
     runner.observe()
@@ -511,7 +528,8 @@ def test_audit_reads_all_pages_and_filters_exact_cube(runner):
     runner.call = call
     result = runner.audit("vault_heartbeat_reported")
     assert offsets == [0, 1000]
-    assert len(result) == 501 and all(row["details"]["cubeId"] == 7 for row in result)
+    assert len(result) == 501
+    assert all(row["details"]["cubeId"] == 7 for row in result)
 
 
 def test_audit_refuses_a_truncated_page(runner):
@@ -535,15 +553,18 @@ def original(run, *, recipient=None, subject=None, at=200):
 @pytest.mark.parametrize("change", ["wrong-heir", "otp", "old"])
 def test_other_mail_cannot_satisfy_live_delivery(runner, change):
     kwargs = {"recipient": "other@example.invalid"} if change == "wrong-heir" else ({"subject": "Your signup OTP"} if change == "otp" else {"at": 50})
+    raw = original(runner, **kwargs)
+    recipient = live.alias(runner.config["qa_mailbox"], "heir", runner.run_id)
     with pytest.raises(Failed):
-        live.available_message(original(runner, **kwargs), recipient=live.alias(runner.config["qa_mailbox"], "heir", runner.run_id), label=runner.label, not_before=100)
+        live.available_message(raw, recipient=recipient, label=runner.label, not_before=100)
 
 
 def test_original_mail_receipt_is_labeled_manual_and_hashed(runner):
     raw = original(runner)
     proof = live.available_message(raw, recipient=live.alias(runner.config["qa_mailbox"], "heir", runner.run_id), label=runner.label, not_before=100)
     assert proof["sha256"] == live.hashlib.sha256(raw).hexdigest()
-    assert "manual" in proof["verification"] and "not automated" in proof["verification"]
+    assert "manual" in proof["verification"]
+    assert "not automated" in proof["verification"]
 
 
 def test_live_launcher_routes_to_the_native_live_suite_without_local_participant(tmp_path, monkeypatch):
@@ -601,9 +622,11 @@ def test_canary_uses_real_pinned_bip32_origins_but_never_owner_report(tmp_path, 
     def native(self, operation):
         requests.append(operation)
         action = operation["action"]
-        assert "owner_token" not in operation and action != "report"
+        assert "owner_token" not in operation
+        assert action != "report"
         if action == "prepare":
-            assert operation["owner_key"].startswith("[") and "/48h/1h/0h/2h]tpub" in operation["owner_key"]
+            assert operation["owner_key"].startswith("[")
+            assert "/48h/1h/0h/2h]tpub" in operation["owner_key"]
             assert operation["owner_key"] != operation["heir_key"]
             return {"descriptor": "offline-native-placeholder", "csv": 144, "cube_encryption_path": "7000'/1'/0'"}
         if action == "seal_xpub":
@@ -615,7 +638,8 @@ def test_canary_uses_real_pinned_bip32_origins_but_never_owner_report(tmp_path, 
     monkeypatch.setattr(live.LiveMonitoring, "native", native)
     proof = live.native_crypto_canary({"source": "offline-source", "sha256": "offline-binary"}, tmp_path / "canary")
     assert [request["action"] for request in requests] == ["prepare", "seal_xpub", "seal_descriptor", "open_descriptor"]
-    assert proof["actions"] == 4 and "no live accounts" in proof["scope"]
+    assert proof["actions"] == 4
+    assert "no live accounts" in proof["scope"]
 
 
 def test_source_change_never_publishes_an_unverified_native_archive(tmp_path, monkeypatch):
@@ -649,12 +673,14 @@ def test_connect_body_timeout_is_blocked_and_preserves_mutation_intent(runner, m
         def __exit__(self, *args): pass
         def read(self, limit): raise TimeoutError("offline body timeout")
     runner.http = SimpleNamespace(open=lambda *args, **kwargs: Response())
-    with pytest.raises(Blocked) as error:
-        if mutation:
+    if mutation:
+        with pytest.raises(Blocked) as error:
             runner.mutate("offline-create", "POST", "/offline", {}, role=None)
-        else:
+    else:
+        with pytest.raises(Blocked) as error:
             runner.call("GET", "/offline", role=None)
-    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_SERVICE"
+    assert type(error.value) is Blocked
+    assert error.value.code == "RECOVERY_LIVE_SERVICE"
     if mutation:
         assert runner.artifacts["pending_mutation"]["name"] == "offline-create"
 
@@ -695,7 +721,8 @@ def test_refresh_intent_for_unchanged_session_remains_blocked(runner):
     runner.artifacts["owner_refresh_pending"] = {"session_sha256": live.digest({key: account[key] for key in ("token", "refresh_token")})}
     runner.call = forbidden
     with pytest.raises(Blocked) as error: runner.account("owner")
-    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_AUTH_UNCERTAIN"
+    assert type(error.value) is Blocked
+    assert error.value.code == "RECOVERY_LIVE_AUTH_UNCERTAIN"
 
 
 def test_failed_pid_checkpoint_still_kills_and_reaps_owned_child(runner, monkeypatch):
@@ -718,7 +745,8 @@ def test_failed_pid_checkpoint_still_kills_and_reaps_owned_child(runner, monkeyp
         return original_save(key, value)
     runner.save = save
     with pytest.raises(OSError): runner.native({"action": "report"})
-    assert killed == [123] and child.returncode == -9
+    assert killed == [123]
+    assert child.returncode == -9
     assert runner.artifacts["native_processes"][-1]["exited"]
 
 
@@ -729,7 +757,8 @@ def test_definitive_launch_failure_allows_retry_without_uncertain_owner(runner, 
     def launch(*args, **kwargs): raise FileNotFoundError("offline executable missing")
     monkeypatch.setattr(live.subprocess, "Popen", launch)
     with pytest.raises(Blocked) as error: runner.native({"action": "report"})
-    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_NATIVE_LAUNCH"
+    assert type(error.value) is Blocked
+    assert error.value.code == "RECOVERY_LIVE_NATIVE_LAUNCH"
     assert runner.artifacts["native_processes"][-1]["launch_failed"]
     assert runner.artifacts["report_started"] is False
     assert runner.report_candidate() is None
@@ -749,7 +778,8 @@ def test_report_revalidates_funding_before_publishing_success(runner, monkeypatc
     def changed(): raise Failed("RECOVERY_LIVE_REORG", "offline changed funding block")
     runner.verify_funding = changed
     with pytest.raises(Failed, match="changed funding block"): runner.report()
-    assert "report" not in runner.artifacts and "offline_at" not in runner.artifacts
+    assert "report" not in runner.artifacts
+    assert "offline_at" not in runner.artifacts
 
 
 def test_partial_report_recovery_never_replaces_existing_frozen_audit(runner, monkeypatch):
@@ -758,7 +788,8 @@ def test_partial_report_recovery_never_replaces_existing_frozen_audit(runner, mo
     runner.artifacts.update(report=report, frozen_reports=deepcopy(original))
     runner.audit = lambda action: [{"id": 92, "details": {"network": "bitcoin-testnet4"}}]
     with pytest.raises(Failed, match="Previously frozen"): runner.report()
-    assert runner.artifacts["frozen_reports"] == original and "offline_at" not in runner.artifacts
+    assert runner.artifacts["frozen_reports"] == original
+    assert "offline_at" not in runner.artifacts
 
 
 def test_split_confirmation_view_blocks_without_claiming_reorg(runner, monkeypatch):
@@ -767,7 +798,8 @@ def test_split_confirmation_view_blocks_without_claiming_reorg(runner, monkeypat
     monkeypatch.setattr(live, "Explorer", lambda: SimpleNamespace(utxos=lambda address: [("b" * 64, 0, 10000)]))
     monkeypatch.setattr(live, "public_transaction", lambda txid: {"status": {"confirmed": False}})
     with pytest.raises(Blocked) as error: runner.verify_funding()
-    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_FUNDING_VIEW"
+    assert type(error.value) is Blocked
+    assert error.value.code == "RECOVERY_LIVE_FUNDING_VIEW"
 
 
 @pytest.mark.parametrize("before,after", [
@@ -782,8 +814,10 @@ def test_discovery_straddling_maturity_is_unresolved_not_accepted(runner, monkey
     tips = iter((before, after))
     runner.tips = lambda: next(tips)
     with pytest.raises(Blocked) as error: runner.observe()
-    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_TIMING_UNCERTAIN"
-    assert "released" not in runner.artifacts and "heir_decryption" not in runner.artifacts
+    assert type(error.value) is Blocked
+    assert error.value.code == "RECOVERY_LIVE_TIMING_UNCERTAIN"
+    assert "released" not in runner.artifacts
+    assert "heir_decryption" not in runner.artifacts
 
 
 def test_new_native_report_request_includes_pinned_funding_block(runner):
@@ -819,4 +853,5 @@ def test_malformed_refresh_intent_never_retries_expired_session(runner, pending)
     runner.call = forbidden
     with pytest.raises(Blocked) as error:
         runner.account("owner")
-    assert type(error.value) is Blocked and error.value.code == "RECOVERY_LIVE_AUTH_UNCERTAIN"
+    assert type(error.value) is Blocked
+    assert error.value.code == "RECOVERY_LIVE_AUTH_UNCERTAIN"

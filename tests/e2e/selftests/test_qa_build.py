@@ -151,7 +151,8 @@ def test_unified_ffi_recipe_and_both_artifact_gates_precede_install(build):
     assert calls[gates[1]][3].endswith("Keychain.ipa")
     calls.clear()
     prepare(build)
-    assert len(calls) == 1 and calls[0][:3] == ["device", "info", "apps"]
+    assert len(calls) == 1
+    assert calls[0][:3] == ["device", "info", "apps"]
 
 
 @pytest.mark.parametrize("build", [True], indirect=True)
