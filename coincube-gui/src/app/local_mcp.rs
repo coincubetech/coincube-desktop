@@ -22,6 +22,21 @@ mod stdio_acceptance_tests;
 #[cfg(feature = "mcp-transactions")]
 pub(crate) mod transactions;
 
+/// The five exact chains local MCP supports, the same set as
+/// `coincube_mcp::Chain` and `transactions::supported_chain`. Both the
+/// runtime check and the settings page use it, so a Vault the page would not
+/// pair is never served either; it needs no optional feature.
+pub(crate) fn chain_supported(chain: crate::chain::ChainId) -> bool {
+    matches!(
+        chain,
+        crate::chain::ChainId::Bitcoin
+            | crate::chain::ChainId::Testnet4
+            | crate::chain::ChainId::Regtest
+            | crate::chain::ChainId::BitcoinBlake2b
+            | crate::chain::ChainId::BitcoinBlake2bTestnet4
+    )
+}
+
 /// Remove only the selected Cube's pairing files, never its keystore/seed.
 pub(crate) fn remove_cube_pairings(
     root: &std::path::Path,
@@ -261,21 +276,17 @@ impl Settings {
 
     /// Whether the Cube-wide switch is enabled (and so can take focus) on the
     /// read-access page. Turning it off is always allowed. Turning it on is
-    /// allowed where a Vault on a documented chain can pair, and also where
-    /// the runtime serves this Vault and clients are already paired: that
-    /// only resumes their stored access and grants nothing new.
+    /// allowed only where the runtime serves this Vault on a documented
+    /// chain. Clients stored on another chain stay paused, so they never make
+    /// the switch usable, and revoking them cannot change it.
     pub(crate) fn switch_focusable(&self, supported: bool) -> bool {
         self.enabled
             || (supported
-                && (self
+                && self
                     .pairing_location
                     .as_ref()
                     .and_then(pairings::Location::chain)
-                    .is_none_or(presentation::chain_supported)
-                    || self
-                        .pairing_store
-                        .as_ref()
-                        .is_some_and(|store| !store.clients().is_empty())))
+                    .is_none_or(chain_supported))
     }
 
     pub(crate) fn pending_revoke(&self) -> Option<(&str, &str)> {
@@ -543,7 +554,7 @@ impl Settings {
                 descriptor,
                 opaque,
                 capabilities,
-            } if supported => match (wallet, daemon) {
+            } if supported && chain_supported(chain) => match (wallet, daemon) {
                 (Some(wallet), Some(daemon))
                     if wallet.id().to_string() == *expected_wallet
                         && pairings::descriptor_identity(wallet) == *descriptor
@@ -3651,6 +3662,197 @@ mod feature_flag_tests {
     }
 
     #[test]
+    /// The runtime serves a Vault only on the five documented chains, the set
+    /// the page pairs on. A read or transaction-preparation client stored for
+    /// the exact Vault on Signet or Testnet3, as an earlier build could pair
+    /// it, is never served. The
+    /// switch's focus target stays the page's: usable while access is on (to
+    /// turn it off), and not after revoking the last client with access off.
+    fn runtime_serves_only_the_documented_chains() {
+        use crate::app::{message::Message as AppMessage, App};
+        let _session_guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let _on = crate::feature_flags::test_override::ai_access(true);
+        for chain in crate::chain::ChainId::ALL {
+            let documented = chain_supported(chain);
+            assert_eq!(
+                documented,
+                chain.dir_name().parse::<wire::Chain>().is_ok(),
+                "{chain:?}: one chain set for the page, runtime and wire"
+            );
+            let (root, wallet, daemon) = tests::fixture_on_chain(chain);
+            let (mut app, startup) = App::new_inner(
+                crate::app::Cache::default(),
+                wallet.clone(),
+                None,
+                None,
+                crate::app::Config::new(false),
+                daemon.clone(),
+                crate::app::CoincubeDirectory::new(root.clone()),
+                None,
+                crate::app::settings::CubeSettings::new("MCP chain".into(), chain),
+                None,
+            );
+            drop(startup);
+            crate::app::session::open_without_pin(app.cube_settings.id.clone());
+            assert_eq!(app.mcp_supported(), documented, "{chain:?}");
+
+            std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+            let location = pairings::Location::new(&root, chain, &app.cube_settings.id).unwrap();
+            let mut store =
+                pairings::Store::open(location.clone(), zeroize::Zeroizing::new([61; 32]), true)
+                    .unwrap();
+            store.set_enabled(true).unwrap();
+            #[allow(unused_mut)]
+            let mut scopes = vec![pairings::Scope::Read {
+                wallet: wallet.id().to_string(),
+                descriptor: pairings::descriptor_identity(&wallet),
+                opaque: "stored".into(),
+                capabilities: [true, false, false],
+            }];
+            #[cfg(feature = "mcp-transactions")]
+            scopes.push(pairings::Scope::TransactionPreparation {
+                wallet: wallet.id().to_string(),
+                descriptor: pairings::descriptor_identity(&wallet),
+                opaque: "stored transactions".into(),
+            });
+            let ids: Vec<_> = scopes
+                .into_iter()
+                .enumerate()
+                .map(|(n, scope)| store.add(format!("stored client {n}"), scope).unwrap())
+                .collect();
+            *app.local_mcp = Settings {
+                enabled: true,
+                pairing_store: Some(store),
+                pairing_location: Some(location.clone()),
+                ..Settings::default()
+            };
+            app.refresh_mcp_pairings();
+            for id in &ids {
+                let served = app
+                    .local_mcp
+                    .paired
+                    .iter()
+                    .any(|runtime| runtime.id == *id && runtime.server.grant.active());
+                assert_eq!(served, documented, "{chain:?}: stored client {id} served");
+                assert_eq!(
+                    location.locator(id).exists(),
+                    documented,
+                    "{chain:?}: endpoint for {id} published"
+                );
+            }
+            assert!(
+                app.ai_access_switch_focusable(),
+                "{:?}: while on, the switch can turn access off",
+                chain
+            );
+            if !documented {
+                app.local_mcp.enabled = false;
+                assert!(
+                    !app.ai_access_switch_focusable(),
+                    "{:?}: off, there is nothing to turn on",
+                    chain
+                );
+                for id in &ids {
+                    for message in [
+                        Message::RequestRevokePair(id.clone()),
+                        Message::RevokePair(id.clone()),
+                    ] {
+                        drop(app.update(AppMessage::View(view::Message::LocalMcp(message))));
+                    }
+                }
+                assert!(app
+                    .local_mcp
+                    .pairing_store
+                    .as_ref()
+                    .is_some_and(|store| store.clients().is_empty()));
+                assert!(
+                    !app.ai_access_switch_focusable(),
+                    "{:?}: revoking the last client leaves the switch as the page shows it",
+                    chain
+                );
+            }
+            app.stop();
+            drop(app);
+            drop(daemon);
+            crate::app::session::close();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    /// Each Vault scope checks the chain itself: a caller that reports the
+    /// Vault as supported on Signet or Testnet3 still gets no endpoint.
+    fn vault_scopes_check_the_chain_even_when_reported_supported() {
+        let _session_guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let cube = "vault-chain-fixture";
+        for chain in crate::chain::ChainId::ALL {
+            let (root, wallet, daemon) = tests::fixture_on_chain(chain);
+            std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+            let location = pairings::Location::new(&root, chain, cube).unwrap();
+            let mut store =
+                pairings::Store::open(location.clone(), zeroize::Zeroizing::new([63; 32]), true)
+                    .unwrap();
+            store.set_enabled(true).unwrap();
+            #[allow(unused_mut)]
+            let mut scopes = vec![pairings::Scope::Read {
+                wallet: wallet.id().to_string(),
+                descriptor: pairings::descriptor_identity(&wallet),
+                opaque: "stored".into(),
+                capabilities: [true, false, false],
+            }];
+            #[cfg(feature = "mcp-transactions")]
+            scopes.push(pairings::Scope::TransactionPreparation {
+                wallet: wallet.id().to_string(),
+                descriptor: pairings::descriptor_identity(&wallet),
+                opaque: "stored transactions".into(),
+            });
+            let ids: Vec<_> = scopes
+                .into_iter()
+                .enumerate()
+                .map(|(n, scope)| store.add(format!("stored client {n}"), scope).unwrap())
+                .collect();
+            let mut settings = Settings {
+                enabled: true,
+                pairing_store: Some(store),
+                pairing_location: Some(location.clone()),
+                ..Settings::default()
+            };
+            crate::app::session::open_without_pin(cube);
+            settings.ensure_pairings(PairingContext {
+                root: &root,
+                chain,
+                cube_id: cube,
+                wallet: Some(wallet.clone()),
+                daemon: Some(daemon.clone()),
+                supported: true,
+                proposal_supported: false,
+                last_poll_at_startup: None,
+            });
+            let documented = chain_supported(chain);
+            for id in &ids {
+                let served = settings
+                    .paired
+                    .iter()
+                    .any(|runtime| runtime.id == *id && runtime.server.grant.active());
+                assert_eq!(served, documented, "{chain:?}: stored client {id} served");
+                assert_eq!(
+                    location.locator(id).exists(),
+                    documented,
+                    "{chain:?}: endpoint for {id} published"
+                );
+            }
+            drop(settings);
+            drop(daemon);
+            crate::app::session::close();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     /// The signed-in account's `aiAccessEnabled` turns AI access on without
     /// the build override; withdrawing it mid-session stops running clients
     /// and leaves the AI access page.
@@ -4118,6 +4320,64 @@ mod feature_flag_tests {
 #[cfg(all(test, feature = "mcp-proposals"))]
 mod proposal_consent_tests {
     use super::*;
+    #[test]
+    /// Stored proposal and wallet-creation clients are served only on the
+    /// five documented chains, even when the caller reports proposals as
+    /// supported. Earlier builds could pair them on Signet or Testnet3.
+    fn proposal_and_creation_clients_serve_only_the_documented_chains() {
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let cube = "proposal-chain-fixture";
+        for chain in crate::chain::ChainId::ALL {
+            let root =
+                std::env::temp_dir().join(format!("mcp-proposal-chain-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+            let location = pairings::Location::new(&root, chain, cube).unwrap();
+            let mut store =
+                pairings::Store::open(location.clone(), zeroize::Zeroizing::new([62; 32]), true)
+                    .unwrap();
+            store.set_enabled(true).unwrap();
+            let ids: Vec<_> = vec![pairings::Scope::Proposal, pairings::Scope::WalletCreation]
+                .into_iter()
+                .enumerate()
+                .map(|(n, scope)| store.add(format!("stored client {n}"), scope).unwrap())
+                .collect();
+            let mut settings = Settings {
+                enabled: true,
+                pairing_store: Some(store),
+                pairing_location: Some(location.clone()),
+                ..Settings::default()
+            };
+            crate::app::session::open_without_pin(cube);
+            settings.ensure_pairings(PairingContext {
+                root: &root,
+                chain,
+                cube_id: cube,
+                wallet: None,
+                daemon: None,
+                supported: false,
+                proposal_supported: true,
+                last_poll_at_startup: None,
+            });
+            let documented = chain_supported(chain);
+            for id in &ids {
+                let served = settings
+                    .paired
+                    .iter()
+                    .any(|runtime| runtime.id == *id && runtime.server.grant.active());
+                assert_eq!(served, documented, "{chain:?}: stored client {id} served");
+                assert_eq!(
+                    location.locator(id).exists(),
+                    documented,
+                    "{chain:?}: endpoint for {id} published"
+                );
+            }
+            drop(settings);
+            crate::app::session::close();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
     #[test]
     fn proposal_creation_pairing_restores_scope_but_never_old_drafts() {
         let _guard = crate::app::session::test_guard();

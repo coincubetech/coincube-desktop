@@ -6513,14 +6513,11 @@ impl App {
                     .pending_revoke()
                     .is_some_and(|(_, pending)| pending == id) =>
             {
-                // The Cube-wide switch is on both AI access views and
-                // stays focusable whenever access is available or on;
-                // "Pair a client" is hidden while the form is open and
-                // disabled after a storage failure.
+                // The Cube-wide switch is on both AI access views; "Pair a
+                // client" is hidden while the form is open and disabled
+                // after a storage failure.
                 Some(iced::advanced::widget::Id::from(
-                    if self.mcp_proposals_supported()
-                        || (self.mcp_supported() && self.local_mcp.switch_focusable(true))
-                    {
+                    if self.ai_access_switch_focusable() {
                         "tenshu.ai-access.enable"
                     } else {
                         view::nav::shell::CUBE_SWITCHER_ID
@@ -10434,10 +10431,18 @@ impl App {
         Some((*std::mem::take(&mut self.local_mcp), proposal))
     }
 
+    /// Whether the AI access page's Cube-wide switch can take focus, by the
+    /// same rule the page renders it with.
+    fn ai_access_switch_focusable(&self) -> bool {
+        self.mcp_proposals_supported()
+            || cfg!(any(unix, windows)) && self.local_mcp.switch_focusable(self.mcp_supported())
+    }
+
     fn mcp_supported(&self) -> bool {
         self.cache.ai_access_enabled()
             && self.wallet.as_ref().is_some_and(|wallet| {
                 wallet.chain == self.cube_settings.network
+                    && local_mcp::chain_supported(wallet.chain)
                     && wallet.main_descriptor.as_vault().is_some()
             })
             && self

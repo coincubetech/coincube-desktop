@@ -595,11 +595,12 @@ fn undocumented_chain_is_not_offered_for_pairing() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// On a Vault the runtime still serves outside the documented chains, a
-/// Cube with stored clients can turn AI access back on: that only resumes
-/// their stored access. Pairing a new client stays unavailable.
+/// Clients stored on a chain outside the documented five (here Signet, by an
+/// earlier build) stay paused and say why. With AI access off the switch
+/// cannot be turned on, even where a caller claims runtime support; with it
+/// on, it can still be turned off.
 #[test]
-fn switch_resumes_stored_clients_on_an_undocumented_chain() {
+fn stored_clients_on_an_undocumented_chain_stay_paused() {
     let root = std::env::temp_dir().join(format!("mcp-gallery-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(root.join(crate::chain::ChainId::Signet.dir_name())).unwrap();
     let location =
@@ -609,39 +610,53 @@ fn switch_resumes_stored_clients_on_an_undocumented_chain() {
     store
         .add("Synthetic client".into(), pairings::Scope::Proposal)
         .unwrap();
-    let settings = Settings {
+    let off = Settings {
         pairing_location: Some(location),
         pairing_store: Some(store),
         ..Settings::default()
     };
+    for supported in [true, false] {
+        let page = capture::inspect(
+            "ai-access-signet-paired",
+            view_for_cube(&off, supported),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(page.contains("Network not supported"), "{}", supported);
+        for id in [ENABLE_ID, PAIR_OPEN_ID] {
+            assert!(
+                !page.has_focus(iced::advanced::widget::Id::new(id)),
+                "{} {}",
+                id,
+                supported
+            );
+        }
+    }
+    let on = Settings {
+        enabled: true,
+        ..off
+    };
     let page = capture::inspect(
-        "ai-access-signet-paired",
-        view_for_cube(&settings, true),
+        "ai-access-signet-paired-on",
+        view_for_cube(&on, false),
         (1024, 768),
         "dark",
         theme::Theme::dark(),
     );
+    assert!(page.contains("Network not supported"));
     assert!(page.has_focus(iced::advanced::widget::Id::new(ENABLE_ID)));
     assert!(!page.has_focus(iced::advanced::widget::Id::new(PAIR_OPEN_ID)));
     let emitted = capture::activate(
-        view_for_cube(&settings, true),
+        view_for_cube(&on, false),
         iced::advanced::widget::Id::new(ENABLE_ID),
         (1024, 768),
         true,
     );
     assert!(emitted
         .iter()
-        .any(|m| matches!(m, view::Message::LocalMcp(Message::Enable(true)))));
-    // Without runtime support nothing can be turned on.
-    let inert = capture::inspect(
-        "ai-access-signet-unsupported",
-        view_for_cube(&settings, false),
-        (1024, 768),
-        "dark",
-        theme::Theme::dark(),
-    );
-    assert!(!inert.has_focus(iced::advanced::widget::Id::new(ENABLE_ID)));
-    drop(settings);
+        .any(|m| matches!(m, view::Message::LocalMcp(Message::Enable(false)))));
+    drop(on);
     let _ = std::fs::remove_dir_all(root);
 }
 
