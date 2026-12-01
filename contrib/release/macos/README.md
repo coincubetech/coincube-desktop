@@ -2,6 +2,14 @@
 
 We distribute the application as a zipped [MacOS app bundle](https://developer.apple.com/library/archive/documentation/CoreFoundation/Conceptual/CFBundles/BundleTypes/BundleTypes.html#//apple_ref/doc/uid/10000123i-CH101-SW5).
 
+## Deployment target
+
+Shipping builds require **macOS 15 (Sequoia)** on both Apple Silicon and Intel.
+The repository's `.cargo/config.toml` forces `MACOSX_DEPLOYMENT_TARGET=15.0`
+for Cargo and native dependency builds, including the standalone Spark bridge.
+Run Cargo from this checkout (or a descendant) so it discovers that configuration.
+The app template's `LSMinimumSystemVersion` is also `15.0`.
+
 ## App icon (light and dark)
 
 macOS 26 shows a light, dark or tinted app icon to match the person's icon style (System
