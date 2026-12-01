@@ -893,15 +893,16 @@ impl CoincubeClient {
         base_url: impl Into<String>,
         timeout: std::time::Duration,
     ) -> Self {
+        let base_url = base_url.into();
+        let identity_headers = reqwest::header::HeaderMap::new();
         Self {
-            client: reqwest::ClientBuilder::new()
-                .timeout(timeout)
-                .https_only(false)
+            client: Self::client_builder(&base_url, &identity_headers, None, timeout)
+                .expect("test client builder")
                 .build()
                 .unwrap(),
-            base_url: base_url.into(),
+            base_url,
             token: None,
-            identity_headers: reqwest::header::HeaderMap::new(),
+            identity_headers,
             #[cfg(feature = "regtest-harness")]
             test_ancestry_history: None,
         }
@@ -945,10 +946,15 @@ impl CoincubeClient {
         identity_headers: reqwest::header::HeaderMap,
     ) -> Self {
         let mut client = Self::for_test(base_url);
-        client.client = reqwest::Client::builder()
-            .default_headers(identity_headers.clone())
-            .build()
-            .unwrap();
+        client.client = Self::client_builder(
+            &client.base_url,
+            &identity_headers,
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("test identity client builder")
+        .build()
+        .unwrap();
         client.identity_headers = identity_headers;
         client
     }

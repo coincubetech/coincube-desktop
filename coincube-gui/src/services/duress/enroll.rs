@@ -344,9 +344,12 @@ pub fn hash_duress_crk_password(password: &str) -> Result<String, String> {
     hash_duress_secret(&prehashed)
 }
 
-/// Argon2id-hashes a duress secret (code, all-clear, CRK password) into a PHC
-/// string suitable for sending to the server. A fresh random salt is generated
-/// per call.
+/// Argon2id-hashes a duress secret (device duress code or all-clear
+/// passphrase) into a PHC string suitable for sending to the server. A fresh
+/// random salt is generated per call.
+///
+/// For the duress Recovery Kit password, use [`hash_duress_crk_password`] so
+/// the password is domain-separated and pre-hashed before Argon2id.
 pub fn hash_duress_secret(secret: &str) -> Result<String, String> {
     let salt = SaltString::generate(&mut ArgonOsRng);
     let params = Params::new(ARGON_M_COST, ARGON_T_COST, ARGON_P_COST, None)

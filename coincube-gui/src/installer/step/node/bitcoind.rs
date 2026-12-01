@@ -348,14 +348,17 @@ enum SignatureError {
 /// Returns [`SignatureError::Missing`] when no signature block is present so
 /// callers can distinguish it from an invalid one.
 ///
-/// Returns true when a revocation signature is a hard revocation (compromised,
-/// unspecified reason, or missing reason subpacket), which unconditionally
-/// invalidates all signatures from the key regardless of signature timestamp.
+/// Returns true when a revocation signature is a hard revocation, which
+/// unconditionally invalidates all signatures from the key regardless of
+/// signature timestamp. Per RFC 9580 §5.2.3.31, only `KeySuperseded` (1) and
+/// `KeyRetired` (3) are soft key revocations; compromised, unspecified,
+/// missing, unknown, and private-use reason codes all fail closed as hard
+/// revocations.
 fn is_hard_revocation(sig: &Signature) -> bool {
-    match sig.revocation_reason_code() {
-        None | Some(RevocationCode::NoReason) | Some(RevocationCode::KeyCompromised) => true,
-        Some(_) => false,
-    }
+    !matches!(
+        sig.revocation_reason_code(),
+        Some(RevocationCode::KeySuperseded | RevocationCode::KeyRetired)
+    )
 }
 
 /// Checks whether a verified revocation signature invalidates a signature
@@ -425,6 +428,16 @@ fn primary_key_status_at(
         }
     }
     for user in &pubkey.details.users {
+        let user_revoked = user.signatures.iter().any(|sig| {
+            sig.typ() == Some(SignatureType::CertRevocation)
+                && sig
+                    .verify_certification(&pubkey.primary_key, pgp::types::Tag::UserId, &user.id)
+                    .is_ok()
+                && revocation_invalidates_at(sig, sig_created)
+        });
+        if user_revoked {
+            continue;
+        }
         for sig in &user.signatures {
             if matches!(
                 sig.typ(),
@@ -445,7 +458,7 @@ fn primary_key_status_at(
 
     let self_sig = best_self_sig?;
     if let Some(exp) = self_sig.key_expiration_time() {
-        if !exp.is_zero() && sig_created > *pubkey.primary_key.created_at() + *exp {
+        if !exp.is_zero() && sig_created >= *pubkey.primary_key.created_at() + *exp {
             return None;
         }
     }
@@ -518,6 +531,9 @@ fn is_valid_signing_subkey_at(
     let Some(backsig) = binding.embedded_signature() else {
         return false;
     };
+    if backsig.typ() != Some(SignatureType::KeyBinding) {
+        return false;
+    }
     if backsig
         .verify_primary_key_binding(&sub.key, &pubkey.primary_key)
         .is_err()
@@ -526,7 +542,7 @@ fn is_valid_signing_subkey_at(
     }
     // Enforce subkey expiration at signature creation time.
     if let Some(exp) = binding.key_expiration_time() {
-        if !exp.is_zero() && sig_created > *sub.key.created_at() + *exp {
+        if !exp.is_zero() && sig_created >= *sub.key.created_at() + *exp {
             return false;
         }
     }
@@ -562,6 +578,12 @@ fn verify_detached_signature(
         StandaloneSignature::from_string_many(asc).map_err(|_| SignatureError::Invalid)?;
     let signatures: Vec<StandaloneSignature> = sig_iter.flatten().collect();
     let verifies = signatures.iter().any(|sig| {
+        if !matches!(
+            sig.signature.typ(),
+            Some(SignatureType::Binary | SignatureType::Text)
+        ) {
+            return false;
+        }
         let Some(&sig_created) = sig.signature.created() else {
             return false;
         };

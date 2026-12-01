@@ -154,22 +154,29 @@ fn obliterate(path: &Path) -> io::Result<()> {
 /// so seed files hardened with `0o400` / Windows `FILE_ATTRIBUTE_READONLY` can
 /// be zero-overwritten and unlinked during a duress wipe.
 fn clear_readonly_best_effort(path: &Path) {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    // Never follow a symlink with `set_permissions`.
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        let desired = if meta.is_dir() { 0o700 } else { 0o600 };
+        if mode & desired != desired {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | desired));
+        }
+    }
+    #[cfg(not(unix))]
+    {
         let mut perms = meta.permissions();
         if perms.readonly() {
             #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = std::fs::set_permissions(path, perms);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode();
-            let desired = if meta.is_dir() { 0o700 } else { 0o600 };
-            if mode & desired != desired {
-                let _ =
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | desired));
-            }
         }
     }
 }
