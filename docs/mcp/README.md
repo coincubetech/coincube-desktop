@@ -120,7 +120,12 @@ already signed application bundle.
    application identity. Read the financial-data caution beside the pair action.
 4. Choose **Pair client until revoked**. COINCUBE Desktop saves the exact client scope and a
    random bearer credential in a device-keystore-protected encrypted registry. The
-   form closes and the new client's row opens.
+   form closes and the new client's row opens. On a Cube with a Spark wallet but no
+   Vault, where [AI-assisted wallet preparation](#ai-assisted-wallet-preparation) is
+   available, the form is titled **Pair a setup client** and also offers the wallet
+   setup kinds of access; to pair a Spark reader there, select **This Cube's Spark
+   wallet** and **Read wallet information**, then choose **Pair setup client until
+   revoked**.
 5. Connect the app. For Claude Desktop (macOS and Windows) choose **Add to Claude
    Desktop**; for Claude Code choose **Copy Claude Code command** (see
    [One-step setup for Claude](#one-step-setup-for-claude)). For any other local MCP
