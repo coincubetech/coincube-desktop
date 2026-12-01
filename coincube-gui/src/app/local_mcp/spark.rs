@@ -98,13 +98,15 @@ pub(crate) struct SparkTarget {
 impl SparkTarget {
     /// The Cube's Spark wallet on a chain AI access serves it on. The
     /// identity is derived from the master-signer fingerprint and chain,
-    /// which select the Spark wallet's seed and storage.
+    /// which select the Spark wallet's seed and storage. A backend whose
+    /// bridge has exited is not offered: it never answers again, and a
+    /// reloaded wallet with the same identity serves its clients anew.
     pub(crate) fn live(
         backend: &Arc<SparkBackend>,
         chain: crate::chain::ChainId,
         fingerprint: coincube_core::miniscript::bitcoin::bip32::Fingerprint,
     ) -> Option<Self> {
-        chain_supported(chain).then(|| Self {
+        (chain_supported(chain) && !backend.client().is_closed()).then(|| Self {
             source: Arc::new(LiveSpark(Arc::downgrade(backend))),
             instance: Arc::as_ptr(backend) as usize,
             chain,
@@ -588,6 +590,24 @@ mod tests {
                 chain
             );
         }
+    }
+
+    /// A Spark wallet whose bridge has exited is no longer offered, so the
+    /// next pairing refresh stops the clients that read it.
+    #[test]
+    fn a_closed_bridge_is_not_offered() {
+        let client = Arc::new(crate::app::breez_spark::SparkClient::disconnected_for_test());
+        let backend = Arc::new(SparkBackend::new(client.clone()));
+        let fingerprint = coincube_core::miniscript::bitcoin::bip32::Fingerprint::from([1; 4]);
+        let open = SparkTarget::live(&backend, ChainId::Bitcoin, fingerprint).unwrap();
+        client.mock_close();
+        assert!(SparkTarget::live(&backend, ChainId::Bitcoin, fingerprint).is_none());
+        let reloaded = Arc::new(SparkBackend::new(Arc::new(
+            crate::app::breez_spark::SparkClient::disconnected_for_test(),
+        )));
+        let reloaded = SparkTarget::live(&reloaded, ChainId::Bitcoin, fingerprint).unwrap();
+        assert_eq!(reloaded.identity(), open.identity());
+        assert!(!reloaded.same(&open), "a reload rebuilds its clients");
     }
 
     /// Stored Spark pairings name their wallet by this hash, so any change to
