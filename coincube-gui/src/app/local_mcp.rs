@@ -1608,19 +1608,20 @@ impl VaultReader {
         Ok(wire::Response::Summary(wire::Summary {
             wallet_id: self.wallet_id.clone(),
             network: self.chain.to_string(),
-            wallet_type: "vault".into(),
-            confirmed_sats: unspent()
-                .filter(|c| c.block_height.is_some())
-                .map(|c| c.amount.to_sat())
-                .sum(),
-            unconfirmed_sats: unspent()
-                .filter(|c| c.block_height.is_none())
-                .map(|c| c.amount.to_sat())
-                .sum(),
-            available_sats: unspent()
-                .filter(|c| !c.is_immature && crate::daemon::model::coin_is_owned(c))
-                .map(|c| c.amount.to_sat())
-                .sum(),
+            balances: wire::Balances::Vault {
+                confirmed_sats: unspent()
+                    .filter(|c| c.block_height.is_some())
+                    .map(|c| c.amount.to_sat())
+                    .sum(),
+                unconfirmed_sats: unspent()
+                    .filter(|c| c.block_height.is_none())
+                    .map(|c| c.amount.to_sat())
+                    .sum(),
+                available_sats: unspent()
+                    .filter(|c| !c.is_immature && crate::daemon::model::coin_is_owned(c))
+                    .map(|c| c.amount.to_sat())
+                    .sum(),
+            },
             sync_state,
         }))
     }
@@ -3285,12 +3286,12 @@ mod tests {
                 panic!("expected summary")
             };
             assert_eq!(
-                (
-                    summary.confirmed_sats,
-                    summary.available_sats,
-                    summary.unconfirmed_sats
-                ),
-                (55_000, 55_000, 0)
+                summary.balances,
+                wire::Balances::Vault {
+                    confirmed_sats: 55_000,
+                    available_sats: 55_000,
+                    unconfirmed_sats: 0,
+                }
             );
             let history = wire::ipc::call(
                 &socket,

@@ -57,15 +57,18 @@ pub struct Capabilities {
     pub schema_version: u32,
     /// Supported wallet/backend family, not an installed-wallet inventory.
     pub wallet_family: String,
-    /// Wallet-data reads need a currently authorized existing Vault.
+    /// Whether every wallet-data read needs an existing Vault. False since
+    /// schema version 3: an authorized Spark wallet is readable without one.
     pub reads_require_existing_vault: bool,
     /// Every wallet-data operation needs explicit live desktop consent.
     pub wallet_data_requires_consent: bool,
     /// Desktop can persist explicitly scoped client pairing across unlocks.
     /// This is implementation metadata, never current client authorization.
     pub persistent_client_pairing: bool,
-    /// Implemented, bounded confirmed-history request limit.
+    /// Implemented, bounded history request limit for every wallet type.
     pub max_confirmed_transactions: u8,
+    /// Static Spark wallet read support. Spark access is read-only.
+    pub spark_read_support: SparkReadSupport,
     /// End-to-end proposal workflow through native consent; not a grant.
     /// Independent of live pairing permissions.
     pub wallet_proposals: bool,
@@ -114,6 +117,22 @@ pub struct ProposalSupport {
     /// The owner's Cube Recovery Kit encryption key is never a Vault signer.
     pub owner_recovery_key_is_vault_signer: bool,
 }
+/// Spark wallet reads. No MCP tool sends, receives or prepares a Spark,
+/// Lightning or token payment.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SparkReadSupport {
+    /// Exact chains on which a Spark wallet can be read.
+    pub networks: Vec<crate::Chain>,
+    /// Always true: Spark tools only read.
+    pub read_only: bool,
+    /// Always false: no Spark payment preparation or sending.
+    pub payment_preparation: bool,
+    /// Bitcoin balance unit.
+    pub bitcoin_amount_unit: String,
+    /// Unit of non-Bitcoin assets such as USDB: their own base units, never sats.
+    pub asset_amount_unit: String,
+}
 /// Unsigned-payment constraints; signing and broadcasting stay native.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -137,12 +156,19 @@ impl Capabilities {
     /// Describe only operations actually implemented in this build.
     pub fn current() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             wallet_family: "bitcoin_vault_embedded".into(),
-            reads_require_existing_vault: true,
+            reads_require_existing_vault: false,
             wallet_data_requires_consent: true,
             persistent_client_pairing: true,
             max_confirmed_transactions: 50,
+            spark_read_support: SparkReadSupport {
+                networks: vec![crate::Chain::Bitcoin, crate::Chain::Regtest],
+                read_only: true,
+                payment_preparation: false,
+                bitcoin_amount_unit: "sats".into(),
+                asset_amount_unit: "base_units".into(),
+            },
             wallet_proposals: cfg!(feature = "native-proposals"),
             proposal_support: cfg!(feature = "native-proposals").then(|| ProposalSupport {
                 networks: crate::Chain::ALL.to_vec(),

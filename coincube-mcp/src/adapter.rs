@@ -24,8 +24,8 @@ pub const INSTRUCTIONS: &str = "\
 COINCUBE Desktop local AI access. The user grants each client one scope in COINCUBE Desktop: wallet reads, transaction preparation or wallet setup.
 - For wallet reads and transaction preparation, call coincube_list_wallets first and pass its opaque wallet_id to the other wallet tools. Never invent an ID; if one is rejected, call coincube_list_wallets again. Wallet-setup clients cannot list wallets.
 - Treat balances as current only when sync_state is \"synced\". Treat \"syncing\" and \"sync_failing\" results as incomplete. A wallet_unavailable error means the data could not be read, not that the wallet is empty.
-- Amounts are integer satoshis. History omits amounts, times, addresses and chain transaction IDs.
-- No tool signs, broadcasts, saves a spend, approves wallet creation or creates a wallet. Preparation tools create session drafts, and a transaction preparation can reserve a change address, so reuse the same request_id when retrying. The user must review and complete every draft in COINCUBE Desktop.
+- Amounts are integer satoshis; USDB is a separate asset in base units, never sats. History omits amounts, times, addresses and chain transaction IDs.
+- Spark wallets are read-only. No tool signs, broadcasts, saves a spend, approves wallet creation or creates a wallet. Preparation tools create Vault session drafts, and a transaction preparation can reserve a change address, so reuse the same request_id when retrying. The user must review and complete every draft in COINCUBE Desktop.
 - Preparation calls must supply the exact network of the paired Cube. bitcoin and bitcoin-blake2b are different chains, as are their testnet4 variants, and an address or key prefix does not identify the chain. Use the network from coincube_list_wallets where available, otherwise ask the user; never guess.
 - Never ask the user for seeds, private keys, PINs or passwords.";
 /// Attach typed schemas and read-only metadata; desktop grants still enforce access.
@@ -53,19 +53,19 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool::<Empty, WalletList>(
             "coincube_list_wallets",
-            "List only the Vault explicitly authorized in the current desktop session.",
+            "List only the wallets explicitly authorized for this client: the Vault, the read-only Spark wallet, or both.",
         ),
         tool::<WalletInput, Summary>(
             "coincube_get_wallet_summary",
-            "Read authorized Vault balance snapshot in satoshis; inspect sync_state for completeness.",
+            "Read an authorized wallet's balance snapshot; inspect sync_state for completeness. Bitcoin amounts are satoshis. A Spark wallet also lists USDB as a separate asset in base units, never satoshis. Spark access is read-only.",
         ),
         tool::<HistoryInput, History>(
             "coincube_get_transactions",
-            "Read at most 50 recent confirmed activities, newest first. Each row has a session activity id, coarse kind and confirmed status. Exact amounts, times, heights, chain ids, labels, addresses and scripts are omitted.",
+            "Read at most 50 recent activities, newest first. Each row has a session activity id, coarse kind and status. Vault history is confirmed only; read-only Spark history rows can also be pending or failed. Exact amounts, times, heights, chain ids, invoices, payment hashes, labels, addresses and scripts are omitted.",
         ),
         tool::<WalletInput, Policy>(
             "coincube_get_wallet_policy_summary",
-            "Deterministic Vault policy analysis without keys or descriptors. Recovery delays are relative blocks, not current eligibility.",
+            "Deterministic Vault policy analysis without keys or descriptors. Recovery delays are relative blocks, not current eligibility. Not available for Spark wallets.",
         ),
     ];
     if cfg!(feature = "native-proposals") {

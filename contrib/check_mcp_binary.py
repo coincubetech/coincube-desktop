@@ -91,7 +91,9 @@ def check(binary, expect_proposals=True, expect_transactions=True):
                     send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
                         "name": "coincube_get_capabilities", "arguments": {}}})
                     capabilities = receive(3)["structuredContent"]
-                    assert capabilities["schema_version"] == 2
+                    assert capabilities["schema_version"] == 3
+                    assert capabilities["spark_read_support"]["read_only"] is True
+                    assert capabilities["spark_read_support"]["payment_preparation"] is False
                     assert capabilities["wallet_proposals"] is expect_proposals
                     assert capabilities["wallet_creation_via_mcp"] is False
                     assert capabilities["transaction_preparation"] is expect_transactions
