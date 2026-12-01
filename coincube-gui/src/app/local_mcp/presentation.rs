@@ -1529,9 +1529,11 @@ fn read_permissions(settings: &Settings, read: bool, vault: bool, spark: bool) -
 /// A read selection the runtime can serve exactly as shown: at least one
 /// part on a chosen wallet, and the policy summary only with the Vault.
 fn read_selection(settings: &Settings) -> bool {
-    settings.capabilities.iter().any(|allowed| *allowed)
+    let [balances, history, policy] = settings.capabilities;
+    (balances || history || policy)
         && (settings.wallet_allowed || settings.spark_allowed)
-        && (settings.wallet_allowed || !settings.capabilities[2])
+        && (settings.wallet_allowed || !policy)
+        && (!settings.spark_allowed || balances || history)
 }
 
 fn pairing_card(settings: &Settings, vault: bool) -> Ui<'_> {
@@ -1888,6 +1890,33 @@ mod ai_access_tests {
         assert!(enabled
             .iter()
             .any(|m| matches!(m, view::Message::LocalMcp(Message::Enable(true)))));
+    }
+
+    /// The pair action is offered exactly when the pairing would be stored
+    /// as shown: never policy without the Vault, never an unread Spark wallet.
+    #[test]
+    fn read_selection_offers_only_scopes_that_pair_as_shown() {
+        let mut settings = Settings::default();
+        for (vault, spark, capabilities, pairs) in [
+            (true, false, [false, false, true], true),
+            (false, true, [true, false, false], true),
+            (false, true, [false, true, false], true),
+            (true, true, [true, false, true], true),
+            (false, true, [false, false, true], false),
+            (false, true, [true, false, true], false),
+            (true, true, [false, false, true], false),
+            (false, false, [true, true, false], false),
+        ] {
+            settings.wallet_allowed = vault;
+            settings.spark_allowed = spark;
+            settings.capabilities = capabilities;
+            assert_eq!(
+                read_selection(&settings),
+                pairs,
+                "{:?}",
+                (vault, spark, capabilities)
+            );
+        }
     }
 
     /// Each client row names the wallets its pairing covers and its parts.

@@ -905,13 +905,11 @@ impl Settings {
         }) else {
             return Some(None);
         };
-        // The spending-policy summary describes a Vault only.
-        let capabilities = [
-            self.capabilities[0],
-            self.capabilities[1],
-            self.capabilities[2] && vault.is_some(),
-        ];
-        if !capabilities.iter().any(|v| *v) {
+        // The spending-policy summary describes a Vault only, and a Spark
+        // wallet with neither balances nor history would be listed unread.
+        if self.capabilities[2] && vault.is_none()
+            || !(self.capabilities[0] || self.capabilities[1])
+        {
             return Some(None);
         }
         Some(Some(pairings::Scope::WalletRead {
@@ -920,7 +918,7 @@ impl Settings {
                 identity: spark.identity().to_owned(),
                 opaque: uuid::Uuid::new_v4().to_string(),
             },
-            capabilities,
+            capabilities: self.capabilities,
         }))
     }
 
@@ -1003,9 +1001,9 @@ impl Settings {
             Message::Spark(value) => {
                 self.revoke_legacy();
                 self.spark_allowed = value;
-                #[cfg(feature = "mcp-transactions")]
+                // Spark is read-only, so choosing it leaves only read access.
                 if value {
-                    self.transactions_allowed = false;
+                    self.clear_other_scopes();
                 }
             }
             Message::ChooseRead => {
@@ -2575,8 +2573,19 @@ mod tests {
                     Message::Capability(2, true),
                     Message::Pair,
                     // The policy summary is Vault-only, so it never pairs
-                    // with Spark alone.
+                    // with Spark alone, and is never silently dropped.
                     Message::ClientName("Spark policy".into()),
+                    Message::Spark(true),
+                    Message::Capability(2, true),
+                    Message::Pair,
+                    Message::ClientName("Spark balances and policy".into()),
+                    Message::Spark(true),
+                    Message::Capability(0, true),
+                    Message::Capability(2, true),
+                    Message::Pair,
+                    // A Spark wallet that would be listed but never read.
+                    Message::ClientName("Vault policy beside Spark".into()),
+                    Message::Wallet(true),
                     Message::Spark(true),
                     Message::Capability(2, true),
                     Message::Pair,
@@ -4934,6 +4943,66 @@ mod feature_flag_tests {
 #[cfg(all(test, feature = "mcp-proposals"))]
 mod proposal_consent_tests {
     use super::*;
+    /// Spark is read-only, so choosing it in an empty Cube's setup form
+    /// clears a proposal or wallet-preparation choice, and choosing either of
+    /// those clears Spark. Pairing then stores exactly what the form shows.
+    #[test]
+    fn spark_and_setup_choices_exclude_each_other() {
+        use super::spark::fake::{info, FakeSpark};
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let cube = "spark-setup-fixture";
+        let chain = crate::chain::ChainId::Regtest;
+        let root = std::env::temp_dir().join(format!("mcp-spark-setup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+        let location = pairings::Location::new(&root, chain, cube).unwrap();
+        let mut settings = Settings {
+            enabled: true,
+            pairing_store: Some(
+                pairings::Store::open(location.clone(), zeroize::Zeroizing::new([71; 32]), true)
+                    .unwrap(),
+            ),
+            pairing_location: Some(location),
+            spark: SparkTarget::from_source(FakeSpark::new(info(), Vec::new()), chain, "identity"),
+            ..Settings::default()
+        };
+        crate::app::session::open_without_pin(cube);
+        let send = |settings: &mut Settings, message| {
+            settings.update(message, None, None, false, cube);
+        };
+        for setup in [Message::Proposals(true), Message::Creation(true)] {
+            send(&mut settings, setup.clone());
+            send(&mut settings, Message::Spark(true));
+            assert!(settings.spark_allowed);
+            assert!(!settings.proposals_allowed && !settings.creation_allowed);
+            send(&mut settings, setup);
+            assert!(!settings.spark_allowed);
+            assert!(settings.proposals_allowed || settings.creation_allowed);
+        }
+        for message in [
+            Message::ClientName("setup".into()),
+            Message::Proposals(true),
+            Message::Spark(true),
+            Message::Capability(0, true),
+            Message::Pair,
+        ] {
+            send(&mut settings, message);
+        }
+        let clients = settings.pairing_store.as_ref().unwrap().clients();
+        assert_eq!(clients.len(), 1);
+        assert!(matches!(
+            clients[0].scope,
+            pairings::Scope::WalletRead {
+                vault: None,
+                capabilities: [true, false, false],
+                ..
+            }
+        ));
+        drop(settings);
+        crate::app::session::close();
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     /// Stored proposal and wallet-creation clients are served only on the
     /// five documented chains, even when the caller reports proposals as
