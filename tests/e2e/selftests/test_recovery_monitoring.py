@@ -120,7 +120,8 @@ def test_close_force_stops_and_reaps_unresponsive_fixture(tmp_path, monkeypatch)
         participant.close()
     assert signals == [(12345, signal.SIGTERM), (12345, signal.SIGKILL)]
     assert process.returncode == -signal.SIGKILL
-    assert process.stdout.closed and participant.log.closed
+    assert process.stdout.closed
+    assert participant.log.closed
 
 
 def test_local_launcher_retains_each_invocations_build_and_results(tmp_path, monkeypatch):

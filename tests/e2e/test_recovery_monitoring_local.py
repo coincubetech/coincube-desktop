@@ -47,7 +47,8 @@ def test_testnet4_recovery_after_owner_exits(local_monitoring, historical_hint, 
         state = run.snapshot(cube_id)
         hb = state["heartbeat"]
         assert hb["lastNotifiedState"] == expected
-        assert hb["lastSeen"] == frozen["lastSeen"] and hb["computedAt"] == frozen["computedAt"]
+        assert hb["lastSeen"] == frozen["lastSeen"]
+        assert hb["computedAt"] == frozen["computedAt"]
         assert len(state["reports"]) == 1
         assert set(state["queries"]) == {"testnet4"}
         available_mail = [message for message in state["messages"]
@@ -62,7 +63,8 @@ def test_testnet4_recovery_after_owner_exits(local_monitoring, historical_hint, 
         ("heir@recovery-e2e.invalid",), ("other-heir@recovery-e2e.invalid",)}
     for actor, ciphertext in [(1, ciphertexts[0]), (2, ciphertexts[1])]:
         released = run.request("GET", envelope_path, actor=actor)["data"]["envelopes"]
-        assert len(released) == 1 and released[0]["ciphertext"] == ciphertext.hex()
+        assert len(released) == 1
+        assert released[0]["ciphertext"] == ciphertext.hex()
     run.request("GET", envelope_path, actor=None, status=401)
     run.request("GET", envelope_path, actor=3, status=403)
     run.sweep(testnet4=200011)
