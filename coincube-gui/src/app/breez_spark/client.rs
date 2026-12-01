@@ -445,9 +445,16 @@ impl SparkClient {
         self.get_info_with_sync(true).await
     }
 
-    /// Wallet info from the SDK's last sync, without waiting for the first.
-    pub(crate) async fn get_info_unsynced(&self) -> Result<GetInfoOk, SparkClientError> {
-        self.get_info_with_sync(false).await
+    /// Wallet info that gives up after `deadline` (never longer than the
+    /// usual query deadline) and forgets the request, as any query does when
+    /// its own deadline passes. An outer timeout around [`Self::get_info`]
+    /// would instead leave its pending entry behind.
+    pub(crate) async fn get_info_within(
+        &self,
+        ensure_synced: bool,
+        deadline: Duration,
+    ) -> Result<GetInfoOk, SparkClientError> {
+        self.get_info_until(ensure_synced, Some(deadline)).await
     }
 
     pub(crate) async fn receive_identity(&self) -> Result<String, SparkClientError> {
@@ -457,10 +464,22 @@ impl SparkClient {
     }
 
     async fn get_info_with_sync(&self, ensure_synced: bool) -> Result<GetInfoOk, SparkClientError> {
+        self.get_info_until(ensure_synced, None).await
+    }
+
+    async fn get_info_until(
+        &self,
+        ensure_synced: bool,
+        deadline: Option<Duration>,
+    ) -> Result<GetInfoOk, SparkClientError> {
         match self
-            .request(Method::GetInfo(GetInfoParams {
-                ensure_synced: Some(ensure_synced),
-            }))
+            .request_until(
+                Method::GetInfo(GetInfoParams {
+                    ensure_synced: Some(ensure_synced),
+                }),
+                RequestKind::Query,
+                deadline,
+            )
             .await?
         {
             OkPayload::GetInfo(info) => Ok(info),
@@ -477,8 +496,32 @@ impl SparkClient {
         limit: Option<u32>,
         offset: Option<u32>,
     ) -> Result<ListPaymentsOk, SparkClientError> {
+        self.list_payments_until(limit, offset, None).await
+    }
+
+    /// The most recent payments, with the deadline behaviour of
+    /// [`Self::get_info_within`].
+    pub(crate) async fn list_payments_within(
+        &self,
+        limit: u32,
+        deadline: Duration,
+    ) -> Result<ListPaymentsOk, SparkClientError> {
+        self.list_payments_until(Some(limit), None, Some(deadline))
+            .await
+    }
+
+    async fn list_payments_until(
+        &self,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        deadline: Option<Duration>,
+    ) -> Result<ListPaymentsOk, SparkClientError> {
         match self
-            .request(Method::ListPayments(ListPaymentsParams { limit, offset }))
+            .request_until(
+                Method::ListPayments(ListPaymentsParams { limit, offset }),
+                RequestKind::Query,
+                deadline,
+            )
             .await?
         {
             OkPayload::ListPayments(list) => Ok(list),
@@ -1137,6 +1180,12 @@ impl SparkClient {
             .insert(request_id, Response::ok(request_id, payload));
     }
 
+    /// Requests still waiting for the bridge's answer.
+    #[cfg(test)]
+    pub(crate) async fn pending_requests_for_test(&self) -> usize {
+        self.inner.pending.lock().await.len()
+    }
+
     /// What the reader and writer do when the bridge goes away.
     #[cfg(test)]
     pub(crate) fn mock_close(&self) {
@@ -1327,6 +1376,17 @@ impl SparkClient {
         method: Method,
         kind: RequestKind,
     ) -> Result<OkPayload, SparkClientError> {
+        self.request_until(method, kind, None).await
+    }
+
+    /// [`Self::request_with`], optionally giving up sooner than the
+    /// method's usual deadline.
+    async fn request_until(
+        &self,
+        method: Method,
+        kind: RequestKind,
+        sooner: Option<Duration>,
+    ) -> Result<OkPayload, SparkClientError> {
         // Allow Shutdown through even after closed is set — shutdown()
         // flips the flag first to block new RPCs, then sends the
         // Shutdown request itself. Every other method is rejected once
@@ -1342,6 +1402,7 @@ impl SparkClient {
         self.inner.pending.lock().await.insert(id, tx);
 
         let deadline = deadline_for(&method, kind);
+        let deadline = sooner.map_or(deadline, |sooner| sooner.min(deadline));
         let handover = Handover::of(&method);
         let request = Request { id, method };
         if self.inner.request_tx.send(request).is_err() {

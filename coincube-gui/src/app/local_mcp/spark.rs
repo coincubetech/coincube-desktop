@@ -32,42 +32,56 @@ const SYNCED_INFO_WAIT: Duration = Duration::from_secs(3);
 /// IPC deadline, so a slow bridge answers `unavailable` rather than timing
 /// the whole call out.
 const READ_WAIT: Duration = Duration::from_secs(3);
+/// Extra time a source gets past its own deadline before the reader stops
+/// waiting for it anyway.
+const BACKSTOP: Duration = Duration::from_secs(1);
 
 type Read<'a, T> = Pin<Box<dyn Future<Output = Option<T>> + Send + 'a>>;
 
 /// The two Spark reads AI access may perform. Every other bridge method
-/// stays out of reach of the projection.
+/// stays out of reach of the projection. Each read gives up by itself once
+/// `deadline` passes, so the bridge client forgets the request.
 pub(super) trait SparkSource: Send + Sync + 'static {
     /// Balance snapshot. With `wait_for_sync` the bridge first waits for the
     /// wallet's initial sync.
-    fn info(&self, wait_for_sync: bool) -> Read<'_, GetInfoOk>;
+    fn info(&self, wait_for_sync: bool, deadline: Duration) -> Read<'_, GetInfoOk>;
     /// Most recent payments, newest first.
-    fn payments(&self, limit: u32) -> Read<'_, Vec<PaymentSummary>>;
+    fn payments(&self, limit: u32, deadline: Duration) -> Read<'_, Vec<PaymentSummary>>;
 }
 
 struct LiveSpark(Weak<SparkBackend>);
 
 impl SparkSource for LiveSpark {
-    fn info(&self, wait_for_sync: bool) -> Read<'_, GetInfoOk> {
-        Box::pin(async move {
-            let backend = self.0.upgrade().filter(|b| !b.client().is_closed())?;
-            if wait_for_sync {
-                backend.get_info().await.ok()
-            } else {
-                backend.client().get_info_unsynced().await.ok()
-            }
-        })
-    }
-    fn payments(&self, limit: u32) -> Read<'_, Vec<PaymentSummary>> {
+    fn info(&self, wait_for_sync: bool, deadline: Duration) -> Read<'_, GetInfoOk> {
         Box::pin(async move {
             let backend = self.0.upgrade().filter(|b| !b.client().is_closed())?;
             backend
-                .list_payments(Some(limit), None)
+                .client()
+                .get_info_within(wait_for_sync, deadline)
+                .await
+                .ok()
+        })
+    }
+    fn payments(&self, limit: u32, deadline: Duration) -> Read<'_, Vec<PaymentSummary>> {
+        Box::pin(async move {
+            let backend = self.0.upgrade().filter(|b| !b.client().is_closed())?;
+            backend
+                .client()
+                .list_payments_within(limit, deadline)
                 .await
                 .ok()
                 .map(|list| list.payments)
         })
     }
+}
+
+/// Wait for one source read, which should stop by itself at `deadline`.
+/// The backstop only keeps a source that overruns inside the IPC deadline.
+async fn within<T>(deadline: Duration, read: Read<'_, T>) -> Option<T> {
+    tokio::time::timeout(deadline + BACKSTOP, read)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// This Cube's loaded Spark wallet, as AI access may read it.
@@ -136,11 +150,16 @@ impl SparkTarget {
     }
 }
 
+/// Binds a pairing to one Spark wallet; it is not a secret. Anyone who knows
+/// the chain can find the 32-bit fingerprint behind it by trying them all, so
+/// it is stored only inside the encrypted pairing registry. The chain's data
+/// directory name is hashed because it never changes; hashing anything else
+/// would pause every stored Spark pairing.
 fn identity(chain: crate::chain::ChainId, fingerprint: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(b"coincube-ai-access-spark\0");
-    hasher.update(chain.to_string().as_bytes());
+    hasher.update(chain.dir_name().as_bytes());
     hasher.update(b"\0");
     hasher.update(fingerprint.as_bytes());
     hex::encode(&hasher.finalize()[..16])
@@ -190,15 +209,14 @@ impl SparkReader {
     }
 
     async fn summary(&self) -> Result<wire::Response, wire::Error> {
+        // A sync that fails or outlasts its wait still leaves the balance
+        // from the wallet's last sync, which is reported as `syncing`.
         let (info, sync_state) =
-            match tokio::time::timeout(SYNCED_INFO_WAIT, self.source.info(true)).await {
-                Ok(Some(info)) => (info, "synced"),
-                Ok(None) => return Err(wire::Error::Unavailable),
-                Err(_) => (
-                    tokio::time::timeout(READ_WAIT, self.source.info(false))
+            match within(SYNCED_INFO_WAIT, self.source.info(true, SYNCED_INFO_WAIT)).await {
+                Some(info) => (info, "synced"),
+                None => (
+                    within(READ_WAIT, self.source.info(false, READ_WAIT))
                         .await
-                        .ok()
-                        .flatten()
                         .ok_or(wire::Error::Unavailable)?,
                     "syncing",
                 ),
@@ -214,16 +232,12 @@ impl SparkReader {
     async fn history(&self, limit: u8) -> Result<wire::Response, wire::Error> {
         // History has no completeness field: never answer from a wallet that
         // has not finished its first sync.
-        tokio::time::timeout(SYNCED_INFO_WAIT, self.source.info(true))
+        within(SYNCED_INFO_WAIT, self.source.info(true, SYNCED_INFO_WAIT))
             .await
-            .ok()
-            .flatten()
             .ok_or(wire::Error::Unavailable)?;
         let limit = limit.min(50);
-        let mut payments = tokio::time::timeout(READ_WAIT, self.source.payments(u32::from(limit)))
+        let mut payments = within(READ_WAIT, self.source.payments(u32::from(limit), READ_WAIT))
             .await
-            .ok()
-            .flatten()
             .ok_or(wire::Error::Unavailable)?;
         // The bridge already answers newest first; sorting keeps that true
         // for any source without exporting the times it sorts by.
@@ -408,15 +422,16 @@ pub(super) mod fake {
     }
 
     impl SparkSource for FakeSpark {
-        fn info(&self, wait_for_sync: bool) -> Read<'_, GetInfoOk> {
+        fn info(&self, wait_for_sync: bool, deadline: Duration) -> Read<'_, GetInfoOk> {
             Box::pin(async move {
                 if wait_for_sync && !self.synced {
-                    std::future::pending::<()>().await;
+                    tokio::time::sleep(deadline).await;
+                    return None;
                 }
                 self.info.clone()
             })
         }
-        fn payments(&self, limit: u32) -> Read<'_, Vec<PaymentSummary>> {
+        fn payments(&self, limit: u32, _deadline: Duration) -> Read<'_, Vec<PaymentSummary>> {
             self.requested_limits.lock().unwrap().push(limit);
             Box::pin(async move { self.payments.clone() })
         }
@@ -760,6 +775,71 @@ mod tests {
         }
     }
 
+    /// A sync that fails at once still reports the balance from the last
+    /// sync, as `syncing`, the same as a sync that outlasts its wait.
+    #[tokio::test]
+    async fn a_failed_sync_still_reports_the_last_known_balance() {
+        struct SyncFails;
+        impl SparkSource for SyncFails {
+            fn info(&self, wait_for_sync: bool, _deadline: Duration) -> Read<'_, GetInfoOk> {
+                Box::pin(async move { (!wait_for_sync).then(info) })
+            }
+            fn payments(&self, _limit: u32, _deadline: Duration) -> Read<'_, Vec<PaymentSummary>> {
+                Box::pin(async { Some(vec![payment("a", "Receive", "Completed", 1)]) })
+            }
+        }
+        let reader = SparkTarget::from_source(Arc::new(SyncFails), ChainId::Bitcoin, "identity")
+            .unwrap()
+            .reader("s".into());
+        let wire::Response::Summary(summary) = reader.read(summary_input("s")).await.unwrap()
+        else {
+            panic!("summary")
+        };
+        assert_eq!(summary.sync_state, "syncing");
+        assert!(matches!(
+            summary.balances,
+            wire::Balances::Spark {
+                balance_sats: 21_000,
+                ..
+            }
+        ));
+        assert_eq!(
+            reader.read(history_input("s", 1)).await.unwrap_err(),
+            wire::Error::Unavailable
+        );
+    }
+
+    /// Reads the bridge never answers give up through the client's own
+    /// deadline, which forgets each request, so unanswered reads cannot pile
+    /// up in the client while a wallet stays offline.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_bridge_reads_leave_no_pending_request() {
+        use coincube_spark_protocol::{GetInfoParams, Method};
+        let (client, mut requests) = crate::app::breez_spark::SparkClient::mock_transport();
+        let client = Arc::new(client);
+        let backend = Arc::new(SparkBackend::new(client.clone()));
+        let fingerprint = coincube_core::miniscript::bitcoin::bip32::Fingerprint::from([1; 4]);
+        let reader = SparkTarget::live(&backend, ChainId::Regtest, fingerprint)
+            .unwrap()
+            .reader("s".into());
+        let started = tokio::time::Instant::now();
+        for request in [summary_input("s"), history_input("s", 1)] {
+            assert_eq!(
+                reader.read(request).await.unwrap_err(),
+                wire::Error::Unavailable
+            );
+            assert_eq!(client.pending_requests_for_test().await, 0);
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let mut sent = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            match request.method {
+                Method::GetInfo(GetInfoParams { ensure_synced }) => sent.push(ensure_synced),
+                other => panic!("unexpected bridge request {:?}", other),
+            }
+        }
+        assert_eq!(sent, [Some(true), Some(false), Some(true)]);
+    }
     /// Through the real IPC boundary: no excluded field reaches a client in
     /// any response, rows carry only three keys, and USDB never appears as
     /// sats. `PaymentSummary` has no preimage field at all.
