@@ -114,16 +114,19 @@ already signed application bundle.
 4. Choose **Pair client until revoked**. COINCUBE Desktop saves the exact client scope and a
    random bearer credential in a device-keystore-protected encrypted registry. The
    form closes and the new client's row opens.
-5. Choose **Copy private client configuration** and add it to your trusted MCP
-   host's local configuration (see [STDIO client configuration](#stdio-client-configuration)
-   for merging it into an existing file). COINCUBE Desktop confirms **Copied** beside the action. The
-   configuration contains a credential: never paste it into a chat, issue, shared
+5. Connect the app. For Claude Desktop (macOS and Windows) choose **Add to Claude
+   Desktop**; for Claude Code choose **Copy Claude Code command** (see
+   [One-step setup for Claude](#one-step-setup-for-claude)). For any other local MCP
+   host choose **Copy configuration for other apps** and add it to the host's local
+   configuration (see [STDIO client configuration](#stdio-client-configuration)
+   for merging it into an existing file). COINCUBE Desktop confirms each action beside it.
+   Every copied value contains a credential: never paste it into a chat, issue, shared
    document or repository. Clear your clipboard after setup.
 6. Restart/reconnect the MCP host. Discover tools, then call `coincube_list_wallets`
    and use the returned opaque `wallet_id` for subsequent calls.
 
-The copied command is derived from the running desktop executable's directory.
-The adapter must be installed beside it. Each client row shows its status
+The adapter path in every setup action is derived from the running desktop
+executable's directory. The adapter must be installed beside it. Each client row shows its status
 (**Available**, **Paused** or **Suspended**) with the reason, its access, and, under
 **Manage**, the requests answered this session. **Available** means COINCUBE Desktop will answer
 that client while the Cube is unlocked; neither the status nor the count is a verified
@@ -171,6 +174,74 @@ the `coincube_*` name instead; calling an old name returns `unknown_tool`. An
 existing `tenshu` host entry keeps working because the entry name is only a
 label. To move to the new name, copy the configuration again and replace the
 `tenshu` entry with it; keeping both lists every tool twice under one credential.
+
+## One-step setup for Claude
+
+**Claude Desktop (macOS and Windows).** **Add to Claude Desktop** writes a
+per-pairing [MCPB](https://github.com/modelcontextprotocol/mcpb) extension,
+`coincube-0f3a9c21.mcpb`, to a new private temporary folder and opens it, which
+hands it to Claude Desktop's extension installer. Once the system has accepted
+the file, the credential is copied to the clipboard. In Claude's install dialog,
+paste it into the **COINCUBE pairing credential** field, install, then clear your
+clipboard.
+
+- The bundle holds only `manifest.json` (MCPB manifest version 0.3) and an icon.
+  Its name is the same `coincube-<8 characters>` entry name described below, and
+  its display name is **COINCUBE** plus those eight characters, so several
+  pairings stay distinguishable. The client name you entered is not included.
+- The bundle contains **no credential**. The manifest's environment refers to
+  `${user_config.pairing_credential}`, a required field Claude marks sensitive;
+  Claude Desktop stores the value you paste (the MCPB specification has hosts
+  mask sensitive fields and store them securely) and passes it to the adapter as `COINCUBE_MCP_CREDENTIAL`.
+  The bundle file can be deleted after installation.
+- The extension runs the adapter installed beside COINCUBE Desktop by its
+  absolute path (on Windows through a `win32` platform override naming
+  `coincube-mcp.exe`); it does not ship a copy. It therefore keeps running the
+  installed adapter after a COINCUBE Desktop update. If you move or reinstall
+  COINCUBE Desktop to a different location, remove the extension in Claude
+  Desktop and choose **Add to Claude Desktop** again.
+- Revoking the client in COINCUBE Desktop stops it at once; remove the
+  extension in Claude Desktop as well.
+- On macOS, COINCUBE Desktop waits for the system to hand the file to an app and
+  reports **Opened in Claude Desktop**. If Claude Desktop is not installed (or
+  nothing handles `.mcpb` files), it reports **Couldn't open Claude Desktop** and
+  copies nothing.
+- On Windows, the system confirms only that it received the file, not which app
+  took it, so COINCUBE Desktop reports **Sent to Windows to open** and copies the
+  credential. If Claude Desktop is not installed, Windows may ask which app should
+  open the file instead; cancel it and clear your clipboard. On Windows, COINCUBE
+  Desktop reports **Couldn't open Claude Desktop** (and copies nothing) only when
+  it cannot write the file or start the Windows launcher.
+- Linux has no Claude Desktop build, so the action is not shown there.
+- If COINCUBE Desktop cannot locate its adapter, either action reports
+  **COINCUBE's MCP adapter isn't installed next to the app.** and copies nothing.
+
+**Claude Code.** **Copy Claude Code command** copies one line, which COINCUBE
+Desktop never displays because it contains the credential:
+
+```sh
+claude mcp add --scope user '--env=COINCUBE_MCP_PAIRING=…' '--env=COINCUBE_MCP_CREDENTIAL=…' coincube-0f3a9c21 '…/coincube-mcp'
+```
+
+Every value is a separate single-quoted argument and the command contains no
+JSON, because Windows PowerShell 5.1 and npm's `claude.cmd` shim strip the double
+quotes inside a JSON argument. Each variable uses the `--env=NAME=value` form so
+that it cannot absorb the entry name or the adapter path. The quoting is for
+POSIX shells on macOS and Linux and for PowerShell on Windows (where every kind of
+single quote PowerShell recognizes, including `’`, is doubled); run it once in that
+shell. It registers the same stdio server as the
+[STDIO client configuration](#stdio-client-configuration): the adapter command, no
+arguments, and the two environment variables.
+
+`--scope user` registers the server for every project of your user account.
+Claude Code stores the credential in plain text in `~/.claude.json` (or in
+`$CLAUDE_CONFIG_DIR/.claude.json` when that variable is set), and while the
+command runs, the credential is briefly visible in its process arguments, which
+other programs on this computer can read. Your shell may also save the command, credential
+included, in its history; clear that entry (or run the command with your shell's
+history-skipping convention, such as a leading space under
+`HISTCONTROL=ignorespace`) and clear your clipboard. To remove it later, run
+`claude mcp remove --scope user coincube-0f3a9c21` and revoke the client.
 
 ## STDIO client configuration
 
@@ -220,18 +291,21 @@ Use the copied values, not these placeholders. On Linux/development builds the
 command is the absolute installed/build path to `coincube-mcp`. There are no tool
 arguments for paths, credentials, shell commands or daemon RPC methods.
 
-- **Maple AI Desktop:** preferred target, but its current custom-STDIO configuration
-  UI has not been verified in this implementation. If the installed version supports
-  local MCP servers, supply the command and two environment variables above in its
-  local server settings. Do not confuse [Maple AI](https://maple.ai/docs) with the
+- **Maple AI Desktop:** not verified yet, and COINCUBE Desktop says so on the AI
+  access page. Its current custom-STDIO configuration UI has not been tested with
+  this adapter. If the installed version supports local MCP servers, use **Copy
+  configuration for other apps** and supply the command and two environment
+  variables above in its local server settings. Do not confuse [Maple AI](https://maple.ai/docs) with the
   unrelated maple.dev telemetry service. No Maple inference/proxy integration is
   needed or included. Manual interoperability remains a release gate.
-- **Claude Desktop:** use its local MCP developer configuration (`mcpServers` shape
-  above). Local servers are distinct from cloud connectors. See [Claude's local
+- **Claude Desktop and Claude Code:** use [One-step setup for Claude](#one-step-setup-for-claude).
+  Claude Desktop's local MCP developer configuration (`mcpServers` shape above)
+  also works. Local servers are distinct from cloud connectors. See [Claude's local
   MCP guide](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop)
   and [local versus remote connectors](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
-  A packaged `.mcpb` extension and marketplace distribution are future work.
-- **ChatGPT:** this slice does not provide a direct ChatGPT connection. As checked
+  Directory or marketplace distribution of a COINCUBE extension is future work.
+- **ChatGPT:** not supported, and the AI access page says it can't connect. This
+  slice does not provide a direct ChatGPT connection. As checked
   2026-10-21, [OpenAI's custom MCP guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
   describes remote connections, not direct local STDIO. No HTTP listener, tunnel,
   public relay or wallet-service deployment is added to work around this limitation.
