@@ -1,12 +1,15 @@
 # COINCUBE Desktop local AI access (MCP)
 
 Local MCP supports **Bitcoin and Bitcoin Blake2b Vaults using COINCUBE Desktop's embedded
-daemon on macOS, Linux and Windows**. Supported exact chain identities are
+daemon on macOS, Linux and Windows**, and **read-only access to a Cube's Spark
+wallet on Bitcoin mainnet and Regtest**. Supported exact Vault chain identities are
 `bitcoin`, `testnet4`, `regtest`, `bitcoin-blake2b` and
 `bitcoin-blake2b-testnet4`, and COINCUBE Desktop serves no other chain: a Vault on
 Signet or Testnet3 is never offered for pairing or served, and a client stored there by
-an earlier build stays paused until revoked. Normal builds include wallet proposals, public-key
-wallet preparation and unsigned transaction preparation. Liquid, Spark, imported
+an earlier build stays paused until revoked. A Spark wallet is served only on
+`bitcoin` and `regtest`. Normal builds include wallet proposals, public-key
+wallet preparation and unsigned Vault transaction preparation. No tool sends,
+receives or prepares a Spark, Lightning or token payment. Liquid, imported
 non-Vault policies and external daemons remain unsupported. MCP starts disabled. Explicitly paired clients keep their selected scope until
 revoked; protected access pauses while the Cube is locked or COINCUBE Desktop is closed.
 No Connect API or COINCUBE Mobile changes are needed.
@@ -89,26 +92,30 @@ and a signed-release smoke test. Both macOS release architectures use native
 runners and execute `contrib/check_mcp_binary.py` on the signed adapter before
 publishing; the check covers initialization, discovery, authenticated fixture
 reads and clean shutdown. The checker expects both preparation workflows and
-schema version 2 in normal packaged builds. For deliberately minimal builds,
+schema version 3 in normal packaged builds. For deliberately minimal builds,
 pass `--no-proposals` and/or `--no-transactions` to match the disabled features. Do not copy a development executable into an
 already signed application bundle.
 
 ## Pair a client until revoked
 
 1. Open and unlock the desired Cube normally. Go to **Cube → Settings → AI access**.
-   The page shows this Cube's switch and Vault (with its exact chain tag), the paired
-   clients, and an **Access** section summarizing each kind of access. If the Cube has no supported Vault
-   loaded, the switch reads **Unavailable for this Cube** and names the supported scope.
+   The page shows this Cube's switch, its Vault and Spark wallet (each with its exact chain
+   tag, when available), the paired clients, and an **Access** section summarizing each kind
+   of access. If the Cube has neither a supported Vault nor a Spark wallet on a supported
+   chain loaded, the switch reads **Unavailable for this Cube** and names the supported scope.
    On another chain, such as Signet or Testnet3, any stored client reads **Paused ·
    Network not supported**: you can turn the switch off or revoke the client, but not
    turn it on.
 2. Turn **Allow AI clients** on. This Cube-wide switch grants no new access by itself:
    it resumes existing clients with their stored scope, and turning it off later pauses
    every paired client without forgetting them.
-3. Choose **Pair a client**. Enter a **Client name**, explicitly select **This Cube's
-   Vault**, then choose one kind of **Access**: **Read wallet information** (then switch
-   on each part you allow: Balances, Confirmed history, Spending-policy summary) or
-   **Prepare unsigned transactions**. Each kind is its own pairing; a client that
+3. Choose **Pair a client**. Enter a **Client name**, then explicitly select the
+   wallets: **This Cube's Vault**, **This Cube's Spark wallet**, or both (each is
+   offered only when it is available, and neither is selected for you). Choose one
+   kind of **Access**: **Read wallet information** (then switch on each part you
+   allow: Balances, Confirmed history or History, Spending-policy summary) or
+   **Prepare unsigned transactions** (Vault only). Spark access is always read-only,
+   and the Spending-policy summary covers only the Vault. Each kind is its own pairing; a client that
    should do both needs two. The name is for your reference, not an authenticated
    application identity. Read the financial-data caution beside the pair action.
 4. Choose **Pair client until revoked**. COINCUBE Desktop saves the exact client scope and a
@@ -127,7 +134,8 @@ already signed application bundle.
 
 The adapter path in every setup action is derived from the running desktop
 executable's directory. The adapter must be installed beside it. Each client row shows its status
-(**Available**, **Paused** or **Suspended**) with the reason, its access, and, under
+(**Available**, **Paused** or **Suspended**) with the reason, its access and wallets (for example
+**Read · Vault and Spark wallet · Balances, History**), and, under
 **Manage**, the requests answered this session. **Available** means COINCUBE Desktop will answer
 that client while the Cube is unlocked; neither the status nor the count is a verified
 host identity or a persistent-connection indicator (IPC connections are per request).
@@ -137,7 +145,8 @@ configuration names its own host entry, so separate clients and Cubes stay
 separate entries in one host configuration. Anyone holding a copied configuration
 can impersonate that client within its exact scope while the Cube is available.
 The registry is bound to the canonical data directory, chain, Cube, wallet storage
-identity and descriptor; a replaced Vault does not inherit its permissions.
+identity and descriptor; a replaced Vault does not inherit its permissions. A Spark
+scope is bound to the Cube's Spark wallet on that chain in the same way.
 
 Pairing survives normal lock, close, backend suspension and restart. Each unlocked
 session publishes a fresh private endpoint through the same private reconnect
@@ -314,8 +323,9 @@ arguments for paths, credentials, shell commands or daemon RPC methods.
 
 ## Tools
 
-All outputs are structured JSON with advertised schemas. Balance and unsigned
-preparation amounts are satoshis; history rows omit exact amounts.
+All outputs are structured JSON with advertised schemas. Bitcoin balance and unsigned
+preparation amounts are satoshis; a Spark USDB balance is a separate asset in its own
+base units, never satoshis; history rows omit exact amounts.
 Tool discovery and `coincube_get_capabilities` are public static build metadata.
 They do not inspect installed wallets or grant authority. Every wallet-data call is authenticated
 and scoped inside COINCUBE Desktop, regardless of what the adapter or host claims.
@@ -336,11 +346,11 @@ and desktop authorization still apply on their own.
 
 | Tool | Input | Result / limitations |
 |---|---|---|
-| `coincube_get_capabilities` | `{}` | Public static build metadata only; no installed-wallet inventory or live consent. Schema version 2 reports supported exact chains and build capabilities; direct MCP wallet creation is prohibited by design. |
-| `coincube_list_wallets` | `{}` | Only the authorized active Vault; an opaque ID scoped to this client's authorization and a generic display name. |
-| `coincube_get_wallet_summary` | `{"wallet_id":"…"}` | Confirmed, unconfirmed and available sats, network and sync state. |
-| `coincube_get_transactions` | `{"wallet_id":"…","limit":20}` | Up to 50 most recent confirmed activities, newest first. Rows contain a session activity id, coarse kind (`incoming`, `outgoing`, `self_transfer`) and `confirmed` status. No exact amount, time, block height, chain id, pending history or pagination cursor. |
-| `coincube_get_wallet_policy_summary` | `{"wallet_id":"…"}` | Deterministic script type, thresholds, key counts, relative recovery delays in blocks. |
+| `coincube_get_capabilities` | `{}` | Public static build metadata only; no installed-wallet inventory or live consent. Schema version 3 reports supported exact chains, build capabilities and `spark_read_support` (read-only, Bitcoin mainnet and Regtest); direct MCP wallet creation is prohibited by design. |
+| `coincube_list_wallets` | `{}` | Only the wallets this client was paired with: the active Vault, the Spark wallet, or both. Each entry has an opaque ID scoped to this client's authorization, a generic display name (`Spark wallet` for Spark), `wallet_type` (`vault` or `spark`) and the exact `network`. |
+| `coincube_get_wallet_summary` | `{"wallet_id":"…"}` | Vault: confirmed, unconfirmed and available sats, network and sync state. Spark: `balance_sats`, any USDB balance as a separate `assets` entry in base units, network and sync state. |
+| `coincube_get_transactions` | `{"wallet_id":"…","limit":20}` | Up to 50 most recent activities, newest first. Rows contain a session activity id, coarse kind (`incoming`, `outgoing`, `self_transfer`) and status. Vault rows are `confirmed` only (`confirmed_only:true`); Spark rows can also be `pending` or `failed` (`confirmed_only:false`). No exact amount, time, block height, chain id or pagination cursor. |
+| `coincube_get_wallet_policy_summary` | `{"wallet_id":"…"}` | Vault only. Deterministic script type, thresholds, key counts, relative recovery delays in blocks. |
 | `coincube_prepare_wallet_proposal` | Exact `network`, explicit 3-of-5 primary, recovery quorum/delay, bounded retry ID | Requires separate proposal consent in an empty unlocked Cube. Produces an in-memory topology draft; keys, actual descriptor validation and creation approval are native-only. |
 | `coincube_get_wallet_proposal` | `{"proposal_id":"…"}` | Only the current proposal grant's draft. Existing read grants cannot access proposals, and proposal grants cannot access wallet reads. |
 | `coincube_prepare_wallet_creation` | Exact `network`, public account keys and explicit topology | Separate setup pairing, actual descriptor validation and native builder; creation approval remains native. |
@@ -352,7 +362,10 @@ The history output schema removes the former `incoming_sats`, `outgoing_sats`,
 that used those fields must use the coarse `kind` and `status` instead.
 
 Normal builds report `wallet_proposals:true` and `transaction_preparation:true`.
-Schema version 2 uses `proposal_support.networks` and
+Schema version 3 adds `spark_read_support` (`networks` `bitcoin` and `regtest`,
+`read_only:true`, `payment_preparation:false`) and reports
+`reads_require_existing_vault:false`, because a Spark-only pairing reads without a
+Vault. It also uses `proposal_support.networks` and
 `transaction_support.networks` to list the five exact supported chains. This
 static metadata is not permission. Read-only AI access cannot grant preparation
 authority. There is no direct MCP approve/install/sign/broadcast tool.
@@ -424,6 +437,48 @@ error does not reserve that index. Preparation tools are annotated as state-chan
 and are advertised only in builds that include them. Signing-session
 status is deferred because the existing remote and LAN workflows do not share a
 single authoritative read API.
+
+## Spark wallet (read-only)
+
+A client paired with **This Cube's Spark wallet** can list it, read its balance
+summary and read its coarse history. Spark access is read-only: there is no Spark
+send, receive, invoice, Lightning address or token tool, and a Spark pairing
+cannot be combined with **Prepare unsigned transactions**. It uses the same
+**Read wallet information** permission, registry, Cube-wide switch, lock, pause
+and revocation as the Vault. A Spark-only pairing offers Balances and History;
+the Spending-policy summary is Vault-only.
+
+- **Networks.** Spark is offered and served only for a Cube on Bitcoin mainnet or
+  Regtest with its Spark wallet loaded. On any other chain a Spark pairing is
+  never offered, and a stored one stays paused.
+- **Binding.** The pairing is bound to the Cube's Spark wallet on that chain. If
+  the Spark wallet is not loaded or changes, the client reads **Paused · Spark
+  wallet not loaded or changed** (a Vault and Spark client reads **Paused · Wallet
+  not loaded or changed**) and answers nothing until the same wallets are loaded
+  again.
+- **Summary.** `balance_sats` is the Bitcoin balance in satoshis. A USDB balance
+  is reported only as a separate `assets` entry (`asset:"usdb"`, `base_units` as
+  a decimal string, `decimals`, `ticker:"USDB"`); it is never added to or
+  reported as satoshis. `sync_state` is `synced` when the Spark wallet completes a
+  sync within three seconds of the request. Otherwise COINCUBE Desktop returns its
+  last known balance as `syncing`, or `wallet_unavailable` when there is none.
+- **History.** History is read only after a completed sync (otherwise
+  `wallet_unavailable`). Rows contain only an opaque activity id, `kind` and
+  `status`. A received payment that was converted between Bitcoin and USDB
+  inside the wallet is a `self_transfer`. `status` is `confirmed`, `pending` or
+  `failed`.
+- **Excluded.** Amounts, fees, timestamps, invoices, payment hashes, preimages,
+  Lightning addresses, Spark addresses, on-chain txids, token identifiers, memos,
+  descriptions, payment methods, the Spark identity public key and unclaimed or
+  recoverable deposits are never exported. Activity ids differ for each client
+  and change at each unlock; they are stable within one unlocked session.
+- **Bounds.** Each call reads the Spark wallet when it is made (there are no
+  subscriptions or background reads) and answers within the ten-second IPC
+  deadline, with at most 50 rows.
+
+Spark reads are exercised by unit tests with a fake Spark backend
+(`app::local_mcp::spark` and `app::local_mcp::tests`); there is no Spark Regtest
+harness, so a live Spark wallet read is not covered by automated tests.
 
 ## Privacy and troubleshooting
 
@@ -654,8 +709,8 @@ named-client and production-release validation remain separate acceptance work.
 Normal builds enable desktop `mcp-transactions` and companion
 `native-transactions`. This workflow supports an existing Vault on an embedded
 daemon on all five supported chains. Bitcoin Blake2b retains the existing native
-backend/feature admission. Liquid/Spark, imported policies and external daemons
-remain excluded. MCP cannot sign or broadcast.
+backend/feature admission. Liquid, Spark (which is read-only), imported policies and
+external daemons remain excluded. MCP cannot sign or broadcast.
 
 In **Cube → Settings → AI access**, choose **Pair a client**, select **This Cube's
 Vault**, choose the **Prepare unsigned transactions** access, then explicitly pair the
