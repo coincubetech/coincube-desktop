@@ -328,17 +328,11 @@ fn ai_access_state_gallery() {
         fx.restore("gallery-06c", &mut opened);
         let client = opened.pairing_store.as_ref().unwrap().clients()[0].clone();
         opened.managing = Some(client.id.clone());
-        let credential = opened.update(
-            Message::AddToClaudeDesktop(client.id.clone()),
-            None,
-            None,
-            true,
-            "gallery-06c",
-        );
+        let credential = opened.add_to_claude_desktop_now(&client.id, "gallery-06c");
         assert_eq!(credential.as_deref(), Some(client.credential.as_str()));
         let opened = leak(opened);
         let page = render("06c-claude-desktop-opened", || view_for_cube(opened, true));
-        assert!(page.contains("Opened in Claude Desktop"));
+        assert!(page.contains(super::CLAUDE_DESKTOP_OPENED));
         assert!(page.contains("COINCUBE pairing credential field"));
         assert!(!page.contains(&client.credential));
 
@@ -350,13 +344,7 @@ fn ai_access_state_gallery() {
         failed.managing = Some(id.clone());
         super::super::client_setup::test_open::fail_next();
         assert!(failed
-            .update(
-                Message::AddToClaudeDesktop(id),
-                None,
-                None,
-                true,
-                "gallery-06d"
-            )
+            .add_to_claude_desktop_now(&id, "gallery-06d")
             .is_none());
         let failed = leak(failed);
         let page = render("06d-claude-desktop-failed", || view_for_cube(failed, true));
@@ -372,6 +360,35 @@ fn ai_access_state_gallery() {
             }
         }
     }
+
+    // 6e. No adapter path could be derived, so setup copied nothing.
+    let mut missing = fx.paired("gallery-06e");
+    fx.restore("gallery-06e", &mut missing);
+    let id = missing.pairing_store.as_ref().unwrap().clients()[0]
+        .id
+        .clone();
+    missing.managing = Some(id.clone());
+    missing.setup = Some((id, super::super::SetupStatus::AdapterMissing));
+    let missing = leak(missing);
+    let page = render("06e-adapter-missing", || view_for_cube(missing, true));
+    assert!(page.contains("COINCUBE's MCP adapter isn't installed next to the app."));
+
+    // 6f. Setup feedback does not outlive the client's availability.
+    let mut stale = fx.paired("gallery-06f");
+    fx.restore("gallery-06f", &mut stale);
+    let id = stale.pairing_store.as_ref().unwrap().clients()[0]
+        .id
+        .clone();
+    stale.managing = Some(id.clone());
+    assert!(stale
+        .update(Message::CopyClaudeCode(id), None, None, true, "gallery-06f")
+        .is_some());
+    stale.paired.clear();
+    let stale = leak(stale);
+    let page = render("06f-setup-feedback-unavailable", || {
+        view_for_cube(stale, true)
+    });
+    assert!(!page.contains("Command copied"));
 
     // 7. The same clients while AI access is off: paused, not forgotten.
     let mut paused = fx.paired("gallery-07");

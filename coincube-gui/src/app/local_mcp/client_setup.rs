@@ -1,11 +1,11 @@
 //! One-step setup for known local MCP clients: a Claude Desktop `.mcpb`
 //! bundle and a Claude Code registration command, both per pairing.
 //!
-//! The pairing credential is never written into either artifact's persistent
-//! form: the bundle's manifest references a `${user_config}` placeholder that
-//! Claude Desktop collects in a sensitive field, and the Claude Code command
-//! exists only as a copied string that the user runs themselves. Nothing here
-//! logs the credential.
+//! COINCUBE Desktop never writes the pairing credential to disk: the bundle's
+//! manifest references a `${user_config}` placeholder that Claude Desktop
+//! collects in a sensitive field, and the Claude Code command exists only as a
+//! copied string that the user runs themselves (Claude Code then stores it in
+//! its own configuration). Nothing here logs the credential.
 
 #[cfg(any(target_os = "macos", windows, test))]
 use std::io::Write as _;
@@ -67,7 +67,7 @@ pub(crate) fn manifest(key: &str, adapter: &Path, locator: &Path) -> serde_json:
         // list; the user's client label stays in COINCUBE Desktop.
         "display_name": format!("COINCUBE {suffix}"),
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Reads this Cube's wallets through the COINCUBE MCP adapter, with exactly the access paired in COINCUBE Desktop.",
+        "description": "Connects this Cube's wallets to Claude through the COINCUBE MCP adapter, with exactly the access paired in COINCUBE Desktop.",
         "author": { "name": "COINCUBE" },
         "homepage": "https://coincube.io",
         "icon": "icon.png",
@@ -115,52 +115,74 @@ pub(crate) fn bundle(manifest: &serde_json::Value) -> Option<Vec<u8>> {
 /// stable (`<server key>.mcpb`) without reusing a world-readable location.
 pub(crate) fn write_bundle(key: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("coincube-mcpb-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir(&dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
     let path = dir.join(format!("{key}.mcpb"));
     std::fs::write(&path, bytes)?;
     Ok(path)
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
-/// Open a written bundle with the system handler. In tests the open is
-/// recorded, not performed, so the suite never launches Claude Desktop.
+#[cfg(any(target_os = "macos", windows))]
+/// Hand a written bundle to the system handler. This blocks until the
+/// launcher answers, so callers run it off the UI thread. In tests the open
+/// is recorded, not performed, so the suite never launches Claude Desktop.
 pub(crate) fn open_bundle(path: &Path) -> std::io::Result<()> {
-    #[cfg(not(test))]
-    return open::that_detached(path);
     #[cfg(test)]
     return test_open::attempt(path);
+    // `/usr/bin/open` exits non-zero when no app claims `.mcpb`, so waiting
+    // for it tells an installed Claude Desktop from a missing one.
+    #[cfg(all(not(test), target_os = "macos"))]
+    return open::that(path);
+    // Windows only confirms the hand-off to its launcher, not that an app
+    // took the file, so the success status there stays neutral.
+    #[cfg(all(not(test), windows))]
+    return open::that_detached(path);
 }
 
 /// The one-line Claude Code registration command for one pairing, copied
 /// (never displayed): the user runs it in a shell themselves. The credential
-/// is part of the JSON argument, which is why the command is copied rather
-/// than shown and the status text warns about shell history.
+/// is one of its arguments, which is why the command is copied rather than
+/// shown and the status text warns about shell history.
 pub(crate) fn claude_code_command(
     key: &str,
     adapter: &Path,
     locator: &Path,
     credential: &str,
 ) -> String {
-    let config = serde_json::json!({
-        "type": "stdio",
-        "command": adapter.to_string_lossy(),
-        "args": [],
-        "env": {
-            "COINCUBE_MCP_PAIRING": locator.to_string_lossy(),
-            "COINCUBE_MCP_CREDENTIAL": credential,
-        },
-    });
-    let json = serde_json::to_string(&config).expect("a string map serializes");
     #[cfg(windows)]
-    let quoted = powershell_quote(&json);
+    let quote = powershell_quote;
     #[cfg(not(windows))]
-    let quoted = posix_quote(&json);
-    format!("claude mcp add-json --scope user {key} {quoted}")
+    let quote = posix_quote;
+    command_with(quote, key, adapter, locator, credential)
+}
+
+/// `claude mcp add` with every value in its own quoted argument and no JSON:
+/// Windows PowerShell 5.1 and npm's `claude.cmd` shim strip the embedded
+/// double quotes an `add-json` argument needs. Each variable uses the
+/// `--env=NAME=value` form because `-e <value>` is variadic and would take
+/// the server name and command as further variables; the other way to end
+/// it, `--`, is PowerShell's own end-of-parameters token when PowerShell
+/// runs npm's `claude.ps1` shim. The name and command follow as plain
+/// positionals.
+fn command_with(
+    quote: fn(&str) -> String,
+    key: &str,
+    adapter: &Path,
+    locator: &Path,
+    credential: &str,
+) -> String {
+    let pairing = quote(&format!(
+        "--env=COINCUBE_MCP_PAIRING={}",
+        locator.to_string_lossy()
+    ));
+    let credential = quote(&format!("--env=COINCUBE_MCP_CREDENTIAL={credential}"));
+    let command = quote(&adapter.to_string_lossy());
+    format!("claude mcp add --scope user {pairing} {credential} {key} {command}")
 }
 
 #[cfg(any(not(windows), test))]
@@ -171,12 +193,27 @@ fn posix_quote(value: &str) -> String {
 }
 
 #[cfg(any(windows, test))]
-/// PowerShell single-quoting: `'` is escaped by doubling it.
+/// The characters PowerShell accepts as a single quote: ASCII `'` and the
+/// typographic U+2018 to U+201B. Any of them ends a single-quoted string.
+const POWERSHELL_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+
+#[cfg(any(windows, test))]
+/// PowerShell single-quoting: every character PowerShell reads as a single
+/// quote is doubled, which PowerShell reads back as that one character.
 fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for c in value.chars() {
+        if POWERSHELL_SINGLE_QUOTES.contains(&c) {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 pub(crate) mod test_open {
     //! Records bundle opens instead of performing them; tests inject a
     //! failure to exercise the error status without touching the clipboard.
@@ -193,12 +230,10 @@ pub(crate) mod test_open {
         }
     }
 
-    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     pub(crate) fn fail_next() {
         *OUTCOME.lock().expect("outcome") = Some(Err("synthetic open failure".into()));
     }
 
-    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     pub(crate) fn opened() -> Vec<std::path::PathBuf> {
         OPENED.lock().expect("opened").clone()
     }
@@ -211,10 +246,21 @@ mod tests {
     const CREDENTIAL: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn fixture() -> (String, PathBuf, PathBuf) {
+        #[cfg(not(windows))]
+        let paths = (
+            "/Applications/COINCUBE.app/Contents/MacOS/coincube-mcp",
+            "/private/datadir/regtest/mcp-pairings/cube/client.endpoint",
+        );
+        // An installed Windows adapter, so the manifest's `.exe` handling runs.
+        #[cfg(windows)]
+        let paths = (
+            r"C:\Program Files\COINCUBE\coincube-mcp.exe",
+            r"C:\Users\Dan\AppData\Roaming\Coincube\regtest\mcp-pairings\cube\client.endpoint",
+        );
         (
             "coincube-0f3a9c21".to_owned(),
-            PathBuf::from("/Applications/COINCUBE.app/Contents/MacOS/coincube-mcp"),
-            PathBuf::from("/private/datadir/regtest/mcp-pairings/cube/client.endpoint"),
+            PathBuf::from(paths.0),
+            PathBuf::from(paths.1),
         )
     }
 
@@ -273,7 +319,10 @@ mod tests {
         );
         #[cfg(windows)]
         {
-            assert!(!config["command"].as_str().unwrap().ends_with(".exe"));
+            assert_eq!(
+                config["command"], r"C:\Program Files\COINCUBE\coincube-mcp",
+                "the base command drops .exe"
+            );
             assert_eq!(
                 config["platform_overrides"]["win32"]["command"],
                 adapter.to_string_lossy().as_ref()
@@ -346,67 +395,180 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
-    /// Undo POSIX single-quote handling the way a shell would: remove the
-    /// wrapping quotes, then collapse every `'\''` back to `'`.
-    fn posix_unquote(quoted: &str) -> String {
-        let inner = quoted
-            .strip_prefix('\'')
-            .and_then(|q| q.strip_suffix('\''))
-            .expect("wrapped in single quotes");
-        inner.replace("'\\''", "'")
+    /// Split a command the way a POSIX shell would for the quoting
+    /// [posix_quote] produces: single-quoted runs, backslash escapes outside
+    /// them, and unquoted spaces between words.
+    fn posix_words(command: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut chars = command.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => {
+                    for c in chars.by_ref() {
+                        if c == '\'' {
+                            break;
+                        }
+                        word.push(c);
+                    }
+                }
+                '\\' => word.extend(chars.next()),
+                ' ' => words.push(std::mem::take(&mut word)),
+                c => word.push(c),
+            }
+        }
+        words.push(word);
+        words
+    }
+
+    /// Split a command the way PowerShell reads verbatim strings: any of
+    /// its single-quote characters opens or closes one, and inside one a
+    /// doubled quote character stands for the second of the pair.
+    fn powershell_words(command: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut chars = command.chars().peekable();
+        while let Some(c) = chars.next() {
+            if POWERSHELL_SINGLE_QUOTES.contains(&c) {
+                while let Some(c) = chars.next() {
+                    if POWERSHELL_SINGLE_QUOTES.contains(&c) {
+                        match chars.peek() {
+                            Some(next) if POWERSHELL_SINGLE_QUOTES.contains(next) => {
+                                word.push(chars.next().unwrap());
+                                continue;
+                            }
+                            _ => break,
+                        }
+                    }
+                    word.push(c);
+                }
+            } else if c == ' ' {
+                words.push(std::mem::take(&mut word));
+            } else {
+                word.push(c);
+            }
+        }
+        words.push(word);
+        words
+    }
+
+    /// Paths with every quote character either shell treats specially, a
+    /// space and an `=`, so a command that survives them survives any path.
+    fn awkward_paths() -> (PathBuf, PathBuf) {
+        (
+            PathBuf::from("/Users/o'brien/Dan’s ‘x‚y‛ apps/COINCUBE/coincube-mcp"),
+            PathBuf::from("/Users/o'brien/data=dir/Dan’s/client.endpoint"),
+        )
+    }
+
+    fn expected_words(key: &str, adapter: &Path, locator: &Path) -> Vec<String> {
+        [
+            "claude",
+            "mcp",
+            "add",
+            "--scope",
+            "user",
+            &format!("--env=COINCUBE_MCP_PAIRING={}", locator.to_string_lossy()),
+            &format!("--env=COINCUBE_MCP_CREDENTIAL={CREDENTIAL}"),
+            key,
+            &adapter.to_string_lossy(),
+        ]
+        .map(str::to_owned)
+        .to_vec()
     }
 
     #[test]
-    fn posix_quoting_round_trips_quotes_and_json() {
+    fn posix_quoting_round_trips_quotes() {
         for raw in [
             "/Applications/COINCUBE.app/Contents/MacOS/coincube-mcp",
             "/Users/o'brien/COINCUBE/coincube-mcp",
-            &serde_json::to_string(&serde_json::json!({"k": "v'with'quotes"})).unwrap(),
+            "it's ‘quoted’",
         ] {
-            assert_eq!(posix_unquote(&posix_quote(raw)), raw);
+            assert_eq!(posix_words(&posix_quote(raw)), [raw]);
         }
     }
 
     #[test]
-    fn powershell_quoting_doubles_single_quotes() {
-        assert_eq!(powershell_quote("a'b"), "'a''b'");
+    fn powershell_quoting_doubles_every_single_quote_character() {
         assert_eq!(powershell_quote("plain"), "'plain'");
+        assert_eq!(powershell_quote("a'b"), "'a''b'");
+        assert_eq!(
+            powershell_quote("\u{2018}\u{2019}\u{201A}\u{201B}"),
+            "'\u{2018}\u{2018}\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}'"
+        );
+        for raw in [
+            "C:\\Users\\Dan’s PC\\coincube-mcp.exe",
+            "o'brien ‘x‚y‛",
+            "\u{2019}",
+        ] {
+            assert_eq!(powershell_words(&powershell_quote(raw)), [raw]);
+        }
+        assert_ne!(
+            powershell_words(&format!("'{}'", "Dan’s PC")),
+            ["Dan’s PC"],
+            "an undoubled typographic quote ends PowerShell's string early"
+        );
     }
 
-    #[cfg(not(windows))]
     #[test]
-    fn claude_code_command_parses_back_to_the_server_config() {
+    fn command_parses_back_to_the_server_config_in_both_shells() {
+        let (key, plain_adapter, plain_locator) = fixture();
+        let (adapter, locator) = awkward_paths();
+        for (adapter, locator) in [(&plain_adapter, &plain_locator), (&adapter, &locator)] {
+            let expected = expected_words(&key, adapter, locator);
+            let posix = command_with(posix_quote, &key, adapter, locator, CREDENTIAL);
+            assert_eq!(posix_words(&posix), expected);
+            let powershell = command_with(powershell_quote, &key, adapter, locator, CREDENTIAL);
+            assert_eq!(powershell_words(&powershell), expected);
+            for command in [posix, powershell] {
+                assert!(
+                    !command.contains('"') && !command.contains('{'),
+                    "no JSON and no double quotes"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_command_survives_a_real_shell() {
+        let (key, _, _) = fixture();
+        let (adapter, locator) = awkward_paths();
+        let command = command_with(posix_quote, &key, &adapter, &locator, CREDENTIAL);
+        let arguments = command.strip_prefix("claude ").expect("command shape");
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\0' claude {arguments}"))
+            .output()
+            .expect("sh runs");
+        assert!(output.status.success());
+        let words: Vec<String> = String::from_utf8(output.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(words, expected_words(&key, &adapter, &locator));
+    }
+
+    #[test]
+    fn claude_code_command_is_quoted_for_this_platform() {
         let (key, adapter, locator) = fixture();
         let command = claude_code_command(&key, &adapter, &locator, CREDENTIAL);
-        let argument = command
-            .strip_prefix("claude mcp add-json --scope user coincube-0f3a9c21 ")
-            .expect("command shape");
-        let json = posix_unquote(argument);
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed["type"], "stdio");
-        assert_eq!(parsed["command"], adapter.to_string_lossy().as_ref());
-        assert_eq!(parsed["args"], serde_json::json!([]));
-        assert_eq!(
-            parsed["env"]["COINCUBE_MCP_PAIRING"],
-            locator.to_string_lossy().as_ref()
+        #[cfg(not(windows))]
+        let (expected, words) = (
+            command_with(posix_quote, &key, &adapter, &locator, CREDENTIAL),
+            posix_words(&command),
         );
-        assert_eq!(parsed["env"]["COINCUBE_MCP_CREDENTIAL"], CREDENTIAL);
+        #[cfg(windows)]
+        let (expected, words) = (
+            command_with(powershell_quote, &key, &adapter, &locator, CREDENTIAL),
+            powershell_words(&command),
+        );
+        assert_eq!(command, expected);
+        assert_eq!(words, expected_words(&key, &adapter, &locator));
+        #[cfg(windows)]
+        assert!(words.last().unwrap().ends_with("coincube-mcp.exe"));
     }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn claude_code_command_survives_a_quote_in_the_path() {
-        let key = "coincube-0f3a9c21";
-        let adapter = PathBuf::from("/Users/o'brien/COINCUBE/coincube-mcp");
-        let command = claude_code_command(key, &adapter, Path::new("/y"), CREDENTIAL);
-        let argument = command
-            .strip_prefix("claude mcp add-json --scope user coincube-0f3a9c21 ")
-            .unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&posix_unquote(argument)).unwrap();
-        assert_eq!(parsed["command"], adapter.to_string_lossy().as_ref());
-        assert_eq!(parsed["env"]["COINCUBE_MCP_CREDENTIAL"], CREDENTIAL);
-    }
-
     /// The credential may only ever travel in the copied Claude Code command;
     /// the manifest and bundle stay clean of it.
     #[test]

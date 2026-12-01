@@ -175,9 +175,10 @@ label. To move to the new name, copy the configuration again and replace the
 **Claude Desktop (macOS and Windows).** **Add to Claude Desktop** writes a
 per-pairing [MCPB](https://github.com/modelcontextprotocol/mcpb) extension,
 `coincube-0f3a9c21.mcpb`, to a new private temporary folder and opens it, which
-hands it to Claude Desktop's extension installer. The credential is copied to the
-clipboard at the same time. In Claude's install dialog, paste it into the
-**COINCUBE pairing credential** field, install, then clear your clipboard.
+hands it to Claude Desktop's extension installer. Once the system has accepted
+the file, the credential is copied to the clipboard. In Claude's install dialog,
+paste it into the **COINCUBE pairing credential** field, install, then clear your
+clipboard.
 
 - The bundle holds only `manifest.json` (MCPB manifest version 0.3) and an icon.
   Its name is the same `coincube-<8 characters>` entry name described below, and
@@ -196,22 +197,44 @@ clipboard at the same time. In Claude's install dialog, paste it into the
   Desktop and choose **Add to Claude Desktop** again.
 - Revoking the client in COINCUBE Desktop stops it at once; remove the
   extension in Claude Desktop as well.
-- If Claude Desktop is not installed (or nothing handles `.mcpb` files), COINCUBE
-  Desktop reports **Couldn't open Claude Desktop** and copies nothing. Linux has no
-  Claude Desktop build, so the action is not shown there.
+- On macOS, COINCUBE Desktop waits for the system to hand the file to an app and
+  reports **Opened in Claude Desktop**. If Claude Desktop is not installed (or
+  nothing handles `.mcpb` files), it reports **Couldn't open Claude Desktop** and
+  copies nothing.
+- On Windows, the system confirms only that it received the file, not which app
+  took it, so COINCUBE Desktop reports **Sent to Windows to open** and copies the
+  credential. If Claude Desktop is not installed, Windows may ask which app should
+  open the file instead; cancel it and clear your clipboard. On Windows, COINCUBE
+  Desktop reports **Couldn't open Claude Desktop** (and copies nothing) only when
+  it cannot write the file or start the Windows launcher.
+- Linux has no Claude Desktop build, so the action is not shown there.
+- If COINCUBE Desktop cannot locate its adapter, either action reports
+  **COINCUBE's MCP adapter isn't installed next to the app.** and copies nothing.
 
 **Claude Code.** **Copy Claude Code command** copies one line, which COINCUBE
 Desktop never displays because it contains the credential:
 
 ```sh
-claude mcp add-json --scope user coincube-0f3a9c21 '{"type":"stdio","command":"…/coincube-mcp","args":[],"env":{"COINCUBE_MCP_PAIRING":"…","COINCUBE_MCP_CREDENTIAL":"…"}}'
+claude mcp add --scope user '--env=COINCUBE_MCP_PAIRING=…' '--env=COINCUBE_MCP_CREDENTIAL=…' coincube-0f3a9c21 '…/coincube-mcp'
 ```
 
-Run it once in a terminal (on Windows, PowerShell; the JSON is quoted for it).
-`--scope user` registers the server for every project of your user account in
-`~/.claude.json`, where Claude Code keeps the credential. Your shell may save the
-command, credential included, in its history; clear that entry (or run the command
-with your shell's history-skipping convention, such as a leading space under
+Every value is a separate single-quoted argument and the command contains no
+JSON, because Windows PowerShell 5.1 and npm's `claude.cmd` shim strip the double
+quotes inside a JSON argument. Each variable uses the `--env=NAME=value` form so
+that it cannot absorb the entry name or the adapter path. The quoting is for
+POSIX shells on macOS and Linux and for PowerShell on Windows (where every kind of
+single quote PowerShell recognizes, including `’`, is doubled); run it once in that
+shell. It registers the same stdio server as the
+[STDIO client configuration](#stdio-client-configuration): the adapter command, no
+arguments, and the two environment variables.
+
+`--scope user` registers the server for every project of your user account.
+Claude Code stores the credential in plain text in `~/.claude.json` (or in
+`$CLAUDE_CONFIG_DIR/.claude.json` when that variable is set), and while the
+command runs, the credential is briefly visible in its process arguments, which
+other programs on this computer can read. Your shell may also save the command, credential
+included, in its history; clear that entry (or run the command with your shell's
+history-skipping convention, such as a leading space under
 `HISTCONTROL=ignorespace`) and clear your clipboard. To remove it later, run
 `claude mcp remove --scope user coincube-0f3a9c21` and revoke the client.
 

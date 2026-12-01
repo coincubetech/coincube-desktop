@@ -450,13 +450,14 @@ fn client_controls<'a>(
             .load(Ordering::Relaxed)
     });
     let copied = settings.copied.as_deref() == Some(client.id.as_str());
-    let command_copied = settings.claude_code_copied.as_deref() == Some(client.id.as_str());
-    #[cfg(any(target_os = "macos", windows))]
-    let desktop_opened = settings
-        .claude_desktop
-        .as_ref()
-        .and_then(|(id, opened)| (id == &client.id).then_some(*opened));
     let can_setup = !settings.pairing_poisoned && available;
+    // Like the copied status, setup feedback shows only while the client can
+    // still be set up, so no "Opened" or "Copied" outlives its grant.
+    let setup = settings
+        .setup
+        .as_ref()
+        .filter(|(id, _)| id == &client.id && can_setup)
+        .map(|(_, status)| *status);
     #[allow(unused_mut)]
     let mut guided = Vec::new();
     #[cfg(any(target_os = "macos", windows))]
@@ -472,7 +473,6 @@ fn client_controls<'a>(
         can_setup.then(|| message(Message::CopyClaudeCode(client.id.clone()))),
         theme::design::button::ActionKind::Secondary,
     ));
-    #[allow(unused_mut)]
     let mut body = Column::new()
         .spacing(10)
         .width(Length::Fill)
@@ -499,40 +499,55 @@ fn client_controls<'a>(
             ]
             .spacing(8),
         );
-    #[cfg(any(target_os = "macos", windows))]
-    if let Some(opened) = desktop_opened {
-        body = body.push(Ui::from(if opened {
-            column![
-                page::status(page::Status::Ok, localized_copy("Opened in Claude Desktop")),
-                muted(localized_copy(
-                    "Paste the credential from your clipboard into the COINCUBE pairing credential field, then clear your clipboard."
-                )),
-            ]
-            .spacing(4)
-        } else {
-            column![
-                page::status(
-                    page::Status::Bad,
-                    localized_copy("Couldn't open Claude Desktop")
-                ),
-                muted(localized_copy(
-                    "Is it installed? The copy actions work either way."
-                )),
-            ]
-            .spacing(4)
-        }));
-        return finish_client_controls(body, client, runtime, available);
-    }
-    body = body.push(if command_copied {
-        column![
+    body = body.push(match setup {
+        #[cfg(any(target_os = "macos", windows))]
+        Some(super::SetupStatus::ClaudeDesktopOpened) => column![
+            page::status(page::Status::Ok, localized_copy(CLAUDE_DESKTOP_OPENED)),
+            muted(localized_copy(
+                "Paste the credential from your clipboard into the COINCUBE pairing credential field, then clear your clipboard."
+            )),
+        ]
+        .spacing(4)
+        .into(),
+        #[cfg(any(target_os = "macos", windows))]
+        Some(super::SetupStatus::ClaudeDesktopFailed) => column![
+            page::status(
+                page::Status::Bad,
+                localized_copy("Couldn't open Claude Desktop")
+            ),
+            muted(localized_copy(
+                "Is it installed? The copy actions work either way."
+            )),
+        ]
+        .spacing(4)
+        .into(),
+        Some(super::SetupStatus::ClaudeCodeCopied) => column![
             page::status(page::Status::Ok, localized_copy("Copied")),
             muted(localized_copy(
                 "Command copied. Run it in Terminal, then clear your clipboard. Your shell may save it in its history."
             )),
         ]
         .spacing(4)
-        .into()
-    } else if copied && available {
+        .into(),
+        Some(super::SetupStatus::AdapterMissing) => Ui::from(page::status(
+            page::Status::Bad,
+            localized_copy("COINCUBE's MCP adapter isn't installed next to the app."),
+        )),
+        None => client_copy_feedback(settings, copied, available),
+    });
+    finish_client_controls(body, client, runtime, available)
+}
+
+/// The status shown once Claude Desktop setup handed the bundle off. macOS
+/// confirms that an app took the file; Windows confirms only the hand-off.
+#[cfg(target_os = "macos")]
+const CLAUDE_DESKTOP_OPENED: &str = "Opened in Claude Desktop";
+#[cfg(windows)]
+const CLAUDE_DESKTOP_OPENED: &str = "Sent to Windows to open";
+
+/// The generic copy's status, or the reminder of what it copies.
+fn client_copy_feedback(settings: &Settings, copied: bool, available: bool) -> Ui<'_> {
+    if copied && available {
         column![
             page::status(page::Status::Ok, localized_copy("Copied")),
             muted(localized_copy(
@@ -553,8 +568,7 @@ fn client_controls<'a>(
         Ui::from(muted(localized_copy(
             "Copy works while the client is available.",
         )))
-    });
-    finish_client_controls(body, client, runtime, available)
+    }
 }
 
 /// Which local apps have a verified setup path, then the draft and proposal
@@ -1539,7 +1553,7 @@ fn legacy_and_failure<'a>(
                 row![
                     action(
                         "tenshu.ai-access.temporary.copy",
-                        "Copy private client configuration",
+                        "Copy configuration for other apps",
                         active.then(|| message(Message::CopyConfig)),
                         theme::design::button::ActionKind::Secondary
                     ),

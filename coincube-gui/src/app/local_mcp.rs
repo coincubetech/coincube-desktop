@@ -30,6 +30,15 @@ pub(crate) fn remove_cube_pairings(
     pairings::remove_cube(root, cube.network, &cube.id)
 }
 
+/// Hand a bundle written by [`Message::AddToClaudeDesktop`] to the system
+/// opener and report the answer as the message that completes that action.
+/// It blocks until the launcher answers, so the app runs it off the UI thread.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn open_claude_desktop_bundle(id: String, bundle: std::path::PathBuf) -> Message {
+    let opened = client_setup::open_bundle(&bundle).is_ok();
+    Message::ClaudeDesktopOpened { id, bundle, opened }
+}
+
 struct PairedRuntime {
     id: String,
     locator: std::path::PathBuf,
@@ -113,6 +122,14 @@ pub enum Message {
     /// credential; the bundle itself holds no credential.
     #[cfg(any(target_os = "macos", windows))]
     AddToClaudeDesktop(String),
+    /// The system opener's answer for the bundle an [`Message::AddToClaudeDesktop`]
+    /// wrote; it copies the credential only for the latest bundle that opened.
+    #[cfg(any(target_os = "macos", windows))]
+    ClaudeDesktopOpened {
+        id: String,
+        bundle: std::path::PathBuf,
+        opened: bool,
+    },
     /// Copy the one-line Claude Code registration command for a stored
     /// client. The command carries the credential, so it is never shown.
     CopyClaudeCode(String),
@@ -172,12 +189,27 @@ pub struct Settings {
     read_chosen: bool,
     /// The client whose private configuration was copied last, for feedback.
     copied: Option<String>,
-    /// The client whose Claude Code command was copied last, for feedback.
-    claude_code_copied: Option<String>,
-    /// The client whose Claude Desktop setup ran last, and whether the
-    /// bundle opened. A failed open shows an error and copies nothing.
+    /// The client whose Claude setup action ran last, and how it ended.
+    setup: Option<(String, SetupStatus)>,
+    /// The client and bundle whose Claude Desktop open is in flight. Only
+    /// this bundle's answer may copy the credential, and clearing the setup
+    /// feedback (lock, pause, revoke) drops it.
     #[cfg(any(target_os = "macos", windows))]
-    claude_desktop: Option<(String, bool)>,
+    claude_desktop_pending: Option<(String, std::path::PathBuf)>,
+}
+
+/// How a client's last Claude setup action ended, shown beside that client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupStatus {
+    ClaudeCodeCopied,
+    #[cfg(any(target_os = "macos", windows))]
+    ClaudeDesktopOpened,
+    /// The bundle could not be written or opened; nothing was copied.
+    #[cfg(any(target_os = "macos", windows))]
+    ClaudeDesktopFailed,
+    /// No adapter path could be derived from the running executable, so
+    /// there is nothing to register; nothing was copied.
+    AdapterMissing,
 }
 pub(crate) struct PairingContext<'a> {
     pub root: &'a std::path::Path,
@@ -869,7 +901,12 @@ impl Settings {
             }
             #[cfg(any(target_os = "macos", windows))]
             Message::AddToClaudeDesktop(id) => {
-                return self.add_to_claude_desktop(id, cube_id);
+                self.prepare_claude_desktop(id, cube_id);
+                return None;
+            }
+            #[cfg(any(target_os = "macos", windows))]
+            Message::ClaudeDesktopOpened { id, bundle, opened } => {
+                return self.claude_desktop_opened(id, bundle, opened, cube_id);
             }
             Message::CopyClaudeCode(id) => {
                 return self.copy_claude_code(id, cube_id);
@@ -942,10 +979,10 @@ impl Settings {
     /// setup status is visible and none survives a pause, lock or revoke.
     fn clear_setup_feedback(&mut self) {
         self.copied = None;
-        self.claude_code_copied = None;
+        self.setup = None;
         #[cfg(any(target_os = "macos", windows))]
         {
-            self.claude_desktop = None;
+            self.claude_desktop_pending = None;
         }
     }
 
@@ -1004,45 +1041,120 @@ impl Settings {
     }
 
     /// Write a per-pairing Claude Desktop bundle (no credential inside) and
-    /// open it with the system handler, which Claude Desktop registers for
-    /// `.mcpb`. The credential goes only to the clipboard: Claude persists
-    /// the manifest in plain text, so the user pastes the credential into its
-    /// sensitive field themselves. A failed write or open shows an error and
-    /// copies nothing.
+    /// leave it pending for [`open_claude_desktop_bundle`], which the app
+    /// runs off the UI thread. Claude Desktop registers `.mcpb`, so opening
+    /// the bundle hands it to Claude's installer. A failed write shows an
+    /// error and copies nothing.
     #[cfg(any(target_os = "macos", windows))]
-    fn add_to_claude_desktop(&mut self, id: String, cube_id: &str) -> Option<String> {
-        let client = self.paired_client(&id, cube_id)?;
-        let credential = client.credential.clone();
-        let store = self.pairing_store.as_ref()?;
-        let key = server_key(&id);
-        let manifest = client_setup::manifest(
-            &key,
-            &Self::installed_adapter()?,
-            &store.location.locator(&id),
-        );
-        let opened = client_setup::bundle(&manifest)
-            .and_then(|bytes| client_setup::write_bundle(&key, &bytes).ok())
-            .and_then(|path| client_setup::open_bundle(&path).ok())
-            .is_some();
+    fn prepare_claude_desktop(&mut self, id: String, cube_id: &str) {
+        let adapter = Self::installed_adapter();
+        if self.paired_client(&id, cube_id).is_none() {
+            return;
+        }
+        let Some(locator) = self
+            .pairing_store
+            .as_ref()
+            .map(|store| store.location.locator(&id))
+        else {
+            return;
+        };
         self.clear_setup_feedback();
-        self.claude_desktop = Some((id, opened));
+        let Some(adapter) = adapter else {
+            self.setup = Some((id, SetupStatus::AdapterMissing));
+            return;
+        };
+        let key = server_key(&id);
+        let manifest = client_setup::manifest(&key, &adapter, &locator);
+        match client_setup::bundle(&manifest)
+            .and_then(|bytes| client_setup::write_bundle(&key, &bytes).ok())
+        {
+            Some(bundle) => self.claude_desktop_pending = Some((id, bundle)),
+            None => self.setup = Some((id, SetupStatus::ClaudeDesktopFailed)),
+        }
+    }
+
+    /// The bundle written by the last [`Message::AddToClaudeDesktop`] that
+    /// still waits to be opened.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn pending_claude_desktop(&self) -> Option<(String, std::path::PathBuf)> {
+        self.claude_desktop_pending.clone()
+    }
+
+    /// Run Add to Claude Desktop to completion through the same messages
+    /// and opener the app uses, without its background thread.
+    #[cfg(all(test, any(target_os = "macos", windows)))]
+    pub(crate) fn add_to_claude_desktop_now(&mut self, id: &str, cube_id: &str) -> Option<String> {
+        self.update(
+            Message::AddToClaudeDesktop(id.into()),
+            None,
+            None,
+            true,
+            cube_id,
+        );
+        let (id, bundle) = self.pending_claude_desktop()?;
+        self.update(
+            open_claude_desktop_bundle(id, bundle),
+            None,
+            None,
+            true,
+            cube_id,
+        )
+    }
+
+    /// Record the opener's answer and release the credential for the
+    /// clipboard only if this is the pending bundle, it opened, and the
+    /// client still passes every copy guard. Claude persists the manifest in
+    /// plain text, so the user pastes the credential into its sensitive
+    /// field themselves.
+    #[cfg(any(target_os = "macos", windows))]
+    fn claude_desktop_opened(
+        &mut self,
+        id: String,
+        bundle: std::path::PathBuf,
+        opened: bool,
+        cube_id: &str,
+    ) -> Option<String> {
+        if self.claude_desktop_pending.as_ref() != Some(&(id.clone(), bundle)) {
+            return None;
+        }
+        self.claude_desktop_pending = None;
+        let credential = self.paired_client(&id, cube_id)?.credential.clone();
+        self.clear_setup_feedback();
+        self.setup = Some((
+            id,
+            if opened {
+                SetupStatus::ClaudeDesktopOpened
+            } else {
+                SetupStatus::ClaudeDesktopFailed
+            },
+        ));
         opened.then_some(credential)
     }
 
     /// Copy the one-line Claude Code registration command. It contains the
     /// credential, so it is only ever placed on the clipboard, never rendered.
     fn copy_claude_code(&mut self, id: String, cube_id: &str) -> Option<String> {
+        let adapter = Self::installed_adapter();
         let client = self.paired_client(&id, cube_id)?;
         let store = self.pairing_store.as_ref()?;
-        let command = client_setup::claude_code_command(
-            &server_key(&id),
-            &Self::installed_adapter()?,
-            &store.location.locator(&id),
-            &client.credential,
-        );
+        let command = adapter.map(|adapter| {
+            client_setup::claude_code_command(
+                &server_key(&id),
+                &adapter,
+                &store.location.locator(&id),
+                &client.credential,
+            )
+        });
         self.clear_setup_feedback();
-        self.claude_code_copied = Some(id);
-        Some(command)
+        self.setup = Some((
+            id,
+            if command.is_some() {
+                SetupStatus::ClaudeCodeCopied
+            } else {
+                SetupStatus::AdapterMissing
+            },
+        ));
+        command
     }
 
     fn approve(
@@ -3752,18 +3864,13 @@ mod feature_flag_tests {
     /// Every client-setup action that hands private connection material to a
     /// local app: the guarded outputs, in the order a user would meet them.
     fn setup_outputs(settings: &mut Settings, id: &str, cube: &str) -> Vec<Option<String>> {
+        #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_mut))]
         let mut outputs = vec![
             settings.update(Message::CopyPair(id.into()), None, None, true, cube),
             settings.update(Message::CopyClaudeCode(id.into()), None, None, true, cube),
         ];
         #[cfg(any(target_os = "macos", windows))]
-        outputs.push(settings.update(
-            Message::AddToClaudeDesktop(id.into()),
-            None,
-            None,
-            true,
-            cube,
-        ));
+        outputs.push(settings.add_to_claude_desktop_now(id, cube));
         outputs
     }
 
@@ -3823,16 +3930,45 @@ mod feature_flag_tests {
             let command = settings
                 .update(Message::CopyClaudeCode(id.clone()), None, None, true, cube)
                 .expect("an available client copies its Claude Code command");
-            assert!(command.starts_with(&format!("claude mcp add-json --scope user {key} ")));
+            assert!(command.starts_with("claude mcp add --scope user "));
+            assert!(command.contains(&format!(" {key} ")));
             assert!(command.contains(&client.credential));
-            assert_eq!(settings.claude_code_copied.as_deref(), Some(id.as_str()));
+            assert_eq!(
+                settings.setup,
+                Some((id.clone(), SetupStatus::ClaudeCodeCopied))
+            );
             assert!(settings.copied.is_none(), "one setup status at a time");
 
             #[cfg(any(target_os = "macos", windows))]
             {
+                settings.update(
+                    Message::AddToClaudeDesktop(id.clone()),
+                    None,
+                    None,
+                    true,
+                    cube,
+                );
+                assert!(
+                    settings.setup.is_none(),
+                    "no outcome is shown before the opener answers"
+                );
+                let (pending_id, bundle) = settings
+                    .pending_claude_desktop()
+                    .expect("a written bundle waits for the opener");
+                assert_eq!(pending_id, id);
+                let stale = Message::ClaudeDesktopOpened {
+                    id: id.clone(),
+                    bundle: bundle.with_file_name("other.mcpb"),
+                    opened: true,
+                };
+                assert!(
+                    settings.update(stale, None, None, true, cube).is_none(),
+                    "only the pending bundle's answer copies the credential"
+                );
+                assert!(settings.setup.is_none());
                 let copied = settings
                     .update(
-                        Message::AddToClaudeDesktop(id.clone()),
+                        open_claude_desktop_bundle(pending_id, bundle),
                         None,
                         None,
                         true,
@@ -3840,8 +3976,11 @@ mod feature_flag_tests {
                     )
                     .expect("an opened bundle copies the credential");
                 assert_eq!(copied, client.credential, "only the credential is copied");
-                assert_eq!(settings.claude_desktop, Some((id.clone(), true)));
-                assert!(settings.claude_code_copied.is_none());
+                assert_eq!(
+                    settings.setup,
+                    Some((id.clone(), SetupStatus::ClaudeDesktopOpened))
+                );
+                assert!(settings.pending_claude_desktop().is_none());
                 let bundle = client_setup::test_open::opened()
                     .into_iter()
                     .rev()
@@ -3875,16 +4014,33 @@ mod feature_flag_tests {
 
                 // A failed open shows its error and copies nothing.
                 client_setup::test_open::fail_next();
+                assert!(settings.add_to_claude_desktop_now(&id, cube).is_none());
+                assert_eq!(
+                    settings.setup,
+                    Some((id.clone(), SetupStatus::ClaudeDesktopFailed))
+                );
+
+                // An answer that arrives after a lock, pause or revoke is
+                // dropped with the rest of the setup feedback.
+                settings.update(
+                    Message::AddToClaudeDesktop(id.clone()),
+                    None,
+                    None,
+                    true,
+                    cube,
+                );
+                let (pending_id, bundle) = settings.pending_claude_desktop().unwrap();
+                settings.clear_setup_feedback();
                 assert!(settings
                     .update(
-                        Message::AddToClaudeDesktop(id.clone()),
+                        open_claude_desktop_bundle(pending_id, bundle),
                         None,
                         None,
                         true,
                         cube
                     )
                     .is_none());
-                assert_eq!(settings.claude_desktop, Some((id.clone(), false)));
+                assert!(settings.setup.is_none());
                 for path in client_setup::test_open::opened() {
                     if path.file_name() == Some(format!("{key}.mcpb").as_ref()) {
                         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -3926,7 +4082,7 @@ mod feature_flag_tests {
                 .all(Option::is_some));
             settings.update(Message::Enable(false), None, None, true, cube);
             assert!(
-                settings.claude_code_copied.is_none(),
+                settings.setup.is_none(),
                 "turning AI access off clears setup feedback"
             );
             assert!(
