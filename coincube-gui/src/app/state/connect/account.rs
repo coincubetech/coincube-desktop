@@ -6883,8 +6883,10 @@ impl ConnectAccountPanel {
         }
         let all_clear_hash = enroll::hash_duress_secret(&e.all_clear);
         // Single path always collects the account-level duress
-        // recovery-kit password (Approach C).
-        let crk_hash = enroll::hash_duress_secret(&e.crk_password);
+        // recovery-kit password (Approach C). Pre-hash with domain separation
+        // before Argon2id so download_recovery_kit never sends the raw kit
+        // decryption password to the server.
+        let crk_hash = enroll::hash_duress_crk_password(&e.crk_password);
         let code_hash = enroll::hash_duress_secret(&code);
         let delay_minutes = e.delay.minutes();
 

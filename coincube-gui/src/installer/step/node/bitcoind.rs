@@ -13,8 +13,9 @@ use coincubed::config::{BitcoinBackend, BitcoindConfig, BitcoindRpcAuth};
 use flate2::read::GzDecoder;
 use iced::task::{sipper, Sipper, Straw};
 use iced::{Subscription, Task};
-use pgp::composed::{Deserializable, SignedPublicKey, StandaloneSignature};
-use pgp::types::KeyDetails;
+use pgp::composed::{Deserializable, SignedPublicKey, SignedPublicSubKey, StandaloneSignature};
+use pgp::packet::{RevocationCode, Signature, SignatureType};
+use pgp::types::{KeyDetails, PublicKeyTrait};
 use tar::Archive;
 use tracing::info;
 
@@ -347,11 +348,197 @@ enum SignatureError {
 /// Returns [`SignatureError::Missing`] when no signature block is present so
 /// callers can distinguish it from an invalid one.
 ///
+/// Returns true when a revocation signature is a hard revocation (compromised,
+/// unspecified reason, or missing reason subpacket), which unconditionally
+/// invalidates all signatures from the key regardless of signature timestamp.
+fn is_hard_revocation(sig: &Signature) -> bool {
+    match sig.revocation_reason_code() {
+        None | Some(RevocationCode::NoReason) | Some(RevocationCode::KeyCompromised) => true,
+        Some(_) => false,
+    }
+}
+
+/// Checks whether a verified revocation signature invalidates a signature
+/// created at `sig_created`. Hard revocations always invalidate; soft
+/// revocations (`KeySuperseded`, `KeyRetired`, etc.) invalidate signatures made
+/// at or after the revocation timestamp (or unconditionally if the revocation
+/// lacks a creation timestamp).
+fn revocation_invalidates_at(rev: &Signature, sig_created: chrono::DateTime<chrono::Utc>) -> bool {
+    if is_hard_revocation(rev) {
+        return true;
+    }
+    match rev.created() {
+        Some(rev_created) => sig_created >= *rev_created,
+        None => true,
+    }
+}
+
+/// Validates that the primary key itself is not revoked and not expired at
+/// `sig_created`, and returns whether the primary key's active self-signature
+/// grants signing capability (`KeyFlags::sign`).
+fn primary_key_status_at(
+    pubkey: &SignedPublicKey,
+    sig_created: chrono::DateTime<chrono::Utc>,
+) -> Option<bool> {
+    if sig_created < *pubkey.primary_key.created_at() {
+        return None;
+    }
+    // Any valid KeyRevocation (`0x20`) on the primary key that applies at
+    // `sig_created` (or any hard revocation) invalidates the entire certificate
+    // and all its subkeys.
+    for rev in &pubkey.details.revocation_signatures {
+        if rev.typ() == Some(SignatureType::KeyRevocation)
+            && rev.verify_key(&pubkey.primary_key).is_ok()
+            && revocation_invalidates_at(rev, sig_created)
+        {
+            return None;
+        }
+    }
+
+    // Find the latest verified primary self-signature (direct-key or user-id)
+    // created at or before `sig_created` to determine primary expiration and
+    // key flags.
+    fn update_best<'a>(
+        best: &mut Option<&'a Signature>,
+        sig: &'a Signature,
+        sig_created: chrono::DateTime<chrono::Utc>,
+    ) {
+        let Some(created) = sig.created() else {
+            return;
+        };
+        if *created > sig_created {
+            return;
+        }
+        let is_newer = best
+            .and_then(|cur| cur.created())
+            .map(|cur| created > cur)
+            .unwrap_or(true);
+        if is_newer {
+            *best = Some(sig);
+        }
+    }
+
+    let mut best_self_sig: Option<&Signature> = None;
+    for sig in &pubkey.details.direct_signatures {
+        if sig.typ() == Some(SignatureType::Key) && sig.verify_key(&pubkey.primary_key).is_ok() {
+            update_best(&mut best_self_sig, sig, sig_created);
+        }
+    }
+    for user in &pubkey.details.users {
+        for sig in &user.signatures {
+            if matches!(
+                sig.typ(),
+                Some(
+                    SignatureType::CertGeneric
+                        | SignatureType::CertPersona
+                        | SignatureType::CertCasual
+                        | SignatureType::CertPositive
+                )
+            ) && sig
+                .verify_certification(&pubkey.primary_key, pgp::types::Tag::UserId, &user.id)
+                .is_ok()
+            {
+                update_best(&mut best_self_sig, sig, sig_created);
+            }
+        }
+    }
+
+    let self_sig = best_self_sig?;
+    if let Some(exp) = self_sig.key_expiration_time() {
+        if !exp.is_zero() && sig_created > *pubkey.primary_key.created_at() + *exp {
+            return None;
+        }
+    }
+    Some(self_sig.key_flags().sign())
+}
+
+/// Returns true iff `sub` is validly bound to `pubkey.primary_key`, is NOT
+/// revoked (rejecting hard revocations like `KeyCompromised` unconditionally
+/// and soft revocations at or before `sig_created`), carries `KeyFlags::sign()`
+/// with a verified embedded primary-key backsig, and was not expired at
+/// `sig_created`.
+fn is_valid_signing_subkey_at(
+    pubkey: &SignedPublicKey,
+    sub: &SignedPublicSubKey,
+    sig_created: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if sig_created < *sub.key.created_at() {
+        return false;
+    }
+
+    // Reject revoked subkeys: a valid SubkeyRevocation (`0x28`) signed by the
+    // primary key invalidates the subkey (unconditionally for KeyCompromised /
+    // NoReason, or at/after revocation time for soft revocations).
+    for sig in &sub.signatures {
+        if sig.typ() == Some(SignatureType::SubkeyRevocation)
+            && sig
+                .verify_subkey_binding(&pubkey.primary_key, &sub.key)
+                .is_ok()
+            && revocation_invalidates_at(sig, sig_created)
+        {
+            return false;
+        }
+    }
+
+    // Select the latest valid SubkeyBinding (`0x18`) at or before `sig_created`.
+    let mut best_binding: Option<&Signature> = None;
+    for sig in &sub.signatures {
+        if sig.typ() != Some(SignatureType::SubkeyBinding) {
+            continue;
+        }
+        let Some(created) = sig.created() else {
+            continue;
+        };
+        if *created > sig_created {
+            continue;
+        }
+        if sig
+            .verify_subkey_binding(&pubkey.primary_key, &sub.key)
+            .is_err()
+        {
+            continue;
+        }
+        let is_newer = best_binding
+            .and_then(|cur| cur.created())
+            .map(|cur| created > cur)
+            .unwrap_or(true);
+        if is_newer {
+            best_binding = Some(sig);
+        }
+    }
+
+    let Some(binding) = best_binding else {
+        return false;
+    };
+    // Subkey must explicitly have the Sign key flag AND a valid primary-key
+    // binding backsig proving possession of the subkey secret key.
+    if !binding.key_flags().sign() {
+        return false;
+    }
+    let Some(backsig) = binding.embedded_signature() else {
+        return false;
+    };
+    if backsig
+        .verify_primary_key_binding(&sub.key, &pubkey.primary_key)
+        .is_err()
+    {
+        return false;
+    }
+    // Enforce subkey expiration at signature creation time.
+    if let Some(exp) = binding.key_expiration_time() {
+        if !exp.is_zero() && sig_created > *sub.key.created_at() + *exp {
+            return false;
+        }
+    }
+    true
+}
+
 /// Some issuers (e.g. Luke Dashjr's Knots key) sign the manifest with their
 /// primary key; others (e.g. the Tor Browser Developers key) sign with a
-/// dedicated signing *subkey*. We accept a subkey signature only when the
-/// subkey's binding signature itself validates against the pinned primary, so
-/// trust still flows from the single pinned fingerprint.
+/// dedicated signing *subkey*. We accept a signature only when the pinned
+/// primary key is unrevoked and unexpired at the signature's creation time, and
+/// the signing key (primary or bound subkey) explicitly carries `KeyFlags::sign`,
+/// is unrevoked (including rejecting compromised subkeys), and is unexpired.
 fn verify_detached_signature(
     data: &[u8],
     asc: &str,
@@ -371,21 +558,24 @@ fn verify_detached_signature(
     if !hex::encode(pubkey.fingerprint().as_bytes()).eq_ignore_ascii_case(expected_fingerprint) {
         return Err(SignatureError::Invalid);
     }
-    // Subkeys cryptographically bound to the pinned primary — the only subkeys
-    // whose signatures we are willing to trust.
-    let bound_subkeys: Vec<_> = pubkey
-        .public_subkeys
-        .iter()
-        .filter(|sub| sub.verify(&pubkey.primary_key).is_ok())
-        .collect();
     let (sig_iter, _) =
         StandaloneSignature::from_string_many(asc).map_err(|_| SignatureError::Invalid)?;
     let signatures: Vec<StandaloneSignature> = sig_iter.flatten().collect();
     let verifies = signatures.iter().any(|sig| {
-        sig.verify(&pubkey, data).is_ok()
-            || bound_subkeys
-                .iter()
-                .any(|sub| sig.verify(*sub, data).is_ok())
+        let Some(&sig_created) = sig.signature.created() else {
+            return false;
+        };
+        let Some(primary_can_sign) = primary_key_status_at(&pubkey, sig_created) else {
+            return false;
+        };
+        if primary_can_sign && sig.verify(&pubkey, data).is_ok() {
+            return true;
+        }
+        pubkey
+            .public_subkeys
+            .iter()
+            .filter(|sub| is_valid_signing_subkey_at(&pubkey, sub, sig_created))
+            .any(|sub| sig.verify(sub, data).is_ok())
     });
     if verifies {
         Ok(())
@@ -2740,6 +2930,87 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn pgp_verifier_rejects_revoked_expired_and_non_signing_keys() {
+        use chrono::TimeZone;
+
+        let (tor_key, _) =
+            SignedPublicKey::from_string(bitcoind::TOR_SIGNING_KEY_ASC).expect("parse Tor key");
+        let (knots_key, _) =
+            SignedPublicKey::from_string(bitcoind::KNOTS_SIGNING_KEY_ASC).expect("parse Knots key");
+
+        let pre_revocation = chrono::Utc.with_ymd_and_hms(2015, 1, 1, 0, 0, 0).unwrap();
+        let active_release_time = chrono::Utc.with_ymd_and_hms(2026, 6, 28, 0, 0, 0).unwrap();
+        let post_subkey_expiry = chrono::Utc.with_ymd_and_hms(2026, 10, 27, 0, 0, 0).unwrap();
+        let post_primary_expiry = chrono::Utc.with_ymd_and_hms(2028, 1, 1, 0, 0, 0).unwrap();
+
+        // 1. Tor's compromised subkey (05FA4425... KeyCompromised 0x02) must be
+        //    rejected at ALL timestamps (even before revocation date).
+        let compromised = tor_key
+            .public_subkeys
+            .iter()
+            .find(|s| {
+                hex::encode(s.fingerprint().as_bytes())
+                    .eq_ignore_ascii_case("05fa44253f6c19a8b7f518d42d000988589839a3")
+            })
+            .expect("vendored Tor key contains compromised subkey 05FA4425");
+        assert!(
+            !is_valid_signing_subkey_at(&tor_key, compromised, pre_revocation),
+            "compromised subkey must be rejected even before revocation timestamp"
+        );
+        assert!(
+            !is_valid_signing_subkey_at(&tor_key, compromised, active_release_time),
+            "compromised subkey must be rejected after revocation timestamp"
+        );
+
+        // 2. Tor's 2024-2026 signing subkey (CAAE408A...) is valid during its
+        //    window and rejected after its 2026-10-26 expiration.
+        let tor_signing_sub = tor_key
+            .public_subkeys
+            .iter()
+            .find(|s| {
+                hex::encode(s.fingerprint().as_bytes())
+                    .eq_ignore_ascii_case("caae408aebe2288e96fc5d5e157432cf78a65729")
+            })
+            .expect("vendored Tor key contains signing subkey CAAE408A");
+        assert!(is_valid_signing_subkey_at(
+            &tor_key,
+            tor_signing_sub,
+            active_release_time
+        ));
+        assert!(
+            !is_valid_signing_subkey_at(&tor_key, tor_signing_sub, post_subkey_expiry),
+            "expired signing subkey must be rejected"
+        );
+
+        // 3. Tor's primary key is [C] (certify-only) -> cannot sign directly.
+        //    Knots' primary key is [SC] -> can sign while unexpired, rejected after expiry.
+        assert_eq!(
+            primary_key_status_at(&tor_key, active_release_time),
+            Some(false),
+            "Tor certify-only primary key must not be allowed to sign manifests"
+        );
+        assert_eq!(
+            primary_key_status_at(&knots_key, active_release_time),
+            Some(true),
+            "Knots signing primary key must be allowed before expiration"
+        );
+        assert_eq!(
+            primary_key_status_at(&knots_key, post_primary_expiry),
+            None,
+            "expired primary key must be rejected"
+        );
+
+        // 4. Knots' encryption-only subkey ([E]) must not be accepted as a signing subkey.
+        assert!(!knots_key.public_subkeys.is_empty());
+        for sub in &knots_key.public_subkeys {
+            assert!(
+                !is_valid_signing_subkey_at(&knots_key, sub, active_release_time),
+                "encryption-only subkey must not be accepted for signing"
+            );
+        }
     }
 
     // Core path: a single pinned hash. Wrong bytes fail, matching bytes pass.

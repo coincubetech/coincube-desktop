@@ -67,12 +67,14 @@ Options:
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // Load .env for runtime env var overrides (COINCUBE_API_URL, etc.) so developers
-    // can point at local services without rebuilding. Release builds started from
-    // elsewhere won't find a .env and fall back to compile-time values.
+    // Load .env for runtime env var overrides (COINCUBE_API_URL, etc.) ONLY in
+    // debug builds so developers can point at local services without rebuilding.
+    // Release builds must never load an untrusted .env from the working directory
+    // (which could redirect API endpoints or override runtime configuration).
     // Comes first so everything below reads one settled environment — notably
     // COINCUBE_LINUX_BACKEND. Real session variables still win: dotenvy only
     // fills in names that are not already set.
+    #[cfg(debug_assertions)]
     if let Err(e) = dotenvy::dotenv() {
         if !e.not_found() {
             eprintln!("DOTENV LOAD ERROR: {}", e);

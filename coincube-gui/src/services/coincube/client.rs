@@ -117,6 +117,7 @@ impl CoincubeClient {
         }
         Ok(Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .https_only(!base_url.starts_with("http://"))
             .default_headers(headers))
     }
@@ -1748,21 +1749,17 @@ impl CoincubeClient {
     /// gates which envelope (regular vs. duress) the server returns, and a
     /// duress password yields `423 DURESS_LOCKED` rather than a kit.
     ///
-    /// IMPORTANT: despite the `X-CRK-Password-Hash` header name (fixed by the
-    /// Connect API contract), the value carried here is the **raw** CRK
-    /// password, not a hash — hence the `crk_password` parameter name. The
-    /// server stores each candidate as an argon2id PHC string with a random
-    /// salt (see [`hash_duress_secret`](crate::services::duress::enroll::hash_duress_secret)),
-    /// so it can only tell a regular password from the duress one by running
-    /// `argon2::verify` on the plaintext. Pre-hashing here would produce a
-    /// fresh-salt digest that can never match the stored one, silently breaking
-    /// duress — do NOT "fix" this by hashing. The value rides in a header rather
-    /// than the query string so it never lands in access logs, and is marked
-    /// sensitive below so cooperating logging/tracing layers redact it and
-    /// HTTP/2 keeps it out of the HPACK compression table.
-    ///
-    /// NOTE: the exact transport is pinned by Connect API Phase 4; the header
-    /// name here is provisional and revisited in Phase 7.
+    /// To prevent disclosing the user's real Recovery Kit decryption password to
+    /// the server (which already stores the encrypted kit ciphertext), this
+    /// client sends a deterministic domain-separated SHA-256 pre-hash
+    /// ([`prehash_duress_crk_password`](crate::services::duress::enroll::prehash_duress_crk_password))
+    /// in `X-CRK-Password-Hash`, matching [`hash_duress_crk_password`](crate::services::duress::enroll::hash_duress_crk_password)
+    /// used at enrollment. The server still verifies against the stored Argon2id
+    /// PHC string across devices without needing a salt lookup, while the raw
+    /// kit password never leaves this machine. The header is marked sensitive so
+    /// cooperating logging/tracing layers redact it and HTTP/2 keeps it out of
+    /// the HPACK compression table, and redirects are disabled on the client so
+    /// sensitive headers cannot leak to third-party origins.
     pub async fn download_recovery_kit(
         &self,
         cube_id: u64,
@@ -1773,16 +1770,15 @@ impl CoincubeClient {
             "{}/api/v1/connect/cubes/{}/recovery-kit",
             self.base_url, cube_id
         );
-        // Carry the raw password as a *sensitive* header value (see the note
-        // above): hyper omits sensitive headers from the HTTP/2 HPACK table,
-        // and any logging/tracing layer that honours `is_sensitive` redacts it.
-        let mut crk_header =
-            reqwest::header::HeaderValue::from_str(crk_password).map_err(|_| {
-                DownloadError::Other(CoincubeError::Api(
-                    "recovery kit password contains characters that cannot be sent in a header"
-                        .to_string(),
-                ))
-            })?;
+        let prehashed = crate::services::duress::enroll::prehash_duress_crk_password(crk_password);
+        // Carry the pre-hash as a *sensitive* header value: hyper omits
+        // sensitive headers from the HTTP/2 HPACK table, and any
+        // logging/tracing layer that honours `is_sensitive` redacts it.
+        let mut crk_header = reqwest::header::HeaderValue::from_str(&prehashed).map_err(|_| {
+            DownloadError::Other(CoincubeError::Api(
+                "failed to encode recovery kit password hash header".to_string(),
+            ))
+        })?;
         crk_header.set_sensitive(true);
         let res = self
             .client
@@ -4217,11 +4213,13 @@ mod duress_tests {
 
     #[tokio::test]
     async fn download_kit_200_returns_kit() {
+        let expected_hash =
+            crate::services::duress::enroll::prehash_duress_crk_password("regular-password");
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
             when.method(MockMethod::GET)
                 .path("/api/v1/connect/cubes/42/recovery-kit")
-                .header("X-CRK-Password-Hash", "regular-hash");
+                .header("X-CRK-Password-Hash", expected_hash.as_str());
             then.status(200)
                 .header("content-type", "application/json")
                 .json_body(json!({
@@ -4240,12 +4238,40 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let kit = client
-            .download_recovery_kit(42, "regular-hash")
+            .download_recovery_kit(42, "regular-password")
             .await
             .expect("kit should download");
         mock.assert();
         assert_eq!(kit.cube_id, 42);
         assert_eq!(kit.encrypted_cube_seed, "seed-envelope");
+    }
+
+    #[tokio::test]
+    async fn download_kit_does_not_follow_redirects() {
+        let server = MockServer::start();
+        let redirect_mock = server.mock(|when, then| {
+            when.method(MockMethod::GET)
+                .path("/api/v1/connect/cubes/42/recovery-kit");
+            then.status(302)
+                .header("Location", format!("{}/leaked", server.base_url()));
+        });
+        let leaked_mock = server.mock(|when, then| {
+            when.method(MockMethod::GET).path("/leaked");
+            then.status(200);
+        });
+
+        let client = CoincubeClient::for_test(server.base_url());
+        let err = client
+            .download_recovery_kit(42, "secret-kit-password")
+            .await
+            .expect_err("302 redirect must not be followed");
+        assert!(
+            matches!(err, DownloadError::Other(_)),
+            "expected Other error on redirect, got {:?}",
+            err
+        );
+        redirect_mock.assert();
+        leaked_mock.assert_hits(0);
     }
 
     #[tokio::test]

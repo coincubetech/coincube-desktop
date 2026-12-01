@@ -151,8 +151,21 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         "data",
         "mnemonics",
         "imported-local-keys",
+        "imports",
         "settings.json",
         "mcp-pairings",
+    ];
+    // Root-level Cube / local-signer sensitive material (Spark SDK working dirs,
+    // desktop local-signer TLS keypairs, and paired-phone bindings). These live
+    // directly under `<root>`, outside per-network dirs, so they must be named
+    // explicitly while leaving `duress-*.json`, `duress.key`, `duress-wipe.journal`,
+    // `connect.json`, and `bitcoind/` blockchain data intact.
+    const ROOT_SENSITIVE_MATERIAL: &[&str] = &[
+        "spark",
+        "phone-signer-identity_v2.json",
+        "phone-signer-identity.json",
+        "paired-phones.json",
+        "paired-phones.json.tmp",
     ];
     let mut targets = Vec::new();
 
@@ -183,6 +196,12 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
              may remain until the launch-time reconcile retries",
             root.display()
         ),
+    }
+    for name in ROOT_SENSITIVE_MATERIAL {
+        let p = root.join(name);
+        if exists_or_target_on_doubt(&p) {
+            targets.push(p);
+        }
     }
     // Identifying material from inbound-over-Tor: the managed Tor data directory
     // and bitcoind's onion-service key(s). These live under `<root>/bitcoind`,
@@ -7050,6 +7069,11 @@ mod duress_wipe_target_tests {
                 .join("manifest.json"),
         );
         touch(&net.join("mcp-pairings").join("fixture").join("clients.enc"));
+        touch(&net.join("imports").join("wallet-1").join("daemon.toml"));
+        touch(&root.join("spark").join("aabbccdd").join("spark.db"));
+        touch(&root.join("phone-signer-identity_v2.json"));
+        touch(&root.join("phone-signer-identity.json"));
+        touch(&root.join("paired-phones.json"));
         // bitcoind (root-level, not a network dir): the blockchain is preserved,
         // but inbound-over-Tor identifying material (Tor data + onion key) is
         // obliterated — see Decision 4.
@@ -7097,6 +7121,26 @@ mod duress_wipe_target_tests {
         assert!(
             targets.contains(&root.join("testnet").join("imported-local-keys")),
             "every network's imported keys must be wiped"
+        );
+        assert!(
+            targets.contains(&net.join("imports")),
+            "per-network imported wallet storage must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("spark")),
+            "root-level Spark SDK storage must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("phone-signer-identity_v2.json")),
+            "desktop local-signer TLS keypair v2 must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("phone-signer-identity.json")),
+            "legacy local-signer TLS keypair v1 must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("paired-phones.json")),
+            "paired-phones store must be wiped"
         );
         // Cached Connect auth is preserved.
         assert!(
