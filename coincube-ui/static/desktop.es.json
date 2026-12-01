@@ -728,7 +728,6 @@
   "Copy full pairing code": "Copiar el código de vinculación completo",
   "Copy invoice": "Copiar factura",
   "Copy is unavailable after a storage error.": "No se puede copiar tras un error de almacenamiento.",
-  "Copy private client configuration": "Copiar configuración privada del cliente",
   "Copy private configuration": "Copiar configuración privada",
   "Copy the private configuration into the client's local settings, then clear the clipboard. Guided one-time-code pairing is planned.": "Copia la configuración privada en los ajustes locales del cliente y luego borra el portapapeles. Está prevista una vinculación guiada con código de un solo uso.",
   "Copy version details": "Copiar detalles de la versión",

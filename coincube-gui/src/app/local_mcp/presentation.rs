@@ -454,7 +454,17 @@ fn client_controls<'a>(
     guided.push(action(
         format!("tenshu.ai-access.client.{}.claude-desktop", client.id),
         "Add to Claude Desktop",
-        can_setup.then(|| message(Message::AddToClaudeDesktop(client.id.clone()))),
+        // A second click while this client's open is in flight would start a
+        // second install dialog. A panic on the opener's thread still answers,
+        // as a failed open, through `unwrap_or(failed)` in `route_local_mcp`;
+        // an opener that never answers leaves this disabled until a pause,
+        // lock, revoke or copy action on this page cancels the open.
+        (can_setup
+            && settings
+                .claude_desktop_pending
+                .as_ref()
+                .is_none_or(|(pending, _)| *pending != client.id))
+        .then(|| message(Message::AddToClaudeDesktop(client.id.clone()))),
         theme::design::button::ActionKind::Secondary,
     ));
     guided.push(action(

@@ -933,13 +933,19 @@ impl Settings {
                         .ok()?
                         .parent()?
                         .join(format!("coincube-mcp{}", std::env::consts::EXE_SUFFIX));
-                    return client_config(
+                    let config = client_config(
                         LEGACY_SESSION_KEY,
                         serde_json::json!({
                             "command": executable,
                             "env": {"COINCUBE_MCP_SOCKET": server.socket, "COINCUBE_MCP_CREDENTIAL": server.grant.credential()}
                         }),
                     );
+                    // Like the paired-client copies, so a late Claude Desktop
+                    // answer cannot replace this copy.
+                    if config.is_some() {
+                        self.reset_setup();
+                    }
+                    return config;
                 }
             }
             _ => {}
@@ -3810,6 +3816,126 @@ mod feature_flag_tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    /// Add to Claude Desktop through the app: the click returns the opener
+    /// as a task for the pending bundle, and the task's answer records the
+    /// outcome and copies only the credential.
+    fn app_runs_the_claude_desktop_opener_as_a_task() {
+        use crate::app::{message::Message as AppMessage, App};
+        use iced::futures::StreamExt;
+        let _session_guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let _on = crate::feature_flags::test_override::ai_access(true);
+        let chain = crate::chain::ChainId::Bitcoin;
+        let (root, wallet, daemon) = tests::fixture_on_chain(chain);
+        let (mut app, startup) = App::new_inner(
+            crate::app::Cache::default(),
+            wallet.clone(),
+            None,
+            None,
+            crate::app::Config::new(false),
+            daemon.clone(),
+            crate::app::CoincubeDirectory::new(root.clone()),
+            None,
+            crate::app::settings::CubeSettings::new("MCP setup".into(), chain),
+            None,
+        );
+        drop(startup);
+        crate::app::session::open_without_pin(app.cube_settings.id.clone());
+        std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+        let location = pairings::Location::new(&root, chain, &app.cube_settings.id).unwrap();
+        let mut store =
+            pairings::Store::open(location.clone(), zeroize::Zeroizing::new([63; 32]), true)
+                .unwrap();
+        store.set_enabled(true).unwrap();
+        let id = store
+            .add(
+                "stored client".into(),
+                pairings::Scope::Read {
+                    wallet: wallet.id().to_string(),
+                    descriptor: pairings::descriptor_identity(&wallet),
+                    opaque: "stored".into(),
+                    capabilities: [true, false, false],
+                },
+            )
+            .unwrap();
+        let credential = store
+            .clients()
+            .iter()
+            .find(|client| client.id == id)
+            .unwrap()
+            .credential
+            .clone();
+        *app.local_mcp = Settings {
+            enabled: true,
+            test_executable: Some(Settings::create_test_adapter(&root)),
+            pairing_store: Some(store),
+            pairing_location: Some(location),
+            ..Settings::default()
+        };
+        app.refresh_mcp_pairings();
+
+        let task = app.update(AppMessage::View(view::Message::LocalMcp(
+            Message::AddToClaudeDesktop(id.clone()),
+        )));
+        let (pending_id, pending_bundle) = app
+            .local_mcp
+            .pending_claude_desktop()
+            .expect("the click leaves its bundle pending");
+        assert_eq!(pending_id, id);
+        assert!(
+            app.local_mcp.setup.is_none(),
+            "no outcome before the answer"
+        );
+        let stream = iced_runtime::task::into_stream(task).expect("the opener runs as a task");
+        let mut actions = runtime.block_on(stream.collect::<Vec<_>>());
+        assert_eq!(actions.len(), 1, "the task yields only the opener's answer");
+        let Some(iced_runtime::Action::Output(answer)) = actions.pop() else {
+            panic!("the task's answer is a message");
+        };
+        assert!(
+            matches!(
+                &answer,
+                AppMessage::View(view::Message::LocalMcp(Message::ClaudeDesktopOpened {
+                    id: answered,
+                    bundle,
+                    opened: true,
+                })) if *answered == id && *bundle == pending_bundle
+            ),
+            "the task answers for the pending bundle"
+        );
+        assert!(
+            client_setup::test_open::opened().contains(&pending_bundle),
+            "the test opener received the bundle"
+        );
+
+        let copy = app.update(answer);
+        assert_eq!(
+            app.local_mcp.setup,
+            Some((id.clone(), SetupStatus::ClaudeDesktopOpened))
+        );
+        assert!(app.local_mcp.pending_claude_desktop().is_none());
+        let stream = iced_runtime::task::into_stream(copy).expect("the answer copies");
+        let actions = runtime.block_on(stream.collect::<Vec<_>>());
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [iced_runtime::Action::Clipboard(iced_runtime::clipboard::Action::Write { contents, .. })]
+                    if *contents == credential
+            ),
+            "the answer writes only the credential to the clipboard"
+        );
+
+        std::fs::remove_dir_all(pending_bundle.parent().unwrap()).unwrap();
+        app.stop();
+        drop(app);
+        drop(daemon);
+        crate::app::session::close();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     /// Each Vault scope checks the chain itself: a caller that reports the
     /// Vault as supported on Signet or Testnet3 still gets no endpoint.
@@ -4307,6 +4433,81 @@ mod feature_flag_tests {
                     )
                     .is_none());
                 assert!(settings.setup.is_none());
+                refresh(&mut settings);
+
+                // Likewise after a pause, after a lock, and after the legacy
+                // temporary configuration is copied.
+                let pending = |settings: &mut Settings| {
+                    settings.update(
+                        Message::AddToClaudeDesktop(id.clone()),
+                        None,
+                        None,
+                        true,
+                        cube,
+                    );
+                    settings
+                        .pending_claude_desktop()
+                        .expect("a written bundle waits for the opener")
+                };
+                let answer =
+                    |settings: &mut Settings,
+                     (pending_id, bundle): (String, std::path::PathBuf)| {
+                        settings.update(
+                            open_claude_desktop_bundle(pending_id, bundle),
+                            None,
+                            None,
+                            true,
+                            cube,
+                        )
+                    };
+                let open = pending(&mut settings);
+                settings.update(Message::Enable(false), None, None, true, cube);
+                assert!(
+                    answer(&mut settings, open).is_none(),
+                    "an answer after a pause copies nothing"
+                );
+                assert!(settings.setup.is_none());
+                settings.update(Message::Enable(true), None, None, true, cube);
+                refresh(&mut settings);
+
+                let open = pending(&mut settings);
+                super::super::session::close();
+                assert!(
+                    answer(&mut settings, open).is_none(),
+                    "an answer after a lock copies nothing"
+                );
+                assert!(settings.setup.is_none());
+                super::super::session::open_without_pin(cube);
+                refresh(&mut settings);
+
+                for message in [
+                    Message::Wallet(true),
+                    Message::ClientName("Temporary client".into()),
+                    Message::Capability(0, true),
+                    Message::Approve,
+                ] {
+                    settings.update(
+                        message,
+                        Some(wallet.clone()),
+                        Some(daemon.clone()),
+                        true,
+                        cube,
+                    );
+                }
+                let open = pending(&mut settings);
+                assert!(settings
+                    .update(Message::CopyConfig, None, None, true, cube)
+                    .is_some());
+                assert!(
+                    settings.pending_claude_desktop().is_none(),
+                    "the temporary configuration copy cancels the open"
+                );
+                assert!(
+                    answer(&mut settings, open).is_none(),
+                    "a late answer never replaces the temporary configuration"
+                );
+                assert!(settings.setup.is_none());
+                settings.update(Message::Revoke, None, None, true, cube);
                 refresh(&mut settings);
                 for path in client_setup::test_open::opened() {
                     if path.file_name() == Some(format!("{key}.mcpb").as_ref()) {

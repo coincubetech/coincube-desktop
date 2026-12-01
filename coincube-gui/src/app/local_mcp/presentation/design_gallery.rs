@@ -362,6 +362,48 @@ fn ai_access_state_gallery() {
         }
     }
 
+    // 6g. While a client's Claude Desktop open is pending, its button is
+    // disabled so a second click cannot start a second install; no outcome
+    // shows yet and the copy actions stay usable.
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut pending = fx.paired("gallery-06g");
+        fx.restore("gallery-06g", &mut pending);
+        let id = pending.pairing_store.as_ref().unwrap().clients()[0]
+            .id
+            .clone();
+        pending.managing = Some(id.clone());
+        fx.send(
+            "gallery-06g",
+            &mut pending,
+            [Message::AddToClaudeDesktop(id.clone())],
+        );
+        let (_, bundle) = pending
+            .pending_claude_desktop()
+            .expect("the written bundle waits for the opener");
+        let pending = leak(pending);
+        let page = render("06g-claude-desktop-pending", || {
+            view_for_cube(pending, true)
+        });
+        assert!(page.contains("Add to Claude Desktop"));
+        assert!(
+            !page.has_focus(iced::advanced::widget::Id::from(format!(
+                "tenshu.ai-access.client.{id}.claude-desktop"
+            ))),
+            "a pending open disables Add to Claude Desktop"
+        );
+        for action in ["claude-code", "copy"] {
+            assert!(page.has_focus(iced::advanced::widget::Id::from(format!(
+                "tenshu.ai-access.client.{id}.{action}"
+            ))));
+        }
+        assert!(
+            !page.contains(super::CLAUDE_DESKTOP_OPENED)
+                && !page.contains("Couldn't open Claude Desktop")
+        );
+        std::fs::remove_dir_all(bundle.parent().unwrap()).unwrap();
+    }
+
     // 6e. A missing adapter file prevents setup from copying anything.
     let mut missing = fx.paired("gallery-06e");
     fx.restore("gallery-06e", &mut missing);
