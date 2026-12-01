@@ -444,6 +444,12 @@ fn ai_access_state_gallery() {
     assert!(page.contains("Temporary session grant"));
     assert!(page.contains("COINCUBE's MCP adapter isn't installed next to the app."));
 
+    // 6i. An inactive temporary grant no longer shows its copy status.
+    temporary.server.as_ref().unwrap().grant.revoke();
+    let page = render("06i-temporary-inactive", || view_for_cube(temporary, true));
+    assert!(page.contains("Inactive — approve again"));
+    assert!(!page.contains("COINCUBE's MCP adapter isn't installed next to the app."));
+
     // 6f. Setup feedback does not outlive the client's availability.
     let mut stale = fx.paired("gallery-06f");
     fx.restore("gallery-06f", &mut stale);

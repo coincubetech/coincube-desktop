@@ -1573,9 +1573,11 @@ fn legacy_and_failure<'a>(
                 ]
                 .spacing(8),
             );
-        if settings.setup.as_ref().is_some_and(|(id, status)| {
-            id == super::LEGACY_SESSION_KEY && *status == super::SetupStatus::AdapterMissing
-        }) {
+        if active
+            && settings.setup.as_ref().is_some_and(|(id, status)| {
+                id == super::LEGACY_SESSION_KEY && *status == super::SetupStatus::AdapterMissing
+            })
+        {
             legacy = legacy.push(page::status(
                 page::Status::Bad,
                 localized_copy("COINCUBE's MCP adapter isn't installed next to the app."),

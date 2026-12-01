@@ -381,6 +381,15 @@ impl Settings {
             store.revoke();
         }
         self.approved_name.clear();
+        // Only the temporary grant's own status: form edits land here and
+        // must not cancel a paired client's in-flight Claude Desktop open.
+        if self
+            .setup
+            .as_ref()
+            .is_some_and(|(id, _)| id == LEGACY_SESSION_KEY)
+        {
+            self.setup = None;
+        }
     }
     fn persistence_failed(&mut self) {
         self.revoke();
@@ -4576,6 +4585,25 @@ mod feature_flag_tests {
                     Some((LEGACY_SESSION_KEY.into(), SetupStatus::AdapterMissing))
                 );
                 settings.test_executable = installed;
+                settings.update(
+                    Message::ClientName("Temporary client".into()),
+                    None,
+                    None,
+                    true,
+                    cube,
+                );
+                assert!(
+                    settings.setup.is_none(),
+                    "the temporary grant's status ends with the grant"
+                );
+                settings.update(
+                    Message::Approve,
+                    Some(wallet.clone()),
+                    Some(daemon.clone()),
+                    true,
+                    cube,
+                );
+                assert!(settings.setup.is_none());
 
                 let open = pending(&mut settings);
                 assert!(settings
