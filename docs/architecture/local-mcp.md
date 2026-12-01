@@ -143,7 +143,10 @@ or reset when it may have leaked.
   ID, `wallet_type` and exact chain identity in `network`.
 - `coincube_get_wallet_summary`: for a Vault, current daemon balances in
   satoshis and sync state; for Spark, `balance_sats` and any USDB balance as a
-  separate asset in base units, never satoshis. For the Vault there is
+  separate asset in base units, never satoshis. A Spark `synced` state means only
+  that the wallet completed its first sync since it was loaded; its cached
+  balance can lag if later syncs fail, and `syncing` can report 0 before the
+  first sync. For the Vault there is
   no promise that a policy is presently satisfiable. Vault identity and health are
   checked before and after the coin read. A pending rescan prevents `synced`;
   chain alerts and invalid sync progress report `sync_failing`. Existing
@@ -156,7 +159,7 @@ or reset when it may have leaked.
   id that changes on the next unlock and differs per client. Limits avoid inventing
   unsupported cursor semantics. Vault history returns `wallet_unavailable` unless
   identity and health checks pass before and after the query (Spark history
-  unless the wallet completes a sync first), so an incomplete
+  unless the wallet completes its first sync), so an incomplete
   empty result is not presented as authoritative. This is not an atomic chain
   snapshot and does not freeze subsequent updates.
 - `coincube_get_wallet_policy_summary`: Vault only; script type, deterministic signing thresholds

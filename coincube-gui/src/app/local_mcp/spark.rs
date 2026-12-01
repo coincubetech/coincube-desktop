@@ -209,8 +209,9 @@ impl SparkReader {
     }
 
     async fn summary(&self) -> Result<wire::Response, wire::Error> {
-        // A sync that fails or outlasts its wait still leaves the balance
-        // from the wallet's last sync, which is reported as `syncing`.
+        // The synced read waits only for the wallet's first sync since it was
+        // loaded. If that sync fails or outlasts its wait, the cached balance
+        // (zero before any sync) is reported as `syncing`.
         let (info, sync_state) =
             match within(SYNCED_INFO_WAIT, self.source.info(true, SYNCED_INFO_WAIT)).await {
                 Some(info) => (info, "synced"),
@@ -587,6 +588,23 @@ mod tests {
                 chain
             );
         }
+    }
+
+    /// Stored Spark pairings name their wallet by this hash, so any change to
+    /// what it covers would pause every one of them.
+    #[test]
+    fn spark_identity_hash_is_pinned() {
+        let fingerprint =
+            coincube_core::miniscript::bitcoin::bip32::Fingerprint::from([1; 4]).to_string();
+        assert_eq!(fingerprint, "01010101");
+        assert_eq!(
+            identity(ChainId::Regtest, &fingerprint),
+            "77bbefaa1c9e59d4fbbd3abea3009521"
+        );
+        assert_eq!(
+            identity(ChainId::Bitcoin, &fingerprint),
+            "828d352c7eb4a3f3c27e258a630354fc"
+        );
     }
 
     /// USDB is its own asset in base units, with its decimals and ticker.

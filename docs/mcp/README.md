@@ -334,7 +334,8 @@ The adapter also sends static MCP server `instructions` at initialization
 (`INSTRUCTIONS` in `coincube-mcp/src/adapter.rs`). They tell the AI to call
 `coincube_list_wallets` first for wallet reads and transaction preparation and
 use its opaque `wallet_id` (wallet-setup clients cannot list wallets); to treat
-`syncing` and `sync_failing` balances as incomplete and `wallet_unavailable`
+`syncing` and `sync_failing` balances as incomplete (a synced Spark balance can
+still lag behind the network), and `wallet_unavailable`
 as unreadable rather than empty; that no tool signs, broadcasts, saves a spend,
 approves wallet creation or creates a wallet, while preparation tools create
 session drafts and a transaction preparation can reserve a change address, so
@@ -463,12 +464,15 @@ the Spending-policy summary is Vault-only.
 - **Summary.** `balance_sats` is the Bitcoin balance in satoshis. A USDB balance
   is reported only as a separate `assets` entry (`asset:"usdb"`, `base_units` as
   a decimal string, `decimals`, `ticker:"USDB"`); it is never added to or
-  reported as satoshis. `sync_state` is `synced` when the Spark wallet completes a
-  sync within three seconds of the request. When the sync fails or takes longer,
-  COINCUBE Desktop returns the balance from the wallet's last sync as `syncing`,
-  or `wallet_unavailable` when there is none.
-- **History.** History is read only after a completed sync (otherwise
-  `wallet_unavailable`). Rows contain only an opaque activity id, `kind` and
+  reported as satoshis. `sync_state` is `synced` once the Spark wallet has
+  completed its first sync since it was loaded; the balance is then the latest
+  one the wallet has cached, which can lag behind the network if later syncs
+  fail. It is `syncing` when that first sync has not finished, or has failed,
+  within three seconds of the request; the balance is then whatever the wallet
+  has cached, which can be 0 before its first sync. A bridge that does not
+  answer returns `wallet_unavailable`.
+- **History.** History is read only once the wallet has completed its first
+  sync since it was loaded (otherwise `wallet_unavailable`). Rows contain only an opaque activity id, `kind` and
   `status`. A received payment that was converted between Bitcoin and USDB
   inside the wallet is a `self_transfer`. `status` is `confirmed`, `pending` or
   `failed`.
