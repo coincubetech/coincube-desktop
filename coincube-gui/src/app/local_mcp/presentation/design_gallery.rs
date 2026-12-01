@@ -543,6 +543,7 @@ fn stored_clients_on_an_undocumented_chain_stay_paused() {
     drop(on);
     let _ = std::fs::remove_dir_all(root);
 }
+
 /// The access-off form can be closed without turning AI access on, and an
 /// open form cannot pair after a storage failure.
 #[test]
