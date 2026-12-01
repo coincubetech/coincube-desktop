@@ -2,12 +2,12 @@
 //! 56px line. The balance obeys the same fail-closed visibility as
 //! [`super::balance`]; the coin, ticker and actions carry no amount.
 
-use iced::{alignment, Alignment, Length};
+use iced::{alignment, widget::text::Wrapping, widget::Space, Alignment, Length};
 
 use crate::component::design::balance::{balance, AmountVisibility, BalanceTier, BalanceValue};
 use crate::component::design::text;
 use crate::theme::design::{size, space};
-use crate::widget::{Container, Element, Row};
+use crate::widget::{Column, Container, Element, Row};
 
 pub fn asset_row<'a, M: 'a>(
     coin: impl Into<Element<'a, M>>,
@@ -30,7 +30,14 @@ pub fn asset_row<'a, M: 'a>(
         .align_y(Alignment::Center)
         .height(Length::Fixed(size::ASSET_ROW_HEIGHT))
         .push(coin)
-        .push(text::label(ticker).width(Length::Fixed(size::TICKER_WIDTH)))
+        // `TICKER_WIDTH` is a floor, not a cap: a long asset name such as
+        // "Bitcoin Blake2b" stays on one line and pushes the balance over
+        // rather than wrapping under its own coin.
+        .push(
+            Column::new()
+                .push(text::label(ticker).wrapping(Wrapping::None))
+                .push(Space::new().width(Length::Fixed(size::TICKER_WIDTH))),
+        )
         .push(Container::new(balance(value, BalanceTier::Row, visibility)).width(Length::Fill))
         .push(actions)
         .into()

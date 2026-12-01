@@ -1194,6 +1194,47 @@ mod capture_tests {
     }
 
     #[test]
+    fn a_blake2b_vault_names_its_asset_bitcoin_blake2b() {
+        let balance = bitcoin::Amount::from_sat(250_000);
+        let zero = bitcoin::Amount::ZERO;
+        let none_sequence = None;
+        for chain in [
+            crate::chain::ChainId::BitcoinBlake2b,
+            crate::chain::ChainId::BitcoinBlake2bTestnet4,
+        ] {
+            let view = capture::inspect(
+                "vault-blake2b",
+                vault_overview_view(
+                    &balance,
+                    &zero,
+                    &none_sequence,
+                    None,
+                    &[],
+                    None,
+                    "synthetic-cube",
+                    chain,
+                    false,
+                    &SyncStatus::Synced,
+                    false,
+                    false,
+                    BitcoinDisplayUnit::Sats,
+                    None,
+                    None,
+                    true,
+                    DisplayMode::BitcoinNative,
+                    false,
+                    0,
+                    None,
+                ),
+                (1440, 900),
+                "dark",
+                theme::Theme::dark(),
+            );
+            assert!(view.contains("Bitcoin Blake2b"));
+        }
+    }
+
+    #[test]
     fn r06a_vault_headless_content_matrix() {
         let balance = bitcoin::Amount::from_sat(250_000);
         let zero = bitcoin::Amount::ZERO;
