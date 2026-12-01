@@ -1339,6 +1339,7 @@ mod tests {
                     daemon: Some(service.daemon.clone()),
                     supported: true,
                     proposal_supported: false,
+                    spark: None,
                     last_poll_at_startup: None,
                 })
             };

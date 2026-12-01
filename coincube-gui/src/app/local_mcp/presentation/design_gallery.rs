@@ -110,6 +110,15 @@ impl Fixture {
     }
 
     fn restore(&self, cube: &str, settings: &mut Settings) {
+        self.restore_with_spark(cube, settings, None);
+    }
+
+    fn restore_with_spark(
+        &self,
+        cube: &str,
+        settings: &mut Settings,
+        spark: Option<super::super::SparkTarget>,
+    ) {
         settings.ensure_pairings(PairingContext {
             root: &self.root,
             chain: self.wallet.chain,
@@ -118,6 +127,7 @@ impl Fixture {
             daemon: Some(self.daemon.clone()),
             supported: true,
             proposal_supported: false,
+            spark,
             last_poll_at_startup: None,
         });
     }
@@ -265,7 +275,7 @@ fn ai_access_state_gallery() {
     let page = render("06-paired-available", || view_for_cube(paired, true));
     for label in [
         "Available",
-        "Read · Balances, Confirmed history",
+        "Read · Vault · Balances, Confirmed history",
         "Prepare unsigned transactions",
         "Copied",
         "not a connection status",
@@ -464,7 +474,193 @@ fn ai_access_state_gallery() {
     }
     assert_eq!(chosen_access(setup), Some(Access::Creation));
 
+    spark_states(&fx);
     crate::app::session::close();
+}
+
+/// A synthetic Spark wallet on Bitcoin mainnet. No bridge runs.
+fn synthetic_spark() -> super::super::SparkTarget {
+    use super::super::spark::fake::{info, FakeSpark};
+    super::super::SparkTarget::from_source(
+        FakeSpark::new(info(), Vec::new()),
+        crate::chain::ChainId::Bitcoin,
+        "synthetic-spark",
+    )
+    .unwrap()
+}
+
+/// The read-only Spark states: choosing it beside the Vault, a Cube where it
+/// is the only wallet offered, paired Spark clients, Spark not loaded, and
+/// an empty Cube that can still pair a Spark reader.
+fn spark_states(fx: &Fixture) {
+    // 14. Pair form with both wallets offered and both chosen.
+    let cube = "gallery-14";
+    let mut both = fx.settings(cube);
+    both.pairing_open = true;
+    fx.restore_with_spark(cube, &mut both, Some(synthetic_spark()));
+    fx.send(
+        cube,
+        &mut both,
+        [
+            Message::Enable(true),
+            Message::ClientName("Claude Desktop (synthetic)".into()),
+            Message::Wallet(true),
+            Message::Spark(true),
+            Message::Capability(0, true),
+            Message::Capability(1, true),
+        ],
+    );
+    let both = leak(both);
+    let form = render("14-pair-form-spark", || view_for_cube(both, true));
+    for label in [
+        "Let AI apps on this computer use this Cube's wallets",
+        "Spark wallet",
+        "This Cube's Spark wallet",
+        "Read-only.",
+        "History",
+        "Direction and status only.",
+        "Vault only.",
+        "Spark is read-only.",
+        "Prepare unsigned transactions",
+    ] {
+        assert!(form.contains(label), "{}", label);
+    }
+    assert!(!form.contains("Confirmed history"));
+    assert!(form.has_focus(iced::advanced::widget::Id::new(SPARK_ID)));
+    assert!(form.has_focus(iced::advanced::widget::Id::new(PAIR_ID)));
+
+    // 15. A Cube whose Vault AI access cannot serve: only Spark is offered,
+    // without the Vault-only policy part or transaction preparation.
+    let cube = "gallery-15";
+    let mut spark_only = fx.settings(cube);
+    spark_only.pairing_open = true;
+    fx.restore_with_spark(cube, &mut spark_only, Some(synthetic_spark()));
+    fx.send(
+        cube,
+        &mut spark_only,
+        [
+            Message::Enable(true),
+            Message::ClientName("Claude Desktop (synthetic)".into()),
+            Message::Spark(true),
+            Message::Capability(0, true),
+        ],
+    );
+    let spark_only = leak(spark_only);
+    let form = render("15-pair-form-spark-only", || {
+        view_for_cube(spark_only, false)
+    });
+    assert!(form.contains("This Cube's Spark wallet"));
+    for label in [
+        "This Cube's Vault",
+        "Spending-policy summary",
+        "Prepare unsigned transactions",
+        "Unavailable for this Cube",
+    ] {
+        assert!(!form.contains(label), "{}", label);
+    }
+    assert!(form.has_focus(iced::advanced::widget::Id::new(PAIR_ID)));
+    assert!(!form.has_focus(iced::advanced::widget::Id::new(WALLET_ID)));
+
+    // 16. A Spark-only reader and a Vault and Spark reader, both available.
+    let cube = "gallery-16";
+    let spark = synthetic_spark();
+    let mut paired = fx.settings(cube);
+    fx.restore_with_spark(cube, &mut paired, Some(spark.clone()));
+    fx.send(
+        cube,
+        &mut paired,
+        [
+            Message::Enable(true),
+            Message::ClientName("Claude Desktop (synthetic)".into()),
+            Message::Spark(true),
+            Message::Capability(0, true),
+            Message::Capability(1, true),
+            Message::Pair,
+            Message::ClientName("Maple AI (synthetic)".into()),
+            Message::Wallet(true),
+            Message::Spark(true),
+            Message::Capability(0, true),
+            Message::Capability(2, true),
+            Message::Pair,
+        ],
+    );
+    fx.restore_with_spark(cube, &mut paired, Some(spark));
+    assert_eq!(paired.paired.len(), 2, "both Spark clients restored");
+    let paired = leak(paired);
+    let page = render("16-paired-spark", || view_for_cube(paired, true));
+    for label in [
+        "Read · Spark wallet · Balances, History",
+        "Read · Vault and Spark wallet · Balances, Spending-policy summary",
+        "Available",
+    ] {
+        assert!(page.contains(label), "{}", label);
+    }
+    assert!(!page.contains("Paused"));
+
+    // 17. The same clients while the Spark wallet is not loaded.
+    let cube = "gallery-17";
+    let mut unloaded = fx.settings(cube);
+    fx.restore_with_spark(cube, &mut unloaded, Some(synthetic_spark()));
+    fx.send(
+        cube,
+        &mut unloaded,
+        [
+            Message::Enable(true),
+            Message::ClientName("Claude Desktop (synthetic)".into()),
+            Message::Spark(true),
+            Message::Capability(0, true),
+            Message::Pair,
+            Message::ClientName("Maple AI (synthetic)".into()),
+            Message::Wallet(true),
+            Message::Spark(true),
+            Message::Capability(0, true),
+            Message::Pair,
+        ],
+    );
+    fx.restore_with_spark(cube, &mut unloaded, None);
+    assert!(
+        unloaded.paired.is_empty(),
+        "no Spark wallet, no Spark runtime"
+    );
+    let unloaded = leak(unloaded);
+    let page = render("17-paired-spark-unavailable", || {
+        view_for_cube(unloaded, true)
+    });
+    assert!(page.contains("Spark wallet not loaded or changed"));
+    assert!(page.contains("Wallet not loaded or changed"));
+
+    // 18. An empty Cube with a Spark wallet: setup pairings and a Spark reader.
+    let cube = "gallery-18";
+    let mut setup = Settings {
+        pairing_location: Some(fx.location(cube)),
+        pairing_open: true,
+        spark: Some(synthetic_spark()),
+        ..Settings::default()
+    };
+    for message in [
+        Message::Enable(true),
+        Message::ClientName("Claude Desktop (synthetic)".into()),
+        Message::Spark(true),
+        Message::Capability(1, true),
+    ] {
+        setup.update(message, None, None, true, cube);
+    }
+    let setup = leak(setup);
+    let page = render("18-empty-cube-setup-spark", || {
+        setup.view_for_cube(false, true)
+    });
+    for label in [
+        "This Cube's Spark wallet",
+        "Read wallet information",
+        "Spark is read-only.",
+        "Propose a wallet policy",
+        "History",
+    ] {
+        assert!(page.contains(label), "{}", label);
+    }
+    assert!(!page.contains("Spending-policy summary"));
+    assert!(page.has_focus(iced::advanced::widget::Id::new(PAIR_ID)));
+    assert_eq!(chosen_access(setup), Some(Access::Read));
 }
 
 /// Read access and transaction preparation are one explicit choice: picking

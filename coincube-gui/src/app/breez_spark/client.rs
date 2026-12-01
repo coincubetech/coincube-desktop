@@ -445,6 +445,11 @@ impl SparkClient {
         self.get_info_with_sync(true).await
     }
 
+    /// Wallet info from the SDK's last sync, without waiting for the first.
+    pub(crate) async fn get_info_unsynced(&self) -> Result<GetInfoOk, SparkClientError> {
+        self.get_info_with_sync(false).await
+    }
+
     pub(crate) async fn receive_identity(&self) -> Result<String, SparkClientError> {
         self.get_info_with_sync(false)
             .await

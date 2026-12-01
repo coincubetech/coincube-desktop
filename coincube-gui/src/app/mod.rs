@@ -10410,8 +10410,23 @@ impl App {
             daemon: self.daemon.clone(),
             supported,
             proposal_supported,
+            spark: self.mcp_spark(),
             last_poll_at_startup: self.cache.last_poll_at_startup,
         });
+    }
+
+    /// This Cube's loaded Spark wallet, when AI access may read it: Bitcoin
+    /// mainnet or Regtest, with the master-signer fingerprint that
+    /// identifies the Spark wallet's seed.
+    fn mcp_spark(&self) -> Option<local_mcp::SparkTarget> {
+        if !self.cache.ai_access_enabled() {
+            return None;
+        }
+        local_mcp::SparkTarget::live(
+            &self.spark_backend()?,
+            self.cube_settings.network,
+            self.cube_settings.master_signer_fingerprint?,
+        )
     }
 
     #[cfg(feature = "mcp-proposals")]

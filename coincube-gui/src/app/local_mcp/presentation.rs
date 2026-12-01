@@ -108,6 +108,7 @@ pub(super) const ENABLE_ID: &str = "tenshu.ai-access.enable";
 pub(super) const PAIR_OPEN_ID: &str = "tenshu.ai-access.open";
 pub(super) const NAME_ID: &str = "tenshu.ai-access.name";
 const WALLET_ID: &str = "tenshu.ai-access.wallet";
+const SPARK_ID: &str = "tenshu.ai-access.spark";
 const READ_ID: &str = "tenshu.ai-access.access.read";
 #[cfg(feature = "mcp-transactions")]
 const TRANSACTIONS_ID: &str = "tenshu.ai-access.transactions";
@@ -128,15 +129,19 @@ const PERMISSIONS: [(&str, &str, &str); 3] = [
     ),
 ];
 
+/// History read from a Spark wallet also has pending and failed rows.
+const SPARK_HISTORY: (&str, &str) = ("History", "Direction and status only.");
 const INTRO: &str =
     "Let AI apps on this computer use this Cube's Vault, with only the access you choose.";
+const INTRO_WALLETS: &str =
+    "Let AI apps on this computer use this Cube's wallets, with only the access you choose.";
 #[cfg(feature = "mcp-proposals")]
 const SETUP_INTRO: &str =
     "Let an AI app help plan a new Vault. You choose the keys and create it in COINCUBE Desktop.";
 const ENABLE_ON: &str = "Clients work while this Cube is unlocked.";
 const ENABLE_SUSPENDED: &str = "Clients are suspended after a storage error.";
 const ENABLE_OFF: &str = "Clients are paused. Turning on grants no new access.";
-const UNSUPPORTED: &str = "Needs a Vault run by COINCUBE Desktop on Bitcoin (mainnet, Testnet4 or Regtest) or Bitcoin Blake2b (mainnet or Testnet4). Spark, imported wallets and external daemons aren't supported.";
+const UNSUPPORTED: &str = "Needs a Vault run by COINCUBE Desktop on Bitcoin (mainnet, Testnet4 or Regtest) or Bitcoin Blake2b (mainnet or Testnet4), or a loaded Spark wallet on Bitcoin mainnet or Regtest. Imported wallets and external daemons aren't supported.";
 const PAIR_HINT: &str = "Access lasts until you revoke it.";
 pub(super) const CAUTION: &str =
     "Local isn't private. What a client reads can reach its AI provider.";
@@ -171,7 +176,7 @@ fn enable_row(settings: &Settings, available: bool, switchable: bool) -> Ui<'_> 
     }
 }
 
-/// The only wallet a client can be paired with, with its exact chain.
+/// The Vault a client can be paired with, with its exact chain.
 fn vault_row(settings: &Settings) -> Option<Ui<'_>> {
     let chain = cube_chain(settings)?;
     Some(
@@ -181,33 +186,54 @@ fn vault_row(settings: &Settings) -> Option<Ui<'_>> {
     )
 }
 
+/// The Spark wallet a client can be paired with to read, with its chain.
+fn spark_row(settings: &Settings) -> Option<Ui<'_>> {
+    let spark = settings.spark.as_ref()?;
+    Some(
+        page::row(localized_copy("Spark wallet"))
+            .description(localized_copy("Read-only."))
+            .scope_tag(chain_tag(Some(spark.chain)))
+            .into(),
+    )
+}
+
+/// Whether the page offers this Cube's Spark wallet.
+fn spark_offered(settings: &Settings) -> bool {
+    cfg!(any(unix, windows)) && settings.spark_available()
+}
+
 pub(super) fn view_for_cube(settings: &Settings, supported: bool) -> Ui<'_> {
     // Only offer pairing for a Vault on one of the documented chains, so a
     // Vault is never tagged UNSUPPORTED beside an enabled Pair action.
-    let available = cfg!(any(unix, windows))
+    let vault = cfg!(any(unix, windows))
         && supported
         && cube_chain(settings).is_none_or(super::chain_supported);
+    let spark = spark_offered(settings);
+    let available = vault || spark;
     let switchable =
         cfg!(any(unix, windows)) && settings.switch_focusable(supported) || settings.enabled;
     let mut cube = vec![enable_row(settings, available, switchable)];
-    if available {
+    if vault {
         cube.extend(vault_row(settings));
+    }
+    if spark {
+        cube.extend(spark_row(settings));
     }
     let mut clients = Column::new().width(Length::Fill);
     clients = clients.push(page::rows(client_rows(settings, available, false)));
     if available && settings.pairing_open {
         clients = clients.push(
-            container(pairing_card(settings))
+            container(pairing_card(settings, vault))
                 .padding(iced::Padding::default().top(16.0))
                 .width(Length::Fill),
         );
     }
     page_frame(
         settings,
-        INTRO,
+        if spark { INTRO_WALLETS } else { INTRO },
         cube,
         clients.into(),
-        kinds_of_access(false),
+        kinds_of_access(false, vault || !spark, spark),
     )
 }
 
@@ -248,9 +274,23 @@ fn page_frame<'a>(
 }
 
 /// Read access, transaction preparation and wallet preparation explained
-/// side by side, then what no client ever receives and the caution.
-fn kinds_of_access<'a>(setup: bool) -> Ui<'a> {
+/// side by side, then what no client ever receives and the caution. Spark
+/// is only ever read, so transaction preparation is listed only beside a
+/// Vault (or where neither wallet is offered, to say what a Vault allows).
+fn kinds_of_access<'a>(setup: bool, vault: bool, spark: bool) -> Ui<'a> {
     let mut rows: Vec<Ui<'a>> = Vec::new();
+    let read = || {
+        page::row(localized_copy("Read wallet information"))
+            .description(localized_copy(if spark {
+                "Only the parts you allow. Spark is read-only."
+            } else {
+                "Only the parts you allow."
+            }))
+            .into()
+    };
+    if setup && spark {
+        rows.push(read());
+    }
     if setup {
         rows.push(
             page::row(localized_copy("Propose a wallet policy"))
@@ -267,18 +307,16 @@ fn kinds_of_access<'a>(setup: bool) -> Ui<'a> {
                 .into(),
         );
     } else {
-        rows.push(
-            page::row(localized_copy("Read wallet information"))
-                .description(localized_copy("Only the parts you allow."))
-                .into(),
-        );
-        rows.push(
-            page::row(localized_copy("Prepare unsigned transactions"))
-                .description(localized_copy(
-                    "Drafts payments. You review and sign in COINCUBE Desktop.",
-                ))
-                .into(),
-        );
+        rows.push(read());
+        if vault {
+            rows.push(
+                page::row(localized_copy("Prepare unsigned transactions"))
+                    .description(localized_copy(
+                        "Drafts payments. You review and sign in COINCUBE Desktop.",
+                    ))
+                    .into(),
+            );
+        }
     }
     rows.push(
         page::row(localized_copy("Never shared"))
@@ -301,18 +339,48 @@ fn kinds_of_access<'a>(setup: bool) -> Ui<'a> {
         .into()
 }
 
-/// What one paired client may do, in the words the pairing form uses.
+/// The read parts a client may use, in the words the pairing form uses.
+fn granted_parts(capabilities: &[bool; 3], spark: bool) -> String {
+    capabilities
+        .iter()
+        .zip(PERMISSIONS)
+        .enumerate()
+        .filter(|(_, (enabled, _))| **enabled)
+        .map(|(index, (_, (_, label, _)))| {
+            localized_copy(if spark && index == 1 {
+                SPARK_HISTORY.0
+            } else {
+                label
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What one paired client may do and which wallets it covers, in the words
+/// the pairing form uses.
 fn scope_line(scope: &pairings::Scope) -> String {
     match scope {
-        pairings::Scope::Read { capabilities, .. } => {
-            let granted: Vec<&str> = capabilities
-                .iter()
-                .zip(PERMISSIONS)
-                .filter(|(enabled, _)| **enabled)
-                .map(|(_, (_, label, _))| localized_copy(label))
-                .collect();
-            format!("{} · {}", localized_copy("Read"), granted.join(", "))
-        }
+        pairings::Scope::Read { capabilities, .. } => format!(
+            "{} · {} · {}",
+            localized_copy("Read"),
+            localized_copy("Vault"),
+            granted_parts(capabilities, false)
+        ),
+        pairings::Scope::WalletRead {
+            vault,
+            capabilities,
+            ..
+        } => format!(
+            "{} · {} · {}",
+            localized_copy("Read"),
+            localized_copy(if vault.is_some() {
+                "Vault and Spark wallet"
+            } else {
+                "Spark wallet"
+            }),
+            granted_parts(capabilities, true)
+        ),
         pairings::Scope::TransactionPreparation { .. } => {
             localized_copy("Prepare unsigned transactions").to_owned()
         }
@@ -327,6 +395,7 @@ fn scope_line(scope: &pairings::Scope) -> String {
 /// Tenshu will answer it; it never claims the app is connected.
 fn client_status(
     settings: &Settings,
+    scope: &pairings::Scope,
     available: bool,
 ) -> (page::Status, &'static str, &'static str) {
     if settings.pairing_poisoned {
@@ -339,7 +408,17 @@ fn client_status(
     } else if available {
         (page::Status::Ok, "Available", "")
     } else {
-        (page::Status::Off, "Paused", "Vault not loaded or changed")
+        (
+            page::Status::Off,
+            "Paused",
+            match scope {
+                pairings::Scope::WalletRead { vault: None, .. } => {
+                    "Spark wallet not loaded or changed"
+                }
+                pairings::Scope::WalletRead { .. } => "Wallet not loaded or changed",
+                _ => "Vault not loaded or changed",
+            },
+        )
     }
 }
 
@@ -360,7 +439,7 @@ fn client_rows(settings: &Settings, available: bool, setup: bool) -> Vec<Ui<'_>>
         let ready = !settings.pairing_poisoned
             && settings.enabled
             && runtime.is_some_and(|runtime| runtime.server.grant.active());
-        let (status, word, reason) = client_status(settings, ready);
+        let (status, word, reason) = client_status(settings, &client.scope, ready);
         let open = settings.managing.as_deref() == Some(client.id.as_str())
             || settings.revoke_confirmation.as_deref() == Some(client.id.as_str());
         rows.push(
@@ -1394,49 +1473,32 @@ fn pair_actions<'a>(label: &'static str, can_pair: bool) -> Ui<'a> {
     actions.into()
 }
 
-fn pairing_card(settings: &Settings) -> Ui<'_> {
-    let mut body = Column::new()
-        .spacing(16)
-        .width(Length::Fill)
-        .push(heading(localized_copy("Pair a client")));
-    if !settings.enabled {
-        return card(body.push(access_off_note()));
-    }
-    let chain = cube_chain(settings);
-    body = body.push(name_field(settings)).push(
-        Column::new()
-            .width(Length::Fill)
-            .push(subheading(localized_copy("Wallet")))
-            .push(page::rows([page::row(localized_copy("This Cube's Vault"))
-                .scope_tag(chain_tag(chain))
-                .control(
-                    toggle(
-                        WALLET_ID,
-                        settings.wallet_allowed,
-                        view::Message::FocusAction,
-                    )
-                    .state_words(localized_copy("Selected"), localized_copy("Not selected"))
-                    .on_toggle(|on| message(Message::Wallet(on))),
-                )
-                .into()])),
-    );
+/// The Spark wallet choice. Each wallet is its own explicit selection.
+fn spark_choice(settings: &Settings) -> Ui<'_> {
+    page::row(localized_copy("This Cube's Spark wallet"))
+        .description(localized_copy("Read-only."))
+        .scope_tag(chain_tag(settings.spark.as_ref().map(|spark| spark.chain)))
+        .control(
+            toggle(SPARK_ID, settings.spark_allowed, view::Message::FocusAction)
+                .state_words(localized_copy("Selected"), localized_copy("Not selected"))
+                .on_toggle(|on| message(Message::Spark(on))),
+        )
+        .into()
+}
 
-    let chosen = chosen_access(settings);
-    let read_choice = radio_list(
-        [segment(
-            READ_ID,
-            Access::Read,
-            localized_copy("Read wallet information"),
-        )],
-        chosen,
-        view::Message::FocusAction,
-    )
-    .on_select(choose);
-    let read = chosen == Some(Access::Read) || chosen.is_none();
-    let permissions = PERMISSIONS
+/// The read parts under "Read wallet information". The spending-policy
+/// summary describes a Vault, so it is offered only beside one.
+fn read_permissions(settings: &Settings, read: bool, vault: bool, spark: bool) -> Vec<Ui<'_>> {
+    PERMISSIONS
         .iter()
         .enumerate()
+        .filter(|(index, _)| vault || *index != 2)
         .map(|(index, (id, label, detail))| {
+            let (label, detail) = match index {
+                1 if settings.spark_allowed => SPARK_HISTORY,
+                2 if spark => (*label, "Vault only."),
+                _ => (*label, *detail),
+            };
             let row = page::row(localized_copy(label));
             let row = if detail.is_empty() {
                 row
@@ -1454,7 +1516,67 @@ fn pairing_card(settings: &Settings) -> Ui<'_> {
             )
             .into()
         })
-        .collect::<Vec<Ui<'_>>>();
+        .collect()
+}
+
+/// A read selection the runtime can serve exactly as shown: at least one
+/// part on a chosen wallet, and the policy summary only with the Vault.
+fn read_selection(settings: &Settings) -> bool {
+    settings.capabilities.iter().any(|allowed| *allowed)
+        && (settings.wallet_allowed || settings.spark_allowed)
+        && (settings.wallet_allowed || !settings.capabilities[2])
+}
+
+fn pairing_card(settings: &Settings, vault: bool) -> Ui<'_> {
+    let mut body = Column::new()
+        .spacing(16)
+        .width(Length::Fill)
+        .push(heading(localized_copy("Pair a client")));
+    if !settings.enabled {
+        return card(body.push(access_off_note()));
+    }
+    let chain = cube_chain(settings);
+    let spark = spark_offered(settings);
+    let mut wallets = Vec::new();
+    if vault {
+        wallets.push(
+            page::row(localized_copy("This Cube's Vault"))
+                .scope_tag(chain_tag(chain))
+                .control(
+                    toggle(
+                        WALLET_ID,
+                        settings.wallet_allowed,
+                        view::Message::FocusAction,
+                    )
+                    .state_words(localized_copy("Selected"), localized_copy("Not selected"))
+                    .on_toggle(|on| message(Message::Wallet(on))),
+                )
+                .into(),
+        );
+    }
+    if spark {
+        wallets.push(spark_choice(settings));
+    }
+    body = body.push(name_field(settings)).push(
+        Column::new()
+            .width(Length::Fill)
+            .push(subheading(localized_copy("Wallet")))
+            .push(page::rows(wallets)),
+    );
+
+    let chosen = chosen_access(settings);
+    let read_choice = radio_list(
+        [segment(
+            READ_ID,
+            Access::Read,
+            localized_copy("Read wallet information"),
+        )],
+        chosen,
+        view::Message::FocusAction,
+    )
+    .on_select(choose);
+    let read = chosen == Some(Access::Read) || chosen.is_none();
+    let permissions = read_permissions(settings, read, vault, spark);
     #[allow(unused_mut)]
     let mut access = Column::new()
         .width(Length::Fill)
@@ -1466,10 +1588,11 @@ fn pairing_card(settings: &Settings) -> Ui<'_> {
         // The read parts sit under their own choice, inset like a disclosure.
         .push(page::disclosure_body(permissions));
     #[cfg(feature = "mcp-transactions")]
-    if settings
-        .pairing_location
-        .as_ref()
-        .is_some_and(pairings::Location::transaction_supported)
+    if vault
+        && settings
+            .pairing_location
+            .as_ref()
+            .is_some_and(pairings::Location::transaction_supported)
     {
         access = access.push(
             radio_list(
@@ -1499,9 +1622,10 @@ fn pairing_card(settings: &Settings) -> Ui<'_> {
 
     // Pairing is a no-op after a storage failure, so the action says so.
     let can_pair = !settings.pairing_poisoned
-        && settings.wallet_allowed
-        && (settings.capabilities.iter().any(|allowed| *allowed)
-            || settings.transaction_selection())
+        && (read_selection(settings)
+            || settings.wallet_allowed
+                && !settings.spark_allowed
+                && settings.transaction_selection())
         && !settings.client_name.trim().is_empty();
     body = body.push(pair_actions("Pair client until revoked", can_pair));
     body = legacy_and_failure(settings, body);
@@ -1596,6 +1720,7 @@ fn legacy_and_failure<'a>(
 /// wallet-preparation pairings instead of wallet reads.
 #[cfg(feature = "mcp-proposals")]
 pub(super) fn setup_view(settings: &Settings) -> Ui<'_> {
+    let spark = spark_offered(settings);
     let mut clients = Column::new()
         .width(Length::Fill)
         .push(page::rows(client_rows(settings, true, true)));
@@ -1606,12 +1731,16 @@ pub(super) fn setup_view(settings: &Settings) -> Ui<'_> {
                 .width(Length::Fill),
         );
     }
+    let mut cube = vec![enable_row(settings, true, true)];
+    if spark {
+        cube.extend(spark_row(settings));
+    }
     page_frame(
         settings,
         SETUP_INTRO,
-        vec![enable_row(settings, true, true)],
+        cube,
         clients.into(),
-        kinds_of_access(true),
+        kinds_of_access(true, false, spark),
     )
 }
 
@@ -1623,6 +1752,41 @@ fn setup_card(settings: &Settings) -> Ui<'_> {
         .push(heading(localized_copy("Pair a setup client")));
     if !settings.enabled {
         return card(body.push(access_off_note()));
+    }
+    let spark = spark_offered(settings);
+    let chosen = chosen_access(settings);
+    if spark {
+        body = body.push(name_field(settings)).push(
+            Column::new()
+                .width(Length::Fill)
+                .push(subheading(localized_copy("Wallet")))
+                .push(page::rows([spark_choice(settings)])),
+        );
+    } else {
+        body = body.push(name_field(settings));
+    }
+    let mut access = Column::new()
+        .width(Length::Fill)
+        .push(subheading(localized_copy("Access")))
+        .push(Space::new().height(Length::Fixed(8.0)));
+    if spark {
+        let read = chosen == Some(Access::Read) || chosen.is_none();
+        access = access
+            .push(
+                radio_list(
+                    [segment(
+                        READ_ID,
+                        Access::Read,
+                        localized_copy("Read wallet information"),
+                    )],
+                    chosen,
+                    view::Message::FocusAction,
+                )
+                .on_select(choose),
+            )
+            .push(page::disclosure_body(read_permissions(
+                settings, read, false, true,
+            )));
     }
     let choices = [
         segment(
@@ -1642,18 +1806,13 @@ fn setup_card(settings: &Settings) -> Ui<'_> {
             "Its AI provider may see the public keys. You verify each in COINCUBE Desktop.",
         )),
     ];
-    body = body.push(name_field(settings)).push(
-        Column::new()
-            .width(Length::Fill)
-            .push(subheading(localized_copy("Access")))
-            .push(Space::new().height(Length::Fixed(8.0)))
-            .push(
-                radio_list(choices, chosen_access(settings), view::Message::FocusAction)
-                    .on_select(choose),
-            ),
+    body = body.push(
+        access.push(radio_list(choices, chosen, view::Message::FocusAction).on_select(choose)),
     );
     let can_pair = !settings.pairing_poisoned
-        && (settings.proposals_allowed || settings.creation_allowed)
+        && (settings.proposals_allowed
+            || settings.creation_allowed
+            || spark && settings.spark_allowed && read_selection(settings))
         && !settings.client_name.trim().is_empty();
     body = body.push(pair_actions("Pair setup client until revoked", can_pair));
     body = legacy_and_failure(settings, body);
@@ -1724,6 +1883,49 @@ mod ai_access_tests {
             .any(|m| matches!(m, view::Message::LocalMcp(Message::Enable(true)))));
     }
 
+    /// Each client row names the wallets its pairing covers and its parts.
+    #[test]
+    fn client_scope_lines_name_their_wallets() {
+        let spark = pairings::SparkScope {
+            identity: "i".into(),
+            opaque: "s".into(),
+        };
+        let vault = pairings::VaultScope {
+            wallet: "w".into(),
+            descriptor: "d".into(),
+            opaque: "v".into(),
+        };
+        for (scope, line) in [
+            (
+                pairings::Scope::Read {
+                    wallet: "w".into(),
+                    descriptor: "d".into(),
+                    opaque: "o".into(),
+                    capabilities: [true, true, false],
+                },
+                "Read · Vault · Balances, Confirmed history",
+            ),
+            (
+                pairings::Scope::WalletRead {
+                    vault: None,
+                    spark: spark.clone(),
+                    capabilities: [false, true, false],
+                },
+                "Read · Spark wallet · History",
+            ),
+            (
+                pairings::Scope::WalletRead {
+                    vault: Some(vault),
+                    spark,
+                    capabilities: [true, true, true],
+                },
+                "Read · Vault and Spark wallet · Balances, History, Spending-policy summary",
+            ),
+        ] {
+            assert_eq!(scope_line(&scope), line);
+        }
+    }
+
     /// A Cube without a supported Vault says which wallets and chains AI
     /// access supports, offers nothing to turn on and nothing to pair.
     #[test]
@@ -1740,7 +1942,8 @@ mod ai_access_tests {
             "Unavailable for this Cube",
             "Bitcoin (mainnet, Testnet4 or Regtest)",
             "Bitcoin Blake2b (mainnet or Testnet4)",
-            "Spark, imported wallets",
+            "Spark wallet on Bitcoin mainnet or Regtest",
+            "Imported wallets and external daemons",
         ] {
             assert!(probe.contains(label), "{}", label);
         }

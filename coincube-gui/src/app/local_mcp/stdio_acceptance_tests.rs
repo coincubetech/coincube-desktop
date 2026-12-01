@@ -46,6 +46,7 @@ fn refresh(
         daemon,
         supported: !setup,
         proposal_supported: setup,
+        spark: None,
         last_poll_at_startup: None,
     });
 }
