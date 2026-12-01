@@ -112,6 +112,51 @@ pub(super) enum Scope {
         descriptor: String,
         opaque: String,
     },
+    /// Read access covering this Cube's Spark wallet, alone or with its Vault.
+    /// A Vault-only read stays `Read`, so registries that never selected
+    /// Spark keep their exact stored format.
+    WalletRead {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault: Option<VaultScope>,
+        spark: SparkScope,
+        capabilities: [bool; 3],
+    },
+}
+
+/// The Vault a `WalletRead` pairing covers, bound like `Read`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct VaultScope {
+    pub wallet: String,
+    pub descriptor: String,
+    pub opaque: String,
+}
+
+/// The Spark wallet a `WalletRead` pairing covers. `identity` is a hash
+/// of the Cube's master-signer fingerprint and chain, which also select the
+/// Spark wallet's seed and storage, so a replaced wallet never matches.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SparkScope {
+    pub identity: String,
+    pub opaque: String,
+}
+
+impl Scope {
+    /// Whether a stored scope is internally consistent. Every opaque id a
+    /// client can name must be non-empty and distinct within its scope.
+    fn valid(&self) -> bool {
+        match self {
+            Self::WalletRead { vault, spark, .. } => {
+                !spark.identity.is_empty()
+                    && !spark.opaque.is_empty()
+                    && vault
+                        .as_ref()
+                        .is_none_or(|v| !v.opaque.is_empty() && v.opaque != spark.opaque)
+            }
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -328,6 +373,7 @@ impl Store {
                 || client.name.is_empty()
                 || client.name.chars().count() > 64
                 || client.name.chars().any(char::is_control)
+                || !client.scope.valid()
             {
                 return Err(io::Error::other("invalid pairing client"));
             }
@@ -776,6 +822,130 @@ mod tests {
         assert!(Store::open(location, Zeroizing::new([7; 32]), false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
+    /// A registry written before Spark reads existed must load unchanged and
+    /// re-serialize byte for byte, so its stored scopes behave identically.
+    #[test]
+    fn pre_spark_registry_documents_decode_and_reencode_unchanged() {
+        let old = r#"{"version":1,"binding":{"root":"/tmp/cube","chain":"bitcoin","cube":"c"},"enabled":true,"clients":[{"id":"00000000000000000000000000000001","name":"read","credential":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","scope":{"kind":"Read","wallet":"w","descriptor":"d","opaque":"o","capabilities":[true,false,true]},"created_at":1},{"id":"00000000000000000000000000000002","name":"proposal","credential":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","scope":{"kind":"Proposal"},"created_at":2},{"id":"00000000000000000000000000000003","name":"creation","credential":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","scope":{"kind":"WalletCreation"},"created_at":3},{"id":"00000000000000000000000000000004","name":"transactions","credential":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","scope":{"kind":"TransactionPreparation","wallet":"w","descriptor":"d","opaque":"t"},"created_at":4}]}"#;
+        let document: Document = serde_json::from_str(old).unwrap();
+        assert!(matches!(
+            &document.clients[0].scope,
+            Scope::Read { wallet, descriptor, opaque, capabilities: [true, false, true] }
+                if wallet == "w" && descriptor == "d" && opaque == "o"
+        ));
+        assert!(document.clients[1].scope == Scope::Proposal);
+        assert!(document.clients[2].scope == Scope::WalletCreation);
+        assert!(matches!(
+            &document.clients[3].scope,
+            Scope::TransactionPreparation { opaque, .. } if opaque == "t"
+        ));
+        assert!(document.clients.iter().all(|client| client.scope.valid()));
+        assert_eq!(serde_json::to_string(&document).unwrap(), old);
+    }
+
+    /// A Spark pairing names its own stored kind; the Vault part is omitted
+    /// entirely when absent and unknown fields are refused.
+    #[test]
+    fn spark_read_scopes_roundtrip_and_reject_ambiguous_shapes() {
+        let spark_only = Scope::WalletRead {
+            vault: None,
+            spark: SparkScope {
+                identity: "i".into(),
+                opaque: "s".into(),
+            },
+            capabilities: [true, true, false],
+        };
+        let json = serde_json::to_string(&spark_only).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"WalletRead","spark":{"identity":"i","opaque":"s"},"capabilities":[true,true,false]}"#
+        );
+        assert!(serde_json::from_str::<Scope>(&json).unwrap() == spark_only);
+        let both = Scope::WalletRead {
+            vault: Some(VaultScope {
+                wallet: "w".into(),
+                descriptor: "d".into(),
+                opaque: "v".into(),
+            }),
+            spark: SparkScope {
+                identity: "i".into(),
+                opaque: "s".into(),
+            },
+            capabilities: [true, false, true],
+        };
+        let json = serde_json::to_string(&both).unwrap();
+        assert!(serde_json::from_str::<Scope>(&json).unwrap() == both);
+        assert!(both.valid() && spark_only.valid());
+        for invalid in [
+            r#"{"kind":"WalletRead","capabilities":[true,false,false]}"#,
+            r#"{"kind":"WalletRead","spark":{"identity":"i","opaque":"s","extra":1},"capabilities":[true,false,false]}"#,
+            r#"{"kind":"WalletRead","spark":{"identity":"i","opaque":"s"},"capabilities":[true,false,false],"wallet":"w"}"#,
+            r#"{"kind":"Read","wallet":"w","descriptor":"d","opaque":"o","capabilities":[true,false,false],"spark":{"identity":"i","opaque":"s"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Scope>(invalid).is_err(),
+                "{}",
+                invalid
+            );
+        }
+        for inconsistent in [
+            Scope::WalletRead {
+                vault: None,
+                spark: SparkScope {
+                    identity: String::new(),
+                    opaque: "s".into(),
+                },
+                capabilities: [true; 3],
+            },
+            Scope::WalletRead {
+                vault: Some(VaultScope {
+                    wallet: "w".into(),
+                    descriptor: "d".into(),
+                    opaque: "same".into(),
+                }),
+                spark: SparkScope {
+                    identity: "i".into(),
+                    opaque: "same".into(),
+                },
+                capabilities: [true; 3],
+            },
+        ] {
+            assert!(!inconsistent.valid());
+        }
+    }
+
+    /// The encrypted registry stores a Spark pairing beside the older kinds
+    /// and loads all of them again after a restart.
+    #[test]
+    fn encrypted_registry_keeps_spark_and_older_scopes_across_reopen() {
+        let root = std::env::temp_dir().join(format!("mcp-spark-scope-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let location = location(&root, "spark-scope");
+        let mut store = Store::open(location.clone(), Zeroizing::new([29; 32]), true).unwrap();
+        let read = Scope::Read {
+            wallet: "w".into(),
+            descriptor: "d".into(),
+            opaque: "o".into(),
+            capabilities: [true, false, false],
+        };
+        let spark = Scope::WalletRead {
+            vault: None,
+            spark: SparkScope {
+                identity: "i".into(),
+                opaque: "s".into(),
+            },
+            capabilities: [true, true, false],
+        };
+        store.add("read".into(), read.clone()).unwrap();
+        store.add("spark".into(), spark.clone()).unwrap();
+        drop(store);
+        let store = Store::open(location, Zeroizing::new([29; 32]), false).unwrap();
+        assert!(store.clients()[0].scope == read);
+        assert!(store.clients()[1].scope == spark);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// A spawn by any thread forks before it execs, and until then the child
     /// shares this process's lock descriptions. A duplicated descriptor shares
     /// them the same way, without opening a fork window for sibling tests.

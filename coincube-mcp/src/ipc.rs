@@ -40,10 +40,11 @@ struct Envelope {
     request: Request,
 }
 
-/// Memory-only bearer grant bound to one wallet, capability set and expiry.
+/// Memory-only bearer grant bound to its wallets, capability set and expiry.
 enum Scope {
+    /// One permission set shared by every listed wallet.
     Read {
-        wallet_id: String,
+        wallet_ids: Vec<String>,
         permissions: ReadPermissions,
     },
     Proposal,
@@ -71,7 +72,7 @@ impl Grant {
     pub fn new(wallet_id: String, capabilities: [bool; 3], duration: Duration) -> Self {
         Self::for_scope(
             Scope::Read {
-                wallet_id,
+                wallet_ids: vec![wallet_id],
                 permissions: ReadPermissions::from_legacy(capabilities),
             },
             duration,
@@ -114,6 +115,25 @@ impl Grant {
         grant.credential = credential;
         grant.expires = None;
         Ok(grant.with_session_guard(valid))
+    }
+    /// Restore an explicitly paired read client covering several wallets, such
+    /// as a Cube's Vault and its Spark wallet. Every wallet shares the same
+    /// read permissions; an empty or blank wallet list is rejected.
+    pub fn paired_wallets(
+        wallet_ids: Vec<String>,
+        capabilities: [bool; 3],
+        credential: String,
+        valid: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        if wallet_ids.is_empty() || wallet_ids.iter().any(String::is_empty) {
+            return Err(io::Error::other("invalid pairing wallet scope"));
+        }
+        let mut grant = Self::paired(String::new(), capabilities, credential, valid)?;
+        grant.scope = Scope::Read {
+            wallet_ids,
+            permissions: ReadPermissions::from_legacy(capabilities),
+        };
+        Ok(grant)
     }
     /// Restore a preparation-only pairing without preserving proposal approval.
     pub fn paired_proposals(
@@ -217,7 +237,7 @@ impl Grant {
             (Scope::Read { .. }, Request::List(_)) => {}
             (
                 Scope::Read {
-                    wallet_id,
+                    wallet_ids,
                     permissions,
                 },
                 _,
@@ -225,7 +245,7 @@ impl Grant {
                 let Some((wallet, cap)) = request.scope() else {
                     return Err(Error::AccessDenied);
                 };
-                if wallet != wallet_id || !permissions.permits(cap) {
+                if !wallet_ids.iter().any(|id| id == wallet) || !permissions.permits(cap) {
                     return Err(Error::AccessDenied);
                 }
             }

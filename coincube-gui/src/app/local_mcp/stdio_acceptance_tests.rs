@@ -47,6 +47,7 @@ fn refresh(
         daemon,
         supported: !setup,
         proposal_supported: setup,
+        spark: None,
         last_poll_at_startup: None,
     });
 }
@@ -100,7 +101,8 @@ async fn client(settings: &mut Settings, id: &str) -> stdio::Client {
     assert_eq!(discovered["result"]["tools"].as_array().unwrap().len(), 10);
     let caps = client.call("coincube_get_capabilities", json!({})).await;
     let caps = &caps["structuredContent"];
-    assert_eq!(caps["schema_version"], 2);
+    assert_eq!(caps["schema_version"], 3);
+    assert_eq!(caps["spark_read_support"]["read_only"], true);
     assert_eq!(caps["wallet_proposals"], true);
     assert_eq!(caps["transaction_preparation"], true);
     assert_eq!(caps["wallet_creation_via_mcp"], false);
