@@ -22,6 +22,7 @@ fn settings(root: &Path, chain: ChainId, create: bool) -> Settings {
     let location = pairings::Location::new(root, chain, CUBE).unwrap();
     Settings {
         enabled: true,
+        test_executable: Some(Settings::create_test_adapter(root)),
         pairing_store: Some(
             pairings::Store::open(location.clone(), zeroize::Zeroizing::new(KEY), create).unwrap(),
         ),

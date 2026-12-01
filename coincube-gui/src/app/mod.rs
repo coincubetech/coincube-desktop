@@ -6557,6 +6557,8 @@ impl App {
             }
             _ => {}
         }
+        #[cfg(any(target_os = "macos", windows))]
+        let opens_bundle = matches!(&message, local_mcp::Message::AddToClaudeDesktop(_));
         let supported = self.mcp_supported() || self.mcp_proposals_supported();
         let config = self.local_mcp.update(
             message,
@@ -6566,6 +6568,30 @@ impl App {
             &self.cube_settings.id,
         );
         self.refresh_mcp_pairings();
+        // The opener blocks until the system answers; its result message
+        // records the outcome and copies the credential on success.
+        #[cfg(any(target_os = "macos", windows))]
+        if let Some((id, bundle)) = self
+            .local_mcp
+            .pending_claude_desktop()
+            .filter(|_| opens_bundle)
+        {
+            let failed = local_mcp::Message::ClaudeDesktopOpened {
+                id: id.clone(),
+                bundle: bundle.clone(),
+                opened: false,
+            };
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        local_mcp::open_claude_desktop_bundle(id, bundle)
+                    })
+                    .await
+                    .unwrap_or(failed)
+                },
+                |opened| Message::View(view::Message::LocalMcp(opened)),
+            );
+        }
         let focus_after =
             focus_after.or_else(|| focus_later.and_then(|after| self.local_mcp.focus_after(after)));
         if let Some(id) =
