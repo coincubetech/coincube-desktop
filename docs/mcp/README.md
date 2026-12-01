@@ -192,7 +192,15 @@ per-pairing [MCPB](https://github.com/modelcontextprotocol/mcpb) extension,
 hands it to Claude Desktop's extension installer. Once the system has accepted
 the file, the credential is copied to the clipboard. In Claude's install dialog,
 paste it into the **COINCUBE pairing credential** field, install, then clear your
-clipboard.
+clipboard. While Claude Desktop is opening, **Add to Claude Desktop** is
+unavailable for that client. Another copy action on the AI access page, Add to
+Claude Desktop for another client, turning AI access off, locking the Cube or
+revoking a client cancels the credential copy; click **Add to Claude Desktop**
+again to copy it. Opening or closing a client's controls does not. If the system
+never answers, the button stays unavailable until one of those actions cancels
+the open. A copy made elsewhere in COINCUBE Desktop or in another app in that
+moment is not detected and can be replaced by the credential, so check the
+clipboard before pasting it anywhere else.
 
 - The bundle holds only `manifest.json` (MCPB manifest version 0.3) and an icon.
   Its name is the same `coincube-<8 characters>` entry name described below, and
@@ -222,8 +230,10 @@ clipboard.
   Desktop reports **Couldn't open Claude Desktop** (and copies nothing) only when
   it cannot write the file or start the Windows launcher.
 - Linux has no Claude Desktop build, so the action is not shown there.
-- If COINCUBE Desktop cannot locate its adapter, either action reports
-  **COINCUBE's MCP adapter isn't installed next to the app.** and copies nothing.
+- If the adapter file is not beside COINCUBE Desktop, **Add to Claude Desktop**,
+  **Copy Claude Code command** and **Copy configuration for other apps** (for a
+  paired client or a temporary session grant) report **COINCUBE's MCP adapter
+  isn't installed next to the app.** and copy nothing.
 
 **Claude Code.** **Copy Claude Code command** copies one line, which COINCUBE
 Desktop never displays because it contains the credential:

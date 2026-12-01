@@ -533,7 +533,18 @@ fn client_controls<'a>(
     guided.push(action(
         format!("tenshu.ai-access.client.{}.claude-desktop", client.id),
         "Add to Claude Desktop",
-        can_setup.then(|| message(Message::AddToClaudeDesktop(client.id.clone()))),
+        // A second click while this client's open is in flight would start a
+        // second install dialog, so the model refuses it too. A panic on the
+        // opener's thread still answers, as a failed open, through
+        // `unwrap_or(failed)` in `route_local_mcp`; an opener that never
+        // answers leaves this disabled until a pause, lock, revoke, copy action
+        // on this page, or Add for another client cancels the open.
+        (can_setup
+            && settings
+                .claude_desktop_pending
+                .as_ref()
+                .is_none_or(|(pending, _)| *pending != client.id))
+        .then(|| message(Message::AddToClaudeDesktop(client.id.clone()))),
         theme::design::button::ActionKind::Secondary,
     ));
     guided.push(action(
@@ -1650,7 +1661,6 @@ fn legacy_and_failure<'a>(
     if let Some(server) = &settings.server {
         let active = server.grant.active();
         let calls = server.grant.successful_calls.load(Ordering::Relaxed);
-        #[allow(unused_mut)]
         let mut legacy = Column::new()
             .spacing(8)
             .push(subheading(localized_copy("Temporary session grant")))
@@ -1689,6 +1699,16 @@ fn legacy_and_failure<'a>(
                 ]
                 .spacing(8),
             );
+        if active
+            && settings.setup.as_ref().is_some_and(|(id, status)| {
+                id == super::LEGACY_SESSION_KEY && *status == super::SetupStatus::AdapterMissing
+            })
+        {
+            legacy = legacy.push(page::status(
+                page::Status::Bad,
+                localized_copy("COINCUBE's MCP adapter isn't installed next to the app."),
+            ));
+        }
         #[cfg(feature = "mcp-proposals")]
         if active {
             legacy = match settings
