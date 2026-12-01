@@ -508,7 +508,7 @@ impl Settings {
                 descriptor,
                 opaque,
                 capabilities,
-            } if supported => match (wallet, daemon) {
+            } if supported && chain_supported(chain) => match (wallet, daemon) {
                 (Some(wallet), Some(daemon))
                     if wallet.id().to_string() == *expected_wallet
                         && pairings::descriptor_identity(wallet) == *descriptor
@@ -3575,6 +3575,78 @@ mod feature_flag_tests {
             std::fs::remove_dir_all(root).unwrap();
         }
     }
+
+    #[test]
+    /// Each Vault scope checks the chain itself: a caller that reports the
+    /// Vault as supported on Signet or Testnet3 still gets no endpoint.
+    fn vault_scopes_check_the_chain_even_when_reported_supported() {
+        let _session_guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let cube = "vault-chain-fixture";
+        for chain in crate::chain::ChainId::ALL {
+            let (root, wallet, daemon) = tests::fixture_on_chain(chain);
+            std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+            let location = pairings::Location::new(&root, chain, cube).unwrap();
+            let mut store =
+                pairings::Store::open(location.clone(), zeroize::Zeroizing::new([63; 32]), true)
+                    .unwrap();
+            store.set_enabled(true).unwrap();
+            #[allow(unused_mut)]
+            let mut scopes = vec![pairings::Scope::Read {
+                wallet: wallet.id().to_string(),
+                descriptor: pairings::descriptor_identity(&wallet),
+                opaque: "stored".into(),
+                capabilities: [true, false, false],
+            }];
+            #[cfg(feature = "mcp-transactions")]
+            scopes.push(pairings::Scope::TransactionPreparation {
+                wallet: wallet.id().to_string(),
+                descriptor: pairings::descriptor_identity(&wallet),
+                opaque: "stored transactions".into(),
+            });
+            let ids: Vec<_> = scopes
+                .into_iter()
+                .enumerate()
+                .map(|(n, scope)| store.add(format!("stored client {n}"), scope).unwrap())
+                .collect();
+            let mut settings = Settings {
+                enabled: true,
+                pairing_store: Some(store),
+                pairing_location: Some(location.clone()),
+                ..Settings::default()
+            };
+            crate::app::session::open_without_pin(cube);
+            settings.ensure_pairings(PairingContext {
+                root: &root,
+                chain,
+                cube_id: cube,
+                wallet: Some(wallet.clone()),
+                daemon: Some(daemon.clone()),
+                supported: true,
+                proposal_supported: false,
+                last_poll_at_startup: None,
+            });
+            let documented = chain_supported(chain);
+            for id in &ids {
+                let served = settings
+                    .paired
+                    .iter()
+                    .any(|runtime| runtime.id == *id && runtime.server.grant.active());
+                assert_eq!(served, documented, "{chain:?}: stored client {id} served");
+                assert_eq!(
+                    location.locator(id).exists(),
+                    documented,
+                    "{chain:?}: endpoint for {id} published"
+                );
+            }
+            drop(settings);
+            drop(daemon);
+            crate::app::session::close();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     /// The signed-in account's `aiAccessEnabled` turns AI access on without
     /// the build override; withdrawing it mid-session stops running clients
