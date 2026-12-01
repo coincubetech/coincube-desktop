@@ -468,6 +468,16 @@ impl Settings {
             self.paired.retain(|runtime| !runtime.reads_spark);
             self.spark = spark;
         }
+        // The form hides a wallet it no longer offers, so a selection of
+        // that wallet could neither be seen, cleared nor paired.
+        if !self.spark_available() {
+            self.spark_allowed = false;
+        }
+        if !supported {
+            self.wallet_allowed = false;
+            // The spending-policy summary is offered only beside the Vault.
+            self.capabilities[2] = false;
+        }
         let Some(generation) = self.restore_pairing_context(root, chain, cube_id) else {
             return;
         };
@@ -869,6 +879,22 @@ impl Settings {
         });
         self.finish_pairing(result);
     }
+    /// Whether the form's read selection can be stored exactly as shown,
+    /// given whether this Cube's Vault can be paired. The Pair action is
+    /// offered by the same rule [`Self::read_scope`] stores with, so it is
+    /// never enabled for a selection that would pair nothing.
+    pub(super) fn read_selection_pairable(&self, vault: bool) -> bool {
+        let [balances, history, policy] = self.capabilities;
+        (balances || history || policy)
+            && (self.wallet_allowed || self.spark_allowed)
+            && (!self.wallet_allowed || vault)
+            // The spending-policy summary describes a Vault only, and a
+            // Spark wallet with neither balances nor history would be
+            // listed unread.
+            && (self.wallet_allowed || !policy)
+            && (!self.spark_allowed || self.spark_available() && (balances || history))
+    }
+
     /// The read scope the form selects: `None` when no read part is chosen,
     /// `Some(None)` when the chosen wallets cannot be paired as shown.
     /// Choosing only the Vault keeps the original `Read` scope.
@@ -884,22 +910,26 @@ impl Settings {
         let location = self.pairing_location.as_ref();
         let vault = match (wallet, daemon) {
             (Some(wallet), Some(daemon))
-                if self.wallet_allowed
-                    && supported
+                if supported
                     && wallet.main_descriptor.as_vault().is_some()
                     && daemon.backend().is_embedded()
                     && location.is_some_and(|v| v.chain_matches(wallet.chain)) =>
             {
-                Some(pairings::VaultScope {
-                    wallet: wallet.id().to_string(),
-                    descriptor: pairings::descriptor_identity(wallet),
-                    opaque: uuid::Uuid::new_v4().to_string(),
-                })
+                Some(wallet)
             }
-            // A chosen Vault that cannot be paired is never silently dropped.
-            _ if self.wallet_allowed => return Some(None),
             _ => None,
         };
+        // A chosen wallet that cannot be paired is never silently dropped.
+        if !self.read_selection_pairable(vault.is_some()) {
+            return Some(None);
+        }
+        let vault = vault
+            .filter(|_| self.wallet_allowed)
+            .map(|wallet| pairings::VaultScope {
+                wallet: wallet.id().to_string(),
+                descriptor: pairings::descriptor_identity(wallet),
+                opaque: uuid::Uuid::new_v4().to_string(),
+            });
         if !self.spark_allowed {
             return Some(vault.map(|vault| pairings::Scope::Read {
                 wallet: vault.wallet,
@@ -908,19 +938,9 @@ impl Settings {
                 capabilities: self.capabilities,
             }));
         }
-        let Some(spark) = self.spark.as_ref().filter(|spark| {
-            spark::chain_supported(spark.chain)
-                && location.is_some_and(|v| v.chain_matches(spark.chain))
-        }) else {
+        let Some(spark) = self.spark.as_ref() else {
             return Some(None);
         };
-        // The spending-policy summary describes a Vault only, and a Spark
-        // wallet with neither balances nor history would be listed unread.
-        if self.capabilities[2] && vault.is_none()
-            || !(self.capabilities[0] || self.capabilities[1])
-        {
-            return Some(None);
-        }
         Some(Some(pairings::Scope::WalletRead {
             vault,
             spark: pairings::SparkScope {
@@ -2794,6 +2814,107 @@ mod tests {
             std::fs::remove_dir_all(&root).unwrap();
         });
     }
+    /// A wallet that stops being offered drops out of the pairing form's
+    /// selection, so the wallets still shown pair exactly as shown instead
+    /// of the stale choice blocking every pairing.
+    #[test]
+    fn a_wallet_that_goes_away_leaves_the_shown_selection_pairable() {
+        use super::spark::fake::{info, FakeSpark};
+        let _guard = super::super::session::test_guard();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (root, wallet, daemon) = fixture();
+            let chain = wallet.chain;
+            let cube = "mcp-stale-selection";
+            std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+            let location = pairings::Location::new(&root, chain, cube).unwrap();
+            let spark =
+                SparkTarget::from_source(FakeSpark::new(info(), vec![]), chain, "spark-identity")
+                    .unwrap();
+            let mut settings = Settings {
+                enabled: true,
+                pairing_location: Some(location.clone()),
+                pairing_store: Some(
+                    pairings::Store::open(location, zeroize::Zeroizing::new([41; 32]), true)
+                        .unwrap(),
+                ),
+                ..Settings::default()
+            };
+            let refresh = |settings: &mut Settings, vault: bool, spark: Option<SparkTarget>| {
+                settings.ensure_pairings(PairingContext {
+                    root: &root,
+                    chain,
+                    cube_id: cube,
+                    wallet: vault.then(|| wallet.clone()),
+                    daemon: vault.then(|| daemon.clone()),
+                    supported: vault,
+                    proposal_supported: false,
+                    spark,
+                    last_poll_at_startup: None,
+                })
+            };
+            let send = |settings: &mut Settings, vault: bool, messages: Vec<Message>| {
+                for message in messages {
+                    settings.update(
+                        message,
+                        vault.then(|| wallet.clone()),
+                        vault.then(|| daemon.clone()),
+                        vault,
+                        cube,
+                    );
+                }
+            };
+            let choose = |name: &str| {
+                vec![
+                    Message::ClientName(name.into()),
+                    Message::Wallet(true),
+                    Message::Spark(true),
+                    Message::Capability(0, true),
+                    Message::Capability(2, true),
+                ]
+            };
+            super::super::session::open_without_pin(cube);
+
+            // Spark is unloaded while both wallets are chosen: the Vault
+            // alone, still shown, pairs.
+            refresh(&mut settings, true, Some(spark.clone()));
+            send(&mut settings, true, choose("Vault reader"));
+            refresh(&mut settings, true, None);
+            assert!(!settings.spark_allowed && settings.wallet_allowed);
+            assert!(settings.read_selection_pairable(true));
+            send(&mut settings, true, vec![Message::Pair]);
+
+            // The Vault becomes unavailable while both are chosen: Spark
+            // alone pairs, without the Vault-only policy summary.
+            refresh(&mut settings, true, Some(spark.clone()));
+            send(&mut settings, true, choose("Spark reader"));
+            refresh(&mut settings, false, Some(spark.clone()));
+            assert!(!settings.wallet_allowed && settings.spark_allowed);
+            assert_eq!(settings.capabilities, [true, false, false]);
+            assert!(settings.read_selection_pairable(false));
+            send(&mut settings, false, vec![Message::Pair]);
+
+            let clients = settings.pairing_store.as_ref().unwrap().clients().to_vec();
+            assert_eq!(clients.len(), 2);
+            assert!(matches!(
+                &clients[0].scope,
+                pairings::Scope::Read { wallet: id, capabilities: [true, false, true], .. }
+                    if *id == wallet.id().to_string()
+            ));
+            assert!(matches!(
+                &clients[1].scope,
+                pairings::Scope::WalletRead {
+                    vault: None,
+                    capabilities: [true, false, false],
+                    ..
+                }
+            ));
+            drop(settings);
+            super::super::session::close();
+            drop(daemon);
+            std::fs::remove_dir_all(&root).unwrap();
+        });
+    }
+
     /// Create a disposable real SQLite wallet and matching GUI wallet wrapper.
     pub(super) fn fixture() -> (
         std::path::PathBuf,
