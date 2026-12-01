@@ -3653,7 +3653,12 @@ mod tests {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             super::super::session::open_without_pin("mcp-fixture");
             let (root, wallet, daemon) = fixture();
-            let mut settings = Settings::default();
+            // CopyConfig requires the packaged layout; the adapter launched
+            // below is still the one built for this run.
+            let mut settings = Settings {
+                test_executable: Some(Settings::create_test_adapter(&root)),
+                ..Settings::default()
+            };
             for message in [
                 Message::Enable(true), Message::ClientName("stdio fixture".into()),
                 Message::Wallet(true), Message::Capability(0, true),
