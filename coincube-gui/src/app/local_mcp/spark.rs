@@ -139,14 +139,14 @@ impl SparkTarget {
             && self.identity == other.identity
     }
 
-    /// A reader for one client, under its opaque wallet id and with its own
-    /// activity-id key.
-    pub(super) fn reader(&self, wallet_id: String) -> SparkReader {
+    /// A reader for one client, under its opaque wallet id and with that
+    /// client's activity-id key.
+    pub(super) fn reader(&self, wallet_id: String, activity_key: [u8; 32]) -> SparkReader {
         SparkReader {
             source: self.source.clone(),
             chain: self.chain,
             wallet_id,
-            activity_key: super::new_activity_key(),
+            activity_key,
             read_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
@@ -549,7 +549,7 @@ mod tests {
     fn reader(source: Arc<FakeSpark>, id: &str) -> SparkReader {
         SparkTarget::from_source(source, ChainId::Bitcoin, "identity")
             .unwrap()
-            .reader(id.into())
+            .reader(id.into(), super::super::new_activity_key())
     }
 
     fn summary_input(id: &str) -> wire::Request {
@@ -741,8 +741,8 @@ mod tests {
         );
     }
 
-    /// The same payment has a different id for each client and for each new
-    /// reader (a new unlock), and the same id across reads of one session.
+    /// The same payment has a different id under each client's key (a new
+    /// unlock mints new keys), and the same id across reads of one session.
     #[tokio::test]
     async fn activity_ids_differ_across_clients_and_stay_stable_within_a_session() {
         let source = FakeSpark::new(info(), vec![payment("a", "Receive", "Completed", 1)]);
@@ -803,8 +803,8 @@ mod tests {
             payments: None,
             requested_limits: Default::default(),
         });
-        let reader =
-            super::fake::target_on_any_chain(failing, ChainId::Regtest, "i").reader("s".into());
+        let reader = super::fake::target_on_any_chain(failing, ChainId::Regtest, "i")
+            .reader("s".into(), [0; 32]);
         for request in [summary_input("s"), history_input("s", 1)] {
             assert_eq!(
                 reader.read(request).await.unwrap_err(),
@@ -828,7 +828,7 @@ mod tests {
         }
         let reader = SparkTarget::from_source(Arc::new(SyncFails), ChainId::Bitcoin, "identity")
             .unwrap()
-            .reader("s".into());
+            .reader("s".into(), [0; 32]);
         let wire::Response::Summary(summary) = reader.read(summary_input("s")).await.unwrap()
         else {
             panic!("summary")
@@ -859,7 +859,7 @@ mod tests {
         let fingerprint = coincube_core::miniscript::bitcoin::bip32::Fingerprint::from([1; 4]);
         let reader = SparkTarget::live(&backend, ChainId::Regtest, fingerprint)
             .unwrap()
-            .reader("s".into());
+            .reader("s".into(), [0; 32]);
         let started = tokio::time::Instant::now();
         for request in [summary_input("s"), history_input("s", 1)] {
             assert_eq!(
@@ -909,7 +909,7 @@ mod tests {
             let server = wire::ipc::Server::start(
                 Arc::new(WalletsReader {
                     vault: None,
-                    spark: target.reader("spark-id".into()),
+                    spark: target.reader("spark-id".into(), [0; 32]),
                 }),
                 grant,
             )

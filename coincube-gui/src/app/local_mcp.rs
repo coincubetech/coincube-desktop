@@ -222,8 +222,41 @@ pub struct Settings {
     /// feedback (lock, pause, revoke) drops it.
     #[cfg(any(target_os = "macos", windows))]
     claude_desktop_pending: Option<(String, std::path::PathBuf)>,
+    /// Each paired client's activity-id key for the current unlock.
+    activity_keys: ActivityKeys,
     #[cfg(test)]
     test_executable: Option<std::path::PathBuf>,
+}
+
+/// Activity-id keys outlive the endpoints built with them, so pausing and
+/// resuming AI access or reloading a wallet keeps every id a client has
+/// seen. Only a new unlock or revoking the client discards its key.
+#[derive(Default)]
+struct ActivityKeys {
+    generation: Option<u64>,
+    keys: std::collections::HashMap<String, [u8; 32]>,
+}
+
+impl ActivityKeys {
+    fn for_client(&mut self, generation: u64, client: &str) -> [u8; 32] {
+        if self.generation != Some(generation) {
+            self.keys.clear();
+            self.generation = Some(generation);
+        }
+        *self
+            .keys
+            .entry(client.to_owned())
+            .or_insert_with(new_activity_key)
+    }
+
+    fn retain(&mut self, clients: &[pairings::Client]) {
+        self.keys
+            .retain(|id, _| clients.iter().any(|client| client.id == *id));
+    }
+
+    fn forget(&mut self, client: &str) {
+        self.keys.remove(client);
+    }
 }
 
 /// How a client's last Claude setup action ended, shown beside that client.
@@ -501,6 +534,7 @@ impl Settings {
         };
         self.paired
             .retain(|runtime| store.clients().iter().any(|client| client.id == runtime.id));
+        self.activity_keys.retain(store.clients());
         for client in store.clients() {
             // Keep an existing (including consumed) proposal session intact.
             if self.paired.iter().any(|runtime| runtime.id == client.id) {
@@ -521,6 +555,7 @@ impl Settings {
             let built = Self::build_paired_endpoint(
                 &endpoint_context,
                 client,
+                self.activity_keys.for_client(generation, &client.id),
                 guard,
                 #[cfg(feature = "mcp-proposals")]
                 &proposals,
@@ -561,7 +596,11 @@ impl Settings {
         chain: crate::chain::ChainId,
         cube_id: &str,
     ) -> Option<u64> {
-        if super::session::generation_for(cube_id).is_none() || self.pairing_poisoned {
+        if super::session::generation_for(cube_id).is_none() {
+            self.activity_keys = ActivityKeys::default();
+            return None;
+        }
+        if self.pairing_poisoned {
             return None;
         }
         let generation = super::session::generation_for(cube_id)?;
@@ -603,6 +642,7 @@ impl Settings {
     fn build_paired_endpoint(
         context: &PairingEndpointContext<'_>,
         client: &pairings::Client,
+        activity_key: [u8; 32],
         guard: impl Fn() -> bool + Send + Sync + 'static,
         #[cfg(feature = "mcp-proposals")] proposals: &Option<Arc<wire::proposal::Store>>,
         #[cfg(feature = "mcp-transactions")] transactions: &mut Option<Arc<transactions::Service>>,
@@ -620,7 +660,8 @@ impl Settings {
                 opaque,
                 capabilities,
             } => {
-                let reader = Self::vault_reader(context, expected_wallet, descriptor, opaque)?;
+                let reader =
+                    Self::vault_reader(context, expected_wallet, descriptor, opaque, activity_key)?;
                 wire::ipc::Grant::paired(
                     opaque.clone(),
                     *capabilities,
@@ -648,6 +689,7 @@ impl Settings {
                             &scope.wallet,
                             &scope.descriptor,
                             &scope.opaque,
+                            activity_key,
                         )?) as Arc<dyn wire::Reader>,
                     )),
                     None => None,
@@ -667,7 +709,7 @@ impl Settings {
                 .map(|grant| {
                     let reader: Arc<dyn wire::Reader> = Arc::new(spark::WalletsReader {
                         vault,
-                        spark: target.reader(spark_scope.opaque.clone()),
+                        spark: target.reader(spark_scope.opaque.clone(), activity_key),
                     });
                     (reader, grant)
                 })
@@ -761,6 +803,7 @@ impl Settings {
         expected_wallet: &str,
         descriptor: &str,
         opaque: &str,
+        activity_key: [u8; 32],
     ) -> Option<VaultReader> {
         let PairingEndpointContext {
             chain,
@@ -785,7 +828,7 @@ impl Settings {
             chain,
             daemon: daemon.clone(),
             wallet_id: opaque.to_owned(),
-            activity_key: new_activity_key(),
+            activity_key,
             last_poll_at_startup,
         })
     }
@@ -1180,6 +1223,7 @@ impl Settings {
         self.revoke_confirmation = None;
         self.reset_setup();
         self.paired.retain(|runtime| runtime.id != id);
+        self.activity_keys.forget(&id);
         if let Some(store) = &mut self.pairing_store {
             if store.remove(&id).is_err() {
                 self.persistence_failed();
@@ -2744,6 +2788,15 @@ mod tests {
             assert!(call(&spark_path, &spark_token, summary(&spark_id))
                 .await
                 .is_ok());
+            assert_eq!(
+                first_activity(
+                    call(&spark_path, &spark_token, history(&spark_id))
+                        .await
+                        .unwrap()
+                ),
+                before_lock,
+                "a reloaded wallet keeps the client's activity ids"
+            );
             assert!(call(&both_path, &both_token, summary(&vault_id))
                 .await
                 .is_ok());
@@ -2763,6 +2816,15 @@ mod tests {
             assert!(call(&spark_path, &spark_token, summary(&spark_id))
                 .await
                 .is_ok());
+            assert_eq!(
+                first_activity(
+                    call(&spark_path, &spark_token, history(&spark_id))
+                        .await
+                        .unwrap()
+                ),
+                before_lock,
+                "resuming keeps the client's activity ids"
+            );
 
             // Locking the Cube denies every read at once; the pairing
             // survives a restart with new activity ids.
@@ -2814,6 +2876,21 @@ mod tests {
             std::fs::remove_dir_all(&root).unwrap();
         });
     }
+    /// A client keeps one activity-id key for the whole unlock, whichever
+    /// endpoint serves it; another client, a new unlock or revoking the
+    /// client gets a fresh one.
+    #[test]
+    fn activity_keys_last_for_one_client_and_one_unlock() {
+        let mut keys = ActivityKeys::default();
+        let first = keys.for_client(1, "a");
+        assert_eq!(keys.for_client(1, "a"), first);
+        assert_ne!(keys.for_client(1, "b"), first);
+        keys.forget("a");
+        let repaired = keys.for_client(1, "a");
+        assert_ne!(repaired, first);
+        assert_ne!(keys.for_client(2, "a"), repaired);
+    }
+
     /// A wallet that stops being offered drops out of the pairing form's
     /// selection, so the wallets still shown pair exactly as shown instead
     /// of the stale choice blocking every pairing.

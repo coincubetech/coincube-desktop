@@ -490,7 +490,8 @@ the Spending-policy summary is Vault-only.
   Lightning addresses, Spark addresses, on-chain txids, token identifiers, memos,
   descriptions, payment methods, the Spark identity public key and unclaimed or
   recoverable deposits are never exported. Activity ids differ for each client
-  and change at each unlock; they are stable within one unlocked session.
+  and change at each unlock; they are stable within one unlocked session,
+  including when AI access is paused and resumed or the wallet is reloaded.
 - **Bounds.** Each call reads the Spark wallet when it is made (there are no
   subscriptions or background reads) and answers within the ten-second IPC
   deadline, with at most 50 rows.
