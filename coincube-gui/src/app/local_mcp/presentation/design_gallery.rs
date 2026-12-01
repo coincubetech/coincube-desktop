@@ -419,6 +419,31 @@ fn ai_access_state_gallery() {
     let page = render("06e-adapter-missing", || view_for_cube(missing, true));
     assert!(page.contains("COINCUBE's MCP adapter isn't installed next to the app."));
 
+    // 6h. The temporary grant's copy reports a missing adapter on its own card.
+    let mut temporary = fx.settings("gallery-06h");
+    fx.send(
+        "gallery-06h",
+        &mut temporary,
+        [
+            Message::Enable(true),
+            Message::Wallet(true),
+            Message::ClientName("Temporary client (synthetic)".into()),
+            Message::Capability(0, true),
+            Message::Approve,
+        ],
+    );
+    temporary.test_executable = Some(fx.root.join("missing-install").join("coincube"));
+    assert!(temporary
+        .update(Message::CopyConfig, None, None, true, "gallery-06h")
+        .is_none());
+    temporary.pairing_open = true;
+    let temporary = leak(temporary);
+    let page = render("06h-temporary-adapter-missing", || {
+        view_for_cube(temporary, true)
+    });
+    assert!(page.contains("Temporary session grant"));
+    assert!(page.contains("COINCUBE's MCP adapter isn't installed next to the app."));
+
     // 6f. Setup feedback does not outlive the client's availability.
     let mut stale = fx.paired("gallery-06f");
     fx.restore("gallery-06f", &mut stale);

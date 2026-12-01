@@ -6562,8 +6562,15 @@ impl App {
             }
             _ => {}
         }
+        // Only a bundle this click wrote starts an opener. A refused Add
+        // leaves any other open in flight, and that open has its own opener.
         #[cfg(any(target_os = "macos", windows))]
-        let opens_bundle = matches!(&message, local_mcp::Message::AddToClaudeDesktop(_));
+        let clicked = match &message {
+            local_mcp::Message::AddToClaudeDesktop(id) => {
+                Some((id.clone(), self.local_mcp.pending_claude_desktop()))
+            }
+            _ => None,
+        };
         let supported = self.mcp_supported() || self.mcp_proposals_supported();
         let config = self.local_mcp.update(
             message,
@@ -6576,11 +6583,11 @@ impl App {
         // The opener blocks until the system answers; its result message
         // records the outcome and copies the credential on success.
         #[cfg(any(target_os = "macos", windows))]
-        if let Some((id, bundle)) = self
-            .local_mcp
-            .pending_claude_desktop()
-            .filter(|_| opens_bundle)
-        {
+        if let Some((id, bundle)) = clicked.and_then(|(clicked, before)| {
+            self.local_mcp
+                .pending_claude_desktop()
+                .filter(|pending| pending.0 == clicked && before.as_ref() != Some(pending))
+        }) {
             let failed = local_mcp::Message::ClaudeDesktopOpened {
                 id: id.clone(),
                 bundle: bundle.clone(),

@@ -929,10 +929,11 @@ impl Settings {
             Message::CopyConfig => {
                 #[cfg(any(unix, windows))]
                 if let Some(server) = self.server.as_ref().filter(|s| s.grant.active()) {
-                    let executable = std::env::current_exe()
-                        .ok()?
-                        .parent()?
-                        .join(format!("coincube-mcp{}", std::env::consts::EXE_SUFFIX));
+                    let Some(executable) = self.installed_adapter() else {
+                        self.reset_setup();
+                        self.setup = Some((LEGACY_SESSION_KEY.into(), SetupStatus::AdapterMissing));
+                        return None;
+                    };
                     let config = client_config(
                         LEGACY_SESSION_KEY,
                         serde_json::json!({
@@ -1088,9 +1089,18 @@ impl Settings {
     /// leave it pending for [`open_claude_desktop_bundle`], which the app
     /// runs off the UI thread. Claude Desktop registers `.mcpb`, so opening
     /// the bundle hands it to Claude's installer. A failed write shows an
-    /// error and copies nothing.
+    /// error and copies nothing. While this client's open is in flight a
+    /// repeated Add changes nothing: a second bundle would start a second
+    /// install dialog, and the first open still answers.
     #[cfg(any(target_os = "macos", windows))]
     fn prepare_claude_desktop(&mut self, id: String, cube_id: &str) {
+        if self
+            .claude_desktop_pending
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == id)
+        {
+            return;
+        }
         let adapter = self.installed_adapter();
         if self.paired_client(&id, cube_id).is_none() {
             return;
@@ -3889,6 +3899,24 @@ mod feature_flag_tests {
             app.local_mcp.setup.is_none(),
             "no outcome before the answer"
         );
+        // An Add the model refuses must not start an opener for the open
+        // already in flight: a repeat for this client, or one for a client
+        // that cannot be set up.
+        for clicked in [id.clone(), "unknown-client".to_owned()] {
+            let refused = app.update(AppMessage::View(view::Message::LocalMcp(
+                Message::AddToClaudeDesktop(clicked.clone()),
+            )));
+            assert!(
+                iced_runtime::task::into_stream(refused).is_none(),
+                "Add for {} starts no opener",
+                clicked
+            );
+            assert_eq!(
+                app.local_mcp.pending_claude_desktop(),
+                Some((id.clone(), pending_bundle.clone())),
+                "Add for {clicked} leaves the open in flight"
+            );
+        }
         let stream = iced_runtime::task::into_stream(task).expect("the opener runs as a task");
         let mut actions = runtime.block_on(stream.collect::<Vec<_>>());
         assert_eq!(actions.len(), 1, "the task yields only the opener's answer");
@@ -4345,6 +4373,25 @@ mod feature_flag_tests {
                     .pending_claude_desktop()
                     .expect("a written bundle waits for the opener");
                 assert_eq!(pending_id, id);
+                settings.copied = Some(id.clone());
+                settings.update(
+                    Message::AddToClaudeDesktop(id.clone()),
+                    None,
+                    None,
+                    true,
+                    cube,
+                );
+                assert_eq!(
+                    settings.pending_claude_desktop(),
+                    Some((pending_id.clone(), bundle.clone())),
+                    "a repeated Add keeps the open in flight and writes no second bundle"
+                );
+                assert_eq!(
+                    settings.copied.as_deref(),
+                    Some(id.as_str()),
+                    "a repeated Add resets nothing"
+                );
+                settings.copied = None;
                 let stale = Message::ClaudeDesktopOpened {
                     id: id.clone(),
                     bundle: bundle.with_file_name("other.mcpb"),
@@ -4452,16 +4499,25 @@ mod feature_flag_tests {
                 let answer =
                     |settings: &mut Settings,
                      (pending_id, bundle): (String, std::path::PathBuf)| {
-                        settings.update(
+                        let dir = bundle.parent().map(std::path::Path::to_path_buf);
+                        let copied = settings.update(
                             open_claude_desktop_bundle(pending_id, bundle),
                             None,
                             None,
                             true,
                             cube,
-                        )
+                        );
+                        if let Some(dir) = dir {
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                        copied
                     };
                 let open = pending(&mut settings);
                 settings.update(Message::Enable(false), None, None, true, cube);
+                assert!(
+                    settings.pending_claude_desktop().is_none(),
+                    "a pause cancels the open"
+                );
                 assert!(
                     answer(&mut settings, open).is_none(),
                     "an answer after a pause copies nothing"
@@ -4470,8 +4526,13 @@ mod feature_flag_tests {
                 settings.update(Message::Enable(true), None, None, true, cube);
                 refresh(&mut settings);
 
+                // A real lock drops the App and this Settings with it
+                // (gui/tab.rs), so nothing clears the pending open here. This
+                // covers the session-generation guard alone: an answer that
+                // still reaches a Settings whose session closed copies nothing.
                 let open = pending(&mut settings);
                 super::super::session::close();
+                assert_eq!(settings.pending_claude_desktop().as_ref(), Some(&open));
                 assert!(
                     answer(&mut settings, open).is_none(),
                     "an answer after a lock copies nothing"
@@ -4494,6 +4555,28 @@ mod feature_flag_tests {
                         cube,
                     );
                 }
+                // Without the adapter, the temporary configuration copy
+                // reports it on the temporary card, copies nothing and still
+                // cancels the open.
+                let open = pending(&mut settings);
+                let installed = settings
+                    .test_executable
+                    .replace(root.join("missing-install").join("coincube"));
+                assert!(settings
+                    .update(Message::CopyConfig, None, None, true, cube)
+                    .is_none());
+                assert_eq!(
+                    settings.setup,
+                    Some((LEGACY_SESSION_KEY.into(), SetupStatus::AdapterMissing))
+                );
+                assert!(settings.pending_claude_desktop().is_none());
+                assert!(answer(&mut settings, open).is_none());
+                assert_eq!(
+                    settings.setup,
+                    Some((LEGACY_SESSION_KEY.into(), SetupStatus::AdapterMissing))
+                );
+                settings.test_executable = installed;
+
                 let open = pending(&mut settings);
                 assert!(settings
                     .update(Message::CopyConfig, None, None, true, cube)
