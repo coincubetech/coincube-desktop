@@ -17732,6 +17732,7 @@ mod chain_identity_open_tests {
                     }),
                     generation,
                     0,
+                    crate::services::duress::active_enrollment_revision(),
                 ),
             ))));
             let refreshes: Vec<_> = messages

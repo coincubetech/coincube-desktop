@@ -397,8 +397,12 @@ impl App {
                 log::info!("[CONNECT GRPC] Duress disabled remotely");
                 let datadir = self.datadir.clone();
                 let gen = self.panels.connect.account.session_generation();
+                // Taken as the event arrives: an enrollment that changes
+                // after this, while the reconcile waits for the operation
+                // lock, is newer than the disable it reports.
+                let seen = crate::services::duress::enrollment_revision(datadir.path());
                 Task::perform(
-                    async move { reconcile_duress_disarm(datadir, account_id).await },
+                    async move { reconcile_duress_disarm(datadir, account_id, seen).await },
                     move |res| {
                         Message::View(view::Message::ConnectAccount(
                             view::ConnectAccountMessage::Duress(
@@ -1509,6 +1513,7 @@ mod remote_duress_tests {
             iced::futures::executor::block_on(crate::app::reconcile_duress_disarm(
                 root.dir(),
                 account.to_string(),
+                crate::services::duress::enrollment_revision(&root.0),
             ))
             .unwrap()
         };

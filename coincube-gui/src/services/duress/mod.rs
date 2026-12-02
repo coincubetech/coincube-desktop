@@ -396,6 +396,58 @@ pub(crate) fn lock_state_file() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// How many times each data directory's duress enrollment has changed in
+/// this process.
+///
+/// In memory and process-wide: every tab runs in this one process, and the
+/// decision it protects is one this process makes between its own server
+/// read and its own reconcile. Keyed by data directory so separate ones, as
+/// in tests, do not make each other's decisions look stale.
+static ENROLLMENT_REVISIONS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Where a data directory's duress enrollment stood at some moment. A
+/// decision drawn from a server answer read after that moment compares it
+/// with the current one, under [`lock_operation`], to tell whether this
+/// device's enrollment changed since, which would make the answer older than
+/// the enrollment it would act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnrollmentRevision(u64);
+
+pub(crate) fn enrollment_revision(root: &Path) -> EnrollmentRevision {
+    let revisions = ENROLLMENT_REVISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    EnrollmentRevision(revisions.get(root).copied().unwrap_or(0))
+}
+
+/// [`enrollment_revision`] of the active data directory, the one a sign-in's
+/// reconcile acts on. `None` when there is none.
+pub(crate) fn active_enrollment_revision() -> Option<EnrollmentRevision> {
+    crate::dir::CoincubeDirectory::active()
+        .ok()
+        .map(|dir| enrollment_revision(dir.path()))
+}
+
+/// Advances `root`'s [`EnrollmentRevision`] when dropped. Held by an
+/// operation that may change the enrollment, inside [`lock_operation`], so it
+/// lands when the operation ends: a revision taken while one was still
+/// running is stale too.
+pub(crate) struct EnrollmentChange(PathBuf);
+
+pub(crate) fn changing_enrollment(root: &Path) -> EnrollmentChange {
+    EnrollmentChange(root.to_path_buf())
+}
+
+impl Drop for EnrollmentChange {
+    fn drop(&mut self) {
+        let mut revisions = ENROLLMENT_REVISIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *revisions.entry(std::mem::take(&mut self.0)).or_insert(0) += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

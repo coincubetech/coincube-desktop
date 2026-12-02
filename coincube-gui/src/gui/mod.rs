@@ -6205,7 +6205,10 @@ mod fork_auth_dispatch_tests {
                 ] {
                     drop(gui.update(account(
                         crate::app::view::ConnectAccountMessage::DuressStateChecked(
-                            outcome, generation, 2,
+                            outcome,
+                            generation,
+                            2,
+                            crate::services::duress::active_enrollment_revision(),
                         ),
                     )));
                     drop(gui.update(ready()));
@@ -6232,6 +6235,7 @@ mod fork_auth_dispatch_tests {
                         ),
                         generation,
                         0,
+                        crate::services::duress::active_enrollment_revision(),
                     ),
                 )));
                 drop(gui.update(ready()));
@@ -6537,7 +6541,10 @@ mod fork_auth_dispatch_tests {
                 ] {
                     drop(gui.update(account(
                         crate::app::view::ConnectAccountMessage::DuressStateChecked(
-                            outcome, generation, 2,
+                            outcome,
+                            generation,
+                            2,
+                            crate::services::duress::active_enrollment_revision(),
                         ),
                     )));
                     drop(gui.update(ready()));
@@ -6564,6 +6571,7 @@ mod fork_auth_dispatch_tests {
                         ),
                         generation,
                         0,
+                        crate::services::duress::active_enrollment_revision(),
                     ),
                 )));
                 drop(gui.update(ready()));
@@ -6954,6 +6962,7 @@ mod fork_auth_dispatch_tests {
                         ),
                         generation,
                         0,
+                        crate::services::duress::active_enrollment_revision(),
                     ),
                 )));
                 let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {

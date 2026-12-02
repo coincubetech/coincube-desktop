@@ -2588,7 +2588,7 @@ impl ConnectAccountPanel {
             | ConnectAccountMessage::RegisterCampaignCodeChanged(_)
             | ConnectAccountMessage::RedeemCampaignCode
             | ConnectAccountMessage::CampaignRedeemed(_, _)) => self.dispatch_campaign(message),
-            message @ (ConnectAccountMessage::DuressStateChecked(_, _, _)
+            message @ (ConnectAccountMessage::DuressStateChecked(..)
             | ConnectAccountMessage::RetryDuressCheck
             | ConnectAccountMessage::DuressDeviceRegistered) => {
                 self.dispatch_sign_in_duress(message)
@@ -3281,8 +3281,8 @@ impl ConnectAccountPanel {
 
     fn dispatch_sign_in_duress(&mut self, message: ConnectAccountMessage) -> iced::Task<Message> {
         match message {
-            ConnectAccountMessage::DuressStateChecked(outcome, gen, attempt) => {
-                return self.apply_sign_in_duress_check(outcome, gen, attempt)
+            ConnectAccountMessage::DuressStateChecked(outcome, gen, attempt, seen) => {
+                return self.apply_sign_in_duress_check(outcome, gen, attempt, seen)
             }
             ConnectAccountMessage::RetryDuressCheck => {
                 // From the CheckingDuress error screen (either failure mode).
@@ -5217,6 +5217,7 @@ impl ConnectAccountPanel {
         outcome: crate::services::coincube::DuressCheckOutcome,
         gen: u64,
         attempt: u8,
+        seen: Option<crate::services::duress::EnrollmentRevision>,
     ) -> iced::Task<Message> {
         // Phase 6: post-sign-in gate. We sit in `CheckingDuress` until
         // this resolves, so the dashboard is never shown to a possibly-
@@ -5248,7 +5249,7 @@ impl ConnectAccountPanel {
             }
             // Confirmed not in duress — NOW reveal the dashboard.
             DuressCheckOutcome::Ok(s) => {
-                return self.admit_sign_in_after_duress_check(s);
+                return self.admit_sign_in_after_duress_check(s, seen);
             }
             // Transient (network / 5xx / rate-limit) — retry with
             // backoff while attempts remain.
@@ -5322,6 +5323,7 @@ impl ConnectAccountPanel {
     fn admit_sign_in_after_duress_check(
         &mut self,
         s: crate::services::coincube::DuressState,
+        seen: Option<crate::services::duress::EnrollmentRevision>,
     ) -> iced::Task<Message> {
         self.step = ConnectFlowStep::Dashboard;
         self.signing_in_with_authenticator = false;
@@ -5371,28 +5373,24 @@ impl ConnectAccountPanel {
         if let Some(account_id) = self.user.as_ref().map(|u| u.id.to_string()) {
             if let Ok(dir) = crate::dir::CoincubeDirectory::active() {
                 let gen = self.session_generation;
-                let task = if server_enrolled {
-                    iced::Task::perform(
+                let done = move |res| {
+                    Message::View(view::Message::ConnectAccount(
+                        ConnectAccountMessage::Duress(DuressMessage::DisarmComplete(res, gen)),
+                    ))
+                };
+                let task = match (server_enrolled, seen) {
+                    (true, _) => iced::Task::perform(
                         async move { crate::app::reconcile_duress_orphan(dir).await },
-                        move |res| {
-                            Message::View(view::Message::ConnectAccount(
-                                ConnectAccountMessage::Duress(DuressMessage::DisarmComplete(
-                                    res, gen,
-                                )),
-                            ))
-                        },
-                    )
-                } else {
-                    iced::Task::perform(
-                        async move { crate::app::reconcile_duress_disarm(dir, account_id).await },
-                        move |res| {
-                            Message::View(view::Message::ConnectAccount(
-                                ConnectAccountMessage::Duress(DuressMessage::DisarmComplete(
-                                    res, gen,
-                                )),
-                            ))
-                        },
-                    )
+                        done,
+                    ),
+                    (false, Some(seen)) => iced::Task::perform(
+                        async move { crate::app::reconcile_duress_disarm(dir, account_id, seen).await },
+                        done,
+                    ),
+                    // No data directory when the check started, so nothing
+                    // shows the answer is newer than the enrollment: leave
+                    // it alone.
+                    (false, None) => iced::Task::none(),
                 };
                 return iced::Task::batch([billing, task]);
             }
@@ -9109,6 +9107,9 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
             if attempt > 0 {
                 tokio::time::sleep(DURESS_CHECK_RETRY_DELAY).await;
             }
+            // Before the read, so a reconcile acting on its answer can tell
+            // whether this device's enrollment changed after it.
+            let seen = crate::services::duress::active_enrollment_revision();
             let outcome = match client.get_duress_state().await {
                 Ok(state) => DuressCheckOutcome::Ok(state),
                 Err(e) => {
@@ -9120,11 +9121,11 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
                     outcome
                 }
             };
-            (outcome, gen, attempt)
+            (outcome, gen, attempt, seen)
         },
-        |(outcome, g, a)| {
+        |(outcome, g, a, seen)| {
             Message::View(view::Message::ConnectAccount(
-                ConnectAccountMessage::DuressStateChecked(outcome, g, a),
+                ConnectAccountMessage::DuressStateChecked(outcome, g, a, seen),
             ))
         },
     )
@@ -9227,6 +9228,7 @@ fn register_device_duress_task(client: CoincubeClient, account_id: String) -> ic
                     return;
                 }
             };
+            let change = crate::services::duress::changing_enrollment(root);
             st.enrolled = true;
             st.account_id = Some(account_id);
             st.duress_code = Some(enc);
@@ -9234,6 +9236,7 @@ fn register_device_duress_task(client: CoincubeClient, account_id: String) -> ic
                 log::warn!("[CONNECT] device duress register: local save failed: {e}");
                 return;
             }
+            drop(change);
             drop(file);
             drop(operation);
             if let Err(e) = client
@@ -13318,6 +13321,7 @@ mod plan_lifecycle_tests {
                 DuressCheckOutcome::Ok(s),
                 gen,
                 0,
+                crate::services::duress::active_enrollment_revision(),
             ));
             assert!(matches!(panel.step, ConnectFlowStep::Dashboard));
             task.units()
@@ -16213,6 +16217,7 @@ mod your_name_panel_tests {
                 }),
                 gen,
                 0,
+                crate::services::duress::active_enrollment_revision(),
             ));
             assert!(matches!(panel.step, ConnectFlowStep::Dashboard));
             your_name_results(task)
@@ -16289,6 +16294,7 @@ mod your_name_panel_tests {
             }),
             gen,
             0,
+            crate::services::duress::active_enrollment_revision(),
         ));
         assert!(matches!(panel.step, ConnectFlowStep::Dashboard));
         assert!(your_name_results(task).is_empty());
