@@ -271,6 +271,12 @@ pub enum RecoveryKitRestoreMsg {
         >,
     ),
     SelectCube(u64),
+    /// Re-run the status check for one failed Cube row only.
+    RetryCubeStatus(u64),
+    CubeStatusRetried(
+        u64,
+        Result<crate::services::coincube::RecoveryKitStatus, String>,
+    ),
     ConfirmCube,
     PasswordEdited(zeroize::Zeroizing<String>),
     SubmitPassword,
@@ -313,6 +319,12 @@ impl std::fmt::Debug for RecoveryKitRestoreMsg {
                 .finish(),
             Self::CubesLoaded(Err(e)) => f.debug_tuple("CubesLoaded").field(e).finish(),
             Self::SelectCube(id) => f.debug_tuple("SelectCube").field(id).finish(),
+            Self::RetryCubeStatus(id) => f.debug_tuple("RetryCubeStatus").field(id).finish(),
+            Self::CubeStatusRetried(id, r) => f
+                .debug_tuple("CubeStatusRetried")
+                .field(id)
+                .field(&r.is_ok())
+                .finish(),
             Self::ConfirmCube => write!(f, "ConfirmCube"),
             Self::PasswordEdited(_) => f
                 .debug_tuple("PasswordEdited")

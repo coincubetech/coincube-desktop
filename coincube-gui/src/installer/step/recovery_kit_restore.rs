@@ -112,7 +112,121 @@ pub struct RestoreCubeCandidate {
     pub uuid: String,
     pub name: String,
     pub network: String,
-    pub status: RecoveryKitStatus,
+    pub status: KitStatusProbe,
+}
+
+/// Outcome of probing one Cube's Recovery Kit status. A failed probe is
+/// its own state so it can never be mistaken for "no kit".
+#[derive(Debug, Clone)]
+pub enum KitStatusProbe {
+    /// Probe answered (NotFound is an empty status: no kit).
+    Loaded(RecoveryKitStatus),
+    /// Probe failed with anything other than NotFound.
+    Failed { error: String },
+    /// A retry for this Cube is in flight; keeps the last error visible.
+    Retrying { last_error: String },
+}
+
+impl KitStatusProbe {
+    pub fn loaded(&self) -> Option<&RecoveryKitStatus> {
+        match self {
+            Self::Loaded(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+fn empty_kit_status() -> RecoveryKitStatus {
+    RecoveryKitStatus {
+        has_recovery_kit: false,
+        has_encrypted_seed: false,
+        has_encrypted_wallet_descriptor: false,
+        encryption_scheme: String::new(),
+        created_at: None,
+        updated_at: None,
+        owner_self: None,
+    }
+}
+
+/// Map one status call to a probe result. Only NotFound means "no kit";
+/// every other error is a probe failure, never shown as "no kit".
+fn probe_from_result(res: Result<RecoveryKitStatus, CoincubeError>) -> KitStatusProbe {
+    match res {
+        Ok(s) => KitStatusProbe::Loaded(s),
+        Err(CoincubeError::NotFound) => KitStatusProbe::Loaded(empty_kit_status()),
+        Err(e) => KitStatusProbe::Failed {
+            error: e.to_string(),
+        },
+    }
+}
+
+/// Result of a single-row retry: NotFound is an empty status, other
+/// errors carry their text.
+fn retry_probe(res: Result<RecoveryKitStatus, CoincubeError>) -> Result<RecoveryKitStatus, String> {
+    match probe_from_result(res) {
+        KitStatusProbe::Loaded(s) => Ok(s),
+        KitStatusProbe::Failed { error } => Err(error),
+        KitStatusProbe::Retrying { last_error } => Err(last_error),
+    }
+}
+
+/// Re-probe exactly one Cube for a row retry.
+async fn retry_cube_probe<F, Fut>(id: u64, probe: F) -> Result<RecoveryKitStatus, String>
+where
+    F: FnOnce(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<RecoveryKitStatus, CoincubeError>>,
+{
+    retry_probe(probe(id).await)
+}
+
+/// Probe each Cube in order (sequentially). One failure does not abort
+/// the list; only when *every* probe failed is an error returned, with
+/// the Cube count and the first error.
+async fn probe_cubes<F, Fut>(
+    cubes: Vec<CubeResponse>,
+    mut probe: F,
+) -> Result<Vec<RestoreCubeCandidate>, String>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<RecoveryKitStatus, CoincubeError>>,
+{
+    let mut out = Vec::with_capacity(cubes.len());
+    for cube in cubes {
+        let status = probe_from_result(probe(cube.id).await);
+        out.push(RestoreCubeCandidate {
+            id: cube.id,
+            uuid: cube.uuid,
+            name: cube.name,
+            network: cube.network,
+            status,
+        });
+    }
+    if !out.is_empty()
+        && out
+            .iter()
+            .all(|c| matches!(c.status, KitStatusProbe::Failed { .. }))
+    {
+        let first_error = match &out[0].status {
+            KitStatusProbe::Failed { error } => error.clone(),
+            _ => unreachable!("all candidates failed"),
+        };
+        return Err(if out.len() == 1 {
+            coincube_ui::localized_format!(
+                "Couldn't load Recovery Kit status for \"{}\": {}",
+                "No se pudo cargar el estado del Kit de recuperación de \"{}\": {}",
+                out[0].name,
+                first_error
+            )
+        } else {
+            coincube_ui::localized_format!(
+                "Couldn't load Recovery Kit status for any of your {} Cubes: {}",
+                "No se pudo cargar el estado del Kit de recuperación de ninguno de tus {} Cubes: {}",
+                out.len(),
+                first_error
+            )
+        });
+    }
+    Ok(out)
 }
 
 /// The step itself — self-contained with its own internal state.
@@ -266,45 +380,11 @@ impl RecoveryKitRestoreStep {
                         cube_passes_filter(&c.network, &c.uuid, &network, preselect_uuid.as_deref())
                     })
                     .collect();
-                let mut out = Vec::with_capacity(matches.len());
-                for cube in matches {
-                    // Only NotFound is a signal that this particular
-                    // cube has no kit yet — that's a legitimate state
-                    // and we render it as a disabled row in the picker.
-                    // Auth / rate-limit / 5xx / network errors are
-                    // *probe failures*, not "no kit"; silently
-                    // mapping them to `has_recovery_kit: false` would
-                    // mislead the user into thinking they need to
-                    // back up on a different device when the real
-                    // issue is transient. Surface those instead so
-                    // the picker's error path (`Phase::Error`) can
-                    // show the cause and let the user retry.
-                    let status = match client.get_recovery_kit_status(cube.id).await {
-                        Ok(s) => s,
-                        Err(CoincubeError::NotFound) => RecoveryKitStatus {
-                            has_recovery_kit: false,
-                            has_encrypted_seed: false,
-                            has_encrypted_wallet_descriptor: false,
-                            encryption_scheme: String::new(),
-                            created_at: None,
-                            updated_at: None,
-                            owner_self: None,
-                        },
-                        Err(e) => {
-                            return Err(format!(
-                                "Couldn't load Recovery Kit status for \"{}\": {}",
-                                cube.name, e
-                            ));
-                        }
-                    };
-                    out.push(RestoreCubeCandidate {
-                        id: cube.id,
-                        uuid: cube.uuid,
-                        name: cube.name,
-                        network: cube.network,
-                        status,
-                    });
-                }
+                // Only NotFound means "no kit" (a disabled row). Any other
+                // error is a probe failure and must not be shown as "no
+                // kit"; it becomes its own retryable row, and the list
+                // errors out only when every probe failed.
+                let out = probe_cubes(matches, |id| client.get_recovery_kit_status(id)).await?;
                 Ok((out, account_email))
             },
             |res: Result<(Vec<RestoreCubeCandidate>, String), String>| {
@@ -362,6 +442,48 @@ impl RecoveryKitRestoreStep {
             }
         }
         Task::none()
+    }
+
+    fn retry_cube_status(&mut self, id: u64) -> Task<Message> {
+        let Phase::CubePicker { cubes, .. } = &mut self.phase else {
+            return Task::none();
+        };
+        let Some(c) = cubes.iter_mut().find(|c| c.id == id) else {
+            return Task::none();
+        };
+        // Ignored unless failed: a second press while in flight is a no-op.
+        let KitStatusProbe::Failed { error } = &c.status else {
+            return Task::none();
+        };
+        c.status = KitStatusProbe::Retrying {
+            last_error: error.clone(),
+        };
+        let client = self.client.clone();
+        Task::perform(
+            async move {
+                retry_cube_probe(id, |id| client.get_recovery_kit_status(id)).await
+            },
+            move |res| {
+                Message::RecoveryKitRestore(RecoveryKitRestoreMsg::CubeStatusRetried(id, res))
+            },
+        )
+    }
+
+    fn cube_status_retried(&mut self, id: u64, res: Result<RecoveryKitStatus, String>) {
+        let Phase::CubePicker { cubes, .. } = &mut self.phase else {
+            return;
+        };
+        // Drop replies for a Cube that isn't awaiting a retry (user left
+        // the picker, or the row changed).
+        if let Some(c) = cubes
+            .iter_mut()
+            .find(|c| c.id == id && matches!(c.status, KitStatusProbe::Retrying { .. }))
+        {
+            c.status = match res {
+                Ok(s) => KitStatusProbe::Loaded(s),
+                Err(error) => KitStatusProbe::Failed { error },
+            };
+        }
     }
 
     fn confirm_cube(&mut self) -> Task<Message> {
@@ -759,10 +881,13 @@ async fn account_email_for_picker(
 /// only to be told the kit can't satisfy this flow. Gating at
 /// selection time catches it up front.
 fn has_required_half(scope: RestoreScope, c: &RestoreCubeCandidate) -> bool {
-    c.status.has_recovery_kit
+    let Some(status) = c.status.loaded() else {
+        return false;
+    };
+    status.has_recovery_kit
         && match scope {
-            RestoreScope::Full => c.status.has_encrypted_seed,
-            RestoreScope::DescriptorOnly => c.status.has_encrypted_wallet_descriptor,
+            RestoreScope::Full => status.has_encrypted_seed,
+            RestoreScope::DescriptorOnly => status.has_encrypted_wallet_descriptor,
         }
 }
 
@@ -781,7 +906,9 @@ fn has_required_half(scope: RestoreScope, c: &RestoreCubeCandidate) -> bool {
 ///   handles the empty-list and mixed-kit cases cleanly, and the
 ///   picker's per-row availability label narrates scope mismatches)
 fn phase_after_cubes_loaded(scope: RestoreScope, cubes: Vec<RestoreCubeCandidate>) -> Phase {
-    if cubes.len() == 1 {
+    // A lone failed probe can't reach here (all-failed is an error), but
+    // never turn it into a missing-half message if it does.
+    if cubes.len() == 1 && cubes[0].status.loaded().is_some() {
         // Can't `into_iter().next().unwrap()` inside the `if` guard
         // without moving; handle with `match` on length-1 form.
         let c = cubes.into_iter().next().expect("len == 1");
@@ -963,6 +1090,11 @@ impl Step for RecoveryKitRestoreStep {
                 Task::none()
             }
             RecoveryKitRestoreMsg::SelectCube(id) => self.select_cube(id),
+            RecoveryKitRestoreMsg::RetryCubeStatus(id) => self.retry_cube_status(id),
+            RecoveryKitRestoreMsg::CubeStatusRetried(id, res) => {
+                self.cube_status_retried(id, res);
+                Task::none()
+            }
             RecoveryKitRestoreMsg::ConfirmCube => self.confirm_cube(),
             RecoveryKitRestoreMsg::PasswordEdited(v) => {
                 // Move the `Zeroizing<String>` wrapper straight into
@@ -1219,7 +1351,7 @@ mod tests {
             uuid: "uuid".to_string(),
             name: name.to_string(),
             network: "mainnet".to_string(),
-            status: RecoveryKitStatus {
+            status: KitStatusProbe::Loaded(RecoveryKitStatus {
                 has_recovery_kit: has_kit,
                 has_encrypted_seed: has_kit,
                 has_encrypted_wallet_descriptor: has_kit,
@@ -1227,8 +1359,240 @@ mod tests {
                 created_at: None,
                 updated_at: None,
                 owner_self: None,
-            },
+            }),
         }
+    }
+
+    fn cube_response(id: u64, name: &str) -> CubeResponse {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "uuid": format!("uuid-{id}"),
+            "name": name,
+            "network": "mainnet",
+            "status": "active",
+        }))
+        .expect("cube response")
+    }
+
+    fn kit_ok() -> RecoveryKitStatus {
+        match candidate("x", true).status {
+            KitStatusProbe::Loaded(s) => s,
+            _ => unreachable!(),
+        }
+    }
+
+    fn http_503() -> CoincubeError {
+        CoincubeError::Api("HTTP 503".to_string())
+    }
+
+    fn three_cubes() -> Vec<CubeResponse> {
+        vec![
+            cube_response(1, "Daily"),
+            cube_response(2, "Family"),
+            cube_response(3, "Travel"),
+        ]
+    }
+
+    fn picker_step(
+        cubes: Vec<RestoreCubeCandidate>,
+        selected: Option<u64>,
+    ) -> RecoveryKitRestoreStep {
+        let mut step = RecoveryKitRestoreStep::new(RestoreScope::Full, "mainnet".into(), None);
+        step.phase = Phase::CubePicker { cubes, selected };
+        step
+    }
+
+    fn picker_cubes(step: &RecoveryKitRestoreStep) -> &Vec<RestoreCubeCandidate> {
+        match &step.phase {
+            Phase::CubePicker { cubes, .. } => cubes,
+            other => panic!("expected CubePicker, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn middle_cube_status_failure_keeps_every_cube_listed() {
+        let out = probe_cubes(three_cubes(), |id| async move {
+            if id == 2 {
+                Err(http_503())
+            } else {
+                Ok(kit_ok())
+            }
+        })
+        .await
+        .expect("picker, not error");
+        assert_eq!(out.iter().map(|c| c.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(matches!(out[0].status, KitStatusProbe::Loaded(_)));
+        assert!(matches!(
+            &out[1].status,
+            KitStatusProbe::Failed { error } if error.contains("HTTP 503")
+        ));
+        assert!(matches!(out[2].status, KitStatusProbe::Loaded(_)));
+    }
+
+    #[tokio::test]
+    async fn middle_cube_not_found_stays_a_no_kit_row() {
+        let out = probe_cubes(three_cubes(), |id| async move {
+            if id == 2 {
+                Err(CoincubeError::NotFound)
+            } else {
+                Ok(kit_ok())
+            }
+        })
+        .await
+        .expect("picker");
+        match &out[1].status {
+            KitStatusProbe::Loaded(s) => assert!(!s.has_recovery_kit),
+            other => panic!("expected Loaded, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn all_cube_status_failures_report_count_and_first_error() {
+        let err = probe_cubes(three_cubes(), |id| async move {
+            Err(CoincubeError::Api(format!("boom {id}")))
+        })
+        .await
+        .expect_err("all failed");
+        assert!(err.contains('3'), "{}", err);
+        assert!(err.contains("boom 1"), "{}", err);
+        assert!(!err.contains("boom 2"), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn single_cube_status_failure_is_the_error_phase() {
+        let err = probe_cubes(vec![cube_response(1, "Only")], |_| async {
+            Err(http_503())
+        })
+        .await
+        .expect_err("single failure");
+        assert!(err.contains("\"Only\""), "{}", err);
+    }
+
+    #[test]
+    fn failed_cube_row_cannot_be_selected() {
+        let mut failed = candidate("Family", true);
+        failed.id = 2;
+        failed.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        let mut step = picker_step(vec![candidate("Daily", true), failed], None);
+        let _ = step.select_cube(2);
+        assert!(matches!(
+            step.phase,
+            Phase::CubePicker { selected: None, .. }
+        ));
+    }
+
+    #[test]
+    fn retry_success_changes_only_that_row_and_keeps_selection() {
+        let mut failed = candidate("Family", true);
+        failed.id = 2;
+        failed.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        let mut step = picker_step(vec![candidate("Daily", true), failed], Some(1));
+        let _ = step.retry_cube_status(2);
+        assert!(matches!(
+            picker_cubes(&step)[1].status,
+            KitStatusProbe::Retrying { .. }
+        ));
+        // A second press while in flight is ignored.
+        let _ = step.retry_cube_status(2);
+        step.cube_status_retried(2, Ok(kit_ok()));
+        let cubes = picker_cubes(&step);
+        assert!(matches!(cubes[0].status, KitStatusProbe::Loaded(_)));
+        assert!(matches!(cubes[1].status, KitStatusProbe::Loaded(_)));
+        assert!(matches!(
+            step.phase,
+            Phase::CubePicker {
+                selected: Some(1),
+                ..
+            }
+        ));
+    }
+
+    /// Three Cubes, the middle one failed; retrying it calls the mock
+    /// client for Cube 2 only and leaves the other rows and the
+    /// selection alone.
+    #[tokio::test]
+    async fn retrying_the_failed_row_probes_only_that_cube() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let cubes = probe_cubes(three_cubes(), |id| {
+            calls.borrow_mut().push(id);
+            async move {
+                if id == 2 {
+                    Err(http_503())
+                } else {
+                    Ok(kit_ok())
+                }
+            }
+        })
+        .await
+        .expect("picker");
+        assert_eq!(*calls.borrow(), vec![1, 2, 3]);
+        calls.borrow_mut().clear();
+
+        let mut step = picker_step(cubes, Some(1));
+        let _ = step.retry_cube_status(2);
+        let res = retry_cube_probe(2, |id| {
+            calls.borrow_mut().push(id);
+            async { Ok(kit_ok()) }
+        })
+        .await;
+        step.cube_status_retried(2, res);
+
+        assert_eq!(*calls.borrow(), vec![2]);
+        let cubes = picker_cubes(&step);
+        assert_eq!(
+            cubes.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(cubes
+            .iter()
+            .all(|c| matches!(c.status, KitStatusProbe::Loaded(_))));
+        assert!(matches!(
+            step.phase,
+            Phase::CubePicker {
+                selected: Some(1),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn retry_failing_again_shows_the_new_error() {
+        let mut failed = candidate("Family", true);
+        failed.id = 2;
+        failed.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        let mut step = picker_step(vec![candidate("Daily", true), failed], None);
+        let _ = step.retry_cube_status(2);
+        step.cube_status_retried(2, Err("HTTP 500".into()));
+        assert!(matches!(
+            &picker_cubes(&step)[1].status,
+            KitStatusProbe::Failed { error } if error == "HTTP 500"
+        ));
+    }
+
+    #[test]
+    fn retry_result_without_a_pending_retry_is_dropped() {
+        let mut step = picker_step(vec![candidate("Daily", true)], None);
+        step.cube_status_retried(1, Err("late".into()));
+        assert!(matches!(
+            picker_cubes(&step)[0].status,
+            KitStatusProbe::Loaded(_)
+        ));
+    }
+
+    #[test]
+    fn retry_not_found_maps_to_no_kit() {
+        let res = retry_probe(Err(CoincubeError::NotFound)).expect("loaded");
+        assert!(!res.has_recovery_kit);
+        assert_eq!(
+            retry_probe(Err(http_503())).err(),
+            Some("API error: HTTP 503".to_string())
+        );
     }
 
     /// Fine-grained variant of `candidate` that lets tests control
@@ -1241,7 +1605,7 @@ mod tests {
             uuid: "uuid".to_string(),
             name: name.to_string(),
             network: "mainnet".to_string(),
-            status: RecoveryKitStatus {
+            status: KitStatusProbe::Loaded(RecoveryKitStatus {
                 has_recovery_kit: has_seed || has_descriptor,
                 has_encrypted_seed: has_seed,
                 has_encrypted_wallet_descriptor: has_descriptor,
@@ -1249,7 +1613,7 @@ mod tests {
                 created_at: None,
                 updated_at: None,
                 owner_self: None,
-            },
+            }),
         }
     }
 
