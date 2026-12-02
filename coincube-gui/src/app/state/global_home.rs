@@ -1759,6 +1759,7 @@ impl GlobalHome {
         self.transfer_spend_tx = None;
         self.transfer_psbt_ready_for = None;
         self.transfer_signed = false;
+        self.transfer_held_signatures.clear();
         Task::perform(
             async move {
                 let built = match &sweep {
@@ -2126,24 +2127,28 @@ impl GlobalHome {
         if let (Modal::Sign(ref mut sign_modal), Some(daemon)) = (&mut self.modal, daemon) {
             if let Some(ref mut spend_tx) = self.transfer_spend_tx {
                 use crate::app::state::vault::psbt::Modal as PsbtModalTrait;
-                let task = tag_transfer_signer_results(
-                    sign_modal.update(daemon, Message::Updated(result), spend_tx),
+                let mut tasks = vec![tag_transfer_signer_results(
+                    sign_modal.update(daemon.clone(), Message::Updated(result), spend_tx),
                     request,
-                );
-                // A signature held while this save was out goes in now; the
-                // save it starts, which stores every signature merged so
-                // far, decides whether the transfer is signed.
+                )];
+                // Signatures held while this save was out go in now. The
+                // first that merges starts a save, which stores every
+                // signature merged so far and decides whether the transfer
+                // is signed. One whose merge is refused starts none and
+                // leaves the PSBT as this save stored it, so if none merges
+                // this reply decides below.
                 self.transfer_held_signatures
                     .retain(|(held, _)| *held == request);
-                if !self.transfer_held_signatures.is_empty() {
+                while !sign_modal.saving() && !self.transfer_held_signatures.is_empty() {
                     let (_, held) = self.transfer_held_signatures.remove(0);
-                    return Task::batch(vec![
-                        task,
-                        Task::done(Message::TransferSignerResult {
-                            request,
-                            result: Box::new(held),
-                        }),
-                    ]);
+                    tasks.push(tag_transfer_signer_results(
+                        sign_modal.update(daemon.clone(), held, spend_tx),
+                        request,
+                    ));
+                }
+                let task = Task::batch(tasks);
+                if sign_modal.saving() {
+                    return task;
                 }
                 // Signature counts include signatures that do not verify:
                 // only a PSBT the finalizer accepts is signed.
@@ -3794,6 +3799,7 @@ impl GlobalHome {
             self.transfer_spend_tx = None;
             self.transfer_psbt_ready_for = None;
             self.transfer_signed = false;
+            self.transfer_held_signatures.clear();
         }
         self.modal = Modal::None;
         Task::none()
@@ -4233,6 +4239,7 @@ impl GlobalHome {
         self.transfer_psbt_ready_for = None;
         self.active_psbt_request = None;
         self.transfer_signed = false;
+        self.transfer_held_signatures.clear();
         self.spend_tx_fees = None;
         self.spark_send_handle = None;
         self.spark_send_fee_sat = None;
@@ -8546,20 +8553,19 @@ mod tests {
                 assert!(held.is_empty(), "{:?}", held);
                 assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, first);
 
-                // The first save returns: not signed; the held signature goes in.
-                let mut replay = step(&mut home, &daemon, &cache, first_reply.remove(0));
-                assert!(!home.transfer_signed);
+                // The first save returns: not signed; the held signature goes
+                // in and its save starts, with its reply held back.
+                *daemon.failing_saves.lock().unwrap() = usize::from(second_save_fails);
+                let mut second_reply = step(&mut home, &daemon, &cache, first_reply.remove(0));
+                assert!(!home.transfer_signed, "the second save is still out");
                 assert!(
-                    !replay
+                    !second_reply
                         .iter()
                         .any(|message| format!("{:?}", message).contains("TransferSigningComplete")),
                     "{:?}",
-                    replay
+                    second_reply
                 );
-                assert_eq!(replay.len(), 1, "{:?}", replay);
-                *daemon.failing_saves.lock().unwrap() = usize::from(second_save_fails);
-                let mut second_reply = step(&mut home, &daemon, &cache, replay.remove(0));
-                assert!(!home.transfer_signed, "the second save is still out");
+                assert_eq!(second_reply.len(), 1, "{:?}", second_reply);
                 let log = settle(&mut home, &daemon, &cache, second_reply.remove(0));
 
                 let stored = daemon.saved.lock().unwrap().last().cloned().unwrap();
@@ -8580,6 +8586,78 @@ mod tests {
                     assert!(!home.signer_is_open());
                 }
             }
+        }
+
+        /// A signature held while a save was out, whose merge is then refused
+        /// (a conflicting re-signature), starts no save of its own. The PSBT
+        /// is still the one the earlier save stored, and it finalizes, so
+        /// that save's success signs the transfer; the refusal is reported.
+        #[test]
+        fn a_refused_held_signature_leaves_the_stored_signatures_to_decide() {
+            use crate::app::state::vault::replay::CONFLICTING_SIGNATURE_COPY;
+            use crate::app::state::vault::test_support::unified::{two_input_fixture, unified};
+            let f = two_input_fixture();
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            let (mut home, daemon) = signing_home_on(
+                &f,
+                unified(&f.psbt, &f.signers[1]),
+                crate::chain::ChainId::BitcoinBlake2b,
+            );
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let request = home.transfer_psbt_ready_for.expect("request");
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let fingerprint = f.signers[0].fingerprint(&secp);
+            let signed = |psbt: Psbt| Message::TransferSignerResult {
+                request,
+                result: Box::new(Message::Signed(fingerprint, Ok(psbt))),
+            };
+            // The same key's record on input 0 with other well-formed bytes:
+            // input 1's signature stands in for a fresh-nonce re-signature.
+            let mut again = unified(&f.psbt, &f.signers[0]);
+            let other = again.inputs[1].proprietary.values().next().unwrap().clone();
+            let record = again.inputs[0].proprietary.values_mut().next().unwrap();
+            assert_ne!(*record, other);
+            *record = other;
+
+            let mut reply = step(
+                &mut home,
+                &daemon,
+                &cache,
+                signed(unified(&unsigned, &f.signers[0])),
+            );
+            assert_eq!(reply.len(), 1, "{:?}", reply);
+            let merged = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let held = step(&mut home, &daemon, &cache, signed(again));
+            assert!(held.is_empty(), "{:?}", held);
+
+            let produced = step(&mut home, &daemon, &cache, reply.remove(0));
+            assert!(
+                produced.iter().any(|message| matches!(
+                    message,
+                    Message::View(view::Message::ShowError(copy))
+                        if copy == CONFLICTING_SIGNATURE_COPY
+                )),
+                "{:?}",
+                produced
+            );
+            assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, merged);
+            assert_eq!(
+                daemon.saved.lock().unwrap().last(),
+                Some(&merged),
+                "the stored copy holds both signatures"
+            );
+            let mut log = Vec::new();
+            for message in produced {
+                log.extend(settle(&mut home, &daemon, &cache, message));
+            }
+            assert!(home.transfer_signed, "{:?}", log);
+            assert!(!home.signer_is_open());
         }
     }
 }
