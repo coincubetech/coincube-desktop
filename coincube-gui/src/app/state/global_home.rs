@@ -8166,9 +8166,10 @@ mod tests {
             assert_eq!(home.current_view.step, 2);
         }
 
-        /// A replayable Blake2b spend whose save failed: the picker reports
-        /// the failed save, not a pointer to the Vault's PSBTs, whose copy
-        /// lacks the last signature. The transfer stays unsigned.
+        /// A replayable Blake2b spend whose save the daemon refused: the
+        /// picker reports the failed save, not a pointer to the Vault's
+        /// PSBTs, whose copy lacks the last signature. The transfer stays
+        /// unsigned.
         #[test]
         fn a_failed_save_of_a_replayable_blake2b_transfer_reports_the_save() {
             use crate::app::state::vault::psbt::{signatures_finalize, REPLAYABLE_ELSEWHERE_COPY};
@@ -8188,9 +8189,10 @@ mod tests {
             );
             let request = home.transfer_psbt_ready_for.expect("request");
             let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let stored = daemon.saved.lock().unwrap().clone();
             let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
-            // The signature merges; its save result is replaced below.
-            let saving = step(
+            *daemon.failing_saves.lock().unwrap() = 1;
+            let mut reply = step(
                 &mut home,
                 &daemon,
                 &cache,
@@ -8202,29 +8204,18 @@ mod tests {
                     )),
                 },
             );
-            assert!(
-                saving.iter().all(|message| matches!(
-                    message,
-                    Message::TransferSignerResult { result, .. }
-                        if matches!(**result, Message::Updated(_))
-                )),
-                "{:?}",
-                saving
-            );
+            let expected = match reply.as_slice() {
+                [Message::TransferSignerResult { result, .. }] => match &**result {
+                    Message::Updated(Err(error)) => crate::user_error::report(error),
+                    other => panic!("{:?}", other),
+                },
+                other => panic!("{:?}", other),
+            };
             let merged = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
             assert!(signatures_finalize(home.wallet.as_ref().unwrap(), &merged));
+            assert_eq!(*daemon.saved.lock().unwrap(), stored, "nothing stored");
 
-            let failure = crate::app::error::Error::Unexpected("synthetic disk failure".into());
-            let expected = crate::user_error::report(&failure);
-            let log = settle(
-                &mut home,
-                &daemon,
-                &cache,
-                Message::TransferSignerResult {
-                    request,
-                    result: Box::new(Message::Updated(Err(failure))),
-                },
-            );
+            let log = settle(&mut home, &daemon, &cache, reply.remove(0));
             assert!(
                 !log.iter()
                     .any(|message| message.contains("TransferSigningComplete")),
@@ -8241,6 +8232,7 @@ mod tests {
                 Some(REPLAYABLE_ELSEWHERE_COPY)
             );
             assert_eq!(sign_modal.picker_notice(), Some(expected));
+            assert_eq!(*daemon.saved.lock().unwrap(), stored, "nothing stored");
 
             let log = settle(
                 &mut home,
