@@ -3777,21 +3777,43 @@ impl ConnectAccountPanel {
         iced::Task::none()
     }
 
+    pub(crate) fn session_email(&self) -> Option<String> {
+        self.user
+            .as_ref()
+            .map(|u| u.email.clone())
+            .or_else(|| self.unverified.as_ref().map(|u| u.email.clone()))
+    }
+
     fn log_out_connect_account(&mut self) -> iced::Task<Message> {
         let was_logged_in = self.user.is_some();
+        // Best-effort server-side revocation (`POST /api/v1/auth/logout`)
+        // before `clear_session` drops the bearer token. Only panels that own
+        // the session call it; detached siblings and Connect-served admitted
+        // clients never revoke another tab's or Home's session.
+        let logout_client =
+            (!self.admitted_client && self.client.token().is_some()).then(|| self.client.clone());
         self.clear_session();
         self.step = ConnectFlowStep::Login {
             email: String::new(),
             loading: false,
         };
+        let mut tasks = Vec::new();
+        if let Some(client) = logout_client {
+            tasks.push(
+                iced::Task::future(async move {
+                    client.logout().await;
+                })
+                .discard(),
+            );
+        }
         // Only notify BuySell if this logout originated here (not
         // forwarded back from BuySell) to avoid a redundant cycle.
         if was_logged_in {
-            return iced::Task::done(Message::View(view::Message::BuySell(
+            tasks.push(iced::Task::done(Message::View(view::Message::BuySell(
                 view::BuySellMessage::LogOut,
-            )));
+            ))));
         }
-        iced::Task::none()
+        iced::Task::batch(tasks)
     }
 
     fn apply_set_session(

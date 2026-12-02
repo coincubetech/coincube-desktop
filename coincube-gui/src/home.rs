@@ -2690,6 +2690,8 @@ impl Home {
             self.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::PlanBilling);
         }
         let explicit_logout = matches!(&msg, ConnectAccountMessage::LogOut);
+        let email_before = self.connect_account.session_email();
+        let gen_before = self.connect_account.session_generation();
         if explicit_logout {
             self.connect_account.forget_shared_session_for_logout();
         }
@@ -2697,6 +2699,31 @@ impl Home {
         let account_before = self.launcher_account_key();
         let task = map_connect_task(self.connect_account.update_message(msg));
         let now_authenticated = self.connect_account.is_authenticated();
+        let panel_session_cleared = self.connect_account.session_generation() != gen_before
+            && self.connect_account.session_email().is_none()
+            && self.connect_account.client.token().is_none();
+        let scrub_cache = if !now_authenticated
+            && (was_authenticated || explicit_logout || panel_session_cleared)
+        {
+            if let Some(email) = email_before {
+                let datadir = self.datadir_path.clone();
+                Task::future(async move {
+                    crate::services::connect::client::cache::clear_tokens_in_chain_folders(
+                        &datadir,
+                        &email,
+                        crate::chain::ChainId::ALL,
+                        None,
+                    )
+                    .await;
+                })
+                .discard()
+            } else {
+                Task::none()
+            }
+        } else {
+            Task::none()
+        };
+        let task = Task::batch([task, scrub_cache]);
         // The Cube list is filtered by the signed-in account, so a sign-in,
         // sign-out, account switch or profile load must re-read it.
         let task = if self.launcher_account_key() != account_before {

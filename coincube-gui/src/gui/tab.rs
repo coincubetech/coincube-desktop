@@ -367,7 +367,7 @@ pub(crate) fn saved_connect_session(
     )
     .ok()
     .and_then(|c| c.active_account().cloned())
-    .filter(|account| account.issued_by(None))
+    .filter(|account| account.issued_by(None) && account.has_tokens())
     .map(|account| {
         (
             Arc::new(tokio::sync::RwLock::new(account.tokens)),

@@ -594,9 +594,10 @@ fn an_ended_session_ends_a_connect_served_stream_without_a_reconnect_loop() {
         let before = seed_bitcoin(root.path(), CUBE_TOKEN);
         let mut app = served_cube_with_stream(root.path(), "returned-device").await;
         drop(app.update(Message::ConnectStream(M::Connected)));
-        drop(app.update(Message::ConnectStream(M::SessionEnded(
+        let _ = outputs(app.update(Message::ConnectStream(M::SessionEnded(
             "token expired".into(),
-        ))));
+        ))))
+        .await;
         assert!(app.connect_stream_config.is_none());
         assert!(app.cache.connect_device_id.is_none());
         assert!(app.cache.connect_grpc_url.is_none());
@@ -604,11 +605,12 @@ fn an_ended_session_ends_a_connect_served_stream_without_a_reconnect_loop() {
         assert_eq!(app.cache.connect_stream_status, ConnectionStatus::Inactive);
         assert!(app.fork_connect_client.is_none());
         assert!(app.panels.connect.account.requires_authenticated_reopen());
-        // The session saved in the chain folder stays, as a Bitcoin Cube's does.
-        assert_eq!(
-            fork_entry(root.path()).unwrap().tokens.access_token,
-            CUBE_TOKEN
-        );
+        // The ended Connect-served session scrubs only its own chain folder's
+        // tokens (invariant I3: bitcoin/connect.json is untouched).
+        let fork = fork_entry(root.path()).unwrap();
+        assert!(fork.tokens.access_token.is_empty());
+        assert!(fork.tokens.refresh_token.is_empty());
+        assert_eq!(fork.tokens.expires_at, 0);
         assert_bitcoin_untouched(root.path(), &before);
 
         let bitcoin_root = tempfile::tempdir().unwrap();
@@ -815,7 +817,10 @@ fn an_unsaved_device_id_is_dropped_on_a_revoked_device() {
         }
         assert!(app.cache.connect_device_id.is_none());
         assert!(app.connect_stream_config.is_none());
-        assert!(fork_entry(root.path()).unwrap().device_id.is_none());
+        let fork = fork_entry(root.path()).unwrap();
+        assert!(fork.device_id.is_none());
+        assert!(fork.tokens.access_token.is_empty());
+        assert!(fork.tokens.refresh_token.is_empty());
         assert_bitcoin_untouched(root.path(), &before);
     });
 }

@@ -7479,8 +7479,9 @@ impl App {
     /// Shared by a Bitcoin Cube's sign-out and both Bitcoin Blake2b
     /// teardowns, so the three cannot drift apart. `connect_auth` is not in
     /// the list: the fork teardowns drop it themselves and a Bitcoin sign-out
-    /// leaves it, as before. The session saved in `connect.json` is not
-    /// touched either.
+    /// leaves it, as before. Persisted tokens in `connect.json` are scrubbed
+    /// asynchronously by callers via `connect_cache_scrub_target` (captured
+    /// before this method clears in-memory email/issuer state).
     fn clear_connect_session_state(&mut self) {
         self.connect_renewal = Renewal::default();
         self.connect_stream_config = None;
@@ -7682,6 +7683,10 @@ impl App {
                     self.panels.connect.account.bitcoin_blake2b_opt_in,
                 )
         );
+        // Capture the Connect cache scrub target before panel/bound teardown
+        // clears in-memory email/issuer state.
+        let scrub_target = self.connect_cache_scrub_target();
+        let gen_before = self.panels.connect.account.session_generation();
         self.capture_connect_auth_snapshots(&msg);
         let auth_revision_before = self.panels.connect.account.accepted_auth_revision();
         let task = self
@@ -7714,6 +7719,21 @@ impl App {
         self.sync_connect_claim_session(session_epoch, explicit_logout);
         self.sync_connect_sidebar();
         self.sync_connect_stream_after_auth(was_authenticated);
+        let panel_session_cleared = self.panels.connect.account.session_generation() != gen_before
+            && self.panels.connect.account.session_email().is_none()
+            && self.panels.connect.account.client.token().is_none();
+        let scrub_cache = if !self.cache.connect_authenticated
+            && (was_authenticated || explicit_logout || panel_session_cleared)
+        {
+            if explicit_logout || panel_session_cleared {
+                self.clear_connect_session_state();
+            }
+            scrub_target
+                .map(connect_stream::ConnectCacheScrubTarget::into_task)
+                .unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        };
         let save_session = self.save_served_session();
         // Auto-return for the "Switch to Connect" flow. When the user
         // clicked it without an active session, we routed them to the
@@ -7735,12 +7755,19 @@ impl App {
                 task,
                 auth_bootstrap,
                 refresh_recovery_kit,
+                scrub_cache,
                 save_session,
                 nav,
                 switch,
             ]);
         }
-        Task::batch([task, auth_bootstrap, refresh_recovery_kit, save_session])
+        Task::batch([
+            task,
+            auth_bootstrap,
+            refresh_recovery_kit,
+            scrub_cache,
+            save_session,
+        ])
     }
 
     fn route_spark_client_event(
@@ -13646,7 +13673,12 @@ pub(crate) mod tests {
         for dir in &folders {
             let account = Account::from_cache(dir, email).unwrap().unwrap();
             assert_eq!(account.device_id, None, "{:?}", dir.path());
-            assert_eq!(account.tokens.access_token, "access");
+            assert!(account.tokens.access_token.is_empty(), "{:?}", dir.path());
+            assert!(account.tokens.refresh_token.is_empty(), "{:?}", dir.path());
+            assert_eq!(account.tokens.expires_at, 0, "{:?}", dir.path());
+            let cache =
+                crate::services::connect::client::cache::ConnectCache::from_file(dir).unwrap();
+            assert!(cache.active_account().is_none(), "{:?}", dir.path());
         }
         // Handling the completion changes nothing further.
         assert_eq!(app.update(Message::ConnectDeviceIdsDiscarded).units(), 0);

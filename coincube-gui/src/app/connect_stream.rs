@@ -610,33 +610,59 @@ impl App {
         )
     }
 
-    /// Discard the signer device ids stored for the signed-in account, in
-    /// every chain folder; on a Connect-served Cube, in its own chain folder
-    /// only, since the same email elsewhere may be an account on another
-    /// Connect host and the Cube never writes another chain's state (I3).
-    /// The account is read now, before the sign-out that follows a removal
-    /// clears it.
-    fn discard_connect_device_ids(&self) -> Task<Message> {
-        use crate::services::connect::client::cache::{
-            discard_device_id_in_chain_folders, DeviceIdDiscard,
-        };
-        let Some(email) = self
+    /// Capture the current Connect session's `(email, issuer, chains)` BEFORE
+    /// `clear_connect_session_state` or panel `clear_session` drops them.
+    /// Connect-served Cubes are strictly scoped to `[self.cache.chain()]` and
+    /// their own `issuing_api(...)` (invariant I3 — never touching
+    /// `bitcoin/connect.json` or another host's entry).
+    pub(super) fn connect_cache_scrub_target(&self) -> Option<ConnectCacheScrubTarget> {
+        let email = self
             .connect_email
             .clone()
             .or_else(|| self.cache.connect_email.clone())
-        else {
-            return Task::none();
+            .or_else(|| self.panels.connect.account.session_email())?;
+        let issuer = if self.cache.connect_served {
+            crate::services::connect::client::cache::issuing_api(
+                &self.connect_base_url(),
+                &crate::services::coincube_api_base_url(),
+            )
+        } else {
+            None
         };
-        let datadir = self.cache.datadir_path.clone();
-        let chains: Vec<crate::chain::ChainId> = if self.cache.connect_served {
+        let chains = if self.cache.connect_served {
             vec![self.cache.chain()]
         } else {
             crate::chain::ChainId::ALL.to_vec()
         };
+        Some(ConnectCacheScrubTarget {
+            datadir: self.cache.datadir_path.clone(),
+            email,
+            chains,
+            issuer,
+        })
+    }
+
+    /// Discard the signer device ids AND scrub the stored tokens for the
+    /// signed-in account, in every chain folder; on a Connect-served Cube, in
+    /// its own chain folder only, since the same email elsewhere may be an
+    /// account on another Connect host and the Cube never writes another
+    /// chain's state (I3). Captured now, before the sign-out that follows a
+    /// removal clears in-memory state.
+    fn discard_connect_device_ids(&self) -> Task<Message> {
+        use crate::services::connect::client::cache::{
+            clear_tokens_in_chain_folders, discard_device_id_in_chain_folders, DeviceIdDiscard,
+        };
+        let Some(target) = self.connect_cache_scrub_target() else {
+            return Task::none();
+        };
         Task::perform(
             async move {
-                for (chain, outcome) in
-                    discard_device_id_in_chain_folders(&datadir, &email, chains).await
+                for (chain, outcome) in discard_device_id_in_chain_folders(
+                    &target.datadir,
+                    &target.email,
+                    target.chains.iter().copied(),
+                )
+                .await
                 {
                     match outcome {
                         DeviceIdDiscard::Discarded => {
@@ -648,6 +674,13 @@ impl App {
                         ),
                     }
                 }
+                clear_tokens_in_chain_folders(
+                    &target.datadir,
+                    &target.email,
+                    target.chains,
+                    target.issuer.as_deref(),
+                )
+                .await;
             },
             |()| Message::ConnectDeviceIdsDiscarded,
         )
@@ -1283,6 +1316,10 @@ impl App {
     /// may refuse the cancel too, and the server lets them expire.
     fn end_served_session(&mut self, reason: String) -> Task<Message> {
         log::warn!("[CONNECT GRPC] This Cube's Connect session ended: {reason}");
+        let scrub = self
+            .connect_cache_scrub_target()
+            .map(ConnectCacheScrubTarget::into_task)
+            .unwrap_or_else(Task::none);
         let cancel = match (self.daemon.clone(), self.panels.current_mut()) {
             (daemon, Some(panel)) => panel.update(
                 daemon,
@@ -1299,7 +1336,29 @@ impl App {
             // It keeps the reopen notice (`revoke_local_connect_services`).
             self.revoke_local_connect_services();
         }
-        cancel
+        Task::batch([cancel, scrub])
+    }
+}
+
+pub(super) struct ConnectCacheScrubTarget {
+    pub(super) datadir: crate::dir::CoincubeDirectory,
+    pub(super) email: String,
+    pub(super) chains: Vec<crate::chain::ChainId>,
+    pub(super) issuer: Option<String>,
+}
+
+impl ConnectCacheScrubTarget {
+    pub(super) fn into_task(self) -> Task<Message> {
+        Task::future(async move {
+            crate::services::connect::client::cache::clear_tokens_in_chain_folders(
+                &self.datadir,
+                &self.email,
+                self.chains,
+                self.issuer.as_deref(),
+            )
+            .await;
+        })
+        .discard()
     }
 }
 
