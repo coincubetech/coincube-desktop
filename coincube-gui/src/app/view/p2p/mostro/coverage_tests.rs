@@ -920,6 +920,76 @@ async fn blossom_download_rejects_redirects_and_caps_chunked_streaming_bodies() 
     ok_srv.await.unwrap();
 }
 
+#[tokio::test]
+async fn pinned_blossom_client_disables_proxies_and_honors_pinned_addrs() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // A proxy listener that would hijack requests if `.no_proxy()` were missing.
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits_clone = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = proxy_listener.accept().await {
+            proxy_hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nhijack!")
+                .await;
+        }
+    });
+
+    // The pinned target listener serving two requests (one via poisoned builder,
+    // one via `build_pinned_client_for_addrs`).
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = target_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npinned-ok")
+                .await;
+        }
+    });
+
+    let synthetic_host = "blossom.example.invalid";
+    let pinned_url = format!("http://{}:{}/blob", synthetic_host, target_addr.port());
+
+    // Start from a builder explicitly configured with a proxy; `.no_proxy()`
+    // inside `configure_pinned_blossom_builder` must clear it so the request
+    // connects directly to `target_addr` instead of `proxy_addr`.
+    let poisoned_builder = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{}", proxy_addr)).unwrap());
+    let client = configure_pinned_blossom_builder(poisoned_builder, synthetic_host, &[target_addr])
+        .build()
+        .unwrap();
+    let body = download_from_client(&client, &pinned_url, 1024)
+        .await
+        .expect("pinned client must reach pinned target directly without proxy");
+    assert_eq!(body, b"pinned-ok");
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "proxy must never be contacted when .no_proxy() is configured"
+    );
+
+    // Also verify `build_pinned_client_for_addrs` reaches the pinned address directly.
+    let prod_client = build_pinned_client_for_addrs(synthetic_host, &[target_addr]).unwrap();
+    let prod_body = download_from_client(&prod_client, &pinned_url, 1024)
+        .await
+        .expect("production pinned client must route host to pinned socket addr");
+    assert_eq!(prod_body, b"pinned-ok");
+
+    target_task.await.unwrap();
+    proxy_task.abort();
+}
+
 #[test]
 fn validate_decrypted_image_accepts_bounded_jpeg_png_and_rejects_bombs_or_invalid() {
     use std::io::Cursor;

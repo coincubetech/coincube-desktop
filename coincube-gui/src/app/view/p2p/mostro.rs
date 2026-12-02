@@ -2299,8 +2299,35 @@ pub(crate) fn is_globally_routable_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Configure a locked-down Blossom HTTP client builder pinned to pre-validated
+/// socket addresses. Disables environment/system/configured proxies (`.no_proxy()`)
+/// so requests cannot bypass DNS pinning and SSRF public-IP validation via a
+/// proxy, and disables redirects so neither downloads nor Nostr upload auth
+/// headers can be redirected to an unvalidated host.
+fn configure_pinned_blossom_builder(
+    builder: reqwest::ClientBuilder,
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> reqwest::ClientBuilder {
+    builder
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(BLOSSOM_CONNECT_TIMEOUT)
+        .timeout(BLOSSOM_REQUEST_TIMEOUT)
+        .resolve_to_addrs(host, addrs)
+}
+
+fn build_pinned_client_for_addrs(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    configure_pinned_blossom_builder(reqwest::Client::builder(), host, addrs)
+        .build()
+        .map_err(|e| format!("HTTP client build failed: {e}"))
+}
+
 /// Resolve and pin a Blossom URL's DNS results to validated globally routable
-/// IP addresses, disabling redirects and applying bounded timeouts.
+/// IP addresses, disabling proxies and redirects and applying bounded timeouts.
 async fn build_pinned_blossom_client(
     raw_url: &str,
 ) -> Result<(reqwest::Client, reqwest::Url), String> {
@@ -2320,13 +2347,7 @@ async fn build_pinned_blossom_client(
             ));
         }
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(BLOSSOM_CONNECT_TIMEOUT)
-        .timeout(BLOSSOM_REQUEST_TIMEOUT)
-        .resolve_to_addrs(&host, &addrs)
-        .build()
-        .map_err(|e| format!("HTTP client build failed: {e}"))?;
+    let client = build_pinned_client_for_addrs(&host, &addrs)?;
     Ok((client, url))
 }
 
