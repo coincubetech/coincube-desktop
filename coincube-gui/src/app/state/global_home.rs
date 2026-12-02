@@ -8136,6 +8136,51 @@ mod tests {
             );
             assert_eq!(home.current_view.step, 3, "Sent");
         }
+
+        /// The Transfer signer's work outlives a change of route: its tagged
+        /// result, handled by the App while another panel is on screen,
+        /// still reaches the signer open on the Overview.
+        #[test]
+        fn the_app_hands_a_transfer_signer_result_to_the_open_signer_off_its_route() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let mut signed = step(&mut home, &daemon, &cache, sign_with_master_key());
+            assert!(
+                matches!(signed.as_slice(), [Message::TransferSignerResult { .. }]),
+                "{:?}",
+                signed
+            );
+            let signed = signed.remove(0);
+            assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, unsigned);
+
+            let root = tempfile::tempdir().unwrap();
+            let (mut app, _) = {
+                let _guard = crate::app::session::test_guard();
+                crate::app::shell_tests::bitcoin_app(root.path())
+            };
+            app.panels.global_home = home;
+            app.panels.current =
+                crate::app::menu::Menu::Vault(crate::app::menu::VaultSubMenu::PSBTs(None));
+            drop(app.update(signed));
+
+            let home = &app.panels.global_home;
+            assert!(home.signer_is_open());
+            let merged = &home.transfer_spend_tx.as_ref().unwrap().psbt;
+            assert_ne!(*merged, unsigned, "the open signer merged the signature");
+            assert!(crate::app::state::vault::psbt::signatures_finalize(
+                home.wallet.as_ref().unwrap(),
+                merged
+            ));
+        }
     }
 }
 
