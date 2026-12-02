@@ -16,7 +16,6 @@ on:
       - converted_to_draft
     branches:
       - master
-      - redesign
   workflow_dispatch:
     inputs:
       trace_syscalls:
