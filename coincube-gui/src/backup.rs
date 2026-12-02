@@ -188,7 +188,9 @@ impl Backup {
             WalletSettings::from_file(&network_dir, |settings| wallet.id() == settings.wallet_id())
                 .map_err(|_| Error::SettingsFromFile)?
         {
-            if let Ok(settings) = serde_json::to_value(&settings) {
+            // A backup file is copied freely: never let a session credential
+            // into it. Only this copy is cleared; settings.json is untouched.
+            if let Ok(settings) = serde_json::to_value(settings.without_session_credentials()) {
                 proprietary.insert(SETTINGS_KEY.to_string(), settings);
             }
             wallet_alias = settings.alias;
@@ -314,6 +316,21 @@ impl Backup {
             Ok(None)
         }
     }
+
+    /// The single wallet's settings embedded by [`Backup::from_app`], ready to
+    /// be written to a restored settings file: any legacy session credential
+    /// is dropped, the rest (including the retired-backend `email` and
+    /// `wallet_id`) is kept.
+    pub fn wallet_settings(&self) -> Result<Option<WalletSettings>, Error> {
+        let account = self.account()?;
+        if let Some(settings) = account.proprietary.get(SETTINGS_KEY) {
+            let settings: WalletSettings =
+                serde_json::from_value(settings.clone()).map_err(|_| Error::Json)?;
+            Ok(Some(settings.without_session_credentials()))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 async fn get_transactions(
@@ -402,8 +419,51 @@ pub struct Account {
     pub coins: BTreeMap<String, Coin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_tip: Option<ChainTip>,
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    /// Older backups may embed a legacy Liana Connect `refresh_token` in the
+    /// wallet settings; it is dropped as the file is read so no restore path
+    /// can carry it into a settings file.
+    #[serde(
+        default,
+        skip_serializing_if = "serde_json::Map::is_empty",
+        deserialize_with = "deserialize_proprietary"
+    )]
     pub proprietary: serde_json::Map<String, serde_json::Value>,
+}
+
+const REMOTE_BACKEND_AUTH_KEY: &str = "remote_backend_auth";
+const REFRESH_TOKEN_KEY: &str = "refresh_token";
+
+fn deserialize_proprietary<'de, D>(
+    deserializer: D,
+) -> Result<serde_json::Map<String, serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut proprietary = serde_json::Map::deserialize(deserializer)?;
+    drop_session_credentials(&mut proprietary);
+    Ok(proprietary)
+}
+
+/// Clear any legacy `refresh_token` in the embedded settings, whether they are
+/// one wallet's settings (what `from_app` writes) or a whole settings file.
+fn drop_session_credentials(proprietary: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(settings) = proprietary.get_mut(SETTINGS_KEY) else {
+        return;
+    };
+    let clear = |wallet: &mut Value| {
+        if let Some(auth) = wallet
+            .get_mut(REMOTE_BACKEND_AUTH_KEY)
+            .and_then(Value::as_object_mut)
+        {
+            if auth.contains_key(REFRESH_TOKEN_KEY) {
+                auth.insert(REFRESH_TOKEN_KEY.to_string(), Value::Null);
+            }
+        }
+    };
+    clear(settings);
+    if let Some(wallets) = settings.get_mut("wallets").and_then(Value::as_array_mut) {
+        wallets.iter_mut().for_each(clear);
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -574,5 +634,208 @@ mod test {
         // But it's the only mandatory field,  w/ accounts array
         let minimal = r#"{"network":"signet","accounts":[]}"#;
         let _parsed: Backup = serde_json::from_str(minimal).unwrap();
+    }
+
+    mod session_credentials {
+        use super::*;
+        use crate::app::settings::{update_settings_file, AuthConfig};
+        use coincube_core::{
+            descriptors::{CoincubePolicy, PathInfo},
+            miniscript::descriptor::DescriptorPublicKey,
+        };
+        use std::str::FromStr;
+
+        const TOKEN: &str = "legacy-liana-connect-refresh-token-5f3c9a";
+        const EMAIL: &str = "retired@example.com";
+        const REMOTE_WALLET_ID: &str = "liana-connect-wallet-42";
+
+        /// Existing public-only test keys. No seed, xprv or signing.
+        fn descriptor() -> CoincubeDescriptor {
+            let owner = DescriptorPublicKey::from_str("[aabbccdd]xpub68JJTXc1MWK8KLW4HGLXZBJknja7kDUJuFHnM424LbziEXsfkh1WQCiEjjHw4zLqSUm4rvhgyGkkuRowE9tCJSgt3TQB5J3SKAbZ2SdcKST/<0;1>/*").unwrap();
+            let recovery = DescriptorPublicKey::from_str("[aabbccdd]xpub68JJTXc1MWK8PEQozKsRatrUHXKFNkD1Cb1BuQU9Xr5moCv87anqGyXLyUd4KpnDyZgo3gz4aN1r3NiaoweFW8UutBsBbgKHzaD5HkTkifK/<0;1>/*").unwrap();
+            CoincubeDescriptor::new(
+                CoincubePolicy::new_legacy(
+                    PathInfo::Single(owner),
+                    BTreeMap::from([(144, PathInfo::Single(recovery))]),
+                )
+                .unwrap(),
+            )
+        }
+
+        fn retired_settings(wallet: &Wallet) -> WalletSettings {
+            WalletSettings {
+                name: wallet.name.clone(),
+                alias: Some("Retired Vault".into()),
+                descriptor_checksum: wallet.descriptor_checksum.clone(),
+                pinned_at: wallet.pinned_at,
+                keys: Vec::new(),
+                hardware_wallets: Vec::new(),
+                remote_backend_auth: Some(AuthConfig {
+                    email: EMAIL.into(),
+                    wallet_id: REMOTE_WALLET_ID.into(),
+                    refresh_token: Some(TOKEN.into()),
+                }),
+                start_internal_bitcoind: None,
+                pending_rescan: None,
+                keychain_keys_recorded: false,
+            }
+        }
+
+        async fn write_settings(dir: &crate::dir::NetworkDirectory, wallet: WalletSettings) {
+            update_settings_file(dir, |mut settings| {
+                settings.wallets.push(wallet);
+                Some(settings)
+            })
+            .await
+            .unwrap();
+        }
+
+        fn temp_root(label: &str) -> std::path::PathBuf {
+            let root = std::env::temp_dir().join(format!("{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            root
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn from_app_leaves_the_refresh_token_out_of_the_backup_file() {
+            let chain = ChainId::Bitcoin;
+            let descriptor = descriptor();
+            let root = temp_root("backup-session-credentials");
+            let daemon_root = root.join("daemon");
+            std::fs::create_dir_all(&daemon_root).unwrap();
+            let (daemon_config, handle) = coincubed::mcp_test_fixture::wallet_on_chain(
+                &daemon_root,
+                descriptor.clone(),
+                chain,
+            );
+            let daemon: Arc<dyn Daemon + Sync + Send> = Arc::new(
+                crate::daemon::embedded::EmbeddedDaemon::from_regtest_handle(daemon_config, handle),
+            );
+            let wallet = Arc::new(Wallet::new(descriptor).with_chain(chain));
+
+            let datadir = CoincubeDirectory::new(root.join("data"));
+            let network_dir = datadir.network_directory(chain);
+            write_settings(&network_dir, retired_settings(&wallet)).await;
+            let settings_path = network_dir.path().join("settings.json");
+            let live_before = std::fs::read(&settings_path).unwrap();
+            assert!(String::from_utf8_lossy(&live_before).contains(TOKEN));
+
+            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let backup = Backup::from_app(
+                datadir,
+                Arc::new(Config::new(false)),
+                wallet,
+                daemon.clone(),
+                &sender,
+            )
+            .await
+            .unwrap();
+
+            // The embedded settings have no refresh token, but keep the
+            // retired-backend identity.
+            let embedded = backup.wallet_settings().unwrap().unwrap();
+            let auth = embedded.remote_backend_auth.as_ref().unwrap();
+            assert_eq!(auth.refresh_token, None);
+            assert_eq!(auth.email, EMAIL);
+            assert_eq!(auth.wallet_id, REMOTE_WALLET_ID);
+            let raw = &backup.accounts[0].proprietary[SETTINGS_KEY];
+            assert_eq!(raw[REMOTE_BACKEND_AUTH_KEY][REFRESH_TOKEN_KEY], Value::Null);
+
+            // The token is nowhere in the file a user would save.
+            for serialized in [
+                serde_json::to_string(&backup).unwrap(),
+                serde_json::to_string_pretty(&backup).unwrap(),
+                backup.to_string(),
+            ] {
+                assert!(!serialized.contains(TOKEN));
+                assert!(serialized.contains(EMAIL));
+            }
+
+            // Exporting does not touch the live settings.json.
+            assert_eq!(std::fs::read(&settings_path).unwrap(), live_before);
+
+            daemon.stop().await.unwrap();
+            drop(daemon);
+            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(root))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn an_older_backup_with_a_refresh_token_imports_without_it() {
+            let chain = ChainId::Bitcoin;
+            let descriptor = descriptor();
+            let wallet = Wallet::new(descriptor.clone()).with_chain(chain);
+
+            // An older backup, as written before the token was cleared.
+            let mut account = Account::new(descriptor.to_string());
+            account.proprietary.insert(
+                SETTINGS_KEY.into(),
+                serde_json::to_value(retired_settings(&wallet)).unwrap(),
+            );
+            let mut old = Backup::from_descriptor(descriptor, chain.bitcoin_network());
+            old.accounts = vec![account];
+            let old_file = serde_json::to_string(&old).unwrap();
+            assert!(old_file.contains(TOKEN));
+
+            let root = temp_root("backup-legacy-token-import");
+            let path = root.join("wallet-backup.json");
+            std::fs::write(&path, &old_file).unwrap();
+
+            // The import entry point still accepts the file.
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            crate::export::from_backup(&sender, path).await.unwrap();
+            drop(sender);
+            let mut imported = None;
+            while let Some(progress) = receiver.recv().await {
+                if let Progress::WalletFromBackup((_, _, _, backup)) = progress {
+                    imported = Some(backup);
+                }
+            }
+            let imported = imported.expect("backup imported");
+            assert!(!imported.to_string().contains(TOKEN));
+
+            // Restoring its settings writes no token, and the retired Vault
+            // still explains where it lives.
+            let restored = imported.wallet_settings().unwrap().unwrap();
+            let network_dir = CoincubeDirectory::new(root.join("data")).network_directory(chain);
+            write_settings(&network_dir, restored).await;
+            let written =
+                std::fs::read_to_string(network_dir.path().join("settings.json")).unwrap();
+            assert!(!written.contains(TOKEN));
+
+            let reloaded =
+                WalletSettings::from_file(&network_dir, |s| s.wallet_id() == wallet.id())
+                    .unwrap()
+                    .unwrap();
+            let auth = reloaded.remote_backend_auth.unwrap();
+            assert_eq!(auth.refresh_token, None);
+            assert_eq!(auth.wallet_id, REMOTE_WALLET_ID);
+            let notice = auth.retired_backend_notice();
+            assert!(notice.contains("open it in the Liana desktop app"));
+            assert!(notice.contains(EMAIL));
+
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn a_whole_settings_file_embedded_in_a_backup_is_cleared_too() {
+            let wallet = Wallet::new(descriptor());
+            let settings = Settings {
+                wallets: vec![retired_settings(&wallet)],
+                ..Default::default()
+            };
+            let mut account = Account::new(descriptor().to_string());
+            account
+                .proprietary
+                .insert(SETTINGS_KEY.into(), serde_json::to_value(settings).unwrap());
+            let mut old = Backup::from_descriptor(descriptor(), Network::Bitcoin);
+            old.accounts = vec![account];
+            let parsed: Backup =
+                serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+            assert!(!parsed.to_string().contains(TOKEN));
+            assert!(parsed.to_string().contains(EMAIL));
+        }
     }
 }

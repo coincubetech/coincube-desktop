@@ -1606,6 +1606,18 @@ impl WalletSettings {
         Settings::from_file(network_dir).map(|cache| cache.wallets.into_iter().find(selecter))
     }
 
+    /// A copy fit for a file that is stored and copied freely, such as a wallet
+    /// backup: the legacy Liana Connect `refresh_token` is a session credential
+    /// and is cleared. `email` and `wallet_id` stay, since a restored retired
+    /// Vault needs them for its [`AuthConfig::retired_backend_notice`].
+    pub fn without_session_credentials(&self) -> Self {
+        let mut settings = self.clone();
+        if let Some(auth) = settings.remote_backend_auth.as_mut() {
+            auth.refresh_token = None;
+        }
+        settings
+    }
+
     pub fn keys_aliases(&self) -> HashMap<Fingerprint, String> {
         let mut map = HashMap::new();
         for key in self.keys.iter().filter(|k| !k.name.is_empty()) {
