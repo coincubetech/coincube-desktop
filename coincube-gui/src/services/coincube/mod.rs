@@ -3502,14 +3502,12 @@ pub struct UpsertRecoveryKitRequest<'a> {
 ///
 /// The enrolling desktop has already generated its own duress code and
 /// argon2id-hashed it; only `duress_code_hash` crosses the wire. The raw code
-/// lives solely in this desktop's `DuressLocalState`. `duress_crk_password_hash`
-/// is `None` for Tier 2/3 (no CRK), `Some(..)` for Tier 1 (Approach C).
+/// lives solely in this desktop's `DuressLocalState`. CDSK-4: no Recovery Kit
+/// password verifier can be serialized, even by the retained enrollment code.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollDuressRequest {
     pub all_clear_hash: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duress_crk_password_hash: Option<String>,
     pub unlock_delay_minutes: u32,
     pub device_fingerprint: String,
     pub duress_code_hash: String,
@@ -3693,11 +3691,10 @@ mod duress_check_outcome_tests {
     }
 }
 
-/// Typed failure modes for the password-gated recovery-kit download
-/// (Approach C, Phase 7). The server returns `423 Locked` with a
-/// discriminating `error.code` for both the duress-lock and
+/// Typed failure modes for the headerless recovery-kit download (CDSK-4).
+/// The server returns `423 Locked` with a discriminating `error.code` for both the duress-lock and
 /// trusted-device-delay cases; everything else collapses to `Invalid`
-/// (wrong password / malformed) or `Other`.
+/// (authentication / malformed request) or `Other`.
 #[derive(Debug)]
 pub enum DownloadError {
     /// `423 DURESS_LOCKED` — the account is in duress; the kit is withheld

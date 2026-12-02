@@ -51,12 +51,9 @@ pub enum RestoreError {
     /// caller needs (e.g. W14 wants a descriptor; the server-side
     /// kit is seed-only).
     HalfMissing,
-    /// Approach C (Phase 7): the server returned `423 DURESS_LOCKED` —
-    /// the account is in duress (typically because the user entered their
-    /// *duress* CRK password), so the kit is withheld until `unlock_at`.
-    /// From a legitimate user's perspective this reads like a normal
-    /// "can't download right now"; from an under-duress user's it's
-    /// plausibly deniable.
+    /// The server returned `423 DURESS_LOCKED`, so the kit is withheld until
+    /// `unlock_at`. CDSK-4 preserves this response handling, but kit passwords
+    /// are no longer sent to Connect to trigger duress.
     DuressLocked {
         unlock_at: Option<chrono::DateTime<chrono::Utc>>,
     },
@@ -170,9 +167,7 @@ pub async fn fetch_and_decrypt_wallet_kit(
     cube_id: u64,
     password: &Zeroizing<String>,
 ) -> Result<RecoveredKit, RestoreError> {
-    let kit = client
-        .download_recovery_kit(cube_id, password.as_str())
-        .await?;
+    let kit = client.download_recovery_kit(cube_id).await?;
     let cube = cube_id.to_string();
     let seed = if kit.encrypted_cube_seed.is_empty() {
         None
@@ -293,9 +288,7 @@ pub async fn fetch_and_decrypt_kit(
     cube_id: u64,
     password: &Zeroizing<String>,
 ) -> Result<DecryptedKit, RestoreError> {
-    let kit = client
-        .download_recovery_kit(cube_id, password.as_str())
-        .await?;
+    let kit = client.download_recovery_kit(cube_id).await?;
 
     // Empty strings on the wire mean "this half wasn't uploaded."
     // Treat them the same as `None` here so the caller can pattern-
@@ -660,7 +653,7 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn fetch_and_decrypt_kit_returns_both_halves() {
+    async fn fetch_and_decrypt_kit_returns_both_halves_without_password_header() {
         let password = pw("correct horse battery staple");
         let seed_ct = encrypt(
             &serde_json::to_vec(&sample_seed_blob()).unwrap(),
@@ -680,7 +673,14 @@ mod integration_tests {
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
             when.method(MockMethod::GET)
-                .path("/api/v1/connect/cubes/42/recovery-kit");
+                .path("/api/v1/connect/cubes/42/recovery-kit")
+                .matches(|request| {
+                    request.headers.as_ref().is_none_or(|headers| {
+                        headers
+                            .iter()
+                            .all(|(name, _)| !name.eq_ignore_ascii_case("X-CRK-Password-Hash"))
+                    })
+                });
             then.status(200)
                 .header("content-type", "application/json")
                 .json_body(json!({
@@ -706,6 +706,15 @@ mod integration_tests {
         assert!(kit.descriptor.is_some());
         assert_eq!(kit.seed.unwrap().cube.uuid, "cube-uuid");
         assert_eq!(kit.descriptor.unwrap().vault.name, "My Vault");
+
+        // The wallet-kind-aware restore entry point must keep the same
+        // password-local download contract.
+        let kit = fetch_and_decrypt_wallet_kit(&client, 42, &password)
+            .await
+            .expect("wallet kit fetch+decrypt should succeed");
+        mock.assert_hits(2);
+        assert_eq!(kit.seed.unwrap().cube.uuid, "cube-uuid");
+        assert!(matches!(kit.wallet, Some(RecoveredWalletBlob::Vault(_))));
     }
 
     #[tokio::test]
@@ -912,10 +921,8 @@ mod integration_tests {
 
     #[tokio::test]
     async fn fetch_and_decrypt_kit_423_duress_locked_maps_to_typed_variant() {
-        // Approach C headline case: entering the *duress* CRK password makes
-        // the server withhold the kit with `423 DURESS_LOCKED`. This must reach
-        // the UI as the typed `DuressLocked` variant (carrying `unlock_at`), not
-        // a generic error, so the cryptic-but-deniable cue renders.
+        // CDSK-4: a server-side lock still reaches the UI as the typed
+        // DuressLocked variant, even though no password is sent to Connect.
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
             when.method(MockMethod::GET)
