@@ -3643,16 +3643,29 @@ mod cube_signer_tests {
             value: Amount::from_sat(19_000),
             script_pubkey: witness_script.to_p2wsh(),
         };
-        let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(bitcoin::Transaction {
+        let funding = bitcoin::Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: bitcoin::absolute::LockTime::ZERO,
             input: vec![bitcoin::TxIn::default()],
+            output: vec![prevout.clone()],
+        };
+        let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: funding.compute_txid(),
+                    vout: 0,
+                },
+                ..bitcoin::TxIn::default()
+            }],
             output: vec![bitcoin::TxOut {
                 value: Amount::from_sat(18_000),
                 script_pubkey: ScriptBuf::new(),
             }],
         })
         .unwrap();
+        psbt.inputs[0].non_witness_utxo = Some(funding);
         psbt.inputs[0].witness_utxo = Some(prevout.clone());
         psbt.inputs[0].witness_script = Some(witness_script.clone());
         psbt.inputs[0]

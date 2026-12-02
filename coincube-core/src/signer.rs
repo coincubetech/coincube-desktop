@@ -950,22 +950,37 @@ impl MasterSigner {
 
     /// Sign all inputs of the given PSBT.
     ///
-    /// **This does not perform any check. It will blindly sign anything that's passed.**
+    /// Authenticates every input's previous output via `non_witness_utxo`
+    /// (`spend::authenticate_previous_output`) before computing any sighash so
+    /// a forged or unauthenticated `witness_utxo` can never be signed.
     pub fn sign_psbt(
         &self,
         mut psbt: Psbt,
         secp: &secp256k1::Secp256k1<secp256k1::All>,
     ) -> Result<Psbt, SignerError> {
+        if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
+            return Err(SignerError::InsanePsbt);
+        }
         let master_fingerprint = self.fingerprint(secp);
         let mut sighash_cache = sighash::SighashCache::new(&psbt.unsigned_tx);
 
-        let prevouts: Vec<_> = psbt
-            .inputs
-            .iter()
-            .filter_map(|psbt_in| psbt_in.witness_utxo.clone())
-            .collect();
-        if prevouts.len() != psbt.inputs.len() {
-            return Err(SignerError::IncompletePsbt);
+        let mut prevouts = Vec::with_capacity(psbt.inputs.len());
+        for (psbt_in, txin) in psbt.inputs.iter().zip(psbt.unsigned_tx.input.iter()) {
+            if psbt_in.witness_utxo.is_none() {
+                return Err(SignerError::IncompletePsbt);
+            }
+            let authenticated = crate::spend::authenticate_previous_output(
+                &txin.previous_output,
+                psbt_in.non_witness_utxo.as_ref(),
+                psbt_in.witness_utxo.as_ref(),
+            )
+            .map_err(|err| match err {
+                crate::spend::InputAuthError::MissingPreviousTransaction => {
+                    SignerError::IncompletePsbt
+                }
+                _ => SignerError::InsanePsbt,
+            })?;
+            prevouts.push(authenticated);
         }
 
         // Sign each input in the PSBT.
@@ -1589,23 +1604,34 @@ mod tests {
 
         // Create a dummy PSBT spending a coin from this descriptor with a single input and single
         // (external) output. We'll be modifying it as we go.
+        let make_funding = |output: bitcoin::TxOut, lock_height: u32| bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: absolute::LockTime::Blocks(
+                absolute::Height::from_consensus(lock_height).unwrap(),
+            ),
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![output],
+        };
         let spent_coin_desc = desc.receive_descriptor().derive(42.into(), &secp);
-        let mut psbt_in = PsbtIn::default();
-        spent_coin_desc.update_psbt_in(&mut psbt_in);
-        psbt_in.witness_utxo = Some(bitcoin::TxOut {
+        let first_prevout = bitcoin::TxOut {
             value: Amount::from_sat(19_000),
             script_pubkey: spent_coin_desc.script_pubkey(),
-        });
+        };
+        let first_funding = make_funding(first_prevout.clone(), 1);
+        let mut psbt_in = PsbtIn::default();
+        spent_coin_desc.update_psbt_in(&mut psbt_in);
+        psbt_in.witness_utxo = Some(first_prevout);
+        psbt_in.non_witness_utxo = Some(first_funding.clone());
         let mut dummy_psbt = Psbt {
             unsigned_tx: bitcoin::Transaction {
                 version: bitcoin::transaction::Version::TWO,
                 lock_time: absolute::LockTime::Blocks(absolute::Height::ZERO),
                 input: vec![bitcoin::TxIn {
                     sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    previous_output: bitcoin::OutPoint::from_str(
-                        "4613e078e4cdbb0fce1bc6e44b028f0e11621a134a1605efdc456c32d155c922:19",
-                    )
-                    .unwrap(),
+                    previous_output: bitcoin::OutPoint {
+                        txid: first_funding.compute_txid(),
+                        vout: 0,
+                    },
                     ..bitcoin::TxIn::default()
                 }],
                 output: vec![bitcoin::TxOut {
@@ -1669,12 +1695,15 @@ mod tests {
         // We can add another input to the PSBT. If we don't attach also another transaction input
         // it will fail.
         let other_spent_coin_desc = desc.receive_descriptor().derive(84.into(), &secp);
-        let mut psbt_in = PsbtIn::default();
-        other_spent_coin_desc.update_psbt_in(&mut psbt_in);
-        psbt_in.witness_utxo = Some(bitcoin::TxOut {
+        let second_prevout = bitcoin::TxOut {
             value: Amount::from_sat(19_000),
             script_pubkey: other_spent_coin_desc.script_pubkey(),
-        });
+        };
+        let second_funding = make_funding(second_prevout.clone(), 2);
+        let mut psbt_in = PsbtIn::default();
+        other_spent_coin_desc.update_psbt_in(&mut psbt_in);
+        psbt_in.witness_utxo = Some(second_prevout);
+        psbt_in.non_witness_utxo = Some(second_funding.clone());
         dummy_psbt.inputs.push(psbt_in);
         let psbt = dummy_psbt.clone();
         assert!(prim_signer_a
@@ -1688,10 +1717,10 @@ mod tests {
         dummy_psbt.unsigned_tx.input.push(bitcoin::TxIn {
             // Note the sequence can be different. We don't care.
             sequence: bitcoin::Sequence::ENABLE_LOCKTIME_NO_RBF,
-            previous_output: bitcoin::OutPoint::from_str(
-                "5613e078e4cdbb0fce1bc6e44b028f0e11621a134a1605efdc456c32d155c922:0",
-            )
-            .unwrap(),
+            previous_output: bitcoin::OutPoint {
+                txid: second_funding.compute_txid(),
+                vout: 0,
+            },
             ..bitcoin::TxIn::default()
         });
         let psbt = dummy_psbt.clone();
@@ -1776,6 +1805,21 @@ mod tests {
         let psbt = prim_signer_b.sign_psbt(psbt, &secp).unwrap();
         assert!(psbt.inputs[0].partial_sigs.is_empty());
         assert_eq!(psbt.inputs[1].partial_sigs.len(), 1);
+
+        // Missing `non_witness_utxo` or forged `witness_utxo.value` must be refused.
+        let mut missing_prevtx = dummy_psbt.clone();
+        missing_prevtx.inputs[0].non_witness_utxo = None;
+        assert!(matches!(
+            prim_signer_a.sign_psbt(missing_prevtx, &secp),
+            Err(SignerError::IncompletePsbt)
+        ));
+
+        let mut forged_utxo = dummy_psbt.clone();
+        forged_utxo.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(999_999);
+        assert!(matches!(
+            prim_signer_a.sign_psbt(forged_utxo, &secp),
+            Err(SignerError::InsanePsbt)
+        ));
     }
 
     #[test]
@@ -1851,23 +1895,34 @@ mod tests {
 
         // Create a dummy PSBT spending a coin from this descriptor with a single input and single
         // (external) output. We'll be modifying it as we go.
+        let make_funding = |output: bitcoin::TxOut, lock_height: u32| bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: absolute::LockTime::Blocks(
+                absolute::Height::from_consensus(lock_height).unwrap(),
+            ),
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![output],
+        };
         let spent_coin_desc = desc.receive_descriptor().derive(42.into(), &secp);
-        let mut psbt_in = PsbtIn::default();
-        spent_coin_desc.update_psbt_in(&mut psbt_in);
-        psbt_in.witness_utxo = Some(bitcoin::TxOut {
+        let first_prevout = bitcoin::TxOut {
             value: Amount::from_sat(19_000),
             script_pubkey: spent_coin_desc.script_pubkey(),
-        });
+        };
+        let first_funding = make_funding(first_prevout.clone(), 1);
+        let mut psbt_in = PsbtIn::default();
+        spent_coin_desc.update_psbt_in(&mut psbt_in);
+        psbt_in.witness_utxo = Some(first_prevout);
+        psbt_in.non_witness_utxo = Some(first_funding.clone());
         let mut dummy_psbt = Psbt {
             unsigned_tx: bitcoin::Transaction {
                 version: bitcoin::transaction::Version::TWO,
                 lock_time: absolute::LockTime::Blocks(absolute::Height::ZERO),
                 input: vec![bitcoin::TxIn {
                     sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    previous_output: bitcoin::OutPoint::from_str(
-                        "4613e078e4cdbb0fce1bc6e44b028f0e11621a134a1605efdc456c32d155c922:19",
-                    )
-                    .unwrap(),
+                    previous_output: bitcoin::OutPoint {
+                        txid: first_funding.compute_txid(),
+                        vout: 0,
+                    },
                     ..bitcoin::TxIn::default()
                 }],
                 output: vec![bitcoin::TxOut {
@@ -1931,12 +1986,15 @@ mod tests {
         // We can add another input to the PSBT. If we don't attach also another transaction input
         // it will fail.
         let other_spent_coin_desc = desc.receive_descriptor().derive(84.into(), &secp);
-        let mut psbt_in = PsbtIn::default();
-        other_spent_coin_desc.update_psbt_in(&mut psbt_in);
-        psbt_in.witness_utxo = Some(bitcoin::TxOut {
+        let second_prevout = bitcoin::TxOut {
             value: Amount::from_sat(19_000),
             script_pubkey: other_spent_coin_desc.script_pubkey(),
-        });
+        };
+        let second_funding = make_funding(second_prevout.clone(), 2);
+        let mut psbt_in = PsbtIn::default();
+        other_spent_coin_desc.update_psbt_in(&mut psbt_in);
+        psbt_in.witness_utxo = Some(second_prevout);
+        psbt_in.non_witness_utxo = Some(second_funding.clone());
         dummy_psbt.inputs.push(psbt_in);
         let psbt = dummy_psbt.clone();
         assert!(prim_signer_a
@@ -1950,10 +2008,10 @@ mod tests {
         dummy_psbt.unsigned_tx.input.push(bitcoin::TxIn {
             // Note the sequence can be different. We don't care.
             sequence: bitcoin::Sequence::ENABLE_LOCKTIME_NO_RBF,
-            previous_output: bitcoin::OutPoint::from_str(
-                "5613e078e4cdbb0fce1bc6e44b028f0e11621a134a1605efdc456c32d155c922:0",
-            )
-            .unwrap(),
+            previous_output: bitcoin::OutPoint {
+                txid: second_funding.compute_txid(),
+                vout: 0,
+            },
             ..bitcoin::TxIn::default()
         });
         let psbt = dummy_psbt.clone();
