@@ -827,6 +827,7 @@ impl PsbtState {
         let close = match self.modal.as_mut() {
             Some(PsbtModal::Sign(sign)) => {
                 sign.set_counted_signers(counted);
+                sign.clear_stale_partial_notice(&self.tx.psbt);
                 // Threshold close waits for any Keychain signature that is
                 // merged in memory but not yet durably persisted — otherwise a
                 // slow or failing persist would tear the picker down before the
@@ -2262,6 +2263,8 @@ pub struct SignModal {
     error: Option<Error>,
     /// A signer-specific limitation that should be visible inside the picker.
     signer_notice: Option<String>,
+    /// The merged PSBT a partial-signature notice was raised on.
+    partial_notice_psbt: Option<Psbt>,
     signing: HashSet<Fingerprint>,
     signed: HashSet<Fingerprint>,
     is_saved: bool,
@@ -2333,6 +2336,7 @@ impl SignModal {
             network,
             error: None,
             signer_notice: None,
+            partial_notice_psbt: None,
             signed,
             is_saved,
             display_modal: true,
@@ -2526,6 +2530,22 @@ impl SignModal {
     /// optimistic `signed.insert` on local-sign return is corrected here.
     pub fn set_counted_signers(&mut self, counted: HashSet<Fingerprint>) {
         self.signed = counted;
+    }
+
+    /// Drop the partial-signature notice once the PSBT is no longer the one
+    /// it was raised on: a signature from another path (a Mobile signer) has
+    /// landed since, so the inputs it says still need signatures may not.
+    pub fn clear_stale_partial_notice(&mut self, psbt: &Psbt) {
+        if self
+            .partial_notice_psbt
+            .as_ref()
+            .is_some_and(|raised_on| raised_on != psbt)
+        {
+            self.partial_notice_psbt = None;
+            if self.signer_notice.as_deref() == Some(SIGNED_ONLY_SOME_INPUTS) {
+                self.signer_notice = None;
+            }
+        }
     }
 
     /// True while the nested Keychain flow has a signature merged into the
@@ -3341,6 +3361,7 @@ impl SignModal {
     ) -> Task<Message> {
         self.error = None;
         self.signer_notice = None;
+        self.partial_notice_psbt = None;
         // Bring the picker back into view after a local sign
         // (the border-wallet path hides it during the async
         // reconstruction). The picker now closes only when the
@@ -3384,6 +3405,7 @@ impl SignModal {
             fingerprint,
         ) {
             self.signer_notice = Some(SIGNED_ONLY_SOME_INPUTS.to_string());
+            self.partial_notice_psbt = Some(tx.psbt.clone());
         }
         // Persist the *merged* PSBT (not the lone single-signer
         // result) so the daemon's stored copy always matches the
@@ -5717,6 +5739,84 @@ mod tests {
             assert!(state.modal.is_none(), "{:?}: the picker stayed open", chain);
             assert_eq!(state.tx.sigs.primary_path().sigs_count, 2);
             assert!(state.tx.path_ready().is_some());
+        }
+    }
+
+    /// The partial-signature notice describes the merge that raised it. When
+    /// a signature lands through another path (a Mobile signer's merge and
+    /// its reconcile), the notice goes; a reconcile with nothing new keeps it.
+    #[test]
+    fn a_later_signature_from_another_path_clears_the_partial_notice() {
+        use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture, unified};
+        type Sign = fn(&Psbt, &coincube_core::signer::MasterSigner) -> Psbt;
+        let cases: [(ChainId, Sign); 2] = [
+            (ChainId::BitcoinBlake2b, unified),
+            (ChainId::Bitcoin, legacy),
+        ];
+        for (chain, sign) in cases {
+            let f = two_input_fixture();
+            let secp = secp256k1::Secp256k1::new();
+            let fingerprints: Vec<Fingerprint> =
+                f.signers.iter().map(|s| s.fingerprint(&secp)).collect();
+            let wallet = Arc::new(Wallet::new(f.descriptor.clone()).with_chain(chain));
+            let tx = SpendTx::new(
+                None,
+                f.psbt.clone(),
+                Vec::new(),
+                &f.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            let mut state = PsbtState::new(wallet.clone(), tx, true);
+            state.modal = Some(PsbtModal::Sign(SignModal::new(
+                HashSet::new(),
+                wallet.clone(),
+                CoincubeDirectory::new(PathBuf::new()),
+                Network::Bitcoin,
+                true,
+                None,
+                None,
+                false,
+            )));
+            let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> =
+                Arc::new(Coincubed::new(Daemon::new(vec![]).run()));
+            let cache = Cache::default();
+            let notice = |state: &PsbtState| match &state.modal {
+                Some(PsbtModal::Sign(sign)) => sign.signer_notice.clone(),
+                _ => panic!("{:?}: the picker closed", chain),
+            };
+
+            let mut sparse = f.psbt.clone();
+            sparse.inputs[0] = sign(&f.psbt, &f.signers[0]).inputs[0].clone();
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprints[0], Ok(sparse)),
+            );
+            let _ = state.update(daemon.clone(), &cache, Message::Updated(Ok(())));
+            let _ = state.update(daemon.clone(), &cache, Message::Reconcile);
+            assert_eq!(
+                notice(&state).as_deref(),
+                Some(SIGNED_ONLY_SOME_INPUTS),
+                "{:?}",
+                chain
+            );
+
+            // A Mobile signer's result is merged in memory, then reconciled.
+            merge_signatures_for_chain(
+                uses_unified_signatures(&wallet),
+                &mut state.tx.psbt,
+                &sign(&f.psbt, &f.signers[1]),
+            )
+            .unwrap();
+            let _ = state.update(daemon.clone(), &cache, Message::Reconcile);
+            assert_eq!(notice(&state), None, "{:?}", chain);
+            match &state.modal {
+                Some(PsbtModal::Sign(sign)) => {
+                    assert_eq!(sign.signed, HashSet::from([fingerprints[1]]), "{:?}", chain)
+                }
+                _ => panic!("{:?}: the picker closed", chain),
+            }
         }
     }
     #[test]
