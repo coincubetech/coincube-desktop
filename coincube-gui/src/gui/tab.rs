@@ -11253,7 +11253,7 @@ mod launcher_sibling_sign_in_tests {
     }
 
     #[test]
-    fn a_same_account_sibling_refresh_keeps_the_home_session() {
+    fn a_same_account_sibling_sign_in_keeps_the_home_session() {
         let root = temp_root("same");
         let mut tab = enrolling_home_tab(&root, 7);
         let generation = home(&mut tab).connect_account.session_generation();
@@ -11294,10 +11294,10 @@ mod launcher_sibling_sign_in_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// The server accepts the enrollment, then a sibling refreshes the same
+    /// The server accepts the enrollment, then a sibling signs in to the same
     /// account before Home writes the duress PIN: it is written, once.
     #[test]
-    fn an_enrollment_finished_across_a_same_account_refresh_is_armed_once() {
+    fn an_enrollment_finished_across_a_same_account_sign_in_is_armed_once() {
         let root = temp_root("armed");
         write_one_cube(&root);
         let mut tab = enrolling_home_tab(&root, 7);

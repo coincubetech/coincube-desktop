@@ -14459,7 +14459,7 @@ mod admitted_session_tests {
     }
 
     #[test]
-    fn same_account_token_rotation_keeps_an_in_flight_enrollment() {
+    fn a_same_account_sibling_sign_in_keeps_an_in_flight_enrollment() {
         let mut panel = signed_in_shared_panel(7);
         panel.submitting_enrollment_for_test("1234", "synthetic-code");
         let generation = panel.session_generation();
@@ -14489,7 +14489,7 @@ mod admitted_session_tests {
     }
 
     #[test]
-    fn same_account_token_rotation_keeps_an_in_flight_disable() {
+    fn a_same_account_sibling_sign_in_keeps_an_in_flight_disable() {
         let mut panel = signed_in_shared_panel(7);
         panel.duress_locally_armed = true;
         panel.duress_disable = Some(submitting_disable());
