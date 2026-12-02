@@ -19,7 +19,7 @@ members = [
 # isolated dep graph and lets it run beside the gui via stdin/stdout IPC.
 # (This exclusion first existed because of breez-sdk-liquid, since removed.)
 # See coincube-spark-bridge/Cargo.toml for its own [workspace] block.
-exclude = ["coincube-spark-bridge", "vendor/branta", "vendor/keyring"]
+exclude = ["coincube-spark-bridge", "vendor/branta"]
 default-members = [
     "coincube-mcp",
     "coincube-core",
@@ -31,9 +31,6 @@ default-members = [
 ]
 
 [patch.crates-io]
-# keyring 3.3 labels arbitrary secret bytes as text/plain on Secret Service.
-# Keep the locked release and patch only its binary MIME type.
-keyring = { path = "vendor/keyring" }
 # async-hwi 0.0.32 pins bitbox-api 0.9, which cannot sign OP_RETURN outputs.
 # Vendor it with only the BitBox client updated to 0.11 (firmware >=9.24).
 async-hwi = { path = "vendor/async-hwi" }
