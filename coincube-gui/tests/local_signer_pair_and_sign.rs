@@ -416,6 +416,7 @@ async fn full_pair_then_sign_flow_via_offer_trust_path() {
         cert_der: identity.cert_der.clone(),
         key_der: identity.clone_key(),
     };
+    let pairing_dir = durable_pairing_test_dir();
     let paired = pairing_listener::run_pairing(
         identity_for_pair,
         decoded,
@@ -424,7 +425,7 @@ async fn full_pair_then_sign_flow_via_offer_trust_path() {
         vec![lan_binding::binding(DESC).fingerprint],
         lan_binding::binding(DESC).fingerprint,
         coincube_gui::chain::ChainId::Bitcoin,
-        &durable_pairing_test_dir(),
+        &pairing_dir,
         &Default::default(),
     )
     .await
@@ -473,7 +474,7 @@ async fn full_pair_then_sign_flow_via_offer_trust_path() {
             coincube_gui::chain::ChainId::Bitcoin,
         )
         .expect("vault policy"),
-        durable_pairing_test_dir(),
+        pairing_dir,
         Some(Arc::new(fresh_transport_key("desktop"))),
     );
 

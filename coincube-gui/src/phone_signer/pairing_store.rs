@@ -463,29 +463,37 @@ impl PairingStoreFile {
     }
 
     /// Decides whether a live hardware-list handle may be reused for the
-    /// current imported wallet. A valid newly paired row is not sufficient:
-    /// the handle captured the old row and old policy when it was dialled.
-    pub fn cached_imported_matches(
+    /// current Vault or imported wallet. A valid newly paired row is not
+    /// sufficient: the handle captured the old row and old policy when it was
+    /// dialled.
+    pub fn cached_signer_matches(
         &self,
         captured: &PairedPhone,
         captured_policy: &PhonePolicy,
         current_policy: &PhonePolicy,
     ) -> bool {
-        captured_policy.same_imported_authority(current_policy)
-            && self.unique_signer_for(captured, current_policy).is_ok()
+        let same_policy = match (captured_policy.kind(), current_policy.kind()) {
+            (PhonePolicyKind::Vault(_), PhonePolicyKind::Vault(_)) => {
+                captured_policy.descriptor() == current_policy.descriptor()
+                    && captured_policy.chain() == current_policy.chain()
+            }
+            (PhonePolicyKind::Imported { .. }, PhonePolicyKind::Imported { .. }) => {
+                captured_policy.same_imported_authority(current_policy)
+            }
+            _ => false,
+        };
+        same_policy && self.unique_signer_for(captured, current_policy).is_ok()
     }
 
     /// A hand-edited or partially migrated store with duplicate TLS identities
-    /// has no unambiguous current row. Never choose whichever entry appears
-    /// first when deciding imported signing authority.
+    /// or key IDs has no unambiguous current row. Applies to both Vault and
+    /// imported wallets so a locally unpaired or re-paired phone cannot reuse
+    /// stale signing authority.
     pub fn unique_signer_for<'a>(
         &self,
         phone: &'a PairedPhone,
         policy: &PhonePolicy,
     ) -> Result<&'a SignerBinding, String> {
-        if matches!(policy.kind(), PhonePolicyKind::Vault(_)) {
-            return phone.exact_signer_for(policy);
-        }
         let mut matching = self
             .phones
             .iter()
@@ -493,23 +501,31 @@ impl PairingStoreFile {
         let current = matching
             .next()
             .ok_or("This phone is no longer paired; pair it again.")?;
-        let revision = phone
-            .signer_binding
-            .as_ref()
-            .and_then(|binding| binding.imported_scope.as_ref())
-            .and_then(|scope| scope.pairing_revision.as_deref())
-            .filter(|revision| !revision.is_empty())
-            .ok_or("This imported phone pairing predates exact admission; pair it again.")?;
-        if matching.next().is_some()
-            || current
+        if matches!(policy.kind(), PhonePolicyKind::Imported { .. }) {
+            let revision = phone
+                .signer_binding
+                .as_ref()
+                .and_then(|binding| binding.imported_scope.as_ref())
+                .and_then(|scope| scope.pairing_revision.as_deref())
+                .filter(|revision| !revision.is_empty())
+                .ok_or("This imported phone pairing predates exact admission; pair it again.")?;
+            if current
                 .signer_binding
                 .as_ref()
                 .and_then(|binding| binding.imported_scope.as_ref())
                 .and_then(|scope| scope.pairing_revision.as_deref())
                 != Some(revision)
+            {
+                return Err("This phone pairing is ambiguous; pair it again.".into());
+            }
+        }
+        if matching.next().is_some()
+            || current.paired_at_unix != phone.paired_at_unix
             || current.vault_fingerprint != phone.vault_fingerprint
             || current.transport_pubkey != phone.transport_pubkey
             || current.signer_binding != phone.signer_binding
+            || current.network != phone.network
+            || current.capabilities != phone.capabilities
         {
             return Err("This phone pairing is ambiguous; pair it again.".into());
         }
@@ -522,9 +538,7 @@ impl PairingStoreFile {
             .count()
             != 1
         {
-            return Err(
-                "This imported Mobile key ID has more than one pairing; pair again.".into(),
-            );
+            return Err("This Mobile key ID has more than one pairing; pair again.".into());
         }
         Ok(binding)
     }
@@ -1714,5 +1728,119 @@ mod tests {
         let decoded: PairedPhone = serde_json::from_str(legacy).expect("decode legacy");
         assert_eq!(decoded.cert_pin[..4], [1, 2, 3, 4]);
         assert_eq!(decoded.name, "Legacy");
+    }
+
+    #[test]
+    fn vault_unique_signer_and_cached_signer_matches_revoke_unpaired_and_repaired_handles() {
+        use sha2::{Digest, Sha256};
+
+        let desc = "wsh(or_d(pk([f714c228/48'/0'/0'/2']xpub6F1e3x6S4nF6G967V434S3vV7gS2V8e3eW1sS5y3B3f5rG2p8G7n8K9d2b5X4M3S7v1N9b3C4v5B6n7M8k9L1p2Q3r4S5t6U7v8W9x0Y1z/<0;1>/*),and_v(v:pkh([2522f23c/48'/0'/0'/2']xpub6F1e3x6S4nF6G967V434S3vV7gS2V8e3eW1sS5y3B3f5rG2p8G7n8K9d2b5X4M3S7v1N9b3C4v5B6n7M8k9L1p2Q3r4S5t6U7v8W9x0Y1z/<0;1>/*),older(10))))";
+        // Use a real generated Vault descriptor so exact_signer parses cleanly.
+        let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+        let signer_a = coincube_core::signer::MasterSigner::generate(
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        )
+        .unwrap();
+        let signer_b = coincube_core::signer::MasterSigner::generate(
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        )
+        .unwrap();
+        let path: DerivationPath = "m/48'/0'/0'/2'".parse().unwrap();
+        let xpub_a = signer_a.xpub_at(&path, &secp);
+        let xpub_b = signer_b.xpub_at(&path, &secp);
+        let fp_a = signer_a.fingerprint(&secp);
+        let fp_b = signer_b.fingerprint(&secp);
+        let make_key = |fp: Fingerprint, xkey| {
+            use coincube_core::miniscript::descriptor::{
+                DerivPaths, DescriptorMultiXKey, DescriptorPublicKey, Wildcard,
+            };
+            DescriptorPublicKey::MultiXPub(DescriptorMultiXKey {
+                origin: Some((fp, path.clone())),
+                xkey,
+                derivation_paths: DerivPaths::new(vec![
+                    "m/0".parse().unwrap(),
+                    "m/1".parse().unwrap(),
+                ])
+                .unwrap(),
+                wildcard: Wildcard::Unhardened,
+            })
+        };
+        let policy_core = coincube_core::descriptors::CoincubePolicy::new_legacy(
+            coincube_core::descriptors::PathInfo::Single(make_key(fp_a, xpub_a)),
+            std::iter::once((
+                10,
+                coincube_core::descriptors::PathInfo::Single(make_key(fp_b, xpub_b)),
+            ))
+            .collect(),
+        )
+        .unwrap();
+        let _ = desc;
+        let vault_desc =
+            coincube_core::descriptors::CoincubeDescriptor::new(policy_core).to_string();
+        let policy = PhonePolicy::vault(&vault_desc, ChainId::Bitcoin).unwrap();
+        let other_chain_policy = PhonePolicy::vault(&vault_desc, ChainId::BitcoinBlake2b).unwrap();
+        let digest = Sha256::digest(vault_desc.as_bytes());
+        let vault_fp: Fingerprint = hex::encode(&digest[..4]).parse().unwrap();
+
+        let captured = PairedPhone {
+            signer_binding: Some(SignerBinding {
+                key_id: "42".into(),
+                xpub: xpub_a.to_string(),
+                fingerprint: fp_a,
+                descriptor_sha256: digest.to_vec(),
+                imported_scope: None,
+            }),
+            cert_pin: [0x11; 32],
+            name: "Vault phone".into(),
+            paired_at_unix: 1_700_000_000,
+            wallet_fingerprints: vec![fp_a],
+            vault_fingerprint: vault_fp,
+            transport_pubkey: vec![0x02; 33],
+            fallback_addr: None,
+            network: Some(ChainId::Bitcoin.api_str().into()),
+            capabilities: Vec::new(),
+        };
+
+        // Matching Vault row passes unique_signer_for and cached_signer_matches.
+        let store = PairingStoreFile {
+            phones: vec![captured.clone()],
+            pending_unpairs: Vec::new(),
+        };
+        assert!(store.unique_signer_for(&captured, &policy).is_ok());
+        assert!(store.cached_signer_matches(&captured, &policy, &policy));
+        assert!(!store.cached_signer_matches(&captured, &policy, &other_chain_policy));
+
+        // Unpairing removes the row -> rejected immediately.
+        let empty = PairingStoreFile::default();
+        assert!(empty.unique_signer_for(&captured, &policy).is_err());
+        assert!(!empty.cached_signer_matches(&captured, &policy, &policy));
+
+        // Re-pairing with a newer paired_at_unix revokes the stale handle.
+        let mut repaired = captured.clone();
+        repaired.paired_at_unix += 1;
+        let repaired_store = PairingStoreFile {
+            phones: vec![repaired.clone()],
+            pending_unpairs: Vec::new(),
+        };
+        assert!(repaired_store
+            .unique_signer_for(&captured, &policy)
+            .is_err());
+        assert!(!repaired_store.cached_signer_matches(&captured, &policy, &policy));
+        assert!(repaired_store.cached_signer_matches(&repaired, &policy, &policy));
+
+        // Duplicate cert_pin or duplicate key_id rows are rejected as ambiguous.
+        let dup_pin = PairingStoreFile {
+            phones: vec![captured.clone(), captured.clone()],
+            pending_unpairs: Vec::new(),
+        };
+        assert!(dup_pin.unique_signer_for(&captured, &policy).is_err());
+
+        let mut second_phone_same_key = captured.clone();
+        second_phone_same_key.cert_pin = [0x22; 32];
+        let dup_key = PairingStoreFile {
+            phones: vec![captured.clone(), second_phone_same_key],
+            pending_unpairs: Vec::new(),
+        };
+        assert!(dup_key.unique_signer_for(&captured, &policy).is_err());
     }
 }

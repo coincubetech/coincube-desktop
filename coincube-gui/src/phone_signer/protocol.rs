@@ -131,6 +131,59 @@ pub fn classify_envelope(envelope: LocalEnvelope) -> DispatchAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorrelatorCloseState {
+    Open,
+    Unpaired,
+    Disconnected,
+}
+
+struct CorrelatorState {
+    in_flight: HashMap<String, oneshot::Sender<SignResponse>>,
+    closed: CorrelatorCloseState,
+}
+
+impl CorrelatorState {
+    fn new() -> Self {
+        Self {
+            in_flight: HashMap::new(),
+            closed: CorrelatorCloseState::Open,
+        }
+    }
+
+    fn register(&mut self, session_id: String) -> oneshot::Receiver<SignResponse> {
+        let (tx, rx) = oneshot::channel();
+        match self.closed {
+            CorrelatorCloseState::Open => {
+                self.in_flight.insert(session_id, tx);
+            }
+            CorrelatorCloseState::Unpaired => {
+                let _ = tx.send(SignResponse::Error(phone_unpaired_text()));
+            }
+            CorrelatorCloseState::Disconnected => {
+                let _ = tx.send(SignResponse::Disconnected);
+            }
+        }
+        rx
+    }
+
+    fn close_disconnected(&mut self) {
+        if self.closed == CorrelatorCloseState::Open {
+            self.closed = CorrelatorCloseState::Disconnected;
+        }
+        for (_, tx) in self.in_flight.drain() {
+            let _ = tx.send(SignResponse::Disconnected);
+        }
+    }
+
+    fn close_unpaired(&mut self) {
+        self.closed = CorrelatorCloseState::Unpaired;
+        for (_, tx) in self.in_flight.drain() {
+            let _ = tx.send(SignResponse::Error(phone_unpaired_text()));
+        }
+    }
+}
+
 /// Demultiplexer over a [`super::transport::PairedReader`]. One
 /// reader task pulls envelopes off the wire and dispatches each
 /// `PartialSignature` / `SessionStatusUpdate` / `ErrorEnvelope` to
@@ -138,9 +191,11 @@ pub fn classify_envelope(envelope: LocalEnvelope) -> DispatchAction {
 ///
 /// `sign_tx` registers a oneshot before sending `PresentSession` and
 /// then waits on the receiver; the reader fires the matching sender
-/// when the partial arrives.
+/// when the partial arrives. Reader exit/unpair state lives under the
+/// same mutex as `in_flight` so `register()` after reader exit never
+/// hangs waiting for a 300s timeout.
 pub struct Correlator {
-    in_flight: Arc<Mutex<HashMap<String, oneshot::Sender<SignResponse>>>>,
+    state: Arc<Mutex<CorrelatorState>>,
     /// Read-half pump task. Polled via [`Self::is_alive`] so the hw
     /// refresh tick can detect a dead TLS session (the task exits as
     /// soon as `reader.recv()` returns Err) and force a re-dial,
@@ -162,7 +217,7 @@ pub enum SignResponse {
 
 async fn dispatch_read_action(
     action: DispatchAction,
-    in_flight: &Mutex<HashMap<String, oneshot::Sender<SignResponse>>>,
+    state: &Mutex<CorrelatorState>,
     unpaired: &AtomicBool,
 ) -> bool {
     match action {
@@ -171,8 +226,8 @@ async fn dispatch_read_action(
             partial,
         } => {
             let tx = {
-                let mut waiters = in_flight.lock().await;
-                waiters.remove(&session_id)
+                let mut guard = state.lock().await;
+                guard.in_flight.remove(&session_id)
             };
             if let Some(tx) = tx {
                 let _ = tx.send(SignResponse::Partial(partial));
@@ -180,25 +235,23 @@ async fn dispatch_read_action(
         }
         DispatchAction::TargetedError { session_id, text } => {
             let tx = {
-                let mut waiters = in_flight.lock().await;
-                waiters.remove(&session_id)
+                let mut guard = state.lock().await;
+                guard.in_flight.remove(&session_id)
             };
             if let Some(tx) = tx {
                 let _ = tx.send(SignResponse::Error(text));
             }
         }
         DispatchAction::BroadcastError(text) => {
-            let mut waiters = in_flight.lock().await;
-            for (_, tx) in waiters.drain() {
+            let mut guard = state.lock().await;
+            for (_, tx) in guard.in_flight.drain() {
                 let _ = tx.send(SignResponse::Error(text.clone()));
             }
         }
         DispatchAction::Unpaired => {
             unpaired.store(true, Ordering::SeqCst);
-            let mut waiters = in_flight.lock().await;
-            for (_, tx) in waiters.drain() {
-                let _ = tx.send(SignResponse::Error(phone_unpaired_text()));
-            }
+            let mut guard = state.lock().await;
+            guard.close_unpaired();
             return false;
         }
         DispatchAction::Ignore => {}
@@ -212,9 +265,8 @@ impl Correlator {
     /// The reader half is moved into the task so writers using the
     /// matching `PairedWriter` never contend with `recv().await`.
     pub fn spawn(reader: super::transport::PairedReader) -> Self {
-        let in_flight: Arc<Mutex<HashMap<String, oneshot::Sender<SignResponse>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let in_flight_for_reader = in_flight.clone();
+        let state = Arc::new(Mutex::new(CorrelatorState::new()));
+        let state_for_reader = state.clone();
         let unpaired = Arc::new(AtomicBool::new(false));
         let unpaired_for_reader = unpaired.clone();
         let reader = tokio::spawn(async move {
@@ -223,18 +275,17 @@ impl Correlator {
                 let envelope = match reader.recv().await {
                     Ok(env) => env,
                     Err(_) => {
-                        // Drain in-flight and notify each with
-                        // Disconnected so callers don't hang.
-                        let mut waiters = in_flight_for_reader.lock().await;
-                        for (_, tx) in waiters.drain() {
-                            let _ = tx.send(SignResponse::Disconnected);
-                        }
+                        // Mark closed and drain in-flight under the same mutex
+                        // so neither existing waiters nor concurrent/subsequent
+                        // `register()` calls can hang.
+                        let mut guard = state_for_reader.lock().await;
+                        guard.close_disconnected();
                         return;
                     }
                 };
                 if !dispatch_read_action(
                     classify_envelope(envelope),
-                    &in_flight_for_reader,
+                    &state_for_reader,
                     &unpaired_for_reader,
                 )
                 .await
@@ -244,23 +295,23 @@ impl Correlator {
             }
         });
         Self {
-            in_flight,
+            state,
             reader,
             unpaired,
         }
     }
 
     /// Register a oneshot for the given `session_id`. The matching
-    /// `Partial`/`Error` from the reader will fire it.
+    /// `Partial`/`Error` from the reader will fire it; if the reader has
+    /// already unpaired or disconnected, the returned receiver resolves
+    /// immediately with that outcome instead of hanging until timeout.
     pub async fn register(&self, session_id: String) -> oneshot::Receiver<SignResponse> {
-        let (tx, rx) = oneshot::channel();
-        self.in_flight.lock().await.insert(session_id, tx);
-        rx
+        self.state.lock().await.register(session_id)
     }
 
     /// Drop the registration for `session_id` (e.g. on cancel).
     pub async fn cancel(&self, session_id: &str) {
-        self.in_flight.lock().await.remove(session_id);
+        self.state.lock().await.in_flight.remove(session_id);
     }
 
     /// `true` while the reader task is still pumping envelopes off the
@@ -428,5 +479,28 @@ mod tests {
         // panic on it.
         let env = LocalEnvelope { payload: None };
         assert!(matches!(classify_envelope(env), DispatchAction::Ignore));
+    }
+
+    #[tokio::test]
+    async fn correlator_register_after_unpaired_or_disconnect_resolves_immediately() {
+        // Post-Unpaired: register() must resolve immediately with Error(phone_unpaired_text()).
+        let state = Mutex::new(CorrelatorState::new());
+        let unpaired = AtomicBool::new(false);
+        assert!(!dispatch_read_action(DispatchAction::Unpaired, &state, &unpaired).await);
+        assert!(unpaired.load(Ordering::SeqCst));
+        let rx = state.lock().await.register("late-session".into());
+        match rx.await.expect("oneshot resolved immediately") {
+            SignResponse::Error(msg) => assert_eq!(msg, phone_unpaired_text()),
+            other => panic!("expected Error(phone_unpaired_text()), got {:?}", other),
+        }
+
+        // Post-Disconnected: register() must resolve immediately with Disconnected.
+        let mut disc_state = CorrelatorState::new();
+        disc_state.close_disconnected();
+        let rx = disc_state.register("late-after-eof".into());
+        assert!(matches!(
+            rx.await.expect("oneshot resolved immediately"),
+            SignResponse::Disconnected
+        ));
     }
 }
