@@ -188,8 +188,11 @@ impl Backup {
             WalletSettings::from_file(&network_dir, |settings| wallet.id() == settings.wallet_id())
                 .map_err(|_| Error::SettingsFromFile)?
         {
-            if let Ok(settings) = serde_json::to_value(&settings) {
-                proprietary.insert(SETTINGS_KEY.to_string(), settings);
+            // A copy: the device's own settings file keeps what it holds.
+            let mut embedded = settings.clone();
+            drop_refresh_token(&mut embedded);
+            if let Ok(embedded) = serde_json::to_value(&embedded) {
+                proprietary.insert(SETTINGS_KEY.to_string(), embedded);
             }
             wallet_alias = settings.alias;
         }
@@ -304,15 +307,40 @@ impl Backup {
         }
     }
 
+    /// The settings this backup carries for its Vault, ready to be restored.
+    ///
+    /// `from_app` embeds the Vault's own [`WalletSettings`] entry; a backup
+    /// that embedded a whole settings file is read as well. Either way the
+    /// result never holds a Liana Connect refresh token, including when the
+    /// file comes from a release that still wrote one.
     pub fn settings(&self) -> Result<Option<Settings>, Error> {
         let account = self.account()?;
-        if let Some(settings) = account.proprietary.get(SETTINGS_KEY) {
-            let settings: Settings =
-                serde_json::from_value(settings.clone()).map_err(|_| Error::Json)?;
-            Ok(Some(settings))
-        } else {
-            Ok(None)
-        }
+        let Some(embedded) = account.proprietary.get(SETTINGS_KEY) else {
+            return Ok(None);
+        };
+        // The entry is tried first: every field of `Settings` is optional, so
+        // it would accept an entry too and come back with no wallet in it.
+        let mut settings = match serde_json::from_value::<WalletSettings>(embedded.clone()) {
+            Ok(wallet) => Settings {
+                wallets: vec![wallet],
+                ..Settings::default()
+            },
+            Err(_) => serde_json::from_value(embedded.clone()).map_err(|_| Error::Json)?,
+        };
+        settings.wallets.iter_mut().for_each(drop_refresh_token);
+        Ok(Some(settings))
+    }
+}
+
+/// A backup file is meant to be stored and copied freely, so it must not carry
+/// a session credential. Only the legacy refresh token goes: the account email
+/// and wallet id stay, as a restored retired Vault needs them to tell its user
+/// where the wallet still lives ([`AuthConfig::retired_backend_notice`]).
+///
+/// [`AuthConfig::retired_backend_notice`]: crate::app::settings::AuthConfig::retired_backend_notice
+fn drop_refresh_token(settings: &mut WalletSettings) {
+    if let Some(auth) = settings.remote_backend_auth.as_mut() {
+        auth.refresh_token = None;
     }
 }
 
@@ -517,6 +545,407 @@ mod test {
             "accounts": [], "network": "bitcoin", "chain": "unknown-fork"
         }))
         .is_err());
+    }
+
+    const LEGACY_DESCRIPTOR: &str = "wsh(or_d(pk([f5acc2fd]tpubD6NzVbkrYhZ4YgUx2ZLNt2rLYAMTdYysCRzKoLu2BeSHKvzqPaBDvf17GeBPnExUVPkuBpx4kniP964e2MxyzzazcXLptxLXModSVCVEV1T/<0;1>/*),and_v(v:pkh([8a64f2a9]tpubD6NzVbkrYhZ4WmzFjvQrp7sDa4ECUxTi9oby8K4FZkd3XCBtEdKwUiQyYJaxiJo5y42gyDWEczrFpozEjeLxMPxjf2WtkfcbpUdfvNnozWF/<0;1>/*),older(10))))#d72le4dr";
+    const LEGACY_EMAIL: &str = "alex@example.test";
+    const LEGACY_WALLET_ID: &str = "legacy-wallet";
+    // Not a credential: a marker unique enough to search a whole file for.
+    const LEGACY_REFRESH_TOKEN: &str = "fixture-legacy-refresh-9c1e7a";
+
+    /// The settings entry of a Vault created on the retired Liana Connect
+    /// backend, as an older release wrote it: with the session's refresh token.
+    fn legacy_wallet_settings() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Coincube-d72le4dr",
+            "alias": "Family vault",
+            "descriptor_checksum": "d72le4dr",
+            "pinned_at": null,
+            "remote_backend_auth": {
+                "email": LEGACY_EMAIL,
+                "wallet_id": LEGACY_WALLET_ID,
+                "refresh_token": LEGACY_REFRESH_TOKEN,
+            },
+            "start_internal_bitcoind": null,
+        })
+    }
+
+    /// Answers what `Backup::from_app` asks of a daemon, for an empty wallet.
+    #[derive(Debug)]
+    struct EmptyWalletDaemon;
+
+    #[async_trait::async_trait]
+    impl Daemon for EmptyWalletDaemon {
+        fn backend(&self) -> crate::daemon::DaemonBackend {
+            crate::daemon::DaemonBackend::EmbeddedCoincubed(None)
+        }
+
+        fn config(&self) -> Option<&coincubed::config::Config> {
+            None
+        }
+
+        async fn is_alive(
+            &self,
+            _datadir: &CoincubeDirectory,
+            _network: Network,
+        ) -> Result<(), DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn stop(&self) -> Result<(), DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn get_info(&self) -> Result<crate::daemon::model::GetInfoResult, DaemonError> {
+            use std::str::FromStr;
+
+            Ok(crate::daemon::model::GetInfoResult {
+                version: "test".into(),
+                network: Network::Bitcoin,
+                chain_id: Some(ChainId::Bitcoin),
+                block_height: 100,
+                sync: 1.0,
+                descriptors: coincubed::commands::GetInfoDescriptors {
+                    main: CoincubeDescriptor::from_str(LEGACY_DESCRIPTOR)
+                        .unwrap()
+                        .into(),
+                },
+                imported_wallet: None,
+                rescan_progress: None,
+                refused_reorg_depth: None,
+                chain_divergence: false,
+                timestamp: 1_720_000_000,
+                last_poll_timestamp: None,
+                history_sync: Default::default(),
+                receive_index: 3,
+                change_index: 1,
+            })
+        }
+
+        async fn request_sync(&self) -> Result<(), DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn get_new_address(
+            &self,
+        ) -> Result<crate::daemon::model::GetAddressResult, DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn list_revealed_addresses(
+            &self,
+            _is_change: bool,
+            _exclude_used: bool,
+            _limit: usize,
+            _start_index: Option<miniscript::bitcoin::bip32::ChildNumber>,
+        ) -> Result<crate::daemon::model::ListRevealedAddressesResult, DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn update_deriv_indexes(
+            &self,
+            _receive: Option<u32>,
+            _change: Option<u32>,
+        ) -> Result<coincubed::commands::UpdateDerivIndexesResult, DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn list_coins(
+            &self,
+            _statuses: &[CoinStatus],
+            _outpoints: &[miniscript::bitcoin::OutPoint],
+        ) -> Result<crate::daemon::model::ListCoinsResult, DaemonError> {
+            Ok(crate::daemon::model::ListCoinsResult { coins: Vec::new() })
+        }
+
+        async fn list_spend_txs(
+            &self,
+        ) -> Result<crate::daemon::model::ListSpendResult, DaemonError> {
+            Ok(crate::daemon::model::ListSpendResult {
+                spend_txs: Vec::new(),
+            })
+        }
+
+        async fn create_spend_tx(
+            &self,
+            _coins_outpoints: &[miniscript::bitcoin::OutPoint],
+            _destinations: &HashMap<
+                miniscript::bitcoin::Address<miniscript::bitcoin::address::NetworkUnchecked>,
+                u64,
+            >,
+            _feerate_vb: u64,
+            _change_address: Option<
+                miniscript::bitcoin::Address<miniscript::bitcoin::address::NetworkUnchecked>,
+            >,
+        ) -> Result<crate::daemon::model::CreateSpendResult, DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn rbf_psbt(
+            &self,
+            _txid: &Txid,
+            _is_cancel: bool,
+            _feerate_vb: Option<u64>,
+        ) -> Result<crate::daemon::model::CreateSpendResult, DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn update_spend_tx(
+            &self,
+            _psbt: &miniscript::bitcoin::psbt::Psbt,
+        ) -> Result<(), DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn delete_spend_tx(&self, _txid: &Txid) -> Result<(), DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn broadcast_spend_tx(&self, _txid: &Txid) -> Result<(), DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn start_rescan(&self, _t: u32) -> Result<(), DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn list_confirmed_txs(
+            &self,
+            _start: u32,
+            _end: u32,
+            _limit: u64,
+        ) -> Result<crate::daemon::model::ListTransactionsResult, DaemonError> {
+            Ok(crate::daemon::model::ListTransactionsResult {
+                transactions: Vec::new(),
+            })
+        }
+
+        async fn create_recovery(
+            &self,
+            _address: miniscript::bitcoin::Address<miniscript::bitcoin::address::NetworkUnchecked>,
+            _coins_outpoints: &[miniscript::bitcoin::OutPoint],
+            _feerate_vb: u64,
+            _sequence: Option<u16>,
+        ) -> Result<miniscript::bitcoin::psbt::Psbt, DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn list_txs(
+            &self,
+            _txid: &[Txid],
+        ) -> Result<crate::daemon::model::ListTransactionsResult, DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn get_labels(
+            &self,
+            _labels: &std::collections::HashSet<coincubed::commands::LabelItem>,
+        ) -> Result<HashMap<String, String>, DaemonError> {
+            Ok(HashMap::new())
+        }
+
+        async fn update_labels(
+            &self,
+            _labels: &HashMap<coincubed::commands::LabelItem, Option<String>>,
+        ) -> Result<(), DaemonError> {
+            unreachable!("a backup does not ask this")
+        }
+
+        async fn get_labels_bip329(
+            &self,
+            _offset: u32,
+            _limit: u32,
+        ) -> Result<bip329::Labels, DaemonError> {
+            Ok(bip329::Labels::new(Vec::new()))
+        }
+    }
+
+    /// A backup exported from a device whose `settings.json` still holds a
+    /// legacy Liana Connect refresh token, with that file's bytes before and
+    /// after the export.
+    struct LegacyExport {
+        backup: Backup,
+        settings_before: Vec<u8>,
+        settings_after: Vec<u8>,
+    }
+
+    async fn export_legacy_vault() -> LegacyExport {
+        use std::str::FromStr;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let network_dir = datadir.network_directory(ChainId::Bitcoin);
+        std::fs::create_dir_all(network_dir.path()).unwrap();
+        let settings_path = network_dir
+            .path()
+            .join(crate::app::settings::SETTINGS_FILE_NAME);
+        let settings_before = serde_json::to_vec_pretty(
+            &serde_json::json!({ "wallets": [legacy_wallet_settings()] }),
+        )
+        .unwrap();
+        std::fs::write(&settings_path, &settings_before).unwrap();
+
+        let wallet = Arc::new(Wallet::new(
+            CoincubeDescriptor::from_str(LEGACY_DESCRIPTOR).unwrap(),
+        ));
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let backup = Backup::from_app(
+            datadir,
+            Arc::new(Config::new(false)),
+            wallet,
+            Arc::new(EmptyWalletDaemon),
+            &sender,
+        )
+        .await
+        .expect("the legacy Vault's backup is built");
+
+        LegacyExport {
+            backup,
+            settings_before,
+            settings_after: std::fs::read(&settings_path).unwrap(),
+        }
+    }
+
+    /// A backup file as a release that still embedded the refresh token wrote
+    /// it. `settings` is the value stored under the account's settings key.
+    fn older_backup_file(settings: serde_json::Value) -> String {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "Coincube-d72le4dr",
+            "accounts": [{
+                "name": "Coincube-d72le4dr",
+                "descriptor": LEGACY_DESCRIPTOR,
+                "timestamp": 1_720_000_000,
+                "proprietary": { "settings": settings, "coincube_version": "1.0.0" },
+            }],
+            "network": "signet",
+            "date": 1_720_000_000,
+            "version": 0,
+        }))
+        .unwrap()
+    }
+
+    /// Runs the file through the installer's "import a backup" path.
+    async fn import_backup_file(contents: &str) -> Backup {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("older-backup.json");
+        std::fs::write(&path, contents).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        crate::export::from_backup(&sender, path)
+            .await
+            .expect("an older backup is still imported");
+        drop(sender);
+        while let Some(progress) = receiver.recv().await {
+            if let Progress::WalletFromBackup((_, _, _, backup)) = progress {
+                return backup;
+            }
+        }
+        panic!("the import produced no wallet");
+    }
+
+    fn only_wallet(settings: &Settings) -> &WalletSettings {
+        assert_eq!(settings.wallets.len(), 1, "one Vault is restored");
+        &settings.wallets[0]
+    }
+
+    #[tokio::test]
+    async fn a_backup_built_from_the_app_carries_no_refresh_token() {
+        let export = export_legacy_vault().await;
+
+        let embedded = export.backup.accounts[0]
+            .proprietary
+            .get(SETTINGS_KEY)
+            .expect("the Vault's settings are embedded");
+        assert_eq!(
+            embedded["remote_backend_auth"]["refresh_token"],
+            Value::Null
+        );
+        let settings = export.backup.settings().unwrap().unwrap();
+        let auth = only_wallet(&settings).remote_backend_auth.as_ref().unwrap();
+        assert_eq!(auth.refresh_token, None);
+
+        // What `export::app_backup` writes to the file, and the compact form.
+        for file in [
+            serde_json::to_string_pretty(&export.backup).unwrap(),
+            serde_json::to_string(&export.backup).unwrap(),
+        ] {
+            assert!(
+                !file.contains(LEGACY_REFRESH_TOKEN),
+                "the backup file must not carry the refresh token"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restored_retired_vault_still_shows_its_open_in_liana_notice() {
+        let export = export_legacy_vault().await;
+        let file = serde_json::to_string_pretty(&export.backup).unwrap();
+
+        let restored = import_backup_file(&file).await.settings().unwrap().unwrap();
+        let auth = only_wallet(&restored)
+            .remote_backend_auth
+            .as_ref()
+            .expect("a restored retired Vault is still known as one");
+
+        assert_eq!(auth.email, LEGACY_EMAIL);
+        assert_eq!(auth.wallet_id, LEGACY_WALLET_ID);
+        let notice = auth.retired_backend_notice();
+        assert!(
+            notice.contains("open it in the Liana desktop app"),
+            "{}",
+            notice
+        );
+        assert!(notice.contains(LEGACY_EMAIL), "{}", notice);
+    }
+
+    #[tokio::test]
+    async fn exporting_a_backup_leaves_the_live_settings_file_untouched() {
+        let export = export_legacy_vault().await;
+
+        assert_eq!(export.settings_after, export.settings_before);
+        // The device keeps its token: only the copy in the backup loses it.
+        assert!(String::from_utf8(export.settings_after)
+            .unwrap()
+            .contains(LEGACY_REFRESH_TOKEN));
+    }
+
+    #[tokio::test]
+    async fn importing_an_older_backup_drops_its_refresh_token() {
+        // Older releases embedded either the Vault's own settings entry or the
+        // whole settings file.
+        let shapes = [
+            legacy_wallet_settings(),
+            serde_json::json!({ "wallets": [legacy_wallet_settings()] }),
+        ];
+        for embedded in shapes {
+            let file = older_backup_file(embedded);
+            assert!(file.contains(LEGACY_REFRESH_TOKEN), "fixture has a token");
+
+            let restored = import_backup_file(&file).await.settings().unwrap().unwrap();
+
+            let auth = only_wallet(&restored).remote_backend_auth.as_ref().unwrap();
+            assert_eq!(auth.refresh_token, None);
+            assert_eq!(auth.email, LEGACY_EMAIL);
+            assert_eq!(auth.wallet_id, LEGACY_WALLET_ID);
+
+            // Write them as a restore would, and read the file that results.
+            let root = tempfile::tempdir().unwrap();
+            let network_dir = CoincubeDirectory::new(root.path().to_path_buf())
+                .network_directory(Network::Signet);
+            crate::app::settings::update_settings_file(&network_dir, |_| Some(restored))
+                .await
+                .unwrap();
+            let written = std::fs::read_to_string(
+                network_dir
+                    .path()
+                    .join(crate::app::settings::SETTINGS_FILE_NAME),
+            )
+            .unwrap();
+            assert!(written.contains(LEGACY_EMAIL), "{}", written);
+            assert!(
+                !written.contains(LEGACY_REFRESH_TOKEN),
+                "the restored settings file must not carry the refresh token"
+            );
+        }
     }
 
     fn round_trip(backup: &Backup) -> bool {
