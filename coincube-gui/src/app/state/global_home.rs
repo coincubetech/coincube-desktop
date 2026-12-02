@@ -1163,12 +1163,12 @@ impl State for GlobalHome {
                         fee_sat,
                     ),
                     HomeMessage::ConfirmSparkSend => self.confirm_spark_send(cache),
-                    HomeMessage::SparkTransferFinished {
+                    HomeMessage::TransferFinished {
                         generation,
                         direction,
                         amount_sat,
                         result,
-                    } => self.on_spark_transfer_finished(
+                    } => self.on_transfer_finished(
                         daemon, cache, generation, direction, amount_sat, result,
                     ),
                     HomeMessage::TransferBroadcast {
@@ -1276,7 +1276,6 @@ impl State for GlobalHome {
                         self.on_spark_payment_succeeded(amount_sat)
                     }
 
-                    HomeMessage::TransferSuccessful => self.on_transfer_successful(),
                     HomeMessage::BackToHome => self.back_to_home(),
                     HomeMessage::TransferDestinationReady {
                         generation,
@@ -1578,7 +1577,7 @@ impl GlobalHome {
         };
         let txid = spend_tx.psbt.unsigned_tx.compute_txid();
         let daemon_clone = daemon.clone();
-        let to_kind = transfer_direction.to_kind();
+        let generation = self.transfer_request_generation;
         let Ok(amount_sat) = Amount::from_str_in(
             &self.entered_amount.value,
             if matches!(self.transfer_unit, BitcoinDisplayUnit::BTC) {
@@ -1626,40 +1625,18 @@ impl GlobalHome {
                 }
                 Ok(())
             },
-            move |result| Self::vault_broadcast_message(to_kind, amount_sat, result),
-        )
-    }
-
-    fn vault_broadcast_message(
-        to_kind: WalletKind,
-        amount_sat: u64,
-        result: Result<(), String>,
-    ) -> Message {
-        match result {
-            Ok(()) => match to_kind {
-                // Vault→Spark: reuse the Spark-send
-                // success handler so both legs land
-                // in the same `PendingDeposit` state.
-                WalletKind::Spark => {
-                    Message::View(view::Message::Home(HomeMessage::TransferBroadcast {
-                        amount_sat,
-                        destination_kind: to_kind,
-                    }))
-                }
-                // Vault to Vault is only ever
-                // another Cube's Vault: nothing is
-                // pending in this Cube.
-                WalletKind::Vault => {
-                    Message::View(view::Message::Home(HomeMessage::TransferSuccessful))
-                }
+            move |result| {
+                Message::View(view::Message::Home(HomeMessage::TransferFinished {
+                    generation,
+                    direction: transfer_direction,
+                    amount_sat,
+                    result: result.map_err(|detail| TransferError::BroadcastFailed {
+                        from: WalletKind::Vault,
+                        detail,
+                    }),
+                }))
             },
-            Err(e) => Message::View(view::Message::Home(HomeMessage::Error(
-                TransferError::BroadcastFailed {
-                    from: WalletKind::Vault,
-                    detail: e,
-                },
-            ))),
-        }
+        )
     }
 
     fn sign_vault_transfer_tx(
@@ -2458,7 +2435,7 @@ impl GlobalHome {
                         detail: error.to_string(),
                     },
                 });
-                Message::View(view::Message::Home(HomeMessage::SparkTransferFinished {
+                Message::View(view::Message::Home(HomeMessage::TransferFinished {
                     generation,
                     direction,
                     amount_sat: transfer_amount.to_sat(),
@@ -2468,7 +2445,7 @@ impl GlobalHome {
         )
     }
 
-    fn on_spark_transfer_finished(
+    fn on_transfer_finished(
         &mut self,
         daemon: Option<Arc<dyn Daemon + Sync + Send>>,
         cache: &Cache,
@@ -3524,20 +3501,6 @@ impl GlobalHome {
         self.set_entered_amount(self.max_transfer_amount(source, cache));
         self.transfer_max = Some(source);
         self.validate_entered_amount(cache);
-        Task::none()
-    }
-
-    fn on_transfer_successful(&mut self) -> Task<Message> {
-        self.current_view.next();
-        self.is_sending = false;
-        // A Vault-to-Vault transfer goes to another Cube; it
-        // locks again now that the transaction is broadcast.
-        if self
-            .transfer_direction
-            .is_some_and(|direction| direction.is_other_cube())
-        {
-            self.finish_other_cube();
-        }
         Task::none()
     }
 
@@ -6526,22 +6489,22 @@ mod tests {
                 // The broadcast was already out: it completes to Sent, through
                 // the callback each route really uses.
                 let mut done = setup();
-                send(&mut done, &cache, success_callback(direction));
+                let message = success_callback(&done, direction);
+                send(&mut done, &cache, message);
                 assert!(!done.is_sending);
                 assert_eq!(done.current_view.step, 3, "{:?}", direction);
                 assert!(done.other_scope.is_none() && done.other_address.is_none());
             }
         }
 
-        /// The message a successful Vault → another Cube broadcast delivers:
-        /// to its Spark, the deposit is reported like a Spark-bound transfer.
-        fn success_callback(direction: TransferDirection) -> HomeMessage {
-            match direction {
-                TransferDirection::VaultToOtherSpark => HomeMessage::TransferBroadcast {
-                    amount_sat: 100_000,
-                    destination_kind: WalletKind::Spark,
-                },
-                _ => HomeMessage::TransferSuccessful,
+        /// The message a successful Vault → another Cube broadcast delivers
+        /// for the transfer `home` is on.
+        fn success_callback(home: &GlobalHome, direction: TransferDirection) -> HomeMessage {
+            HomeMessage::TransferFinished {
+                generation: home.transfer_request_generation,
+                direction,
+                amount_sat: 100_000,
+                result: Ok(()),
             }
         }
 
@@ -6717,7 +6680,8 @@ mod tests {
                 assert!(!signed.is_sending, "{:?}: nothing broadcast", direction);
 
                 let mut done = at_review();
-                send(&mut done, &cache, success_callback(direction));
+                let message = success_callback(&done, direction);
+                send(&mut done, &cache, message);
                 assert_eq!(done.current_view.step, 3, "{:?}: Sent", direction);
                 assert!(done.other_locked_again, "{:?}", direction);
             }
@@ -7563,7 +7527,8 @@ mod tests {
             home.transfer_to = None;
             home.other_address = Some(checked_other_address());
             // The Vault broadcast reports a Vault destination as success.
-            send(&mut home, &cache, HomeMessage::TransferSuccessful);
+            let message = success_callback(&home, TransferDirection::VaultToOtherCube);
+            send(&mut home, &cache, message);
             assert_eq!(home.current_view.step, 3);
             assert_eq!(home.pending_vault_receive_sats, 0);
             assert!(home.other_address.is_none(), "the other Cube locked again");
@@ -7865,6 +7830,83 @@ mod tests {
             );
             assert!(!home.is_sending);
             assert_eq!(home.current_view.step, 3, "Sent");
+        }
+
+        /// The Vault broadcast's result belongs to the transfer that was
+        /// confirmed. Arriving after the user went back to Amount, or back
+        /// to a new Review, it neither advances the step, ends the new
+        /// attempt's sending state nor marks a pending deposit.
+        #[test]
+        fn a_late_vault_broadcast_result_never_advances_a_new_attempt() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            for outcome in [true, false] {
+                let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+                let cache = transfer_cache();
+                settle(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::SignVaultTransferTx),
+                );
+                settle(&mut home, &daemon, &cache, sign_with_master_key());
+                assert!(home.transfer_signed);
+                let late = step(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::ConfirmTransfer),
+                );
+                assert!(home.is_sending);
+                let (generation, direction, amount_sat) = match late.as_slice() {
+                    [Message::View(view::Message::Home(HomeMessage::TransferFinished {
+                        generation,
+                        direction,
+                        amount_sat,
+                        result: Ok(()),
+                    }))] => (*generation, *direction, *amount_sat),
+                    other => panic!("{:?}", other),
+                };
+                let late = || HomeMessage::TransferFinished {
+                    generation,
+                    direction,
+                    amount_sat,
+                    result: if outcome {
+                        Ok(())
+                    } else {
+                        Err(TransferError::BroadcastFailed {
+                            from: WalletKind::Vault,
+                            detail: "late".into(),
+                        })
+                    },
+                };
+                // The user is back on Amount (the state handler is not
+                // gated on sending; only the view is).
+                send(&mut home, &cache, HomeMessage::PreviousStep);
+                assert_eq!(home.current_view.step, 1);
+                let produced = settle(&mut home, &daemon, &cache, home_message(late()));
+                assert!(produced.is_empty(), "{:?}", produced);
+                assert_eq!(home.current_view.step, 1);
+                assert!(home.pending_spark_incoming.is_none());
+
+                // A new Review with the same direction, sending again.
+                home.current_view.step = 2;
+                home.receive_address_info = Some(ReceiveAddressInfo {
+                    address: Address::from_str(MAINNET_ADDR).unwrap().assume_checked(),
+                    index: ChildNumber::from(1),
+                    labels: HashMap::new(),
+                });
+                home.destination_ready = Some((
+                    home.transfer_request_generation,
+                    TransferDirection::VaultToSpark,
+                ));
+                home.is_sending = true;
+                let produced = settle(&mut home, &daemon, &cache, home_message(late()));
+                assert!(produced.is_empty(), "{:?}", produced);
+                assert_eq!(home.current_view.step, 2);
+                assert!(home.is_sending, "the new attempt is still sending");
+                assert!(home.pending_spark_incoming.is_none());
+            }
         }
 
         /// The other signer's signature was made for another transaction. It
