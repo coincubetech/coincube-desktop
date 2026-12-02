@@ -43,10 +43,11 @@ impl Reader for Fixture {
                 _ => Ok(Response::Summary(Summary {
                     wallet_id: "fixture-wallet".into(),
                     network: "regtest".into(),
-                    wallet_type: "vault".into(),
-                    confirmed_sats: 123,
-                    unconfirmed_sats: 0,
-                    available_sats: 123,
+                    balances: Balances::Vault {
+                        confirmed_sats: 123,
+                        unconfirmed_sats: 0,
+                        available_sats: 123,
+                    },
                     sync_state: "synced".into(),
                 })),
             }
@@ -98,7 +99,10 @@ async fn authorization_precedes_service_and_hides_existence() {
     assert!(matches!(
         response,
         Response::Summary(Summary {
-            confirmed_sats: 123,
+            balances: Balances::Vault {
+                confirmed_sats: 123,
+                ..
+            },
             ..
         })
     ));
@@ -180,6 +184,98 @@ fn named_read_permissions_do_not_upgrade_legacy_grants() {
             );
         }
     }
+}
+/// A Vault-and-Spark pairing shares one permission set across exactly its
+/// listed wallets; it cannot reach any other wallet id or a preparation scope.
+#[test]
+fn multi_wallet_read_grants_cover_only_their_listed_wallets() {
+    let credential = "b".repeat(64);
+    for bits in 0..8 {
+        let selected = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+        let grant = Grant::paired_wallets(
+            vec!["vault-id".into(), "spark-id".into()],
+            selected,
+            credential.clone(),
+            || true,
+        )
+        .unwrap();
+        for wallet in ["vault-id", "spark-id"] {
+            let requests = [
+                summary(wallet),
+                Request::History(HistoryInput {
+                    wallet_id: wallet.into(),
+                    limit: 50,
+                }),
+                Request::Policy(WalletInput {
+                    wallet_id: wallet.into(),
+                }),
+            ];
+            for (index, request) in requests.iter().enumerate() {
+                assert_eq!(
+                    grant.authorize(&credential, request),
+                    if selected[index] {
+                        Ok(())
+                    } else {
+                        Err(Error::AccessDenied)
+                    },
+                    "{wallet} {index}"
+                );
+            }
+        }
+        assert_eq!(
+            grant.authorize(&credential, &Request::List(Empty {})),
+            Ok(())
+        );
+        assert_eq!(
+            grant.authorize(&credential, &summary("other-id")),
+            Err(Error::AccessDenied)
+        );
+        assert_eq!(
+            grant.authorize(&credential, &summary("")),
+            Err(Error::AccessDenied)
+        );
+        grant.revoke();
+        assert_eq!(
+            grant.authorize(&credential, &Request::List(Empty {})),
+            Err(Error::AccessDenied)
+        );
+    }
+    let spark_only = Grant::paired_wallets(
+        vec!["spark-id".into()],
+        [true; 3],
+        credential.clone(),
+        || true,
+    )
+    .unwrap();
+    assert_eq!(
+        spark_only.authorize(&credential, &summary("spark-id")),
+        Ok(())
+    );
+    assert_eq!(
+        spark_only.authorize(&credential, &summary("vault-id")),
+        Err(Error::AccessDenied)
+    );
+    let paused = Grant::paired_wallets(
+        vec!["spark-id".into()],
+        [true; 3],
+        credential.clone(),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        paused.authorize(&credential, &Request::List(Empty {})),
+        Err(Error::AccessDenied)
+    );
+    for ids in [
+        vec![],
+        vec![String::new()],
+        vec!["vault-id".into(), String::new()],
+    ] {
+        assert!(Grant::paired_wallets(ids, [true; 3], credential.clone(), || true).is_err());
+    }
+    assert!(
+        Grant::paired_wallets(vec!["spark-id".into()], [true; 3], "short".into(), || true).is_err()
+    );
 }
 #[tokio::test]
 async fn expired_and_cross_client_credentials_fail() {
@@ -529,10 +625,12 @@ async fn capability_discovery_is_static_without_desktop_access() {
         .unwrap();
     let json = serde_json::to_value(result).unwrap();
     let mut expected = serde_json::json!({
-        "schema_version": 2, "wallet_family": "bitcoin_vault_embedded",
-        "reads_require_existing_vault":true, "wallet_data_requires_consent":true,
+        "schema_version": 3, "wallet_family": "bitcoin_vault_embedded",
+        "reads_require_existing_vault":false, "wallet_data_requires_consent":true,
         "persistent_client_pairing":true,
-        "max_confirmed_transactions":50, "wallet_proposals": cfg!(feature = "native-proposals"),
+        "max_confirmed_transactions":50,
+        "spark_read_support": {"networks":["bitcoin","regtest"], "read_only":true,
+            "payment_preparation":false, "bitcoin_amount_unit":"sats", "asset_amount_unit":"base_units"}, "wallet_proposals": cfg!(feature = "native-proposals"),
         "wallet_creation_via_mcp":false, "public_key_material":false, "secrets_or_signing":false,
         "transaction_preparation":cfg!(feature = "native-transactions")
     });
@@ -616,7 +714,7 @@ async fn stdio_companion(binary: &std::ffi::OsStr) {
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(value["id"], 2);
-    assert_eq!(value["result"]["structuredContent"]["schema_version"], 2);
+    assert_eq!(value["result"]["structuredContent"]["schema_version"], 3);
     assert_eq!(
         value["result"]["structuredContent"]["wallet_proposals"],
         cfg!(feature = "native-proposals")

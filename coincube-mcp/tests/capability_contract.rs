@@ -91,6 +91,43 @@ async fn dispatch_matches_discovery_and_capabilities() {
     }
 }
 
+/// Spark is read-only everywhere a client can look: the capability document,
+/// and every tool that mentions Spark. No preparation tool mentions Spark.
+#[test]
+fn spark_is_described_as_read_only_and_never_as_sendable() {
+    let caps = Capabilities::current();
+    assert!(caps.spark_read_support.read_only);
+    assert!(!caps.spark_read_support.payment_preparation);
+    assert_eq!(caps.spark_read_support.asset_amount_unit, "base_units");
+    assert_eq!(
+        caps.spark_read_support.networks,
+        vec![Chain::Bitcoin, Chain::Regtest]
+    );
+    for tool in adapter::tools() {
+        let description = tool.description.as_deref().unwrap_or_default();
+        let read_only = tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint)
+            .unwrap_or(false);
+        if !read_only {
+            assert!(!description.contains("Spark"), "{}", tool.name);
+            continue;
+        }
+        if description.contains("Spark") {
+            assert!(
+                description.contains("read-only")
+                    || description.contains("Not available for Spark"),
+                "{}",
+                tool.name
+            );
+        }
+        for claim in ["send Spark", "Spark payment", "Lightning payment", "pay "] {
+            assert!(!description.contains(claim), "{}: {claim}", tool.name);
+        }
+    }
+}
+
 /// Longest host entry name COINCUBE Desktop copies into a client configuration.
 const HOST_ENTRY_MAX_LEN: usize = 17;
 
@@ -168,6 +205,8 @@ fn server_instructions_carry_safe_use_guidance_without_session_data() {
         "an address or key prefix does not identify the chain",
         "never guess",
         "Never ask the user for seeds, private keys, PINs or passwords",
+        "Spark wallets are read-only",
+        "USDB is a separate asset in base units, never sats",
     ] {
         assert!(instructions.contains(required), "missing: {required}");
     }

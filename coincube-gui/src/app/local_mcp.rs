@@ -12,6 +12,8 @@ mod client_setup;
 mod health_tests;
 mod pairings;
 mod presentation;
+mod spark;
+pub(crate) use spark::SparkTarget;
 #[cfg(all(
     test,
     any(unix, windows),
@@ -58,6 +60,8 @@ struct PairedRuntime {
     id: String,
     locator: std::path::PathBuf,
     server: wire::ipc::Server,
+    /// Reads this Cube's Spark wallet, so it is rebuilt when that changes.
+    reads_spark: bool,
     #[cfg(feature = "mcp-proposals")]
     proposals: Option<Arc<wire::proposal::Store>>,
     // Last field: ownership outlives locator cleanup and server teardown.
@@ -94,6 +98,9 @@ pub enum Message {
     TurnOnFromForm,
     /// Select whether the current Vault may be shared.
     Wallet(bool),
+    /// Select whether this Cube's Spark wallet may be read. Spark access is
+    /// read-only.
+    Spark(bool),
     /// Edit balance, history or policy access by capability index.
     Capability(usize, bool),
     /// Choose read access for the next client before picking its parts.
@@ -174,6 +181,10 @@ pub(crate) enum FocusAfter {
 pub struct Settings {
     enabled: bool,
     wallet_allowed: bool,
+    spark_allowed: bool,
+    /// This Cube's Spark wallet when AI access can read it, as of the last
+    /// pairing refresh.
+    spark: Option<SparkTarget>,
     capabilities: [bool; 3],
     client_name: String,
     approved_name: String,
@@ -211,8 +222,41 @@ pub struct Settings {
     /// feedback (lock, pause, revoke) drops it.
     #[cfg(any(target_os = "macos", windows))]
     claude_desktop_pending: Option<(String, std::path::PathBuf)>,
+    /// Each paired client's activity-id key for the current unlock.
+    activity_keys: ActivityKeys,
     #[cfg(test)]
     test_executable: Option<std::path::PathBuf>,
+}
+
+/// Activity-id keys outlive the endpoints built with them, so pausing and
+/// resuming AI access or reloading a wallet keeps every id a client has
+/// seen. Only a new unlock or revoking the client discards its key.
+#[derive(Default)]
+struct ActivityKeys {
+    generation: Option<u64>,
+    keys: std::collections::HashMap<String, [u8; 32]>,
+}
+
+impl ActivityKeys {
+    fn for_client(&mut self, generation: u64, client: &str) -> [u8; 32] {
+        if self.generation != Some(generation) {
+            self.keys.clear();
+            self.generation = Some(generation);
+        }
+        *self
+            .keys
+            .entry(client.to_owned())
+            .or_insert_with(new_activity_key)
+    }
+
+    fn retain(&mut self, clients: &[pairings::Client]) {
+        self.keys
+            .retain(|id, _| clients.iter().any(|client| client.id == *id));
+    }
+
+    fn forget(&mut self, client: &str) {
+        self.keys.remove(client);
+    }
 }
 
 /// How a client's last Claude setup action ended, shown beside that client.
@@ -235,6 +279,9 @@ pub(crate) struct PairingContext<'a> {
     pub daemon: Option<Arc<dyn Daemon + Send + Sync>>,
     pub supported: bool,
     pub proposal_supported: bool,
+    /// This Cube's Spark wallet when it is loaded on a chain AI access
+    /// serves it on.
+    pub spark: Option<SparkTarget>,
     /// Poll timestamp captured when this Cube's session started. A summary is
     /// not synced until a later poll completes.
     pub last_poll_at_startup: Option<u32>,
@@ -246,6 +293,7 @@ struct PairingEndpointContext<'a> {
     daemon: &'a Option<Arc<dyn Daemon + Send + Sync>>,
     supported: bool,
     proposal_supported: bool,
+    spark: Option<&'a SparkTarget>,
     last_poll_at_startup: Option<u32>,
 }
 
@@ -282,7 +330,7 @@ impl Settings {
     /// the switch usable, and revoking them cannot change it.
     pub(crate) fn switch_focusable(&self, supported: bool) -> bool {
         self.enabled
-            || (supported
+            || ((supported || self.spark_available())
                 && self
                     .pairing_location
                     .as_ref()
@@ -320,8 +368,28 @@ impl Settings {
         }
     }
 
+    /// The Spark wallet the pairing form can offer.
+    pub(super) fn spark_available(&self) -> bool {
+        self.spark.as_ref().is_some_and(|spark| {
+            spark::chain_supported(spark.chain)
+                && self
+                    .pairing_location
+                    .as_ref()
+                    .is_none_or(|location| location.chain_matches(spark.chain))
+        })
+    }
+
+    /// Preparing a proposal or a wallet is its own pairing, without reads.
+    #[cfg(feature = "mcp-proposals")]
+    fn clear_read_selection(&mut self) {
+        self.capabilities = [false; 3];
+        self.read_chosen = false;
+        self.spark_allowed = false;
+    }
+
     fn clear_pairing_selection(&mut self) {
         self.wallet_allowed = false;
+        self.spark_allowed = false;
         self.capabilities = [false; 3];
         self.read_chosen = false;
         #[cfg(feature = "mcp-proposals")]
@@ -381,6 +449,15 @@ impl Settings {
             store.revoke();
         }
         self.approved_name.clear();
+        // Only the temporary grant's own status: form edits land here and
+        // must not cancel a paired client's in-flight Claude Desktop open.
+        if self
+            .setup
+            .as_ref()
+            .is_some_and(|(id, _)| id == LEGACY_SESSION_KEY)
+        {
+            self.setup = None;
+        }
     }
     fn persistence_failed(&mut self) {
         self.revoke();
@@ -411,9 +488,29 @@ impl Settings {
             daemon,
             supported,
             proposal_supported,
+            spark,
             last_poll_at_startup,
         } = context;
         self.last_poll_at_startup = last_poll_at_startup;
+        let spark_changed = match (&self.spark, &spark) {
+            (Some(old), Some(new)) => !old.same(new),
+            (None, None) => false,
+            _ => true,
+        };
+        if spark_changed {
+            self.paired.retain(|runtime| !runtime.reads_spark);
+            self.spark = spark;
+        }
+        // The form hides a wallet it no longer offers, so a selection of
+        // that wallet could neither be seen, cleared nor paired.
+        if !self.spark_available() {
+            self.spark_allowed = false;
+        }
+        if !supported {
+            self.wallet_allowed = false;
+            // The spending-policy summary is offered only beside the Vault.
+            self.capabilities[2] = false;
+        }
         let Some(generation) = self.restore_pairing_context(root, chain, cube_id) else {
             return;
         };
@@ -432,10 +529,12 @@ impl Settings {
             daemon: &daemon,
             supported,
             proposal_supported,
+            spark: self.spark.as_ref(),
             last_poll_at_startup,
         };
         self.paired
             .retain(|runtime| store.clients().iter().any(|client| client.id == runtime.id));
+        self.activity_keys.retain(store.clients());
         for client in store.clients() {
             // Keep an existing (including consumed) proposal session intact.
             if self.paired.iter().any(|runtime| runtime.id == client.id) {
@@ -456,6 +555,7 @@ impl Settings {
             let built = Self::build_paired_endpoint(
                 &endpoint_context,
                 client,
+                self.activity_keys.for_client(generation, &client.id),
                 guard,
                 #[cfg(feature = "mcp-proposals")]
                 &proposals,
@@ -478,6 +578,7 @@ impl Settings {
                         id: client.id.clone(),
                         locator,
                         server,
+                        reads_spark: matches!(client.scope, pairings::Scope::WalletRead { .. }),
                         #[cfg(feature = "mcp-proposals")]
                         proposals,
                         #[cfg(feature = "mcp-transactions")]
@@ -495,7 +596,11 @@ impl Settings {
         chain: crate::chain::ChainId,
         cube_id: &str,
     ) -> Option<u64> {
-        if super::session::generation_for(cube_id).is_none() || self.pairing_poisoned {
+        if super::session::generation_for(cube_id).is_none() {
+            self.activity_keys = ActivityKeys::default();
+            return None;
+        }
+        if self.pairing_poisoned {
             return None;
         }
         let generation = super::session::generation_for(cube_id)?;
@@ -537,17 +642,16 @@ impl Settings {
     fn build_paired_endpoint(
         context: &PairingEndpointContext<'_>,
         client: &pairings::Client,
+        activity_key: [u8; 32],
         guard: impl Fn() -> bool + Send + Sync + 'static,
         #[cfg(feature = "mcp-proposals")] proposals: &Option<Arc<wire::proposal::Store>>,
         #[cfg(feature = "mcp-transactions")] transactions: &mut Option<Arc<transactions::Service>>,
     ) -> Option<(Arc<dyn wire::Reader>, wire::ipc::Grant)> {
         let PairingEndpointContext {
             chain,
-            wallet,
-            daemon,
-            supported,
             proposal_supported,
-            last_poll_at_startup,
+            spark,
+            ..
         } = *context;
         match &client.scope {
             pairings::Scope::Read {
@@ -555,78 +659,101 @@ impl Settings {
                 descriptor,
                 opaque,
                 capabilities,
-            } if supported && chain_supported(chain) => match (wallet, daemon) {
-                (Some(wallet), Some(daemon))
-                    if wallet.id().to_string() == *expected_wallet
-                        && pairings::descriptor_identity(wallet) == *descriptor
-                        && wallet.chain == chain
-                        && wallet.main_descriptor.as_vault().is_some()
-                        && daemon.backend().is_embedded() =>
-                {
-                    wire::ipc::Grant::paired(
-                        opaque.clone(),
-                        *capabilities,
-                        client.credential.clone(),
-                        guard,
-                    )
-                    .ok()
-                    .map(|grant| {
-                        let reader: Arc<dyn wire::Reader> = Arc::new(VaultReader {
-                            read_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-                            descriptor: wallet
-                                .main_descriptor
-                                .as_vault()
-                                .expect("checked Vault")
-                                .clone(),
-                            chain,
-                            daemon: daemon.clone(),
-                            wallet_id: opaque.clone(),
-                            activity_key: new_activity_key(),
-                            last_poll_at_startup,
-                        });
-                        (reader, grant)
-                    })
-                }
-                _ => None,
-            },
+            } => {
+                let reader =
+                    Self::vault_reader(context, expected_wallet, descriptor, opaque, activity_key)?;
+                wire::ipc::Grant::paired(
+                    opaque.clone(),
+                    *capabilities,
+                    client.credential.clone(),
+                    guard,
+                )
+                .ok()
+                .map(|grant| (Arc::new(reader) as Arc<dyn wire::Reader>, grant))
+            }
+            pairings::Scope::WalletRead {
+                vault: vault_scope,
+                spark: spark_scope,
+                capabilities,
+            } => {
+                let target = spark.filter(|target| {
+                    target.chain == chain
+                        && spark::chain_supported(chain)
+                        && target.identity() == spark_scope.identity
+                })?;
+                let vault = match vault_scope {
+                    Some(scope) => Some((
+                        scope.opaque.clone(),
+                        Arc::new(Self::vault_reader(
+                            context,
+                            &scope.wallet,
+                            &scope.descriptor,
+                            &scope.opaque,
+                            activity_key,
+                        )?) as Arc<dyn wire::Reader>,
+                    )),
+                    None => None,
+                };
+                let ids = vault
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .chain([spark_scope.opaque.clone()])
+                    .collect();
+                wire::ipc::Grant::paired_wallets(
+                    ids,
+                    *capabilities,
+                    client.credential.clone(),
+                    guard,
+                )
+                .ok()
+                .map(|grant| {
+                    let reader: Arc<dyn wire::Reader> = Arc::new(spark::WalletsReader {
+                        vault,
+                        spark: target.reader(spark_scope.opaque.clone(), activity_key),
+                    });
+                    (reader, grant)
+                })
+            }
             #[cfg(feature = "mcp-transactions")]
             pairings::Scope::TransactionPreparation {
                 wallet: expected_wallet,
                 descriptor,
                 opaque,
-            } if supported && transactions::supported_chain(chain) => match (wallet, daemon) {
-                (Some(wallet), Some(daemon))
-                    if wallet.id().to_string() == *expected_wallet
-                        && pairings::descriptor_identity(wallet) == *descriptor
-                        && wallet.chain == chain
-                        && wallet.main_descriptor.as_vault().is_some()
-                        && daemon.backend().is_embedded() =>
-                {
-                    wire::ipc::Grant::paired_transactions(
-                        opaque.clone(),
-                        client.credential.clone(),
-                        guard,
-                    )
-                    .ok()
-                    .map(|grant| {
-                        let service = Arc::new(transactions::Service::new(
-                            chain,
-                            wallet
-                                .main_descriptor
-                                .as_vault()
-                                .expect("checked Vault")
-                                .clone(),
-                            daemon.clone(),
+            } if context.supported && transactions::supported_chain(chain) => {
+                match (context.wallet, context.daemon) {
+                    (Some(wallet), Some(daemon))
+                        if wallet.id().to_string() == *expected_wallet
+                            && pairings::descriptor_identity(wallet) == *descriptor
+                            && wallet.chain == chain
+                            && wallet.main_descriptor.as_vault().is_some()
+                            && daemon.backend().is_embedded() =>
+                    {
+                        wire::ipc::Grant::paired_transactions(
                             opaque.clone(),
-                            last_poll_at_startup,
-                        ));
-                        let reader: Arc<dyn wire::Reader> = service.clone();
-                        *transactions = Some(service);
-                        (reader, grant)
-                    })
+                            client.credential.clone(),
+                            guard,
+                        )
+                        .ok()
+                        .map(|grant| {
+                            let service = Arc::new(transactions::Service::new(
+                                chain,
+                                wallet
+                                    .main_descriptor
+                                    .as_vault()
+                                    .expect("checked Vault")
+                                    .clone(),
+                                daemon.clone(),
+                                opaque.clone(),
+                                context.last_poll_at_startup,
+                            ));
+                            let reader: Arc<dyn wire::Reader> = service.clone();
+                            *transactions = Some(service);
+                            (reader, grant)
+                        })
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             pairings::Scope::Proposal
                 if proposal_supported && chain.dir_name().parse::<wire::Chain>().is_ok() =>
             {
@@ -669,6 +796,43 @@ impl Settings {
         }
     }
 
+    /// A read projection of the exact paired Vault, when it is loaded on the
+    /// embedded backend on a documented chain.
+    fn vault_reader(
+        context: &PairingEndpointContext<'_>,
+        expected_wallet: &str,
+        descriptor: &str,
+        opaque: &str,
+        activity_key: [u8; 32],
+    ) -> Option<VaultReader> {
+        let PairingEndpointContext {
+            chain,
+            wallet,
+            daemon,
+            supported,
+            last_poll_at_startup,
+            ..
+        } = *context;
+        if !supported || !chain_supported(chain) {
+            return None;
+        }
+        let (wallet, daemon) = (wallet.as_ref()?, daemon.as_ref()?);
+        let vault = wallet.main_descriptor.as_vault()?;
+        (wallet.id().to_string() == expected_wallet
+            && pairings::descriptor_identity(wallet) == descriptor
+            && wallet.chain == chain
+            && daemon.backend().is_embedded())
+        .then(|| VaultReader {
+            read_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            descriptor: vault.clone(),
+            chain,
+            daemon: daemon.clone(),
+            wallet_id: opaque.to_owned(),
+            activity_key,
+            last_poll_at_startup,
+        })
+    }
+
     fn pair_client(
         &mut self,
         wallet: Option<Arc<Wallet>>,
@@ -680,64 +844,54 @@ impl Settings {
             return;
         };
         if self.pairing_poisoned
-            || !supported
+            || !(supported || self.spark_available())
             || !self.enabled
             || self.client_name.trim().is_empty()
         {
             return;
         }
-        let scope = match (&wallet, &daemon) {
-            #[cfg(feature = "mcp-transactions")]
-            (Some(wallet), Some(daemon))
-                if self.transactions_allowed
-                    && self.wallet_allowed
-                    && !self.capabilities.iter().any(|v| *v)
-                    && transactions::supported_chain(wallet.chain)
-                    && wallet.main_descriptor.as_vault().is_some()
-                    && daemon.backend().is_embedded()
-                    && self
-                        .pairing_location
-                        .as_ref()
-                        .is_some_and(|v| v.chain_matches(wallet.chain)) =>
-            {
-                pairings::Scope::TransactionPreparation {
-                    wallet: wallet.id().to_string(),
-                    descriptor: pairings::descriptor_identity(wallet),
-                    opaque: uuid::Uuid::new_v4().to_string(),
+        let scope = match self.read_scope(&wallet, &daemon, supported) {
+            Some(Some(scope)) => scope,
+            Some(None) => return,
+            None => match (&wallet, &daemon) {
+                #[cfg(feature = "mcp-transactions")]
+                (Some(wallet), Some(daemon))
+                    if supported
+                        && self.transactions_allowed
+                        && !self.spark_allowed
+                        && self.wallet_allowed
+                        && !self.capabilities.iter().any(|v| *v)
+                        && transactions::supported_chain(wallet.chain)
+                        && wallet.main_descriptor.as_vault().is_some()
+                        && daemon.backend().is_embedded()
+                        && self
+                            .pairing_location
+                            .as_ref()
+                            .is_some_and(|v| v.chain_matches(wallet.chain)) =>
+                {
+                    pairings::Scope::TransactionPreparation {
+                        wallet: wallet.id().to_string(),
+                        descriptor: pairings::descriptor_identity(wallet),
+                        opaque: uuid::Uuid::new_v4().to_string(),
+                    }
                 }
-            }
-            (Some(wallet), Some(daemon))
-                if self.wallet_allowed
-                    && self.capabilities.iter().any(|v| *v)
-                    && wallet.main_descriptor.as_vault().is_some()
-                    && daemon.backend().is_embedded()
-                    && self
-                        .pairing_location
-                        .as_ref()
-                        .is_some_and(|v| v.chain_matches(wallet.chain)) =>
-            {
-                pairings::Scope::Read {
-                    wallet: wallet.id().to_string(),
-                    descriptor: pairings::descriptor_identity(wallet),
-                    opaque: uuid::Uuid::new_v4().to_string(),
-                    capabilities: self.capabilities,
+                #[cfg(feature = "mcp-proposals")]
+                (None, None)
+                    if supported
+                        && (self.proposals_allowed || self.creation_allowed)
+                        && self
+                            .pairing_location
+                            .as_ref()
+                            .is_some_and(|v| v.transaction_supported()) =>
+                {
+                    if self.creation_allowed {
+                        pairings::Scope::WalletCreation
+                    } else {
+                        pairings::Scope::Proposal
+                    }
                 }
-            }
-            #[cfg(feature = "mcp-proposals")]
-            (None, None)
-                if (self.proposals_allowed || self.creation_allowed)
-                    && self
-                        .pairing_location
-                        .as_ref()
-                        .is_some_and(|v| v.transaction_supported()) =>
-            {
-                if self.creation_allowed {
-                    pairings::Scope::WalletCreation
-                } else {
-                    pairings::Scope::Proposal
-                }
-            }
-            _ => return,
+                _ => return,
+            },
         };
         if self.pairing_store.is_none() {
             let Some(location) = &self.pairing_location else {
@@ -768,6 +922,78 @@ impl Settings {
         });
         self.finish_pairing(result);
     }
+    /// Whether the form's read selection can be stored exactly as shown,
+    /// given whether this Cube's Vault can be paired. The Pair action is
+    /// offered by the same rule [`Self::read_scope`] stores with, so it is
+    /// never enabled for a selection that would pair nothing.
+    pub(super) fn read_selection_pairable(&self, vault: bool) -> bool {
+        let [balances, history, policy] = self.capabilities;
+        (balances || history || policy)
+            && (self.wallet_allowed || self.spark_allowed)
+            && (!self.wallet_allowed || vault)
+            // The spending-policy summary describes a Vault only, and a
+            // Spark wallet with neither balances nor history would be
+            // listed unread.
+            && (self.wallet_allowed || !policy)
+            && (!self.spark_allowed || self.spark_available() && (balances || history))
+    }
+
+    /// The read scope the form selects: `None` when no read part is chosen,
+    /// `Some(None)` when the chosen wallets cannot be paired as shown.
+    /// Choosing only the Vault keeps the original `Read` scope.
+    fn read_scope(
+        &self,
+        wallet: &Option<Arc<Wallet>>,
+        daemon: &Option<Arc<dyn Daemon + Send + Sync>>,
+        supported: bool,
+    ) -> Option<Option<pairings::Scope>> {
+        if !self.capabilities.iter().any(|v| *v) {
+            return None;
+        }
+        let location = self.pairing_location.as_ref();
+        let vault = match (wallet, daemon) {
+            (Some(wallet), Some(daemon))
+                if supported
+                    && wallet.main_descriptor.as_vault().is_some()
+                    && daemon.backend().is_embedded()
+                    && location.is_some_and(|v| v.chain_matches(wallet.chain)) =>
+            {
+                Some(wallet)
+            }
+            _ => None,
+        };
+        // A chosen wallet that cannot be paired is never silently dropped.
+        if !self.read_selection_pairable(vault.is_some()) {
+            return Some(None);
+        }
+        let vault = vault
+            .filter(|_| self.wallet_allowed)
+            .map(|wallet| pairings::VaultScope {
+                wallet: wallet.id().to_string(),
+                descriptor: pairings::descriptor_identity(wallet),
+                opaque: uuid::Uuid::new_v4().to_string(),
+            });
+        if !self.spark_allowed {
+            return Some(vault.map(|vault| pairings::Scope::Read {
+                wallet: vault.wallet,
+                descriptor: vault.descriptor,
+                opaque: vault.opaque,
+                capabilities: self.capabilities,
+            }));
+        }
+        let Some(spark) = self.spark.as_ref() else {
+            return Some(None);
+        };
+        Some(Some(pairings::Scope::WalletRead {
+            vault,
+            spark: pairings::SparkScope {
+                identity: spark.identity().to_owned(),
+                opaque: uuid::Uuid::new_v4().to_string(),
+            },
+            capabilities: self.capabilities,
+        }))
+    }
+
     fn finish_pairing(&mut self, result: Option<Result<String, pairings::AddError>>) {
         match result {
             None => {
@@ -791,6 +1017,7 @@ impl Settings {
                 // Every new client must receive its own explicit wallet and
                 // capability choices; the previous grant is not a template.
                 self.wallet_allowed = false;
+                self.spark_allowed = false;
                 self.capabilities = [false; 3];
                 #[cfg(feature = "mcp-transactions")]
                 {
@@ -843,6 +1070,14 @@ impl Settings {
                 self.revoke_legacy();
                 self.wallet_allowed = value;
             }
+            Message::Spark(value) => {
+                self.revoke_legacy();
+                self.spark_allowed = value;
+                // Spark is read-only, so choosing it leaves only read access.
+                if value {
+                    self.clear_other_scopes();
+                }
+            }
             Message::ChooseRead => {
                 self.revoke_legacy();
                 self.read_chosen = true;
@@ -861,6 +1096,7 @@ impl Settings {
                 self.proposals_allowed = value;
                 if value {
                     self.creation_allowed = false;
+                    self.clear_read_selection();
                 }
             }
             #[cfg(feature = "mcp-proposals")]
@@ -869,6 +1105,7 @@ impl Settings {
                 self.creation_allowed = value;
                 if value {
                     self.proposals_allowed = false;
+                    self.clear_read_selection();
                 }
             }
             #[cfg(feature = "mcp-transactions")]
@@ -878,6 +1115,7 @@ impl Settings {
                 if value {
                     self.capabilities = [false; 3];
                     self.read_chosen = false;
+                    self.spark_allowed = false;
                 }
             }
             Message::Revoke => self.revoke(),
@@ -929,17 +1167,24 @@ impl Settings {
             Message::CopyConfig => {
                 #[cfg(any(unix, windows))]
                 if let Some(server) = self.server.as_ref().filter(|s| s.grant.active()) {
-                    let executable = std::env::current_exe()
-                        .ok()?
-                        .parent()?
-                        .join(format!("coincube-mcp{}", std::env::consts::EXE_SUFFIX));
-                    return client_config(
+                    let Some(executable) = self.installed_adapter() else {
+                        self.reset_setup();
+                        self.setup = Some((LEGACY_SESSION_KEY.into(), SetupStatus::AdapterMissing));
+                        return None;
+                    };
+                    let config = client_config(
                         LEGACY_SESSION_KEY,
                         serde_json::json!({
                             "command": executable,
                             "env": {"COINCUBE_MCP_SOCKET": server.socket, "COINCUBE_MCP_CREDENTIAL": server.grant.credential()}
                         }),
                     );
+                    // Like the paired-client copies, so a late Claude Desktop
+                    // answer cannot replace this copy.
+                    if config.is_some() {
+                        self.reset_setup();
+                    }
+                    return config;
                 }
             }
             _ => {}
@@ -978,6 +1223,7 @@ impl Settings {
         self.revoke_confirmation = None;
         self.reset_setup();
         self.paired.retain(|runtime| runtime.id != id);
+        self.activity_keys.forget(&id);
         if let Some(store) = &mut self.pairing_store {
             if store.remove(&id).is_err() {
                 self.persistence_failed();
@@ -1082,9 +1328,18 @@ impl Settings {
     /// leave it pending for [`open_claude_desktop_bundle`], which the app
     /// runs off the UI thread. Claude Desktop registers `.mcpb`, so opening
     /// the bundle hands it to Claude's installer. A failed write shows an
-    /// error and copies nothing.
+    /// error and copies nothing. While this client's open is in flight a
+    /// repeated Add changes nothing: a second bundle would start a second
+    /// install dialog, and the first open still answers.
     #[cfg(any(target_os = "macos", windows))]
     fn prepare_claude_desktop(&mut self, id: String, cube_id: &str) {
+        if self
+            .claude_desktop_pending
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == id)
+        {
+            return;
+        }
         let adapter = self.installed_adapter();
         if self.paired_client(&id, cube_id).is_none() {
             return;
@@ -1635,19 +1890,20 @@ impl VaultReader {
         Ok(wire::Response::Summary(wire::Summary {
             wallet_id: self.wallet_id.clone(),
             network: self.chain.to_string(),
-            wallet_type: "vault".into(),
-            confirmed_sats: unspent()
-                .filter(|c| c.block_height.is_some())
-                .map(|c| c.amount.to_sat())
-                .sum(),
-            unconfirmed_sats: unspent()
-                .filter(|c| c.block_height.is_none())
-                .map(|c| c.amount.to_sat())
-                .sum(),
-            available_sats: unspent()
-                .filter(|c| !c.is_immature && crate::daemon::model::coin_is_owned(c))
-                .map(|c| c.amount.to_sat())
-                .sum(),
+            balances: wire::Balances::Vault {
+                confirmed_sats: unspent()
+                    .filter(|c| c.block_height.is_some())
+                    .map(|c| c.amount.to_sat())
+                    .sum(),
+                unconfirmed_sats: unspent()
+                    .filter(|c| c.block_height.is_none())
+                    .map(|c| c.amount.to_sat())
+                    .sum(),
+                available_sats: unspent()
+                    .filter(|c| !c.is_immature && crate::daemon::model::coin_is_owned(c))
+                    .map(|c| c.amount.to_sat())
+                    .sum(),
+            },
             sync_state,
         }))
     }
@@ -2287,6 +2543,455 @@ mod tests {
         }
     }
 
+    /// Spark reads use the same registry, per-client scope, Cube lock, pause,
+    /// revoke and restart behaviour as Vault reads. The Spark wallet is a
+    /// scripted fake: there is no Spark Regtest harness.
+    #[test]
+    fn spark_pairings_follow_the_vault_pairing_lifecycle() {
+        use super::spark::fake::{info, payment, FakeSpark};
+        async fn call(
+            path: &std::path::Path,
+            token: &str,
+            request: wire::Request,
+        ) -> Result<wire::Response, wire::Error> {
+            wire::ipc::call(&wire::pairing::resolve(path).unwrap(), token, request).await
+        }
+        fn summary(id: &str) -> wire::Request {
+            wire::Request::Summary(input(id))
+        }
+        fn history(id: &str) -> wire::Request {
+            wire::Request::History(wire::HistoryInput {
+                wallet_id: id.into(),
+                limit: 5,
+            })
+        }
+        fn policy(id: &str) -> wire::Request {
+            wire::Request::Policy(input(id))
+        }
+        fn list() -> wire::Request {
+            wire::Request::List(wire::Empty {})
+        }
+        let _guard = super::super::session::test_guard();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (root, wallet, daemon) = fixture();
+            let chain = wallet.chain;
+            let cube = "mcp-spark-fixture";
+            std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+            let location = pairings::Location::new(&root, chain, cube).unwrap();
+            let spark_wallet = || {
+                SparkTarget::from_source(
+                    FakeSpark::new(info(), vec![payment("a", "Receive", "Completed", 1)]),
+                    chain,
+                    "spark-identity",
+                )
+                .unwrap()
+            };
+            let spark = spark_wallet();
+            let test_executable = Settings::create_test_adapter(&root);
+            let attach = |create| Settings {
+                enabled: true,
+                test_executable: Some(test_executable.clone()),
+                pairing_location: Some(location.clone()),
+                pairing_store: Some(
+                    pairings::Store::open(
+                        location.clone(),
+                        zeroize::Zeroizing::new([37; 32]),
+                        create,
+                    )
+                    .unwrap(),
+                ),
+                ..Settings::default()
+            };
+            let refresh = |settings: &mut Settings, spark: Option<SparkTarget>| {
+                settings.ensure_pairings(PairingContext {
+                    root: &root,
+                    chain,
+                    cube_id: cube,
+                    wallet: Some(wallet.clone()),
+                    daemon: Some(daemon.clone()),
+                    supported: true,
+                    proposal_supported: false,
+                    spark,
+                    last_poll_at_startup: None,
+                })
+            };
+            let send = |settings: &mut Settings, messages: Vec<Message>| {
+                for message in messages {
+                    settings.update(
+                        message,
+                        Some(wallet.clone()),
+                        Some(daemon.clone()),
+                        true,
+                        cube,
+                    );
+                }
+            };
+            let endpoint = |settings: &mut Settings, id: &str| {
+                let config: serde_json::Value = serde_json::from_str(
+                    &settings
+                        .update(Message::CopyPair(id.into()), None, None, true, cube)
+                        .unwrap(),
+                )
+                .unwrap();
+                let vars = &config["mcpServers"][server_key(id).as_str()]["env"];
+                (
+                    std::path::PathBuf::from(vars["COINCUBE_MCP_PAIRING"].as_str().unwrap()),
+                    vars["COINCUBE_MCP_CREDENTIAL"].as_str().unwrap().to_owned(),
+                )
+            };
+            let first_activity = |response: wire::Response| match response {
+                wire::Response::History(history) => history.transactions[0].activity_id.clone(),
+                _ => panic!("history"),
+            };
+
+            super::super::session::open_without_pin(cube);
+            let mut settings = attach(true);
+            refresh(&mut settings, Some(spark.clone()));
+            send(
+                &mut settings,
+                vec![
+                    Message::ClientName("Spark reader".into()),
+                    Message::Spark(true),
+                    Message::Capability(0, true),
+                    Message::Capability(1, true),
+                    Message::Pair,
+                    Message::ClientName("Vault and Spark reader".into()),
+                    Message::Wallet(true),
+                    Message::Spark(true),
+                    Message::Capability(0, true),
+                    Message::Capability(2, true),
+                    Message::Pair,
+                    // The policy summary is Vault-only, so it never pairs
+                    // with Spark alone, and is never silently dropped.
+                    Message::ClientName("Spark policy".into()),
+                    Message::Spark(true),
+                    Message::Capability(2, true),
+                    Message::Pair,
+                    Message::ClientName("Spark balances and policy".into()),
+                    Message::Spark(true),
+                    Message::Capability(0, true),
+                    Message::Capability(2, true),
+                    Message::Pair,
+                    // A Spark wallet that would be listed but never read.
+                    Message::ClientName("Vault policy beside Spark".into()),
+                    Message::Wallet(true),
+                    Message::Spark(true),
+                    Message::Capability(2, true),
+                    Message::Pair,
+                ],
+            );
+            let clients = settings.pairing_store.as_ref().unwrap().clients().to_vec();
+            assert_eq!(clients.len(), 2);
+            assert!(matches!(
+                &clients[0].scope,
+                pairings::Scope::WalletRead {
+                    vault: None,
+                    spark,
+                    capabilities: [true, true, false],
+                } if spark.identity == "spark-identity"
+            ));
+            assert!(matches!(
+                &clients[1].scope,
+                pairings::Scope::WalletRead {
+                    vault: Some(vault),
+                    capabilities: [true, false, true],
+                    ..
+                } if vault.wallet == wallet.id().to_string()
+            ));
+            refresh(&mut settings, Some(spark.clone()));
+            let (spark_path, spark_token) = endpoint(&mut settings, &clients[0].id);
+            let (both_path, both_token) = endpoint(&mut settings, &clients[1].id);
+
+            let wire::Response::List(only_spark) =
+                call(&spark_path, &spark_token, list()).await.unwrap()
+            else {
+                panic!("list")
+            };
+            assert_eq!(only_spark.wallets.len(), 1);
+            assert_eq!(only_spark.wallets[0].wallet_type, "spark");
+            assert_eq!(only_spark.wallets[0].network, "bitcoin");
+            let spark_id = only_spark.wallets[0].wallet_id.clone();
+            assert!(matches!(
+                call(&spark_path, &spark_token, summary(&spark_id)).await,
+                Ok(wire::Response::Summary(wire::Summary {
+                    balances: wire::Balances::Spark { .. },
+                    ..
+                }))
+            ));
+            let before_lock = first_activity(
+                call(&spark_path, &spark_token, history(&spark_id))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                call(&spark_path, &spark_token, policy(&spark_id))
+                    .await
+                    .unwrap_err(),
+                wire::Error::AccessDenied
+            );
+
+            let wire::Response::List(both) = call(&both_path, &both_token, list()).await.unwrap()
+            else {
+                panic!("list")
+            };
+            let types: Vec<_> = both
+                .wallets
+                .iter()
+                .map(|w| w.wallet_type.as_str())
+                .collect();
+            assert_eq!(types, ["vault", "spark"]);
+            let (vault_id, both_spark_id) = (
+                both.wallets[0].wallet_id.clone(),
+                both.wallets[1].wallet_id.clone(),
+            );
+            assert_ne!(both_spark_id, spark_id, "opaque ids are per client");
+            assert!(matches!(
+                call(&both_path, &both_token, summary(&vault_id)).await,
+                Ok(wire::Response::Summary(wire::Summary {
+                    balances: wire::Balances::Vault { .. },
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                call(&both_path, &both_token, summary(&both_spark_id)).await,
+                Ok(wire::Response::Summary(wire::Summary {
+                    balances: wire::Balances::Spark { .. },
+                    ..
+                }))
+            ));
+            assert!(call(&both_path, &both_token, policy(&vault_id))
+                .await
+                .is_ok());
+            for request in [
+                policy(&both_spark_id),
+                history(&both_spark_id),
+                history(&vault_id),
+                summary(&spark_id),
+            ] {
+                assert_eq!(
+                    call(&both_path, &both_token, request).await.unwrap_err(),
+                    wire::Error::AccessDenied
+                );
+            }
+            assert_eq!(
+                call(&both_path, &spark_token, list()).await.unwrap_err(),
+                wire::Error::AccessDenied,
+                "a credential opens only its own client"
+            );
+
+            // A Spark wallet that is unloaded stops both Spark clients; a
+            // reloaded one serves them again under the same opaque ids.
+            refresh(&mut settings, None);
+            assert!(wire::pairing::resolve(&spark_path).is_err());
+            assert!(wire::pairing::resolve(&both_path).is_err());
+            refresh(&mut settings, Some(spark_wallet()));
+            assert!(call(&spark_path, &spark_token, summary(&spark_id))
+                .await
+                .is_ok());
+            assert_eq!(
+                first_activity(
+                    call(&spark_path, &spark_token, history(&spark_id))
+                        .await
+                        .unwrap()
+                ),
+                before_lock,
+                "a reloaded wallet keeps the client's activity ids"
+            );
+            assert!(call(&both_path, &both_token, summary(&vault_id))
+                .await
+                .is_ok());
+            // Another Spark wallet (a different seed) is never served.
+            refresh(
+                &mut settings,
+                SparkTarget::from_source(FakeSpark::new(info(), vec![]), chain, "other-wallet"),
+            );
+            assert!(wire::pairing::resolve(&spark_path).is_err());
+            refresh(&mut settings, Some(spark.clone()));
+
+            // Pausing AI access stops Spark clients like Vault clients.
+            send(&mut settings, vec![Message::Enable(false)]);
+            assert!(wire::pairing::resolve(&spark_path).is_err());
+            send(&mut settings, vec![Message::Enable(true)]);
+            refresh(&mut settings, Some(spark.clone()));
+            assert!(call(&spark_path, &spark_token, summary(&spark_id))
+                .await
+                .is_ok());
+            assert_eq!(
+                first_activity(
+                    call(&spark_path, &spark_token, history(&spark_id))
+                        .await
+                        .unwrap()
+                ),
+                before_lock,
+                "resuming keeps the client's activity ids"
+            );
+
+            // Locking the Cube denies every read at once; the pairing
+            // survives a restart with new activity ids.
+            super::super::session::close();
+            assert_eq!(
+                call(&spark_path, &spark_token, summary(&spark_id))
+                    .await
+                    .unwrap_err(),
+                wire::Error::AccessDenied
+            );
+            drop(settings);
+            assert!(wire::pairing::resolve(&spark_path).is_err());
+            super::super::session::open_without_pin(cube);
+            let mut settings = attach(false);
+            refresh(&mut settings, Some(spark.clone()));
+            let after_restart = first_activity(
+                call(&spark_path, &spark_token, history(&spark_id))
+                    .await
+                    .unwrap(),
+            );
+            assert_ne!(after_restart, before_lock, "a new unlock mints new ids");
+            assert_eq!(
+                after_restart,
+                first_activity(
+                    call(&spark_path, &spark_token, history(&spark_id))
+                        .await
+                        .unwrap()
+                ),
+                "ids are stable within a session"
+            );
+
+            // Revoking one Spark client leaves the other untouched.
+            send(
+                &mut settings,
+                vec![
+                    Message::RequestRevokePair(clients[0].id.clone()),
+                    Message::RevokePair(clients[0].id.clone()),
+                ],
+            );
+            refresh(&mut settings, Some(spark.clone()));
+            assert!(wire::pairing::resolve(&spark_path).is_err());
+            assert_eq!(settings.pairing_store.as_ref().unwrap().clients().len(), 1);
+            assert!(call(&both_path, &both_token, summary(&both_spark_id))
+                .await
+                .is_ok());
+            drop(settings);
+            super::super::session::close();
+            drop(daemon);
+            std::fs::remove_dir_all(&root).unwrap();
+        });
+    }
+    /// A client keeps one activity-id key for the whole unlock, whichever
+    /// endpoint serves it; another client, a new unlock or revoking the
+    /// client gets a fresh one.
+    #[test]
+    fn activity_keys_last_for_one_client_and_one_unlock() {
+        let mut keys = ActivityKeys::default();
+        let first = keys.for_client(1, "a");
+        assert_eq!(keys.for_client(1, "a"), first);
+        assert_ne!(keys.for_client(1, "b"), first);
+        keys.forget("a");
+        let repaired = keys.for_client(1, "a");
+        assert_ne!(repaired, first);
+        assert_ne!(keys.for_client(2, "a"), repaired);
+    }
+
+    /// A wallet that stops being offered drops out of the pairing form's
+    /// selection, so the wallets still shown pair exactly as shown instead
+    /// of the stale choice blocking every pairing.
+    #[test]
+    fn a_wallet_that_goes_away_leaves_the_shown_selection_pairable() {
+        use super::spark::fake::{info, FakeSpark};
+        let _guard = super::super::session::test_guard();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (root, wallet, daemon) = fixture();
+            let chain = wallet.chain;
+            let cube = "mcp-stale-selection";
+            std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+            let location = pairings::Location::new(&root, chain, cube).unwrap();
+            let spark =
+                SparkTarget::from_source(FakeSpark::new(info(), vec![]), chain, "spark-identity")
+                    .unwrap();
+            let mut settings = Settings {
+                enabled: true,
+                pairing_location: Some(location.clone()),
+                pairing_store: Some(
+                    pairings::Store::open(location, zeroize::Zeroizing::new([41; 32]), true)
+                        .unwrap(),
+                ),
+                ..Settings::default()
+            };
+            let refresh = |settings: &mut Settings, vault: bool, spark: Option<SparkTarget>| {
+                settings.ensure_pairings(PairingContext {
+                    root: &root,
+                    chain,
+                    cube_id: cube,
+                    wallet: vault.then(|| wallet.clone()),
+                    daemon: vault.then(|| daemon.clone()),
+                    supported: vault,
+                    proposal_supported: false,
+                    spark,
+                    last_poll_at_startup: None,
+                })
+            };
+            let send = |settings: &mut Settings, vault: bool, messages: Vec<Message>| {
+                for message in messages {
+                    settings.update(
+                        message,
+                        vault.then(|| wallet.clone()),
+                        vault.then(|| daemon.clone()),
+                        vault,
+                        cube,
+                    );
+                }
+            };
+            let choose = |name: &str| {
+                vec![
+                    Message::ClientName(name.into()),
+                    Message::Wallet(true),
+                    Message::Spark(true),
+                    Message::Capability(0, true),
+                    Message::Capability(2, true),
+                ]
+            };
+            super::super::session::open_without_pin(cube);
+
+            // Spark is unloaded while both wallets are chosen: the Vault
+            // alone, still shown, pairs.
+            refresh(&mut settings, true, Some(spark.clone()));
+            send(&mut settings, true, choose("Vault reader"));
+            refresh(&mut settings, true, None);
+            assert!(!settings.spark_allowed && settings.wallet_allowed);
+            assert!(settings.read_selection_pairable(true));
+            send(&mut settings, true, vec![Message::Pair]);
+
+            // The Vault becomes unavailable while both are chosen: Spark
+            // alone pairs, without the Vault-only policy summary.
+            refresh(&mut settings, true, Some(spark.clone()));
+            send(&mut settings, true, choose("Spark reader"));
+            refresh(&mut settings, false, Some(spark.clone()));
+            assert!(!settings.wallet_allowed && settings.spark_allowed);
+            assert_eq!(settings.capabilities, [true, false, false]);
+            assert!(settings.read_selection_pairable(false));
+            send(&mut settings, false, vec![Message::Pair]);
+
+            let clients = settings.pairing_store.as_ref().unwrap().clients().to_vec();
+            assert_eq!(clients.len(), 2);
+            assert!(matches!(
+                &clients[0].scope,
+                pairings::Scope::Read { wallet: id, capabilities: [true, false, true], .. }
+                    if *id == wallet.id().to_string()
+            ));
+            assert!(matches!(
+                &clients[1].scope,
+                pairings::Scope::WalletRead {
+                    vault: None,
+                    capabilities: [true, false, false],
+                    ..
+                }
+            ));
+            drop(settings);
+            super::super::session::close();
+            drop(daemon);
+            std::fs::remove_dir_all(&root).unwrap();
+        });
+    }
+
     /// Create a disposable real SQLite wallet and matching GUI wallet wrapper.
     pub(super) fn fixture() -> (
         std::path::PathBuf,
@@ -2417,6 +3122,7 @@ mod tests {
             daemon: Some(daemon.clone()),
             supported: true,
             proposal_supported: false,
+            spark: None,
             last_poll_at_startup: None,
         });
         assert_eq!(paired.paired.len(), 1);
@@ -2889,6 +3595,7 @@ mod tests {
                     daemon: Some(daemon.clone()),
                     supported: true,
                     proposal_supported: false,
+                    spark: None,
                     last_poll_at_startup: None,
                 })
             };
@@ -3109,6 +3816,7 @@ mod tests {
                 daemon: Some(daemon.clone()),
                 supported: true,
                 proposal_supported: false,
+                spark: None,
                 last_poll_at_startup: None,
             });
             assert!(
@@ -3143,7 +3851,12 @@ mod tests {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             super::super::session::open_without_pin("mcp-fixture");
             let (root, wallet, daemon) = fixture();
-            let mut settings = Settings::default();
+            // CopyConfig requires the packaged layout; the adapter launched
+            // below is still the one built for this run.
+            let mut settings = Settings {
+                test_executable: Some(Settings::create_test_adapter(&root)),
+                ..Settings::default()
+            };
             for message in [
                 Message::Enable(true), Message::ClientName("stdio fixture".into()),
                 Message::Wallet(true), Message::Capability(0, true),
@@ -3314,12 +4027,12 @@ mod tests {
                 panic!("expected summary")
             };
             assert_eq!(
-                (
-                    summary.confirmed_sats,
-                    summary.available_sats,
-                    summary.unconfirmed_sats
-                ),
-                (55_000, 55_000, 0)
+                summary.balances,
+                wire::Balances::Vault {
+                    confirmed_sats: 55_000,
+                    available_sats: 55_000,
+                    unconfirmed_sats: 0,
+                }
             );
             let history = wire::ipc::call(
                 &socket,
@@ -3810,6 +4523,144 @@ mod feature_flag_tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    /// Add to Claude Desktop through the app: the click returns the opener
+    /// as a task for the pending bundle, and the task's answer records the
+    /// outcome and copies only the credential.
+    fn app_runs_the_claude_desktop_opener_as_a_task() {
+        use crate::app::{message::Message as AppMessage, App};
+        use iced::futures::StreamExt;
+        let _session_guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let _on = crate::feature_flags::test_override::ai_access(true);
+        let chain = crate::chain::ChainId::Bitcoin;
+        let (root, wallet, daemon) = tests::fixture_on_chain(chain);
+        let (mut app, startup) = App::new_inner(
+            crate::app::Cache::default(),
+            wallet.clone(),
+            None,
+            None,
+            crate::app::Config::new(false),
+            daemon.clone(),
+            crate::app::CoincubeDirectory::new(root.clone()),
+            None,
+            crate::app::settings::CubeSettings::new("MCP setup".into(), chain),
+            None,
+        );
+        drop(startup);
+        crate::app::session::open_without_pin(app.cube_settings.id.clone());
+        std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+        let location = pairings::Location::new(&root, chain, &app.cube_settings.id).unwrap();
+        let mut store =
+            pairings::Store::open(location.clone(), zeroize::Zeroizing::new([63; 32]), true)
+                .unwrap();
+        store.set_enabled(true).unwrap();
+        let id = store
+            .add(
+                "stored client".into(),
+                pairings::Scope::Read {
+                    wallet: wallet.id().to_string(),
+                    descriptor: pairings::descriptor_identity(&wallet),
+                    opaque: "stored".into(),
+                    capabilities: [true, false, false],
+                },
+            )
+            .unwrap();
+        let credential = store
+            .clients()
+            .iter()
+            .find(|client| client.id == id)
+            .unwrap()
+            .credential
+            .clone();
+        *app.local_mcp = Settings {
+            enabled: true,
+            test_executable: Some(Settings::create_test_adapter(&root)),
+            pairing_store: Some(store),
+            pairing_location: Some(location),
+            ..Settings::default()
+        };
+        app.refresh_mcp_pairings();
+
+        let task = app.update(AppMessage::View(view::Message::LocalMcp(
+            Message::AddToClaudeDesktop(id.clone()),
+        )));
+        let (pending_id, pending_bundle) = app
+            .local_mcp
+            .pending_claude_desktop()
+            .expect("the click leaves its bundle pending");
+        assert_eq!(pending_id, id);
+        assert!(
+            app.local_mcp.setup.is_none(),
+            "no outcome before the answer"
+        );
+        // An Add the model refuses must not start an opener for the open
+        // already in flight: a repeat for this client, or one for a client
+        // that cannot be set up.
+        for clicked in [id.clone(), "unknown-client".to_owned()] {
+            let refused = app.update(AppMessage::View(view::Message::LocalMcp(
+                Message::AddToClaudeDesktop(clicked.clone()),
+            )));
+            assert!(
+                iced_runtime::task::into_stream(refused).is_none(),
+                "Add for {} starts no opener",
+                clicked
+            );
+            assert_eq!(
+                app.local_mcp.pending_claude_desktop(),
+                Some((id.clone(), pending_bundle.clone())),
+                "Add for {clicked} leaves the open in flight"
+            );
+        }
+        let stream = iced_runtime::task::into_stream(task).expect("the opener runs as a task");
+        let mut actions = runtime.block_on(stream.collect::<Vec<_>>());
+        assert_eq!(actions.len(), 1, "the task yields only the opener's answer");
+        let Some(iced_runtime::Action::Output(answer)) = actions.pop() else {
+            panic!("the task's answer is a message");
+        };
+        assert!(
+            matches!(
+                &answer,
+                AppMessage::View(view::Message::LocalMcp(Message::ClaudeDesktopOpened {
+                    id: answered,
+                    bundle,
+                    opened: true,
+                })) if *answered == id && *bundle == pending_bundle
+            ),
+            "the task answers for the pending bundle"
+        );
+        assert!(
+            client_setup::test_open::opened().contains(&pending_bundle),
+            "the test opener received the bundle"
+        );
+
+        let copy = app.update(answer);
+        assert_eq!(
+            app.local_mcp.setup,
+            Some((id.clone(), SetupStatus::ClaudeDesktopOpened))
+        );
+        assert!(app.local_mcp.pending_claude_desktop().is_none());
+        let stream = iced_runtime::task::into_stream(copy).expect("the answer copies");
+        let actions = runtime.block_on(stream.collect::<Vec<_>>());
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [iced_runtime::Action::Clipboard(iced_runtime::clipboard::Action::Write { contents, .. })]
+                    if *contents == credential
+            ),
+            "the answer writes only the credential to the clipboard"
+        );
+
+        std::fs::remove_dir_all(pending_bundle.parent().unwrap()).unwrap();
+        app.stop();
+        drop(app);
+        drop(daemon);
+        crate::app::session::close();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     /// Each Vault scope checks the chain itself: a caller that reports the
     /// Vault as supported on Signet or Testnet3 still gets no endpoint.
@@ -3859,6 +4710,7 @@ mod feature_flag_tests {
                 daemon: Some(daemon.clone()),
                 supported: true,
                 proposal_supported: false,
+                spark: None,
                 last_poll_at_startup: None,
             });
             let documented = chain_supported(chain);
@@ -3881,6 +4733,77 @@ mod feature_flag_tests {
         }
     }
 
+    #[test]
+    /// A Spark pairing is served only on Bitcoin mainnet and Regtest, and
+    /// only for the Spark wallet it was paired with, even when a caller hands
+    /// the runtime a Spark wallet on another chain.
+    fn spark_scopes_are_served_only_on_bitcoin_and_regtest() {
+        use super::spark::fake::{info, target_on_any_chain, FakeSpark};
+        let _session_guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let cube = "spark-chain-fixture";
+        for chain in crate::chain::ChainId::ALL {
+            let root =
+                std::env::temp_dir().join(format!("mcp-spark-chain-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+            let location = pairings::Location::new(&root, chain, cube).unwrap();
+            let mut store =
+                pairings::Store::open(location.clone(), zeroize::Zeroizing::new([65; 32]), true)
+                    .unwrap();
+            store.set_enabled(true).unwrap();
+            let scope = |identity: &str, opaque: &str| pairings::Scope::WalletRead {
+                vault: None,
+                spark: pairings::SparkScope {
+                    identity: identity.into(),
+                    opaque: opaque.into(),
+                },
+                capabilities: [true, true, false],
+            };
+            let paired = store
+                .add("spark".into(), scope("spark-identity", "s1"))
+                .unwrap();
+            let other = store
+                .add("other".into(), scope("another-spark-wallet", "s2"))
+                .unwrap();
+            let mut settings = Settings {
+                enabled: true,
+                pairing_store: Some(store),
+                pairing_location: Some(location.clone()),
+                ..Settings::default()
+            };
+            crate::app::session::open_without_pin(cube);
+            settings.ensure_pairings(PairingContext {
+                root: &root,
+                chain,
+                cube_id: cube,
+                wallet: None,
+                daemon: None,
+                supported: true,
+                proposal_supported: false,
+                spark: Some(target_on_any_chain(
+                    FakeSpark::new(info(), Vec::new()),
+                    chain,
+                    "spark-identity",
+                )),
+                last_poll_at_startup: None,
+            });
+            let documented = super::spark::chain_supported(chain);
+            let served = |id: &str| {
+                settings
+                    .paired
+                    .iter()
+                    .any(|runtime| runtime.id == id && runtime.server.grant.active())
+            };
+            assert_eq!(served(&paired), documented, "{chain:?}");
+            assert_eq!(location.locator(&paired).exists(), documented, "{chain:?}");
+            assert!(!served(&other), "{:?}: another Spark wallet", chain);
+            assert_eq!(settings.spark_available(), documented, "{chain:?}");
+            drop(settings);
+            crate::app::session::close();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
     #[test]
     /// The signed-in account's `aiAccessEnabled` turns AI access on without
     /// the build override; withdrawing it mid-session stops running clients
@@ -4137,6 +5060,7 @@ mod feature_flag_tests {
                     daemon: Some(daemon.clone()),
                     supported: true,
                     proposal_supported: false,
+                    spark: None,
                     last_poll_at_startup: None,
                 })
             };
@@ -4219,6 +5143,25 @@ mod feature_flag_tests {
                     .pending_claude_desktop()
                     .expect("a written bundle waits for the opener");
                 assert_eq!(pending_id, id);
+                settings.copied = Some(id.clone());
+                settings.update(
+                    Message::AddToClaudeDesktop(id.clone()),
+                    None,
+                    None,
+                    true,
+                    cube,
+                );
+                assert_eq!(
+                    settings.pending_claude_desktop(),
+                    Some((pending_id.clone(), bundle.clone())),
+                    "a repeated Add keeps the open in flight and writes no second bundle"
+                );
+                assert_eq!(
+                    settings.copied.as_deref(),
+                    Some(id.as_str()),
+                    "a repeated Add resets nothing"
+                );
+                settings.copied = None;
                 let stale = Message::ClaudeDesktopOpened {
                     id: id.clone(),
                     bundle: bundle.with_file_name("other.mcpb"),
@@ -4308,6 +5251,136 @@ mod feature_flag_tests {
                     .is_none());
                 assert!(settings.setup.is_none());
                 refresh(&mut settings);
+
+                // Likewise after a pause, after a lock, and after the legacy
+                // temporary configuration is copied.
+                let pending = |settings: &mut Settings| {
+                    settings.update(
+                        Message::AddToClaudeDesktop(id.clone()),
+                        None,
+                        None,
+                        true,
+                        cube,
+                    );
+                    settings
+                        .pending_claude_desktop()
+                        .expect("a written bundle waits for the opener")
+                };
+                let answer =
+                    |settings: &mut Settings,
+                     (pending_id, bundle): (String, std::path::PathBuf)| {
+                        let dir = bundle.parent().map(std::path::Path::to_path_buf);
+                        let copied = settings.update(
+                            open_claude_desktop_bundle(pending_id, bundle),
+                            None,
+                            None,
+                            true,
+                            cube,
+                        );
+                        if let Some(dir) = dir {
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                        copied
+                    };
+                let open = pending(&mut settings);
+                settings.update(Message::Enable(false), None, None, true, cube);
+                assert!(
+                    settings.pending_claude_desktop().is_none(),
+                    "a pause cancels the open"
+                );
+                assert!(
+                    answer(&mut settings, open).is_none(),
+                    "an answer after a pause copies nothing"
+                );
+                assert!(settings.setup.is_none());
+                settings.update(Message::Enable(true), None, None, true, cube);
+                refresh(&mut settings);
+
+                // A real lock drops the App and this Settings with it
+                // (gui/tab.rs), so nothing clears the pending open here. This
+                // covers the session-generation guard alone: an answer that
+                // still reaches a Settings whose session closed copies nothing.
+                let open = pending(&mut settings);
+                super::super::session::close();
+                assert_eq!(settings.pending_claude_desktop().as_ref(), Some(&open));
+                assert!(
+                    answer(&mut settings, open).is_none(),
+                    "an answer after a lock copies nothing"
+                );
+                assert!(settings.setup.is_none());
+                super::super::session::open_without_pin(cube);
+                refresh(&mut settings);
+
+                for message in [
+                    Message::Wallet(true),
+                    Message::ClientName("Temporary client".into()),
+                    Message::Capability(0, true),
+                    Message::Approve,
+                ] {
+                    settings.update(
+                        message,
+                        Some(wallet.clone()),
+                        Some(daemon.clone()),
+                        true,
+                        cube,
+                    );
+                }
+                // Without the adapter, the temporary configuration copy
+                // reports it on the temporary card, copies nothing and still
+                // cancels the open.
+                let open = pending(&mut settings);
+                let installed = settings
+                    .test_executable
+                    .replace(root.join("missing-install").join("coincube"));
+                assert!(settings
+                    .update(Message::CopyConfig, None, None, true, cube)
+                    .is_none());
+                assert_eq!(
+                    settings.setup,
+                    Some((LEGACY_SESSION_KEY.into(), SetupStatus::AdapterMissing))
+                );
+                assert!(settings.pending_claude_desktop().is_none());
+                assert!(answer(&mut settings, open).is_none());
+                assert_eq!(
+                    settings.setup,
+                    Some((LEGACY_SESSION_KEY.into(), SetupStatus::AdapterMissing))
+                );
+                settings.test_executable = installed;
+                settings.update(
+                    Message::ClientName("Temporary client".into()),
+                    None,
+                    None,
+                    true,
+                    cube,
+                );
+                assert!(
+                    settings.setup.is_none(),
+                    "the temporary grant's status ends with the grant"
+                );
+                settings.update(
+                    Message::Approve,
+                    Some(wallet.clone()),
+                    Some(daemon.clone()),
+                    true,
+                    cube,
+                );
+                assert!(settings.setup.is_none());
+
+                let open = pending(&mut settings);
+                assert!(settings
+                    .update(Message::CopyConfig, None, None, true, cube)
+                    .is_some());
+                assert!(
+                    settings.pending_claude_desktop().is_none(),
+                    "the temporary configuration copy cancels the open"
+                );
+                assert!(
+                    answer(&mut settings, open).is_none(),
+                    "a late answer never replaces the temporary configuration"
+                );
+                assert!(settings.setup.is_none());
+                settings.update(Message::Revoke, None, None, true, cube);
+                refresh(&mut settings);
                 for path in client_setup::test_open::opened() {
                     if path.file_name() == Some(format!("{key}.mcpb").as_ref()) {
                         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -4385,6 +5458,66 @@ mod feature_flag_tests {
 #[cfg(all(test, feature = "mcp-proposals"))]
 mod proposal_consent_tests {
     use super::*;
+    /// Spark is read-only, so choosing it in an empty Cube's setup form
+    /// clears a proposal or wallet-preparation choice, and choosing either of
+    /// those clears Spark. Pairing then stores exactly what the form shows.
+    #[test]
+    fn spark_and_setup_choices_exclude_each_other() {
+        use super::spark::fake::{info, FakeSpark};
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let cube = "spark-setup-fixture";
+        let chain = crate::chain::ChainId::Regtest;
+        let root = std::env::temp_dir().join(format!("mcp-spark-setup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(chain.dir_name())).unwrap();
+        let location = pairings::Location::new(&root, chain, cube).unwrap();
+        let mut settings = Settings {
+            enabled: true,
+            pairing_store: Some(
+                pairings::Store::open(location.clone(), zeroize::Zeroizing::new([71; 32]), true)
+                    .unwrap(),
+            ),
+            pairing_location: Some(location),
+            spark: SparkTarget::from_source(FakeSpark::new(info(), Vec::new()), chain, "identity"),
+            ..Settings::default()
+        };
+        crate::app::session::open_without_pin(cube);
+        let send = |settings: &mut Settings, message| {
+            settings.update(message, None, None, false, cube);
+        };
+        for setup in [Message::Proposals(true), Message::Creation(true)] {
+            send(&mut settings, setup.clone());
+            send(&mut settings, Message::Spark(true));
+            assert!(settings.spark_allowed);
+            assert!(!settings.proposals_allowed && !settings.creation_allowed);
+            send(&mut settings, setup);
+            assert!(!settings.spark_allowed);
+            assert!(settings.proposals_allowed || settings.creation_allowed);
+        }
+        for message in [
+            Message::ClientName("setup".into()),
+            Message::Proposals(true),
+            Message::Spark(true),
+            Message::Capability(0, true),
+            Message::Pair,
+        ] {
+            send(&mut settings, message);
+        }
+        let clients = settings.pairing_store.as_ref().unwrap().clients();
+        assert_eq!(clients.len(), 1);
+        assert!(matches!(
+            clients[0].scope,
+            pairings::Scope::WalletRead {
+                vault: None,
+                capabilities: [true, false, false],
+                ..
+            }
+        ));
+        drop(settings);
+        crate::app::session::close();
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     /// Stored proposal and wallet-creation clients are served only on the
     /// five documented chains, even when the caller reports proposals as
@@ -4423,6 +5556,7 @@ mod proposal_consent_tests {
                 daemon: None,
                 supported: false,
                 proposal_supported: true,
+                spark: None,
                 last_poll_at_startup: None,
             });
             let documented = chain_supported(chain);
@@ -4476,6 +5610,7 @@ mod proposal_consent_tests {
                     daemon: None,
                     supported: false,
                     proposal_supported: true,
+                    spark: None,
                     last_poll_at_startup: None,
                 })
             };
@@ -4581,6 +5716,7 @@ mod proposal_consent_tests {
                     daemon: None,
                     supported: false,
                     proposal_supported: true,
+                    spark: None,
                     last_poll_at_startup: None,
                 })
             };
