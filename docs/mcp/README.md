@@ -120,7 +120,12 @@ already signed application bundle.
    application identity. Read the financial-data caution beside the pair action.
 4. Choose **Pair client until revoked**. COINCUBE Desktop saves the exact client scope and a
    random bearer credential in a device-keystore-protected encrypted registry. The
-   form closes and the new client's row opens.
+   form closes and the new client's row opens. On a Cube with a Spark wallet but no
+   Vault, where [AI-assisted wallet preparation](#ai-assisted-wallet-preparation) is
+   available, the form is titled **Pair a setup client** and also offers the wallet
+   setup kinds of access; to pair a Spark reader there, select **This Cube's Spark
+   wallet** and **Read wallet information**, then choose **Pair setup client until
+   revoked**.
 5. Connect the app. For Claude Desktop (macOS and Windows) choose **Add to Claude
    Desktop**; for Claude Code choose **Copy Claude Code command** (see
    [One-step setup for Claude](#one-step-setup-for-claude)). For any other local MCP
@@ -403,14 +408,17 @@ changed content or a second request returns `proposal_conflict`. Revocation clea
 access, and native setup must independently verify the live session before using
 a draft. An initial topology draft reports `needs_keys` and `descriptor_validated:false`; only a trusted native callback can advance that validation status.
 
-Confirmed balance excludes coins with an ongoing spend and includes only confirmed
+The next paragraphs describe Vault balances, sync and history. Spark follows its
+own rules; see [Spark wallet (read-only)](#spark-wallet-read-only).
+
+A Vault's confirmed balance excludes coins with an ongoing spend and includes only confirmed
 UTXOs. Unconfirmed includes unspent change; the UI groups self-change differently.
 Available follows the existing owned-coin predicate and excludes immature/spending
 coins. This is coin availability, not proof that signatures or recovery conditions
 are satisfied. Snapshots can change between calls and during sync; do not interpret
 an unsynced zero as authoritative history.
 
-Balance `sync_state` is `syncing` during blockchain/wallet synchronization or a
+A Vault balance's `sync_state` is `syncing` during blockchain/wallet synchronization or a
 pending rescan (even when its reported progress is 100%). It is `sync_failing`
 for repeated poll failures, a refused reorganization, unresolved chain divergence,
 or invalid blockchain sync progress. Only a healthy snapshot reports `synced`.
@@ -418,14 +426,14 @@ The wallet identity and health are checked before and after reading balances;
 either unhealthy observation prevents a `synced` result. Backend diagnostics and
 scan timestamps are never exported.
 
-History has no completeness field, so it returns `wallet_unavailable` while
+Vault history has no completeness field, so it returns `wallet_unavailable` while
 either health observation is not `synced`, instead of presenting an incomplete
 or empty list as authoritative. It checks identity and health again after the
 history query. These checks are not an atomic chain snapshot: ordinary tip
-changes and later wallet updates can still change results. History remains
+changes and later wallet updates can still change results. Vault history remains
 limited to the requested number of recent confirmed entries.
 
-History kind is wallet-relative:
+Vault history kind is wallet-relative:
 `incoming` means the wallet did not spend an input, `outgoing` means it spent
 to a non-wallet output, and `self_transfer` means it spent only to itself.
 The rows retain order and coarse type/status, so a client could still correlate
@@ -490,7 +498,8 @@ the Spending-policy summary is Vault-only.
   Lightning addresses, Spark addresses, on-chain txids, token identifiers, memos,
   descriptions, payment methods, the Spark identity public key and unclaimed or
   recoverable deposits are never exported. Activity ids differ for each client
-  and change at each unlock; they are stable within one unlocked session.
+  and change at each unlock; they are stable within one unlocked session,
+  including when AI access is paused and resumed or the wallet is reloaded.
 - **Bounds.** Each call reads the Spark wallet when it is made (there are no
   subscriptions or background reads) and answers within the ten-second IPC
   deadline, with at most 50 rows.

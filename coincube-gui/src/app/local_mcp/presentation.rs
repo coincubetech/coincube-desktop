@@ -1537,16 +1537,6 @@ fn read_permissions(settings: &Settings, read: bool, vault: bool, spark: bool) -
         .collect()
 }
 
-/// A read selection the runtime can serve exactly as shown: at least one
-/// part on a chosen wallet, and the policy summary only with the Vault.
-fn read_selection(settings: &Settings) -> bool {
-    let [balances, history, policy] = settings.capabilities;
-    (balances || history || policy)
-        && (settings.wallet_allowed || settings.spark_allowed)
-        && (settings.wallet_allowed || !policy)
-        && (!settings.spark_allowed || balances || history)
-}
-
 fn pairing_card(settings: &Settings, vault: bool) -> Ui<'_> {
     let mut body = Column::new()
         .spacing(16)
@@ -1642,8 +1632,9 @@ fn pairing_card(settings: &Settings, vault: bool) -> Ui<'_> {
 
     // Pairing is a no-op after a storage failure, so the action says so.
     let can_pair = !settings.pairing_poisoned
-        && (read_selection(settings)
-            || settings.wallet_allowed
+        && (settings.read_selection_pairable(vault)
+            || vault
+                && settings.wallet_allowed
                 && !settings.spark_allowed
                 && settings.transaction_selection())
         && !settings.client_name.trim().is_empty();
@@ -1841,7 +1832,7 @@ fn setup_card(settings: &Settings) -> Ui<'_> {
     let can_pair = !settings.pairing_poisoned
         && (settings.proposals_allowed
             || settings.creation_allowed
-            || spark && settings.spark_allowed && read_selection(settings))
+            || spark && settings.read_selection_pairable(false))
         && !settings.client_name.trim().is_empty();
     body = body.push(pair_actions("Pair setup client until revoked", can_pair));
     body = legacy_and_failure(settings, body);
@@ -1912,11 +1903,24 @@ mod ai_access_tests {
             .any(|m| matches!(m, view::Message::LocalMcp(Message::Enable(true)))));
     }
 
+    fn spark_wallet() -> Option<super::super::SparkTarget> {
+        use super::super::spark::fake::{info, FakeSpark};
+        super::super::SparkTarget::from_source(
+            FakeSpark::new(info(), Vec::new()),
+            crate::chain::ChainId::Bitcoin,
+            "identity",
+        )
+    }
+
     /// The pair action is offered exactly when the pairing would be stored
-    /// as shown: never policy without the Vault, never an unread Spark wallet.
+    /// as shown: never policy without the Vault, never an unread Spark
+    /// wallet, and never a chosen wallet that can no longer be paired.
     #[test]
     fn read_selection_offers_only_scopes_that_pair_as_shown() {
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            spark: spark_wallet(),
+            ..Settings::default()
+        };
         for (vault, spark, capabilities, pairs) in [
             (true, false, [false, false, true], true),
             (false, true, [true, false, false], true),
@@ -1931,12 +1935,56 @@ mod ai_access_tests {
             settings.spark_allowed = spark;
             settings.capabilities = capabilities;
             assert_eq!(
-                read_selection(&settings),
+                settings.read_selection_pairable(true),
                 pairs,
                 "{:?}",
                 (vault, spark, capabilities)
             );
         }
+        // A chosen Vault that is no longer offered blocks the pairing, with
+        // or without Spark beside it.
+        settings.capabilities = [true, false, false];
+        for spark in [false, true] {
+            settings.wallet_allowed = true;
+            settings.spark_allowed = spark;
+            assert!(!settings.read_selection_pairable(false), "{}", spark);
+        }
+        // So does a chosen Spark wallet that is no longer loaded.
+        settings.wallet_allowed = true;
+        settings.spark_allowed = true;
+        settings.spark = None;
+        assert!(!settings.read_selection_pairable(true));
+    }
+
+    /// The Pair action follows the same rule: it takes focus only while the
+    /// selection can be stored as shown.
+    #[test]
+    fn pair_is_enabled_only_for_a_selection_that_pairs() {
+        let pair = iced::advanced::widget::Id::new(PAIR_ID);
+        let focusable = |settings: &Settings, vault: bool| {
+            capture::inspect(
+                "ai-access-pair-enabled",
+                view_for_cube(settings, vault),
+                (1440, 900),
+                "dark",
+                theme::Theme::dark(),
+            )
+            .has_focus(pair.clone())
+        };
+        let mut settings = Settings {
+            enabled: true,
+            pairing_open: true,
+            client_name: "Reader".into(),
+            spark: spark_wallet(),
+            wallet_allowed: true,
+            spark_allowed: true,
+            capabilities: [true, false, false],
+            ..Settings::default()
+        };
+        assert!(focusable(&settings, true));
+        assert!(!focusable(&settings, false), "the Vault is not offered");
+        settings.spark = None;
+        assert!(!focusable(&settings, true), "Spark is not loaded");
     }
 
     /// Each client row names the wallets its pairing covers and its parts.
