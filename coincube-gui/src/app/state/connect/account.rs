@@ -1941,6 +1941,11 @@ impl ConnectAccountPanel {
         // retained credentials and release the abandoned-wizard gate before
         // the replacement account can enter Duress.
         self.clear_duress_enroll();
+        // Its disable result is stale too and would be dropped, leaving the
+        // dialog stuck in "submitting" for the replacement account.
+        if let Some(mut d) = self.duress_disable.take() {
+            d.zeroize_secrets();
+        }
         self.client = client;
         self.admitted_client = true;
         self.shared_client = false;
@@ -11937,6 +11942,26 @@ mod plan_lifecycle_tests {
         drop(task);
         assert!(panel.duress_enroll.is_some());
         assert!(!panel.duress_enroll_abandoned);
+    }
+
+    #[test]
+    fn admitted_client_replacement_drops_a_submitting_disable_dialog() {
+        let mut panel = ConnectAccountPanel::new();
+        panel.duress_disable = Some(DuressDisableState {
+            pin: "5678".to_string(),
+            method: Some(crate::app::DuressStepUpMethod::Pin),
+            submitting: true,
+            error: None,
+        });
+        let old_generation = panel.session_generation();
+
+        let mut replacement = CoincubeClient::new();
+        replacement.set_token("replacement-bearer");
+        panel.install_shared_client(replacement);
+
+        assert!(panel.duress_disable.is_none());
+        let stale = panel.update_duress(DuressMessage::DisableResult(Ok(()), old_generation));
+        assert!(iced_runtime::task::into_stream(stale).is_none());
     }
 
     #[test]
