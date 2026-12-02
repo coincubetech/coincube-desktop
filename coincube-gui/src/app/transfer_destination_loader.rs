@@ -769,7 +769,9 @@ impl BackendRequest {
         {
             return Err(Refusal::IdentityChanged);
         }
-        let socket = data_dir.coincubed_rpc_socket_path();
+        let socket = data_dir
+            .coincubed_rpc_socket_path_checked()
+            .map_err(|_| Refusal::BackendUnavailable)?;
         let (daemon, lease) = destination_daemon(
             socket.as_deref(),
             &config,

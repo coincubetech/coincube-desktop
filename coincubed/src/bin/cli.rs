@@ -89,14 +89,25 @@ fn socket_file(conf_file: Option<PathBuf>) -> PathBuf {
     let data_dir = config
         .data_directory()
         .expect("Wallet datadir is not properly defined");
-    data_dir.coincubed_rpc_socket_path().unwrap_or_else(|| {
-        eprintln!(
-            "No live coincubed RPC socket found in {:?} (missing or stale {})",
-            data_dir.path(),
-            coincubed::datadir::RPC_SOCKET_RECORD
-        );
-        process::exit(1);
-    })
+    match data_dir.coincubed_rpc_socket_path_checked() {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            eprintln!(
+                "No live coincubed RPC socket found in {:?} (missing or stale {})",
+                data_dir.path(),
+                coincubed::datadir::RPC_SOCKET_RECORD
+            );
+            process::exit(1);
+        }
+        Err(e) => {
+            eprintln!(
+                "Refusing coincubed RPC socket in {:?}: {}",
+                data_dir.path(),
+                e
+            );
+            process::exit(1);
+        }
+    }
 }
 
 fn trimmed(mut vec: Vec<u8>, bytes_read: usize) -> Vec<u8> {

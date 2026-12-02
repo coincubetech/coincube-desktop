@@ -990,6 +990,27 @@ async fn pinned_blossom_client_disables_proxies_and_honors_pinned_addrs() {
     proxy_task.abort();
 }
 
+#[tokio::test]
+async fn resolve_with_timeout_errors_when_dns_lookup_stalls() {
+    let err = resolve_with_timeout(
+        Duration::from_millis(20),
+        std::future::pending::<std::io::Result<Vec<std::net::SocketAddr>>>(),
+    )
+    .await
+    .expect_err("stalled DNS lookup must time out");
+    assert!(
+        err.contains("Timed out"),
+        "expected timeout error message, got: {}",
+        err
+    );
+
+    let expected: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+    let addrs = resolve_with_timeout(Duration::from_secs(1), async move { Ok(vec![expected]) })
+        .await
+        .expect("fast DNS lookup must succeed");
+    assert_eq!(addrs, vec![expected]);
+}
+
 #[test]
 fn validate_decrypted_image_accepts_bounded_jpeg_png_and_rejects_bombs_or_invalid() {
     use std::io::Cursor;

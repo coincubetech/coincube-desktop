@@ -500,6 +500,8 @@ pub struct P2PPanel {
     image_cache: HashMap<String, ImageCacheEntry>,
     /// Blossom URLs currently being downloaded (prevents duplicate fetches).
     image_downloads_in_flight: HashSet<String>,
+    /// Global permit cap bounding concurrent image downloads across trade/chat switches.
+    image_download_semaphore: Arc<tokio::sync::Semaphore>,
     /// Whether an image attachment is currently being sent.
     attachment_sending: bool,
 }
@@ -631,6 +633,9 @@ impl P2PPanel {
             cached_chat_identity: None,
             image_cache: HashMap::new(),
             image_downloads_in_flight: HashSet::new(),
+            image_download_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                Self::MAX_IN_FLIGHT_IMAGE_DOWNLOADS,
+            )),
             attachment_sending: false,
         }
     }
@@ -708,10 +713,12 @@ impl P2PPanel {
                 self.image_cache.get(&blossom_url),
                 Some(ImageCacheEntry::Ready(_) | ImageCacheEntry::Loading)
             )
-            || self.image_downloads_in_flight.len() >= Self::MAX_IN_FLIGHT_IMAGE_DOWNLOADS
         {
             return Task::none();
         }
+        let Ok(permit) = self.image_download_semaphore.clone().try_acquire_owned() else {
+            return Task::none();
+        };
 
         self.image_cache
             .insert(blossom_url.clone(), ImageCacheEntry::Loading);
@@ -723,7 +730,10 @@ impl P2PPanel {
         let cname = self.cube_name();
         let mnemonic = self.mnemonic.clone();
         Task::perform(
-            super::mostro::download_and_decrypt_image(blossom_url, oid, cname, mnemonic),
+            async move {
+                let _permit = permit;
+                super::mostro::download_and_decrypt_image(blossom_url, oid, cname, mnemonic).await
+            },
             move |result| match result {
                 Ok((order_id, blossom_url, bytes)) => {
                     Message::View(view::Message::P2P(P2PMessage::AttachmentDownloaded {

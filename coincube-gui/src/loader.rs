@@ -522,15 +522,21 @@ impl Loader {
                 Message::Started,
             )
         } else if let Some(wallet) = wallet_settings {
-            let socket_path = datadir_path
+            let socket_result = datadir_path
                 .network_directory(chain)
                 .coincubed_data_directory(&wallet.wallet_id())
-                .coincubed_rpc_socket_path();
-            match socket_path {
-                Some(socket_path) => Task::perform(connect(socket_path), Message::Loaded),
-                None => Task::done(Message::Loaded(Err(Error::Daemon(DaemonError::RpcSocket(
-                    Some(ErrorKind::NotFound),
-                    "No live external daemon socket published".to_string(),
+                .coincubed_rpc_socket_path_checked();
+            match socket_result {
+                Ok(Some(socket_path)) => Task::perform(connect(socket_path), Message::Loaded),
+                Ok(None) => {
+                    Task::done(Message::Loaded(Err(Error::Daemon(DaemonError::RpcSocket(
+                        Some(ErrorKind::NotFound),
+                        "No live external daemon socket published".to_string(),
+                    )))))
+                }
+                Err(e) => Task::done(Message::Loaded(Err(Error::Daemon(DaemonError::RpcSocket(
+                    Some(e.kind()),
+                    e.to_string(),
                 ))))),
             }
         } else {
@@ -2179,13 +2185,24 @@ async fn start_bitcoind_and_daemon_with_import_auth(
     }
     // Reopening a Cube right after locking it: let the previous daemon finish
     // stopping before anything here touches its directory or node.
-    if let Some(dir) = found.data_directory() {
+    // Also verify no live daemon already holds `daemon.lock` before rewriting
+    // `daemon.toml` during startup migration.
+    let preflight_lock = if let Some(dir) = found.data_directory() {
         if !crate::daemon::stopping::wait_for_async(dir.path().to_path_buf()).await {
             return Err(Error::Daemon(DaemonError::Unexpected(
                 crate::daemon::stopping::STILL_STOPPING.to_string(),
             )));
         }
-    }
+        if dir.path().join("daemon.lock").exists() {
+            Some(dir.try_lock().map_err(|e| {
+                Error::Daemon(DaemonError::RpcSocket(Some(e.kind()), e.to_string()))
+            })?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // Promote pre-fallback vaults: rewrite `daemon.toml` so the
     // Connect URL moves to `fallback_addr` and `mempool.space`
     // becomes the primary `addr`. Idempotent (skips when
@@ -2213,6 +2230,7 @@ async fn start_bitcoind_and_daemon_with_import_auth(
             }
         }
     };
+    drop(preflight_lock);
     if config.main_descriptor.as_imported().is_some() {
         authenticate_imported_connect_provider(
             &mut config,
@@ -3302,6 +3320,110 @@ mod chain_identity_tests {
             matches!(result, Err(Error::Config(_))),
             "expected a config error"
         );
+        let _ = std::fs::remove_dir_all(root.path());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_rpc_socket_is_refused_without_starting_embedded_daemon_or_rewriting_config()
+    {
+        use iced::futures::StreamExt;
+        use iced_runtime::{task::into_stream, Action};
+
+        let root = temp_root("symlink-rpc-socket");
+        let w = wallet();
+        let data_dir = root
+            .network_directory(ChainId::Bitcoin)
+            .coincubed_data_directory(&w.wallet_id());
+        data_dir.init().unwrap();
+
+        // Seed a legacy daemon.toml that startup migration would rewrite if
+        // `on_load` erroneously fell through to embedded daemon startup.
+        let daemon_toml = data_dir.path().join("daemon.toml");
+        let sentinel_toml = format!(
+            "main_descriptor = \"{}\"\ndata_directory = '{}'\n[bitcoin_config]\nnetwork = 'bitcoin'\n[esplora_config]\naddr = 'https://connect.coincube.io/api/esplora'\n",
+            "tr([abcdef01]xpub6Eze7yAT3Y1wGrnzedCNVYDXUqa9NmHVWck5emBaTbXtURbe1NWZbK9bsz1TiVE7Cz341PMTfYgFw1KdLWdzcM1UMFTcdQfCYhhXZ2HJvTW/<0;1>/*,and_v(v:pk([abcdef01]xpub688Hn4wScQAAiYJLPg9yH27hUpfZAUnmJejRQBCiwfP5PEDzjWMNW1wChcninxr5gyavFqbbDjdV1aK5USJz8NDVjUy7FRQaaqqXHh5SbXe/<0;1>/*),older(52560)))#0mt7e93c",
+            data_dir.path().display()
+        );
+        std::fs::write(&daemon_toml, &sentinel_toml).unwrap();
+
+        // Replace rpc.socket with a symlink.
+        let target = data_dir.path().join("other.socket");
+        std::fs::write(&target, "/tmp/nonexistent.sock\n").unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            data_dir.path().join(coincubed::datadir::RPC_SOCKET_RECORD),
+        )
+        .unwrap();
+
+        let (mut loader, task) = Loader::new(
+            root.clone(),
+            GUIConfig::new(false),
+            bitcoin::Network::Bitcoin,
+            None,
+            None,
+            Some(w.clone()),
+            cube(ChainId::Bitcoin),
+            None,
+            None,
+        );
+        let mut stream = into_stream(task).expect("initial task must yield loaded error");
+        let first_msg = match stream.next().await {
+            Some(Action::Output(msg)) => msg,
+            other => panic!("expected Message::Loaded output, got {:?}", other),
+        };
+        assert!(
+            matches!(
+                &first_msg,
+                Message::Loaded(Err(Error::Daemon(DaemonError::RpcSocket(
+                    Some(ErrorKind::PermissionDenied),
+                    _
+                ))))
+            ),
+            "symlinked rpc.socket must surface PermissionDenied, got {:?}",
+            first_msg
+        );
+
+        let follow_up = loader.update(first_msg);
+        assert!(
+            into_stream(follow_up).is_none(),
+            "on_load must not schedule embedded daemon startup after PermissionDenied"
+        );
+        assert!(!loader.daemon_started);
+        assert!(matches!(
+            &loader.step,
+            Step::Error(e) if matches!(
+                **e,
+                Error::Daemon(DaemonError::RpcSocket(Some(ErrorKind::PermissionDenied), _))
+            )
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&daemon_toml).unwrap(),
+            sentinel_toml,
+            "daemon.toml must remain untouched when rpc.socket validation fails"
+        );
+
+        // Also verify that when another daemon holds `daemon.lock`, startup
+        // refuses before `migrate_esplora_config` can rewrite `daemon.toml`.
+        let _lock = data_dir.try_lock().unwrap();
+        let err = start_bitcoind_and_daemon(root.clone(), false, ChainId::Bitcoin, w)
+            .await
+            .expect_err("held daemon.lock must refuse startup");
+        assert!(
+            matches!(
+                err,
+                Error::Daemon(DaemonError::RpcSocket(Some(ErrorKind::AlreadyExists), _))
+            ),
+            "expected AlreadyExists lock refusal, got {:?}",
+            err
+        );
+        assert_eq!(
+            std::fs::read_to_string(&daemon_toml).unwrap(),
+            sentinel_toml,
+            "daemon.toml must remain untouched when daemon.lock is held"
+        );
+
+        drop(_lock);
         let _ = std::fs::remove_dir_all(root.path());
     }
 

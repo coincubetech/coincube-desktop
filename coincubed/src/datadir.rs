@@ -157,12 +157,26 @@ impl DataDirectory {
     /// Returns `None` when `rpc.socket` is missing, is a symlink, points to a
     /// stale/unreachable socket, or fails peer-UID verification. Never falls
     /// back to a predictable path in `/tmp`.
+    ///
+    /// Prefer [`Self::coincubed_rpc_socket_path_checked`] when callers need to
+    /// distinguish an absent/stale daemon (`Ok(None)`) from a security
+    /// validation failure (`Err(PermissionDenied)`).
     pub fn coincubed_rpc_socket_path(&self) -> Option<PathBuf> {
-        let path = self.published_rpc_socket_path()?;
-        if unix_socket_is_listening(&path) {
-            Some(path)
+        self.coincubed_rpc_socket_path_checked().ok().flatten()
+    }
+
+    /// Socket path a client should dial, distinguishing an absent/stale daemon
+    /// (`Ok(None)`) from a security validation failure (`Err(PermissionDenied)`),
+    /// such as a symlinked `rpc.socket`, a symlinked socket target, or a
+    /// listening peer owned by another UID.
+    pub fn coincubed_rpc_socket_path_checked(&self) -> io::Result<Option<PathBuf>> {
+        let Some(path) = self.published_rpc_socket_path_checked()? else {
+            return Ok(None);
+        };
+        if unix_socket_is_listening_checked(&path)? {
+            Ok(Some(path))
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -233,84 +247,134 @@ impl DataDirectory {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-
             let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
-            let base = socket_base_dir(xdg_runtime.as_deref(), &std::env::temp_dir());
+            let bases = socket_base_dirs(xdg_runtime.as_deref(), &std::env::temp_dir());
+            self.publish_rpc_socket_in_bases(&bases)
+        }
+    }
 
-            let mut dir = None;
+    #[cfg(unix)]
+    fn publish_rpc_socket_in_bases(&self, bases: &[PathBuf]) -> io::Result<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let mut dir = None;
+        let mut last_err = None;
+        'bases: for base in bases {
+            if !base.is_absolute() || base.to_str().is_none() || !socket_path_fits_sun_path(base) {
+                continue;
+            }
             for _ in 0..16 {
                 let candidate = base.join(format!("cc-{}", random_hex(12)?));
                 match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
                     Ok(()) => {
                         dir = Some(candidate);
+                        break 'bases;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
                         break;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(e),
                 }
             }
-            let dir = dir.ok_or_else(|| {
+        }
+        let dir = dir.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "could not create unique RPC socket directory",
                 )
-            })?;
-            let path = dir.join("r.sock");
-
-            let write_record = || -> io::Result<()> {
-                if let Some(parent) = self.path().parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::create_dir_all(self.path())?;
-                let record = self.path().join(RPC_SOCKET_RECORD);
-                let tmp = self.path().join(format!("{RPC_SOCKET_RECORD}.tmp"));
-                let _ = std::fs::remove_file(&tmp);
-                let mut file = std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&tmp)?;
-                let write_res = (|| -> io::Result<()> {
-                    file.write_all(path.to_string_lossy().as_bytes())?;
-                    file.write_all(b"\n")?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(e) = write_res {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                if let Err(e) = std::fs::rename(&tmp, &record) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                Ok(())
-            };
-
-            if let Err(e) = write_record() {
+            })
+        })?;
+        let path = dir.join("r.sock");
+        let path_str = match path.to_str() {
+            Some(s) => s,
+            None => {
                 let _ = std::fs::remove_dir(&dir);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RPC socket path is not valid UTF-8",
+                ));
+            }
+        };
+
+        let write_record = || -> io::Result<()> {
+            if let Some(parent) = self.path().parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::create_dir_all(self.path())?;
+            let record = self.path().join(RPC_SOCKET_RECORD);
+            let tmp = self.path().join(format!("{RPC_SOCKET_RECORD}.tmp"));
+            let _ = std::fs::remove_file(&tmp);
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            let write_res = (|| -> io::Result<()> {
+                file.write_all(path_str.as_bytes())?;
+                file.write_all(b"\n")?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            drop(file);
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
-            Ok(path)
+            if let Err(e) = std::fs::rename(&tmp, &record) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Ok(())
+        };
+
+        if let Err(e) = write_record() {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(e);
         }
+        Ok(path)
     }
 
     fn published_rpc_socket_path(&self) -> Option<PathBuf> {
+        self.published_rpc_socket_path_checked().ok().flatten()
+    }
+
+    fn published_rpc_socket_path_checked(&self) -> io::Result<Option<PathBuf>> {
         let record = self.path().join(RPC_SOCKET_RECORD);
-        let meta = std::fs::symlink_metadata(&record).ok()?;
+        let meta = match std::fs::symlink_metadata(&record) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rpc.socket must be a regular non-symlink file",
+            ));
         }
-        let text = std::fs::read_to_string(&record).ok()?;
-        let path = PathBuf::from(text.trim());
-        if path.as_os_str().is_empty() {
-            None
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: POSIX geteuid has no arguments or memory ownership.
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "rpc.socket is not owned by the current user",
+                ));
+            }
+        }
+        let text = std::fs::read_to_string(&record)?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            Ok(None)
         } else {
-            Some(path)
+            Ok(Some(PathBuf::from(trimmed)))
         }
     }
 }
@@ -337,16 +401,29 @@ fn is_private_runtime_dir(dir: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn socket_base_dir(xdg_runtime_dir: Option<&Path>, temp_dir: &Path) -> PathBuf {
+fn socket_base_dirs(xdg_runtime_dir: Option<&Path>, temp_dir: &Path) -> Vec<PathBuf> {
+    let mut bases = Vec::with_capacity(3);
     if let Some(xdg) = xdg_runtime_dir {
-        if is_private_runtime_dir(xdg) && socket_path_fits_sun_path(xdg) {
-            return xdg.to_path_buf();
+        if xdg.is_absolute()
+            && xdg.to_str().is_some()
+            && is_private_runtime_dir(xdg)
+            && socket_path_fits_sun_path(xdg)
+        {
+            bases.push(xdg.to_path_buf());
         }
     }
-    if socket_path_fits_sun_path(temp_dir) {
-        return temp_dir.to_path_buf();
+    if temp_dir.is_absolute() && temp_dir.to_str().is_some() && socket_path_fits_sun_path(temp_dir)
+    {
+        let candidate = temp_dir.to_path_buf();
+        if !bases.contains(&candidate) {
+            bases.push(candidate);
+        }
     }
-    PathBuf::from("/tmp")
+    let fallback = PathBuf::from("/tmp");
+    if !bases.contains(&fallback) {
+        bases.push(fallback);
+    }
+    bases
 }
 
 #[cfg(unix)]
@@ -357,24 +434,40 @@ fn random_hex(nbytes: usize) -> io::Result<String> {
     Ok(hex_encode(&bytes))
 }
 
-fn unix_socket_is_listening(path: &Path) -> bool {
+fn unix_socket_is_listening_checked(path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return false;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
         };
         if meta.file_type().is_symlink() {
-            return false;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "RPC socket path must not be a symlink",
+            ));
         }
         match std::os::unix::net::UnixStream::connect(path) {
-            Ok(stream) => verify_peer_euid(&stream).is_ok(),
-            Err(_) => false,
+            Ok(stream) => {
+                verify_peer_euid(&stream)?;
+                Ok(true)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
         }
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        false
+        Ok(false)
     }
 }
 
@@ -443,13 +536,32 @@ mod tests {
             Some(sock.as_path())
         );
 
-        // Symlinked rpc.socket must be rejected.
+        // Symlinked rpc.socket must be rejected with PermissionDenied (not Ok(None)).
         let real_record = dir.join("real.socket");
         std::fs::rename(dir.join(RPC_SOCKET_RECORD), &real_record).unwrap();
         std::os::unix::fs::symlink(&real_record, dir.join(RPC_SOCKET_RECORD)).unwrap();
         assert_eq!(data.coincubed_rpc_socket_path(), None);
+        let sym_err = data
+            .coincubed_rpc_socket_path_checked()
+            .expect_err("symlinked rpc.socket must return PermissionDenied");
+        assert_eq!(sym_err.kind(), io::ErrorKind::PermissionDenied);
         std::fs::remove_file(dir.join(RPC_SOCKET_RECORD)).unwrap();
         std::fs::rename(&real_record, dir.join(RPC_SOCKET_RECORD)).unwrap();
+
+        // Symlinked socket target must also return PermissionDenied.
+        let sock_link = dir.join("sock-link.sock");
+        std::os::unix::fs::symlink(&sock, &sock_link).unwrap();
+        std::fs::write(
+            dir.join(RPC_SOCKET_RECORD),
+            format!("{}\n", sock_link.display()),
+        )
+        .unwrap();
+        let target_err = data
+            .coincubed_rpc_socket_path_checked()
+            .expect_err("symlinked socket target must return PermissionDenied");
+        assert_eq!(target_err.kind(), io::ErrorKind::PermissionDenied);
+        let _ = std::fs::remove_file(&sock_link);
+        std::fs::write(dir.join(RPC_SOCKET_RECORD), format!("{}\n", sock.display())).unwrap();
 
         // After stopping the listener, returns None instead of any legacy fallback.
         drop(listener);
@@ -539,25 +651,89 @@ mod tests {
     }
 
     #[test]
-    fn socket_base_dir_prefers_private_xdg_runtime_and_falls_back_for_long_or_wide_dirs() {
+    fn socket_base_dirs_prefers_private_abs_utf8_xdg_and_rejects_relative_or_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
         let base = PathBuf::from("/tmp").join(format!("cc-xdg-{}", random_hex(4).unwrap()));
         std::fs::create_dir(&base).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert_eq!(socket_base_dir(Some(&base), Path::new("/tmp")), base);
+        assert_eq!(
+            socket_base_dirs(Some(&base), Path::new("/tmp")),
+            vec![base.clone(), PathBuf::from("/tmp")]
+        );
 
         // Wide permissions on XDG_RUNTIME_DIR must be rejected.
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            socket_base_dir(Some(&base), Path::new("/tmp")),
-            PathBuf::from("/tmp")
+            socket_base_dirs(Some(&base), Path::new("/tmp")),
+            vec![PathBuf::from("/tmp")]
         );
 
         // Overlong temp_dir falls back to /tmp so sun_path stays < 104 bytes.
         let long_temp = PathBuf::from(format!("/tmp/{}", "a".repeat(80)));
-        assert_eq!(socket_base_dir(None, &long_temp), PathBuf::from("/tmp"));
+        assert_eq!(
+            socket_base_dirs(None, &long_temp),
+            vec![PathBuf::from("/tmp")]
+        );
+
+        // Relative XDG_RUNTIME_DIR and relative temp_dir must be skipped even
+        // when short and private.
+        let rel_name = format!("cc-rel-{}", random_hex(4).unwrap());
+        let rel_path = PathBuf::from(&rel_name);
+        let cwd_rel = std::env::current_dir().unwrap().join(&rel_name);
+        let created_rel = std::fs::create_dir(&cwd_rel).is_ok();
+        if created_rel {
+            let _ = std::fs::set_permissions(&cwd_rel, std::fs::Permissions::from_mode(0o700));
+        }
+        assert_eq!(
+            socket_base_dirs(Some(&rel_path), &rel_path),
+            vec![PathBuf::from("/tmp")]
+        );
+        if created_rel {
+            let _ = std::fs::remove_dir(&cwd_rel);
+        }
+
+        // Non-UTF-8 XDG_RUNTIME_DIR and temp_dir must be skipped without lossy
+        // path corruption.
+        let non_utf8 = Path::new(OsStr::from_bytes(b"/tmp/cc-nonutf8-\xff"));
+        assert_eq!(
+            socket_base_dirs(Some(non_utf8), non_utf8),
+            vec![PathBuf::from("/tmp")]
+        );
 
         let _ = std::fs::remove_dir(&base);
+    }
+
+    #[test]
+    fn publish_rpc_socket_falls_back_when_preferred_base_dir_is_unwritable() {
+        let dir = scratch();
+        let data = DataDirectory::new(dir.clone());
+        data.init().unwrap();
+
+        let ro_base = PathBuf::from("/tmp").join(format!("cc-ro-{}", random_hex(4).unwrap()));
+        let rw_base = PathBuf::from("/tmp").join(format!("cc-rw-{}", random_hex(4).unwrap()));
+        std::fs::create_dir(&ro_base).unwrap();
+        std::fs::create_dir(&rw_base).unwrap();
+        std::fs::set_permissions(&ro_base, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&rw_base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sock = data
+            .publish_rpc_socket_in_bases(&[ro_base.clone(), rw_base.clone()])
+            .expect("unwritable preferred base must fall back to writable next base");
+        assert!(
+            sock.starts_with(&rw_base),
+            "expected socket under writable fallback {}, got {}",
+            rw_base.display(),
+            sock.display()
+        );
+
+        data.retire_published_socket(&sock);
+        let _ = std::fs::set_permissions(&ro_base, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir(&ro_base);
+        let _ = std::fs::remove_dir(&rw_base);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

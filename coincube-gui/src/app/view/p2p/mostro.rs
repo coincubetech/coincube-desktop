@@ -2326,16 +2326,32 @@ fn build_pinned_client_for_addrs(
         .map_err(|e| format!("HTTP client build failed: {e}"))
 }
 
+async fn resolve_with_timeout<F, I>(
+    timeout: Duration,
+    lookup: F,
+) -> Result<Vec<std::net::SocketAddr>, String>
+where
+    F: std::future::Future<Output = std::io::Result<I>>,
+    I: IntoIterator<Item = std::net::SocketAddr>,
+{
+    let resolved = tokio::time::timeout(timeout, lookup)
+        .await
+        .map_err(|_| "Timed out resolving Blossom host".to_string())?
+        .map_err(|e| format!("Failed to resolve Blossom host: {e}"))?;
+    Ok(resolved.into_iter().collect())
+}
+
 /// Resolve and pin a Blossom URL's DNS results to validated globally routable
 /// IP addresses, disabling proxies and redirects and applying bounded timeouts.
 async fn build_pinned_blossom_client(
     raw_url: &str,
 ) -> Result<(reqwest::Client, reqwest::Url), String> {
     let (url, host) = validate_blossom_url(raw_url)?;
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 443))
-        .await
-        .map_err(|e| format!("Failed to resolve Blossom host: {e}"))?
-        .collect();
+    let addrs = resolve_with_timeout(
+        BLOSSOM_CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host.as_str(), 443)),
+    )
+    .await?;
     if addrs.is_empty() {
         return Err("Blossom host resolved to no addresses".to_string());
     }

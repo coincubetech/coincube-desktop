@@ -1998,10 +1998,66 @@ fn image_attachments_never_auto_download_and_respect_inflight_cap() {
     assert!(chat.contains("blossom.primal.net"), "{:?}", chat.text);
     assert!(chat.contains("Load image"), "{:?}", chat.text);
 
-    // 4. Explicit LoadImage respects the max-4 concurrent download cap.
+    // 4. Explicit LoadImage respects the max-4 concurrent download cap while
+    // tasks remain alive, and switching trades via OpenChatForTrade must NOT
+    // reset the global semaphore cap until an in-flight permit is released.
+    let mut active_tasks = Vec::new();
     for i in 0..6 {
         let url = format!("https://blossom.primal.net/img-{i}");
-        update(&mut p, &cache, P2PMessage::LoadImage { blossom_url: url });
+        let task = State::update(
+            &mut p,
+            None,
+            &cache,
+            Message::View(view::Message::P2P(P2PMessage::LoadImage {
+                blossom_url: url,
+            })),
+        );
+        active_tasks.push(task);
     }
     assert_eq!(p.image_downloads_in_flight.len(), 4);
+    assert_eq!(p.image_download_semaphore.available_permits(), 0);
+
+    // Navigate to Trade B via OpenChatForTrade (clears per-trade UI sets).
+    update(
+        &mut p,
+        &cache,
+        P2PMessage::OpenChatForTrade("trade-b".into()),
+    );
+    assert!(p.image_downloads_in_flight.is_empty());
+    assert!(p.image_cache.is_empty());
+    assert_eq!(p.image_download_semaphore.available_permits(), 0);
+
+    // 5th download in Trade B must still be blocked while Trade A's 4 tasks hold permits.
+    let blocked_url = "https://blossom.primal.net/trade-b-img-5".to_string();
+    let _blocked = State::update(
+        &mut p,
+        None,
+        &cache,
+        Message::View(view::Message::P2P(P2PMessage::LoadImage {
+            blossom_url: blocked_url.clone(),
+        })),
+    );
+    assert!(
+        !p.image_downloads_in_flight.contains(&blocked_url),
+        "5th download must stay blocked after OpenChatForTrade while 4 permits are held"
+    );
+    assert!(!p.image_cache.contains_key(&blocked_url));
+
+    // Releasing one in-flight task releases its permit and allows Trade B's download.
+    drop(active_tasks.remove(0));
+    assert_eq!(p.image_download_semaphore.available_permits(), 1);
+    let _allowed = State::update(
+        &mut p,
+        None,
+        &cache,
+        Message::View(view::Message::P2P(P2PMessage::LoadImage {
+            blossom_url: blocked_url.clone(),
+        })),
+    );
+    assert!(p.image_downloads_in_flight.contains(&blocked_url));
+    assert!(matches!(
+        p.image_cache.get(&blocked_url),
+        Some(ImageCacheEntry::Loading)
+    ));
+    assert_eq!(p.image_download_semaphore.available_permits(), 0);
 }
