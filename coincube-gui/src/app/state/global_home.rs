@@ -5639,20 +5639,53 @@ mod tests {
                 ))),
             ));
             assert_eq!(home.transfer_from, None);
+            assert!(daemon.calls.lock().unwrap().is_empty());
+
+            // The Vault messages themselves, on a transfer that is otherwise
+            // ready: its Vault to Spark destination is current and its PSBT
+            // signed. Only the Vault's absence stops them.
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            let vault = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &vault,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            settle(&mut home, &daemon, &vault, sign_with_master_key());
+            assert!(home.destination_is_ready());
+            assert_eq!(
+                home.transfer_direction,
+                Some(TransferDirection::VaultToSpark)
+            );
+            assert!(home.transfer_signed);
+            let calls = daemon.calls.lock().unwrap().len();
+            let saved = daemon.saved.lock().unwrap().len();
 
             for message in [
                 HomeMessage::SetTransferFeerate("25".to_string()),
                 HomeMessage::SignVaultTransferTx,
                 HomeMessage::ConfirmTransfer,
             ] {
-                drain(home.update(
-                    Some(as_daemon.clone()),
-                    &cache,
-                    Message::View(view::Message::Home(message)),
-                ));
+                let produced = settle(&mut home, &daemon, &cache, home_message(message));
+                assert!(produced.is_empty(), "{:?}", produced);
             }
-            assert!(daemon.calls.lock().unwrap().is_empty());
+            assert_eq!(daemon.calls.lock().unwrap().len(), calls);
+            assert_eq!(daemon.saved.lock().unwrap().len(), saved);
+            assert!(daemon.broadcast.lock().unwrap().is_empty());
             assert!(!home.is_sending);
+            assert!(home.transfer_signed);
+
+            // With the Vault, the same Confirm broadcasts.
+            settle(
+                &mut home,
+                &daemon,
+                &vault,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert_eq!(daemon.broadcast.lock().unwrap().len(), 1);
         }
 
         #[test]
