@@ -2378,8 +2378,10 @@ pub enum HomeMessage {
     /// Calls `spark.send_payment(handle)` and transitions the pending transfer
     /// to `PendingDeposit` on success.
     ConfirmSparkSend,
-    /// Broadcast result for the preparation that the user confirmed.
-    SparkTransferFinished {
+    /// Broadcast result of the transfer the user confirmed, from Spark's send
+    /// or the Vault's broadcast. Dropped unless that transfer is still the
+    /// one on Review.
+    TransferFinished {
         generation: u64,
         direction: TransferDirection,
         amount_sat: u64,
@@ -2387,14 +2389,11 @@ pub enum HomeMessage {
     },
     /// A transfer's broadcast step has completed — advance to the Pending
     /// Deposit success screen and mark the destination wallet's pending
-    /// indicator. Fired from:
-    ///   - `spark.send_payment` success
-    ///   - Vault PSBT broadcast success routed here for VaultToSpark
+    /// indicator. Fired from a current `TransferFinished` success.
     TransferBroadcast {
         amount_sat: u64,
         destination_kind: WalletKind,
     },
-    TransferSuccessful,
     BackToHome,
     RefreshSparkBalance,
     /// Bridge has emitted `Event::Synced`. The next (or already

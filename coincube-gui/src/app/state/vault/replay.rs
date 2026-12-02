@@ -71,6 +71,17 @@ pub const CONFLICTING_SIGNATURE_COPY: &str = "This signer returned a different s
      input it had already signed, so none of its new signatures were added. Ask the other signers \
      to sign the inputs that still need signatures.";
 
+pub const CONFLICTING_IMPORT_COPY: &str = "The imported PSBT has a different signature from a key \
+     that already signed one of these inputs, so none of its signatures were added. Ask the other \
+     signers to sign the inputs that still need signatures.";
+
+fn is_conflicting_signature(error: &UnifiedFinalizeError) -> bool {
+    matches!(
+        error,
+        UnifiedFinalizeError::Adapter(UnifiedPsbtError::ConflictingSignature { .. })
+    )
+}
+
 /// The copy for a signer's result the merge refuses, where one says more than
 /// the generic report.
 ///
@@ -80,11 +91,20 @@ pub const CONFLICTING_SIGNATURE_COPY: &str = "This signer returned a different s
 /// that first signed only some of the inputs cannot add the rest by signing
 /// again; the other signers can.
 pub fn signer_merge_refusal_copy(error: &UnifiedFinalizeError) -> Option<&'static str> {
-    match error {
-        UnifiedFinalizeError::Adapter(UnifiedPsbtError::ConflictingSignature { .. }) => {
-            Some(CONFLICTING_SIGNATURE_COPY)
-        }
-        _ => unsafe_legacy_policy_copy(error),
+    if is_conflicting_signature(error) {
+        Some(CONFLICTING_SIGNATURE_COPY)
+    } else {
+        unsafe_legacy_policy_copy(error)
+    }
+}
+
+/// [`signer_merge_refusal_copy`] for an imported PSBT, which no signer in
+/// the picker returned.
+pub fn import_merge_refusal_copy(error: &UnifiedFinalizeError) -> Option<&'static str> {
+    if is_conflicting_signature(error) {
+        Some(CONFLICTING_IMPORT_COPY)
+    } else {
+        unsafe_legacy_policy_copy(error)
     }
 }
 
