@@ -5769,6 +5769,12 @@ impl Home {
         }
     }
 
+    fn creation_passkey_mode(&self) -> bool {
+        self.passkey_mode
+            && feature_flags::passkey_creation_available()
+            && self.pending_bitcoin_import.is_none()
+    }
+
     fn creation_form(&self, submit_in_form: bool) -> Element<ViewMessage> {
         create_cube_form(
             &self.create_cube_name,
@@ -5778,7 +5784,7 @@ impl Home {
             CreateCubeFormOptions {
                 spark_available: crate::app::features::spark(self.network).is_available(),
                 creating_cube: self.creating_cube,
-                passkey_mode: self.passkey_mode,
+                passkey_mode: self.creation_passkey_mode(),
                 importing_bitcoin: self.pending_bitcoin_import.is_some(),
                 // Import or restore is reachable wherever Home lets it open.
                 can_import_bitcoin: !self.network.is_blake2b(),
@@ -6069,10 +6075,10 @@ impl Home {
         } else if restoring {
             restore_frame::import_steps()
         } else {
-            create_cube_steps(self.passkey_mode)
+            create_cube_steps(self.creation_passkey_mode())
         };
         // Import sets a PIN only, so its Cube step has no Passkey after it.
-        let passkey_step = self.passkey_mode && !restoring;
+        let passkey_step = self.creation_passkey_mode() && !restoring;
         let active_step = match (backing_up, passkey_step) {
             (true, true) => 2,
             (true, false) => 1,
@@ -6227,7 +6233,7 @@ impl Home {
                                 &self.create_cube_name,
                                 &self.create_cube_pin,
                                 &self.create_cube_pin_confirm,
-                                self.passkey_mode,
+                                self.creation_passkey_mode(),
                                 self.creating_cube,
                             )
                             .then_some(ViewMessage::CreateCube),
@@ -16260,6 +16266,40 @@ mod tests {
                 assert_eq!(home.passkey_mode, available);
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn create_journey_masks_stale_passkey_mode_when_creation_is_unavailable() {
+        use crate::app::view::shared::landing::capture;
+        let _capability = feature_flags::test_override::passkey_creation(false);
+        let mut home = home();
+        home.state = State::NoCube { create_cube: true };
+        home.passkey_mode = true;
+        home.create_cube_name.value = "Candidate".into();
+        home.create_cube_name.valid = true;
+        for complete_pin in [false, true] {
+            if complete_pin {
+                home.create_cube_pin.digits = ["1", "2", "3", "4"].map(str::to_string);
+                home.create_cube_pin_confirm.digits = home.create_cube_pin.digits.clone();
+            }
+            let frame = capture::inspect_full_window(
+                "journey-passkey-unavailable",
+                home.create_journey_frame().map(Message::View),
+                (1440, 900),
+                "dark",
+                theme::Theme::dark(),
+            );
+            assert!(frame.contains("Enter PIN:"));
+            assert!(frame.contains("Confirm PIN:"));
+            assert!(!frame.contains("Passkey"));
+            assert!(frame.contains("Create Cube"));
+            // Action exposes focusability only while its on_press is present.
+            let submit_enabled = frame
+                .focus
+                .iter()
+                .any(|(id, _)| *id == Id::new("tenshu.create:cube-submit"));
+            assert_eq!(submit_enabled, complete_pin);
         }
     }
 
