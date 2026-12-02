@@ -15,6 +15,8 @@ pub use bdk_electrum::electrum_client;
 pub use bdk_esplora::esplora_client;
 pub use bip329;
 use bitcoin::electrum;
+#[cfg(unix)]
+pub use datadir::verify_peer_euid;
 use datadir::DataDirectory;
 pub use miniscript;
 

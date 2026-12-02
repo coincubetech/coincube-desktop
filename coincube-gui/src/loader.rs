@@ -526,7 +526,13 @@ impl Loader {
                 .network_directory(chain)
                 .coincubed_data_directory(&wallet.wallet_id())
                 .coincubed_rpc_socket_path();
-            Task::perform(connect(socket_path), Message::Loaded)
+            match socket_path {
+                Some(socket_path) => Task::perform(connect(socket_path), Message::Loaded),
+                None => Task::done(Message::Loaded(Err(Error::Daemon(DaemonError::RpcSocket(
+                    Some(ErrorKind::NotFound),
+                    "No live external daemon socket published".to_string(),
+                ))))),
+            }
         } else {
             // No vault configured - loader will show setup screen
             Task::none()

@@ -89,7 +89,14 @@ fn socket_file(conf_file: Option<PathBuf>) -> PathBuf {
     let data_dir = config
         .data_directory()
         .expect("Wallet datadir is not properly defined");
-    data_dir.coincubed_rpc_socket_path()
+    data_dir.coincubed_rpc_socket_path().unwrap_or_else(|| {
+        eprintln!(
+            "No live coincubed RPC socket found in {:?} (missing or stale {})",
+            data_dir.path(),
+            coincubed::datadir::RPC_SOCKET_RECORD
+        );
+        process::exit(1);
+    })
 }
 
 fn trimmed(mut vec: Vec<u8>, bytes_read: usize) -> Vec<u8> {
@@ -121,6 +128,13 @@ fn main() {
         eprintln!("Could not connect to {:?}: '{}'", socket_file, e);
         process::exit(1);
     });
+    if let Err(e) = coincubed::verify_peer_euid(&socket) {
+        eprintln!(
+            "Refusing RPC socket {:?}: peer authentication failed: '{}'",
+            socket_file, e
+        );
+        process::exit(1);
+    }
     socket
         .write_all(&[request.to_string().as_bytes(), b"\n"].concat())
         .unwrap_or_else(|e| {

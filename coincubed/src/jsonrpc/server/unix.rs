@@ -159,74 +159,15 @@ pub fn rpcserver_loop(
     )
 }
 
-/// Reject a peer whose uid is not the socket file's owner. Mode `0600` already
-/// blocks other users on Linux; this catches a socket whose mode was widened.
+/// Reject a peer whose uid does not match both the socket owner and our euid.
+/// Uses the shared peer-credential helper (failing closed on unsupported Unix
+/// platforms). Mode `0600` inside a `0700` directory already blocks other users;
+/// this catches any widened permissions.
 fn ensure_peer_owns_socket(stream: &net::UnixStream, socket_path: &path::Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let owner = fs::metadata(socket_path)?.uid();
-    let Some(peer) = peer_uid(stream)? else {
-        return Ok(());
-    };
-    if peer != owner {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "JSON-RPC peer uid does not own the socket",
-        ));
-    }
-    Ok(())
-}
-
-/// `None` on a Unix where peer credentials are not available. Callers then
-/// rely on the socket mode alone.
-fn peer_uid(stream: &net::UnixStream) -> io::Result<Option<u32>> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                &mut cred as *mut libc::ucred as *mut libc::c_void,
-                &mut len,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Some(cred.uid))
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        use std::os::unix::io::AsRawFd;
-        let mut uid: libc::uid_t = 0;
-        let mut gid: libc::gid_t = 0;
-        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Some(uid as u32))
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    )))]
-    {
-        let _ = stream;
-        Ok(None)
-    }
+    crate::datadir::verify_peer_uid(stream, owner)?;
+    crate::datadir::verify_peer_euid(stream)
 }
 
 fn prepare_connection(
@@ -874,19 +815,13 @@ mod tests {
         ]
         .iter()
         .collect();
-        // The daemon publishes a random socket name under the datadir. Re-read
-        // it until the socket exists; the legacy hash is only a fallback when
-        // that record has not been written yet.
+        // The daemon publishes a random per-daemon socket directory under the
+        // datadir's `rpc.socket`. Poll until `coincubed_rpc_socket_path`
+        // returns `Some(path)` (a live, peer-UID-verified socket).
         let data_dir = crate::datadir::DataDirectory::new(data_directory);
         let deadline = time::Instant::now() + time::Duration::from_secs(30);
         let socket_path = loop {
-            let candidate = data_dir.coincubed_rpc_socket_path();
-            if candidate.exists()
-                && data_dir
-                    .path()
-                    .join(crate::datadir::RPC_SOCKET_RECORD)
-                    .is_file()
-            {
+            if let Some(candidate) = data_dir.coincubed_rpc_socket_path() {
                 break candidate;
             }
             assert!(time::Instant::now() < deadline, "RPC socket never appeared");
@@ -905,8 +840,6 @@ mod tests {
         );
 
         ms.shutdown();
-        // The socket lives in the system temp dir, not under `tmp_dir`, so
-        // `shutdown()`'s `remove_dir_all` does not reach it.
-        let _ = fs::remove_file(&socket_path);
+        data_dir.retire_published_socket(&socket_path);
     }
 }
