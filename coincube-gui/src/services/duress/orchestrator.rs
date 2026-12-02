@@ -268,11 +268,18 @@ impl DuressOrchestrator {
         // 5. Persist active state (the file survives the wipe, so on relaunch we
         //    route straight to the cryptic screen). Logged-not-fatal: the journal
         //    already guards an interrupted wipe.
-        self.local_state.active = true;
-        self.local_state.record_local_lock();
-        self.local_state.last_activation_attempt = Some(Utc::now());
-        if let Err(e) = self.local_state.save(&self.data_dir) {
-            log::error!("duress: failed to persist active state: {e}");
+        //
+        //    Only the state-file lock, so another writer's load and save
+        //    cannot straddle this one: a wipe never waits on another duress
+        //    operation.
+        {
+            let _file = super::lock_state_file();
+            self.local_state.active = true;
+            self.local_state.record_local_lock();
+            self.local_state.last_activation_attempt = Some(Utc::now());
+            if let Err(e) = self.local_state.save(&self.data_dir) {
+                log::error!("duress: failed to persist active state: {e}");
+            }
         }
 
         // 6. Transition UI to the cryptic activation screen.

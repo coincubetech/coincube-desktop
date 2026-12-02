@@ -1301,8 +1301,10 @@ fn vault_settings_for_cube(
 /// What the unlock's seed-file step did, once it has finished.
 struct UnlockMigration {
     outcome: crate::services::unlock::MigrationOutcome,
-    /// The second slot this unlock wrote, already recorded in `settings.json`.
-    new_slot: Option<String>,
+    /// The Cube's second slot as recorded in `settings.json` once this unlock
+    /// finished: the one it backfilled, or the one already recorded, which an
+    /// enrollment may have written after the caller read its copy of the Cube.
+    slot_file: Option<String>,
 }
 
 /// Told to the user once migration has turned duress off on this device. A
@@ -1322,6 +1324,7 @@ fn duress_disarm_notice(root: &std::path::Path) -> Option<String> {
 
 /// The duress-off warning is on screen: stop repeating it.
 fn acknowledge_duress_disarm_notice(root: &std::path::Path) {
+    let _file = crate::services::duress::lock_state_file();
     if let Ok(mut st) = crate::services::duress::DuressLocalState::load(root) {
         if st.migration_disarm_notice {
             st.migration_disarm_notice = false;
@@ -1366,7 +1369,26 @@ async fn migrate_seed_files_on_unlock_now(
     cube: app::settings::CubeSettings,
     pin: zeroize::Zeroizing<String>,
 ) -> UnlockMigrationResult {
+    // An enrollment arming this Cube's slot while it is rewritten here would
+    // leave either a live marker with the enrolment disarmed below, or the
+    // enrolment recorded over a decoy.
+    let _operation = crate::services::duress::lock_operation().await;
+    // Re-read under the lock: an enrollment that ran while this waited may
+    // have armed and recorded this Cube's slot, which the caller's copy
+    // predates. Backfilling from that copy would record a decoy over it.
+    let cube = match app::settings::Settings::from_file(&network_dir) {
+        Ok(settings) => settings
+            .cubes
+            .into_iter()
+            .find(|c| c.id == cube.id)
+            .unwrap_or(cube),
+        Err(e) => {
+            log::warn!("migration: could not re-read cube {}: {e}", cube.id);
+            cube
+        }
+    };
     let cube_id = cube.id.clone();
+    let recorded_slot = cube.duress_slot_file.clone();
     let blocking_root = root.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let loc = crate::services::unlock::CubeLocation::new(&blocking_root, &cube);
@@ -1409,6 +1431,7 @@ async fn migrate_seed_files_on_unlock_now(
             "migration: duress enrolment on cube {cube_id} was cleared — its marker could not \
              be carried across the upgrade. Re-enroll to arm it again."
         );
+        let _file = crate::services::duress::lock_state_file();
         if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&root) {
             // Only here, inside the enrolled check: the slot is rewritten
             // whenever its wire version is stale, so `duress_was_cleared` is
@@ -1416,6 +1439,7 @@ async fn migrate_seed_files_on_unlock_now(
             // there was an enrolment to lose. This branch is where one
             // demonstrably was.
             if st.enrolled || st.arming {
+                let _change = crate::services::duress::changing_enrollment(&root);
                 st.disarm();
                 // Saved with the disarm, so the warning survives a Cancel
                 // that drops the unlock before it can show one.
@@ -1424,7 +1448,10 @@ async fn migrate_seed_files_on_unlock_now(
             }
         }
     }
-    Ok(Ok(UnlockMigration { outcome, new_slot }))
+    Ok(Ok(UnlockMigration {
+        outcome,
+        slot_file: new_slot.or(recorded_slot),
+    }))
 }
 
 /// Resolve either local Bitcoin wallet attached to this exact Cube. Imported
@@ -2097,8 +2124,8 @@ impl Tab {
         // App::stop would also stop unrelated globally managed Tor.
         let (mut home, startup) = Home::new_for_chain(datadir, Some(cube.network));
         let adopted = match change {
-            AuthChange::SignIn { token, .. } if !capability_revoked && !originated => {
-                home.adopt_connect_session(token)
+            AuthChange::SignIn { user_id, token } if !capability_revoked && !originated => {
+                home.adopt_connect_session(*user_id, token)
             }
             _ => Task::none(),
         };
@@ -2114,9 +2141,9 @@ impl Tab {
         originated: bool,
     ) -> Task<Message> {
         match change {
-            AuthChange::SignIn { token, .. } if !originated => {
-                home.adopt_connect_session(token).map(Message::Launch)
-            }
+            AuthChange::SignIn { user_id, token } if !originated => home
+                .adopt_connect_session(*user_id, token)
+                .map(Message::Launch),
             AuthChange::LogOut if !originated => {
                 home.on_global_connect_logout().map(Message::Launch)
             }
@@ -3420,6 +3447,7 @@ impl Tab {
         // file) rather than clobbering valid state with a default.
         // The UI still locks below; the cryptic screen's own
         // server poll re-syncs durability.
+        let file = crate::services::duress::lock_state_file();
         match crate::services::duress::DuressLocalState::load(root) {
             Ok(mut st) if !st.active => {
                 st.active = true;
@@ -3449,6 +3477,7 @@ impl Tab {
                 error!("duress: reading duress state failed; not overwriting: {e}")
             }
         }
+        drop(file);
         let screen = crate::app::view::duress::active_screen::DuressActiveScreen::with_context(
             datadir,
             Some(network),
@@ -3906,6 +3935,7 @@ impl Tab {
         // Skip the write on a real read error rather than
         // clobbering valid state with a default; the next
         // poll re-clears once the file is readable again.
+        let _file = crate::services::duress::lock_state_file();
         match crate::services::duress::DuressLocalState::load(root) {
             Ok(mut st) => {
                 st.clear_lock();
@@ -4921,8 +4951,8 @@ impl Tab {
             // that rewrites seed files — left no
             // trace at all.
             match joined {
-                Ok(Ok(UnlockMigration { outcome, new_slot })) => {
-                    if let Some(name) = new_slot {
+                Ok(Ok(UnlockMigration { outcome, slot_file })) => {
+                    if let Some(name) = slot_file {
                         cube.duress_slot_file = Some(name);
                     }
                     if outcome.did_work() {
@@ -10432,8 +10462,8 @@ mod opening_tests {
         )
         .await;
         assert!(matches!(
-            again,
-            Ok(Ok(super::UnlockMigration { new_slot: None, .. }))
+            &again,
+            Ok(Ok(m)) if m.slot_file == recorded().duress_slot_file
         ));
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
         std::fs::remove_dir_all(root).unwrap();
@@ -10492,6 +10522,67 @@ mod opening_tests {
         super::acknowledge_duress_disarm_notice(&root);
         assert_eq!(super::duress_disarm_notice(&root), None);
         assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An enrollment arms this Cube while the unlock's migration waits for
+    /// the duress operation lock, so the slot it records is newer than the
+    /// unlock's copy of the Cube. The migration must keep that live slot,
+    /// not mint a decoy and record it over the reference, and must hand the
+    /// slot back for the Cube being opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_migration_queued_behind_an_enrollment_keeps_the_slot_it_armed() {
+        use crate::app::settings::{update_settings_file, Settings};
+        use crate::services::duress::DuressLocalState;
+        use crate::services::unlock::marker;
+        use coincube_core::signer::MasterSigner;
+
+        let root = datadir();
+        let (cube, network_dir) = cube_on_disk(&root, None).await;
+        let folder = MasterSigner::mnemonics_folder(&root, Network::Bitcoin);
+
+        let operation = crate::services::duress::lock_operation().await;
+        let migration = super::migrate_seed_files_on_unlock(
+            root.clone(),
+            network_dir.clone(),
+            cube.clone(),
+            zeroize::Zeroizing::new("1234".to_string()),
+        );
+        // The enrollment, inside the lock: arm a live slot and record it.
+        let slot = marker::new_file_name(cube.created_at);
+        marker::write(&root, ChainId::Bitcoin, &cube.id, &slot, "8765", None).unwrap();
+        let recorded = slot.clone();
+        update_settings_file(&network_dir, |mut s| {
+            s.cubes[0].duress_slot_file = Some(recorded);
+            Some(s)
+        })
+        .await
+        .unwrap();
+        DuressLocalState {
+            enrolled: true,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+        drop(operation);
+
+        let Ok(Ok(migrated)) = migration.await else {
+            panic!("the migration failed");
+        };
+        assert_eq!(migrated.slot_file.as_deref(), Some(slot.as_str()));
+        assert_eq!(
+            Settings::from_file(&network_dir).unwrap().cubes[0]
+                .duress_slot_file
+                .as_deref(),
+            Some(slot.as_str()),
+            "the migration replaced the recorded slot"
+        );
+        assert!(
+            marker::verify(&root, ChainId::Bitcoin, &cube.id, Some(&slot), "8765", None),
+            "the duress PIN no longer opens the Cube"
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        assert!(DuressLocalState::load(&root).unwrap().enrolled);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -11138,5 +11229,288 @@ mod duress_clear_check_tests {
             .unwrap();
         drop(tab.update(Message::Duress(DuressMsg::StateChecked(Some(false)))));
         assert_cleared(&tab, &root);
+    }
+}
+
+#[cfg(test)]
+mod launcher_sibling_sign_in_tests {
+    use super::*;
+    use crate::app::settings::{CubeSettings, Settings, SETTINGS_FILE_NAME};
+    use crate::app::state::connect::account::ConnectFlowStep;
+    use crate::app::view::{ConnectAccountMessage, DuressMessage};
+    use crate::chain::ChainId;
+    use crate::services::duress::DuressLocalState;
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "coincube-sibling-sign-in-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A Home tab signed in to Connect as `user_id`, with a Duress enrollment
+    /// waiting on the server.
+    fn enrolling_home_tab(root: &std::path::Path, user_id: u32) -> Tab {
+        let (mut home, startup) =
+            Home::new_for_chain(CoincubeDirectory::new(root.into()), Some(ChainId::Bitcoin));
+        drop(startup);
+        let mut client = crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:1");
+        client.set_token("first-bearer");
+        home.connect_account.client = client;
+        home.connect_account.step = ConnectFlowStep::Dashboard;
+        home.connect_account.user = Some(crate::services::coincube::User {
+            id: user_id,
+            email: "fixture@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        home.connect_account
+            .submitting_enrollment_for_test("1234", "synthetic-code");
+        Tab::new(2, State::Home(home))
+    }
+
+    fn home(tab: &mut Tab) -> &mut Home {
+        match &mut tab.state {
+            State::Home(home) => home,
+            _ => panic!("a sibling sign-in must leave the launcher open"),
+        }
+    }
+
+    fn sign_in(tab: &mut Tab, user_id: u32, token: &str) {
+        drop(tab.invalidate_fork_session(
+            AuthChange::SignIn {
+                user_id,
+                token: zeroize::Zeroizing::new(token.into()),
+            },
+            false,
+        ));
+    }
+
+    fn drain<T: Send + 'static>(task: Task<T>) -> Vec<T> {
+        use iced_runtime::futures::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(
+                stream
+                    .filter_map(|action| async move {
+                        match action {
+                            iced_runtime::Action::Output(message) => Some(message),
+                            _ => None,
+                        }
+                    })
+                    .collect(),
+            )
+    }
+
+    fn enroll_result(
+        home: &mut Home,
+        generation: u64,
+    ) -> Vec<app::message::DuressEnrollmentPayload> {
+        drain(
+            home.update(home::Message::View(home::ViewMessage::ConnectAccount(
+                ConnectAccountMessage::Duress(DuressMessage::EnrollResult(Ok(()), generation)),
+            ))),
+        )
+        .into_iter()
+        .filter_map(|message| match message {
+            home::Message::PersistDuressEnrollment(payload) => Some(payload),
+            _ => None,
+        })
+        .collect()
+    }
+
+    fn write_one_cube(root: &std::path::Path) {
+        let mut cube =
+            CubeSettings::new_with_raw_id("btc".to_string(), "btc".to_string(), ChainId::Bitcoin);
+        cube.created_at = 1_700_000_000;
+        let dir = root.join("bitcoin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings {
+            cubes: vec![cube],
+            ..Settings::default()
+        };
+        std::fs::write(
+            dir.join(SETTINGS_FILE_NAME),
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_same_account_sibling_sign_in_keeps_the_home_session() {
+        let root = temp_root("same");
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+        let epoch = home(&mut tab).connect_account.auth_epoch();
+
+        sign_in(&mut tab, 7, "rotated-bearer");
+
+        let account = &home(&mut tab).connect_account;
+        assert_eq!(account.session_generation(), generation);
+        assert!(account.auth_epoch() > epoch);
+        assert!(matches!(account.step, ConnectFlowStep::Dashboard));
+        assert_eq!(account.user.as_ref().map(|user| user.id), Some(7));
+        assert!(account.duress_enroll.as_ref().is_some_and(|w| w.submitting));
+        assert_eq!(
+            account
+                .authenticated_client()
+                .and_then(|client| client.token().map(str::to_owned)),
+            Some("rotated-bearer".into())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn another_account_signing_in_resets_the_home_session() {
+        let root = temp_root("other");
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        sign_in(&mut tab, 8, "other-bearer");
+
+        let home = home(&mut tab);
+        let account = &home.connect_account;
+        assert_ne!(account.session_generation(), generation);
+        assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
+        assert!(account.user.is_none());
+        assert!(account.duress_enroll.is_none());
+        assert!(enroll_result(home, generation).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The server accepts the enrollment, then a sibling signs in to the same
+    /// account before Home writes the duress PIN: it is written, once.
+    #[test]
+    fn an_enrollment_finished_across_a_same_account_sign_in_is_armed_once() {
+        let root = temp_root("armed");
+        write_one_cube(&root);
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        let mut payloads = enroll_result(home(&mut tab), generation);
+        assert_eq!(payloads.len(), 1);
+        sign_in(&mut tab, 7, "rotated-bearer");
+        assert!(enroll_result(home(&mut tab), generation).is_empty());
+
+        let persisted = drain(
+            home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
+        );
+        assert!(persisted.iter().any(|message| matches!(
+            message,
+            home::Message::View(home::ViewMessage::ConnectAccount(
+                ConnectAccountMessage::Duress(DuressMessage::EnrollmentPersisted)
+            ))
+        )));
+        let state = DuressLocalState::load(&root).unwrap();
+        assert!(state.enrolled);
+        assert_eq!(state.account_id.as_deref(), Some("7"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A sibling logs out, then signs back in to the same account: Home is
+    /// no longer signed in, so it takes the full reset.
+    #[test]
+    fn a_same_account_sign_in_after_a_sibling_logout_resets_the_home_session() {
+        let root = temp_root("relogin");
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        drop(tab.invalidate_fork_session(AuthChange::LogOut, false));
+        let logged_out = home(&mut tab).connect_account.session_generation();
+        assert!(home(&mut tab).connect_account.duress_enroll.is_none());
+        sign_in(&mut tab, 7, "rotated-bearer");
+
+        let home = home(&mut tab);
+        let account = &home.connect_account;
+        assert_ne!(account.session_generation(), logged_out);
+        assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
+        assert!(account.user.is_none());
+        assert!(account.duress_enroll.is_none());
+        assert!(enroll_result(home, generation).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The same order with another account signing in: nothing is written.
+    #[test]
+    fn an_enrollment_finished_across_another_accounts_sign_in_is_not_armed() {
+        let root = temp_root("refused");
+        write_one_cube(&root);
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        let mut payloads = enroll_result(home(&mut tab), generation);
+        assert_eq!(payloads.len(), 1);
+        sign_in(&mut tab, 8, "other-bearer");
+
+        let persisted = drain(
+            home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
+        );
+        assert!(persisted.is_empty());
+        assert_eq!(
+            DuressLocalState::load(&root).unwrap(),
+            DuressLocalState::default()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The sibling's sign-in finds the account in active duress: Home moves to
+    /// recovery, and an enrollment the server accepted is still armed, once.
+    #[test]
+    fn a_same_account_sign_in_into_active_duress_routes_home_to_recovery_and_arms_once() {
+        let server = httpmock::MockServer::start();
+        let reread = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/api/v1/connect/duress")
+                .header("authorization", "Bearer rotated-bearer");
+            then.status(200).json_body(serde_json::json!({
+                "success": true,
+                "data": {"active": true, "enrolled": true, "thisDeviceRegistered": true}
+            }));
+        });
+        let root = temp_root("recovery");
+        write_one_cube(&root);
+        let mut tab = enrolling_home_tab(&root, 7);
+        let mut client = crate::services::coincube::CoincubeClient::for_test(server.base_url());
+        client.set_token("first-bearer");
+        home(&mut tab).connect_account.client = client;
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        let rechecked = drain(tab.invalidate_fork_session(
+            AuthChange::SignIn {
+                user_id: 7,
+                token: zeroize::Zeroizing::new("rotated-bearer".into()),
+            },
+            false,
+        ));
+        reread.assert();
+        assert_eq!(rechecked.len(), 1);
+        for message in rechecked {
+            let Message::Launch(message) = message else {
+                panic!("the Duress re-read belongs to the launcher");
+            };
+            assert!(drain(home(&mut tab).update(message)).is_empty());
+        }
+
+        let account = &home(&mut tab).connect_account;
+        assert!(matches!(
+            account.step,
+            ConnectFlowStep::DuressRecovery { .. }
+        ));
+        assert_eq!(account.session_generation(), generation);
+        let mut payloads = enroll_result(home(&mut tab), generation);
+        assert_eq!(payloads.len(), 1);
+        assert!(enroll_result(home(&mut tab), generation).is_empty());
+        drop(drain(home(&mut tab).update(
+            home::Message::PersistDuressEnrollment(payloads.remove(0)),
+        )));
+        assert!(DuressLocalState::load(&root).unwrap().enrolled);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

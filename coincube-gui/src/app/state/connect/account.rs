@@ -1941,6 +1941,11 @@ impl ConnectAccountPanel {
         // retained credentials and release the abandoned-wizard gate before
         // the replacement account can enter Duress.
         self.clear_duress_enroll();
+        // Its disable result is stale too and would be dropped, leaving the
+        // dialog stuck in "submitting" for the replacement account.
+        if let Some(mut d) = self.duress_disable.take() {
+            d.zeroize_secrets();
+        }
         self.client = client;
         self.admitted_client = true;
         self.shared_client = false;
@@ -1968,6 +1973,52 @@ impl ConnectAccountPanel {
     pub(crate) fn install_shared_client(&mut self, client: CoincubeClient) {
         self.install_admitted_client(client);
         self.shared_client = true;
+    }
+
+    /// A sibling tab accepted a sign-in for `user_id` and broadcast its new
+    /// bearer before running its own session load and duress check. When that
+    /// is the account this panel is already signed in to, only the token
+    /// changes: the session, and any work begun under it (a Duress enrollment
+    /// or disable the server is completing), stays.
+    ///
+    /// The returned task re-reads the account's Duress state under the kept
+    /// generation, so duress activated from another device still routes this
+    /// panel to recovery, as the sign-in duress check would. A failed read
+    /// keeps the current state. It does not repeat the sign-in's local
+    /// orphan/disarm reconcile, which this panel ran at its own sign-in.
+    ///
+    /// Returns `None` and changes nothing otherwise, including while the user
+    /// is not yet loaded: an unknown account must get `install_shared_client`'s
+    /// full reset.
+    pub(crate) fn rotate_shared_token(
+        &mut self,
+        user_id: u32,
+        token: &str,
+    ) -> Option<iced::Task<Message>> {
+        if !self.is_authenticated() || self.user.as_ref().map(|user| user.id) != Some(user_id) {
+            return None;
+        }
+        self.client.set_token(token);
+        // The bearer is now the sibling's accepted session, as after
+        // `install_shared_client`: this tab no longer owns the keyring copy.
+        self.admitted_client = true;
+        self.shared_client = true;
+        self.unverified = None;
+        // Not `reload_duress_state`: it is skipped without the duress
+        // entitlement (or before the plan loads), and the sign-in check this
+        // stands in for runs for every account.
+        Some(load_duress_state(&self.client, self.session_generation))
+    }
+
+    /// Opens the enrollment wizard as it stands while the server enrollment
+    /// is in flight, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn submitting_enrollment_for_test(&mut self, duress_pin: &str, code: &str) {
+        self.open_enroll_wizard();
+        let wizard = self.duress_enroll.as_mut().expect("wizard just opened");
+        wizard.duress_pin = duress_pin.into();
+        wizard.pending_code = Some(code.into());
+        wizard.submitting = true;
     }
 
     /// The Home tab where the user pressed Sign out clears the global saved
@@ -2537,7 +2588,7 @@ impl ConnectAccountPanel {
             | ConnectAccountMessage::RegisterCampaignCodeChanged(_)
             | ConnectAccountMessage::RedeemCampaignCode
             | ConnectAccountMessage::CampaignRedeemed(_, _)) => self.dispatch_campaign(message),
-            message @ (ConnectAccountMessage::DuressStateChecked(_, _, _)
+            message @ (ConnectAccountMessage::DuressStateChecked(..)
             | ConnectAccountMessage::RetryDuressCheck
             | ConnectAccountMessage::DuressDeviceRegistered) => {
                 self.dispatch_sign_in_duress(message)
@@ -3230,8 +3281,8 @@ impl ConnectAccountPanel {
 
     fn dispatch_sign_in_duress(&mut self, message: ConnectAccountMessage) -> iced::Task<Message> {
         match message {
-            ConnectAccountMessage::DuressStateChecked(outcome, gen, attempt) => {
-                return self.apply_sign_in_duress_check(outcome, gen, attempt)
+            ConnectAccountMessage::DuressStateChecked(outcome, gen, attempt, seen) => {
+                return self.apply_sign_in_duress_check(outcome, gen, attempt, seen)
             }
             ConnectAccountMessage::RetryDuressCheck => {
                 // From the CheckingDuress error screen (either failure mode).
@@ -5166,6 +5217,7 @@ impl ConnectAccountPanel {
         outcome: crate::services::coincube::DuressCheckOutcome,
         gen: u64,
         attempt: u8,
+        seen: Option<crate::services::duress::EnrollmentRevision>,
     ) -> iced::Task<Message> {
         // Phase 6: post-sign-in gate. We sit in `CheckingDuress` until
         // this resolves, so the dashboard is never shown to a possibly-
@@ -5197,7 +5249,7 @@ impl ConnectAccountPanel {
             }
             // Confirmed not in duress — NOW reveal the dashboard.
             DuressCheckOutcome::Ok(s) => {
-                return self.admit_sign_in_after_duress_check(s);
+                return self.admit_sign_in_after_duress_check(s, seen);
             }
             // Transient (network / 5xx / rate-limit) — retry with
             // backoff while attempts remain.
@@ -5271,6 +5323,7 @@ impl ConnectAccountPanel {
     fn admit_sign_in_after_duress_check(
         &mut self,
         s: crate::services::coincube::DuressState,
+        seen: Option<crate::services::duress::EnrollmentRevision>,
     ) -> iced::Task<Message> {
         self.step = ConnectFlowStep::Dashboard;
         self.signing_in_with_authenticator = false;
@@ -5320,28 +5373,24 @@ impl ConnectAccountPanel {
         if let Some(account_id) = self.user.as_ref().map(|u| u.id.to_string()) {
             if let Ok(dir) = crate::dir::CoincubeDirectory::active() {
                 let gen = self.session_generation;
-                let task = if server_enrolled {
-                    iced::Task::perform(
+                let done = move |res| {
+                    Message::View(view::Message::ConnectAccount(
+                        ConnectAccountMessage::Duress(DuressMessage::DisarmComplete(res, gen)),
+                    ))
+                };
+                let task = match (server_enrolled, seen) {
+                    (true, _) => iced::Task::perform(
                         async move { crate::app::reconcile_duress_orphan(dir).await },
-                        move |res| {
-                            Message::View(view::Message::ConnectAccount(
-                                ConnectAccountMessage::Duress(DuressMessage::DisarmComplete(
-                                    res, gen,
-                                )),
-                            ))
-                        },
-                    )
-                } else {
-                    iced::Task::perform(
-                        async move { crate::app::reconcile_duress_disarm(dir, account_id).await },
-                        move |res| {
-                            Message::View(view::Message::ConnectAccount(
-                                ConnectAccountMessage::Duress(DuressMessage::DisarmComplete(
-                                    res, gen,
-                                )),
-                            ))
-                        },
-                    )
+                        done,
+                    ),
+                    (false, Some(seen)) => iced::Task::perform(
+                        async move { crate::app::reconcile_duress_disarm(dir, account_id, seen).await },
+                        done,
+                    ),
+                    // No data directory when the check started, so nothing
+                    // shows the answer is newer than the enrollment: leave
+                    // it alone.
+                    (false, None) => iced::Task::none(),
                 };
                 return iced::Task::batch([billing, task]);
             }
@@ -6683,6 +6732,9 @@ impl ConnectAccountPanel {
                 async move {
                     if let Ok(dir) = crate::dir::CoincubeDirectory::active() {
                         let root = dir.path();
+                        // Only the state-file lock, so this reset never lands
+                        // after a newer lock.
+                        let _file = crate::services::duress::lock_state_file();
                         match crate::services::duress::DuressLocalState::load(root) {
                             Ok(mut st) if st.active => {
                                 st.clear_lock();
@@ -9055,6 +9107,9 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
             if attempt > 0 {
                 tokio::time::sleep(DURESS_CHECK_RETRY_DELAY).await;
             }
+            // Before the read, so a reconcile acting on its answer can tell
+            // whether this device's enrollment changed after it.
+            let seen = crate::services::duress::active_enrollment_revision();
             let outcome = match client.get_duress_state().await {
                 Ok(state) => DuressCheckOutcome::Ok(state),
                 Err(e) => {
@@ -9066,11 +9121,11 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
                     outcome
                 }
             };
-            (outcome, gen, attempt)
+            (outcome, gen, attempt, seen)
         },
-        |(outcome, g, a)| {
+        |(outcome, g, a, seen)| {
             Message::View(view::Message::ConnectAccount(
-                ConnectAccountMessage::DuressStateChecked(outcome, g, a),
+                ConnectAccountMessage::DuressStateChecked(outcome, g, a, seen),
             ))
         },
     )
@@ -9092,10 +9147,13 @@ fn register_device_duress_task(client: CoincubeClient, account_id: String) -> ic
                 return;
             };
             let root = datadir.path();
+            // Held until the code is saved, so no enrollment or disarm runs
+            // between reading the held code and recording the one sent.
+            let operation = crate::services::duress::lock_operation().await;
             // Skip on a real read error (vs a missing file): registering off a
             // default would overwrite valid state (enrolled / account_id /
             // existing code) on the save below. Retry happens on the next check.
-            let mut st = match DuressLocalState::load(root) {
+            let st = match DuressLocalState::load(root) {
                 Ok(st) => st,
                 Err(e) => {
                     log::warn!(
@@ -9157,6 +9215,20 @@ fn register_device_duress_task(client: CoincubeClient, account_id: String) -> ic
             // server's `!this_device_registered`). If the local save fails the
             // server is left untouched; if the server register fails, local
             // keeps the code and the next sign-in re-registers it.
+            let file = crate::services::duress::lock_state_file();
+            // Re-read: a UI-thread writer may have changed the lock fields
+            // while the code was hashed.
+            let mut st = match DuressLocalState::load(root) {
+                Ok(current) => current,
+                Err(e) => {
+                    log::warn!(
+                        "[CONNECT] device duress register: reading state failed; \
+                         not overwriting: {e}"
+                    );
+                    return;
+                }
+            };
+            let change = crate::services::duress::changing_enrollment(root);
             st.enrolled = true;
             st.account_id = Some(account_id);
             st.duress_code = Some(enc);
@@ -9164,6 +9236,9 @@ fn register_device_duress_task(client: CoincubeClient, account_id: String) -> ic
                 log::warn!("[CONNECT] device duress register: local save failed: {e}");
                 return;
             }
+            drop(change);
+            drop(file);
+            drop(operation);
             if let Err(e) = client
                 .register_device_duress_code(&fingerprint, &code_hash)
                 .await
@@ -11940,6 +12015,26 @@ mod plan_lifecycle_tests {
     }
 
     #[test]
+    fn admitted_client_replacement_drops_a_submitting_disable_dialog() {
+        let mut panel = ConnectAccountPanel::new();
+        panel.duress_disable = Some(DuressDisableState {
+            pin: "5678".to_string(),
+            method: Some(crate::app::DuressStepUpMethod::Pin),
+            submitting: true,
+            error: None,
+        });
+        let old_generation = panel.session_generation();
+
+        let mut replacement = CoincubeClient::new();
+        replacement.set_token("replacement-bearer");
+        panel.install_shared_client(replacement);
+
+        assert!(panel.duress_disable.is_none());
+        let stale = panel.update_duress(DuressMessage::DisableResult(Ok(()), old_generation));
+        assert!(iced_runtime::task::into_stream(stale).is_none());
+    }
+
+    #[test]
     fn purchasing_disabled_suppresses_renewal_banner() {
         // A paid account in its renewal window, but purchasing is closed —
         // suppress the "Renew" nag rather than dangle a dead-end CTA.
@@ -13226,6 +13321,7 @@ mod plan_lifecycle_tests {
                 DuressCheckOutcome::Ok(s),
                 gen,
                 0,
+                crate::services::duress::active_enrollment_revision(),
             ));
             assert!(matches!(panel.step, ConnectFlowStep::Dashboard));
             task.units()
@@ -14243,6 +14339,306 @@ mod admitted_session_tests {
         let client = panel.authenticated_client().unwrap();
         assert_eq!(client.base_url, "http://127.0.0.1:2");
         assert_eq!(client.token(), Some("new-fixture"));
+    }
+
+    fn signed_in_shared_panel(user_id: u32) -> ConnectAccountPanel {
+        let mut panel = ConnectAccountPanel::new();
+        panel.invalidate_auth();
+        panel.install_shared_client(fixture_client("first-bearer"));
+        panel.step = ConnectFlowStep::Dashboard;
+        panel.user = Some(crate::services::coincube::User {
+            id: user_id,
+            email: "fixture@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        panel
+    }
+
+    fn submitting_disable() -> DuressDisableState {
+        DuressDisableState {
+            pin: "5678".to_string(),
+            method: Some(crate::app::DuressStepUpMethod::Pin),
+            submitting: true,
+            error: None,
+        }
+    }
+
+    fn outputs(task: iced::Task<Message>) -> Vec<Message> {
+        use iced::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(
+                stream
+                    .filter_map(|action| async move {
+                        match action {
+                            iced_runtime::Action::Output(message) => Some(message),
+                            _ => None,
+                        }
+                    })
+                    .collect(),
+            )
+    }
+
+    fn duress(panel: &mut ConnectAccountPanel, message: DuressMessage) -> Vec<Message> {
+        outputs(panel.update_message(ConnectAccountMessage::Duress(message)))
+    }
+
+    /// A Connect server that answers the Duress state read only for the
+    /// bearer a same-account sibling sign-in hands over.
+    fn duress_server(active: bool, enrolled: bool) -> httpmock::MockServer {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/api/v1/connect/duress")
+                .header("authorization", "Bearer rotated-bearer");
+            then.status(200).json_body(serde_json::json!({
+                "success": true,
+                "data": {
+                    "active": active,
+                    "enrolled": enrolled,
+                    "thisDeviceRegistered": enrolled
+                }
+            }));
+        });
+        server
+    }
+
+    /// Rotates `panel` to the sibling's bearer and feeds the Duress state the
+    /// rotation reads back into it, as the iced runtime would.
+    fn rotate_and_recheck(panel: &mut ConnectAccountPanel, server: &httpmock::MockServer) {
+        let mut client = CoincubeClient::for_test(server.base_url());
+        client.set_token("first-bearer");
+        panel.client = client;
+        let generation = panel.session_generation();
+        let recheck = panel
+            .rotate_shared_token(7, "rotated-bearer")
+            .expect("the same account rotates");
+        let reread = outputs(recheck);
+        let [Message::View(view::Message::ConnectAccount(ConnectAccountMessage::Duress(
+            DuressMessage::StateLoaded(Some(_), gen),
+        )))] = reread.as_slice()
+        else {
+            panic!("the rotation must re-read Duress state: {:?}", reread);
+        };
+        assert_eq!(*gen, generation);
+        for message in reread {
+            let Message::View(view::Message::ConnectAccount(message)) = message else {
+                unreachable!()
+            };
+            assert!(outputs(panel.update_message(message)).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_same_account_sign_in_routes_to_recovery_and_still_arms_the_enrollment_once() {
+        let server = duress_server(true, true);
+        let mut panel = signed_in_shared_panel(7);
+        panel.submitting_enrollment_for_test("1234", "synthetic-code");
+        let generation = panel.session_generation();
+
+        rotate_and_recheck(&mut panel, &server);
+
+        assert!(matches!(panel.step, ConnectFlowStep::DuressRecovery { .. }));
+        assert_eq!(panel.session_generation(), generation);
+        // Recovery keeps a wizard whose server enrollment is in flight, as it
+        // does when the Duress tab's own reload finds duress active.
+        assert!(panel.duress_enroll.as_ref().is_some_and(|w| w.submitting));
+        let completed = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+        assert!(
+            matches!(
+                completed.as_slice(),
+                [Message::CompleteDuressEnrollment(payload)] if payload.gen == generation
+            ),
+            "{:?}",
+            completed
+        );
+        assert!(panel.duress_enroll.is_none());
+        assert!(matches!(panel.step, ConnectFlowStep::DuressRecovery { .. }));
+        let repeated = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+        assert!(repeated.is_empty(), "{:?}", repeated);
+    }
+
+    #[test]
+    fn a_same_account_sign_in_without_active_duress_keeps_the_dashboard() {
+        let server = duress_server(false, false);
+        let mut panel = signed_in_shared_panel(7);
+        panel.submitting_enrollment_for_test("1234", "synthetic-code");
+        let generation = panel.session_generation();
+
+        rotate_and_recheck(&mut panel, &server);
+
+        assert!(matches!(panel.step, ConnectFlowStep::Dashboard));
+        assert_eq!(panel.session_generation(), generation);
+        assert_eq!(panel.user.as_ref().map(|user| user.id), Some(7));
+        assert!(panel.duress_enroll.as_ref().is_some_and(|w| w.submitting));
+        assert!(panel
+            .duress_state
+            .as_ref()
+            .is_some_and(|state| !state.active));
+    }
+
+    #[test]
+    fn a_same_account_sibling_sign_in_keeps_an_in_flight_enrollment() {
+        let mut panel = signed_in_shared_panel(7);
+        panel.submitting_enrollment_for_test("1234", "synthetic-code");
+        let generation = panel.session_generation();
+
+        assert!(panel.rotate_shared_token(7, "rotated-bearer").is_some());
+        assert_eq!(panel.session_generation(), generation);
+        assert_eq!(panel.client.token(), Some("rotated-bearer"));
+        assert!(matches!(panel.step, ConnectFlowStep::Dashboard));
+        assert_eq!(panel.user.as_ref().map(|user| user.id), Some(7));
+        assert!(panel.duress_enroll.as_ref().is_some_and(|w| w.submitting));
+
+        let completed = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+        let [Message::CompleteDuressEnrollment(payload)] = completed.as_slice() else {
+            panic!(
+                "the server enrollment must arm this device once: {:?}",
+                completed
+            );
+        };
+        assert_eq!(payload.duress_pin.as_str(), "1234");
+        assert_eq!(payload.duress_code.as_str(), "synthetic-code");
+        assert_eq!(payload.account_id.as_deref(), Some("7"));
+        assert_eq!(payload.gen, generation);
+        assert!(panel.duress_enroll.is_none());
+
+        let repeated = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+        assert!(repeated.is_empty(), "{:?}", repeated);
+    }
+
+    #[test]
+    fn a_same_account_sibling_sign_in_keeps_an_in_flight_disable() {
+        let mut panel = signed_in_shared_panel(7);
+        panel.duress_locally_armed = true;
+        panel.duress_disable = Some(submitting_disable());
+        let generation = panel.session_generation();
+
+        assert!(panel.rotate_shared_token(7, "rotated-bearer").is_some());
+        assert_eq!(panel.session_generation(), generation);
+        assert!(panel.duress_disable.as_ref().is_some_and(|d| d.submitting));
+
+        // Not run: it disarms the shared test datadir. Its arrival is below.
+        let disarm = panel.update_message(ConnectAccountMessage::Duress(
+            DuressMessage::DisableResult(Ok(()), generation),
+        ));
+        assert!(
+            iced_runtime::task::into_stream(disarm).is_some(),
+            "the server disable must still disarm this device"
+        );
+        assert!(panel
+            .duress_disable
+            .as_ref()
+            .is_some_and(|d| d.submitting && d.error.is_none()));
+
+        let done = duress(
+            &mut panel,
+            DuressMessage::DisarmComplete(Ok(true), generation),
+        );
+        assert!(matches!(
+            done.as_slice(),
+            [Message::View(view::Message::ShowSuccess(_))]
+        ));
+        assert!(panel.duress_disable.is_none());
+        assert!(!panel.duress_locally_armed);
+
+        let repeated = duress(
+            &mut panel,
+            DuressMessage::DisarmComplete(Ok(true), generation),
+        );
+        assert!(repeated.is_empty(), "{:?}", repeated);
+    }
+
+    #[test]
+    fn token_rotation_refuses_another_or_unknown_account() {
+        for case in [
+            "another account",
+            "user not loaded",
+            "session check",
+            "duress check",
+            "duress recovery",
+            "reopen required",
+        ] {
+            let mut panel = signed_in_shared_panel(7);
+            let sign_in = match case {
+                "another account" => 8,
+                "user not loaded" => {
+                    panel.user = None;
+                    7
+                }
+                "session check" => {
+                    panel.step = ConnectFlowStep::CheckingSession;
+                    7
+                }
+                "duress check" => {
+                    panel.step = ConnectFlowStep::CheckingDuress {
+                        status: DuressGateStatus::Checking,
+                    };
+                    7
+                }
+                "duress recovery" => {
+                    panel.step = ConnectFlowStep::DuressRecovery {
+                        unlock_at: None,
+                        passphrase: String::new(),
+                        submitting: false,
+                        cleared: false,
+                    };
+                    7
+                }
+                _ => {
+                    // As `revoke_admitted_client` leaves a panel whose session
+                    // was already cleared by an auth failure.
+                    panel.admitted_reopen_required = true;
+                    7
+                }
+            };
+            panel.submitting_enrollment_for_test("1234", "synthetic-code");
+            panel.duress_disable = Some(submitting_disable());
+            let generation = panel.session_generation();
+
+            assert!(
+                panel.rotate_shared_token(sign_in, "other-bearer").is_none(),
+                "{}",
+                case
+            );
+            assert_eq!(panel.client.token(), Some("first-bearer"), "{}", case);
+            assert_eq!(panel.session_generation(), generation, "{}", case);
+
+            // What Home does instead: the full session replacement.
+            panel.install_shared_client(fixture_client("other-bearer"));
+            assert_ne!(panel.session_generation(), generation, "{}", case);
+            assert!(panel.duress_enroll.is_none(), "{}", case);
+            assert!(panel.duress_disable.is_none(), "{}", case);
+            let enrolled = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+            assert!(enrolled.is_empty(), "{}: {:?}", case, enrolled);
+            let disabled = duress(&mut panel, DuressMessage::DisableResult(Ok(()), generation));
+            assert!(disabled.is_empty(), "{}: {:?}", case, disabled);
+        }
+    }
+
+    #[test]
+    fn logout_after_a_token_rotation_drops_both_duress_results() {
+        let mut panel = signed_in_shared_panel(7);
+        panel.submitting_enrollment_for_test("1234", "synthetic-code");
+        panel.duress_disable = Some(submitting_disable());
+        let generation = panel.session_generation();
+        assert!(panel.rotate_shared_token(7, "rotated-bearer").is_some());
+
+        let _ = panel.update_message(ConnectAccountMessage::LogOut);
+
+        assert_ne!(panel.session_generation(), generation);
+        assert!(panel.duress_enroll.is_none());
+        assert!(panel.duress_disable.is_none());
+        let enrolled = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+        assert!(enrolled.is_empty(), "{:?}", enrolled);
+        let disabled = duress(&mut panel, DuressMessage::DisableResult(Ok(()), generation));
+        assert!(disabled.is_empty(), "{:?}", disabled);
     }
 }
 
@@ -15821,6 +16217,7 @@ mod your_name_panel_tests {
                 }),
                 gen,
                 0,
+                crate::services::duress::active_enrollment_revision(),
             ));
             assert!(matches!(panel.step, ConnectFlowStep::Dashboard));
             your_name_results(task)
@@ -15897,6 +16294,7 @@ mod your_name_panel_tests {
             }),
             gen,
             0,
+            crate::services::duress::active_enrollment_revision(),
         ));
         assert!(matches!(panel.step, ConnectFlowStep::Dashboard));
         assert!(your_name_results(task).is_empty());

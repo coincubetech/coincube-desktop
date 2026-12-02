@@ -1724,8 +1724,15 @@ pub enum ConnectAccountMessage {
     /// handler can tell a transient failure (retry) from a contract mismatch
     /// (stop retrying — futile) from a rejected session (re-auth). `Ok(active)`
     /// switches to the recovery flow; `Ok(!active)` reveals the dashboard. The
-    /// `u64` is the session generation and the `u8` the attempt count.
-    DuressStateChecked(crate::services::coincube::DuressCheckOutcome, u64, u8),
+    /// `u64` is the session generation, the `u8` the attempt count, and the
+    /// revision this device's duress enrollment had before the read (`None`
+    /// with no data directory), which a reconcile acting on the answer checks.
+    DuressStateChecked(
+        crate::services::coincube::DuressCheckOutcome,
+        u64,
+        u8,
+        Option<crate::services::duress::EnrollmentRevision>,
+    ),
     /// User tapped Retry on the post-login duress verification gate after the
     /// check failed (retries exhausted).
     RetryDuressCheck,
