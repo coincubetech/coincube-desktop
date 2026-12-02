@@ -8415,6 +8415,61 @@ mod tests {
             settle(&mut second, &second_daemon, &cache, sign_with_master_key());
             assert!(second.transfer_signed);
         }
+
+        /// The Transfer signer reports a failed save of a sparse signature
+        /// instead of the partial-signature notice, and keeps the notice
+        /// once such a signature is saved.
+        #[test]
+        fn a_failed_save_of_a_sparse_transfer_signature_shows_the_save_error() {
+            use crate::app::state::vault::psbt::SIGNED_ONLY_SOME_INPUTS;
+            use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture};
+            let f = two_input_fixture();
+            let (mut home, daemon) = signing_home(&f, f.psbt.clone());
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let request = home.transfer_psbt_ready_for.expect("request");
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            let mut sparse = unsigned.clone();
+            sparse.inputs[0] = legacy(&unsigned, &f.signers[1]).inputs[0].clone();
+            let signed = || Message::TransferSignerResult {
+                request,
+                result: Box::new(Message::Signed(
+                    f.signers[1].fingerprint(&secp),
+                    Ok(sparse.clone()),
+                )),
+            };
+            let shown = |home: &GlobalHome| match &home.modal {
+                Modal::Sign(sign_modal) => sign_modal.picker_notice(),
+                _ => panic!("the signer closed"),
+            };
+
+            // The save's reply is replaced by a failure.
+            step(&mut home, &daemon, &cache, signed());
+            assert_eq!(shown(&home).as_deref(), Some(SIGNED_ONLY_SOME_INPUTS));
+            let failure = crate::app::error::Error::Unexpected("synthetic disk failure".into());
+            let expected = crate::user_error::report(&failure);
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                Message::TransferSignerResult {
+                    request,
+                    result: Box::new(Message::Updated(Err(failure))),
+                },
+            );
+            assert_eq!(shown(&home), Some(expected));
+            assert!(!home.transfer_signed);
+
+            settle(&mut home, &daemon, &cache, signed());
+            assert_eq!(shown(&home).as_deref(), Some(SIGNED_ONLY_SOME_INPUTS));
+            assert!(!home.transfer_signed);
+        }
     }
 }
 

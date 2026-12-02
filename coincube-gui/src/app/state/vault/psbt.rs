@@ -3482,6 +3482,10 @@ impl SignModal {
                 Task::none()
             }
             Err(e) => {
+                // The picker shows a notice before an error: a notice from
+                // the signature this save carried must not hide its failure.
+                self.signer_notice = None;
+                self.partial_notice_psbt = None;
                 let err_msg = crate::user_error::report(&e);
                 self.error = Some(e);
                 Task::done(Message::View(view::Message::ShowError(err_msg)))
@@ -5852,6 +5856,81 @@ mod tests {
         assert!(signatures_finalize(&wallet, &mixed));
     }
 
+    /// A save that fails after a sparse signature reports the failure in the
+    /// picker instead of the partial-signature notice; a sparse signature
+    /// that is saved keeps the notice. On Bitcoin Blake2b and Bitcoin.
+    #[test]
+    fn a_failed_save_of_a_sparse_signature_shows_the_save_error() {
+        use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture, unified};
+        type Sign = fn(&Psbt, &coincube_core::signer::MasterSigner) -> Psbt;
+        let cases: [(ChainId, Sign); 2] = [
+            (ChainId::BitcoinBlake2b, unified),
+            (ChainId::Bitcoin, legacy),
+        ];
+        for (chain, sign) in cases {
+            let f = two_input_fixture();
+            let secp = secp256k1::Secp256k1::new();
+            let fingerprint = f.signers[0].fingerprint(&secp);
+            let wallet = Arc::new(Wallet::new(f.descriptor.clone()).with_chain(chain));
+            let tx = SpendTx::new(
+                None,
+                f.psbt.clone(),
+                Vec::new(),
+                &f.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            let mut state = PsbtState::new(wallet.clone(), tx, true);
+            state.modal = Some(PsbtModal::Sign(SignModal::new(
+                HashSet::new(),
+                wallet,
+                CoincubeDirectory::new(PathBuf::new()),
+                Network::Bitcoin,
+                true,
+                None,
+                None,
+                false,
+            )));
+            let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> =
+                Arc::new(Coincubed::new(Daemon::new(vec![]).run()));
+            let cache = Cache::default();
+            let shown = |state: &PsbtState| match &state.modal {
+                Some(PsbtModal::Sign(sign)) => sign.picker_notice(),
+                _ => panic!("{:?}: the picker closed", chain),
+            };
+            let mut sparse = f.psbt.clone();
+            sparse.inputs[0] = sign(&f.psbt, &f.signers[0]).inputs[0].clone();
+
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprint, Ok(sparse.clone())),
+            );
+            assert_eq!(
+                shown(&state).as_deref(),
+                Some(SIGNED_ONLY_SOME_INPUTS),
+                "{:?}",
+                chain
+            );
+            let failure = Error::Unexpected("synthetic disk failure".into());
+            let expected = crate::user_error::report(&failure);
+            let _ = state.update(daemon.clone(), &cache, Message::Updated(Err(failure)));
+            assert_eq!(shown(&state), Some(expected), "{:?}", chain);
+
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprint, Ok(sparse)),
+            );
+            let _ = state.update(daemon, &cache, Message::Updated(Ok(())));
+            assert_eq!(
+                shown(&state).as_deref(),
+                Some(SIGNED_ONLY_SOME_INPUTS),
+                "{:?}",
+                chain
+            );
+        }
+    }
     /// The partial-signature notice describes the merge that raised it. When
     /// a signature lands through another path (a Mobile signer's merge and
     /// its reconcile), the notice goes; a reconcile with nothing new keeps it.
