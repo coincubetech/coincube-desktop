@@ -1301,8 +1301,10 @@ fn vault_settings_for_cube(
 /// What the unlock's seed-file step did, once it has finished.
 struct UnlockMigration {
     outcome: crate::services::unlock::MigrationOutcome,
-    /// The second slot this unlock wrote, already recorded in `settings.json`.
-    new_slot: Option<String>,
+    /// The Cube's second slot as recorded in `settings.json` once this unlock
+    /// finished: the one it backfilled, or the one already recorded, which an
+    /// enrollment may have written after the caller read its copy of the Cube.
+    slot_file: Option<String>,
 }
 
 /// Told to the user once migration has turned duress off on this device. A
@@ -1371,7 +1373,22 @@ async fn migrate_seed_files_on_unlock_now(
     // leave either a live marker with the enrolment disarmed below, or the
     // enrolment recorded over a decoy.
     let _operation = crate::services::duress::lock_operation().await;
+    // Re-read under the lock: an enrollment that ran while this waited may
+    // have armed and recorded this Cube's slot, which the caller's copy
+    // predates. Backfilling from that copy would record a decoy over it.
+    let cube = match app::settings::Settings::from_file(&network_dir) {
+        Ok(settings) => settings
+            .cubes
+            .into_iter()
+            .find(|c| c.id == cube.id)
+            .unwrap_or(cube),
+        Err(e) => {
+            log::warn!("migration: could not re-read cube {}: {e}", cube.id);
+            cube
+        }
+    };
     let cube_id = cube.id.clone();
+    let recorded_slot = cube.duress_slot_file.clone();
     let blocking_root = root.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let loc = crate::services::unlock::CubeLocation::new(&blocking_root, &cube);
@@ -1431,7 +1448,10 @@ async fn migrate_seed_files_on_unlock_now(
             }
         }
     }
-    Ok(Ok(UnlockMigration { outcome, new_slot }))
+    Ok(Ok(UnlockMigration {
+        outcome,
+        slot_file: new_slot.or(recorded_slot),
+    }))
 }
 
 /// Resolve either local Bitcoin wallet attached to this exact Cube. Imported
@@ -4931,8 +4951,8 @@ impl Tab {
             // that rewrites seed files — left no
             // trace at all.
             match joined {
-                Ok(Ok(UnlockMigration { outcome, new_slot })) => {
-                    if let Some(name) = new_slot {
+                Ok(Ok(UnlockMigration { outcome, slot_file })) => {
+                    if let Some(name) = slot_file {
                         cube.duress_slot_file = Some(name);
                     }
                     if outcome.did_work() {
@@ -10442,8 +10462,8 @@ mod opening_tests {
         )
         .await;
         assert!(matches!(
-            again,
-            Ok(Ok(super::UnlockMigration { new_slot: None, .. }))
+            &again,
+            Ok(Ok(m)) if m.slot_file == recorded().duress_slot_file
         ));
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
         std::fs::remove_dir_all(root).unwrap();
@@ -10502,6 +10522,67 @@ mod opening_tests {
         super::acknowledge_duress_disarm_notice(&root);
         assert_eq!(super::duress_disarm_notice(&root), None);
         assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An enrollment arms this Cube while the unlock's migration waits for
+    /// the duress operation lock, so the slot it records is newer than the
+    /// unlock's copy of the Cube. The migration must keep that live slot,
+    /// not mint a decoy and record it over the reference, and must hand the
+    /// slot back for the Cube being opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_migration_queued_behind_an_enrollment_keeps_the_slot_it_armed() {
+        use crate::app::settings::{update_settings_file, Settings};
+        use crate::services::duress::DuressLocalState;
+        use crate::services::unlock::marker;
+        use coincube_core::signer::MasterSigner;
+
+        let root = datadir();
+        let (cube, network_dir) = cube_on_disk(&root, None).await;
+        let folder = MasterSigner::mnemonics_folder(&root, Network::Bitcoin);
+
+        let operation = crate::services::duress::lock_operation().await;
+        let migration = super::migrate_seed_files_on_unlock(
+            root.clone(),
+            network_dir.clone(),
+            cube.clone(),
+            zeroize::Zeroizing::new("1234".to_string()),
+        );
+        // The enrollment, inside the lock: arm a live slot and record it.
+        let slot = marker::new_file_name(cube.created_at);
+        marker::write(&root, ChainId::Bitcoin, &cube.id, &slot, "8765", None).unwrap();
+        let recorded = slot.clone();
+        update_settings_file(&network_dir, |mut s| {
+            s.cubes[0].duress_slot_file = Some(recorded);
+            Some(s)
+        })
+        .await
+        .unwrap();
+        DuressLocalState {
+            enrolled: true,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+        drop(operation);
+
+        let Ok(Ok(migrated)) = migration.await else {
+            panic!("the migration failed");
+        };
+        assert_eq!(migrated.slot_file.as_deref(), Some(slot.as_str()));
+        assert_eq!(
+            Settings::from_file(&network_dir).unwrap().cubes[0]
+                .duress_slot_file
+                .as_deref(),
+            Some(slot.as_str()),
+            "the migration replaced the recorded slot"
+        );
+        assert!(
+            marker::verify(&root, ChainId::Bitcoin, &cube.id, Some(&slot), "8765", None),
+            "the duress PIN no longer opens the Cube"
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        assert!(DuressLocalState::load(&root).unwrap().enrolled);
         std::fs::remove_dir_all(root).unwrap();
     }
 
