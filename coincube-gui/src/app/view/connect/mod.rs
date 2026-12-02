@@ -1601,6 +1601,11 @@ fn checking_duress_ux<'a>(status: DuressGateStatus) -> Element<'a, ConnectAccoun
 /// `services::duress::enroll`; this surface explains eligibility and the
 /// credentials the user will set, and surfaces the Tier 2 BIG warning.
 fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
+    // CDSK-4: new setup and its upsell are on hold for every plan. Existing
+    // enrollment still exposes PIN status, recovery, and disable controls.
+    if crate::services::duress::enroll::ENROLLMENT_ON_HOLD && !state.is_duress_enrolled() {
+        return duress_enroll::on_hold_ux();
+    }
     // A submission abandoned on another sheet route may still succeed. Keep
     // its payload for local arming without resurfacing the entered secrets.
     if state.duress_enroll_abandoned {
@@ -1635,38 +1640,27 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
         .push(iced::widget::Space::new().height(Length::Fixed(15.0)));
 
     if !state.is_duress_entitled() {
-        return col
-            .push(
-                container(
-                    Column::new()
-                        .spacing(12)
-                        .push(text::p1_regular(localized_copy(
-                            "Duress mode is available on Pro and Estate plans. Upgrade your \
-                             Connect plan to enable it.",
-                        )))
-                        .push(
-                            button::primary(None, localized_copy("View plans"))
-                                .width(Length::Fixed(160.0))
-                                .on_press(ConnectAccountMessage::OpenPlanBilling),
-                        )
-                        .padding(20),
-                )
-                .style(card_style)
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .into();
+        return duress_enroll::on_hold_ux();
     }
 
     // Entitled but the launch gate is off (server flag off and this account
     // hasn't enrolled): duress is a *hidden* kill-switch, not a greyed one. The
     // nav hides the entry and both the navigation guard and the features-poll
     // backstop redirect away, so this branch only guards a stale route for the
-    // instant before the redirect lands — render nothing rather than the
-    // upgrade CTA above, which would read wrong to an already-paid account. See
-    // `ConnectAccountPanel::show_duress`.
+    // instant before the redirect lands. CDSK-4's hold notice above handles
+    // unenrolled accounts; keep this legacy guard for enrolled state changes.
     if !state.duress_gate().on() {
         return Column::new().width(Length::Fill).into();
+    }
+
+    if state.is_duress_enrolled() {
+        col = col.push(
+            text::p2_regular(localized_copy(
+                "Your duress Recovery Kit password no longer locks your account. Your duress PIN still works on devices where it is armed.",
+            ))
+            .width(Length::Fill)
+            .style(theme::text::warning),
+        );
     }
 
     // The approved Connect layout uses one continuous panel with ruled
@@ -2381,7 +2375,7 @@ fn append_duress_disable_controls<'a>(
     col = col.push(iced::widget::Space::new().height(Length::Fixed(6.0)));
     col = col.push(
         text::p2_regular(localized_copy(
-            "Turns off duress on all your devices. You can re-enable it anytime.",
+            "Turns off duress on all your devices. Setting it up again is on hold for now.",
         ))
         .width(Length::Fill)
         .style(theme::text::secondary),
@@ -2393,6 +2387,8 @@ fn append_duress_setup<'a>(
     state: &'a ConnectAccountPanel,
     mut col: Column<'a, ConnectAccountMessage>,
 ) -> Column<'a, ConnectAccountMessage> {
+    // CDSK-4: retained legacy setup; duress_ux returns the hold notice before
+    // reaching this branch for any unenrolled account.
     use crate::services::duress::enroll::{DuressDelay, MIN_ALL_CLEAR_LEN};
     let delays: String = DuressDelay::ALL
         .iter()
@@ -3350,7 +3346,10 @@ mod renewal_banner_tests {
             &renderer,
         );
         assert!(labels.iter().any(|label| label == "Duress mode"));
-        assert!(labels.iter().any(|label| label == "What duress mode does"));
+        assert!(labels
+            .iter()
+            .any(|label| label == "Duress Mode setup is on hold."));
+        assert!(!labels.iter().any(|label| label == "Set up Duress Mode"));
 
         // A server kill switch or lost entitlement hides both navigation and
         // stale route contents, including an in-flight enrollment screen.
@@ -3365,7 +3364,9 @@ mod renewal_banner_tests {
                 &renderer,
             );
             assert!(!labels.iter().any(|label| label == "Duress mode"));
-            assert!(!labels.iter().any(|label| label == "What duress mode does"));
+            assert!(!labels
+                .iter()
+                .any(|label| label == "Duress Mode setup is on hold."));
             assert!(labels
                 .iter()
                 .any(|label| label == "Signed in on this device"));
@@ -5911,6 +5912,61 @@ mod renewal_banner_tests {
     }
 
     #[test]
+    fn duress_hold_replaces_setup_and_upsell_for_every_plan() {
+        use crate::app::view::shared::landing::capture;
+
+        for tier in [PlanTier::Free, PlanTier::Pro, PlanTier::Estate] {
+            let mut account = dashboard_panel();
+            let entitled = tier != PlanTier::Free;
+            account.plan = Some(plan(tier, PlanStatus::Active, None));
+            account.plan.as_mut().unwrap().entitlements.duress = entitled;
+            account.features.as_mut().unwrap().duress_enabled = Some(true);
+            account.duress_cubes = Some(Vec::new());
+            let inspection = capture::inspect_wide_content(
+                "duress-hold",
+                duress_ux(&account),
+                (1024, 768),
+                "dark",
+                theme::Theme::dark(),
+                711,
+            );
+            assert!(inspection.contains("on hold"));
+            assert!(!inspection.contains("Set up Duress Mode"));
+            assert!(!inspection.contains("View plans"));
+        }
+    }
+
+    #[test]
+    fn duress_hold_keeps_enrolled_controls_and_explains_password_change() {
+        use crate::app::view::shared::landing::capture;
+
+        for locally_armed in [false, true] {
+            let mut account = dashboard_panel();
+            account.plan.as_mut().unwrap().entitlements.duress = true;
+            account.duress_locally_armed = locally_armed;
+            account.duress_state = Some(crate::services::coincube::DuressState {
+                active: false,
+                unlock_at: None,
+                enrolled: true,
+                this_device_registered: locally_armed,
+            });
+            let inspection = capture::inspect_wide_content(
+                "duress-enrolled-hold",
+                duress_ux(&account),
+                (1024, 768),
+                "dark",
+                theme::Theme::dark(),
+                711,
+            );
+            assert!(inspection.contains("no longer locks your account"));
+            assert!(inspection.contains("Your duress PIN still works"));
+            assert!(inspection.contains("Disable Duress Mode"));
+            assert!(inspection.contains("Setting it up again is on hold"));
+            assert!(!inspection.contains("Set up Duress Mode"));
+        }
+    }
+
+    #[test]
     fn duress_status_fits_compact_connect_in_both_themes() {
         use crate::app::view::shared::landing::capture;
 
@@ -5919,6 +5975,13 @@ mod renewal_banner_tests {
         account.plan.as_mut().unwrap().entitlements.duress = true;
         account.plan.as_mut().unwrap().entitlements.duress_alerts = true;
         account.features.as_mut().unwrap().duress_enabled = Some(true);
+        account.duress_locally_armed = true;
+        account.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
         account.duress_cubes = Some(Vec::new());
         account.duress_contacts.contacts =
             Some(vec![crate::services::coincube::DuressAlertContact {
@@ -5955,8 +6018,8 @@ mod renewal_banner_tests {
                 theme,
             );
             assert!(inspection.contains("What duress mode does"));
-            assert!(inspection.contains("Set up a Cube Recovery Kit for each Cube"));
-            assert!(inspection.contains("Set up Duress Mode"));
+            assert!(inspection.contains("no longer locks your account"));
+            assert!(inspection.contains("Disable Duress Mode"));
             assert!(inspection.contains("Synthetic emergency contact"));
             assert!(inspection.contains("Remove"));
 

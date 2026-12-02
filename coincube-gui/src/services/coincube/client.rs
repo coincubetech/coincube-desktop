@@ -1749,75 +1749,31 @@ impl CoincubeClient {
         Ok(resp.data)
     }
 
-    /// `GET /api/v1/connect/cubes/{cube_id}/recovery-kit` (Approach C, dual-password).
-    ///
-    /// Distinct from [`get_recovery_kit`](Self::get_recovery_kit): the password
-    /// gates which envelope (regular vs. duress) the server returns, and a
-    /// duress password yields `423 DURESS_LOCKED` rather than a kit.
-    ///
-    /// To prevent disclosing the user's real Recovery Kit decryption password to
-    /// the server (which already stores the encrypted kit ciphertext), this
-    /// client sends a deterministic domain-separated SHA-256 pre-hash
-    /// ([`prehash_duress_crk_password`](crate::services::duress::enroll::prehash_duress_crk_password))
-    /// in `X-CRK-Password-Hash`, matching [`hash_duress_crk_password`](crate::services::duress::enroll::hash_duress_crk_password)
-    /// used at enrollment. The server still verifies against the stored Argon2id
-    /// PHC string across devices without needing a salt lookup, while the raw
-    /// kit password never leaves this machine. The header is marked sensitive so
-    /// cooperating logging/tracing layers redact it and HTTP/2 keeps it out of
-    /// the HPACK compression table, and redirects are disabled on the client so
-    /// sensitive headers cannot leak to third-party origins.
+    /// Fetch the hosted kit with the existing headerless GET, retaining the
+    /// restore flow's typed errors. CDSK-4: no password or password-derived
+    /// verifier belongs in a download request; decryption is entirely local.
     pub async fn download_recovery_kit(
         &self,
         cube_id: u64,
-        crk_password: &str,
     ) -> Result<RecoveryKit, super::DownloadError> {
         use super::DownloadError;
-        let url = format!(
-            "{}/api/v1/connect/cubes/{}/recovery-kit",
-            self.base_url, cube_id
-        );
-        let prehashed = crate::services::duress::enroll::prehash_duress_crk_password(crk_password);
-        // Carry the pre-hash as a *sensitive* header value: hyper omits
-        // sensitive headers from the HTTP/2 HPACK table, and any
-        // logging/tracing layer that honours `is_sensitive` redacts it.
-        let mut crk_header = reqwest::header::HeaderValue::from_str(&prehashed).map_err(|_| {
-            DownloadError::Other(CoincubeError::Api(
-                "failed to encode recovery kit password hash header".to_string(),
-            ))
-        })?;
-        crk_header.set_sensitive(true);
-        let res = self
-            .client
-            .get(&url)
-            .header("X-CRK-Password-Hash", crk_header)
-            .send()
+        self.get_recovery_kit(cube_id)
             .await
-            .map_err(|e| DownloadError::Other(e.into()))?;
-        let status = res.status();
-        if status.is_success() {
-            let resp: ApiResponse<RecoveryKit> = res
-                .json()
-                .await
-                .map_err(|e| DownloadError::Other(e.into()))?;
-            return Ok(resp.data);
-        }
-        match status.as_u16() {
-            423 => {
-                let body = res.text().await.unwrap_or_default();
-                Err(DownloadError::from_locked_body(&body))
-            }
-            404 => Err(DownloadError::NotFound),
-            429 => Err(DownloadError::RateLimited {
-                retry_after: parse_retry_after(res.headers()),
-            }),
-            400 | 401 | 403 | 422 => Err(DownloadError::Invalid),
-            other => Err(DownloadError::Other(CoincubeError::Unsuccessful(
-                crate::services::http::NotSuccessResponseInfo {
-                    status_code: other,
-                    text: res.text().await.unwrap_or_default(),
-                },
-            ))),
-        }
+            .map_err(|err| match err {
+                CoincubeError::NotFound => DownloadError::NotFound,
+                CoincubeError::RateLimited { retry_after } => {
+                    DownloadError::RateLimited { retry_after }
+                }
+                CoincubeError::Unsuccessful(ref info) if info.status_code == 423 => {
+                    DownloadError::from_locked_body(&info.text)
+                }
+                CoincubeError::Unsuccessful(ref info)
+                    if matches!(info.status_code, 400 | 401 | 403 | 422) =>
+                {
+                    DownloadError::Invalid
+                }
+                other => DownloadError::Other(other),
+            })
     }
 }
 
@@ -3974,6 +3930,25 @@ mod duress_tests {
     use httpmock::{Method as MockMethod, MockServer};
     use serde_json::json;
 
+    #[test]
+    fn enrollment_body_excludes_recovery_kit_password_hash() {
+        let request = EnrollDuressRequest {
+            all_clear_hash: "ac-hash".into(),
+            unlock_delay_minutes: 1440,
+            device_fingerprint: "fp-1".into(),
+            duress_code_hash: "code-hash".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({
+                "allClearHash": "ac-hash",
+                "unlockDelayMinutes": 1440,
+                "deviceFingerprint": "fp-1",
+                "duressCodeHash": "code-hash"
+            })
+        );
+    }
+
     #[tokio::test]
     async fn enroll_duress_200_ok() {
         let server = MockServer::start();
@@ -3989,7 +3964,6 @@ mod duress_tests {
         client
             .enroll_duress(EnrollDuressRequest {
                 all_clear_hash: "ac-hash".into(),
-                duress_crk_password_hash: Some("crk-hash".into()),
                 unlock_delay_minutes: 1440,
                 device_fingerprint: "fp-1".into(),
                 duress_code_hash: "code-hash".into(),
@@ -4218,15 +4192,32 @@ mod duress_tests {
     }
 
     #[tokio::test]
-    async fn download_kit_200_returns_kit() {
-        let test_secret = crate::services::duress::enroll::generate_duress_code();
-        let expected_hash =
-            crate::services::duress::enroll::prehash_duress_crk_password(&test_secret);
+    async fn download_kit_200_returns_kit_without_password_material() {
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
             when.method(MockMethod::GET)
                 .path("/api/v1/connect/cubes/42/recovery-kit")
-                .header("X-CRK-Password-Hash", expected_hash.as_str());
+                .matches(|request| {
+                    request.headers.as_ref().is_none_or(|headers| {
+                        headers.iter().all(|(name, _)| {
+                            // Only transport headers are expected; no password-bearing
+                            // header under this name or a replacement name (CDSK-4).
+                            [
+                                "host",
+                                "accept",
+                                "accept-encoding",
+                                "connection",
+                                "content-length",
+                            ]
+                            .iter()
+                            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+                        })
+                    }) && request.body.as_ref().is_none_or(|body| body.is_empty())
+                        && request
+                            .query_params
+                            .as_ref()
+                            .is_none_or(|params| params.is_empty())
+                });
             then.status(200)
                 .header("content-type", "application/json")
                 .json_body(json!({
@@ -4245,7 +4236,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let kit = client
-            .download_recovery_kit(42, &test_secret)
+            .download_recovery_kit(42)
             .await
             .expect("kit should download");
         mock.assert();
@@ -4255,7 +4246,6 @@ mod duress_tests {
 
     #[tokio::test]
     async fn download_kit_does_not_follow_redirects() {
-        let test_secret = crate::services::duress::enroll::generate_duress_code();
         let server = MockServer::start();
         let redirect_mock = server.mock(|when, then| {
             when.method(MockMethod::GET)
@@ -4270,7 +4260,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let err = client
-            .download_recovery_kit(42, &test_secret)
+            .download_recovery_kit(42)
             .await
             .expect_err("302 redirect must not be followed");
         assert!(
@@ -4300,7 +4290,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let err = client
-            .download_recovery_kit(42, "duress-hash")
+            .download_recovery_kit(42)
             .await
             .expect_err("expected duress lock");
         match err {
@@ -4332,7 +4322,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let err = client
-            .download_recovery_kit(42, "regular-hash")
+            .download_recovery_kit(42)
             .await
             .expect_err("expected trusted-device delay");
         match err {
@@ -4347,22 +4337,26 @@ mod duress_tests {
     }
 
     #[tokio::test]
-    async fn download_kit_403_is_invalid() {
-        let server = MockServer::start();
-        server.mock(|when, then| {
-            when.method(MockMethod::GET)
-                .path("/api/v1/connect/cubes/42/recovery-kit");
-            then.status(403)
-                .header("content-type", "application/json")
-                .json_body(json!({ "error": { "code": "WRONG_PASSWORD" } }));
-        });
+    async fn download_kit_client_errors_hide_server_details() {
+        for status in [400, 401, 403, 422] {
+            let server = MockServer::start();
+            server.mock(|when, then| {
+                when.method(MockMethod::GET)
+                    .path("/api/v1/connect/cubes/42/recovery-kit");
+                then.status(status)
+                    .header("content-type", "application/json")
+                    .json_body(json!({ "error": { "code": "WRONG_PASSWORD" } }));
+            });
 
-        let client = CoincubeClient::for_test(server.base_url());
-        let err = client
-            .download_recovery_kit(42, "bad-hash")
-            .await
-            .expect_err("expected invalid");
-        assert!(matches!(err, DownloadError::Invalid), "got {:?}", err);
+            let client = CoincubeClient::for_test(server.base_url());
+            let err = client
+                .download_recovery_kit(42)
+                .await
+                .expect_err("expected invalid");
+            assert!(matches!(err, DownloadError::Invalid), "got {:?}", err);
+            let restore_error = crate::services::recovery::restore::RestoreError::from(err);
+            assert_eq!(restore_error.to_string(), "Connect error: Invalid request");
+        }
     }
 
     #[tokio::test]
@@ -4376,7 +4370,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let err = client
-            .download_recovery_kit(42, "regular-hash")
+            .download_recovery_kit(42)
             .await
             .expect_err("expected rate limit");
         match err {
@@ -4398,7 +4392,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let err = client
-            .download_recovery_kit(42, "regular-hash")
+            .download_recovery_kit(42)
             .await
             .expect_err("expected not found");
         assert!(matches!(err, DownloadError::NotFound), "got {:?}", err);
@@ -4415,7 +4409,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let err = client
-            .download_recovery_kit(42, "regular-hash")
+            .download_recovery_kit(42)
             .await
             .expect_err("expected rate limit");
         match err {
@@ -4437,7 +4431,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let err = client
-            .download_recovery_kit(42, "regular-hash")
+            .download_recovery_kit(42)
             .await
             .expect_err("expected rate limit");
         match err {

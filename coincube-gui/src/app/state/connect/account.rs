@@ -6712,6 +6712,10 @@ impl ConnectAccountPanel {
     }
 
     fn start_duress_enrollment(&mut self) -> iced::Task<Message> {
+        // CDSK-4: retain the legacy wizard behind an unconditional hold.
+        if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+            return iced::Task::none();
+        }
         // An abandoned submission still owns the server response and
         // its local arming payload; do not replace it with a new wizard.
         if self.duress_enroll_abandoned {
@@ -6763,6 +6767,11 @@ impl ConnectAccountPanel {
     }
 
     fn submit_duress_enrollment(&mut self) -> iced::Task<Message> {
+        // CDSK-4: stale UI messages must not start enrollment work.
+        if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+            self.fail_duress_enrollment("Duress Mode setup is on hold.".to_string());
+            return iced::Task::none();
+        }
         // Vault gate backstop (PLAN-duress-vault-gate). The gate is
         // enforced at StartEnrollment, but Cube state can change while
         // the wizard is open — a mid-session Vault creation calls
@@ -6856,6 +6865,11 @@ impl ConnectAccountPanel {
         if gen != self.session_generation {
             return iced::Task::none();
         }
+        // CDSK-4: an already queued preflight cannot send enrollment either.
+        if enroll::ENROLLMENT_ON_HOLD {
+            self.fail_duress_enrollment("Duress Mode setup is on hold.".to_string());
+            return iced::Task::none();
+        }
         if self.duress_enroll.is_none() {
             return iced::Task::none();
         }
@@ -6882,24 +6896,12 @@ impl ConnectAccountPanel {
             zeroize::Zeroize::zeroize(&mut old);
         }
         let all_clear_hash = enroll::hash_duress_secret(&e.all_clear);
-        // Single path always collects the account-level duress
-        // recovery-kit password (Approach C). Pre-hash with domain separation
-        // before Argon2id so download_recovery_kit never sends the raw kit
-        // decryption password to the server.
-        let crk_hash = enroll::hash_duress_crk_password(&e.crk_password);
         let code_hash = enroll::hash_duress_secret(&code);
         let delay_minutes = e.delay.minutes();
 
         let (all_clear_hash, code_hash) = match (all_clear_hash, code_hash) {
             (Ok(a), Ok(c)) => (a, c),
             _ => {
-                self.fail_duress_enrollment("Failed to hash credentials.".to_string());
-                return iced::Task::none();
-            }
-        };
-        let crk_hash = match crk_hash {
-            Ok(h) => Some(h),
-            Err(_) => {
                 self.fail_duress_enrollment("Failed to hash credentials.".to_string());
                 return iced::Task::none();
             }
@@ -6917,7 +6919,6 @@ impl ConnectAccountPanel {
         let client = self.client.clone();
         let req = crate::services::coincube::EnrollDuressRequest {
             all_clear_hash,
-            duress_crk_password_hash: crk_hash,
             unlock_delay_minutes: delay_minutes,
             device_fingerprint: fingerprint,
             duress_code_hash: code_hash,
@@ -9265,6 +9266,31 @@ fn validate_enroll_step(e: &DuressEnrollState) -> Result<(), String> {
 mod duress_enroll_tests {
     use super::*;
     use crate::services::coincube::OwnerSelfRecoverySummary;
+
+    #[test]
+    fn enrollment_hold_rejects_stale_submit_and_preflight() {
+        let mut panel = ConnectAccountPanel::new();
+        panel.duress_cubes = Some(Vec::new());
+        panel.duress_enroll = Some(state(DuressEnrollStep::Confirm));
+        panel.duress_enroll.as_mut().unwrap().memorized = true;
+
+        let task = panel.update_duress(DuressMessage::SubmitEnrollment);
+        assert_eq!(task.units(), 0, "the hold must not start enrollment work");
+        let wizard = panel.duress_enroll.as_ref().unwrap();
+        assert!(!wizard.submitting);
+        assert!(wizard.error.as_ref().unwrap().contains("on hold"));
+
+        let task = panel.update_duress(DuressMessage::EnrollPreflightDone(
+            Ok(()),
+            panel.session_generation,
+        ));
+        assert_eq!(
+            task.units(),
+            0,
+            "a stale preflight must not send enrollment"
+        );
+        assert!(panel.duress_enroll.as_ref().unwrap().pending_code.is_none());
+    }
 
     fn state(step: DuressEnrollStep) -> DuressEnrollState {
         DuressEnrollState {
@@ -11793,6 +11819,17 @@ mod plan_lifecycle_tests {
     }
 
     #[test]
+    fn enrollment_hold_blocks_start_even_when_entitled_and_enabled() {
+        let mut panel = ConnectAccountPanel::new();
+        panel.plan = Some(duress_entitled_plan());
+        panel.features = Some(features_with_duress(Some(true)));
+        panel.duress_cubes = Some(Vec::new());
+        let task = panel.update_duress(DuressMessage::StartEnrollment);
+        assert_eq!(task.units(), 0);
+        assert!(panel.duress_enroll.is_none());
+    }
+
+    #[test]
     fn show_duress_fail_closed_before_features_load_for_unenrolled() {
         // Entitled Pro, features not yet loaded, never enrolled → hidden. This
         // is the launch-critical row: a signed-in Pro must see nothing until a
@@ -11932,12 +11969,11 @@ mod plan_lifecycle_tests {
         panel.plan = Some(duress_entitled_plan());
         panel.features = Some(features_with_duress(Some(true)));
         panel.duress_cubes = Some(Vec::new());
-        // StartEnrollment reads the active Cube inventory. The test-only
-        // datadir is intentionally absent until a fixture creates it.
-        std::fs::create_dir_all(crate::dir::CoincubeDirectory::active().unwrap().path()).unwrap();
+        // CDSK-4: a replacement session still cannot start enrollment while
+        // setup is on hold, even with entitlement and the launch flag enabled.
         let task = panel.update_duress(DuressMessage::StartEnrollment);
-        drop(task);
-        assert!(panel.duress_enroll.is_some());
+        assert_eq!(task.units(), 0);
+        assert!(panel.duress_enroll.is_none());
         assert!(!panel.duress_enroll_abandoned);
     }
 
