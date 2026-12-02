@@ -501,7 +501,12 @@ impl App {
                 // the persist on a real read error — the UI still locks
                 // below, and the DuressLockRemote backstop / session-check
                 // re-sync handle durability.
-                let _operation = crate::services::duress::lock_operation().await;
+                //
+                // Only the state-file lock: like a duress-PIN activation, a
+                // remote lock never waits on another duress operation (an
+                // enrollment holds that for seconds), since the lock screen
+                // follows this write. Operations re-read the file at each
+                // step, so they keep `active`.
                 let _file = crate::services::duress::lock_state_file();
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
@@ -1440,6 +1445,30 @@ mod remote_duress_tests {
         state.active = false;
         state.enrolled = true;
         state.save(&root.0).unwrap();
+    }
+
+    /// A remote lock does not wait for another duress operation, such as an
+    /// enrollment arming Cubes for seconds: the lock screen follows its write.
+    #[test]
+    fn a_remote_lock_is_persisted_while_a_duress_operation_runs() {
+        let root = TempRoot::new("remote-lock-during-operation");
+        let app = signed_in_app(&root);
+        let operation =
+            iced::futures::executor::block_on(crate::services::duress::lock_operation());
+        let task = app.handle_connect_duress_activated(None, "remote".into());
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            run(task);
+            let _ = done.send(());
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok(),
+            "the remote lock waited for the duress operation"
+        );
+        assert!(DuressLocalState::load(&root.0).unwrap().active);
+        drop(operation);
     }
 
     #[test]

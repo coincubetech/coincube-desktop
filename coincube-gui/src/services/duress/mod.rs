@@ -365,9 +365,10 @@ static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static STATE_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Held across a whole multi-step duress operation: enrolling, disarming,
-/// reconciling, registering this device's code, and the remote lock and
-/// clear. No other operation then sees or overwrites one's intermediate
-/// state; in particular a reconcile finds an enrollment either before it set
+/// reconciling, registering this device's code, the remote clear and the
+/// all-clear reset, and a seed-file migration that may disarm. No other
+/// operation then sees or overwrites one's intermediate state; in particular
+/// a reconcile finds an enrollment either before it set
 /// [`DuressLocalState::arming`] or after it recorded `enrolled`, never in
 /// between, where the device looks like a crash's orphan.
 ///
@@ -379,11 +380,12 @@ pub(crate) async fn lock_operation() -> tokio::sync::MutexGuard<'static, ()> {
 }
 
 /// Held for one load, change and save of [`DURESS_STATE_FILE`] by any writer
-/// in this process, and never across an `.await`. The writers that cannot
-/// wait out an operation take only this: the UI thread, and a duress-PIN
-/// activation, which must never wait before it wipes. Their write is still
-/// never lost to another's, because every operation re-reads the file in
-/// each of its own steps under this lock.
+/// in this process, and never across an `.await`. The writers that must not
+/// wait out an operation take only this: the UI thread, and both ways the
+/// device gets locked, a duress-PIN activation (which wipes) and a remote
+/// lock (whose write the lock screen follows). Their write is still never
+/// lost to another's, because every operation re-reads the file in each of
+/// its own steps under this lock.
 pub(crate) fn lock_state_file() -> std::sync::MutexGuard<'static, ()> {
     STATE_FILE
         .lock()
