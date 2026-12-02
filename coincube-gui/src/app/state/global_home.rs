@@ -131,10 +131,10 @@ fn tag_transfer_signer_results(
 
 fn transfer_signing_completion_message(
     persisted: bool,
-    threshold_met: bool,
+    finalizes: bool,
     request: Option<(u64, u64, TransferDirection)>,
 ) -> Option<HomeMessage> {
-    if persisted && threshold_met {
+    if persisted && finalizes {
         request.map(
             |(request_id, generation, direction)| HomeMessage::TransferSigningComplete {
                 request_id,
@@ -2107,26 +2107,13 @@ impl GlobalHome {
                     sign_modal.update(daemon, Message::Updated(result), spend_tx),
                     request,
                 );
-                let threshold_met = wallet
-                    .as_ref()
-                    .and_then(|wallet| {
-                        crate::app::state::vault::replay::spend_info_for_chain(
-                            wallet.chain,
-                            &wallet.main_descriptor,
-                            &spend_tx.psbt,
-                        )
-                        .ok()
-                    })
-                    .is_some_and(|info| {
-                        let primary = info.primary_path();
-                        primary.sigs_count >= primary.threshold
-                            || info
-                                .recovery_paths()
-                                .values()
-                                .any(|path| path.sigs_count >= path.threshold)
-                    });
+                // Signature counts include signatures that do not verify:
+                // only a PSBT the finalizer accepts is signed.
+                let finalizes = wallet.as_ref().is_some_and(|wallet| {
+                    crate::app::state::vault::psbt::signatures_finalize(wallet, &spend_tx.psbt)
+                });
                 if let Some(completion) =
-                    transfer_signing_completion_message(persisted, threshold_met, Some(request))
+                    transfer_signing_completion_message(persisted, finalizes, Some(request))
                 {
                     return Task::batch(vec![
                         task,
@@ -4641,7 +4628,7 @@ mod tests {
     const MAINNET_ADDR: &str = "bc1qvrl2849aggm6qry9ea7xqp2kk39j8vaa8r3cwg";
 
     #[test]
-    fn transfer_signing_completion_requires_persisted_threshold() {
+    fn transfer_signing_completion_requires_a_persisted_finalizing_psbt() {
         let request = Some((3, 7, TransferDirection::VaultToSpark));
         assert!(transfer_signing_completion_message(false, true, request).is_none());
         assert!(transfer_signing_completion_message(true, false, request).is_none());
@@ -7794,6 +7781,110 @@ mod tests {
             assert!(home.transfer_signed, "{:?}", log);
             assert!(!home.signer_is_open());
             assert_eq!(home.transfer_psbt_ready_for, Some(second));
+        }
+
+        /// Sign through Confirm, driven through the transfer's own update:
+        /// the PSBT is built and the signer opens on it, the master key signs,
+        /// the merged PSBT is saved and finalizes, so the transfer is signed,
+        /// and Confirm broadcasts it.
+        #[test]
+        fn a_vault_transfer_signs_and_confirms_through_the_update_path() {
+            use crate::app::state::vault::psbt::signatures_finalize;
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            let cache = transfer_cache();
+
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(home.signer_is_open());
+            assert!(!home.transfer_signed);
+
+            let log = settle(&mut home, &daemon, &cache, sign_with_master_key());
+            let position = |needle: &str| {
+                log.iter()
+                    .position(|message| message.contains(needle))
+                    .unwrap_or_else(|| panic!("no {} in {:?}", needle, log))
+            };
+            assert!(position("result: Signed(") < position("result: Updated(Ok"));
+            assert!(position("result: Updated(Ok") < position("TransferSigningComplete"));
+            assert!(home.transfer_signed);
+            assert!(!home.signer_is_open());
+            let saved = daemon.saved.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(saved, home.transfer_spend_tx.as_ref().unwrap().psbt);
+            assert!(signatures_finalize(home.wallet.as_ref().unwrap(), &saved));
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert_eq!(
+                *daemon.broadcast.lock().unwrap(),
+                vec![f.psbt.unsigned_tx.compute_txid()],
+                "{:?}",
+                log
+            );
+            assert!(!home.is_sending);
+            assert_eq!(home.current_view.step, 3, "Sent");
+        }
+
+        /// The other signer's signature was made for another transaction. It
+        /// is still counted, so with the master key's the primary path reads
+        /// complete, but the finalizer refuses it: the transfer is not signed,
+        /// the signer stays open and Confirm broadcasts nothing.
+        #[test]
+        fn a_counted_but_invalid_signature_cannot_enable_confirm() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let mut tampered = legacy(&f.psbt, &f.signers[1]);
+            tampered.unsigned_tx.output[0].value = Amount::from_sat(40_001);
+            let (mut home, daemon) = signing_home(&f, tampered);
+            let cache = transfer_cache();
+
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let log = settle(&mut home, &daemon, &cache, sign_with_master_key());
+            assert!(
+                log.iter()
+                    .any(|message| message.contains("result: Updated(Ok")),
+                "{:?}",
+                log
+            );
+            let info = crate::app::state::vault::replay::spend_info_for_chain(
+                crate::chain::ChainId::Bitcoin,
+                &f.descriptor,
+                &home.transfer_spend_tx.as_ref().unwrap().psbt,
+            )
+            .unwrap();
+            assert!(info.primary_path().sigs_count >= info.primary_path().threshold);
+            assert!(
+                !log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(!home.transfer_signed);
+            assert!(home.signer_is_open());
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+            assert!(!home.is_sending);
+            assert_eq!(home.current_view.step, 2);
         }
     }
 }

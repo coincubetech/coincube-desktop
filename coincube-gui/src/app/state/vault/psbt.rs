@@ -728,7 +728,6 @@ impl PsbtState {
     /// Verify the Bitcoin witness using the same finalizer as the daemon and
     /// the interpreter-backed extractor, without mutating the stored PSBT.
     fn bitcoin_signatures_complete(&self) -> bool {
-        use coincube_core::miniscript::psbt::PsbtExt;
         if self.wallet.chain.is_blake2b() || self.tx.path_ready().is_none() {
             return false;
         }
@@ -742,27 +741,7 @@ impl PsbtState {
                 return ready;
             }
         }
-        let secp = secp256k1::Secp256k1::verification_only();
-        let ready = if let Some(imported) = self.wallet.main_descriptor.as_imported() {
-            // The daemon's own check for an imported wallet: every signature
-            // verified against the unsigned construction, then finalized.
-            let mut original = self.tx.psbt.clone();
-            for input in &mut original.inputs {
-                input.partial_sigs.clear();
-                input.final_script_sig = None;
-                input.final_script_witness = None;
-            }
-            coincube_core::imported_spend::finalize_imported_spend(
-                imported,
-                &original,
-                &self.tx.psbt,
-                &secp,
-            )
-            .is_ok()
-        } else {
-            let mut candidate = self.tx.psbt.clone();
-            candidate.finalize_mut(&secp).is_ok() && candidate.extract(&secp).is_ok()
-        };
+        let ready = bitcoin_witness_finalizes(&self.wallet, &self.tx.psbt);
         *cached = Some((digest, ready));
         ready
     }
@@ -3617,6 +3596,42 @@ impl Modal for SignModal {
     }
 }
 
+/// Whether `psbt`'s signatures finalize into a transaction for `wallet`: on
+/// Bitcoin Blake2b the unified finalizer's verdict
+/// ([`ReplayReview::signatures_complete`]), otherwise the daemon's finalizer
+/// and the interpreter-backed extractor. Signature counts are not consulted,
+/// so a counted but invalid signature does not pass, and inputs completed
+/// along different spending paths do. `psbt` is not mutated.
+pub(crate) fn signatures_finalize(wallet: &Wallet, psbt: &Psbt) -> bool {
+    if wallet.chain.is_blake2b() {
+        let secp = secp256k1::Secp256k1::verification_only();
+        return ReplayReview::for_wallet(&wallet.main_descriptor, psbt, &secp)
+            .signatures_complete();
+    }
+    bitcoin_witness_finalizes(wallet, psbt)
+}
+
+/// The Bitcoin-family finalization check behind [`signatures_finalize`].
+fn bitcoin_witness_finalizes(wallet: &Wallet, psbt: &Psbt) -> bool {
+    use coincube_core::miniscript::psbt::PsbtExt;
+    let secp = secp256k1::Secp256k1::verification_only();
+    if let Some(imported) = wallet.main_descriptor.as_imported() {
+        // The daemon's own check for an imported wallet: every signature
+        // verified against the unsigned construction, then finalized.
+        let mut original = psbt.clone();
+        for input in &mut original.inputs {
+            input.partial_sigs.clear();
+            input.final_script_sig = None;
+            input.final_script_witness = None;
+        }
+        coincube_core::imported_spend::finalize_imported_spend(imported, &original, psbt, &secp)
+            .is_ok()
+    } else {
+        let mut candidate = psbt.clone();
+        candidate.finalize_mut(&secp).is_ok() && candidate.extract(&secp).is_ok()
+    }
+}
+
 fn merge_signatures(psbt: &mut Psbt, signed_psbt: &Psbt) {
     // Signatures are only meaningful for the transaction they were made for.
     // Copying them by input index onto a different unsigned transaction would
@@ -5719,6 +5734,54 @@ mod tests {
             assert!(state.tx.path_ready().is_some());
         }
     }
+    /// Finalization, not signature counts, decides whether a spend is
+    /// signed: a counted but invalid signature does not finalize, and inputs
+    /// signed along different spending paths do, though no one path is
+    /// complete on every input.
+    #[test]
+    fn signatures_finalize_follows_the_finalizer_not_the_counts() {
+        use crate::app::state::vault::test_support::unified::{
+            fixture, legacy, two_input_fixture, unified,
+        };
+        use coincube_core::miniscript::bitcoin::{Amount, Sequence};
+        let f = fixture();
+        let bitcoin = Wallet::new(f.descriptor.clone()).with_chain(ChainId::Bitcoin);
+        let signed = legacy(&legacy(&f.psbt, &f.signers[0]), &f.signers[1]);
+        assert!(signatures_finalize(&bitcoin, &signed));
+        assert!(!signatures_finalize(
+            &bitcoin,
+            &legacy(&f.psbt, &f.signers[0])
+        ));
+        let mut tampered = signed;
+        tampered.unsigned_tx.output[0].value = Amount::from_sat(40_001);
+        let counted =
+            replay::spend_info_for_chain(ChainId::Bitcoin, &f.descriptor, &tampered).unwrap();
+        assert!(counted.primary_path().sigs_count >= counted.primary_path().threshold);
+        assert!(!signatures_finalize(&bitcoin, &tampered));
+
+        let blake2b = Wallet::new(f.descriptor.clone()).with_chain(ChainId::BitcoinBlake2b);
+        let one = unified(&f.psbt, &f.signers[0]);
+        assert!(!signatures_finalize(&blake2b, &one));
+        assert!(signatures_finalize(&blake2b, &unified(&one, &f.signers[1])));
+
+        // Input 0 completes the 2-of-3 primary path; input 1, its recovery
+        // path alone (signer 2's recovery key, after 46 blocks).
+        let t = two_input_fixture();
+        let mut psbt = t.psbt.clone();
+        psbt.unsigned_tx.input[1].sequence = Sequence::from_height(46);
+        let mut mixed = legacy(&legacy(&psbt, &t.signers[0]), &t.signers[1]);
+        mixed.inputs[1] = legacy(&psbt, &t.signers[2]).inputs[1].clone();
+        let counted =
+            replay::spend_info_for_chain(ChainId::Bitcoin, &t.descriptor, &mixed).unwrap();
+        assert!(counted.primary_path().sigs_count < counted.primary_path().threshold);
+        assert!(counted
+            .recovery_paths()
+            .values()
+            .all(|path| path.sigs_count < path.threshold));
+        let wallet = Wallet::new(t.descriptor.clone()).with_chain(ChainId::Bitcoin);
+        assert!(signatures_finalize(&wallet, &mixed));
+    }
+
     #[test]
     fn psbt_device_selection_uses_fingerprint_after_list_reorders() {
         let mut modal = picker_with_phone(None);
