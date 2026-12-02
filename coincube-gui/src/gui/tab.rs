@@ -1322,6 +1322,7 @@ fn duress_disarm_notice(root: &std::path::Path) -> Option<String> {
 
 /// The duress-off warning is on screen: stop repeating it.
 fn acknowledge_duress_disarm_notice(root: &std::path::Path) {
+    let _file = crate::services::duress::lock_state_file();
     if let Ok(mut st) = crate::services::duress::DuressLocalState::load(root) {
         if st.migration_disarm_notice {
             st.migration_disarm_notice = false;
@@ -1366,6 +1367,10 @@ async fn migrate_seed_files_on_unlock_now(
     cube: app::settings::CubeSettings,
     pin: zeroize::Zeroizing<String>,
 ) -> UnlockMigrationResult {
+    // An enrollment arming this Cube's slot while it is rewritten here would
+    // leave either a live marker with the enrolment disarmed below, or the
+    // enrolment recorded over a decoy.
+    let _operation = crate::services::duress::lock_operation().await;
     let cube_id = cube.id.clone();
     let blocking_root = root.clone();
     let joined = tokio::task::spawn_blocking(move || {
@@ -1409,6 +1414,7 @@ async fn migrate_seed_files_on_unlock_now(
             "migration: duress enrolment on cube {cube_id} was cleared — its marker could not \
              be carried across the upgrade. Re-enroll to arm it again."
         );
+        let _file = crate::services::duress::lock_state_file();
         if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&root) {
             // Only here, inside the enrolled check: the slot is rewritten
             // whenever its wire version is stale, so `duress_was_cleared` is
@@ -3420,6 +3426,7 @@ impl Tab {
         // file) rather than clobbering valid state with a default.
         // The UI still locks below; the cryptic screen's own
         // server poll re-syncs durability.
+        let file = crate::services::duress::lock_state_file();
         match crate::services::duress::DuressLocalState::load(root) {
             Ok(mut st) if !st.active => {
                 st.active = true;
@@ -3449,6 +3456,7 @@ impl Tab {
                 error!("duress: reading duress state failed; not overwriting: {e}")
             }
         }
+        drop(file);
         let screen = crate::app::view::duress::active_screen::DuressActiveScreen::with_context(
             datadir,
             Some(network),
@@ -3906,6 +3914,7 @@ impl Tab {
         // Skip the write on a real read error rather than
         // clobbering valid state with a default; the next
         // poll re-clears once the file is readable again.
+        let _file = crate::services::duress::lock_state_file();
         match crate::services::duress::DuressLocalState::load(root) {
             Ok(mut st) => {
                 st.clear_lock();

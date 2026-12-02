@@ -501,6 +501,8 @@ impl App {
                 // the persist on a real read error — the UI still locks
                 // below, and the DuressLockRemote backstop / session-check
                 // re-sync handle durability.
+                let _operation = crate::services::duress::lock_operation().await;
+                let _file = crate::services::duress::lock_state_file();
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
                     Err(e) => {
@@ -591,6 +593,8 @@ impl App {
                 // failure can't clobber valid state with a default. The
                 // cryptic screen's own server poll re-syncs the cleared
                 // state on the next check.
+                let _operation = crate::services::duress::lock_operation().await;
+                let _file = crate::services::duress::lock_state_file();
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
                     Err(e) => {

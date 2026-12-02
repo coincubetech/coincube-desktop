@@ -361,6 +361,35 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static STATE_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held across a whole multi-step duress operation: enrolling, disarming,
+/// reconciling, registering this device's code, and the remote lock and
+/// clear. No other operation then sees or overwrites one's intermediate
+/// state; in particular a reconcile finds an enrollment either before it set
+/// [`DuressLocalState::arming`] or after it recorded `enrolled`, never in
+/// between, where the device looks like a crash's orphan.
+///
+/// Taken before [`lock_state_file`], never while holding it. An operation
+/// that calls another uses that one's unlocked form; none waits on the UI or
+/// the network while holding this.
+pub(crate) async fn lock_operation() -> tokio::sync::MutexGuard<'static, ()> {
+    OPERATION.lock().await
+}
+
+/// Held for one load, change and save of [`DURESS_STATE_FILE`] by any writer
+/// in this process, and never across an `.await`. The writers that cannot
+/// wait out an operation take only this: the UI thread, and a duress-PIN
+/// activation, which must never wait before it wipes. Their write is still
+/// never lost to another's, because every operation re-reads the file in
+/// each of its own steps under this lock.
+pub(crate) fn lock_state_file() -> std::sync::MutexGuard<'static, ()> {
+    STATE_FILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

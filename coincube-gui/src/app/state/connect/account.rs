@@ -6732,8 +6732,10 @@ impl ConnectAccountPanel {
             // cryptic-screen poll resets.
             return iced::Task::perform(
                 async move {
+                    let _operation = crate::services::duress::lock_operation().await;
                     if let Ok(dir) = crate::dir::CoincubeDirectory::active() {
                         let root = dir.path();
+                        let _file = crate::services::duress::lock_state_file();
                         match crate::services::duress::DuressLocalState::load(root) {
                             Ok(mut st) if st.active => {
                                 st.clear_lock();
@@ -9143,10 +9145,13 @@ fn register_device_duress_task(client: CoincubeClient, account_id: String) -> ic
                 return;
             };
             let root = datadir.path();
+            // Held until the code is saved, so no enrollment or disarm runs
+            // between reading the held code and recording the one sent.
+            let operation = crate::services::duress::lock_operation().await;
             // Skip on a real read error (vs a missing file): registering off a
             // default would overwrite valid state (enrolled / account_id /
             // existing code) on the save below. Retry happens on the next check.
-            let mut st = match DuressLocalState::load(root) {
+            let st = match DuressLocalState::load(root) {
                 Ok(st) => st,
                 Err(e) => {
                     log::warn!(
@@ -9208,6 +9213,19 @@ fn register_device_duress_task(client: CoincubeClient, account_id: String) -> ic
             // server's `!this_device_registered`). If the local save fails the
             // server is left untouched; if the server register fails, local
             // keeps the code and the next sign-in re-registers it.
+            let file = crate::services::duress::lock_state_file();
+            // Re-read: a UI-thread writer may have changed the lock fields
+            // while the code was hashed.
+            let mut st = match DuressLocalState::load(root) {
+                Ok(current) => current,
+                Err(e) => {
+                    log::warn!(
+                        "[CONNECT] device duress register: reading state failed; \
+                         not overwriting: {e}"
+                    );
+                    return;
+                }
+            };
             st.enrolled = true;
             st.account_id = Some(account_id);
             st.duress_code = Some(enc);
@@ -9215,6 +9233,8 @@ fn register_device_duress_task(client: CoincubeClient, account_id: String) -> ic
                 log::warn!("[CONNECT] device duress register: local save failed: {e}");
                 return;
             }
+            drop(file);
+            drop(operation);
             if let Err(e) = client
                 .register_device_duress_code(&fingerprint, &code_hash)
                 .await
