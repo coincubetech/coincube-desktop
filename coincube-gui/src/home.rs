@@ -783,7 +783,7 @@ impl Home {
                 system_reduces_motion,
                 // Recomputed whenever the Create Cube form opens — see
                 // `Home::default_passkey_mode`. A freshly constructed `Home`
-                // has no Connect session, so this is PIN.
+                // starts on PIN until creation capabilities are checked.
                 passkey_mode: false,
                 pending_passkey_cube: None,
                 creation_kit_password: zeroize::Zeroizing::new(String::new()),
@@ -1742,7 +1742,9 @@ impl Home {
             Message::View(ViewMessage::TogglePasskeyMode(enabled)) => {
                 // Import sets a PIN only: a passkey can't hold an imported
                 // secret.
-                self.passkey_mode = enabled && self.pending_bitcoin_import.is_none();
+                self.passkey_mode = enabled
+                    && feature_flags::passkey_creation_available()
+                    && self.pending_bitcoin_import.is_none();
                 self.error = None;
                 Task::none()
             }
@@ -3470,8 +3472,9 @@ impl Home {
         // Defensive guard: even if `self.passkey_mode` somehow became
         // true while the feature is disabled (stale state, manual
         // toggle before a hot-reload, etc.), always fall through to
-        // the PIN flow when the compile-time flag is off.
-        let passkey_mode = self.passkey_mode && feature_flags::PASSKEY_CREATION_AVAILABLE;
+        // the PIN flow when the build or runtime capability is unavailable.
+        let passkey_mode = self.passkey_mode && feature_flags::passkey_creation_available();
+        self.passkey_mode = passkey_mode;
 
         if !passkey_mode && !self.validate_creation_pin() {
             return Task::none();
@@ -5113,7 +5116,7 @@ impl Home {
     /// evidence — exactly like a PIN Cube. With the exits equal, there is
     /// nothing left for the default to protect against.
     fn default_passkey_mode(&self) -> bool {
-        feature_flags::PASSKEY_CREATION_AVAILABLE
+        feature_flags::passkey_creation_available()
     }
 
     /// Whether the creation flow can offer a Recovery Kit.
@@ -7637,18 +7640,20 @@ fn create_cube_form<'a>(
         submit_in_form,
     } = options;
 
+    let passkey_available = feature_flags::passkey_creation_available() && !importing_bitcoin;
+    let passkey_mode = passkey_mode && passkey_available;
     let mut column = create_cube_form_intro(importing_bitcoin, spark_available);
 
     // Unlock-method toggle — hidden entirely when the passkey feature is off,
-    // and on every platform but macOS regardless. The Windows Hello and
+    // or the native PRF API is unavailable on this Mac. The Windows Hello and
     // security-key labels this used to carry offered a choice whose unlock path
     // does not exist yet; taking it would have produced a Cube the build could
-    // not open. See `PASSKEY_CREATION_AVAILABLE`.
+    // not open. See `passkey_creation_available`.
     //
     // Styled as a two-label A/B row to match the General Settings toggles
     // (BTC/Sats, Fiat/Bitcoin): left label = toggler off. Passkey sits on the
     // left because it is the default.
-    if feature_flags::PASSKEY_CREATION_AVAILABLE && !importing_bitcoin {
+    if passkey_available {
         column = column.push(
             // Drawn on the page and inside the panel-filled journey sheet: keeps its outline (R4).
             card::outlined(
@@ -16228,7 +16233,7 @@ mod tests {
         for mut home in [home_with_datadir(&dir), signed_in_home_with_datadir(&dir)] {
             assert_eq!(
                 home.default_passkey_mode(),
-                feature_flags::PASSKEY_CREATION_AVAILABLE,
+                feature_flags::passkey_creation_available(),
                 "the default must not depend on the Connect session — the \
                  written-phrase exit needs no account"
             );
@@ -16240,6 +16245,48 @@ mod tests {
             assert_eq!(home.passkey_mode, expected);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creation_defaults_and_toggle_follow_runtime_passkey_capability() {
+        for available in [false, true] {
+            let _capability = feature_flags::test_override::passkey_creation(available);
+            let dir = tmp_datadir("passkey-capability");
+            for mut home in [home_with_datadir(&dir), signed_in_home_with_datadir(&dir)] {
+                drop(home.update(Message::View(ViewMessage::ShowCreateCube(true))));
+                assert_eq!(home.passkey_mode, available);
+                drop(home.update(Message::View(ViewMessage::TogglePasskeyMode(true))));
+                assert_eq!(home.passkey_mode, available);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn unsupported_passkey_creation_renders_and_validates_pin_despite_stale_mode() {
+        use crate::app::view::shared::landing::capture;
+        let _capability = feature_flags::test_override::passkey_creation(false);
+        let dir = tmp_datadir("passkey-unavailable");
+        let mut home = home_with_datadir(&dir);
+        drop(home.update(Message::View(ViewMessage::ShowCreateCube(true))));
+        home.passkey_mode = true;
+        home.create_cube_name.value = "Candidate".to_string();
+        let form = capture::inspect_full_window(
+            "passkey-unavailable",
+            home.creation_form(true).map(Message::View),
+            (1440, 900),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(form.contains("Enter PIN:"));
+        assert!(form.contains("Confirm PIN:"));
+        assert!(!form.contains("Unlock method:"));
+        drop(home.update(Message::View(ViewMessage::CreateCube)));
+        assert_eq!(home.error.as_deref(), Some("Please enter all 4 PIN digits"));
+        assert!(!home.passkey_mode);
+        assert!(!home.creating_cube);
+        assert!(cubes_on_disk(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

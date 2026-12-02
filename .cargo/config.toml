@@ -1,0 +1,4 @@
+[env]
+# One shipping floor for the GUI, MCP adapter and standalone Spark bridge,
+# including native dependencies. Do not inherit a developer's older target.
+MACOSX_DEPLOYMENT_TARGET = { value = "15.0", force = true }

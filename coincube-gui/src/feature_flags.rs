@@ -16,7 +16,7 @@
 ///
 /// - The Passkey/PIN toggle is hidden from the Create Cube form.
 /// - `Home::passkey_mode` is `false` on init and after dismiss (it tracks
-///   [`PASSKEY_CREATION_AVAILABLE`], so the PIN path is the only one).
+///   [`passkey_creation_available`], so the PIN path is the only one).
 /// - The `CreateCube` handler's passkey branch becomes dead code.
 /// - `gui::tab` refuses to open an existing passkey Cube, naming the flag.
 /// - All passkey service code still compiles but is unreachable.
@@ -84,7 +84,22 @@ pub const PASSKEY_ENABLED: bool = is_truthy(option_env!("COINCUBE_ENABLE_PASSKEY
 /// [`PASSKEY_ENABLED`] deliberately stays platform-agnostic: it also gates
 /// *opening* a Cube, and a passkey Cube whose datadir is carried to Linux
 /// should be told this OS can't open it, not that the feature is off.
-pub const PASSKEY_CREATION_AVAILABLE: bool = PASSKEY_ENABLED && cfg!(target_os = "macos");
+/// Creation also requires the native PRF API at runtime. Keep this separate
+/// from the build flag used to explain why an existing Cube cannot be opened.
+pub fn passkey_creation_available() -> bool {
+    #[cfg(test)]
+    if let Some(value) = test_override::PASSKEY_CREATION.with(std::cell::Cell::get) {
+        return value;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PASSKEY_ENABLED && crate::services::passkey::macos::prf_supported()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
 
 // A build with the passkey path on must know its Relying Party ID. If it does
 // not, `services::passkey::RP_ID` falls back to the dev value `localhost`,
@@ -153,6 +168,24 @@ pub mod test_override {
 
     thread_local! {
         pub(super) static AI_ACCESS: Cell<Option<bool>> = const { Cell::new(None) };
+        pub(super) static PASSKEY_CREATION: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Simulate native creation capability without starting a passkey ceremony.
+    #[must_use = "the override ends when the guard is dropped"]
+    pub fn passkey_creation(value: bool) -> PasskeyCreationGuard {
+        let previous = PASSKEY_CREATION.with(|cell| cell.replace(Some(value)));
+        PasskeyCreationGuard { previous }
+    }
+
+    pub struct PasskeyCreationGuard {
+        previous: Option<bool>,
+    }
+
+    impl Drop for PasskeyCreationGuard {
+        fn drop(&mut self) {
+            PASSKEY_CREATION.with(|cell| cell.set(self.previous));
+        }
     }
 
     /// Force [`super::ai_access_build_override`] on this thread until the

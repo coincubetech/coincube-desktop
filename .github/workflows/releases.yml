@@ -285,6 +285,10 @@ jobs:
           codesign -f -s - --entitlements contrib/release/macos/coincube.entitlements entitlements-parse-check
           rm -f entitlements-parse-check
 
+      - name: Verify macOS deployment targets
+        if: matrix.platform == 'macos'
+        run: contrib/release/macos/check-deployment-target.sh COINCUBE.app
+
       - name: Sign macOS app
         if: matrix.platform == 'macos'
         # --entitlements-xml-path: the local LAN signer (phone_signer

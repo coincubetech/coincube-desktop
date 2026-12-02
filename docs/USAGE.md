@@ -46,6 +46,10 @@ See [this issue](https://github.com/wizardsardine/coincube/issues/414) for detai
 
 #### Apple, Windows, codesigned and notarized binaries
 
+COINCUBE Desktop requires macOS 15 (Sequoia) or newer on Apple Silicon or Intel
+Macs. Passkey creation is offered only when the native PRF API is available;
+otherwise, create the Cube with a PIN.
+
 The macOS application is distributed as a codesigned and notarized disk image
 (`coincube-desktop-<version>-<target>.dmg`, one for Apple Silicon and one for Intel). Open the DMG and drag
 `COINCUBE.app` into your Applications folder; because it is notarized, no Gatekeeper override is
