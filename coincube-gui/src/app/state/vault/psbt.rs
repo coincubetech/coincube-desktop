@@ -2250,6 +2250,10 @@ pub struct SignModal {
     signer_notice: Option<String>,
     /// The merged PSBT a partial-signature notice was raised on.
     partial_notice_psbt: Option<Psbt>,
+    /// Saves of merged local signatures whose `Updated` has not returned.
+    /// A Mobile signer's `Updated` also ends one, so only a picker without
+    /// Mobile signing relies on it ([`Self::saving`]).
+    saves_in_flight: usize,
     signing: HashSet<Fingerprint>,
     signed: HashSet<Fingerprint>,
     is_saved: bool,
@@ -2322,6 +2326,7 @@ impl SignModal {
             error: None,
             signer_notice: None,
             partial_notice_psbt: None,
+            saves_in_flight: 0,
             signed,
             is_saved,
             display_modal: true,
@@ -2541,6 +2546,12 @@ impl SignModal {
     #[cfg(test)]
     pub fn signer_notice(&self) -> Option<&str> {
         self.signer_notice.as_deref()
+    }
+
+    /// A merged local signature is being saved. Meaningful only for a picker
+    /// that signs locally only (`keychain_enabled` false).
+    pub fn saving(&self) -> bool {
+        self.saves_in_flight > 0
     }
 
     /// What the picker shows under its signers: a notice, else the error.
@@ -3416,6 +3427,7 @@ impl SignModal {
         // surface a partially-signed psbt and drop signatures
         // collected earlier in the same session.
         let merged = tx.psbt.clone();
+        self.saves_in_flight += 1;
         if self.is_saved {
             Task::perform(
                 async move { daemon.update_spend_tx(&merged).await.map_err(|e| e.into()) },
@@ -3470,6 +3482,7 @@ impl SignModal {
         result: Result<(), Error>,
         tx: &mut SpendTx,
     ) -> Task<Message> {
+        self.saves_in_flight = self.saves_in_flight.saturating_sub(1);
         let result = result.and_then(|()| {
             // Keep the typed descriptor error so reporting can name the
             // failing part of the descriptor.

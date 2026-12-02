@@ -537,6 +537,9 @@ pub struct GlobalHome {
     is_sending: bool,
     transfer_spend_tx: Option<SpendTx>,
     transfer_signed: bool,
+    /// Signatures for the open signer that arrived while a save was out,
+    /// with the request they belong to. Each goes in once that save returns.
+    transfer_held_signatures: Vec<((u64, u64, TransferDirection), Message)>,
     spend_tx_fees: Option<Amount>,
     /// Vault-sourced transfers let the user pick their own sats/vbyte feerate
     /// on the confirm screen (§Design section 9). Kept as a `form::Value` so
@@ -725,6 +728,7 @@ impl GlobalHome {
             is_sending: false,
             transfer_spend_tx: None,
             transfer_signed: false,
+            transfer_held_signatures: Vec::new(),
             spend_tx_fees: None,
             transfer_feerate: default_transfer_feerate(),
             transfer_feerate_loading: None,
@@ -805,6 +809,7 @@ impl GlobalHome {
             is_sending: false,
             transfer_spend_tx: None,
             transfer_signed: false,
+            transfer_held_signatures: Vec::new(),
             spend_tx_fees: None,
             transfer_feerate: default_transfer_feerate(),
             transfer_feerate_loading: None,
@@ -1959,6 +1964,16 @@ impl GlobalHome {
         {
             return Task::none();
         }
+        // A signature merged since the completing save is being saved, or
+        // waits to be: that save's reply decides instead.
+        if matches!(&self.modal, Modal::Sign(sign_modal) if sign_modal.saving())
+            || self
+                .transfer_held_signatures
+                .iter()
+                .any(|(held, _)| *held == (request_id, generation, direction))
+        {
+            return Task::none();
+        }
         self.transfer_signed = true;
         self.modal = Modal::None;
         self.is_sending = false;
@@ -2088,6 +2103,13 @@ impl GlobalHome {
             Message::Updated(result) => {
                 self.on_transfer_signing_updated(daemon, cache, request, result)
             }
+            // One save at a time: a signature merged while a save is out
+            // would be judged with that save's reply, which did not store it.
+            message @ Message::Signed(_, Ok(_)) if matches!(&self.modal, Modal::Sign(sign_modal) if sign_modal.saving()) =>
+            {
+                self.transfer_held_signatures.push((request, message));
+                Task::none()
+            }
             message => self.update_transfer_signer(daemon, message),
         }
     }
@@ -2108,6 +2130,21 @@ impl GlobalHome {
                     sign_modal.update(daemon, Message::Updated(result), spend_tx),
                     request,
                 );
+                // A signature held while this save was out goes in now; the
+                // save it starts, which stores every signature merged so
+                // far, decides whether the transfer is signed.
+                self.transfer_held_signatures
+                    .retain(|(held, _)| *held == request);
+                if !self.transfer_held_signatures.is_empty() {
+                    let (_, held) = self.transfer_held_signatures.remove(0);
+                    return Task::batch(vec![
+                        task,
+                        Task::done(Message::TransferSignerResult {
+                            request,
+                            result: Box::new(held),
+                        }),
+                    ]);
+                }
                 // Signature counts include signatures that do not verify:
                 // only a PSBT the finalizer accepts is signed.
                 let finalizes = wallet.as_ref().is_some_and(|wallet| {
@@ -5320,6 +5357,8 @@ mod tests {
             /// The PSBT every spend request answers with; an empty one if unset.
             spend: Mutex<Option<Psbt>>,
             saved: Mutex<Vec<Psbt>>,
+            /// How many of the next saves to refuse, storing nothing.
+            failing_saves: Mutex<usize>,
             broadcast: Mutex<Vec<Txid>>,
         }
 
@@ -5449,6 +5488,11 @@ mod tests {
             }
 
             async fn update_spend_tx(&self, psbt: &Psbt) -> Result<(), DaemonError> {
+                let mut failing = self.failing_saves.lock().unwrap();
+                if *failing > 0 {
+                    *failing -= 1;
+                    return Err(DaemonError::Unexpected("synthetic save failure".into()));
+                }
                 self.saved.lock().unwrap().push(psbt.clone());
                 Ok(())
             }
@@ -8469,6 +8513,81 @@ mod tests {
             settle(&mut home, &daemon, &cache, signed());
             assert_eq!(shown(&home).as_deref(), Some(SIGNED_ONLY_SOME_INPUTS));
             assert!(!home.transfer_signed);
+        }
+
+        /// Two signatures, the second arriving while the first one's save is
+        /// out. The second is held until that save returns, so the first
+        /// save's success, judged on a PSBT that would already hold the
+        /// second signature, never signs the transfer. The second's own save
+        /// decides: a failure leaves the transfer unsigned and Confirm
+        /// refuses; a success signs it.
+        #[test]
+        fn a_signature_saved_while_another_save_is_out_waits_for_its_own_save() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            for second_save_fails in [true, false] {
+                let (mut home, daemon) = signing_home(&f, f.psbt.clone());
+                let cache = transfer_cache();
+                settle(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::SignVaultTransferTx),
+                );
+                let request = home.transfer_psbt_ready_for.expect("request");
+                let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+                let signed = |signer: usize| Message::TransferSignerResult {
+                    request,
+                    result: Box::new(Message::Signed(
+                        f.signers[signer].fingerprint(&secp),
+                        Ok(legacy(&unsigned, &f.signers[signer])),
+                    )),
+                };
+
+                // The first save runs; its reply is held back.
+                let mut first_reply = step(&mut home, &daemon, &cache, signed(0));
+                assert_eq!(first_reply.len(), 1, "{:?}", first_reply);
+                let first = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+                // The second signature arrives meanwhile: held, not merged.
+                let held = step(&mut home, &daemon, &cache, signed(1));
+                assert!(held.is_empty(), "{:?}", held);
+                assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, first);
+
+                // The first save returns: not signed; the held signature goes in.
+                let mut replay = step(&mut home, &daemon, &cache, first_reply.remove(0));
+                assert!(!home.transfer_signed);
+                assert!(
+                    !replay
+                        .iter()
+                        .any(|message| format!("{:?}", message).contains("TransferSigningComplete")),
+                    "{:?}",
+                    replay
+                );
+                assert_eq!(replay.len(), 1, "{:?}", replay);
+                *daemon.failing_saves.lock().unwrap() = usize::from(second_save_fails);
+                let mut second_reply = step(&mut home, &daemon, &cache, replay.remove(0));
+                assert!(!home.transfer_signed, "the second save is still out");
+                let log = settle(&mut home, &daemon, &cache, second_reply.remove(0));
+
+                let stored = daemon.saved.lock().unwrap().last().cloned().unwrap();
+                if second_save_fails {
+                    assert_eq!(stored, first, "the daemon holds the first signature only");
+                    assert!(!home.transfer_signed, "{:?}", log);
+                    assert!(home.signer_is_open());
+                    let log = settle(
+                        &mut home,
+                        &daemon,
+                        &cache,
+                        home_message(HomeMessage::ConfirmTransfer),
+                    );
+                    assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+                } else {
+                    assert_eq!(stored, home.transfer_spend_tx.as_ref().unwrap().psbt);
+                    assert!(home.transfer_signed, "{:?}", log);
+                    assert!(!home.signer_is_open());
+                }
+            }
         }
     }
 }
