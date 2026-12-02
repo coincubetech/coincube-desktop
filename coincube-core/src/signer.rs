@@ -965,10 +965,18 @@ impl MasterSigner {
         let mut sighash_cache = sighash::SighashCache::new(&psbt.unsigned_tx);
 
         let mut prevouts = Vec::with_capacity(psbt.inputs.len());
-        for (psbt_in, txin) in psbt.inputs.iter().zip(psbt.unsigned_tx.input.iter()) {
+        for (i, (psbt_in, txin)) in psbt
+            .inputs
+            .iter()
+            .zip(psbt.unsigned_tx.input.iter())
+            .enumerate()
+        {
             if psbt_in.witness_utxo.is_none() {
                 return Err(SignerError::IncompletePsbt);
             }
+            let is_taproot = psbt_in.witness_script.is_none();
+            crate::spend::validate_bitcoin_vault_input_sighash(is_taproot, i, psbt_in)
+                .map_err(|_| SignerError::InsanePsbt)?;
             let authenticated = crate::spend::authenticate_previous_output(
                 &txin.previous_output,
                 psbt_in.non_witness_utxo.as_ref(),
@@ -1818,6 +1826,16 @@ mod tests {
         forged_utxo.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(999_999);
         assert!(matches!(
             prim_signer_a.sign_psbt(forged_utxo, &secp),
+            Err(SignerError::InsanePsbt)
+        ));
+
+        // Non-SIGHASH_ALL sighash_type on P2WSH must be refused with InsanePsbt.
+        let mut bad_sighash = dummy_psbt.clone();
+        bad_sighash.inputs[0].sighash_type = Some(bitcoin::psbt::PsbtSighashType::from(
+            sighash::EcdsaSighashType::None,
+        ));
+        assert!(matches!(
+            prim_signer_a.sign_psbt(bad_sighash, &secp),
             Err(SignerError::InsanePsbt)
         ));
     }

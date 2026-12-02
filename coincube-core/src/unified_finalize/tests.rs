@@ -26,7 +26,11 @@ fn add_legacy_to(
     inputs: &[usize],
     secp: &secp256k1::Secp256k1<secp256k1::All>,
 ) -> UnifiedPsbt {
-    let signed = signer.sign_psbt(psbt.psbt().clone(), secp).unwrap();
+    let mut legacy_psbt = psbt.psbt().clone();
+    for input in &mut legacy_psbt.inputs {
+        input.sighash_type = None;
+    }
+    let signed = signer.sign_psbt(legacy_psbt, secp).unwrap();
     let mut out = psbt.clone();
     for (index, input) in signed.inputs.into_iter().enumerate() {
         if inputs.contains(&index) {

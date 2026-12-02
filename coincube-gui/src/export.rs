@@ -720,10 +720,17 @@ pub async fn import_psbt_str(
     txid: Option<Txid>,
 ) -> Result<Psbt, Error> {
     let psbt = Psbt::from_str(psbt_str.trim()).map_err(|_| Error::ParsePsbt)?;
-    let descr = daemon.get_info().await?.descriptors.main;
+    let info = daemon.get_info().await?;
+    let descr = info.descriptors.main;
     // A Vault or an imported wallet: both read the PSBT's signatures.
     coincube_core::wallet_descriptor::SpendAnalysis::spend_info(&descr, &psbt)
         .map_err(|_| Error::InsanePsbt)?;
+    if !info.chain_id.is_some_and(|c| c.is_blake2b()) {
+        if let Some(vault) = descr.as_vault() {
+            coincube_core::spend::validate_bitcoin_vault_sighash(vault.is_taproot(), &psbt)
+                .map_err(|_| Error::InsanePsbt)?;
+        }
+    }
 
     if let Some(txid) = &txid {
         if psbt.unsigned_tx.compute_txid() != *txid {
@@ -1715,6 +1722,7 @@ mod tests {
     async fn import_psbt_with_update_result(
         psbt: &Psbt,
         descriptor: &CoincubeDescriptor,
+        chain_id: &str,
         update: Result<serde_json::Value, DaemonError>,
     ) -> (Result<(), Error>, Vec<Progress>) {
         let (root, path) = unique_temp_dir("spend.psbt");
@@ -1728,6 +1736,7 @@ mod tests {
                         Ok(json!({
                             "version": "",
                             "network": "bitcoin",
+                            "chain_id": chain_id,
                             "block_height": 0,
                             "sync": 1.0,
                             "descriptors": { "main": descriptor },
@@ -1765,6 +1774,7 @@ mod tests {
         let (refused, progress) = import_psbt_with_update_result(
             &unsafe_psbt,
             &fixture.descriptor,
+            "bitcoin-blake2b",
             Err(DaemonError::UnsafeLegacyAlternative(
                 "typed test refusal".to_string(),
             )),
@@ -1784,22 +1794,43 @@ mod tests {
             "a refused import must not announce an imported PSBT"
         );
 
-        let (accepted_mixed, mixed_progress) =
-            import_psbt_with_update_result(&mixed, &fixture.descriptor, Ok(json!({}))).await;
+        let (accepted_mixed, mixed_progress) = import_psbt_with_update_result(
+            &mixed,
+            &fixture.descriptor,
+            "bitcoin-blake2b",
+            Ok(json!({})),
+        )
+        .await;
         assert!(accepted_mixed.is_ok());
         assert!(mixed_progress
             .iter()
             .any(|item| matches!(item, Progress::Psbt(imported) if imported == &mixed)));
 
-        // Import remains chain-neutral: a Bitcoin daemon may accept the same
-        // opaque PSBT bytes, and the desktop neither strips signatures nor
-        // applies the Bitcoin Blake2b retention policy locally.
-        let (bitcoin_accepted, bitcoin_progress) =
-            import_psbt_with_update_result(&unsafe_psbt, &fixture.descriptor, Ok(json!({}))).await;
+        // A Bitcoin daemon rejects non-SIGHASH_ALL (including unified 0x21),
+        // while still accepting ordinary SIGHASH_ALL legacy signatures without
+        // applying the Bitcoin Blake2b retention policy locally.
+        let (rejected_unified_sighash, _) = import_psbt_with_update_result(
+            &unsafe_psbt,
+            &fixture.descriptor,
+            "bitcoin",
+            Ok(json!({})),
+        )
+        .await;
+        assert!(matches!(rejected_unified_sighash, Err(Error::InsanePsbt)));
+
+        let mut bitcoin_psbt = unsafe_psbt.clone();
+        bitcoin_psbt.inputs[0].sighash_type = None;
+        let (bitcoin_accepted, bitcoin_progress) = import_psbt_with_update_result(
+            &bitcoin_psbt,
+            &fixture.descriptor,
+            "bitcoin",
+            Ok(json!({})),
+        )
+        .await;
         assert!(bitcoin_accepted.is_ok());
         assert!(bitcoin_progress
             .iter()
-            .any(|item| matches!(item, Progress::Psbt(imported) if imported == &unsafe_psbt)));
+            .any(|item| matches!(item, Progress::Psbt(imported) if imported == &bitcoin_psbt)));
     }
 
     fn daemon_for_psbt_import(
@@ -1895,6 +1926,24 @@ mod tests {
             matches!(mismatch, Err(Error::TxidNotMatch)),
             "a pinned import refuses a different transaction before storing it, got {:?}",
             mismatch
+        );
+
+        let mut bad_sighash = psbt.clone();
+        bad_sighash.inputs[0].sighash_type = Some(
+            coincube_core::miniscript::bitcoin::psbt::PsbtSighashType::from(
+                coincube_core::miniscript::bitcoin::sighash::EcdsaSighashType::AllPlusAnyoneCanPay,
+            ),
+        );
+        let rejected = import_psbt_str(
+            daemon_for_psbt_import(&fixture.descriptor, None),
+            &bad_sighash.to_string(),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(rejected, Err(Error::InsanePsbt)),
+            "non-SIGHASH_ALL Bitcoin Vault PSBT must be rejected at import, got {:?}",
+            rejected
         );
     }
 
