@@ -11165,7 +11165,9 @@ mod launcher_sibling_sign_in_tests {
         let (mut home, startup) =
             Home::new_for_chain(CoincubeDirectory::new(root.into()), Some(ChainId::Bitcoin));
         drop(startup);
-        home.connect_account.client.set_token("first-bearer");
+        let mut client = crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:1");
+        client.set_token("first-bearer");
+        home.connect_account.client = client;
         home.connect_account.step = ConnectFlowStep::Dashboard;
         home.connect_account.user = Some(crate::services::coincube::User {
             id: user_id,
@@ -11195,7 +11197,7 @@ mod launcher_sibling_sign_in_tests {
         ));
     }
 
-    fn drain(task: Task<home::Message>) -> Vec<home::Message> {
+    fn drain<T: Send + 'static>(task: Task<T>) -> Vec<T> {
         use iced_runtime::futures::futures::StreamExt;
         let Some(stream) = iced_runtime::task::into_stream(task) else {
             return Vec::new();
@@ -11341,6 +11343,60 @@ mod launcher_sibling_sign_in_tests {
             DuressLocalState::load(&root).unwrap(),
             DuressLocalState::default()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The sibling's sign-in finds the account in active duress: Home moves to
+    /// recovery, and an enrollment the server accepted is still armed, once.
+    #[test]
+    fn a_same_account_sign_in_into_active_duress_routes_home_to_recovery_and_arms_once() {
+        let server = httpmock::MockServer::start();
+        let reread = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/api/v1/connect/duress")
+                .header("authorization", "Bearer rotated-bearer");
+            then.status(200).json_body(serde_json::json!({
+                "success": true,
+                "data": {"active": true, "enrolled": true, "thisDeviceRegistered": true}
+            }));
+        });
+        let root = temp_root("recovery");
+        write_one_cube(&root);
+        let mut tab = enrolling_home_tab(&root, 7);
+        let mut client = crate::services::coincube::CoincubeClient::for_test(server.base_url());
+        client.set_token("first-bearer");
+        home(&mut tab).connect_account.client = client;
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        let rechecked = drain(tab.invalidate_fork_session(
+            AuthChange::SignIn {
+                user_id: 7,
+                token: zeroize::Zeroizing::new("rotated-bearer".into()),
+            },
+            false,
+        ));
+        reread.assert();
+        assert_eq!(rechecked.len(), 1);
+        for message in rechecked {
+            let Message::Launch(message) = message else {
+                panic!("the Duress re-read belongs to the launcher");
+            };
+            assert!(drain(home(&mut tab).update(message)).is_empty());
+        }
+
+        let account = &home(&mut tab).connect_account;
+        assert!(matches!(
+            account.step,
+            ConnectFlowStep::DuressRecovery { .. }
+        ));
+        assert_eq!(account.session_generation(), generation);
+        let mut payloads = enroll_result(home(&mut tab), generation);
+        assert_eq!(payloads.len(), 1);
+        assert!(enroll_result(home(&mut tab), generation).is_empty());
+        drop(drain(home(&mut tab).update(
+            home::Message::PersistDuressEnrollment(payloads.remove(0)),
+        )));
+        assert!(DuressLocalState::load(&root).unwrap().enrolled);
         let _ = std::fs::remove_dir_all(root);
     }
 }
