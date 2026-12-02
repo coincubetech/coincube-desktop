@@ -689,3 +689,101 @@ fn a_remote_lock_on_a_local_cube_records_its_own_folder() {
         })
     );
 }
+
+/// Disabling the BTCB2 feature toggle (`capability_revoked = true`) on a local
+/// BTCB2 Cube closes the tab to Home without scrubbing persisted Connect tokens
+/// in either `bitcoin/connect.json` or `bitcoin-blake2b/connect.json`.
+#[test]
+fn local_btcb2_feature_revocation_preserves_bitcoin_and_fork_tokens() {
+    use crate::gui::tab::{Message as TabMessage, State, Tab};
+    use crate::services::connect::client::{
+        auth::AccessTokenResponse,
+        cache::{update_connect_cache, CacheAccountAction, ConnectCache},
+    };
+    use iced::futures::StreamExt;
+
+    let _guard = crate::app::session::test_guard();
+    runtime().block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let btc_dir = datadir.network_directory(crate::chain::ChainId::Bitcoin);
+        let fork_dir = datadir.network_directory(crate::chain::ChainId::BitcoinBlake2b);
+        std::fs::create_dir_all(btc_dir.path()).unwrap();
+        std::fs::create_dir_all(fork_dir.path()).unwrap();
+
+        let btc_access = format!("btc-tok-{}", uuid::Uuid::new_v4());
+        let btc_refresh = format!("btc-ref-{}", uuid::Uuid::new_v4());
+        let fork_access = format!("fork-tok-{}", uuid::Uuid::new_v4());
+        let fork_refresh = format!("fork-ref-{}", uuid::Uuid::new_v4());
+
+        update_connect_cache(
+            &btc_dir,
+            &AccessTokenResponse {
+                access_token: btc_access.clone(),
+                refresh_token: btc_refresh,
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+            },
+            EMAIL,
+            CacheAccountAction::NewLogin,
+        )
+        .await
+        .unwrap();
+        update_connect_cache(
+            &fork_dir,
+            &AccessTokenResponse {
+                access_token: fork_access.clone(),
+                refresh_token: fork_refresh,
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+            },
+            EMAIL,
+            CacheAccountAction::NewLogin,
+        )
+        .await
+        .unwrap();
+
+        let mut app = vault_less(root.path());
+        assert!(!app.cache.connect_served);
+        app.connect_email = Some(EMAIL.into());
+        app.panels.connect.account.user = Some(crate::services::coincube::User {
+            id: 11,
+            email: EMAIL.into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        app.panels.connect.account.step = state::connect::account::ConnectFlowStep::Dashboard;
+        app.cache.connect_authenticated = true;
+        // Simulate feature toggle revocation (`local_feature_revoked() == true`).
+        app.local_feature_valid = false;
+        assert!(app.local_feature_revoked());
+
+        let mut tab = Tab::new(1, State::App(app));
+        let task = tab.update(TabMessage::Run(Message::Tick));
+        assert!(
+            matches!(tab.state, State::Home(_)),
+            "capability_revoked must tear down the local BTCB2 tab to Home"
+        );
+
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+
+        let btc_after = ConnectCache::from_file(&btc_dir).unwrap();
+        assert_eq!(
+            btc_after
+                .active_account()
+                .expect("bitcoin session must survive BTCB2 feature revocation")
+                .tokens
+                .access_token,
+            btc_access
+        );
+        let fork_after = ConnectCache::from_file(&fork_dir).unwrap();
+        assert_eq!(
+            fork_after
+                .active_account()
+                .expect("fork session must survive BTCB2 feature revocation")
+                .tokens
+                .access_token,
+            fork_access
+        );
+    });
+}

@@ -7506,14 +7506,11 @@ impl App {
     }
 
     fn clear_connect_session_state(&mut self) {
-        let chains = if self.cache.connect_served {
-            vec![self.cache.chain()]
-        } else {
-            crate::chain::ChainId::ALL.to_vec()
-        };
-        crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
-            &self.cache.datadir_path,
-            chains,
+        crate::services::connect::client::cache::bump_token_scrub_epoch(
+            &self
+                .cache
+                .datadir_path
+                .network_directory(self.cache.chain()),
         );
         self.connect_renewal = Renewal::default();
         self.connect_stream_config = None;
@@ -10179,10 +10176,11 @@ impl App {
 
     pub fn invalidate_fork_session(&mut self) {
         if self.cache.chain().is_blake2b() {
-            if self.pending_connect_token_scrub.is_none() {
-                let target = self.connect_cache_scrub_target();
-                self.record_connect_token_scrub(target);
-            }
+            // Bump only this chain's scrub epoch so any in-flight
+            // `save_served_session` for this torn-down Cube aborts without
+            // scrubbing persisted tokens on non-sign-out invalidations (such as
+            // feature revocation or sibling sign-in). Genuine sign-out and
+            // session-ended paths record `pending_connect_token_scrub` directly.
             crate::services::connect::client::cache::bump_token_scrub_epoch(
                 &self.datadir.network_directory(self.cache.chain()),
             );

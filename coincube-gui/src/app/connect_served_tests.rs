@@ -1297,3 +1297,77 @@ fn tab_finish_update_teardown_of_connect_served_cube_still_scrubs_fork_tokens() 
         }
     });
 }
+
+/// Non-sign-out invalidations on a Connect-served BTCB2 Cube (a sibling tab
+/// signing in, or the BTCB2 feature flag being denied) close the tab to Home
+/// without scrubbing persisted tokens from `bitcoin-blake2b/connect.json` or
+/// `bitcoin/connect.json`.
+#[test]
+fn non_sign_out_invalidation_of_connect_served_cube_preserves_persisted_tokens() {
+    use crate::gui::tab::{AuthChange, Message as TabMessage, State, Tab};
+    use crate::services::coincube::FeaturesResponse;
+    use iced::futures::StreamExt;
+
+    let _guard = crate::app::session::test_guard();
+    runtime().block_on(async {
+        // 1. Sibling tab AuthChange::SignIn closes the Connect-served tab without scrubbing.
+        let root = tempfile::tempdir().unwrap();
+        let before = seed_bitcoin(root.path(), CUBE_TOKEN);
+        let fork = served_cube_with_stream(root.path(), "returned-device").await;
+        assert_eq!(
+            fork_entry(root.path()).unwrap().tokens.access_token,
+            CUBE_TOKEN
+        );
+
+        let mut tab = Tab::new(1, State::App(fork));
+        let sibling_token = format!("sibling-tok-{}", uuid::Uuid::new_v4());
+        let task = tab.invalidate_fork_session(
+            AuthChange::SignIn {
+                user_id: 8,
+                token: zeroize::Zeroizing::new(sibling_token),
+            },
+            false,
+        );
+        assert!(matches!(tab.state, State::Home(_)));
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+        assert_eq!(
+            fork_entry(root.path()).unwrap().tokens.access_token,
+            CUBE_TOKEN,
+            "sibling SignIn must not scrub bitcoin-blake2b/connect.json"
+        );
+        assert_bitcoin_untouched(root.path(), &before);
+
+        // 2. Feature denial (`current_features_denied`) closes the Connect-served tab without scrubbing.
+        let root_feat = tempfile::tempdir().unwrap();
+        let before_feat = seed_bitcoin(root_feat.path(), CUBE_TOKEN);
+        let fork_feat = served_cube_with_stream(root_feat.path(), "returned-device").await;
+        let generation = fork_feat.panels.connect.account.session_generation();
+        let denied: FeaturesResponse = serde_json::from_value(serde_json::json!({
+            "plans": [],
+            "bitcoin_blake2b_enabled": false
+        }))
+        .unwrap();
+        let mut feat_tab = Tab::new(2, State::App(fork_feat));
+        let task = feat_tab.update(TabMessage::Run(Message::View(
+            view::Message::ConnectAccount(view::ConnectAccountMessage::FeaturesLoaded(
+                Some(denied),
+                generation,
+            )),
+        )));
+        assert!(
+            matches!(feat_tab.state, State::Home(_)),
+            "feature denial must tear down Connect-served App to Home"
+        );
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+        assert_eq!(
+            fork_entry(root_feat.path()).unwrap().tokens.access_token,
+            CUBE_TOKEN,
+            "feature denial must not scrub bitcoin-blake2b/connect.json"
+        );
+        assert_bitcoin_untouched(root_feat.path(), &before_feat);
+    });
+}
