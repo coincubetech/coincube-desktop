@@ -1804,10 +1804,16 @@ fn parse_bridge_version(stdout: &str) -> Option<String> {
 /// Locate the `coincube-spark-bridge` executable.
 ///
 /// Precedence:
-/// 1. `COINCUBE_SPARK_BRIDGE_PATH` env var (absolute path override).
-/// 2. Sibling of the current executable, for packaged builds.
-/// 3. Workspace `target/debug` / `target/release`, for `cargo run`.
+/// 1. (Debug / test builds only) `COINCUBE_SPARK_BRIDGE_PATH` env var override.
+/// 2. Sibling of the current executable, for packaged release builds.
+/// 3. (Debug / test builds only) Workspace `target/debug` / `target/release`, for `cargo run`.
+///
+/// Release builds deliberately ignore `COINCUBE_SPARK_BRIDGE_PATH` and the
+/// compile-time `CARGO_MANIFEST_DIR` path so a hostile environment variable or
+/// build-machine path cannot hijack the bridge process that receives the BIP-39
+/// mnemonic on stdin.
 fn resolve_bridge_path() -> Result<PathBuf, SparkClientError> {
+    #[cfg(any(debug_assertions, test))]
     if let Ok(override_path) = std::env::var("COINCUBE_SPARK_BRIDGE_PATH") {
         let p = PathBuf::from(override_path);
         if p.exists() {
@@ -1839,24 +1845,35 @@ fn resolve_bridge_path() -> Result<PathBuf, SparkClientError> {
 
     // Dev fallback: look relative to the workspace so `cargo run` works
     // out of the box without copying the bridge binary.
-    let workspace_root = env!("CARGO_MANIFEST_DIR");
-    for profile in ["debug", "release"] {
-        let candidate = PathBuf::from(workspace_root)
-            .join("..")
-            .join("coincube-spark-bridge")
-            .join("target")
-            .join(profile)
-            .join(exe_name);
-        if candidate.exists() {
-            return accept_bridge_binary(candidate);
+    #[cfg(any(debug_assertions, test))]
+    {
+        let workspace_root = env!("CARGO_MANIFEST_DIR");
+        for profile in ["debug", "release"] {
+            let candidate = PathBuf::from(workspace_root)
+                .join("..")
+                .join("coincube-spark-bridge")
+                .join("target")
+                .join(profile)
+                .join(exe_name);
+            if candidate.exists() {
+                return accept_bridge_binary(candidate);
+            }
         }
     }
 
-    Err(SparkClientError::BridgeUnavailable(format!(
+    #[cfg(any(debug_assertions, test))]
+    let hint = format!(
         "could not locate {} — set COINCUBE_SPARK_BRIDGE_PATH or run `cargo build \
          --manifest-path coincube-spark-bridge/Cargo.toml` first",
         exe_name
-    )))
+    );
+    #[cfg(not(any(debug_assertions, test)))]
+    let hint = format!(
+        "could not locate packaged {} beside the application binary",
+        exe_name
+    );
+
+    Err(SparkClientError::BridgeUnavailable(hint))
 }
 
 /// The bridge process is inside the trusted base: `Init` sends it the

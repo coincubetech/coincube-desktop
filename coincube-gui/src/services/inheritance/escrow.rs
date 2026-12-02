@@ -7,11 +7,13 @@
 //! [`InheritanceEnvelopeWire`] set for a chosen [`EscrowTier`]. It does no I/O —
 //! the recovery-alerts card supplies the descriptor/seed plaintext and uploads.
 
+use std::collections::HashSet;
 use std::str::FromStr;
 
+use coincube_core::descriptors::CoincubeDescriptor;
 use coincube_core::miniscript::bitcoin::bip32::{DerivationPath, Xpub};
-
 use coincube_core::miniscript::bitcoin::Network;
+use coincube_core::miniscript::DescriptorPublicKey;
 
 use super::ecies::{seal_to_xpub, ArtifactKind, ENCRYPTION_CHILD_INDEX};
 use super::error::EciesError;
@@ -77,6 +79,11 @@ pub enum EscrowError {
     /// envelope the heir's phone can never derive `d` for, so it would silently
     /// fail to open at recovery time (CC-DESK-002). Fail closed at seal instead.
     BadKeyholderDerivation { key_id: u64, path: String },
+    /// A server-returned keyholder xpub does not match any spendable key in
+    /// the local Vault descriptor. Sealing recovery material (especially the
+    /// master seed) to an xpub not authenticated by the local descriptor would
+    /// let a compromised server redirect the escrow to an attacker key.
+    UnverifiedKeyholderXpub { key_id: u64 },
     /// Neither a descriptor nor a seed was supplied — there is nothing to
     /// seal, and an empty envelope set would read as "backed up" on the card
     /// while restoring nothing. Fail closed at build time instead.
@@ -101,6 +108,11 @@ impl std::fmt::Display for EscrowError {
                 f,
                 "keyholder key #{} has an unreadable derivation path ({:?}); can't set up recovery for them",
                 key_id, path
+            ),
+            Self::UnverifiedKeyholderXpub { key_id } => write!(
+                f,
+                "keyholder key #{} does not match any key in this Vault's local descriptor; refusing to seal recovery material to an unverified key",
+                key_id
             ),
             Self::NoArtifacts => write!(
                 f,
@@ -144,11 +156,28 @@ pub(super) fn validate_account_derivation(path: &str) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
+/// Extracts every spendable extended public key committed by the local Vault
+/// descriptor. Used to authenticate server-returned keyholder xpubs before
+/// sealing recovery material (descriptor or master seed) to them.
+pub fn descriptor_xpubs(descriptor: &CoincubeDescriptor) -> HashSet<Xpub> {
+    descriptor
+        .spendable_keys()
+        .into_iter()
+        .filter_map(|k| match k {
+            DescriptorPublicKey::XPub(xkey) => Some(xkey.xkey),
+            DescriptorPublicKey::MultiXPub(xkey) => Some(xkey.xkey),
+            DescriptorPublicKey::Single(_) => None,
+        })
+        .collect()
+}
+
 /// Extracts the designated inheritance keyholders (role == Keyholder, with a
-/// registered key) and resolves each xpub. A keyholder role without a registered
-/// key (e.g. a pending invite) is skipped; a present-but-unreadable key is a
-/// hard error (we never silently drop a keyholder from the set — a dropped
-/// keyholder simply couldn't recover, and they'd never find out).
+/// registered key), resolves each xpub, and verifies every resolved xpub is
+/// present in `trusted_descriptor_xpubs` (derived from the local Vault
+/// descriptor). A keyholder role without a registered key (e.g. a pending
+/// invite) is skipped; a present-but-unreadable or unverified key is a hard
+/// error (we never silently drop a keyholder and never seal to an
+/// unauthenticated server-supplied xpub).
 ///
 /// Under Connect blinding (`PLAN-connect-blinding` PR D3) the recovery-recipient
 /// list serves **envelopes** rather than plaintext xpubs, so this goes through
@@ -158,13 +187,15 @@ pub(super) fn validate_account_derivation(path: &str) -> Result<(), ()> {
 /// available (watch-only restores), which surfaces as a hard error here — the
 /// right outcome, since sealing an escrow set you can't verify would be worse.
 ///
-/// The sealing semantics below are unchanged: the same envelope set is built
-/// from the same xpubs, just resolved differently.
+/// Even with Connect blinding, checking membership in `trusted_descriptor_xpubs`
+/// prevents a compromised server from stripping an envelope to substitute a
+/// plaintext attacker xpub or attaching an unverified keyholder member.
 pub fn keyholders_from_vault(
     vault: &ConnectVaultResponse,
     cube_enc_key: Option<&CubeEncryptionKey>,
     cube_id: u64,
     network: Network,
+    trusted_descriptor_xpubs: &HashSet<Xpub>,
 ) -> Result<Vec<KeyholderXpub>, EscrowError> {
     let mut out = Vec::new();
     for m in &vault.members {
@@ -180,6 +211,9 @@ pub fn keyholders_from_vault(
                 source,
             }
         })?;
+        if !trusted_descriptor_xpubs.contains(&xpub) {
+            return Err(EscrowError::UnverifiedKeyholderXpub { key_id: key.id });
+        }
         // CC-DESK-002 fail-fast. `build_escrow_set` is the authoritative gate
         // (it catches every caller, including those that build a
         // `KeyholderXpub` by hand); this one runs earlier so the vault path
@@ -405,9 +439,27 @@ mod tests {
                 Some(key_summary(11, &bob.account_xpub)),
             ),
         ]);
-        let khs = keyholders_from_vault(&vault, None, CUBE, Network::Bitcoin).unwrap();
+        let trusted = HashSet::from([alice.account_xpub]);
+        let khs = keyholders_from_vault(&vault, None, CUBE, Network::Bitcoin, &trusted).unwrap();
         assert_eq!(khs.len(), 1);
         assert_eq!(khs[0].key_id, 10);
+    }
+
+    #[test]
+    fn keyholders_rejects_unverified_server_substituted_xpub() {
+        let legitimate = keyholder(b"legit-heir-seed-vector-0000000000000000000");
+        let attacker = keyholder(b"attacker-seed-vector-000000000000000000000");
+        let vault = vault_with(vec![member(
+            VaultMemberRole::Keyholder,
+            Some(key_summary(10, &attacker.account_xpub)),
+        )]);
+        let trusted = HashSet::from([legitimate.account_xpub]);
+        let err =
+            keyholders_from_vault(&vault, None, CUBE, Network::Bitcoin, &trusted).unwrap_err();
+        assert!(matches!(
+            err,
+            EscrowError::UnverifiedKeyholderXpub { key_id: 10 }
+        ));
     }
 
     #[test]
@@ -420,7 +472,8 @@ mod tests {
             derivation_path: "m/0".into(),
         };
         let vault = vault_with(vec![member(VaultMemberRole::Keyholder, Some(bad))]);
-        let err = keyholders_from_vault(&vault, None, CUBE, Network::Bitcoin).unwrap_err();
+        let err = keyholders_from_vault(&vault, None, CUBE, Network::Bitcoin, &HashSet::new())
+            .unwrap_err();
         assert!(matches!(
             err,
             EscrowError::UnreadableKeyholderKey { key_id: 99, .. }
@@ -464,16 +517,24 @@ mod tests {
 
         let signer = MasterSigner::from_str(Network::Testnet, MNEMONIC).unwrap();
         let cube_key = CubeEncryptionKey::derive(&signer, Network::Testnet);
+        let trusted = HashSet::from([Xpub::from_str(KAT_XPUB).unwrap()]);
 
-        let khs =
-            keyholders_from_vault(&vault, Some(&cube_key), KAT_CUBE, Network::Testnet).unwrap();
+        let khs = keyholders_from_vault(
+            &vault,
+            Some(&cube_key),
+            KAT_CUBE,
+            Network::Testnet,
+            &trusted,
+        )
+        .unwrap();
         assert_eq!(khs.len(), 1);
         assert_eq!(khs[0].key_id, KAT_KEY);
         assert_eq!(khs[0].xpub.to_string(), KAT_XPUB);
 
         // Without the Cube key the set can't be built — better to fail loudly
         // than to upload an escrow set that silently drops a keyholder.
-        let err = keyholders_from_vault(&vault, None, KAT_CUBE, Network::Testnet).unwrap_err();
+        let err =
+            keyholders_from_vault(&vault, None, KAT_CUBE, Network::Testnet, &trusted).unwrap_err();
         assert!(matches!(
             err,
             EscrowError::UnreadableKeyholderKey {
@@ -487,7 +548,8 @@ mod tests {
     fn keyholders_errors_when_none() {
         let vault = vault_with(vec![member(VaultMemberRole::Observer, None)]);
         assert!(matches!(
-            keyholders_from_vault(&vault, None, CUBE, Network::Bitcoin).unwrap_err(),
+            keyholders_from_vault(&vault, None, CUBE, Network::Bitcoin, &HashSet::new())
+                .unwrap_err(),
             EscrowError::NoKeyholders
         ));
     }

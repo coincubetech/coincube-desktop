@@ -18,6 +18,19 @@ use argon2::{
     Argon2, Params,
 };
 use rand::RngCore;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+/// Domain separation prefix for the client-side pre-hash of the Recovery Kit
+/// password before it is hashed for enrollment (`duress_crk_password_hash`) or
+/// sent in `X-CRK-Password-Hash`.
+///
+/// The server never needs — and must never receive — the user's plaintext
+/// Recovery Kit decryption password: it already holds the encrypted kit
+/// ciphertext. Pre-hashing deterministically with SHA-256 lets the server run
+/// `argon2id::verify` on the pre-hash across devices (no salt lookup needed)
+/// while keeping the raw kit decryption password strictly client-local.
+const DURESS_CRK_PREHASH_DOMAIN: &[u8] = b"coincube-duress-crk-v1:";
 
 /// Minimum all-clear passphrase length (characters).
 pub const MIN_ALL_CLEAR_LEN: usize = 12;
@@ -309,9 +322,34 @@ pub fn generate_duress_code() -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Argon2id-hashes a duress secret (code, all-clear, CRK password) into a PHC
-/// string suitable for sending to the server. A fresh random salt is generated
-/// per call.
+/// Deterministically pre-hashes a Recovery Kit password before sending it in
+/// `X-CRK-Password-Hash` or feeding it to [`hash_duress_crk_password`].
+///
+/// Returns a 64-character lowercase hex SHA-256 digest wrapped in [`Zeroizing`]
+/// so it is scrubbed from memory on drop.
+pub fn prehash_duress_crk_password(password: &str) -> Zeroizing<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(DURESS_CRK_PREHASH_DOMAIN);
+    hasher.update(password.as_bytes());
+    let digest = hasher.finalize();
+    Zeroizing::new(hex::encode(digest))
+}
+
+/// Argon2id-hashes a duress CRK password into a PHC string for server
+/// enrollment, pre-hashing it first with [`prehash_duress_crk_password`] so
+/// recovery download checks never transmit the raw Recovery Kit decryption
+/// password to the server.
+pub fn hash_duress_crk_password(password: &str) -> Result<String, String> {
+    let prehashed = prehash_duress_crk_password(password);
+    hash_duress_secret(&prehashed)
+}
+
+/// Argon2id-hashes a duress secret (device duress code or all-clear
+/// passphrase) into a PHC string suitable for sending to the server. A fresh
+/// random salt is generated per call.
+///
+/// For the duress Recovery Kit password, use [`hash_duress_crk_password`] so
+/// the password is domain-separated and pre-hashed before Argon2id.
 pub fn hash_duress_secret(secret: &str) -> Result<String, String> {
     let salt = SaltString::generate(&mut ArgonOsRng);
     let params = Params::new(ARGON_M_COST, ARGON_T_COST, ARGON_P_COST, None)
@@ -329,6 +367,34 @@ mod tests {
 
     /// The regular PIN of the Cube the wizard is running inside.
     const REGULAR: Option<&str> = Some("1234");
+
+    #[test]
+    fn prehash_duress_crk_password_is_deterministic_domain_separated_and_round_trips_argon2() {
+        use argon2::{password_hash::PasswordHash, PasswordVerifier};
+
+        let raw = generate_duress_code();
+        let pre1 = prehash_duress_crk_password(&raw);
+        let pre2 = prehash_duress_crk_password(&raw);
+        assert_eq!(pre1.as_str(), pre2.as_str());
+        assert_eq!(pre1.len(), 64, "SHA-256 hex digest must be 64 chars");
+        assert_ne!(pre1.as_str(), raw.as_str());
+
+        // Enrollment hash verifies against the pre-hash, NOT the raw password.
+        let phc = hash_duress_crk_password(&raw).expect("argon2 hash succeeds");
+        let parsed = PasswordHash::new(&phc).expect("valid PHC string");
+        assert!(
+            Argon2::default()
+                .verify_password(pre1.as_bytes(), &parsed)
+                .is_ok(),
+            "server must verify submitted pre-hash against enrolled PHC"
+        );
+        assert!(
+            Argon2::default()
+                .verify_password(raw.as_bytes(), &parsed)
+                .is_err(),
+            "raw password must not verify directly against pre-hashed PHC"
+        );
+    }
 
     #[test]
     fn duress_pin_requires_non_empty_and_matching_confirm() {
