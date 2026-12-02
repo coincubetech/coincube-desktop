@@ -365,12 +365,12 @@ static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static STATE_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Held across a whole multi-step duress operation: enrolling, disarming,
-/// reconciling, registering this device's code, the remote clear and the
-/// all-clear reset, and a seed-file migration that may disarm. No other
-/// operation then sees or overwrites one's intermediate state; in particular
-/// a reconcile finds an enrollment either before it set
-/// [`DuressLocalState::arming`] or after it recorded `enrolled`, never in
-/// between, where the device looks like a crash's orphan.
+/// reconciling, registering this device's code, and a seed-file migration
+/// that may disarm. No other operation then sees or overwrites one's
+/// intermediate state; in particular a reconcile finds an enrollment either
+/// before it set [`DuressLocalState::arming`] or after it recorded
+/// `enrolled`, never in between, where the device looks like a crash's
+/// orphan.
 ///
 /// Taken before [`lock_state_file`], never while holding it. An operation
 /// that calls another uses that one's unlocked form; none waits on the UI or
@@ -381,11 +381,15 @@ pub(crate) async fn lock_operation() -> tokio::sync::MutexGuard<'static, ()> {
 
 /// Held for one load, change and save of [`DURESS_STATE_FILE`] by any writer
 /// in this process, and never across an `.await`. The writers that must not
-/// wait out an operation take only this: the UI thread, and both ways the
-/// device gets locked, a duress-PIN activation (which wipes) and a remote
-/// lock (whose write the lock screen follows). Their write is still never
-/// lost to another's, because every operation re-reads the file in each of
-/// its own steps under this lock.
+/// wait out an operation take only this: the UI thread, a duress-PIN
+/// activation (which wipes), and every write that raises or lifts the lock
+/// (a remote lock, whose write the lock screen follows, and the remote clear
+/// and all-clear reset). Locks and clears therefore reach the file in the
+/// order they arrive; a clear queued behind an operation could otherwise
+/// land after a newer lock and undo it. Their write is still never lost to
+/// another's, because every operation re-reads the file in each of its own
+/// steps under this lock. A disarm also resets the lock fields but stays
+/// part of its operation.
 pub(crate) fn lock_state_file() -> std::sync::MutexGuard<'static, ()> {
     STATE_FILE
         .lock()

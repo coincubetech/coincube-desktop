@@ -6732,9 +6732,10 @@ impl ConnectAccountPanel {
             // cryptic-screen poll resets.
             return iced::Task::perform(
                 async move {
-                    let _operation = crate::services::duress::lock_operation().await;
                     if let Ok(dir) = crate::dir::CoincubeDirectory::active() {
                         let root = dir.path();
+                        // Only the state-file lock, so this reset never lands
+                        // after a newer lock.
                         let _file = crate::services::duress::lock_state_file();
                         match crate::services::duress::DuressLocalState::load(root) {
                             Ok(mut st) if st.active => {
