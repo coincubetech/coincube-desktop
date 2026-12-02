@@ -1673,6 +1673,7 @@ dependencies = [
  "core-foundation 0.9.4",
  "core-foundation-sys",
  "ctap-hid-fido2",
+ "dbus-secret-service",
  "dirs",
  "dotenvy",
  "email_address",
@@ -4901,8 +4902,6 @@ dependencies = [
 [[package]]
 name = "keyring"
 version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fa83d1ca02db069b5fbe94b23b584d588e989218310c9c15015bb5571ef1a94"
 dependencies = [
  "byteorder",
  "dbus-secret-service",

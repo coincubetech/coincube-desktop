@@ -258,7 +258,9 @@ mod backend {
 /// to delete is not treated as a probe failure.
 pub fn capability() -> Capability {
     let probe = probe_account();
-    let probe_value = [0x5Au8; 32];
+    // Probe binary data, like the real random device secret. ASCII-only probes
+    // miss providers that reject binary secrets incorrectly labeled as text.
+    let probe_value = [0xffu8; 32];
 
     let _ = backend::delete(SERVICE, &probe);
     if let Err(e) = backend::add_if_absent(SERVICE, &probe, &probe_value) {
@@ -324,9 +326,9 @@ fn probe_account() -> String {
 fn describe(detail: &str) -> String {
     if cfg!(target_os = "linux") {
         format!(
-            "No system keyring is available on this session ({detail}). Coincube stores \
+            "Coincube couldn't use your system keyring ({detail}). Coincube stores \
              part of your Cube's encryption key in the keyring, so this Cube can't be \
-             created here. Log in to a desktop session with a running Secret Service \
+             created here. Check that your desktop session has a running, unlocked Secret Service \
              (GNOME Keyring or KWallet), or use a hardware security key."
         )
     } else {
@@ -627,12 +629,58 @@ mod tests {
         );
     }
 
+    /// Exercise the real Linux backend, including both new-item and update paths.
+    /// Checking the stored MIME type catches this even on permissive providers.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_unavailable_copy_names_the_real_remedy() {
+    fn linux_binary_secrets_use_binary_content_type_on_create_and_update() {
+        use dbus_secret_service::{EncryptionType, SecretService};
+        use std::collections::HashMap;
+
+        let cube_id = probe_cube_id("binary-content-type");
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = backend::delete(SERVICE, &self.0);
+            }
+        }
+        let _cleanup = Cleanup(cube_id.clone());
+        for bytes in [[0xffu8; 32], [0x80u8; 32]] {
+            assert!(std::str::from_utf8(&bytes).is_err());
+            backend::add_if_absent(SERVICE, &cube_id, &bytes).unwrap();
+            assert_eq!(
+                backend::load(SERVICE, &cube_id)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                bytes
+            );
+            backend::serialised(|| {
+                let service = SecretService::connect(EncryptionType::Plain).unwrap();
+                let items = service
+                    .search_items(HashMap::from([
+                        ("service", SERVICE),
+                        ("username", cube_id.as_str()),
+                    ]))
+                    .unwrap();
+                assert!(items.locked.is_empty());
+                assert_eq!(items.unlocked.len(), 1);
+                assert_eq!(
+                    items.unlocked[0].get_secret_content_type().unwrap(),
+                    "application/octet-stream"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn linux_keystore_failure_copy_preserves_the_cause() {
         let msg = describe("connection refused");
         assert!(msg.contains("connection refused"));
         if cfg!(target_os = "linux") {
             assert!(msg.contains("Secret Service"));
+            assert!(msg.contains("running, unlocked"));
+            assert!(!msg.contains("No system keyring"));
         }
     }
 
