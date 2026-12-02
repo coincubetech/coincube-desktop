@@ -687,3 +687,288 @@ fn chat_history_keeps_only_chat_messages_of_trades_that_have_them() {
         ["SendDm", "AdminDm"]
     );
 }
+
+#[test]
+fn blossom_url_validation_rejects_unsafe_urls_and_accepts_public_https() {
+    let valid_urls = [
+        "https://blossom.primal.net/deadbeef",
+        "https://blossom.primal.net:443/deadbeef",
+        "https://cdn.example.org/path/to/blob",
+    ];
+    for url in valid_urls {
+        assert!(
+            validate_blossom_url(url).is_ok(),
+            "expected valid Blossom URL to pass: {}",
+            url
+        );
+    }
+
+    let userinfo_url = format!(
+        "https://{}:{}@blossom.primal.net/blob",
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4()
+    );
+    let invalid_urls: Vec<&str> = vec![
+        "",
+        "http://blossom.primal.net/blob",
+        "file:///etc/passwd",
+        "ftp://blossom.primal.net/blob",
+        "https://blossom.primal.net/blob\n",
+        "https://blossom.primal.net/blob with space",
+        &userinfo_url,
+        "https://blossom.primal.net:8443/blob",
+        "https://blossom.primal.net:80/blob",
+        "https://127.0.0.1/blob",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/blob",
+        "https://[::1]/blob",
+        "https://localhost/blob",
+        "https://localhost./blob",
+        "https://sub.localhost/blob",
+        "https://printer.local/blob",
+        "https://printer.local./blob",
+        "https://metadata.google.internal/blob",
+        "https://intranet/blob",
+        "https://foo..bar.com/blob",
+    ];
+    for url in invalid_urls {
+        assert!(
+            validate_blossom_url(url).is_err(),
+            "expected unsafe Blossom URL to be rejected: {}",
+            url
+        );
+    }
+
+    assert_eq!(
+        display_blossom_host("https://Blossom.Primal.Net./abc"),
+        "blossom.primal.net"
+    );
+    assert_eq!(display_blossom_host("not a url"), "invalid host");
+}
+
+#[test]
+fn globally_routable_ip_filter_blocks_non_public_ranges() {
+    let blocked = [
+        "0.0.0.0",
+        "0.1.2.3",
+        "10.0.0.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.0.0.1",
+        "192.0.2.1",
+        "192.168.1.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "fe80::1",
+        "ff02::1",
+        "2001:db8::1",
+        "2001:2::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:100.64.0.1",
+        "::ffff:192.168.1.1",
+    ];
+    for ip_str in blocked {
+        let ip: std::net::IpAddr = ip_str.parse().unwrap();
+        assert!(
+            !is_globally_routable_ip(ip),
+            "expected non-public IP to be blocked: {}",
+            ip_str
+        );
+    }
+
+    let allowed = [
+        "1.1.1.1",
+        "8.8.8.8",
+        "93.184.216.34",
+        "2606:4700:4700::1111",
+        "2001:4860:4860::8888",
+    ];
+    for ip_str in allowed {
+        let ip: std::net::IpAddr = ip_str.parse().unwrap();
+        assert!(
+            is_globally_routable_ip(ip),
+            "expected public IP to be allowed: {}",
+            ip_str
+        );
+    }
+}
+
+#[tokio::test]
+async fn blossom_download_rejects_redirects_and_caps_chunked_streaming_bodies() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. 301 & 302 redirects must be rejected without following to the target.
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let hits_clone = Arc::clone(&target_hits);
+    let target_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = target_listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    for status in ["301 Moved Permanently", "302 Found"] {
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let target_url = format!("http://{}/secret", target_addr);
+        let status_owned = status.to_string();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = redirect_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 {status_owned}\r\nLocation: {target_url}\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let err = download_from_client(&client, &format!("http://{redirect_addr}/blob"), 1024)
+            .await
+            .expect_err("redirect must be rejected");
+        assert!(
+            err.contains("redirect") || err.contains("301") || err.contains("302"),
+            "unexpected redirect error: {}",
+            err
+        );
+        srv.await.unwrap();
+    }
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must never be requested"
+    );
+    target_task.abort();
+
+    // 2. Chunked streaming body exceeding max_bytes aborts cleanly without OOM.
+    let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunked_addr = chunked_listener.local_addr().unwrap();
+    let chunked_srv = tokio::spawn(async move {
+        let (mut stream, _) = chunked_listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = stream.read(&mut req_buf).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await;
+        let chunk = format!("{:x}\r\n{}\r\n", 1024, "A".repeat(1024));
+        for _ in 0..16 {
+            if stream.write_all(chunk.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+        let _ = stream.write_all(b"0\r\n\r\n").await;
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let err = download_from_client(&client, &format!("http://{chunked_addr}/stream"), 2048)
+        .await
+        .expect_err("oversized chunked stream must abort");
+    assert!(
+        err.contains("too large"),
+        "unexpected chunked cap error: {}",
+        err
+    );
+    chunked_srv.await.unwrap();
+
+    // 3. Valid response within max_bytes succeeds.
+    let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ok_addr = ok_listener.local_addr().unwrap();
+    let ok_srv = tokio::spawn(async move {
+        let (mut stream, _) = ok_listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = stream.read(&mut req_buf).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            )
+            .await;
+    });
+    let data = download_from_client(&client, &format!("http://{ok_addr}/ok"), 2048)
+        .await
+        .unwrap();
+    assert_eq!(data, b"hello");
+    ok_srv.await.unwrap();
+}
+
+#[test]
+fn validate_decrypted_image_accepts_bounded_jpeg_png_and_rejects_bombs_or_invalid() {
+    use std::io::Cursor;
+
+    let small = ::image::DynamicImage::new_rgb8(2, 2);
+    let mut png_bytes = Vec::new();
+    small
+        .write_to(&mut Cursor::new(&mut png_bytes), ::image::ImageFormat::Png)
+        .unwrap();
+    assert!(validate_decrypted_image(&png_bytes).is_ok());
+
+    let mut jpeg_bytes = Vec::new();
+    small
+        .write_to(
+            &mut Cursor::new(&mut jpeg_bytes),
+            ::image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    assert!(validate_decrypted_image(&jpeg_bytes).is_ok());
+
+    // Plain text / non-image bytes must be rejected.
+    assert!(validate_decrypted_image(b"<html>not an image</html>").is_err());
+
+    // Non-JPEG/PNG image format (GIF89a header) must be rejected.
+    assert!(validate_decrypted_image(b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;").is_err());
+
+    // Oversized dimension PNG (> 4096px wide) must be rejected by Limits.
+    let wide = ::image::DynamicImage::new_rgb8(4097, 1);
+    let mut wide_png = Vec::new();
+    wide.write_to(&mut Cursor::new(&mut wide_png), ::image::ImageFormat::Png)
+        .unwrap();
+    assert!(
+        validate_decrypted_image(&wide_png).is_err(),
+        "oversized 4097px image must be rejected"
+    );
+}
+
+#[test]
+fn sanitize_download_filename_strips_traversal_and_path_separators() {
+    assert_eq!(sanitize_download_filename("receipt.pdf"), "receipt.pdf");
+    assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
+    assert_eq!(
+        sanitize_download_filename(r"C:\Users\victim\Desktop\invoice.pdf"),
+        "invoice.pdf"
+    );
+    assert_eq!(sanitize_download_filename(".."), "attachment");
+    assert_eq!(sanitize_download_filename("."), "attachment");
+    assert_eq!(sanitize_download_filename(""), "attachment");
+    assert_eq!(sanitize_download_filename("dir/.."), "attachment");
+    assert_eq!(sanitize_download_filename("foo..bar.pdf"), "attachment");
+    assert_eq!(sanitize_download_filename("bad\0name.txt"), "badname.txt");
+}
