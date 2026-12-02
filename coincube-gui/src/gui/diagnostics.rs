@@ -62,7 +62,7 @@ impl DiagnosticsState {
             return;
         }
         self.open_logs_failed = !self.logs_dir.is_dir()
-            || match crate::browser::open_url(&self.logs_dir.to_string_lossy()) {
+            || match crate::browser::open_directory(&self.logs_dir) {
                 Ok(()) => false,
                 Err(e) => {
                     log::warn!("Could not open the log folder: {}", e);
