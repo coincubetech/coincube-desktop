@@ -397,10 +397,12 @@ jobs:
           path: test-logs/gnome-keyring.log
           if-no-files-found: ignore
 
+  # Heavy lane only (see ci-lane.yml): a Windows runner, like the macOS and
+  # Windows unit test legs.
   windows_native_boundaries:
     name: Windows native boundaries (pinned)
-    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null))) }}
-    needs: linter
+    if: ${{ needs.lane.outputs.heavy == 'true' }}
+    needs: [linter, lane]
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -468,10 +470,13 @@ jobs:
           cargo test -p coincube-gui --no-default-features --features integration-tests --lib home::integration::tests::qa_initialization_never_overwrites_existing_off_or_unknown_profile_state -- --exact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  # Runs only in the heavy lane, where both Windows workloads run. On the fast
+  # lane it reports `skipped`, so a Linux-only run never reads as Windows
+  # coverage.
   windows_ci_complete:
     name: Windows CI complete
-    if: ${{ always() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null))) }}
-    needs: [unit_tests, windows_native_boundaries]
+    if: ${{ always() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null))) && needs.lane.outputs.heavy == 'true' }}
+    needs: [lane, unit_tests, windows_native_boundaries]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
