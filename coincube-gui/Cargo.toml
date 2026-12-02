@@ -141,7 +141,7 @@ open = "5.3"
 # Webview for embedded browser functionality (wry-based)
 iced_wry = { git = "https://github.com/sokorototo/iced_wry" }
 
-keyring = { version = "3.2.0", features = [
+keyring = { version = "=3.3.0", features = [
 	"apple-native",
 	"windows-native",
 	"sync-secret-service",
@@ -263,6 +263,10 @@ objc2-authentication-services = { version = "0.3", features = [
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 iced = { version = "0.14.0", features = ["x11", "wayland"] }
+
+# Binary device-secret writes use the same transport as keyring 3.3.0.
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = "=4.1.0"
 
 [dev-dependencies]
 # Claim flow mocks need a non-submitting backend binding to exercise the
