@@ -1,4 +1,5 @@
 use coincube_ui::locale::copy as localized_copy;
+mod backup_restore;
 mod claim;
 pub(crate) mod connect_vault;
 
@@ -742,6 +743,9 @@ impl Installer {
         if self.current > 0 {
             self.current -= 1;
         } else {
+            if self.context.backup_file_restore {
+                self.restore_exit = Some(RestoreDestination::Overview);
+            }
             // At first step - return to App (installer only launched from App for Vault setup)
             return Task::done(Message::BackToApp(network));
         }
@@ -1045,6 +1049,8 @@ impl Installer {
             .as_ref()
             .and_then(|client| client.token())
             .is_some();
+        context.backup_file_restore =
+            !launched_from_app && matches!(user_flow, UserFlow::AddWallet);
         let context = context;
 
         let restore = RestorePath::of(&user_flow).map(|path| (path, chain));
@@ -1135,28 +1141,44 @@ impl Installer {
                         WalletAlias::default().into(),
                         Final::new().into(),
                     ],
-                    UserFlow::AddWallet => vec![
-                        ImportDescriptor::new(network).into(),
-                        RecoverMnemonic::default().into(),
-                        // W14 — offer to pull the descriptor from Connect
-                        // after the user confirms their mnemonic. The step
-                        // is skippable; `apply(skipped)` leaves the
-                        // context alone so the file-imported descriptor
-                        // (from `ImportDescriptor` above) stays in place.
-                        RecoveryKitRestoreStep::new(
-                            RestoreScope::DescriptorOnly,
-                            network_str.clone(),
-                            None,
-                        )
-                        .into(),
-                        RegisterDescriptor::new_import_wallet().into(),
-                        CoincubeConnectStep::new().into(),
-                        SelectBitcoindTypeStep::new().into(),
-                        InternalBitcoindStep::new(&context.coincube_directory).into(),
-                        DefineNode::default().into(),
-                        WalletAlias::default().into(),
-                        Final::new().into(),
-                    ],
+                    UserFlow::AddWallet => {
+                        let mut steps: Vec<Box<dyn Step>> = vec![
+                            ImportDescriptor::new(network)
+                                .with_backup_file_entry(context.backup_file_restore)
+                                .into(),
+                            RecoverMnemonic::default().into(),
+                        ];
+                        if !context.connect_signed_in_at_launch && context.backup_file_restore {
+                            steps.push(RestorePinSetupStep::new().into());
+                        }
+                        if context.connect_signed_in_at_launch {
+                            // W14 — offer to pull the descriptor from Connect
+                            // after the user confirms their mnemonic. The step
+                            // is skippable; `apply(skipped)` leaves the
+                            // context alone so the file-imported descriptor
+                            // (from `ImportDescriptor` above) stays in place.
+                            steps.push(
+                                RecoveryKitRestoreStep::new(
+                                    RestoreScope::DescriptorOnly,
+                                    network_str.clone(),
+                                    None,
+                                )
+                                .into(),
+                            );
+                        }
+                        steps.push(RegisterDescriptor::new_import_wallet().into());
+                        if context.connect_signed_in_at_launch {
+                            steps.push(CoincubeConnectStep::new().into());
+                        }
+                        steps.extend(vec![
+                            SelectBitcoindTypeStep::new().into(),
+                            InternalBitcoindStep::new(&context.coincube_directory).into(),
+                            DefineNode::default().into(),
+                            WalletAlias::default().into(),
+                            Final::new().into(),
+                        ]);
+                        steps
+                    }
                     // W13 — full restore: the kit carries both the seed
                     // and the descriptor, so the flow skips the editor +
                     // register-descriptor + backup-mnemonic steps that
@@ -1700,6 +1722,8 @@ impl Installer {
 
         let content = if let Some((path, chain)) = self.restore {
             self.restore_frame(path, chain, content)
+        } else if self.context.backup_file_restore {
+            self.backup_restore_frame(content)
         } else if self.create_vault {
             self.create_vault_frame(content)
         } else {
@@ -1709,7 +1733,10 @@ impl Installer {
         // On a test network the brand bar carries the test-network tag
         // (S1). Import or restore draws its own, with the tag, so it gets
         // no second one.
-        if self.restore.is_none() && crate::chain::test_network_name(self.chain()).is_some() {
+        if self.restore.is_none()
+            && !self.context.backup_file_restore
+            && crate::chain::test_network_name(self.chain()).is_some()
+        {
             Column::new()
                 .push(crate::home::restore_frame::brand_bar(self.chain()))
                 .push(content)
@@ -1734,9 +1761,71 @@ impl Installer {
         let _framed = self
             .restore
             .map(|(path, _)| path.title())
+            .or(self
+                .context
+                .backup_file_restore
+                .then_some("Restore a Vault"))
             .or(self.create_vault.then_some(CREATE_VAULT_TITLE))
             .map(view::FramedGuard::enter);
         step.view(&self.hws, self.progress())
+    }
+
+    fn backup_restore_steps(&self) -> (Vec<&'static str>, usize) {
+        let mut labels = Vec::new();
+        let mut active = 0;
+        for (index, step) in self.steps.iter().enumerate() {
+            // Before the file is read, descriptor-dependent steps would all
+            // report `skip()`. They still belong on this flow's rail. Only
+            // PIN setup depends on whether recovery words were supplied.
+            if step.restore_stage() == Some(RestoreStage::Pin) && step.skip(&self.context) {
+                continue;
+            }
+            let label = match (index, step.restore_stage(), step.vault_stage()) {
+                (0, _, _) => "Backup file",
+                (1, _, _) => "Recovery words",
+                (_, Some(RestoreStage::Pin), _) => "PIN",
+                (_, _, Some(VaultStage::Register)) => "Signers",
+                (_, _, Some(VaultStage::Connect)) => "Connect",
+                (_, _, Some(VaultStage::Node)) => "Node",
+                (_, _, Some(VaultStage::Name)) => "Name",
+                (2, _, _) => "Recovery Kit",
+                _ => "Done",
+            };
+            let label = localized_copy(label);
+            if labels.last() != Some(&label) {
+                labels.push(label);
+            }
+            if index == self.current {
+                active = labels.len() - 1;
+            }
+        }
+        (labels, active)
+    }
+
+    fn backup_restore_frame<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
+        use crate::home::restore_frame;
+        use iced::Length;
+        let (labels, active) = self.backup_restore_steps();
+        let header = restore_frame::sheet_header(
+            localized_copy("Restore a Vault"),
+            restore_frame::network_chip(self.chain(), false),
+            restore_frame::close_plain(
+                (self.current < self.steps.len() - 1)
+                    .then_some(Message::LeaveRestore(RestoreDestination::Overview)),
+            ),
+        );
+        let body = iced::widget::scrollable(Column::new().padding([24, 28]).push(content))
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into();
+        restore_frame::standalone(
+            self.chain(),
+            restore_frame::sheet(
+                header,
+                restore_frame::region(Some(restore_frame::step_rail(&labels, active)), body, None),
+                None,
+            ),
+        )
     }
 
     /// The Create Vault stepper for the current step.
@@ -3244,7 +3333,14 @@ mod cube_signer_tests {
         }
     }
 
+    // Keychain-free persistence and PIN reopening remain covered by
+    // seed_only_install_tests::persist_seed_only_install_stores_seed_and_writes_gui_config
+    // and descriptor::backup_restore_tests::recovery_words_require_a_pin_and_the_stored_key_is_encrypted.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "requires the OS keychain and a signed macOS test runner; unavailable in the agent sandbox"
+    )]
     fn a_seed_only_restored_cube_can_create_its_vault_in_the_first_pin_session() {
         use crate::app::session;
         use crate::services::recovery::{SeedBlob, SeedBlobCube, SeedBlobMnemonic, BLOB_VERSION};
@@ -5113,6 +5209,124 @@ mod create_vault_frame_tests {
 mod restore_frame_tests {
     use super::*;
     use crate::home::restore_frame::rendered_labels;
+
+    #[test]
+    fn signed_in_add_wallet_keeps_its_existing_steps() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut client = crate::services::coincube::CoincubeClient::new();
+        client.set_token("synthetic-backup-restore-session");
+        let (installer, _) = Installer::new(
+            CoincubeDirectory::new(temp.path().to_path_buf()),
+            Network::Bitcoin,
+            UserFlow::AddWallet,
+            true,
+            None,
+            None,
+            None,
+            false,
+            Some(client),
+        )
+        .unwrap();
+        assert_eq!(installer.steps.len(), 10);
+        assert_eq!(
+            installer
+                .steps
+                .iter()
+                .filter(|step| step.vault_stage() == Some(VaultStage::Connect))
+                .count(),
+            1
+        );
+        assert!(installer
+            .steps
+            .iter()
+            .all(|step| step.restore_stage() != Some(RestoreStage::Pin)));
+        assert!(!installer.context.backup_file_restore);
+    }
+
+    #[test]
+    fn signed_out_in_cube_add_wallet_keeps_its_existing_unlock_credential() {
+        let temp = tempfile::tempdir().unwrap();
+        let (installer, _) = Installer::new(
+            CoincubeDirectory::new(temp.path().to_path_buf()),
+            Network::Bitcoin,
+            UserFlow::AddWallet,
+            true,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!installer.context.backup_file_restore);
+        assert!(installer
+            .steps
+            .iter()
+            .all(|step| step.restore_stage() != Some(RestoreStage::Pin)));
+    }
+
+    #[test]
+    fn signed_out_backup_restore_omits_connect_and_offers_pin_for_recovered_keys() {
+        let mut restore = installer(UserFlow::AddWallet);
+        assert_eq!(
+            restore.backup_restore_steps(),
+            (
+                vec![
+                    "Backup file",
+                    "Recovery words",
+                    "Signers",
+                    "Node",
+                    "Name",
+                    "Done"
+                ],
+                0
+            )
+        );
+        assert!(
+            restore
+                .steps
+                .iter()
+                .all(|step| { step.vault_stage() != Some(VaultStage::Connect) }),
+            "a signed-out restore must not offer Connect"
+        );
+        let pin = restore
+            .steps
+            .iter()
+            .find(|step| step.restore_stage() == Some(RestoreStage::Pin))
+            .expect("recovery words must be followed by PIN setup");
+        assert!(pin.skip(&restore.context), "watch-only needs no PIN");
+        restore.context.recovered_signer =
+            Some(Arc::new(Signer::generate(Network::Bitcoin).unwrap()));
+        assert!(
+            !pin.skip(&restore.context),
+            "a recovered key needs encryption"
+        );
+        assert!(restore.backup_restore_steps().0.contains(&"PIN"));
+    }
+
+    #[tokio::test]
+    async fn backup_restore_uses_the_restore_sheet_and_back_returns_to_its_hub() {
+        let mut restore = installer(UserFlow::AddWallet);
+        let labels = rendered_labels(restore.view()).await;
+        for expected in [
+            "Restore a Vault",
+            "Backup file",
+            "Choose backup file…",
+            "Paste a descriptor instead",
+        ] {
+            assert!(
+                labels.iter().any(|label| label == expected),
+                "missing {}",
+                expected
+            );
+        }
+        assert!(!labels.iter().any(|label| label == "Connect"));
+        let _ = restore.previous();
+        assert_eq!(
+            restore.take_restore_exit(),
+            Some(RestoreDestination::Overview)
+        );
+    }
 
     fn installer(flow: UserFlow) -> Installer {
         let root = CoincubeDirectory::new(

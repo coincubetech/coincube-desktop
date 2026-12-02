@@ -1,5 +1,8 @@
 pub mod editor;
 
+#[cfg(test)]
+mod backup_restore_tests;
+
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
@@ -9,6 +12,8 @@ use coincube_core::{
     descriptors::CoincubeDescriptor,
     miniscript::bitcoin::{bip32::Fingerprint, Network},
 };
+use coincube_ui::locale::copy as localized_copy;
+use coincube_ui::localized_format;
 use iced::{Subscription, Task};
 
 use coincube_ui::{component::form, widget::Element};
@@ -30,6 +35,8 @@ use crate::{
 };
 
 pub struct ImportDescriptor {
+    backup_file_entry: bool,
+    show_descriptor: bool,
     network: Network,
     wrong_network: bool,
     error: Option<String>,
@@ -42,6 +49,8 @@ pub struct ImportDescriptor {
 impl ImportDescriptor {
     pub fn new(network: Network) -> Self {
         Self {
+            backup_file_entry: false,
+            show_descriptor: false,
             network,
             imported_descriptor: form::Value::default(),
             wrong_network: false,
@@ -52,16 +61,61 @@ impl ImportDescriptor {
         }
     }
 
+    pub fn with_backup_file_entry(mut self, enabled: bool) -> Self {
+        self.backup_file_entry = enabled;
+        self
+    }
+
+    fn clear_import(&mut self) {
+        self.imported_descriptor = form::Value::default();
+        self.imported_backup = None;
+        self.imported_aliases = None;
+        self.wrong_network = false;
+        self.error = None;
+    }
+
+    fn import_result(&self) -> Task<Message> {
+        if self.backup_file_entry && self.error.is_some() {
+            iced::widget::operation::focus(iced::widget::Id::new("restore-backup-file"))
+        } else {
+            Task::none()
+        }
+    }
+
+    fn encoding_refusal(&self) -> String {
+        localized_format!(
+            "This descriptor's keys do not match {}. This network needs {} keys. Nothing was added. Choose the backup made on this network.",
+            "Las claves de este descriptor no corresponden a {}. Esta red necesita claves {}. No se añadió nada. Elige la copia creada en esta red.",
+            self.network, if self.network == Network::Bitcoin { "xpub" } else { "tpub" }
+        )
+    }
+
+    fn refuse_network(&mut self, backup: &Backup) {
+        self.error = Some(if !self.backup_file_entry {
+            BACKUP_NETWORK_NOT_MATCH.to_string()
+        } else if backup.chain.is_some_and(|chain| chain.is_blake2b()) {
+            localized_copy("This is a Bitcoin Blake2b Vault. This restore brings in Bitcoin Vaults only. Nothing was added. Choose a Bitcoin backup.").to_string()
+        } else {
+            localized_format!(
+                "This backup is for {}. You're restoring on {}. Nothing was added. Switch network in the header, or choose this network's backup.",
+                "Esta copia es de {}. Estás restaurando en {}. No se añadió nada. Cambia la red en el encabezado o elige una copia de esta red.",
+                backup.network, self.network
+            )
+        });
+    }
+
     fn import_wallet_from_backup(
         &mut self,
         descriptor: CoincubeDescriptor,
         network: Option<Network>,
         aliases: HashMap<Fingerprint, KeySetting>,
-        backup: Backup,
+        mut backup: Backup,
     ) -> Task<Message> {
+        self.clear_import();
+        self.modal = ImportDescriptorModal::None;
         if !matches!(backup.chain_identity(), Ok(chain) if !chain.is_blake2b()) {
-            self.error = Some(BACKUP_NETWORK_NOT_MATCH.into());
-            return Task::none();
+            self.refuse_network(&backup);
+            return self.import_result();
         }
         if let Some(n) = network {
             if self.network == n {
@@ -69,31 +123,36 @@ impl ImportDescriptor {
                 self.imported_descriptor.value = descriptor.to_string();
                 self.imported_aliases = Some(aliases);
             } else {
-                self.error = Some(BACKUP_NETWORK_NOT_MATCH.into());
+                self.refuse_network(&backup);
             }
         } else {
             // The backup have been inferred from a bare descriptor, we check whether
             // the descriptor match any test network
             if self.network != Network::Bitcoin {
+                backup.network = self.network;
                 self.imported_backup = Some(backup);
                 self.imported_descriptor.value = descriptor.to_string();
                 self.imported_aliases = Some(aliases);
             } else {
-                self.error = Some(BACKUP_NETWORK_NOT_MATCH.into());
+                self.refuse_network(&backup);
             }
         }
-        Task::none()
+        self.check_descriptor(self.network);
+        self.import_result()
     }
 
     fn import_decrypted_backup(&mut self, mut backup: Backup) -> Task<Message> {
+        self.clear_import();
         if !matches!(backup.chain_identity(), Ok(chain) if !chain.is_blake2b()) {
             self.modal = ImportDescriptorModal::None;
-            self.error = Some(BACKUP_NETWORK_NOT_MATCH.into());
-            return Task::none();
+            self.refuse_network(&backup);
+            return self.import_result();
         }
         let descriptor = backup.accounts.first().map(|acc| acc.descriptor.clone());
         if let Some(desc) = descriptor {
-            let network_matches = if self.network == Network::Bitcoin {
+            let network_matches = if backup.chain.is_some() {
+                backup.matches_chain(self.network.into())
+            } else if self.network == Network::Bitcoin {
                 backup.network == Network::Bitcoin
             } else {
                 backup.network != Network::Bitcoin
@@ -109,13 +168,18 @@ impl ImportDescriptor {
                 self.modal = ImportDescriptorModal::None;
             } else {
                 self.modal = ImportDescriptorModal::None;
-                self.error = Some(BACKUP_NETWORK_NOT_MATCH.into());
+                if self.backup_file_entry && backup.chain.is_none() {
+                    self.error = Some(self.encoding_refusal());
+                } else {
+                    self.refuse_network(&backup);
+                }
             }
         } else {
             self.modal = ImportDescriptorModal::None;
             self.error = Some("Backup imported but descriptor missing!".into());
         }
-        Task::none()
+        self.check_descriptor(self.network);
+        self.import_result()
     }
 
     fn check_descriptor(&mut self, network: Network) -> Option<CoincubeDescriptor> {
@@ -131,6 +195,9 @@ impl ImportDescriptor {
                     Some(desc)
                 } else {
                     self.wrong_network = true;
+                    if self.backup_file_entry {
+                        self.error = Some(self.encoding_refusal());
+                    }
                     None
                 }
             } else {
@@ -154,6 +221,7 @@ impl Step for ImportDescriptor {
     fn update(&mut self, hws: &mut HardwareWallets, message: Message) -> Task<Message> {
         let task = match message {
             Message::DefineDescriptor(message::DefineDescriptor::ImportDescriptor(desc)) => {
+                self.error = None;
                 // If user manually change the descriptor, then the imported backup
                 // becomes invalid;
                 if desc != self.imported_descriptor.value {
@@ -165,7 +233,7 @@ impl Step for ImportDescriptor {
                 None
             }
             Message::ImportBackup => {
-                self.imported_backup = None;
+                self.clear_import();
                 let modal = VaultExportModal::new(None, ImportExportType::FromBackup);
                 let launch = modal.launch(false);
                 self.modal = ImportDescriptorModal::Export(modal);
@@ -173,6 +241,33 @@ impl Step for ImportDescriptor {
             }
             Message::ImportExport(ImportExportMessage::Close) => {
                 self.modal = ImportDescriptorModal::None;
+                None
+            }
+            Message::ImportExport(ImportExportMessage::Progress(Progress::Error(error)))
+                if self.backup_file_entry =>
+            {
+                self.clear_import();
+                self.modal = ImportDescriptorModal::None;
+                let reason = error.to_string();
+                let copy = if reason.contains("Bitcoin Blake2b") {
+                    "This is a Bitcoin Blake2b Vault. This restore brings in Bitcoin Vaults only. Nothing was added. Choose a Bitcoin backup."
+                } else if reason.contains("several accounts")
+                    || matches!(
+                        error,
+                        crate::export::Error::Backup(crate::backup::Error::NotSingleWallet)
+                    )
+                {
+                    "This backup holds more than one wallet. Nothing was added. Export each Vault on its own from Settings > Wallet."
+                } else {
+                    "Coincube can't read this file. Nothing was added. Choose a wallet backup (.json) or encrypted descriptor (.bed) exported from Coincube Desktop."
+                };
+                self.error = Some(localized_copy(copy).to_string());
+                return iced::widget::operation::focus(iced::widget::Id::new(
+                    "restore-backup-file",
+                ));
+            }
+            Message::ShowBackupDescriptor(show) if self.backup_file_entry => {
+                self.show_descriptor = show;
                 None
             }
             Message::ImportExport(ImportExportMessage::Progress(Progress::WalletFromBackup(r))) => {
@@ -209,6 +304,12 @@ impl Step for ImportDescriptor {
     }
 
     fn apply(&mut self, ctx: &mut Context) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        let Some(desc) = self.check_descriptor(self.network) else {
+            return false;
+        };
         // Through the context, so the chain identity moves with the encoding.
         if let Err(e) = ctx.set_bitcoin_network(self.network) {
             self.error = Some(e);
@@ -217,11 +318,7 @@ impl Step for ImportDescriptor {
         // Set to true in order to force the registration process to be shown to user.
         ctx.hw_is_used = true;
         // descriptor forms for import or creation cannot be both empty or filled.
-        if let Some(desc) = self.check_descriptor(self.network) {
-            ctx.descriptor = Some(desc);
-        } else {
-            return false;
-        }
+        ctx.descriptor = Some(desc);
 
         if let Some(backup) = &self.imported_backup {
             ctx.backup = Some(backup.clone());
@@ -233,7 +330,11 @@ impl Step for ImportDescriptor {
         // An imported descriptor's keys carry no Keychain provenance.
         ctx.keychain_keys_recorded = false;
 
-        if let Some(wallet_alias) = self.imported_backup.as_ref().and_then(|b| b.alias.clone()) {
+        if let Some(wallet_alias) = self
+            .imported_backup
+            .as_ref()
+            .and_then(|b| b.alias.clone().or_else(|| b.name.clone()))
+        {
             ctx.wallet_alias = wallet_alias;
         }
         true
@@ -252,6 +353,16 @@ impl Step for ImportDescriptor {
         _hws: &'a HardwareWallets,
         progress: (usize, usize),
     ) -> Element<'a, Message> {
+        if self.backup_file_entry {
+            return self.modal.view(view::backup_file(
+                progress,
+                &self.imported_descriptor,
+                self.imported_backup.as_ref(),
+                self.network,
+                self.show_descriptor,
+                self.error.as_deref(),
+            ));
+        }
         let content = view::import_descriptor(
             progress,
             &self.imported_descriptor,
@@ -270,6 +381,8 @@ impl From<ImportDescriptor> for Box<dyn Step> {
 }
 
 pub struct RegisterDescriptor {
+    signing_summary: Option<crate::installer::backup_restore::Summary>,
+    show_registration: bool,
     descriptor: Option<CoincubeDescriptor>,
     processing: bool,
     chosen_hw: Option<usize>,
@@ -288,6 +401,8 @@ impl RegisterDescriptor {
     fn new(created_desc: bool) -> Self {
         Self {
             created_desc,
+            signing_summary: None,
+            show_registration: false,
             descriptor: Default::default(),
             processing: Default::default(),
             chosen_hw: Default::default(),
@@ -318,6 +433,10 @@ impl Step for RegisterDescriptor {
             self.done = false;
         }
         self.descriptor.clone_from(&ctx.descriptor);
+        self.signing_summary = ctx
+            .backup_file_restore
+            .then(|| crate::installer::backup_restore::Summary::from_context(ctx))
+            .flatten();
         let mut map = HashMap::new();
         for key in ctx.keys.values().filter(|k| !k.name.is_empty()) {
             map.insert(key.master_fingerprint, key.name.clone());
@@ -377,6 +496,7 @@ impl Step for RegisterDescriptor {
             Message::UserActionDone(done) => {
                 self.done = done;
             }
+            Message::ShowHardwareRegistration(show) => self.show_registration = show,
             _ => {}
         }
         Task::none()
@@ -403,17 +523,60 @@ impl Step for RegisterDescriptor {
     ) -> Element<'a, Message> {
         let desc = self.descriptor.as_ref().unwrap();
 
-        view::register_descriptor(
-            progress,
-            desc,
-            &hws.list,
-            &self.registered,
-            self.error.as_ref(),
-            self.processing,
-            self.chosen_hw,
-            self.done,
-            self.created_desc,
-        )
+        if let Some(summary) = &self.signing_summary {
+            use coincube_ui::{
+                component::{button, card},
+                widget::Column,
+            };
+            let mut content = Column::new().spacing(16).push(summary.signers_view()).push(
+                button::secondary(
+                    None,
+                    localized_copy("Register on a connected device (optional)"),
+                )
+                .on_press(Message::ShowHardwareRegistration(!self.show_registration)),
+            );
+            if self.show_registration {
+                if let Some(error) = &self.error {
+                    content = content.push(card::error(
+                        localized_copy("Failed to register descriptor"),
+                        error.to_string(),
+                    ));
+                }
+                for (index, hw) in hws.list.iter().enumerate() {
+                    content = content.push(view::hw_list_view(
+                        index,
+                        hw,
+                        self.chosen_hw == Some(index),
+                        self.processing,
+                        hw.fingerprint()
+                            .is_some_and(|fingerprint| self.registered.contains(&fingerprint)),
+                        Some(desc),
+                        false,
+                        None,
+                        false,
+                    ));
+                }
+            }
+            view::layout(
+                progress,
+                localized_copy("Who can sign"),
+                content.push(button::primary(None, localized_copy("Next")).on_press(Message::Next)),
+                true,
+                Some(Message::Previous),
+            )
+        } else {
+            view::register_descriptor(
+                progress,
+                desc,
+                &hws.list,
+                &self.registered,
+                self.error.as_ref(),
+                self.processing,
+                self.chosen_hw,
+                self.done,
+                self.created_desc,
+            )
+        }
     }
 }
 

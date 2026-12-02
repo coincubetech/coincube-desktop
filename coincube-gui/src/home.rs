@@ -1681,11 +1681,21 @@ impl Home {
         match message {
             Message::View(ViewMessage::Check) => self.on_focus(),
             Message::View(ViewMessage::ImportWallet) => {
+                if !self.can_start_backup_restore() {
+                    return Task::none();
+                }
                 let datadir_path = self.datadir_path.clone();
                 let network = self.network;
-                Task::perform(async move { (datadir_path, network) }, |(d, n)| {
-                    Message::Install(d, n, UserFlow::AddWallet, None)
-                })
+                let client = self
+                    .connect_account
+                    .is_authenticated()
+                    .then(|| self.connect_account.client.clone());
+                Task::done(Message::Install(
+                    datadir_path,
+                    network,
+                    UserFlow::AddWallet,
+                    client,
+                ))
             }
             Message::View(ViewMessage::CreateWallet) => {
                 let datadir_path = self.datadir_path.clone();
@@ -6401,6 +6411,12 @@ impl Home {
         self.network == ChainId::Bitcoin && !launcher_catalog::project(self).at_limit()
     }
 
+    fn can_start_backup_restore(&self) -> bool {
+        !self.network.is_blake2b()
+            && !self.creating_cube
+            && !launcher_catalog::project(self).at_limit()
+    }
+
     /// Why Import Bitcoin wallet is closed on this network, if it is. The
     /// design opens it on Bitcoin and Bitcoin Blake2b; this build's import
     /// reads Bitcoin descriptors only, so Blake2b says so.
@@ -6493,6 +6509,20 @@ impl Home {
                         .then_some(ViewMessage::ShowImportBitcoin),
                 ),
             );
+        nav = nav.push(
+            item(
+                RESTORE_BACKUP_FILE_ID,
+                localized_copy("Vault backup file"),
+                self.network
+                    .is_blake2b()
+                    .then(|| format!("Not on {}", self.network.label())),
+                false,
+                ViewMessage::ImportWallet,
+            )
+            .on_press_maybe(
+                (!locked && self.can_start_backup_restore()).then_some(ViewMessage::ImportWallet),
+            ),
+        );
         nav = nav.push(item(
             RESTORE_KIT_ID,
             "Recovery Kit",
@@ -6582,6 +6612,33 @@ impl Home {
             self.can_start_bitcoin_import()
                 .then_some(ViewMessage::ShowImportBitcoin),
             RESTORE_START_IMPORT_ID,
+        ));
+        let backup_why = self.network.is_blake2b().then(|| {
+            Row::new()
+                .spacing(8)
+                .push(
+                    p2_regular(localized_copy("Bitcoin Vaults only."))
+                        .size(12)
+                        .style(theme::text::warning),
+                )
+                .push(
+                    button::secondary(None, localized_copy("Switch to Bitcoin"))
+                        .on_press(ViewMessage::SelectNetwork(ChainId::Bitcoin)),
+                )
+                .into()
+        });
+        let backup_tag = if self.network.is_blake2b() {
+            format!("Not on {}", self.network.label())
+        } else {
+            localized_copy("No sign-in").to_string()
+        };
+        paths = paths.push(rule()).push(Self::restore_hub_path(
+            localized_copy("Restore a Vault from a backup file"),
+            localized_copy("The backup file Coincube Desktop exported. Brings back the signers, threshold and timelocks."),
+            backup_why,
+            Self::restore_hub_pill(backup_tag, false),
+            self.can_start_backup_restore().then_some(ViewMessage::ImportWallet),
+            RESTORE_START_BACKUP_FILE_ID,
         ));
         let signed_in = self.connect_account.is_authenticated();
         let connect_tag = |phone: bool| -> Element<'static, ViewMessage> {
@@ -6684,7 +6741,7 @@ impl Home {
                             p2_regular(localized_copy(
                                 "Recovery Kit and phone recovery restore Cubes saved on your \
                                  Connect account, so they open after you sign in. Use Sign in \
-                                 to Connect next to either one. Wallet import needs no account.",
+                                 to Connect next to either one. Wallet import and Vault backup files need no account.",
                             ))
                             .style(theme::text::secondary),
                         ),
@@ -7274,6 +7331,8 @@ const RESTORE_OVERVIEW_ID: &str = "tenshu.restore:nav:overview";
 const RESTORE_IMPORT_ID: &str = "tenshu.restore:nav:import";
 const RESTORE_RECOVER_VAULT_ID: &str = "tenshu.restore:nav:recover-vault";
 const RESTORE_START_IMPORT_ID: &str = "tenshu.restore:start:import";
+const RESTORE_BACKUP_FILE_ID: &str = "tenshu.restore:backup-file";
+const RESTORE_START_BACKUP_FILE_ID: &str = "tenshu.restore:start:backup-file";
 const RESTORE_START_RECOVER_VAULT_ID: &str = "tenshu.restore:start:recover-vault";
 const RESTORE_SIGN_IN_ID: &str = "tenshu.restore:sign-in";
 const RESTORE_KIT_ID: &str = "tenshu.restore:nav:kit";
@@ -10172,6 +10231,72 @@ mod tests {
         Home::new(test_datadir(), Some(Network::Bitcoin)).0
     }
 
+    #[tokio::test]
+    async fn signed_out_clean_install_offers_vault_backup_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut home = Home::new(
+            CoincubeDirectory::new(temp.path().to_path_buf()),
+            Some(Network::Bitcoin),
+        )
+        .0;
+        home.state = State::NoCube { create_cube: false };
+        assert!(!home.connect_account.is_authenticated());
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        let labels = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(labels
+            .iter()
+            .any(|label| label == "Restore a Vault from a backup file"));
+        assert!(labels.iter().any(|label| label == "Vault backup file"));
+        use iced_runtime::futures::futures::StreamExt;
+        let task = home.update(Message::View(ViewMessage::ImportWallet));
+        let mut stream = iced_runtime::task::into_stream(task).expect("launch task");
+        let mut launches = 0;
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(Message::Install(root, chain, flow, client)) =
+                action
+            {
+                assert_eq!(root.path(), temp.path());
+                assert_eq!(chain, ChainId::Bitcoin);
+                assert!(matches!(flow, UserFlow::AddWallet));
+                assert!(client.is_none());
+                launches += 1;
+            }
+        }
+        assert_eq!(launches, 1);
+    }
+
+    #[test]
+    fn backup_restore_routes_every_bitcoin_network_and_refuses_btcb2_or_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut home = Home::new(
+            CoincubeDirectory::new(temp.path().to_path_buf()),
+            Some(Network::Bitcoin),
+        )
+        .0;
+        home.state = State::NoCube { create_cube: false };
+        home.developer_mode = true;
+        for chain in [
+            ChainId::Bitcoin,
+            ChainId::Testnet,
+            ChainId::Testnet4,
+            ChainId::Signet,
+            ChainId::Regtest,
+        ] {
+            home.network = chain;
+            let messages = drain(home.update(Message::View(ViewMessage::ImportWallet)));
+            assert!(
+                matches!(messages.as_slice(), [Message::Install(_, selected, UserFlow::AddWallet, None)] if *selected == chain)
+            );
+        }
+        home.creating_cube = true;
+        assert!(drain(home.update(Message::View(ViewMessage::ImportWallet))).is_empty());
+        home.creating_cube = false;
+        for chain in [ChainId::BitcoinBlake2b, ChainId::BitcoinBlake2bTestnet4] {
+            home.network = chain;
+            assert!(drain(home.update(Message::View(ViewMessage::ImportWallet))).is_empty());
+        }
+    }
+
     /// A restore that left from the installer's path list opens that path
     /// over the checked list, through the path's own message, and only once.
     #[test]
@@ -11135,7 +11260,7 @@ mod tests {
             "No sign-in",
             "Recovery Kit and phone recovery restore Cubes saved on your Connect account, so \
              they open after you sign in. Use Sign in to Connect next to either one. Wallet \
-             import needs no account.",
+             import and Vault backup files need no account.",
         ] {
             assert!(
                 shown.iter().any(|l| l == label),

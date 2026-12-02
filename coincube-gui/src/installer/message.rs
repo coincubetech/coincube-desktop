@@ -74,6 +74,8 @@ pub enum Message {
     WalletRegistered(Result<(Fingerprint, Option<[u8; 32]>), Error>),
     MnemonicWord(usize, String),
     ImportMnemonic(bool),
+    ShowBackupDescriptor(bool),
+    ShowHardwareRegistration(bool),
     InstallFinished,
     BackupDescriptor,
     ExportEncryptedDescriptor(Result<Box<CoincubeDescriptor>, encrypted_backup::Error>),

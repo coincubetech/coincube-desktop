@@ -12,6 +12,7 @@ use crate::{
 #[derive(Default)]
 pub struct WalletAlias {
     wallet_alias: form::Value<String>,
+    backup_file_restore: bool,
 }
 
 impl Step for WalletAlias {
@@ -27,6 +28,7 @@ impl Step for WalletAlias {
     }
 
     fn load_context(&mut self, ctx: &Context) {
+        self.backup_file_restore = ctx.backup_file_restore;
         match (
             ctx.wallet_alias.is_empty(),
             self.wallet_alias.value.is_empty(),
@@ -60,7 +62,11 @@ impl Step for WalletAlias {
         _hws: &'a HardwareWallets,
         progress: (usize, usize),
     ) -> Element<'a, Message> {
-        view::wallet_alias(progress, &self.wallet_alias)
+        if self.backup_file_restore {
+            view::restore_wallet_alias(progress, &self.wallet_alias)
+        } else {
+            view::wallet_alias(progress, &self.wallet_alias)
+        }
     }
 
     fn apply(&mut self, ctx: &mut Context) -> bool {

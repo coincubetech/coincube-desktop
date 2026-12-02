@@ -1066,7 +1066,7 @@ pub async fn from_backup(sender: &UnboundedSender<Progress>, path: PathBuf) -> R
     };
 
     // else we try to parse as plaintetxt descriptor or backup file
-    let backup = parse_backup_or_descriptor(&backup_str)?;
+    let (backup, network) = parse_backup_or_descriptor(&backup_str)?;
 
     let chain = backup.chain_identity().map_err(Error::Backup)?;
     if chain.is_blake2b() {
@@ -1074,12 +1074,6 @@ pub async fn from_backup(sender: &UnboundedSender<Progress>, path: PathBuf) -> R
             "Restore this Bitcoin Blake2b backup from the matching wallet's settings; generic wallet creation is unavailable.".into(),
         ));
     }
-
-    let network = if backup.network == Network::Bitcoin {
-        Some(backup.network)
-    } else {
-        None
-    };
 
     let account = import_backup_account(&backup)?;
     let descriptor = import_backup_descriptor(account)?;
@@ -1630,10 +1624,14 @@ fn import_backup_descriptor(account: &backup::Account) -> Result<CoincubeDescrip
     }
 }
 
-fn parse_backup_or_descriptor(backup_str: &str) -> Result<Backup, Error> {
+fn parse_backup_or_descriptor(backup_str: &str) -> Result<(Backup, Option<Network>), Error> {
     let backup: Result<Backup, _> = serde_json::from_str(backup_str);
     let backup = match backup {
-        Ok(b) => b,
+        // JSON records an exact network, including legacy JSON without `chain`.
+        Ok(b) => {
+            let network = b.network;
+            return Ok((b, Some(network)));
+        }
         Err(e) => {
             // try to import as bare descriptor
             let descr = CoincubeDescriptor::from_str(backup_str);
@@ -1655,7 +1653,8 @@ fn parse_backup_or_descriptor(backup_str: &str) -> Result<Backup, Error> {
         }
     };
 
-    Ok(backup)
+    let network = (backup.network == Network::Bitcoin).then_some(backup.network);
+    Ok((backup, network))
 }
 
 async fn restore_backup_labels(

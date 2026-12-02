@@ -159,6 +159,57 @@ pub fn import_descriptor<'a>(
     )
 }
 
+pub(super) fn backup_file<'a>(
+    progress: (usize, usize),
+    descriptor: &form::Value<String>,
+    backup: Option<&crate::backup::Backup>,
+    network: bitcoin::Network,
+    show_descriptor: bool,
+    error: Option<&str>,
+) -> Element<'a, Message> {
+    let valid = error.is_none() && !descriptor.value.is_empty() && descriptor.valid;
+    let mut content = Column::new().spacing(16)
+        .push(p2_regular(localized_copy("Choose the wallet backup (.json) or encrypted descriptor (.bed) that Coincube Desktop exported. It holds the Vault's policy and addresses, not its private keys.")))
+        .push(button::primary_action("restore-backup-file", None, localized_copy("Choose backup file…"), Message::FocusAction)
+            .on_press(Message::ImportBackup))
+        .push(button::secondary_action("restore-backup-descriptor", None, localized_copy("Paste a descriptor instead"), Message::FocusAction)
+            .on_press(Message::ShowBackupDescriptor(!show_descriptor)));
+    if show_descriptor {
+        content = content.push(descriptor_entry(descriptor, false));
+    }
+    if valid {
+        if let Ok(parsed) = descriptor.value.parse::<CoincubeDescriptor>() {
+            let name = backup
+                .and_then(|backup| backup.alias.clone().or_else(|| backup.name.clone()))
+                .unwrap_or_else(|| localized_copy("Your Vault").to_string());
+            let summary = super::backup_restore::Summary::new(
+                &parsed,
+                network,
+                name,
+                &HashMap::new(),
+                &HashSet::new(),
+            );
+            content = content.push(card::outlined(summary.policy_view()).padding(14));
+        }
+    }
+    if let Some(error) = error {
+        content = content.push(card::error(
+            localized_copy("Nothing was added"),
+            error.to_string(),
+        ));
+    }
+    content = content
+        .push(p2_regular(localized_copy("If you use a Bitcoin Core node, rescan the blockchain after the restore to see past transactions. You can do this in Settings > Node.")))
+        .push(button::primary_action("restore-backup-next", None, localized_copy("Next"), Message::FocusAction).on_press_maybe(valid.then_some(Message::Next)));
+    layout(
+        progress,
+        localized_copy("Restore a Vault from a backup file"),
+        content,
+        true,
+        Some(Message::Previous),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn register_descriptor<'a>(
     progress: (usize, usize),
@@ -1902,6 +1953,66 @@ pub fn install<'a>(
     )
 }
 
+pub(super) fn backup_restore_final<'a>(
+    progress: (usize, usize),
+    summary: &super::backup_restore::Summary,
+    generating: bool,
+    restored: bool,
+    installed: bool,
+    warning: Option<&str>,
+) -> Element<'a, Message> {
+    let mut content = Column::new().spacing(16);
+    if let Some(warning) = warning {
+        content = content
+            .push(p2_regular(localized_copy("Couldn't finish restoring")))
+            .push(p2_regular(if installed {
+                warning.to_string()
+            } else {
+                localized_format!("Nothing was added. {}", "No se añadió nada. {}", warning)
+            }))
+            .push(
+                button::primary(None, localized_copy("Try again")).on_press(if installed {
+                    Message::RetryCubeSave
+                } else {
+                    Message::Install
+                }),
+            );
+    } else if restored {
+        content = content
+            .push(p1_bold(localized_format!(
+                "{} is restored",
+                "{} está restaurado",
+                summary.name
+            )))
+            .push(p2_regular(summary.capability()))
+            .push(p2_regular(localized_format!(
+                "First receive address: {}",
+                "Primera dirección de recepción: {}",
+                summary.first_address
+            )))
+            .push(
+                button::primary(None, localized_copy("Open Vault"))
+                    .on_press(Message::OpenRestoredCube),
+            );
+    } else {
+        content = content
+            .push(p1_bold(localized_format!(
+                "Restoring {}…",
+                "Restaurando {}…",
+                summary.name
+            )))
+            .push(p2_regular(localized_copy("Policy and addresses")))
+            .push(p2_regular(summary.capability()));
+    }
+    layout(
+        progress,
+        localized_copy("Restore a Vault"),
+        content,
+        true,
+        (!generating && warning.is_some()).then_some(Message::Previous),
+    )
+}
+
 /// [`install`] under another title, for a step that waits on something
 /// other than the final write.
 pub fn install_titled<'a>(
@@ -2457,6 +2568,36 @@ pub fn wallet_alias<'a>(
                 })
                 .into()]))
             .spacing(40),
+        true,
+        Some(Message::Previous),
+    )
+}
+
+pub(super) fn restore_wallet_alias<'a>(
+    progress: (usize, usize),
+    alias: &form::Value<String>,
+) -> Element<'a, Message> {
+    layout(
+        progress,
+        localized_copy("Name this Vault"),
+        Column::new()
+            .spacing(16)
+            .push(p2_regular(localized_copy(
+                "From the backup. You can change it later.",
+            )))
+            .push(
+                form::Form::new(
+                    localized_copy("Vault name"),
+                    alias,
+                    Message::WalletAliasEdited,
+                )
+                .warning(localized_copy("Wallet alias is too long."))
+                .padding(10),
+            )
+            .push(
+                button::primary(None, localized_copy("Restore Vault"))
+                    .on_press_maybe(alias.valid.then_some(Message::Next)),
+            ),
         true,
         Some(Message::Previous),
     )

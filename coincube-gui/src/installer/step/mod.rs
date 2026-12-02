@@ -101,6 +101,7 @@ pub trait Step {
 }
 
 pub struct Final {
+    backup_summary: Option<crate::installer::backup_restore::Summary>,
     generating: bool,
     claim_setup: bool,
     internal_bitcoind: Option<Bitcoind>,
@@ -133,6 +134,7 @@ pub struct Final {
 impl Final {
     pub fn new() -> Self {
         Self {
+            backup_summary: None,
             internal_bitcoind: None,
             generating: false,
             claim_setup: false,
@@ -188,6 +190,10 @@ impl Step for Final {
         self.restored
     }
     fn load_context(&mut self, ctx: &Context) {
+        if ctx.backup_file_restore {
+            self.backup_summary = crate::installer::backup_restore::Summary::from_context(ctx);
+            self.restore_done_screen = true;
+        }
         self.claim_setup = ctx.claim_source.is_some();
         self.internal_bitcoind.clone_from(&ctx.internal_bitcoind);
         self.coincube_client.clone_from(&ctx.coincube_client);
@@ -240,6 +246,15 @@ impl Step for Final {
                 }
                 Ok(Some(wallet_settings)) => {
                     self.wallet_settings = Some(wallet_settings);
+                    if self.backup_summary.is_some()
+                        && self
+                            .coincube_client
+                            .as_ref()
+                            .and_then(|client| client.token())
+                            .is_none()
+                    {
+                        return Task::done(Message::InstallFinished);
+                    }
                     // Kick off the backend vault-create orchestration
                     // before finishing. If it isn't applicable
                     // (no Connect client or no keychain members) the
@@ -389,6 +404,16 @@ impl Step for Final {
         _hws: &'a HardwareWallets,
         progress: (usize, usize),
     ) -> Element<'a, Message> {
+        if let Some(summary) = &self.backup_summary {
+            return view::backup_restore_final(
+                progress,
+                summary,
+                self.generating,
+                self.restored,
+                self.wallet_settings.is_some(),
+                self.warning.as_deref(),
+            );
+        }
         // Surface the approximate-timelock caveat here — the days
         // value is derived client-side from block-count, which varies
         // with block cadence, so the user should know it's a best-effort
