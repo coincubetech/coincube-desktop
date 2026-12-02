@@ -769,9 +769,16 @@ impl BackendRequest {
         {
             return Err(Refusal::IdentityChanged);
         }
-        let socket = data_dir.coincubed_rpc_socket_path();
-        let (daemon, lease) =
-            destination_daemon(&socket, &config, &self.root, self.fork_client.clone()).await?;
+        let socket = data_dir
+            .coincubed_rpc_socket_path_checked()
+            .map_err(|_| Refusal::BackendUnavailable)?;
+        let (daemon, lease) = destination_daemon(
+            socket.as_deref(),
+            &config,
+            &self.root,
+            self.fork_client.clone(),
+        )
+        .await?;
         let info = daemon
             .get_info()
             .await
@@ -1094,14 +1101,14 @@ fn spark_deposit_address(
 }
 
 async fn destination_daemon(
-    socket: &Path,
+    socket: Option<&Path>,
     config: &Config,
     root: &CoincubeDirectory,
     fork_client: Option<crate::services::coincube::CoincubeClient>,
 ) -> Result<(Arc<dyn Daemon + Send + Sync>, BackendLease), Refusal> {
-    // A present socket is treated as externally owned. If it is stale or
-    // broken, refuse rather than launching a second daemon against that DB.
-    if socket.exists() {
+    // A live, peer-UID-verified published socket is treated as externally owned.
+    // When no live socket is published, start an embedded daemon directly.
+    if let Some(socket) = socket {
         return Ok((
             Arc::new(client::Coincubed::new(client::jsonrpc::JsonRPCClient::new(
                 socket,
@@ -1625,9 +1632,8 @@ mod tests {
             directory.path().display()
         ))
         .unwrap();
-        let socket = directory.path().join("absent.sock");
         assert!(matches!(
-            destination_daemon(&socket, &config, &root, None).await,
+            destination_daemon(None, &config, &root, None).await,
             Err(Refusal::BackendUnavailable)
         ));
     }

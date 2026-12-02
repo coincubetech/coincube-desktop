@@ -2656,8 +2656,12 @@ pub enum P2PMessage {
     // File attachments
     AttachFile,
     FileSelected(std::path::PathBuf),
-    /// (order_id, metadata_json) on success, error string on failure.
-    AttachmentSent(Result<(String, String), String>),
+    /// `(order_id, metadata_json, optional_local_image_bytes)` on success, error string on failure.
+    AttachmentSent(Result<(String, String, Option<Vec<u8>>), String>),
+    /// Explicit user opt-in to download and decrypt a remote image attachment.
+    LoadImage {
+        blossom_url: String,
+    },
     AttachmentDownloaded {
         order_id: String,
         blossom_url: String,
