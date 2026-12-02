@@ -1975,6 +1975,36 @@ impl ConnectAccountPanel {
         self.shared_client = true;
     }
 
+    /// A sibling tab accepted a new bearer for `user_id`. When that is the
+    /// account this panel is already signed in to, only the token changes:
+    /// the session, and any work begun under it (a Duress enrollment or
+    /// disable the server is completing), stays. Returns false and changes
+    /// nothing otherwise, including while the user is not yet loaded, since
+    /// an unknown account must get `install_shared_client`'s full reset.
+    pub(crate) fn rotate_shared_token(&mut self, user_id: u32, token: &str) -> bool {
+        if !self.is_authenticated() || self.user.as_ref().map(|user| user.id) != Some(user_id) {
+            return false;
+        }
+        self.client.set_token(token);
+        // The bearer is now the sibling's accepted session, as after
+        // `install_shared_client`: this tab no longer owns the keyring copy.
+        self.admitted_client = true;
+        self.shared_client = true;
+        self.unverified = None;
+        true
+    }
+
+    /// Opens the enrollment wizard as it stands while the server enrollment
+    /// is in flight, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn submitting_enrollment_for_test(&mut self, duress_pin: &str, code: &str) {
+        self.open_enroll_wizard();
+        let wizard = self.duress_enroll.as_mut().expect("wizard just opened");
+        wizard.duress_pin = duress_pin.into();
+        wizard.pending_code = Some(code.into());
+        wizard.submitting = true;
+    }
+
     /// The Home tab where the user pressed Sign out clears the global saved
     /// session. Other tabs only detach, since they might see a newer login.
     pub(crate) fn forget_shared_session_for_logout(&self) {
@@ -14268,6 +14298,177 @@ mod admitted_session_tests {
         let client = panel.authenticated_client().unwrap();
         assert_eq!(client.base_url, "http://127.0.0.1:2");
         assert_eq!(client.token(), Some("new-fixture"));
+    }
+
+    fn signed_in_shared_panel(user_id: u32) -> ConnectAccountPanel {
+        let mut panel = ConnectAccountPanel::new();
+        panel.invalidate_auth();
+        panel.install_shared_client(fixture_client("first-bearer"));
+        panel.step = ConnectFlowStep::Dashboard;
+        panel.user = Some(crate::services::coincube::User {
+            id: user_id,
+            email: "fixture@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        panel
+    }
+
+    fn submitting_disable() -> DuressDisableState {
+        DuressDisableState {
+            pin: "5678".to_string(),
+            method: Some(crate::app::DuressStepUpMethod::Pin),
+            submitting: true,
+            error: None,
+        }
+    }
+
+    fn duress(panel: &mut ConnectAccountPanel, message: DuressMessage) -> Vec<Message> {
+        use iced::futures::StreamExt;
+        let task = panel.update_message(ConnectAccountMessage::Duress(message));
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        iced::futures::executor::block_on(
+            stream
+                .filter_map(|action| async move {
+                    match action {
+                        iced_runtime::Action::Output(message) => Some(message),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn same_account_token_rotation_keeps_an_in_flight_enrollment() {
+        let mut panel = signed_in_shared_panel(7);
+        panel.submitting_enrollment_for_test("1234", "synthetic-code");
+        let generation = panel.session_generation();
+
+        assert!(panel.rotate_shared_token(7, "rotated-bearer"));
+        assert_eq!(panel.session_generation(), generation);
+        assert_eq!(panel.client.token(), Some("rotated-bearer"));
+        assert!(matches!(panel.step, ConnectFlowStep::Dashboard));
+        assert_eq!(panel.user.as_ref().map(|user| user.id), Some(7));
+        assert!(panel.duress_enroll.as_ref().is_some_and(|w| w.submitting));
+
+        let completed = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+        let [Message::CompleteDuressEnrollment(payload)] = completed.as_slice() else {
+            panic!(
+                "the server enrollment must arm this device once: {:?}",
+                completed
+            );
+        };
+        assert_eq!(payload.duress_pin.as_str(), "1234");
+        assert_eq!(payload.duress_code.as_str(), "synthetic-code");
+        assert_eq!(payload.account_id.as_deref(), Some("7"));
+        assert_eq!(payload.gen, generation);
+        assert!(panel.duress_enroll.is_none());
+
+        let repeated = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+        assert!(repeated.is_empty(), "{:?}", repeated);
+    }
+
+    #[test]
+    fn same_account_token_rotation_keeps_an_in_flight_disable() {
+        let mut panel = signed_in_shared_panel(7);
+        panel.duress_locally_armed = true;
+        panel.duress_disable = Some(submitting_disable());
+        let generation = panel.session_generation();
+
+        assert!(panel.rotate_shared_token(7, "rotated-bearer"));
+        assert_eq!(panel.session_generation(), generation);
+        assert!(panel.duress_disable.as_ref().is_some_and(|d| d.submitting));
+
+        // Not run: it disarms the shared test datadir. Its arrival is below.
+        let disarm = panel.update_message(ConnectAccountMessage::Duress(
+            DuressMessage::DisableResult(Ok(()), generation),
+        ));
+        assert!(
+            iced_runtime::task::into_stream(disarm).is_some(),
+            "the server disable must still disarm this device"
+        );
+        assert!(panel
+            .duress_disable
+            .as_ref()
+            .is_some_and(|d| d.submitting && d.error.is_none()));
+
+        let done = duress(
+            &mut panel,
+            DuressMessage::DisarmComplete(Ok(true), generation),
+        );
+        assert!(matches!(
+            done.as_slice(),
+            [Message::View(view::Message::ShowSuccess(_))]
+        ));
+        assert!(panel.duress_disable.is_none());
+        assert!(!panel.duress_locally_armed);
+
+        let repeated = duress(
+            &mut panel,
+            DuressMessage::DisarmComplete(Ok(true), generation),
+        );
+        assert!(repeated.is_empty(), "{:?}", repeated);
+    }
+
+    #[test]
+    fn token_rotation_refuses_another_or_unknown_account() {
+        for case in ["another account", "user not loaded", "session check"] {
+            let mut panel = signed_in_shared_panel(7);
+            let sign_in = match case {
+                "another account" => 8,
+                "user not loaded" => {
+                    panel.user = None;
+                    7
+                }
+                _ => {
+                    panel.step = ConnectFlowStep::CheckingSession;
+                    7
+                }
+            };
+            panel.submitting_enrollment_for_test("1234", "synthetic-code");
+            panel.duress_disable = Some(submitting_disable());
+            let generation = panel.session_generation();
+
+            assert!(
+                !panel.rotate_shared_token(sign_in, "other-bearer"),
+                "{}",
+                case
+            );
+            assert_eq!(panel.client.token(), Some("first-bearer"), "{}", case);
+            assert_eq!(panel.session_generation(), generation, "{}", case);
+
+            // What Home does instead: the full session replacement.
+            panel.install_shared_client(fixture_client("other-bearer"));
+            assert_ne!(panel.session_generation(), generation, "{}", case);
+            assert!(panel.duress_enroll.is_none(), "{}", case);
+            assert!(panel.duress_disable.is_none(), "{}", case);
+            let enrolled = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+            assert!(enrolled.is_empty(), "{}: {:?}", case, enrolled);
+            let disabled = duress(&mut panel, DuressMessage::DisableResult(Ok(()), generation));
+            assert!(disabled.is_empty(), "{}: {:?}", case, disabled);
+        }
+    }
+
+    #[test]
+    fn logout_after_a_token_rotation_drops_both_duress_results() {
+        let mut panel = signed_in_shared_panel(7);
+        panel.submitting_enrollment_for_test("1234", "synthetic-code");
+        panel.duress_disable = Some(submitting_disable());
+        let generation = panel.session_generation();
+        assert!(panel.rotate_shared_token(7, "rotated-bearer"));
+
+        let _ = panel.update_message(ConnectAccountMessage::LogOut);
+
+        assert_ne!(panel.session_generation(), generation);
+        assert!(panel.duress_enroll.is_none());
+        assert!(panel.duress_disable.is_none());
+        let enrolled = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
+        assert!(enrolled.is_empty(), "{:?}", enrolled);
+        let disabled = duress(&mut panel, DuressMessage::DisableResult(Ok(()), generation));
+        assert!(disabled.is_empty(), "{:?}", disabled);
     }
 }
 

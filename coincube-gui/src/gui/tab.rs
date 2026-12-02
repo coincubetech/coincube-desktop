@@ -2097,8 +2097,8 @@ impl Tab {
         // App::stop would also stop unrelated globally managed Tor.
         let (mut home, startup) = Home::new_for_chain(datadir, Some(cube.network));
         let adopted = match change {
-            AuthChange::SignIn { token, .. } if !capability_revoked && !originated => {
-                home.adopt_connect_session(token)
+            AuthChange::SignIn { user_id, token } if !capability_revoked && !originated => {
+                home.adopt_connect_session(*user_id, token)
             }
             _ => Task::none(),
         };
@@ -2114,9 +2114,9 @@ impl Tab {
         originated: bool,
     ) -> Task<Message> {
         match change {
-            AuthChange::SignIn { token, .. } if !originated => {
-                home.adopt_connect_session(token).map(Message::Launch)
-            }
+            AuthChange::SignIn { user_id, token } if !originated => home
+                .adopt_connect_session(*user_id, token)
+                .map(Message::Launch),
             AuthChange::LogOut if !originated => {
                 home.on_global_connect_logout().map(Message::Launch)
             }
@@ -11138,5 +11138,209 @@ mod duress_clear_check_tests {
             .unwrap();
         drop(tab.update(Message::Duress(DuressMsg::StateChecked(Some(false)))));
         assert_cleared(&tab, &root);
+    }
+}
+
+#[cfg(test)]
+mod launcher_sibling_sign_in_tests {
+    use super::*;
+    use crate::app::settings::{CubeSettings, Settings, SETTINGS_FILE_NAME};
+    use crate::app::state::connect::account::ConnectFlowStep;
+    use crate::app::view::{ConnectAccountMessage, DuressMessage};
+    use crate::chain::ChainId;
+    use crate::services::duress::DuressLocalState;
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "coincube-sibling-sign-in-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A Home tab signed in to Connect as `user_id`, with a Duress enrollment
+    /// waiting on the server.
+    fn enrolling_home_tab(root: &std::path::Path, user_id: u32) -> Tab {
+        let (mut home, startup) =
+            Home::new_for_chain(CoincubeDirectory::new(root.into()), Some(ChainId::Bitcoin));
+        drop(startup);
+        home.connect_account.client.set_token("first-bearer");
+        home.connect_account.step = ConnectFlowStep::Dashboard;
+        home.connect_account.user = Some(crate::services::coincube::User {
+            id: user_id,
+            email: "fixture@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        home.connect_account
+            .submitting_enrollment_for_test("1234", "synthetic-code");
+        Tab::new(2, State::Home(home))
+    }
+
+    fn home(tab: &mut Tab) -> &mut Home {
+        match &mut tab.state {
+            State::Home(home) => home,
+            _ => panic!("a sibling sign-in must leave the launcher open"),
+        }
+    }
+
+    fn sign_in(tab: &mut Tab, user_id: u32, token: &str) {
+        drop(tab.invalidate_fork_session(
+            AuthChange::SignIn {
+                user_id,
+                token: zeroize::Zeroizing::new(token.into()),
+            },
+            false,
+        ));
+    }
+
+    fn drain(task: Task<home::Message>) -> Vec<home::Message> {
+        use iced_runtime::futures::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(
+                stream
+                    .filter_map(|action| async move {
+                        match action {
+                            iced_runtime::Action::Output(message) => Some(message),
+                            _ => None,
+                        }
+                    })
+                    .collect(),
+            )
+    }
+
+    fn enroll_result(
+        home: &mut Home,
+        generation: u64,
+    ) -> Vec<app::message::DuressEnrollmentPayload> {
+        drain(
+            home.update(home::Message::View(home::ViewMessage::ConnectAccount(
+                ConnectAccountMessage::Duress(DuressMessage::EnrollResult(Ok(()), generation)),
+            ))),
+        )
+        .into_iter()
+        .filter_map(|message| match message {
+            home::Message::PersistDuressEnrollment(payload) => Some(payload),
+            _ => None,
+        })
+        .collect()
+    }
+
+    fn write_one_cube(root: &std::path::Path) {
+        let mut cube =
+            CubeSettings::new_with_raw_id("btc".to_string(), "btc".to_string(), ChainId::Bitcoin);
+        cube.created_at = 1_700_000_000;
+        let dir = root.join("bitcoin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings {
+            cubes: vec![cube],
+            ..Settings::default()
+        };
+        std::fs::write(
+            dir.join(SETTINGS_FILE_NAME),
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_same_account_sibling_refresh_keeps_the_home_session() {
+        let root = temp_root("same");
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+        let epoch = home(&mut tab).connect_account.auth_epoch();
+
+        sign_in(&mut tab, 7, "rotated-bearer");
+
+        let account = &home(&mut tab).connect_account;
+        assert_eq!(account.session_generation(), generation);
+        assert!(account.auth_epoch() > epoch);
+        assert!(matches!(account.step, ConnectFlowStep::Dashboard));
+        assert_eq!(account.user.as_ref().map(|user| user.id), Some(7));
+        assert!(account.duress_enroll.as_ref().is_some_and(|w| w.submitting));
+        assert_eq!(
+            account
+                .authenticated_client()
+                .and_then(|client| client.token().map(str::to_owned)),
+            Some("rotated-bearer".into())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn another_account_signing_in_resets_the_home_session() {
+        let root = temp_root("other");
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        sign_in(&mut tab, 8, "other-bearer");
+
+        let home = home(&mut tab);
+        let account = &home.connect_account;
+        assert_ne!(account.session_generation(), generation);
+        assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
+        assert!(account.user.is_none());
+        assert!(account.duress_enroll.is_none());
+        assert!(enroll_result(home, generation).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The server accepts the enrollment, then a sibling refreshes the same
+    /// account before Home writes the duress PIN: it is written, once.
+    #[test]
+    fn an_enrollment_finished_across_a_same_account_refresh_is_armed_once() {
+        let root = temp_root("armed");
+        write_one_cube(&root);
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        let mut payloads = enroll_result(home(&mut tab), generation);
+        assert_eq!(payloads.len(), 1);
+        sign_in(&mut tab, 7, "rotated-bearer");
+        assert!(enroll_result(home(&mut tab), generation).is_empty());
+
+        let persisted = drain(
+            home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
+        );
+        assert!(persisted.iter().any(|message| matches!(
+            message,
+            home::Message::View(home::ViewMessage::ConnectAccount(
+                ConnectAccountMessage::Duress(DuressMessage::EnrollmentPersisted)
+            ))
+        )));
+        let state = DuressLocalState::load(&root).unwrap();
+        assert!(state.enrolled);
+        assert_eq!(state.account_id.as_deref(), Some("7"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The same order with another account signing in: nothing is written.
+    #[test]
+    fn an_enrollment_finished_across_another_accounts_sign_in_is_not_armed() {
+        let root = temp_root("refused");
+        write_one_cube(&root);
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        let mut payloads = enroll_result(home(&mut tab), generation);
+        assert_eq!(payloads.len(), 1);
+        sign_in(&mut tab, 8, "other-bearer");
+
+        let persisted = drain(
+            home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
+        );
+        assert!(persisted.is_empty());
+        assert_eq!(
+            DuressLocalState::load(&root).unwrap(),
+            DuressLocalState::default()
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
