@@ -2543,6 +2543,13 @@ impl SignModal {
         self.signer_notice.as_deref()
     }
 
+    /// What the picker shows under its signers: a notice, else the error.
+    pub fn picker_notice(&self) -> Option<String> {
+        self.signer_notice
+            .clone()
+            .or_else(|| self.error.as_ref().map(crate::user_error::report))
+    }
+
     /// True while the nested Keychain flow has a signature merged into the
     /// PSBT but not yet durably persisted. The picker must not close on
     /// threshold until this resolves, so a persist failure can mark the row
@@ -3611,10 +3618,7 @@ impl Modal for SignModal {
             } else {
                 let paths = self.signing_paths();
                 let notices = self.sign_notices(&paths);
-                let error = self
-                    .signer_notice
-                    .clone()
-                    .or_else(|| self.error.as_ref().map(crate::user_error::report));
+                let error = self.picker_notice();
                 modal::Modal::new(
                     content,
                     view::vault::psbt::sign_action(

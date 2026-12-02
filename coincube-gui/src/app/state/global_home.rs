@@ -2104,14 +2104,20 @@ impl GlobalHome {
                     crate::app::state::vault::psbt::signatures_finalize(wallet, &spend_tx.psbt)
                 });
                 // Transfer has no replay acknowledgement: a spend that needs
-                // one is finished from the Vault's PSBTs instead.
-                let refusal = wallet.as_ref().filter(|_| finalizes).and_then(|wallet| {
-                    crate::app::state::vault::psbt::refusal_without_acknowledgement(
-                        wallet,
-                        &spend_tx.psbt,
-                        cache,
-                    )
-                });
+                // one is finished from the Vault's PSBTs instead. Only once
+                // saved: until then the daemon's copy lacks this signature,
+                // and the picker keeps reporting the failed save.
+                let refusal =
+                    wallet
+                        .as_ref()
+                        .filter(|_| finalizes && persisted)
+                        .and_then(|wallet| {
+                            crate::app::state::vault::psbt::refusal_without_acknowledgement(
+                                wallet,
+                                &spend_tx.psbt,
+                                cache,
+                            )
+                        });
                 if let Some(refusal) = refusal {
                     sign_modal.show_signer_notice(refusal);
                 }
@@ -8092,6 +8098,90 @@ mod tests {
             assert_eq!(home.current_view.step, 2);
         }
 
+        /// A replayable Blake2b spend whose save failed: the picker reports
+        /// the failed save, not a pointer to the Vault's PSBTs, whose copy
+        /// lacks the last signature. The transfer stays unsigned.
+        #[test]
+        fn a_failed_save_of_a_replayable_blake2b_transfer_reports_the_save() {
+            use crate::app::state::vault::psbt::{signatures_finalize, REPLAYABLE_ELSEWHERE_COPY};
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home_on(
+                &f,
+                legacy(&f.psbt, &f.signers[1]),
+                crate::chain::ChainId::BitcoinBlake2b,
+            );
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let request = home.transfer_psbt_ready_for.expect("request");
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            // The signature merges; its save result is replaced below.
+            let saving = step(
+                &mut home,
+                &daemon,
+                &cache,
+                Message::TransferSignerResult {
+                    request,
+                    result: Box::new(Message::Signed(
+                        f.signers[0].fingerprint(&secp),
+                        Ok(legacy(&unsigned, &f.signers[0])),
+                    )),
+                },
+            );
+            assert!(
+                saving.iter().all(|message| matches!(
+                    message,
+                    Message::TransferSignerResult { result, .. }
+                        if matches!(**result, Message::Updated(_))
+                )),
+                "{:?}",
+                saving
+            );
+            let merged = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            assert!(signatures_finalize(home.wallet.as_ref().unwrap(), &merged));
+
+            let failure = crate::app::error::Error::Unexpected("synthetic disk failure".into());
+            let expected = crate::user_error::report(&failure);
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                Message::TransferSignerResult {
+                    request,
+                    result: Box::new(Message::Updated(Err(failure))),
+                },
+            );
+            assert!(
+                !log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(!home.transfer_signed);
+            assert!(home.signer_is_open());
+            let Modal::Sign(sign_modal) = &home.modal else {
+                panic!("the signer is open");
+            };
+            assert_ne!(
+                sign_modal.picker_notice().as_deref(),
+                Some(REPLAYABLE_ELSEWHERE_COPY)
+            );
+            assert_eq!(sign_modal.picker_notice(), Some(expected));
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+        }
         /// On Bitcoin Blake2b, replay-protected signatures sign the transfer
         /// and Confirm broadcasts it, as on Bitcoin.
         #[test]
