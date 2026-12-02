@@ -368,7 +368,16 @@ impl HWI for PhoneSigner {
         // here with actionable copy instead of as a half-started signing flow.
         // Only sizes are reported, never payload material.
         transport::preflight_envelope(&envelope)?;
-        let rx = self.correlator.register(session_id.clone()).await;
+        let rx = match self.correlator.register(session_id.clone()).await {
+            Ok(rx) => rx,
+            Err(SignResponse::Error(msg)) => return Err(map_phone_error(msg)),
+            Err(SignResponse::Disconnected) => return Err(HwiError::DeviceDisconnected),
+            Err(SignResponse::Partial(_)) => {
+                return Err(HwiError::Device(
+                    "unexpected closed correlator state".into(),
+                ));
+            }
+        };
         {
             let mut t = self.writer.lock().await;
             if let Err(e) = t.send(&envelope).await {

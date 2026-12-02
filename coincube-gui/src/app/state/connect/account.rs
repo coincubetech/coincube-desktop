@@ -1525,6 +1525,10 @@ pub struct ConnectAccountPanel {
     /// network or Connect didn't answer. The session stays in the keyring
     /// and is re-checked with backoff; nobody is signed out for it.
     pub unverified: Option<UnverifiedSession>,
+    /// Email of a keyring-restored session whose refresh is still in flight on
+    /// cold start, so a 401 rejection before `SessionLoaded` still identifies
+    /// the account whose `connect.json` tokens must be scrubbed.
+    pending_restore_email: Option<String>,
     /// Connect, not the user, signed this computer out. The GUI mirrors it
     /// to every tab; sign-in or Not now clears it.
     pub signed_out_by: Option<crate::app::SignedOutBy>,
@@ -1684,6 +1688,7 @@ impl ConnectAccountPanel {
             contacts_state: ContactsState::new(),
             error: None,
             unverified: None,
+            pending_restore_email: None,
             signed_out_by: None,
             session_generation: 0,
             accepted_auth_revision: 0,
@@ -1948,6 +1953,7 @@ impl ConnectAccountPanel {
         self.admitted_user_loading = false;
         // An adopted session supersedes one that was waiting on the network.
         self.unverified = None;
+        self.pending_restore_email = None;
         self.user = None;
         self.plan = None;
         self.features = None;
@@ -2594,6 +2600,7 @@ impl ConnectAccountPanel {
                 // Not a network wait any more: show the retryable error and
                 // stop the automatic re-checks.
                 self.unverified = None;
+                self.pending_restore_email = None;
                 self.scrub_recovery_passphrase();
                 self.step = ConnectFlowStep::Login {
                     email: String::new(),
@@ -3326,6 +3333,8 @@ impl ConnectAccountPanel {
         self.pending_campaign_code = None;
         if let Some(session) = load_session_from_keyring() {
             let refresh_token = session.login.refresh_token.clone();
+            self.pending_restore_email =
+                Some(session.login.user.email.clone()).filter(|e| !e.is_empty());
             // Transition out of CheckingSession so re-navigation
             // won't re-trigger Init while the refresh is in flight.
             self.step = ConnectFlowStep::Login {
@@ -3664,6 +3673,7 @@ impl ConnectAccountPanel {
             self.your_name.reset();
             self.backup_codes_notice = None;
         }
+        self.pending_restore_email = None;
         self.user = Some(user);
         self.plan = plan;
         // The previous session's AI access grant must not carry into this
@@ -3788,6 +3798,7 @@ impl ConnectAccountPanel {
             .as_ref()
             .map(|u| u.email.clone())
             .or_else(|| self.unverified.as_ref().map(|u| u.email.clone()))
+            .or_else(|| self.pending_restore_email.clone())
     }
 
     /// Local-only teardown for sibling tabs reacting to a global sign-out
@@ -5315,6 +5326,7 @@ impl ConnectAccountPanel {
         self.signing_in_with_authenticator = false;
         self.signed_out_by = None;
         self.unverified = None;
+        self.pending_restore_email = None;
         // Plan & billing opened while the session was still
         // being checked loaded nothing; load its history now,
         // on every return path below. With it goes the profile read a
@@ -6000,6 +6012,7 @@ impl ConnectAccountPanel {
         self.auth_commit_pending = false;
         self.awaiting_session_load = false;
         self.unverified = None;
+        self.pending_restore_email = None;
         let owns_saved_session = !self.admitted_client;
         self.session_generation += 1;
         self.user = None;
@@ -6468,6 +6481,7 @@ impl ConnectAccountPanel {
                 self.signing_in_with_authenticator = false;
                 self.signed_out_by = None;
                 self.unverified = None;
+                self.pending_restore_email = None;
                 self.error = None;
                 let billing = self.billing_history_if_open();
                 return iced::Task::batch([billing, self.your_name_after_sign_in()]);

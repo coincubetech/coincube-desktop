@@ -151,20 +151,19 @@ impl CorrelatorState {
         }
     }
 
-    fn register(&mut self, session_id: String) -> oneshot::Receiver<SignResponse> {
-        let (tx, rx) = oneshot::channel();
+    fn register(
+        &mut self,
+        session_id: String,
+    ) -> Result<oneshot::Receiver<SignResponse>, SignResponse> {
         match self.closed {
             CorrelatorCloseState::Open => {
+                let (tx, rx) = oneshot::channel();
                 self.in_flight.insert(session_id, tx);
+                Ok(rx)
             }
-            CorrelatorCloseState::Unpaired => {
-                let _ = tx.send(SignResponse::Error(phone_unpaired_text()));
-            }
-            CorrelatorCloseState::Disconnected => {
-                let _ = tx.send(SignResponse::Disconnected);
-            }
+            CorrelatorCloseState::Unpaired => Err(SignResponse::Error(phone_unpaired_text())),
+            CorrelatorCloseState::Disconnected => Err(SignResponse::Disconnected),
         }
-        rx
     }
 
     fn close_disconnected(&mut self) {
@@ -303,9 +302,13 @@ impl Correlator {
 
     /// Register a oneshot for the given `session_id`. The matching
     /// `Partial`/`Error` from the reader will fire it; if the reader has
-    /// already unpaired or disconnected, the returned receiver resolves
-    /// immediately with that outcome instead of hanging until timeout.
-    pub async fn register(&self, session_id: String) -> oneshot::Receiver<SignResponse> {
+    /// already unpaired or disconnected, returns `Err(SignResponse)` immediately
+    /// without inserting into `in_flight` so callers can abort before sending
+    /// `PresentSession` on the wire.
+    pub async fn register(
+        &self,
+        session_id: String,
+    ) -> Result<oneshot::Receiver<SignResponse>, SignResponse> {
         self.state.lock().await.register(session_id)
     }
 
@@ -482,25 +485,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn correlator_register_after_unpaired_or_disconnect_resolves_immediately() {
-        // Post-Unpaired: register() must resolve immediately with Error(phone_unpaired_text()).
+    async fn correlator_register_after_unpaired_or_disconnect_returns_err_without_inserting() {
+        // Post-Unpaired: register() returns Err(Error(phone_unpaired_text())) without
+        // inserting into in_flight so sign_tx aborts before writing PresentSession.
         let state = Mutex::new(CorrelatorState::new());
         let unpaired = AtomicBool::new(false);
         assert!(!dispatch_read_action(DispatchAction::Unpaired, &state, &unpaired).await);
         assert!(unpaired.load(Ordering::SeqCst));
-        let rx = state.lock().await.register("late-session".into());
-        match rx.await.expect("oneshot resolved immediately") {
-            SignResponse::Error(msg) => assert_eq!(msg, phone_unpaired_text()),
-            other => panic!("expected Error(phone_unpaired_text()), got {:?}", other),
+        {
+            let mut guard = state.lock().await;
+            match guard.register("late-session".into()) {
+                Err(SignResponse::Error(msg)) => assert_eq!(msg, phone_unpaired_text()),
+                other => panic!(
+                    "expected Err(Error(phone_unpaired_text())), got {:?}",
+                    other
+                ),
+            }
+            assert!(guard.in_flight.is_empty());
         }
 
-        // Post-Disconnected: register() must resolve immediately with Disconnected.
+        // Post-Disconnected: register() returns Err(Disconnected) without inserting.
         let mut disc_state = CorrelatorState::new();
         disc_state.close_disconnected();
-        let rx = disc_state.register("late-after-eof".into());
         assert!(matches!(
-            rx.await.expect("oneshot resolved immediately"),
-            SignResponse::Disconnected
+            disc_state.register("late-after-eof".into()),
+            Err(SignResponse::Disconnected)
         ));
+        assert!(disc_state.in_flight.is_empty());
     }
 }

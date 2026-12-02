@@ -344,6 +344,8 @@ impl App {
                         // folder: discard their ids so the next sign-in
                         // registers afresh and none is replayed. Read the
                         // account before the teardown below clears it.
+                        let scrub_target = self.connect_cache_scrub_target();
+                        self.record_connect_token_scrub(scrub_target);
                         let discard = self.discard_connect_device_ids();
                         // The stream is parked for good after this refusal
                         // and waits for the App to drop it. The sign-out below
@@ -1224,6 +1226,11 @@ impl App {
         // The App's own data directory: the save never depends on a cache
         // field being bound to it.
         let network_dir = self.datadir.network_directory(self.cache.chain());
+        // Capture the scrub epoch synchronously BEFORE spawning the async save
+        // so any sign-out, revocation, or teardown that runs while this task is
+        // in flight causes the locked write to abort instead of restoring tokens.
+        let scrub_epoch =
+            crate::services::connect::client::cache::current_token_scrub_epoch(&network_dir);
         // The entry records the host that issued this session, so its token,
         // device id and cursor are only ever used with that host.
         let issuer = crate::services::connect::client::cache::issuing_api(
@@ -1235,9 +1242,18 @@ impl App {
         let save = Task::perform(
             async move {
                 use crate::services::connect::client::cache::{
-                    persist_served_tokens, ConnectCache, ConnectCacheError,
+                    persist_served_tokens_with_scrub_epoch, ConnectCache, ConnectCacheError,
                 };
                 let saved = async {
+                    if crate::services::connect::client::cache::current_token_scrub_epoch(
+                        &network_dir,
+                    ) != scrub_epoch
+                    {
+                        return Err(ConnectCacheError::Unexpected(
+                            "Connect session was signed out or scrubbed before cache write started"
+                                .into(),
+                        ));
+                    }
                     tokio::fs::create_dir_all(network_dir.path())
                         .await
                         .map_err(|e| ConnectCacheError::WritingFile(e.to_string()))?;
@@ -1253,12 +1269,13 @@ impl App {
                         Err(ConnectCacheError::NotFound) => ConnectCache::default(),
                         Err(e) => return Err(e),
                     };
-                    persist_served_tokens(
+                    persist_served_tokens_with_scrub_epoch(
                         &network_dir,
                         &email,
                         &tokens,
                         &snapshot,
                         issuer.as_deref(),
+                        scrub_epoch,
                     )
                     .await
                 }
@@ -1316,8 +1333,9 @@ impl App {
     /// may refuse the cancel too, and the server lets them expire.
     fn end_served_session(&mut self, reason: String) -> Task<Message> {
         log::warn!("[CONNECT GRPC] This Cube's Connect session ended: {reason}");
-        let scrub = self
-            .connect_cache_scrub_target()
+        let scrub_target = self.connect_cache_scrub_target();
+        self.record_connect_token_scrub(scrub_target.clone());
+        let scrub = scrub_target
             .map(ConnectCacheScrubTarget::into_task)
             .unwrap_or_else(Task::none);
         let cancel = match (self.daemon.clone(), self.panels.current_mut()) {
@@ -1340,6 +1358,7 @@ impl App {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ConnectCacheScrubTarget {
     pub(super) datadir: crate::dir::CoincubeDirectory,
     pub(super) email: String,
@@ -1348,7 +1367,18 @@ pub(super) struct ConnectCacheScrubTarget {
 }
 
 impl ConnectCacheScrubTarget {
+    pub(super) fn bump_epoch(&self) {
+        crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
+            &self.datadir,
+            self.chains.iter().copied(),
+        );
+    }
+
     pub(super) fn into_task(self) -> Task<Message> {
+        self.into_discard_task()
+    }
+
+    pub(crate) fn into_discard_task<M: Send + 'static>(self) -> Task<M> {
         Task::future(async move {
             crate::services::connect::client::cache::clear_tokens_in_chain_folders(
                 &self.datadir,

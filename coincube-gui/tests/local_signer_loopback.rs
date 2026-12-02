@@ -293,6 +293,9 @@ enum FakeResponse {
     },
     /// A pre-send refusal must close the transport without a frame.
     NoPresentSession,
+    /// Send TLS close_notify so the desktop reader exits and marks the
+    /// correlator Disconnected, then assert no PresentSession bytes arrive.
+    ShutdownWriteThenNoPresentSession,
     /// Answer as the inner response would, but with this
     /// `PartialSignature.network` instead of echoing the session's.
     Network(Box<FakeResponse>, String),
@@ -325,7 +328,13 @@ async fn fake_phone(
     // signer is dropped after sign_tx returns; even one received byte means
     // it began emitting a frame.
     let mut len_buf = [0u8; 4];
-    if matches!(&response, FakeResponse::NoPresentSession) {
+    if matches!(
+        &response,
+        FakeResponse::NoPresentSession | FakeResponse::ShutdownWriteThenNoPresentSession
+    ) {
+        if matches!(&response, FakeResponse::ShutdownWriteThenNoPresentSession) {
+            tls.shutdown().await?;
+        }
         let mut first_byte = [0u8; 1];
         match tls.read(&mut first_byte).await {
             Ok(0) => {}
@@ -497,7 +506,9 @@ async fn fake_phone(
                 )),
             })
         }
-        FakeResponse::NoPresentSession | FakeResponse::Network(..) => unreachable!(),
+        FakeResponse::NoPresentSession
+        | FakeResponse::ShutdownWriteThenNoPresentSession
+        | FakeResponse::Network(..) => unreachable!(),
     };
     let reply = reply.map(|mut envelope| {
         if let Some(local_v1::local_envelope::Payload::Partial(partial)) = envelope.payload.as_mut()
@@ -1386,4 +1397,33 @@ async fn vault_cached_signer_revokes_pre_sign_and_pre_merge_on_unpair_or_repair(
         "This phone is no longer paired; pair it again."
     );
     assert_eq!(after.serialize(), before_sign);
+}
+
+#[tokio::test]
+async fn sign_tx_does_not_write_present_session_when_correlator_already_closed() {
+    let (signer, phone_handle) =
+        signer_against_response(FakeResponse::ShutdownWriteThenNoPresentSession).await;
+    // Wait until the reader task sees TLS close_notify and marks the correlator closed.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while signer.is_alive() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reader did not exit after peer TLS shutdown"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut psbt = empty_psbt();
+    let err = async_hwi::HWI::sign_tx(&signer, &mut psbt)
+        .await
+        .expect_err("closed correlator must fail sign_tx before writing PresentSession");
+    assert!(
+        matches!(err, async_hwi::Error::DeviceDisconnected),
+        "expected DeviceDisconnected, got {:?}",
+        err
+    );
+    drop(signer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), phone_handle)
+        .await
+        .expect("fake phone timed out")
+        .expect("fake phone task failed");
 }

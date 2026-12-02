@@ -890,6 +890,10 @@ pub struct App {
     /// chain folder at open; the account it was saved for is what the signer
     /// pipeline is pinned to. Stays `NotSaved` on every other Cube.
     served_session: ServedSession,
+    /// Pending Connect cache token scrub captured before teardown/sign-out clears
+    /// in-memory email/issuer state, so `Tab::invalidate_fork_app` still executes
+    /// the scrub even when `Tab::finish_update` discards `App::update`'s task.
+    pending_connect_token_scrub: Option<connect_stream::ConnectCacheScrubTarget>,
     /// Part of the stream subscription's identity: bumped to restart it
     /// without an id change.
     connect_stream_restart: u64,
@@ -3892,6 +3896,7 @@ impl App {
             connect_stream_config: None,
             connect_renewal: Renewal::default(),
             served_session: ServedSession::default(),
+            pending_connect_token_scrub: None,
             connect_stream_restart: 0,
             in_app_otp_cache_snapshot: None,
             in_app_restore_cache_snapshot: None,
@@ -4193,6 +4198,7 @@ impl App {
                 connect_stream_config: None,
                 connect_renewal: Renewal::default(),
                 served_session: ServedSession::default(),
+                pending_connect_token_scrub: None,
                 connect_stream_restart: 0,
                 in_app_otp_cache_snapshot: None,
                 in_app_restore_cache_snapshot: None,
@@ -7482,7 +7488,33 @@ impl App {
     /// leaves it, as before. Persisted tokens in `connect.json` are scrubbed
     /// asynchronously by callers via `connect_cache_scrub_target` (captured
     /// before this method clears in-memory email/issuer state).
+    fn record_connect_token_scrub(
+        &mut self,
+        target: Option<connect_stream::ConnectCacheScrubTarget>,
+    ) {
+        if let Some(target) = target {
+            target.bump_epoch();
+            self.pending_connect_token_scrub = Some(target);
+        }
+    }
+
+    pub(crate) fn take_pending_connect_token_scrub(&mut self) -> Task<crate::gui::tab::Message> {
+        self.pending_connect_token_scrub
+            .take()
+            .map(connect_stream::ConnectCacheScrubTarget::into_discard_task)
+            .unwrap_or_else(Task::none)
+    }
+
     fn clear_connect_session_state(&mut self) {
+        let chains = if self.cache.connect_served {
+            vec![self.cache.chain()]
+        } else {
+            crate::chain::ChainId::ALL.to_vec()
+        };
+        crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
+            &self.cache.datadir_path,
+            chains,
+        );
         self.connect_renewal = Renewal::default();
         self.connect_stream_config = None;
         self.connect_email = None;
@@ -7727,6 +7759,7 @@ impl App {
         let scrub_cache = if !self.cache.connect_authenticated
             && (was_authenticated || explicit_logout || panel_session_cleared)
         {
+            self.record_connect_token_scrub(scrub_target.clone());
             if explicit_logout || panel_session_cleared {
                 self.clear_connect_session_state();
             }
@@ -10146,6 +10179,13 @@ impl App {
 
     pub fn invalidate_fork_session(&mut self) {
         if self.cache.chain().is_blake2b() {
+            if self.pending_connect_token_scrub.is_none() {
+                let target = self.connect_cache_scrub_target();
+                self.record_connect_token_scrub(target);
+            }
+            crate::services::connect::client::cache::bump_token_scrub_epoch(
+                &self.datadir.network_directory(self.cache.chain()),
+            );
             self.revoke_claim();
             if let Some(daemon) = &self.daemon {
                 daemon.invalidate_connect_session();

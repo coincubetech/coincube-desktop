@@ -84,6 +84,10 @@ fn shown_error(error: &Error) -> String {
         Error::XpubNetwork => "El xpub es de otra red.".into(),
         Error::TxidNotMatch => "El txid del PSBT importado no coincide con este PSBT.".into(),
         Error::InsanePsbt => "El PSBT no es válido.".into(),
+        Error::UnsupportedSighash(e) => format!(
+            "El PSBT usa un tipo de firma no admitido para este Vault: {}",
+            inner(e.to_string())
+        ),
         Error::OutpointNotOwned => {
             "La importación falló. El PSBT no pertenece a la cartera o ya se gastó.".into()
         }

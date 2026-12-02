@@ -3,8 +3,13 @@ use async_fd_lock::LockWrite;
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::SeekFrom;
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, OnceLock,
+};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncSeekExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,6 +18,62 @@ use super::auth::AccessTokenResponse;
 
 pub const CONNECT_CACHE_FILENAME: &str = "connect.json";
 const REREGISTER_LOCK_FILENAME_PREFIX: &str = "connect-reregister-";
+
+fn scrub_epoch_key(network_dir: &NetworkDirectory) -> PathBuf {
+    let path = network_dir.path();
+    let mut existing = path;
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+            _ => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn scrub_epoch_counter(network_dir: &NetworkDirectory) -> Arc<AtomicU64> {
+    static EPOCHS: OnceLock<Mutex<HashMap<PathBuf, Arc<AtomicU64>>>> = OnceLock::new();
+    let map = EPOCHS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = scrub_epoch_key(network_dir);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(AtomicU64::new(1)))
+        .clone()
+}
+
+/// Snapshot the current Connect token scrub epoch for `network_dir`
+/// synchronously before spawning an async task that writes bearer tokens.
+pub fn current_token_scrub_epoch(network_dir: &NetworkDirectory) -> u64 {
+    scrub_epoch_counter(network_dir).load(Ordering::SeqCst)
+}
+
+/// Advance the Connect token scrub epoch for `network_dir` synchronously on
+/// sign-out, revocation, teardown, or cache scrub so any in-flight async token
+/// write captured earlier aborts before or under the cache write lock.
+pub fn bump_token_scrub_epoch(network_dir: &NetworkDirectory) -> u64 {
+    scrub_epoch_counter(network_dir).fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Advance the Connect token scrub epoch synchronously across `chains`.
+pub fn bump_token_scrub_epoch_for_chains(
+    datadir: &crate::dir::CoincubeDirectory,
+    chains: impl IntoIterator<Item = crate::chain::ChainId>,
+) {
+    for chain in chains {
+        bump_token_scrub_epoch(&datadir.network_directory(chain));
+    }
+}
 
 fn reregister_lock_path(network_dir: &NetworkDirectory, email: &str) -> std::path::PathBuf {
     let normalized = email.trim().to_ascii_lowercase();
@@ -377,6 +438,7 @@ pub async fn update_connect_cache(
         action,
         None,
         Issuer::for_action(action),
+        None,
     )
     .await
 }
@@ -402,6 +464,29 @@ pub async fn persist_refreshed_tokens(
         CacheAccountAction::PreserveSelection,
         Some(CacheUpdateGuard::RefreshToken(previous_refresh_token)),
         Issuer::Keep,
+        None,
+    )
+    .await
+}
+
+/// Like [`persist_refreshed_tokens`], additionally aborting before file
+/// creation and under the cache write lock if `network_dir`'s scrub epoch
+/// advanced since `expected_scrub_epoch`.
+pub async fn persist_refreshed_tokens_with_scrub_epoch(
+    network_dir: &NetworkDirectory,
+    email: &str,
+    previous_refresh_token: &str,
+    tokens: &AccessTokenResponse,
+    expected_scrub_epoch: u64,
+) -> Result<AccessTokenResponse, ConnectCacheError> {
+    update_connect_cache_inner(
+        network_dir,
+        tokens,
+        email,
+        CacheAccountAction::PreserveSelection,
+        Some(CacheUpdateGuard::RefreshToken(previous_refresh_token)),
+        Issuer::Keep,
+        Some(expected_scrub_epoch),
     )
     .await
 }
@@ -422,6 +507,29 @@ pub async fn persist_restored_tokens(
         CacheAccountAction::Activate,
         Some(CacheUpdateGuard::RestoreSnapshot(started_from)),
         Issuer::Set(None),
+        None,
+    )
+    .await
+}
+
+/// Like [`persist_restored_tokens`], additionally aborting before file creation
+/// and under the cache write lock if `network_dir`'s scrub epoch advanced since
+/// `expected_scrub_epoch`.
+pub async fn persist_restored_tokens_with_scrub_epoch(
+    network_dir: &NetworkDirectory,
+    email: &str,
+    tokens: &AccessTokenResponse,
+    started_from: &ConnectCache,
+    expected_scrub_epoch: u64,
+) -> Result<AccessTokenResponse, ConnectCacheError> {
+    update_connect_cache_inner(
+        network_dir,
+        tokens,
+        email,
+        CacheAccountAction::Activate,
+        Some(CacheUpdateGuard::RestoreSnapshot(started_from)),
+        Issuer::Set(None),
+        Some(expected_scrub_epoch),
     )
     .await
 }
@@ -444,6 +552,30 @@ pub async fn persist_served_tokens(
         CacheAccountAction::Activate,
         Some(CacheUpdateGuard::RestoreSnapshot(started_from)),
         Issuer::Set(issuer),
+        None,
+    )
+    .await
+}
+
+/// Like [`persist_served_tokens`], additionally aborting before file creation
+/// and under the cache write lock if `network_dir`'s scrub epoch advanced since
+/// `expected_scrub_epoch` was captured synchronously when spawning the save.
+pub async fn persist_served_tokens_with_scrub_epoch(
+    network_dir: &NetworkDirectory,
+    email: &str,
+    tokens: &AccessTokenResponse,
+    started_from: &ConnectCache,
+    issuer: Option<&str>,
+    expected_scrub_epoch: u64,
+) -> Result<AccessTokenResponse, ConnectCacheError> {
+    update_connect_cache_inner(
+        network_dir,
+        tokens,
+        email,
+        CacheAccountAction::Activate,
+        Some(CacheUpdateGuard::RestoreSnapshot(started_from)),
+        Issuer::Set(issuer),
+        Some(expected_scrub_epoch),
     )
     .await
 }
@@ -463,6 +595,29 @@ pub async fn update_connect_cache_for_login(
         CacheAccountAction::NewLogin,
         Some(CacheUpdateGuard::LoginSnapshot(started_from)),
         Issuer::Set(None),
+        None,
+    )
+    .await
+}
+
+/// Like [`update_connect_cache_for_login`], additionally aborting before file
+/// creation and under the cache write lock if `network_dir`'s scrub epoch
+/// advanced since `expected_scrub_epoch`.
+pub async fn update_connect_cache_for_login_with_scrub_epoch(
+    network_dir: &NetworkDirectory,
+    tokens: &AccessTokenResponse,
+    email: &str,
+    started_from: &ConnectCache,
+    expected_scrub_epoch: u64,
+) -> Result<AccessTokenResponse, ConnectCacheError> {
+    update_connect_cache_inner(
+        network_dir,
+        tokens,
+        email,
+        CacheAccountAction::NewLogin,
+        Some(CacheUpdateGuard::LoginSnapshot(started_from)),
+        Issuer::Set(None),
+        Some(expected_scrub_epoch),
     )
     .await
 }
@@ -474,7 +629,16 @@ async fn update_connect_cache_inner(
     action: CacheAccountAction,
     guard: Option<CacheUpdateGuard<'_>>,
     issuer: Issuer<'_>,
+    expected_scrub_epoch: Option<u64>,
 ) -> Result<AccessTokenResponse, ConnectCacheError> {
+    if let Some(expected) = expected_scrub_epoch {
+        if current_token_scrub_epoch(network_dir) != expected {
+            return Err(ConnectCacheError::Unexpected(
+                "Connect session was signed out or scrubbed before cache write started".into(),
+            ));
+        }
+    }
+
     let mut path = network_dir.path().to_path_buf();
     path.push(CONNECT_CACHE_FILENAME);
 
@@ -484,6 +648,14 @@ async fn update_connect_cache_inner(
         .lock_write()
         .await
         .map_err(|e| ConnectCacheError::ReadingFile(format!("Locking file: {:?}", e)))?;
+
+    if let Some(expected) = expected_scrub_epoch {
+        if current_token_scrub_epoch(network_dir) != expected {
+            return Err(ConnectCacheError::Unexpected(
+                "Connect session was signed out or scrubbed before cache write committed".into(),
+            ));
+        }
+    }
 
     let mut file_content = Vec::new();
     file.read_to_end(&mut file_content)
@@ -742,10 +914,26 @@ pub async fn clear_tokens_for_email(
     email: &str,
     expected_issuer: Option<&str>,
 ) -> Result<bool, ConnectCacheError> {
+    clear_tokens_locked(network_dir, Some(email), expected_issuer).await
+}
+
+/// Scrub the stored bearer tokens for `email` (or, when `email` is `None`, the
+/// cache's currently active account) in `network_dir`'s `connect.json` when the
+/// matching entry was issued by `expected_issuer`.
+///
+/// Advances `network_dir`'s scrub epoch both on missing files and while holding
+/// the cache file write lock so no concurrent in-flight token save can restore
+/// scrubbed tokens.
+async fn clear_tokens_locked(
+    network_dir: &NetworkDirectory,
+    email: Option<&str>,
+    expected_issuer: Option<&str>,
+) -> Result<bool, ConnectCacheError> {
     let mut path = network_dir.path().to_path_buf();
     path.push(CONNECT_CACHE_FILENAME);
 
     if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        bump_token_scrub_epoch(network_dir);
         return Ok(false);
     }
 
@@ -755,6 +943,10 @@ pub async fn clear_tokens_for_email(
         .lock_write()
         .await
         .map_err(|e| ConnectCacheError::ReadingFile(format!("Locking file: {:?}", e)))?;
+
+    // Bump under the write lock so any in-flight writer waiting on this lock
+    // observes the new epoch and aborts instead of writing stale tokens back.
+    bump_token_scrub_epoch(network_dir);
 
     let mut file_content = Vec::new();
     file.read_to_end(&mut file_content)
@@ -767,10 +959,21 @@ pub async fn clear_tokens_for_email(
     let mut cache = serde_json::from_slice::<ConnectCache>(&file_content)
         .map_err(|e| ConnectCacheError::ReadingFile(format!("Parsing cache file: {}", e)))?;
 
+    let target_email = match email {
+        Some(email) => email.to_string(),
+        None => match cache.active_account() {
+            Some(account) => account.email.clone(),
+            None => match cache.active_email.clone() {
+                Some(email) => email,
+                None => return Ok(false),
+            },
+        },
+    };
+
     let Some(account) = cache
         .accounts
         .iter_mut()
-        .find(|a| a.email == email && a.issued_by(expected_issuer))
+        .find(|a| a.email == target_email && a.issued_by(expected_issuer))
     else {
         return Ok(false);
     };
@@ -787,7 +990,7 @@ pub async fn clear_tokens_for_email(
         account.reregister_claim = None;
         changed = true;
     }
-    if cache.active_email.as_deref() == Some(email) {
+    if cache.active_email.as_deref() == Some(target_email.as_str()) {
         cache.active_email = None;
         changed = true;
     }
@@ -821,10 +1024,23 @@ pub async fn clear_tokens_in_chain_folders(
     chains: impl IntoIterator<Item = crate::chain::ChainId>,
     expected_issuer: Option<&str>,
 ) -> Vec<crate::chain::ChainId> {
+    clear_tokens_in_chain_folders_for_email_or_active(datadir, Some(email), chains, expected_issuer)
+        .await
+}
+
+/// Scrub the stored bearer tokens across `chains` for `email`, or for each
+/// folder's active account when `email` is `None` (e.g. cold-start session
+/// rejection before the account email was resolved in memory).
+pub async fn clear_tokens_in_chain_folders_for_email_or_active(
+    datadir: &crate::dir::CoincubeDirectory,
+    email: Option<&str>,
+    chains: impl IntoIterator<Item = crate::chain::ChainId>,
+    expected_issuer: Option<&str>,
+) -> Vec<crate::chain::ChainId> {
     let mut cleared = Vec::new();
     for chain in chains {
         let dir = datadir.network_directory(chain);
-        match clear_tokens_for_email(&dir, email, expected_issuer).await {
+        match clear_tokens_locked(&dir, email, expected_issuer).await {
             Ok(true) => cleared.push(chain),
             Ok(false) => {}
             Err(error) => {
@@ -2753,5 +2969,133 @@ mod tests {
             accounts: vec![alice_btc.clone()],
         };
         assert!(single_scrubbed.active_account().is_none());
+    }
+
+    #[tokio::test]
+    async fn in_flight_persist_served_tokens_aborts_after_scrub_even_with_post_scrub_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = NetworkDirectory::new(root.path().to_path_buf());
+        let email = "alice@example.com";
+
+        // 1. Seed connect.json with live tokens.
+        let initial = ConnectCache::default();
+        super::persist_served_tokens(&dir, email, &tokens("initial"), &initial, None)
+            .await
+            .unwrap();
+
+        // 2. Capture the scrub epoch synchronously as save_served_session does
+        //    before its async task runs or reads its snapshot.
+        let captured_epoch = super::current_token_scrub_epoch(&dir);
+
+        // 3. Sign-out / teardown scrubs connect.json before the in-flight save
+        //    has even read its snapshot.
+        assert!(super::clear_tokens_for_email(&dir, email, None)
+            .await
+            .unwrap());
+        let scrubbed_snapshot = ConnectCache::from_file(&dir).unwrap();
+        assert!(scrubbed_snapshot.active_account().is_none());
+
+        // 4. The in-flight save now reads the post-scrub snapshot and attempts
+        //    to commit using its pre-scrub epoch: must abort without rewriting tokens!
+        let err = super::persist_served_tokens_with_scrub_epoch(
+            &dir,
+            email,
+            &tokens("stale-in-flight"),
+            &scrubbed_snapshot,
+            None,
+            captured_epoch,
+        )
+        .await
+        .expect_err("stale in-flight persist_served_tokens must abort after scrub");
+        assert!(
+            err.to_string().contains("signed out or scrubbed"),
+            "unexpected error: {}",
+            err
+        );
+
+        let after = ConnectCache::from_file(&dir).unwrap();
+        assert!(after.active_account().is_none());
+        let acct = after.accounts.iter().find(|a| a.email == email).unwrap();
+        assert!(acct.tokens.access_token.is_empty());
+        assert!(acct.tokens.refresh_token.is_empty());
+
+        // 5. Same guarantee when connect.json did not exist yet when scrubbed.
+        let empty_root = tempfile::tempdir().unwrap();
+        let empty_dir = NetworkDirectory::new(empty_root.path().to_path_buf());
+        let empty_epoch = super::current_token_scrub_epoch(&empty_dir);
+        assert!(!super::clear_tokens_for_email(&empty_dir, email, None)
+            .await
+            .unwrap());
+        assert!(super::persist_served_tokens_with_scrub_epoch(
+            &empty_dir,
+            email,
+            &tokens("stale-before-create"),
+            &ConnectCache::default(),
+            None,
+            empty_epoch,
+        )
+        .await
+        .is_err());
+        assert!(!empty_dir.path().join(CONNECT_CACHE_FILENAME).exists());
+
+        // 6. A fresh sign-in capturing the new epoch succeeds cleanly.
+        let fresh_epoch = super::current_token_scrub_epoch(&dir);
+        super::persist_served_tokens_with_scrub_epoch(
+            &dir,
+            email,
+            &tokens("fresh-login"),
+            &after,
+            None,
+            fresh_epoch,
+        )
+        .await
+        .expect("fresh login with current epoch must succeed");
+        assert_eq!(
+            ConnectCache::from_file(&dir)
+                .unwrap()
+                .active_account()
+                .unwrap()
+                .tokens
+                .access_token,
+            "fresh-login-access"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_tokens_with_none_email_scrubs_active_account_on_cold_start() {
+        use crate::chain::ChainId;
+        use crate::dir::CoincubeDirectory;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let bitcoin = datadir.network_directory(ChainId::Bitcoin);
+        std::fs::create_dir_all(bitcoin.path()).unwrap();
+
+        let mut cache = ConnectCache::default();
+        cache.upsert_credential_from(
+            "alice@example.com",
+            tokens("cold-btc"),
+            CacheAccountAction::NewLogin,
+            super::Issuer::Set(None),
+        );
+        std::fs::write(
+            bitcoin.path().join(CONNECT_CACHE_FILENAME),
+            serde_json::to_vec(&cache).unwrap(),
+        )
+        .unwrap();
+
+        let cleared = super::clear_tokens_in_chain_folders_for_email_or_active(
+            &datadir,
+            None,
+            ChainId::ALL,
+            None,
+        )
+        .await;
+        assert_eq!(cleared, vec![ChainId::Bitcoin]);
+
+        let after = ConnectCache::from_file(&bitcoin).unwrap();
+        assert!(after.active_account().is_none());
+        assert!(after.accounts[0].tokens.access_token.is_empty());
+        assert!(after.accounts[0].tokens.refresh_token.is_empty());
     }
 }

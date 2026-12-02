@@ -2137,6 +2137,7 @@ impl Tab {
         let cube = app.cube_settings().clone();
         let datadir = app.datadir().clone();
         app.invalidate_fork_session();
+        let scrub = app.take_pending_connect_token_scrub();
         app::session::close_cube(&cube.id);
         // Dropping the fork App drops signing/export panels and its
         // wallet. EmbeddedDaemon Drop uses fork-scoped safe cleanup;
@@ -2151,7 +2152,10 @@ impl Tab {
         home.set_error(if capability_revoked {
             "Bitcoin Blake2b is disabled or its availability could not be verified. Check Global Settings before reopening this Cube."
         } else { "Connect session changed. Reopen this Cube after the account check finishes." });
-        (home, Task::batch([startup, adopted]).map(Message::Launch))
+        (
+            home,
+            Task::batch([Task::batch([startup, adopted]).map(Message::Launch), scrub]),
+        )
     }
 
     fn apply_launcher_auth_change(

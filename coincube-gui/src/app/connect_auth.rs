@@ -44,6 +44,7 @@ impl App {
         });
         let datadir = self.cache.datadir_path.clone();
         let chain = self.cache.chain();
+        let scrub_epoch = cache::current_token_scrub_epoch(&datadir.network_directory(chain));
         if previous_refresh_token.is_some() {
             self.in_app_refresh_commit = Some((epoch, self.connect_auth.clone()));
         }
@@ -55,32 +56,38 @@ impl App {
                     expires_at: chrono::Utc::now().timestamp() + 30 * 24 * 60 * 60,
                 };
                 let network_dir = datadir.network_directory(chain);
-                let persisted =
-                    if let Err(error) = tokio::fs::create_dir_all(network_dir.path()).await {
-                        Err(cache::ConnectCacheError::WritingFile(error.to_string()))
-                    } else if let Some(previous) = previous_refresh_token.as_deref() {
-                        persist_in_app_refresh(
-                            &network_dir,
-                            &login.user.email,
-                            &tokens,
-                            previous,
-                            current_auth,
-                            restore_snapshot.as_ref(),
-                        )
-                        .await
-                    } else if let Some(snapshot) = snapshot.as_ref() {
-                        cache::update_connect_cache_for_login(
-                            &network_dir,
-                            &tokens,
-                            &login.user.email,
-                            snapshot,
-                        )
-                        .await
-                    } else {
-                        Err(cache::ConnectCacheError::Unexpected(
-                            "OTP cache snapshot unavailable".into(),
-                        ))
-                    };
+                let persisted = if cache::current_token_scrub_epoch(&network_dir) != scrub_epoch {
+                    Err(cache::ConnectCacheError::Unexpected(
+                        "Connect session was signed out or scrubbed before cache write started"
+                            .into(),
+                    ))
+                } else if let Err(error) = tokio::fs::create_dir_all(network_dir.path()).await {
+                    Err(cache::ConnectCacheError::WritingFile(error.to_string()))
+                } else if let Some(previous) = previous_refresh_token.as_deref() {
+                    persist_in_app_refresh(
+                        &network_dir,
+                        &login.user.email,
+                        &tokens,
+                        previous,
+                        current_auth,
+                        restore_snapshot.as_ref(),
+                        scrub_epoch,
+                    )
+                    .await
+                } else if let Some(snapshot) = snapshot.as_ref() {
+                    cache::update_connect_cache_for_login_with_scrub_epoch(
+                        &network_dir,
+                        &tokens,
+                        &login.user.email,
+                        snapshot,
+                        scrub_epoch,
+                    )
+                    .await
+                } else {
+                    Err(cache::ConnectCacheError::Unexpected(
+                        "OTP cache snapshot unavailable".into(),
+                    ))
+                };
                 if let Err(error) = &persisted {
                     tracing::warn!("In-app Connect auth cache commit rejected: {error}");
                 }
@@ -322,6 +329,7 @@ async fn persist_in_app_refresh(
     previous: &str,
     current_auth: Option<Arc<tokio::sync::RwLock<AccessTokenResponse>>>,
     restore_snapshot: Option<&RestoreAuthSnapshot>,
+    scrub_epoch: u64,
 ) -> Result<AccessTokenResponse, cache::ConnectCacheError> {
     if let Some(current_auth) = current_auth {
         let mut current = current_auth.write().await;
@@ -346,6 +354,7 @@ async fn persist_in_app_refresh(
                 tokens,
                 previous,
                 restore_snapshot,
+                scrub_epoch,
             )
             .await;
             if let Ok(accepted) = &result {
@@ -354,7 +363,15 @@ async fn persist_in_app_refresh(
             result
         }
     } else {
-        persist_in_app_refresh_tokens(network_dir, email, tokens, previous, restore_snapshot).await
+        persist_in_app_refresh_tokens(
+            network_dir,
+            email,
+            tokens,
+            previous,
+            restore_snapshot,
+            scrub_epoch,
+        )
+        .await
     }
 }
 
@@ -364,10 +381,25 @@ async fn persist_in_app_refresh_tokens(
     tokens: &AccessTokenResponse,
     previous: &str,
     restore_snapshot: Option<&RestoreAuthSnapshot>,
+    scrub_epoch: u64,
 ) -> Result<AccessTokenResponse, cache::ConnectCacheError> {
     if let Some(snapshot) = restore_snapshot {
-        cache::persist_restored_tokens(network_dir, email, tokens, &snapshot.cache).await
+        cache::persist_restored_tokens_with_scrub_epoch(
+            network_dir,
+            email,
+            tokens,
+            &snapshot.cache,
+            scrub_epoch,
+        )
+        .await
     } else {
-        cache::persist_refreshed_tokens(network_dir, email, previous, tokens).await
+        cache::persist_refreshed_tokens_with_scrub_epoch(
+            network_dir,
+            email,
+            previous,
+            tokens,
+            scrub_epoch,
+        )
+        .await
     }
 }

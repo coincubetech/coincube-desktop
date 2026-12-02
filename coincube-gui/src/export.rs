@@ -140,6 +140,7 @@ pub enum Error {
     XpubNetwork,
     TxidNotMatch,
     InsanePsbt,
+    UnsupportedSighash(coincube_core::spend::VaultSighashError),
     OutpointNotOwned,
     UnknownFormat,
 }
@@ -170,6 +171,7 @@ impl Display for Error {
             Error::XpubNetwork => write!(f, "Xpub is for another network"),
             Error::TxidNotMatch => write!(f, "The imported PSBT txid doesn't match this PSBT"),
             Error::InsanePsbt => write!(f, "The Psbt is not sane"),
+            Error::UnsupportedSighash(e) => write!(f, "Unsupported Vault sighash: {e}"),
             Error::OutpointNotOwned => write!(
                 f,
                 "Import failed. The PSBT either doesn't belong to the wallet or has already been spent."
@@ -728,7 +730,7 @@ pub async fn import_psbt_str(
     if !info.chain_id.is_some_and(|c| c.is_blake2b()) {
         if let Some(vault) = descr.as_vault() {
             coincube_core::spend::validate_bitcoin_vault_sighash(vault.is_taproot(), &psbt)
-                .map_err(|_| Error::InsanePsbt)?;
+                .map_err(Error::UnsupportedSighash)?;
         }
     }
 
@@ -1816,7 +1818,15 @@ mod tests {
             Ok(json!({})),
         )
         .await;
-        assert!(matches!(rejected_unified_sighash, Err(Error::InsanePsbt)));
+        assert!(matches!(
+            rejected_unified_sighash,
+            Err(Error::UnsupportedSighash(
+                coincube_core::spend::VaultSighashError::UnsupportedRequestedSighash {
+                    input: 0,
+                    sighash: 0x21,
+                }
+            ))
+        ));
 
         let mut bitcoin_psbt = unsafe_psbt.clone();
         bitcoin_psbt.inputs[0].sighash_type = None;
@@ -1941,8 +1951,16 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(rejected, Err(Error::InsanePsbt)),
-            "non-SIGHASH_ALL Bitcoin Vault PSBT must be rejected at import, got {:?}",
+            matches!(
+                rejected,
+                Err(Error::UnsupportedSighash(
+                    coincube_core::spend::VaultSighashError::UnsupportedRequestedSighash {
+                        input: 0,
+                        sighash: 0x81,
+                    }
+                ))
+            ),
+            "non-SIGHASH_ALL Bitcoin Vault PSBT must be rejected with UnsupportedSighash at import, got {:?}",
             rejected
         );
     }
@@ -2098,6 +2116,12 @@ mod tests {
             Error::XpubNetwork,
             Error::TxidNotMatch,
             Error::InsanePsbt,
+            Error::UnsupportedSighash(
+                coincube_core::spend::VaultSighashError::UnsupportedRequestedSighash {
+                    input: 0,
+                    sighash: 0x81,
+                },
+            ),
             Error::OutpointNotOwned,
             Error::UnknownFormat,
             Error::EncryptionFailed,

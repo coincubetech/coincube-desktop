@@ -1226,3 +1226,74 @@ fn a_local_cube_never_presents_another_hosts_saved_session() {
         assert_bitcoin_untouched(root.path(), &before);
     });
 }
+
+/// Regression for Tab::finish_update dropping App::update's Task when tearing
+/// down a Connect-served BTCB2 Cube: the Connect token scrub for the fork chain
+/// folder MUST still run on the returned teardown Task while leaving Bitcoin's
+/// connect.json untouched (invariant I3).
+#[test]
+fn tab_finish_update_teardown_of_connect_served_cube_still_scrubs_fork_tokens() {
+    use crate::gui::tab::{Message as TabMessage, State, Tab};
+    use crate::services::connect::grpc::ConnectStreamMessage as M;
+    use iced::futures::StreamExt;
+
+    let _guard = crate::app::session::test_guard();
+    runtime().block_on(async {
+        for trigger in ["session-ended", "log-out"] {
+            let root = tempfile::tempdir().unwrap();
+            let before = seed_bitcoin(root.path(), CUBE_TOKEN);
+            let fork = served_cube_with_stream(root.path(), "returned-device").await;
+            assert!(fork.requires_connect());
+            assert_eq!(
+                fork_entry(root.path()).unwrap().tokens.access_token,
+                CUBE_TOKEN
+            );
+
+            let mut tab = Tab::new(1, State::App(fork));
+            let msg = match trigger {
+                "session-ended" => TabMessage::Run(Message::ConnectStream(M::SessionEnded(
+                    "token expired".into(),
+                ))),
+                "log-out" => TabMessage::Run(Message::View(view::Message::ConnectAccount(
+                    view::ConnectAccountMessage::LogOut,
+                ))),
+                _ => unreachable!(),
+            };
+
+            let task = tab.update(msg);
+            assert!(
+                matches!(tab.state, State::Home(_)),
+                "{}: Tab::finish_update must tear down the Connect-served App",
+                trigger
+            );
+
+            if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                while stream.next().await.is_some() {}
+            }
+
+            let entry = fork_entry(root.path()).unwrap();
+            assert!(
+                entry.tokens.access_token.is_empty(),
+                "{}: fork access_token must be scrubbed on disk",
+                trigger
+            );
+            assert!(
+                entry.tokens.refresh_token.is_empty(),
+                "{}: fork refresh_token must be scrubbed on disk",
+                trigger
+            );
+            assert_eq!(entry.tokens.expires_at, 0, "{}", trigger);
+            let fork_dir = CoincubeDirectory::new(root.path().to_path_buf())
+                .network_directory(crate::chain::ChainId::BitcoinBlake2b);
+            assert!(
+                ConnectCache::from_file(&fork_dir)
+                    .unwrap()
+                    .active_account()
+                    .is_none(),
+                "{}: fork active_account must be None after scrub",
+                trigger
+            );
+            assert_bitcoin_untouched(root.path(), &before);
+        }
+    });
+}
