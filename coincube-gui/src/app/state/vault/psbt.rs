@@ -215,6 +215,12 @@ pub const SPLIT_KEY_CHECKING_COPY: &str =
 /// Shown when the last positive re-qualification has lapsed.
 pub const SPLIT_KEY_STALE_COPY: &str =
     "The split key needs checking again before this split can be signed or sent.";
+/// Shown by a signer that cannot take the replay acknowledgement (Transfer)
+/// once its signatures finalize into a spend replayable on Bitcoin.
+pub const REPLAYABLE_ELSEWHERE_COPY: &str = "These signatures can also spend your Bitcoin on the other chain. To broadcast anyway, open this transaction from the Vault's PSBTs and confirm there.";
+/// Shown by a signer that cannot re-qualify a split key (Transfer) for a
+/// spend this Cube recorded as a split-key split.
+pub const SPLIT_KEY_ELSEWHERE_COPY: &str = "This transaction spends a split key that must be checked again first. To broadcast it, open this transaction from the Vault's PSBTs and confirm there.";
 
 /// State of [`PsbtState::split_key_check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2527,6 +2533,16 @@ impl SignModal {
         }
     }
 
+    /// Show `notice` in the picker, where signing failures appear.
+    pub fn show_signer_notice(&mut self, notice: &str) {
+        self.signer_notice = Some(notice.to_string());
+    }
+
+    #[cfg(test)]
+    pub fn signer_notice(&self) -> Option<&str> {
+        self.signer_notice.as_deref()
+    }
+
     /// True while the nested Keychain flow has a signature merged into the
     /// PSBT but not yet durably persisted. The picker must not close on
     /// threshold until this resolves, so a persist failure can mark the row
@@ -3631,6 +3647,34 @@ pub(crate) fn signatures_finalize(wallet: &Wallet, psbt: &Psbt) -> bool {
             .signatures_complete();
     }
     bitcoin_witness_finalizes(wallet, psbt)
+}
+
+/// Why a spend whose signatures finalize may still not be broadcast from a
+/// screen that offers neither the replay acknowledgement nor split-key
+/// re-qualification (Transfer). It refuses what [`PsbtState::broadcast_ready`]
+/// refuses without either: on Bitcoin Blake2b, a replayable spend
+/// ([`ReplayReview::broadcast_ready`] with no acknowledgement) and any spend
+/// this Cube recorded as a split-key split, whose key only the PSBT screen
+/// re-qualifies. The Bitcoin family needs neither, so nothing is refused
+/// there. Finalization itself is [`signatures_finalize`]'s to judge.
+pub(crate) fn refusal_without_acknowledgement(
+    wallet: &Wallet,
+    psbt: &Psbt,
+    cache: &Cache,
+) -> Option<&'static str> {
+    if !wallet.chain.is_blake2b() {
+        return None;
+    }
+    if cache
+        .recorded_split_key(psbt.unsigned_tx.compute_txid())
+        .is_some()
+    {
+        return Some(SPLIT_KEY_ELSEWHERE_COPY);
+    }
+    let secp = secp256k1::Secp256k1::verification_only();
+    let review = ReplayReview::for_wallet(&wallet.main_descriptor, psbt, &secp);
+    (review.signatures_complete() && !review.broadcast_ready(&[]))
+        .then_some(REPLAYABLE_ELSEWHERE_COPY)
 }
 
 /// The Bitcoin-family finalization check behind [`signatures_finalize`].

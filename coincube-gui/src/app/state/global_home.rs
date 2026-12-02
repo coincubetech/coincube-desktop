@@ -1353,7 +1353,7 @@ impl State for GlobalHome {
             Message::View(view::Message::ShowQrCode(_)) => self.show_transfer_address_qr(),
             Message::View(view::Message::Close) => self.close_transfer_modal(),
             Message::TransferSignerResult { request, result } => {
-                self.on_transfer_signer_result(daemon, request, *result)
+                self.on_transfer_signer_result(daemon, cache, request, *result)
             }
             // The Transfer signer's own results arrive tagged (above); an
             // untagged one belongs to another panel's signer.
@@ -1572,6 +1572,16 @@ impl GlobalHome {
         let Some(spend_tx) = &self.transfer_spend_tx else {
             return Task::none();
         };
+        if let Some(refusal) = self.wallet.as_ref().and_then(|wallet| {
+            crate::app::state::vault::psbt::refusal_without_acknowledgement(
+                wallet,
+                &spend_tx.psbt,
+                cache,
+            )
+        }) {
+            self.transfer_signed = false;
+            return Task::done(Message::View(view::Message::ShowError(refusal.to_string())));
+        }
         let Some(daemon) = daemon else {
             return Task::none();
         };
@@ -2057,6 +2067,7 @@ impl GlobalHome {
     fn on_transfer_signer_result(
         &mut self,
         daemon: Option<Arc<dyn Daemon + Sync + Send>>,
+        cache: &Cache,
         request: (u64, u64, TransferDirection),
         result: Message,
     ) -> Task<Message> {
@@ -2064,7 +2075,9 @@ impl GlobalHome {
             return Task::none();
         }
         match result {
-            Message::Updated(result) => self.on_transfer_signing_updated(daemon, request, result),
+            Message::Updated(result) => {
+                self.on_transfer_signing_updated(daemon, cache, request, result)
+            }
             message => self.update_transfer_signer(daemon, message),
         }
     }
@@ -2072,6 +2085,7 @@ impl GlobalHome {
     fn on_transfer_signing_updated(
         &mut self,
         daemon: Option<Arc<dyn Daemon + Sync + Send>>,
+        cache: &Cache,
         request: (u64, u64, TransferDirection),
         result: Result<(), crate::app::error::Error>,
     ) -> Task<Message> {
@@ -2089,9 +2103,23 @@ impl GlobalHome {
                 let finalizes = wallet.as_ref().is_some_and(|wallet| {
                     crate::app::state::vault::psbt::signatures_finalize(wallet, &spend_tx.psbt)
                 });
-                if let Some(completion) =
-                    transfer_signing_completion_message(persisted, finalizes, Some(request))
-                {
+                // Transfer has no replay acknowledgement: a spend that needs
+                // one is finished from the Vault's PSBTs instead.
+                let refusal = wallet.as_ref().filter(|_| finalizes).and_then(|wallet| {
+                    crate::app::state::vault::psbt::refusal_without_acknowledgement(
+                        wallet,
+                        &spend_tx.psbt,
+                        cache,
+                    )
+                });
+                if let Some(refusal) = refusal {
+                    sign_modal.show_signer_notice(refusal);
+                }
+                if let Some(completion) = transfer_signing_completion_message(
+                    persisted,
+                    finalizes && refusal.is_none(),
+                    Some(request),
+                ) {
                     return Task::batch(vec![
                         task,
                         Task::done(Message::View(view::Message::Home(completion))),
@@ -7646,6 +7674,15 @@ mod tests {
             f: &crate::app::state::vault::test_support::unified::Fixture,
             spend: Psbt,
         ) -> (GlobalHome, Arc<RecordingDaemon>) {
+            signing_home_on(f, spend, crate::chain::ChainId::Bitcoin)
+        }
+
+        /// [`signing_home`] with the Vault on `chain`.
+        fn signing_home_on(
+            f: &crate::app::state::vault::test_support::unified::Fixture,
+            spend: Psbt,
+            chain: crate::chain::ChainId,
+        ) -> (GlobalHome, Arc<RecordingDaemon>) {
             use crate::app::state::vault::test_support::unified::signer;
             let (mut home, _) = home_on_transfer_screen();
             let master = signer(21);
@@ -7653,7 +7690,7 @@ mod tests {
             assert_eq!(master.fingerprint(&secp), f.signers[0].fingerprint(&secp));
             home.wallet = Some(Arc::new(
                 Wallet::new(f.descriptor.clone())
-                    .with_chain(crate::chain::ChainId::Bitcoin)
+                    .with_chain(chain)
                     .with_signer(crate::signer::Signer::new(master)),
             ));
             let daemon = Arc::new(RecordingDaemon::default());
@@ -7960,6 +7997,144 @@ mod tests {
             assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
             assert!(!home.is_sending);
             assert_eq!(home.current_view.step, 2);
+        }
+
+        /// On Bitcoin Blake2b, signatures that finalize into a spend
+        /// replayable on Bitcoin do not sign the transfer: Transfer has no
+        /// acknowledgement to take, so the signer stays open saying where to
+        /// finish it, and Confirm broadcasts nothing, even if the signed flag
+        /// were set some other way.
+        #[test]
+        fn a_replayable_blake2b_transfer_is_not_signed_and_never_broadcast() {
+            use crate::app::state::vault::psbt::{signatures_finalize, REPLAYABLE_ELSEWHERE_COPY};
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home_on(
+                &f,
+                legacy(&f.psbt, &f.signers[1]),
+                crate::chain::ChainId::BitcoinBlake2b,
+            );
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(home.signer_is_open());
+            let request = home.transfer_psbt_ready_for.expect("request");
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+
+            // A signer that makes ordinary signatures completes the path.
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                Message::TransferSignerResult {
+                    request,
+                    result: Box::new(Message::Signed(
+                        f.signers[0].fingerprint(&secp),
+                        Ok(legacy(&unsigned, &f.signers[0])),
+                    )),
+                },
+            );
+            let signed = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            assert_eq!(daemon.saved.lock().unwrap().last(), Some(&signed));
+            let wallet = home.wallet.clone().unwrap();
+            assert!(signatures_finalize(&wallet, &signed), "{:?}", log);
+            let secp =
+                coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::verification_only();
+            assert!(crate::app::state::vault::replay::ReplayReview::for_wallet(
+                &wallet.main_descriptor,
+                &signed,
+                &secp
+            )
+            .status()
+            .needs_acknowledgement());
+            assert!(
+                !log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(!home.transfer_signed);
+            assert!(home.signer_is_open());
+            let Modal::Sign(sign_modal) = &home.modal else {
+                panic!("the signer is open");
+            };
+            assert_eq!(sign_modal.signer_notice(), Some(REPLAYABLE_ELSEWHERE_COPY));
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+
+            home.transfer_signed = true;
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+            assert!(
+                log.iter()
+                    .any(|message| message.contains(REPLAYABLE_ELSEWHERE_COPY)),
+                "{:?}",
+                log
+            );
+            assert!(!home.transfer_signed);
+            assert!(!home.is_sending);
+            assert_eq!(home.current_view.step, 2);
+        }
+
+        /// On Bitcoin Blake2b, replay-protected signatures sign the transfer
+        /// and Confirm broadcasts it, as on Bitcoin.
+        #[test]
+        fn a_protected_blake2b_transfer_signs_and_confirms() {
+            use crate::app::state::vault::test_support::unified::{fixture, unified};
+            let f = fixture();
+            let (mut home, daemon) = signing_home_on(
+                &f,
+                unified(&f.psbt, &f.signers[1]),
+                crate::chain::ChainId::BitcoinBlake2b,
+            );
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(home.signer_is_open());
+
+            let log = settle(&mut home, &daemon, &cache, sign_with_master_key());
+            assert!(
+                log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(home.transfer_signed);
+            assert!(!home.signer_is_open());
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert_eq!(
+                *daemon.broadcast.lock().unwrap(),
+                vec![f.psbt.unsigned_tx.compute_txid()],
+                "{:?}",
+                log
+            );
+            assert_eq!(home.current_view.step, 3, "Sent");
         }
     }
 }

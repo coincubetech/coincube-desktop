@@ -2730,6 +2730,8 @@
   "The split key is no longer a split key. Build the split again.": "La clave dividida ya no es una clave dividida. Vuelve a preparar la separación.",
   "The split key is no longer available.": "La clave de división ya no está disponible.",
   "The split key needs checking again before this split can be signed or sent.": "Hay que volver a comprobar la clave dividida antes de poder firmar o enviar esta separación.",
+  "These signatures can also spend your Bitcoin on the other chain. To broadcast anyway, open this transaction from the Vault's PSBTs and confirm there.": "Estas firmas también pueden gastar tus bitcoin en la otra cadena. Para transmitirla de todos modos, abre esta transacción desde las PSBTs del Vault y confírmala allí.",
+  "This transaction spends a split key that must be checked again first. To broadcast it, open this transaction from the Vault's PSBTs and confirm there.": "Esta transacción gasta una clave dividida que primero hay que volver a comprobar. Para transmitirla, abre esta transacción desde las PSBTs del Vault y confírmala allí.",
   "The supplied words do not match this exact wallet account.": "Las palabras indicadas no coinciden exactamente con esta cuenta de la cartera.",
   "The swap couldn't be set up.": "No se pudo configurar el intercambio.",
   "The swap didn't go through. Nothing was swapped.": "El intercambio no se completó. No se intercambió nada.",
