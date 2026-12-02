@@ -447,6 +447,7 @@ impl std::fmt::Debug for RecoveryKitState {
 /// Recovery-Kit concern from the local-paper-backup state so each has
 /// its own independent lifecycle.
 pub struct RecoveryKit {
+    pub(crate) capacity: crate::services::hosted_kit::KitCapacity,
     /// Last-known status from Connect. Drives the card copy. `None`
     /// until the first `LoadStatus` fires and resolves.
     pub status: Option<RecoveryKitStatus>,
@@ -482,6 +483,7 @@ pub struct RecoveryKit {
 impl RecoveryKit {
     pub fn new() -> Self {
         Self {
+            capacity: Default::default(),
             status: None,
             status_loading: false,
             status_stale: false,
@@ -506,6 +508,39 @@ impl RecoveryKit {
 impl Default for RecoveryKit {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod hosted_capacity_tests {
+    use super::*;
+    use crate::services::hosted_kit::KitSlot;
+
+    #[test]
+    fn refused_capacity_does_not_start_password_kit_creation() {
+        let mut kit = RecoveryKit::new();
+        kit.status = Some(RecoveryKitStatus {
+            has_recovery_kit: false,
+            has_encrypted_seed: false,
+            has_encrypted_wallet_descriptor: false,
+            encryption_scheme: String::new(),
+            created_at: None,
+            updated_at: None,
+            owner_self: None,
+        });
+        kit.capacity.slot = KitSlot::Refused { limit: 0, used: 0 };
+        let task = update(
+            &mut kit,
+            RecoveryKitMessage::Start(RecoveryKitMode::Create),
+            &Cache::default(),
+            "fixture-cube",
+            SeedSource::Mnemonic,
+            Some(CoincubeClient::new()),
+            Some(42),
+            None,
+        );
+        assert_eq!(task.units(), 0);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
     }
 }
 

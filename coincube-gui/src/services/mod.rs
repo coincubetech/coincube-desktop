@@ -34,6 +34,7 @@ pub(crate) mod split_test_connect;
 #[cfg(test)]
 pub(crate) mod split_test_wallets;
 
+pub(crate) mod hosted_kit;
 pub mod http;
 
 pub mod chain_status;

@@ -706,14 +706,25 @@ pub(super) enum FeatureValue {
     ComingSoon,
 }
 
-/// Each Cube has one Recovery Kit, so the kit allowance is the Cube
-/// allowance. The server's "Cube Recovery Kit (up to N)" bullet is
-/// hand-written and can lag the `cubeLimit` entitlement; restate it from
-/// the entitlement, as the "Cubes per network" row is.
-fn recovery_kit_copy(name: &str, cube_limit: u32) -> Option<String> {
+/// Restate the catalog bullet from the independent hosted-kit entitlement.
+/// One Cube uses one slot, counted separately on each network.
+fn recovery_kit_copy(name: &str, recovery_kit_limit: u32) -> Option<String> {
     name.to_ascii_lowercase()
         .starts_with("cube recovery kit")
-        .then(|| format!("Cube Recovery Kit (up to {cube_limit})"))
+        .then(|| {
+            if recovery_kit_limit == 0 {
+                coincube_ui::localized_format!(
+                    "Cube Recovery Kit (not included)",
+                    "Kit de recuperación del Cube (no incluido)"
+                )
+            } else {
+                coincube_ui::localized_format!(
+                    "Cube Recovery Kit (up to {} per network)",
+                    "Kit de recuperación del Cube (hasta {} por red)",
+                    recovery_kit_limit
+                )
+            }
+        })
 }
 
 /// "Features on this account" (board 1): "Cubes per network" first, then
@@ -757,6 +768,13 @@ pub(super) fn account_feature_rows(state: &ConnectAccountPanel) -> Vec<(String, 
     )];
     let mut coming_soon = Vec::new();
     append_catalog_feature_rows(state, tier, &ent, &mut rows, &mut coming_soon);
+    // Free catalogs may omit the bullet entirely. Keep the entitlement
+    // visible, including the explicit "not included" state.
+    if let Some(name) = recovery_kit_copy("Cube Recovery Kit", ent.recovery_kit_limit) {
+        if !rows.iter().any(|(label, _)| label == &name) {
+            rows.push((name, recovery_kit_value(ent.recovery_kit_limit)));
+        }
+    }
     // Recovery alerts are on every tier (decision 10); inheritance escrow is
     // Estate's. Both are entitlements, so list them even when the catalog's
     // bullets don't.
@@ -2511,7 +2529,10 @@ fn append_catalog_feature_rows(
             let Some((name, value)) = launch_feature_copy(feature) else {
                 continue;
             };
-            let name = recovery_kit_copy(&name, ent.cube_limit).unwrap_or(name);
+            let (name, value) = match recovery_kit_copy(&name, ent.recovery_kit_limit) {
+                Some(name) => (name, recovery_kit_value(ent.recovery_kit_limit)),
+                None => (name, value),
+            };
             if rows
                 .iter()
                 .chain(coming_soon.iter())
@@ -2524,6 +2545,14 @@ fn append_catalog_feature_rows(
                 value => rows.push((name, value)),
             }
         }
+    }
+}
+
+fn recovery_kit_value(limit: u32) -> FeatureValue {
+    if limit == 0 {
+        FeatureValue::Muted(localized_copy("Not included").to_string())
+    } else {
+        FeatureValue::Included
     }
 }
 
@@ -3688,5 +3717,25 @@ fn card_checkout_change_amounts(
                 None => format!("{tier} at the end of this period"),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod recovery_kit_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_kit_copy_uses_hosted_capacity() {
+        for (limit, expected) in [
+            (0, "Cube Recovery Kit (not included)"),
+            (3, "Cube Recovery Kit (up to 3 per network)"),
+            (10, "Cube Recovery Kit (up to 10 per network)"),
+        ] {
+            assert_eq!(
+                recovery_kit_copy("Cube Recovery Kit (up to 99)", limit).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(recovery_kit_copy("Recovery alerts", 3), None);
     }
 }

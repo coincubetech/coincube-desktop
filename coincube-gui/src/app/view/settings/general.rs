@@ -3346,6 +3346,77 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn hosted_capacity_replaces_creation_action_with_local_backup_copy() {
+        use crate::app::view::shared::landing::capture;
+        use crate::services::hosted_kit::{KitCapacity, KitSlot};
+        use iced::advanced::widget::Id;
+
+        let cache = cache::Cache {
+            connect_authenticated: true,
+            current_cube_server_id: Some(42),
+            ..cache::Cache::default()
+        };
+        for (plan, limit, status_word) in [("Free", 0, "Not included"), ("Pro", 3, "All 3 in use")]
+        {
+            let mut kit = RecoveryKit::new();
+            kit.status = Some(status(false, false, None, None));
+            kit.capacity = KitCapacity {
+                slot: KitSlot::Refused { limit, used: limit },
+                plan,
+                network: "Bitcoin mainnet",
+            };
+            let row = recovery_kit_row(&cache, &kit);
+            let inspection =
+                capture::inspect("capacity", row, (1024, 768), "dark", theme::Theme::dark());
+            assert!(inspection.contains(status_word));
+            assert!(inspection.contains(if limit == 0 {
+                "Free includes no hosted Recovery Kits. Back up this Cube with the seed phrase above."
+            } else {
+                "Pro includes 3 hosted Recovery Kits on Bitcoin mainnet, and all 3 are in use. Back up this Cube with the seed phrase above."
+            }));
+            assert!(!inspection.has_focus(Id::new(KIT_PRIMARY_ID)));
+        }
+    }
+
+    #[test]
+    fn unknown_capacity_waits_but_an_existing_free_kit_keeps_its_actions() {
+        use crate::app::view::shared::landing::capture;
+        use crate::services::hosted_kit::KitSlot;
+        use iced::advanced::widget::Id;
+
+        let cache = cache::Cache {
+            connect_authenticated: true,
+            current_cube_server_id: Some(42),
+            ..cache::Cache::default()
+        };
+        let mut kit = RecoveryKit::new();
+        kit.status = Some(status(false, false, None, None));
+        let inspection = capture::inspect(
+            "unknown",
+            recovery_kit_row(&cache, &kit),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(inspection.contains("Checking your plan…"));
+        assert!(!inspection.has_focus(Id::new(KIT_PRIMARY_ID)));
+
+        kit.capacity.slot = KitSlot::Refused { limit: 0, used: 1 };
+        kit.status = Some(status(true, false, None, None));
+        let inspection = capture::inspect(
+            "legacy",
+            recovery_kit_row(&cache, &kit),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(inspection.contains("Update"));
+        assert!(inspection.contains("Remove…"));
+        assert!(!inspection.contains("Not included"));
+        assert!(inspection.has_focus(Id::new(KIT_PRIMARY_ID)));
+    }
 }
 
 #[cfg(test)]

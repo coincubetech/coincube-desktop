@@ -16614,6 +16614,43 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn free_plan_creation_finishes_without_a_hosted_kit_request() {
+        let dir = tmp_datadir("free-plan-no-kit");
+        let mut home = signed_in_home_with_datadir(&dir);
+        home.connect_account.plan = Some(
+            serde_json::from_value(serde_json::json!({
+                "plan": "free", "status": "active",
+                "entitlements": { "cubeLimit": 1, "recoveryKitLimit": 0 }
+            }))
+            .unwrap(),
+        );
+        passkey_create_form(&mut home, "Free");
+        let _ = drain(webview_registration(&mut home, "cred", 9));
+
+        let request = home.update(Message::View(ViewMessage::CreationKitRequested));
+        assert_eq!(request.units(), 0, "Free must not schedule a kit request");
+        assert_eq!(step(&home), CreationBackupStep::Choice);
+
+        // Also protect the upload boundary against a stale password screen.
+        home.state = State::CreationBackup(CreationBackupStep::KitPassword);
+        type_kit_password(&mut home, "correct horse battery staple");
+        let upload = home.update(Message::View(ViewMessage::CreationKit(
+            RecoveryKitMessage::SubmitPassword,
+        )));
+        assert_eq!(upload.units(), 0, "Free must never schedule an upload");
+        assert_eq!(step(&home), CreationBackupStep::Choice);
+        assert!(home.creation_kit_password.is_empty());
+
+        let result = acknowledge_and_confirm(&mut home);
+        let [Message::CubeCreated(Ok(cube))] = result.as_slice() else {
+            panic!("local creation must still finish: {result:?}");
+        };
+        assert!(cube.creation_recovery_kit.is_none());
+        assert!(cube.creation_backup_bypass.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The backup hub collects either or both: a confirmed phrase and a Kit
     /// return to it, Continue does nothing until one exists, and the Cube it
     /// writes records both.

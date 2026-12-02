@@ -4232,22 +4232,28 @@ mod renewal_banner_tests {
     }
 
     #[test]
-    fn recovery_kit_allowance_follows_cube_limit() {
+    fn recovery_kit_allowance_follows_hosted_kit_limit() {
         use billing::FeatureValue::Included;
         let mut account = dashboard_panel();
         let mut features = billing_v2_features();
-        // The server's bullet lags the entitlement (7 vs 10 Cubes).
-        features
+        // Cube and kit allowances can differ; neither the bullet nor the
+        // Cube allowance determines the hosted-kit copy.
+        let estate = features
             .plans
             .iter_mut()
             .find(|p| p.name == "estate")
-            .unwrap()
+            .unwrap();
+        estate.entitlements.as_mut().unwrap().recovery_kit_limit = 3;
+        estate
             .features
             .push("Cube Recovery Kit (up to 7)".to_string());
         account.features = Some(features);
         account.plan = Some(plan(PlanTier::Estate, PlanStatus::Active, None));
         let rows = billing::account_feature_rows(&account);
-        assert!(rows.contains(&("Cube Recovery Kit (up to 10)".to_string(), Included)));
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (up to 3 per network)".to_string(),
+            Included
+        )));
         assert!(!rows.iter().any(|(n, _)| n.contains("up to 7")));
     }
 
