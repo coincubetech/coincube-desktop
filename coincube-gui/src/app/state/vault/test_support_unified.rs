@@ -232,6 +232,10 @@ pub fn legacy(psbt: &Psbt, signer: &MasterSigner) -> Psbt {
     let mut out = psbt.clone();
     for (dst, src) in out.inputs.iter_mut().zip(signed.inputs) {
         dst.partial_sigs.extend(src.partial_sigs);
+        dst.tap_script_sigs.extend(src.tap_script_sigs);
+        if src.tap_key_sig.is_some() {
+            dst.tap_key_sig = src.tap_key_sig;
+        }
     }
     out
 }
