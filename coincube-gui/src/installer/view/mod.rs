@@ -2775,15 +2775,72 @@ fn restore_cube_availability(
     (available, availability)
 }
 
+/// A Cube whose Recovery Kit check failed: a container (not a pressable
+/// row) with its own Retry, so Retry never sits inside a button.
+fn restore_cube_failed_row<'a>(
+    ui_instance: u64,
+    c: &crate::installer::step::recovery_kit_restore::RestoreCubeCandidate,
+    error: &str,
+    retrying: bool,
+) -> Element<'a, Message> {
+    use crate::installer::message::RecoveryKitRestoreMsg;
+    let id = c.id;
+    let retry = button::secondary_action(
+        format!("tenshu.installer.restore.{ui_instance}.cube.{id}.retry"),
+        None,
+        if retrying {
+            coincube_ui::locale::copy("Checking…")
+        } else {
+            coincube_ui::locale::copy("Retry")
+        },
+        Message::FocusAction,
+    )
+    .on_press_maybe((!retrying).then_some(Message::RecoveryKitRestore(
+        RecoveryKitRestoreMsg::RetryCubeStatus(id),
+    )));
+    let text_col = Column::new()
+        .spacing(4)
+        .width(Length::Fill)
+        .push(p2_regular(format!("○  {}", c.name)).style(theme::text::secondary))
+        .push(p2_regular(localized_copy("Couldn't check Recovery Kit")).style(theme::text::warning))
+        .push(
+            p2_regular(localized_format!(
+                "Connect replied: {}",
+                "Respuesta de Connect: {}",
+                error
+            ))
+            .style(theme::text::secondary),
+        );
+    card::outlined(
+        Row::new()
+            .spacing(16)
+            .align_y(iced::Alignment::Center)
+            .push(text_col)
+            .push(retry),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
 fn restore_cube_choice<'a>(
     ui_instance: u64,
     scope: crate::installer::step::RestoreScope,
     c: &crate::installer::step::recovery_kit_restore::RestoreCubeCandidate,
     selected: &Option<u64>,
-) -> Action<'a, Message> {
+) -> Element<'a, Message> {
     use crate::installer::message::RecoveryKitRestoreMsg;
-    let (available, availability) = restore_cube_availability(scope, &c.status);
+    use crate::installer::step::recovery_kit_restore::KitStatusProbe;
     let id = c.id;
+    let status = match &c.status {
+        KitStatusProbe::Loaded(s) => s,
+        KitStatusProbe::Failed { error } => {
+            return restore_cube_failed_row(ui_instance, c, error, false);
+        }
+        KitStatusProbe::Retrying { last_error } => {
+            return restore_cube_failed_row(ui_instance, c, last_error, true);
+        }
+    };
+    let (available, availability) = restore_cube_availability(scope, status);
     let chosen = *selected == Some(id);
     let row_text = Column::new()
         .spacing(4)
@@ -2825,6 +2882,7 @@ fn restore_cube_choice<'a>(
     .on_press_maybe(available.then_some(Message::RecoveryKitRestore(
         RecoveryKitRestoreMsg::SelectCube(id),
     )))
+    .into()
 }
 
 fn restore_cube_picker<'a>(
@@ -3230,10 +3288,12 @@ mod tests {
             uuid: format!("cube-{id}"),
             name: name.to_string(),
             network: "bitcoin".to_string(),
-            status: recovery_status(
-                has_recovery_kit,
-                has_encrypted_seed,
-                has_encrypted_wallet_descriptor,
+            status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
+                recovery_status(
+                    has_recovery_kit,
+                    has_encrypted_seed,
+                    has_encrypted_wallet_descriptor,
+                ),
             ),
         }
     }
@@ -4321,15 +4381,17 @@ mod node_management_chain_tests {
             uuid: "cube-7".into(),
             name: "Everyday".into(),
             network: "mainnet".into(),
-            status: crate::services::coincube::RecoveryKitStatus {
-                has_recovery_kit: true,
-                has_encrypted_seed: true,
-                has_encrypted_wallet_descriptor: true,
-                encryption_scheme: "aes-256-gcm".into(),
-                created_at: None,
-                updated_at: None,
-                owner_self: None,
-            },
+            status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
+                crate::services::coincube::RecoveryKitStatus {
+                    has_recovery_kit: true,
+                    has_encrypted_seed: true,
+                    has_encrypted_wallet_descriptor: true,
+                    encryption_scheme: "aes-256-gcm".into(),
+                    created_at: None,
+                    updated_at: None,
+                    owner_self: None,
+                },
+            ),
         }
     }
 
@@ -4548,15 +4610,17 @@ mod node_management_chain_tests {
             uuid: "cube-7".into(),
             name: "Everyday".into(),
             network: "mainnet".into(),
-            status: crate::services::coincube::RecoveryKitStatus {
-                has_recovery_kit: true,
-                has_encrypted_seed: true,
-                has_encrypted_wallet_descriptor: true,
-                encryption_scheme: "aes-256-gcm".into(),
-                created_at: None,
-                updated_at: None,
-                owner_self: None,
-            },
+            status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
+                crate::services::coincube::RecoveryKitStatus {
+                    has_recovery_kit: true,
+                    has_encrypted_seed: true,
+                    has_encrypted_wallet_descriptor: true,
+                    encryption_scheme: "aes-256-gcm".into(),
+                    created_at: None,
+                    updated_at: None,
+                    owner_self: None,
+                },
+            ),
         };
         let email = form::Value {
             value: "user@example.com".into(),
@@ -4623,7 +4687,11 @@ mod node_management_chain_tests {
         }
 
         let mut unavailable = candidate;
-        unavailable.status.has_encrypted_seed = false;
+        if let crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(s) =
+            &mut unavailable.status
+        {
+            s.has_encrypted_seed = false;
+        }
         let phase = RestorePhase::CubePicker {
             cubes: vec![unavailable],
             selected: None,
