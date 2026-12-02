@@ -372,15 +372,15 @@ mod tests {
     fn prehash_duress_crk_password_is_deterministic_domain_separated_and_round_trips_argon2() {
         use argon2::{password_hash::PasswordHash, PasswordVerifier};
 
-        let raw = "correct-horse-battery-staple";
-        let pre1 = prehash_duress_crk_password(raw);
-        let pre2 = prehash_duress_crk_password(raw);
+        let raw = generate_duress_code();
+        let pre1 = prehash_duress_crk_password(&raw);
+        let pre2 = prehash_duress_crk_password(&raw);
         assert_eq!(pre1.as_str(), pre2.as_str());
         assert_eq!(pre1.len(), 64, "SHA-256 hex digest must be 64 chars");
-        assert_ne!(pre1.as_str(), raw);
+        assert_ne!(pre1.as_str(), raw.as_str());
 
         // Enrollment hash verifies against the pre-hash, NOT the raw password.
-        let phc = hash_duress_crk_password(raw).expect("argon2 hash succeeds");
+        let phc = hash_duress_crk_password(&raw).expect("argon2 hash succeeds");
         let parsed = PasswordHash::new(&phc).expect("valid PHC string");
         assert!(
             Argon2::default()

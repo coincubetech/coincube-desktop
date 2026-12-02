@@ -4219,8 +4219,9 @@ mod duress_tests {
 
     #[tokio::test]
     async fn download_kit_200_returns_kit() {
+        let test_secret = crate::services::duress::enroll::generate_duress_code();
         let expected_hash =
-            crate::services::duress::enroll::prehash_duress_crk_password("regular-password");
+            crate::services::duress::enroll::prehash_duress_crk_password(&test_secret);
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
             when.method(MockMethod::GET)
@@ -4244,7 +4245,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let kit = client
-            .download_recovery_kit(42, "regular-password")
+            .download_recovery_kit(42, &test_secret)
             .await
             .expect("kit should download");
         mock.assert();
@@ -4254,6 +4255,7 @@ mod duress_tests {
 
     #[tokio::test]
     async fn download_kit_does_not_follow_redirects() {
+        let test_secret = crate::services::duress::enroll::generate_duress_code();
         let server = MockServer::start();
         let redirect_mock = server.mock(|when, then| {
             when.method(MockMethod::GET)
@@ -4268,7 +4270,7 @@ mod duress_tests {
 
         let client = CoincubeClient::for_test(server.base_url());
         let err = client
-            .download_recovery_kit(42, "secret-kit-password")
+            .download_recovery_kit(42, &test_secret)
             .await
             .expect_err("302 redirect must not be followed");
         assert!(

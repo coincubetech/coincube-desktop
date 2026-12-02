@@ -147,23 +147,25 @@ impl State {
 /// live outside any network directory. Re-checking existence each call makes
 /// this robust to an interrupted wipe: whatever remains is targeted again.
 fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    const CUBE_MATERIAL: &[&str] = &[
+    const CUBE_MATERIAL_DIRS: &[&str] = &[
         "data",
         "mnemonics",
         "imported-local-keys",
         "imports",
-        "settings.json",
         "mcp-pairings",
-        "connect_transport_key",
     ];
+    // Standalone per-network files. Each gets its `.wiping` companion checked
+    // too so a crash after `zero_and_remove_file` renames `foo` -> `foo.wiping`
+    // is still cleaned up on launch-time recovery even when `foo` is gone.
+    const CUBE_MATERIAL_FILES: &[&str] = &["settings.json", "connect_transport_key"];
     // Root-level Cube / local-signer sensitive material (Spark SDK working dirs,
     // desktop local-signer TLS keypairs, paired-phone bindings, and in-flight
     // pairing transactions). These live directly under `<root>`, outside
     // per-network dirs, so they must be named explicitly while leaving
     // `duress-*.json`, `duress.key`, `duress-wipe.journal`, `connect.json`, and
     // `bitcoind/` blockchain data intact.
-    const ROOT_SENSITIVE_MATERIAL: &[&str] = &[
-        "spark",
+    const ROOT_SENSITIVE_DIRS: &[&str] = &["spark"];
+    const ROOT_SENSITIVE_FILES: &[&str] = &[
         "phone-signer-identity_v2.json",
         "phone-signer-identity_v2.json.tmp",
         "phone-signer-identity.json",
@@ -173,6 +175,20 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         "pairing-transactions.json.tmp",
     ];
     let mut targets = Vec::new();
+
+    fn push_file_and_wiping(targets: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+        let wiping = path.with_extension("wiping");
+        if exists_or_target_on_doubt(&path) {
+            targets.push(path);
+        }
+        // `zero_and_remove_file` renames standalone files to `with_extension("wiping")`
+        // before zero-overwriting and unlinking. Probe the companion even when the
+        // original filename is absent so an interrupted wipe cannot clear the
+        // journal while leaving a renamed private key behind.
+        if exists_or_target_on_doubt(&wiping) && !targets.contains(&wiping) {
+            targets.push(wiping);
+        }
+    }
 
     // A duress wipe must never leave seeds or PIN hashes behind because a virus
     // scanner briefly locked a directory (a real transient on Windows). The
@@ -188,11 +204,14 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
                 if !is_dir_or_unknown(&net_dir) {
                     continue;
                 }
-                for name in CUBE_MATERIAL {
+                for name in CUBE_MATERIAL_DIRS {
                     let p = net_dir.join(name);
                     if exists_or_target_on_doubt(&p) {
                         targets.push(p);
                     }
+                }
+                for name in CUBE_MATERIAL_FILES {
+                    push_file_and_wiping(&mut targets, net_dir.join(name));
                 }
             }
         }
@@ -202,11 +221,14 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
             root.display()
         ),
     }
-    for name in ROOT_SENSITIVE_MATERIAL {
+    for name in ROOT_SENSITIVE_DIRS {
         let p = root.join(name);
         if exists_or_target_on_doubt(&p) {
             targets.push(p);
         }
+    }
+    for name in ROOT_SENSITIVE_FILES {
+        push_file_and_wiping(&mut targets, root.join(name));
     }
     // Identifying material from inbound-over-Tor: the managed Tor data directory
     // and bitcoind's onion-service key(s). These live under `<root>/bitcoind`,
@@ -7231,6 +7253,46 @@ mod duress_wipe_target_tests {
             !targets.contains(&net.join("settings.json")),
             "absent settings.json must not be targeted"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_targets_interrupted_wiping_companions_when_originals_are_gone() {
+        // Simulate a crash immediately after `zero_and_remove_file` renamed
+        // standalone files to `with_extension("wiping")`: the originals are
+        // already gone, yet launch-time recovery must still target the
+        // `.wiping` companions.
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-wipe-wiping-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let net = root.join("bitcoin");
+        let expected_companions = [
+            net.join("settings.wiping"),
+            net.join("connect_transport_key.wiping"),
+            root.join("phone-signer-identity_v2.wiping"),
+            root.join("phone-signer-identity_v2.json.wiping"),
+            root.join("phone-signer-identity.wiping"),
+            root.join("paired-phones.wiping"),
+            root.join("paired-phones.json.wiping"),
+            root.join("pairing-transactions.wiping"),
+            root.join("pairing-transactions.json.wiping"),
+        ];
+        for path in &expected_companions {
+            touch(path);
+        }
+
+        let targets = duress_wipe_targets(&root);
+        for path in &expected_companions {
+            assert!(
+                targets.contains(path),
+                "interrupted .wiping companion {} must be targeted even when original is absent",
+                path.display()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
