@@ -273,6 +273,24 @@ pub struct Server {
     _directory: Option<tempfile::TempDir>,
 }
 #[cfg(unix)]
+fn current_euid() -> libc::uid_t {
+    // SAFETY: POSIX geteuid has no arguments or memory ownership.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn verify_peer_uid(stream: &UnixStream, expected_uid: libc::uid_t) -> io::Result<()> {
+    let cred = stream.peer_cred()?;
+    if cred.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "local IPC peer uid mismatch",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum AcceptErrorAction {
     Retry,
@@ -344,6 +362,9 @@ impl Server {
                                 AcceptErrorAction::Revoke => { permission.revoke(); break; }
                             },
                         };
+                        if verify_peer_uid(&stream, current_euid()).is_err() {
+                            continue;
+                        }
                         let reader = reader.clone(); let grant = permission.clone();
                         workers.spawn(async move { let _ = tokio::time::timeout(DEADLINE, serve(stream, reader, grant)).await; });
                     }
@@ -420,45 +441,86 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     Ok(())
 }
-/// Make one authenticated local request within the frame and time limits.
-/// Endpoint and credential are trusted host configuration, never tool arguments;
-/// transport failures become sanitized unavailable errors.
-pub async fn call(socket: &Path, credential: &str, request: Request) -> Result<Response, Error> {
+async fn call_on_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    credential: &str,
+    request: Request,
+) -> Result<Response, Error> {
+    let envelope = Envelope {
+        credential: credential.into(),
+        request,
+    };
+    let mut bytes = serde_json::to_vec(&envelope).map_err(|_| Error::InvalidInput)?;
+    bytes.push(b'\n');
+    if bytes.len() > REQUEST_LIMIT {
+        return Err(Error::InvalidInput);
+    }
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let bytes = line(&mut stream, RESPONSE_LIMIT)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?
+}
+
+#[cfg(unix)]
+async fn call_with_expected_uid(
+    socket: &Path,
+    credential: &str,
+    request: Request,
+    expected_uid: libc::uid_t,
+) -> Result<Response, Error> {
     let operation = async {
-        #[cfg(unix)]
-        let mut stream = UnixStream::connect(socket)
+        let stream = UnixStream::connect(socket)
             .await
             .map_err(|_| Error::Unavailable)?;
-        #[cfg(windows)]
-        let mut stream = windows::connect(socket)
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        let envelope = Envelope {
-            credential: credential.into(),
-            request,
-        };
-        let mut bytes = serde_json::to_vec(&envelope).map_err(|_| Error::InvalidInput)?;
-        bytes.push(b'\n');
-        if bytes.len() > REQUEST_LIMIT {
-            return Err(Error::InvalidInput);
-        }
-        stream
-            .write_all(&bytes)
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        let bytes = line(&mut stream, RESPONSE_LIMIT)
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?
+        verify_peer_uid(&stream, expected_uid).map_err(|_| Error::Unavailable)?;
+        call_on_stream(stream, credential, request).await
     };
     tokio::time::timeout(DEADLINE, operation)
         .await
         .map_err(|_| Error::Unavailable)?
 }
 
+/// Make one authenticated local request within the frame and time limits.
+/// Endpoint and credential are trusted host configuration, never tool arguments;
+/// transport failures become sanitized unavailable errors.
+pub async fn call(socket: &Path, credential: &str, request: Request) -> Result<Response, Error> {
+    #[cfg(unix)]
+    {
+        call_with_expected_uid(socket, credential, request, current_euid()).await
+    }
+    #[cfg(windows)]
+    {
+        let operation = async {
+            let stream = windows::connect(socket)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            call_on_stream(stream, credential, request).await
+        };
+        tokio::time::timeout(DEADLINE, operation)
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::{Empty, WalletList};
+    use std::{future::Future, pin::Pin};
+
+    struct TestReader;
+    impl Reader for TestReader {
+        fn read(
+            &self,
+            _request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Response, Error>> + Send + '_>> {
+            Box::pin(async { Ok(Response::List(WalletList { wallets: vec![] })) })
+        }
+    }
 
     #[test]
     fn transient_accept_failures_preserve_pairing_and_resource_errors_back_off() {
@@ -478,5 +540,83 @@ mod tests {
             accept_error_action(&io::Error::from_raw_os_error(libc::EBADF)),
             AcceptErrorAction::Revoke
         );
+    }
+
+    #[tokio::test]
+    async fn call_succeeds_when_peer_uid_matches() {
+        let grant = Grant::new("wallet-1".into(), [true; 3], Duration::from_secs(60));
+        let credential = grant.credential().to_owned();
+        let server = Server::start(Arc::new(TestReader), grant).unwrap();
+
+        let response = call_with_expected_uid(
+            &server.socket,
+            &credential,
+            Request::List(Empty {}),
+            current_euid(),
+        )
+        .await
+        .expect("matching peer UID should succeed");
+        assert!(matches!(response, Response::List(WalletList { wallets }) if wallets.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn call_rejects_mismatched_peer_uid_before_sending_credential() {
+        let dir = tempfile::Builder::new()
+            .prefix("coincube-mcp-uid-test-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket_path = dir.path().join("rpc");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("peer accept timed out")
+                .unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        let grant = Grant::new("wallet-1".into(), [true; 3], Duration::from_secs(60));
+        let mismatched_uid = current_euid().wrapping_add(1);
+        let result = call_with_expected_uid(
+            &socket_path,
+            grant.credential(),
+            Request::List(Empty {}),
+            mismatched_uid,
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Unavailable)));
+
+        let received = peer.await.unwrap();
+        assert!(
+            received.is_empty(),
+            "client must not transmit any bytes (including credential) on peer UID mismatch, sent {} bytes",
+            received.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn server_side_verify_peer_uid_enforces_expected_uid() {
+        let dir = tempfile::Builder::new()
+            .prefix("coincube-mcp-srv-uid-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket_path = dir.path().join("rpc");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let client_path = socket_path.clone();
+        let client_task = tokio::spawn(async move { UnixStream::connect(&client_path).await });
+        let (server_stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("server accept timed out")
+            .unwrap();
+        let _client_stream = client_task.await.unwrap().unwrap();
+
+        assert!(verify_peer_uid(&server_stream, current_euid()).is_ok());
+        let err = verify_peer_uid(&server_stream, current_euid().wrapping_add(1))
+            .expect_err("mismatched UID must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
