@@ -1442,9 +1442,9 @@ mod tests {
         })
         .await
         .expect_err("all failed");
-        assert!(err.contains('3'), "{err}");
-        assert!(err.contains("boom 1"), "{err}");
-        assert!(!err.contains("boom 2"), "{err}");
+        assert!(err.contains('3'), "{}", err);
+        assert!(err.contains("boom 1"), "{}", err);
+        assert!(!err.contains("boom 2"), "{}", err);
     }
 
     #[tokio::test]
@@ -1454,7 +1454,7 @@ mod tests {
         })
         .await
         .expect_err("single failure");
-        assert!(err.contains("\"Only\""), "{err}");
+        assert!(err.contains("\"Only\""), "{}", err);
     }
 
     #[test]

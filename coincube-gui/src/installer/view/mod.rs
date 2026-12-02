@@ -3518,6 +3518,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_kit_restore_failed_cube_row_says_couldnt_check_with_retry() {
+        use crate::installer::step::recovery_kit_restore::KitStatusProbe;
+        for bytes in coincube_ui::font::load() {
+            iced::advanced::graphics::text::font_system()
+                .write()
+                .unwrap()
+                .load_font(bytes);
+        }
+        let renderer = <iced::Renderer as Headless>::new(
+            coincube_ui::font::REGULAR,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        )
+        .await
+        .expect("software renderer");
+        let email = value("user@example.com", true);
+        let otp = value("", false);
+
+        let labels_for = |status: KitStatusProbe| {
+            let mut failed = candidate(2, "Family Vault", true, true, true);
+            failed.status = status;
+            let phase = RestorePhase::CubePicker {
+                cubes: vec![
+                    candidate(1, "Daily Spending", true, true, true),
+                    failed,
+                    candidate(3, "Travel", false, false, false),
+                ],
+                selected: Some(1),
+            };
+            let mut element = recovery_kit_restore(
+                (1, 8),
+                1,
+                RestoreScope::Full,
+                "mainnet",
+                &phase,
+                &email,
+                &otp,
+                "",
+                false,
+                None,
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1024.0, 768.0)),
+            );
+            let mut labels = RestoreLabels::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
+            labels
+                .0
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+        };
+
+        let failed = labels_for(KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        });
+        for expected in [
+            "○  Family Vault",
+            "Couldn't check Recovery Kit",
+            "Connect replied: HTTP 503",
+            "Retry",
+            "Travel",
+        ] {
+            assert!(
+                failed.iter().any(|l| l.contains(expected)),
+                "{}: {:?}",
+                expected,
+                failed
+            );
+        }
+        // Only the NotFound row (Travel) says "No Recovery Kit".
+        assert_eq!(
+            failed.iter().filter(|l| *l == "No Recovery Kit").count(),
+            1,
+            "{:?}",
+            failed
+        );
+
+        let retrying = labels_for(KitStatusProbe::Retrying {
+            last_error: "HTTP 503".into(),
+        });
+        assert!(retrying.iter().any(|l| l == "Checking…"), "{:?}", retrying);
+        assert!(
+            retrying.iter().any(|l| l == "Connect replied: HTTP 503"),
+            "{:?}",
+            retrying
+        );
+        assert!(!retrying.iter().any(|l| l == "Retry"), "{:?}", retrying);
+    }
+
+    #[tokio::test]
     async fn recovery_kit_restore_progress_names_the_scope_without_installer_count() {
         for bytes in coincube_ui::font::load() {
             iced::advanced::graphics::text::font_system()
