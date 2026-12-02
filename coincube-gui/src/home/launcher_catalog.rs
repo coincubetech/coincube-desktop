@@ -7571,6 +7571,48 @@ mod tests {
         ));
     }
 
+    /// Restore from recovery phrase (CDSK-5) opens signed out, from both the
+    /// Overview's Start and the path list, and closes at the plan limit and
+    /// on Bitcoin Blake2b, where its reason offers a way back to Bitcoin.
+    #[test]
+    fn the_phrase_restore_path_opens_signed_out_and_closes_when_it_cannot_restore() {
+        let start = super::super::RESTORE_START_PHRASE_ID;
+        let nav = super::super::RESTORE_PHRASE_ID;
+        let mut home = home_with(&[("a", "Alpha"), ("b", "Beta")]);
+        assert!(!home.connect_account.is_authenticated());
+        home.server_cube_limit = Some(3);
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        for target in [start, nav] {
+            let pressed = press_in_journey(&home, target);
+            assert!(
+                matches!(pressed.as_slice(), [ViewMessage::RestoreFromPhrase]),
+                "{} {:?}",
+                target,
+                pressed
+            );
+        }
+
+        // Full: nothing opens, and a stale press is refused.
+        home.server_cube_limit = Some(2);
+        assert!(project(&home).at_limit());
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(!matches!(home.state, State::RecoveryInput));
+        assert!(!home.local_restore);
+
+        // Bitcoin Blake2b: closed, with a switch back to Bitcoin.
+        home.server_cube_limit = Some(10);
+        crate::home::tests::enable_btcb2(&mut home);
+        home.network = ChainId::BitcoinBlake2b;
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+        assert!(matches!(
+            press_in_journey(&home, super::super::RESTORE_PHRASE_SWITCH_TO_BITCOIN_ID).as_slice(),
+            [ViewMessage::SelectNetwork(ChainId::Bitcoin)]
+        ));
+    }
+
     /// The design's Recovery Kit and Recover with phone paths: the Kit
     /// path opens the installer's sign-in and Cube picker; the phone path
     /// lists only Cubes a phone can recover.
