@@ -1501,3 +1501,105 @@ fn issue_398_recovery_legacy_is_an_alternate_once_csv_is_enabled() {
     assert!(unified.is_empty());
     assert_eq!(legacy.len(), 1);
 }
+
+#[test]
+fn foreign_key_legacy_signature_is_refused_in_verify_and_finalize() {
+    let secp = secp();
+    let fixture = fixture(1);
+    let context = &input_contexts(&fixture.psbt).unwrap()[0];
+    let mut cache = SighashCache::new(&fixture.psbt.psbt().unsigned_tx);
+    let digest = cache
+        .p2wsh_signature_hash(
+            0,
+            &context.witness_script,
+            context.spent_output.value,
+            EcdsaSighashType::All,
+        )
+        .unwrap();
+    let message = secp256k1::Message::from_digest(digest.to_byte_array());
+
+    // A cryptographically valid BIP-143 SIGHASH_ALL signature from a key not in
+    // the witness script must be rejected rather than counted or searched over.
+    let foreign_secret = secp256k1::SecretKey::from_slice(&[0x42; 32]).unwrap();
+    let foreign_pk = PublicKey::new(secp256k1::PublicKey::from_secret_key(
+        &secp,
+        &foreign_secret,
+    ));
+    let foreign_sig = ecdsa::Signature {
+        signature: secp.sign_ecdsa(&message, &foreign_secret),
+        sighash_type: EcdsaSighashType::All,
+    };
+
+    let mut spoofed = fixture.psbt.clone();
+    spoofed.psbt_mut().inputs[0]
+        .partial_sigs
+        .insert(foreign_pk, foreign_sig);
+
+    assert_eq!(
+        verify_all_signatures(&spoofed, &secp),
+        Err(UnifiedFinalizeError::LegacyKeyNotInWitnessScript {
+            input: 0,
+            public_key: foreign_pk,
+        })
+    );
+
+    let mut satisfied_plus_foreign =
+        sign_p2wsh_all_unified(&fixture.signers[0], &fixture.psbt, &secp).unwrap();
+    satisfied_plus_foreign =
+        sign_p2wsh_all_unified(&fixture.signers[1], &satisfied_plus_foreign, &secp).unwrap();
+    satisfied_plus_foreign.psbt_mut().inputs[0]
+        .partial_sigs
+        .insert(foreign_pk, foreign_sig);
+    assert!(matches!(
+        finalize_p2wsh_all_unified(&satisfied_plus_foreign, &secp),
+        Err(UnifiedFinalizeError::LegacyKeyNotInWitnessScript {
+            input: 0,
+            public_key,
+        }) if public_key == foreign_pk
+    ));
+
+    // Stuffing more than MAX_LEGACY_KEYS_FOR_SEARCH valid foreign legacy
+    // signatures must fail with LegacyKeyNotInWitnessScript instead of
+    // triggering RefusedToDropUnified DoS.
+    let mut stuffed = sign_p2wsh_all_unified(&fixture.signers[0], &fixture.psbt, &secp).unwrap();
+    stuffed = add_legacy(&stuffed, &fixture.signers[1], &secp);
+    stuffed = add_legacy(&stuffed, &fixture.signers[2], &secp);
+    for i in 0..(MAX_LEGACY_KEYS_FOR_SEARCH + 2) as u8 {
+        let secret = secp256k1::SecretKey::from_slice(&[i.wrapping_add(0x60); 32]).unwrap();
+        let pk = PublicKey::new(secp256k1::PublicKey::from_secret_key(&secp, &secret));
+        let sig = ecdsa::Signature {
+            signature: secp.sign_ecdsa(&message, &secret),
+            sighash_type: EcdsaSighashType::All,
+        };
+        stuffed.psbt_mut().inputs[0].partial_sigs.insert(pk, sig);
+    }
+    assert!(matches!(
+        finalize_p2wsh_all_unified(&stuffed, &secp),
+        Err(UnifiedFinalizeError::LegacyKeyNotInWitnessScript { input: 0, .. })
+    ));
+}
+
+#[test]
+fn script_member_legacy_signatures_for_multi_and_raw_pkh_verify() {
+    let secp = secp();
+    let fixture = fixture(1);
+    // Signer 2 holds both a primary multi(...) key and the RawPkH recovery key.
+    let signed = add_legacy(&fixture.psbt, &fixture.signers[2], &secp);
+    let primary = primary_keys(&signed);
+    let recovery = recovery_legacy_key(&signed);
+    assert!(!primary.contains(&recovery));
+    assert!(signed.psbt().inputs[0]
+        .partial_sigs
+        .keys()
+        .any(|pk| primary.contains(pk)));
+    assert_eq!(signed.psbt().inputs[0].partial_sigs.len(), 2);
+
+    let verified = verify_all_signatures(&signed, &secp).unwrap();
+    assert_eq!(
+        verified,
+        VerifiedSignatureCounts {
+            unified: 0,
+            legacy: 2,
+        }
+    );
+}
