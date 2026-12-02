@@ -1277,7 +1277,7 @@ impl PsbtState {
             &mut self.tx.psbt,
             &psbt,
         ) {
-            let err_msg = replay::unsafe_legacy_policy_copy(&e)
+            let err_msg = replay::import_merge_refusal_copy(&e)
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
                     crate::user_error::report(&Error::Unexpected(format!(
@@ -6622,6 +6622,57 @@ mod tests {
                 }),
                 Some(replay::UNSAFE_LEGACY_POLICY_COPY)
             );
+        }
+        /// An imported PSBT whose signature for an input differs from the
+        /// one already stored for the same key is refused whole, with copy
+        /// that does not speak of a signer the picker asked.
+        #[test]
+        fn an_imported_psbt_with_a_conflicting_signature_is_refused_with_its_own_copy() {
+            use crate::app::state::vault::test_support::unified::two_input_fixture;
+            use iced::futures::StreamExt;
+            let f = two_input_fixture();
+            let secp = secp256k1::Secp256k1::new();
+            let full = unified(&f.psbt, &f.signers[0]);
+            let mut stored = f.psbt.clone();
+            stored.inputs[0] = full.inputs[0].clone();
+            let mut imported = unified(&full, &f.signers[1]);
+            let other = full.inputs[1].proprietary.values().next().unwrap().clone();
+            let first_key = full.inputs[0].proprietary.keys().next().unwrap().clone();
+            imported.inputs[0].proprietary.insert(first_key, other);
+
+            let wallet =
+                Arc::new(Wallet::new(f.descriptor.clone()).with_chain(ChainId::BitcoinBlake2b));
+            let tx = SpendTx::new(
+                None,
+                stored.clone(),
+                Vec::new(),
+                &f.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            let mut state = PsbtState::new(wallet, tx, true);
+            let daemon: Arc<dyn Daemon + Sync + Send> = Arc::new(
+                crate::daemon::client::Coincubed::new(MockDaemon::new(vec![]).run()),
+            );
+            let task = state.update(
+                daemon,
+                &Cache::default(),
+                Message::Export(ImportExportMessage::Progress(Progress::Psbt(imported))),
+            );
+            let mut shown = Vec::new();
+            if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                while let Some(action) = iced::futures::executor::block_on(stream.next()) {
+                    if let iced_runtime::Action::Output(Message::View(view::Message::ShowError(
+                        text,
+                    ))) = action
+                    {
+                        shown.push(text);
+                    }
+                }
+            }
+            assert_eq!(shown, vec![replay::CONFLICTING_IMPORT_COPY.to_string()]);
+            assert_eq!(state.tx.psbt, stored, "nothing of the import lands");
+            assert!(state.warning.is_some());
         }
         /// The generation of the re-check currently in flight, or a panic.
         fn in_flight_generation(state: &PsbtState) -> u64 {
