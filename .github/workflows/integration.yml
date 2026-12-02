@@ -4,7 +4,6 @@ on:
   pull_request:
     branches:
       - master
-      - redesign
     types:
       - opened
       - synchronize
@@ -19,9 +18,19 @@ concurrency:
   group: batch-${{ github.workflow }}-${{ github.ref }}-${{ github.event.action == 'edited' && github.event.changes.base == null && github.run_id || 'candidate' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Heavy lane only (see ci-lane.yml): the ready feature/* PR to master, a
+# `ci:full` label or a manual run. Other PRs to master skip it as `skipped`.
 jobs:
-  functional-tests:
+  lane:
     if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null))) }}
+    uses: ./.github/workflows/ci-lane.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
+  functional-tests:
+    needs: lane
+    if: ${{ needs.lane.outputs.heavy == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
 

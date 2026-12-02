@@ -4,7 +4,6 @@ on:
   pull_request:
     branches:
       - master
-      - redesign
     types:
       - opened
       - synchronize
@@ -40,6 +39,16 @@ env:
   COINCUBE_PASSKEY_RP_ID: ${{ vars.COINCUBE_PASSKEY_RP_ID }}
 
 jobs:
+  # Fast lane on every ready PR to master; macOS, Windows and the toolchain
+  # canaries only when ci-lane.yml says heavy (feature/* head, `ci:full`
+  # label or a manual run, and not a Markdown-only change).
+  lane:
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null))) }}
+    uses: ./.github/workflows/ci-lane.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
   linter:
     if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null))) }}
     runs-on: ubuntu-latest
@@ -74,11 +83,13 @@ jobs:
 
   mcp_tests:
     if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null))) }}
+    needs: lane
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Linux on every ready PR; macOS and Windows only on the heavy lane.
+        os: ${{ fromJSON(needs.lane.outputs.heavy == 'true' && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
     steps:
       # This matrix runs independently of linter, so validate before checkout too.
       - name: Validate manual source SHA
@@ -170,8 +181,10 @@ jobs:
           cp Cargo.lock vendor/branta/Cargo.lock
           cargo test --manifest-path vendor/branta/Cargo.toml --lib
 
-  # Run Linux, macOS and Windows on every PR and push so platform-specific
-  # failures are caught before merge (#475). Linux also runs advisory canaries.
+  # Linux (pinned) runs on every ready PR. macOS, Windows and the advisory
+  # Linux canaries run on the heavy lane: the ready feature/* PR to master,
+  # a `ci:full` label or a manual run, so platform-specific failures are still
+  # caught before a batch merges (#475) without billing them per component.
   #
   # A helper job rather than a job-level `if` on unit_tests: `matrix` is not
   # in scope when `jobs.<id>.if` is evaluated (only github, needs, vars and
@@ -180,17 +193,20 @@ jobs:
   unit_tests_matrix:
     if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null))) }}
     name: Select unit_tests matrix
-    needs: linter
+    needs: [linter, lane]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       include: ${{ steps.pick.outputs.include }}
     steps:
       - id: pick
+        env:
+          HEAVY: ${{ needs.lane.outputs.heavy }}
         run: |
-          linux='[{"os":"ubuntu-latest","toolchain":"pinned"},{"os":"ubuntu-latest","toolchain":"stable"},{"os":"ubuntu-latest","toolchain":"nightly"}]'
-          desktop='[{"os":"macOS-latest","toolchain":"pinned"},{"os":"windows-latest","toolchain":"pinned"}]'
-          include=$(jq -c -n --argjson a "$linux" --argjson b "$desktop" '$a + $b')
+          linux='[{"os":"ubuntu-latest","toolchain":"pinned"}]'
+          extra='[{"os":"ubuntu-latest","toolchain":"stable"},{"os":"ubuntu-latest","toolchain":"nightly"},{"os":"macOS-latest","toolchain":"pinned"},{"os":"windows-latest","toolchain":"pinned"}]'
+          if [ "$HEAVY" != true ]; then extra='[]'; fi
+          include=$(jq -c -n --argjson a "$linux" --argjson b "$extra" '$a + $b')
           echo "selected matrix: $include"
           echo "include=$include" >> "$GITHUB_OUTPUT"
 
@@ -214,9 +230,9 @@ jobs:
       # RUSTUP_TOOLCHAIN (env beats rust-toolchain.toml in rustup's precedence
       # order), not `rustup default`.
       #
-      # The legs themselves are listed in `unit_tests_matrix` above: all three
-      # ubuntu legs on every event, plus macOS-latest and windows-latest
-      # (pinned) on every PR and push.
+      # The legs themselves are listed in `unit_tests_matrix` above: ubuntu
+      # pinned on every ready PR; the ubuntu canaries plus macOS-latest and
+      # windows-latest (pinned) on the heavy lane only.
       matrix:
         include: ${{ fromJSON(needs.unit_tests_matrix.outputs.include) }}
     runs-on: ${{ matrix.os }}
