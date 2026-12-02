@@ -860,10 +860,7 @@ impl Home {
 
     pub(crate) fn on_global_connect_logout(&mut self) -> Task<Message> {
         self.connect_account.invalidate_auth();
-        map_connect_task(
-            self.connect_account
-                .update_message(ConnectAccountMessage::LogOut),
-        )
+        map_connect_task(self.connect_account.log_out_locally())
     }
 
     /// Refresh persisted completion/reorg changes when returning to the list,
@@ -2689,7 +2686,10 @@ impl Home {
             self.leave_recovery_services();
             self.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::PlanBilling);
         }
-        let explicit_logout = matches!(&msg, ConnectAccountMessage::LogOut);
+        let explicit_logout = matches!(
+            &msg,
+            ConnectAccountMessage::LogOut | ConnectAccountMessage::SessionRevokedLogOut
+        );
         let email_before = self.connect_account.session_email();
         let gen_before = self.connect_account.session_generation();
         if explicit_logout {

@@ -2581,7 +2581,8 @@ impl GUI {
         let (pane_id, tab_id) = (*pane_id, *tab_id);
         let msg = connect_account_message(inner)?;
         match msg {
-            crate::app::view::ConnectAccountMessage::LogOut => {
+            crate::app::view::ConnectAccountMessage::LogOut
+            | crate::app::view::ConnectAccountMessage::SessionRevokedLogOut => {
                 Some((tab::AuthChange::LogOut, pane_id, tab_id))
             }
             crate::app::view::ConnectAccountMessage::SetSession(login, epoch)

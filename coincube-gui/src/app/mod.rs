@@ -7636,6 +7636,7 @@ impl App {
             &msg,
             Message::View(view::Message::ConnectAccount(
                 view::ConnectAccountMessage::LogOut
+                    | view::ConnectAccountMessage::SessionRevokedLogOut
             ))
         );
         // The kind recorded at build, not the live backend: a Cube opened
@@ -7654,6 +7655,7 @@ impl App {
             &msg,
             Message::View(view::Message::ConnectAccount(
                 view::ConnectAccountMessage::LogOut
+                    | view::ConnectAccountMessage::SessionRevokedLogOut
             ))
         );
         // The two completions that establish a session in this tab —
@@ -13670,6 +13672,18 @@ pub(crate) mod tests {
         assert!(outputs
             .iter()
             .any(|m| matches!(m, Message::ConnectSignedOutBy(SignedOutBy::ComputerRemoved))));
+        assert!(outputs.iter().any(|m| matches!(
+            m,
+            Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::SessionRevokedLogOut
+            ))
+        )));
+        assert!(!outputs.iter().any(|m| matches!(
+            m,
+            Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::LogOut
+            ))
+        )));
         for dir in &folders {
             let account = Account::from_cache(dir, email).unwrap().unwrap();
             assert_eq!(account.device_id, None, "{:?}", dir.path());

@@ -356,7 +356,7 @@ impl App {
                             discard,
                             Task::done(Message::ConnectSignedOutBy(SignedOutBy::ComputerRemoved)),
                             Task::done(Message::View(view::Message::ConnectAccount(
-                                view::ConnectAccountMessage::LogOut,
+                                view::ConnectAccountMessage::SessionRevokedLogOut,
                             ))),
                         ])
                     }

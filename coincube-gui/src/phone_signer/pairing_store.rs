@@ -1734,7 +1734,6 @@ mod tests {
     fn vault_unique_signer_and_cached_signer_matches_revoke_unpaired_and_repaired_handles() {
         use sha2::{Digest, Sha256};
 
-        let desc = "wsh(or_d(pk([f714c228/48'/0'/0'/2']xpub6F1e3x6S4nF6G967V434S3vV7gS2V8e3eW1sS5y3B3f5rG2p8G7n8K9d2b5X4M3S7v1N9b3C4v5B6n7M8k9L1p2Q3r4S5t6U7v8W9x0Y1z/<0;1>/*),and_v(v:pkh([2522f23c/48'/0'/0'/2']xpub6F1e3x6S4nF6G967V434S3vV7gS2V8e3eW1sS5y3B3f5rG2p8G7n8K9d2b5X4M3S7v1N9b3C4v5B6n7M8k9L1p2Q3r4S5t6U7v8W9x0Y1z/<0;1>/*),older(10))))";
         // Use a real generated Vault descriptor so exact_signer parses cleanly.
         let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
         let signer_a = coincube_core::signer::MasterSigner::generate(
@@ -1774,7 +1773,6 @@ mod tests {
             .collect(),
         )
         .unwrap();
-        let _ = desc;
         let vault_desc =
             coincube_core::descriptors::CoincubeDescriptor::new(policy_core).to_string();
         let policy = PhonePolicy::vault(&vault_desc, ChainId::Bitcoin).unwrap();

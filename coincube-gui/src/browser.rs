@@ -47,6 +47,13 @@ fn validate_https_url(url: &str) -> io::Result<reqwest::Url> {
         ));
     }
 
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open https URL with embedded userinfo",
+        ));
+    }
+
     Ok(parsed)
 }
 
@@ -193,6 +200,9 @@ mod tests {
             "https://example.com/has space",
             " https://example.com",
             "https://example.com ",
+            "https://user@coincube.io/support",
+            "https://user:@coincube.io/support",
+            "https://:x@coincube.io/support",
         ];
         for bad in rejected {
             let err =

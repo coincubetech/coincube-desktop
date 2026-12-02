@@ -824,21 +824,6 @@ pub async fn clear_tokens_in_chain_folders(
     let mut cleared = Vec::new();
     for chain in chains {
         let dir = datadir.network_directory(chain);
-        let needs_clear = ConnectCache::from_file(&dir).ok().is_some_and(|cache| {
-            cache
-                .accounts
-                .iter()
-                .find(|a| a.email == email && a.issued_by(expected_issuer))
-                .is_some_and(|a| {
-                    a.has_tokens()
-                        || a.tokens.expires_at != 0
-                        || a.reregister_claim.is_some()
-                        || cache.active_email.as_deref() == Some(email)
-                })
-        });
-        if !needs_clear {
-            continue;
-        }
         match clear_tokens_for_email(&dir, email, expected_issuer).await {
             Ok(true) => cleared.push(chain),
             Ok(false) => {}
