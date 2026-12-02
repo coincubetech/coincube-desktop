@@ -16018,8 +16018,9 @@ mod duress_chain_identity_tests {
     /// A sibling tab's sign-in read "not enrolled" for this same account just
     /// before Home enrolled it, and its reconcile then waited for that
     /// enrollment to be persisted. The server's answer is older than the
-    /// enrollment it would disarm, so the reconcile leaves it armed. One whose
-    /// read came after the enrollment still disarms it.
+    /// enrollment it would disarm, so the reconcile leaves it armed, as it
+    /// does for a read taken while the enrollment was still being persisted.
+    /// One whose read came after the enrollment still disarms it.
     #[test]
     fn a_disarm_read_before_an_enrollment_of_the_same_account_leaves_it_armed() {
         let root = temp_root("stale-disarm");
@@ -16066,6 +16067,38 @@ mod duress_chain_identity_tests {
         assert!(
             duress_pin_opens(),
             "the duress PIN no longer opens the Cube"
+        );
+
+        // A read taken while an enrollment is still being persisted is just
+        // as old: the revision moves when the enrollment ends.
+        let (reached, resume) = persist_seam::install(&root);
+        let read_during = block_on(async {
+            let persist = tokio::spawn(persist_duress_enrollment(
+                datadir.clone(),
+                zeroize::Zeroizing::new("4321".to_string()),
+                zeroize::Zeroizing::new("code".to_string()),
+                Some("acct-1".to_string()),
+            ));
+            reached.await.expect("the enrollment reaches the seam");
+            let read_during = crate::services::duress::enrollment_revision(&root);
+            resume.send(()).unwrap();
+            persist.await.unwrap().expect("the enrollment completes");
+            read_during
+        });
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir.clone(),
+                "acct-1".to_string(),
+                read_during,
+            )),
+            Ok(false)
+        );
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+        assert!(
+            duress_pin_opens(),
+            "the duress PIN no longer opens the Cube after a read mid-enrollment"
         );
 
         let read_after = crate::services::duress::enrollment_revision(&root);

@@ -1624,10 +1624,12 @@ mod remote_duress_tests {
         persist_remote_lock(&app);
         let operation =
             iced::futures::executor::block_on(crate::services::duress::lock_operation());
-        let (_, clear) = finishes_within(
+        let (finished, clear) = finishes_within(
             app.handle_connect_duress_cleared(),
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(10),
         );
+        assert!(finished, "the remote clear waited for the duress operation");
+        assert!(!DuressLocalState::load(&root.0).unwrap().active);
         persist_remote_lock(&app);
         drop(operation);
         clear.join().unwrap();
