@@ -101,6 +101,22 @@ impl JsonRPCClient {
         method: &str,
         params: Option<S>,
     ) -> Result<Response<D>, Error> {
+        // SAFETY: POSIX geteuid has no arguments or memory ownership.
+        let expected_uid = unsafe { libc::geteuid() };
+        self.send_request_with_expected_uid(method, params, expected_uid)
+            .await
+    }
+
+    #[cfg(not(windows))]
+    async fn send_request_with_expected_uid<
+        S: Serialize + Debug + Send,
+        D: DeserializeOwned + Debug + Send,
+    >(
+        &self,
+        method: &str,
+        params: Option<S>,
+        expected_uid: libc::uid_t,
+    ) -> Result<Response<D>, Error> {
         let request = Request {
             method,
             params,
@@ -113,6 +129,13 @@ impl JsonRPCClient {
 
         let response: Response<D> = tokio::time::timeout(self.timeout, async {
             let mut stream = UnixStream::connect(&self.sockpath).await?;
+            let peer = stream.peer_cred()?;
+            if peer.uid() != expected_uid {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "daemon RPC socket peer uid mismatch",
+                )));
+            }
             stream.write_all(&encoded).await?;
             // The daemon writes a JSON object without a newline and leaves the
             // socket open. Decode as soon as a complete object arrives; neither
@@ -444,5 +467,40 @@ mod transport_tests {
             ));
             peer.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn mismatched_peer_uid_fails_with_permission_denied_and_writes_zero_bytes() {
+        let (_file, listener, client) = listener();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("peer accept timed out")
+                .unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        // SAFETY: POSIX geteuid has no arguments or memory ownership.
+        let mismatched_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        let result = client
+            .send_request_with_expected_uid::<(), serde_json::Value>(
+                "getinfo",
+                None,
+                mismatched_uid,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::Io(ref e)) if e.kind() == io::ErrorKind::PermissionDenied
+        ));
+
+        let received = peer.await.unwrap();
+        assert!(
+            received.is_empty(),
+            "JsonRPCClient must not transmit any bytes on peer UID mismatch, sent {} bytes",
+            received.len()
+        );
     }
 }

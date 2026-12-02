@@ -439,7 +439,7 @@ pub async fn create_export(
         owner_id: user.id,
     };
     let kit = client
-        .download_recovery_kit(remote.id, password)
+        .download_recovery_kit(remote.id)
         .await
         .map_err(|_| "native_kit_readback_blocked")?;
     validate_kit(&kit, password, &identity)?;

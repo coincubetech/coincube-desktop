@@ -500,6 +500,8 @@ pub struct P2PPanel {
     image_cache: HashMap<String, ImageCacheEntry>,
     /// Blossom URLs currently being downloaded (prevents duplicate fetches).
     image_downloads_in_flight: HashSet<String>,
+    /// Global permit cap bounding concurrent image downloads across trade/chat switches.
+    image_download_semaphore: Arc<tokio::sync::Semaphore>,
     /// Whether an image attachment is currently being sent.
     attachment_sending: bool,
 }
@@ -631,6 +633,9 @@ impl P2PPanel {
             cached_chat_identity: None,
             image_cache: HashMap::new(),
             image_downloads_in_flight: HashSet::new(),
+            image_download_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                Self::MAX_IN_FLIGHT_IMAGE_DOWNLOADS,
+            )),
             attachment_sending: false,
         }
     }
@@ -694,65 +699,56 @@ impl P2PPanel {
             .or_else(|| self.selected_trade.clone())
     }
 
-    /// Scan cached messages for image attachments and trigger downloads for any
-    /// that aren't already cached or in-flight.
-    fn trigger_image_downloads(&mut self) -> Task<Message> {
+    /// Maximum concurrent user-initiated image attachment downloads.
+    const MAX_IN_FLIGHT_IMAGE_DOWNLOADS: usize = 4;
+
+    /// Download and decrypt one image attachment only after explicit user action.
+    fn load_chat_image(&mut self, blossom_url: String) -> Task<Message> {
         let Some(order_id) = self.active_order_id() else {
             return Task::none();
         };
-        let mut tasks: Vec<Task<Message>> = Vec::new();
-        let chat_msgs: Vec<_> = self
-            .cached_trade_messages
-            .iter()
-            .filter(|m| m.action == "SendDm" || m.action == "AdminDm")
-            .collect();
+        if blossom_url.is_empty()
+            || self.image_downloads_in_flight.contains(&blossom_url)
+            || matches!(
+                self.image_cache.get(&blossom_url),
+                Some(ImageCacheEntry::Ready(_) | ImageCacheEntry::Loading)
+            )
+        {
+            return Task::none();
+        }
+        let Ok(permit) = self.image_download_semaphore.clone().try_acquire_owned() else {
+            return Task::none();
+        };
 
-        for msg in chat_msgs {
-            // Only auto-download images; files just show metadata
-            if let Some(super::mostro::AttachmentMeta::Image(meta)) =
-                super::mostro::parse_attachment_metadata(&msg.payload_json)
-            {
-                let url = meta.blossom_url.clone();
-                if self.image_cache.contains_key(&url)
-                    || self.image_downloads_in_flight.contains(&url)
-                {
-                    continue;
+        self.image_cache
+            .insert(blossom_url.clone(), ImageCacheEntry::Loading);
+        self.image_downloads_in_flight.insert(blossom_url.clone());
+
+        let oid = order_id.clone();
+        let err_oid = order_id;
+        let err_url = blossom_url.clone();
+        let cname = self.cube_name();
+        let mnemonic = self.mnemonic.clone();
+        Task::perform(
+            async move {
+                let _permit = permit;
+                super::mostro::download_and_decrypt_image(blossom_url, oid, cname, mnemonic).await
+            },
+            move |result| match result {
+                Ok((order_id, blossom_url, bytes)) => {
+                    Message::View(view::Message::P2P(P2PMessage::AttachmentDownloaded {
+                        order_id,
+                        blossom_url,
+                        data: Ok(bytes),
+                    }))
                 }
-                self.image_cache
-                    .insert(url.clone(), ImageCacheEntry::Loading);
-                self.image_downloads_in_flight.insert(url.clone());
-
-                let oid = order_id.clone();
-                let err_oid = order_id.clone();
-                let err_url = url.clone();
-                let cname = self.cube_name();
-                let mnemonic = self.mnemonic.clone();
-                tasks.push(Task::perform(
-                    super::mostro::download_and_decrypt_image(url, oid, cname, mnemonic),
-                    move |result| match result {
-                        Ok((order_id, blossom_url, bytes)) => {
-                            Message::View(view::Message::P2P(P2PMessage::AttachmentDownloaded {
-                                order_id,
-                                blossom_url,
-                                data: Ok(bytes),
-                            }))
-                        }
-                        Err(e) => {
-                            Message::View(view::Message::P2P(P2PMessage::AttachmentDownloaded {
-                                order_id: err_oid,
-                                blossom_url: err_url,
-                                data: Err(e),
-                            }))
-                        }
-                    },
-                ));
-            }
-        }
-        if tasks.is_empty() {
-            Task::none()
-        } else {
-            Task::batch(tasks)
-        }
+                Err(e) => Message::View(view::Message::P2P(P2PMessage::AttachmentDownloaded {
+                    order_id: err_oid,
+                    blossom_url: err_url,
+                    data: Err(e),
+                })),
+            },
+        )
     }
 
     /// Responsive production Book presenter, shared with the synthetic layout test.
@@ -3359,6 +3355,16 @@ impl P2PPanel {
         }
     }
 
+    fn format_attachment_size(bytes: u64) -> String {
+        if bytes < 1024 {
+            format!("{} B", bytes)
+        } else if bytes < 1024 * 1024 {
+            format!("{:.1} KB", bytes as f64 / 1024.0)
+        } else {
+            format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        }
+    }
+
     fn chat_message_content<'a>(
         &'a self,
         msg: &super::mostro::TradeMessage,
@@ -3367,8 +3373,10 @@ impl P2PPanel {
         if let Some(meta) = super::mostro::parse_attachment_metadata(&msg.payload_json) {
             let filename_label = meta.filename().to_string();
             let blossom_url = meta.blossom_url().to_string();
+            let host_label = super::mostro::display_blossom_host(&blossom_url);
             match &meta {
                 super::mostro::AttachmentMeta::Image(img_meta) => {
+                    let size_label = Self::format_attachment_size(img_meta.original_size);
                     match self.image_cache.get(&blossom_url) {
                         Some(ImageCacheEntry::Ready(handle)) => {
                             let display_width = (img_meta.width).min(360);
@@ -3390,38 +3398,49 @@ impl P2PPanel {
                         .padding([16, 20])
                         .width(Length::Fixed(200.0))
                         .into(),
-                        Some(ImageCacheEntry::Failed(e)) => container(
+                        Some(ImageCacheEntry::Failed(e)) => {
+                            let retry_btn = button::secondary(None, localized_copy("Load image"))
+                                .on_press(p2p(P2PMessage::LoadImage { blossom_url }))
+                                .width(Length::Fill);
                             column![
                                 p2_regular(format!("Failed: {e}")).style(theme::text::warning),
-                                caption(filename_label).style(theme::text::secondary),
+                                caption(format!(
+                                    "{} · {} · {}",
+                                    filename_label, size_label, host_label
+                                ))
+                                .style(theme::text::secondary),
+                                retry_btn,
                             ]
-                            .spacing(4),
-                        )
-                        .padding([16, 20])
-                        .into(),
-                        None => container(
-                            column![
-                                p2_regular("Loading image...").style(theme::text::secondary),
-                                caption(filename_label).style(theme::text::secondary),
+                            .spacing(6)
+                            .width(Length::Fixed(260.0))
+                            .into()
+                        }
+                        None => {
+                            let info_row = row![
+                                icon::tooltip_icon().size(32).style(theme::text::secondary),
+                                column![
+                                    p1_bold(filename_label),
+                                    caption(format!("{} · {}", size_label, host_label))
+                                        .style(theme::text::secondary),
+                                ]
+                                .spacing(2),
                             ]
-                            .spacing(4),
-                        )
-                        .padding([16, 20])
-                        .width(Length::Fixed(200.0))
-                        .into(),
+                            .spacing(10)
+                            .align_y(iced::alignment::Vertical::Center);
+
+                            let load_btn = button::secondary(None, localized_copy("Load image"))
+                                .on_press(p2p(P2PMessage::LoadImage { blossom_url }))
+                                .width(Length::Fill);
+
+                            column![info_row, load_btn]
+                                .spacing(8)
+                                .width(Length::Fixed(260.0))
+                                .into()
+                        }
                     }
                 }
                 super::mostro::AttachmentMeta::File(file_meta) => {
-                    let size_label = if file_meta.original_size < 1024 {
-                        format!("{} B", file_meta.original_size)
-                    } else if file_meta.original_size < 1024 * 1024 {
-                        format!("{:.1} KB", file_meta.original_size as f64 / 1024.0)
-                    } else {
-                        format!(
-                            "{:.1} MB",
-                            file_meta.original_size as f64 / (1024.0 * 1024.0)
-                        )
-                    };
+                    let size_label = Self::format_attachment_size(file_meta.original_size);
                     let save_url = file_meta.blossom_url.clone();
                     let save_name = file_meta.filename.clone();
                     // File card with info + download button (like mobile)
@@ -3429,7 +3448,7 @@ impl P2PPanel {
                         icon::tooltip_icon().size(32).style(theme::text::secondary),
                         column![
                             p1_bold(filename_label),
-                            caption(format!("{} · Encrypted", size_label))
+                            caption(format!("{} · {} · Encrypted", size_label, host_label))
                                 .style(theme::text::secondary),
                         ]
                         .spacing(2),
@@ -5822,14 +5841,10 @@ impl P2PPanel {
             None
         };
         self.refresh_trade_cache();
-        // Clear image cache from previous trade and trigger downloads for new one
+        // Clear image cache from previous trade; remote images stay click-to-load.
         self.image_cache.clear();
         self.image_downloads_in_flight.clear();
-        let image_task = self.trigger_image_downloads();
-        match balance_task {
-            Some(bt) => Task::batch([bt, image_task]),
-            None => image_task,
-        }
+        balance_task.unwrap_or_else(Task::none)
     }
 
     fn close_trade_detail(&mut self) -> Option<Task<Message>> {
@@ -6140,7 +6155,6 @@ impl P2PPanel {
             self.refresh_chat_history_cache();
             if self.active_order_id().as_deref() == Some(&order_id) {
                 self.refresh_trade_cache();
-                return self.trigger_image_downloads();
             }
             return Task::none();
         }
@@ -6221,7 +6235,7 @@ impl P2PPanel {
                 }),
                 move |result| {
                     Message::View(view::Message::P2P(P2PMessage::AttachmentSent(
-                        result.map(|meta| (oid_for_result, meta)),
+                        result.map(|(meta, local_bytes)| (oid_for_result, meta, local_bytes)),
                     )))
                 },
             ));
@@ -6231,15 +6245,23 @@ impl P2PPanel {
 
     fn finish_attachment_upload(
         &mut self,
-        result: Result<(String, String), String>,
+        result: Result<(String, String, Option<Vec<u8>>), String>,
     ) -> Option<Task<Message>> {
         self.attachment_sending = false;
         match result {
-            Ok((order_id, metadata_json)) => {
+            Ok((order_id, metadata_json, local_image_bytes)) => {
                 let payload = serde_json::to_string(&Some(
                     mostro_core::message::Payload::TextMessage(metadata_json),
                 ))
                 .unwrap_or_default();
+                if let (Some(bytes), Some(super::mostro::AttachmentMeta::Image(meta))) = (
+                    local_image_bytes,
+                    super::mostro::parse_attachment_metadata(&payload),
+                ) {
+                    let handle = iced::widget::image::Handle::from_bytes(bytes);
+                    self.image_cache
+                        .insert(meta.blossom_url, ImageCacheEntry::Ready(handle));
+                }
                 super::mostro::append_trade_message(
                     &self.cube_name(),
                     &order_id,
@@ -6251,8 +6273,7 @@ impl P2PPanel {
                     },
                 );
                 self.refresh_trade_cache();
-                let dl = self.trigger_image_downloads();
-                return Some(dl);
+                return None;
             }
             Err(e) => {
                 if e != "cancelled" {
@@ -6940,7 +6961,6 @@ impl State for P2PPanel {
                 self.refresh_chat_trade_cache();
                 self.image_cache.clear();
                 self.image_downloads_in_flight.clear();
-                return self.trigger_image_downloads();
             }
             P2PMessage::CloseChat => {
                 self.active_chat = ActiveChat::None;
@@ -7035,6 +7055,7 @@ impl State for P2PPanel {
                     .finish_attachment_upload(result)
                     .unwrap_or_else(Task::none)
             }
+            P2PMessage::LoadImage { blossom_url } => return self.load_chat_image(blossom_url),
             P2PMessage::AttachmentDownloaded {
                 order_id,
                 blossom_url,

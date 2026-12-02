@@ -20,17 +20,20 @@ matching integration branch only after checking scope and integrator ownership,
 or create `feature/<topic>` from current primary for multi-slice work. Create
 component task branches/worktrees from it and target their PRs there. Choose
 automatically; ask only for ambiguous targets, scope or conflicting ownership.
-Small standalone fixes may use one draft PR to primary. Never retarget unrelated
+Open every component PR as a draft into the active `feature/*` branch, small
+fixes included. A PR from any other branch straight to primary gets only the
+fast CI lane (Linux); open one only when Robert asks. Never retarget unrelated
 active PRs. Record base/head SHAs, chosen targets and one integration owner.
 
 Component PRs use local checks and independent exact-head review. Final PRs to
-`master`, `redesign` stay draft while assembling the batch; local validation,
+`master` stay draft while assembling the batch; local validation,
 finding dispositions and independent exact-head acceptance allow ready, which
-starts applicable hosted CI. Hosted checks must pass before the existing merge
-gate. Missing, skipped or unscheduled CI is not passed. Preserve all company
+starts the full hosted suite (macOS, Windows, functional tests, coverage; a
+Markdown-only change skips them, and a `ci:full` label forces them on any
+head). Hosted checks must pass before the existing merge
+gate. Other than heavy jobs skipped on a Markdown-only change, missing,
+skipped or unscheduled CI is not passed. Preserve all company
 merge/deployment authority, protection and specialist-review requirements.
 This adoption changes branch routing and CI scheduling only. For this workflow
 it supersedes older instructions that require CI before the ready transition.
 
-PRs targeting the long-standing `redesign` branch also run CI. Do not rename it
-or assume unrelated work belongs there.

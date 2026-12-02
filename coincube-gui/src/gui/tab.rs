@@ -147,14 +147,48 @@ impl State {
 /// live outside any network directory. Re-checking existence each call makes
 /// this robust to an interrupted wipe: whatever remains is targeted again.
 fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    const CUBE_MATERIAL: &[&str] = &[
+    const CUBE_MATERIAL_DIRS: &[&str] = &[
         "data",
         "mnemonics",
         "imported-local-keys",
-        "settings.json",
+        "imports",
         "mcp-pairings",
     ];
+    // Standalone per-network files. Each gets its `.wiping` companion checked
+    // too so a crash after `zero_and_remove_file` renames `foo` -> `foo.wiping`
+    // is still cleaned up on launch-time recovery even when `foo` is gone.
+    const CUBE_MATERIAL_FILES: &[&str] = &["settings.json", "connect_transport_key"];
+    // Root-level Cube / local-signer sensitive material (Spark SDK working dirs,
+    // desktop local-signer TLS keypairs, paired-phone bindings, and in-flight
+    // pairing transactions). These live directly under `<root>`, outside
+    // per-network dirs, so they must be named explicitly while leaving
+    // `duress-*.json`, `duress.key`, `duress-wipe.journal`, `connect.json`, and
+    // `bitcoind/` blockchain data intact.
+    const ROOT_SENSITIVE_DIRS: &[&str] = &["spark"];
+    const ROOT_SENSITIVE_FILES: &[&str] = &[
+        "phone-signer-identity_v2.json",
+        "phone-signer-identity_v2.json.tmp",
+        "phone-signer-identity.json",
+        "paired-phones.json",
+        "paired-phones.json.tmp",
+        "pairing-transactions.json",
+        "pairing-transactions.json.tmp",
+    ];
     let mut targets = Vec::new();
+
+    fn push_file_and_wiping(targets: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+        let wiping = path.with_extension("wiping");
+        if exists_or_target_on_doubt(&path) {
+            targets.push(path);
+        }
+        // `zero_and_remove_file` renames standalone files to `with_extension("wiping")`
+        // before zero-overwriting and unlinking. Probe the companion even when the
+        // original filename is absent so an interrupted wipe cannot clear the
+        // journal while leaving a renamed private key behind.
+        if exists_or_target_on_doubt(&wiping) && !targets.contains(&wiping) {
+            targets.push(wiping);
+        }
+    }
 
     // A duress wipe must never leave seeds or PIN hashes behind because a virus
     // scanner briefly locked a directory (a real transient on Windows). The
@@ -170,11 +204,14 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
                 if !is_dir_or_unknown(&net_dir) {
                     continue;
                 }
-                for name in CUBE_MATERIAL {
+                for name in CUBE_MATERIAL_DIRS {
                     let p = net_dir.join(name);
                     if exists_or_target_on_doubt(&p) {
                         targets.push(p);
                     }
+                }
+                for name in CUBE_MATERIAL_FILES {
+                    push_file_and_wiping(&mut targets, net_dir.join(name));
                 }
             }
         }
@@ -183,6 +220,15 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
              may remain until the launch-time reconcile retries",
             root.display()
         ),
+    }
+    for name in ROOT_SENSITIVE_DIRS {
+        let p = root.join(name);
+        if exists_or_target_on_doubt(&p) {
+            targets.push(p);
+        }
+    }
+    for name in ROOT_SENSITIVE_FILES {
+        push_file_and_wiping(&mut targets, root.join(name));
     }
     // Identifying material from inbound-over-Tor: the managed Tor data directory
     // and bitcoind's onion-service key(s). These live under `<root>/bitcoind`,
@@ -321,7 +367,7 @@ pub(crate) fn saved_connect_session(
     )
     .ok()
     .and_then(|c| c.active_account().cloned())
-    .filter(|account| account.issued_by(None))
+    .filter(|account| account.issued_by(None) && account.has_tokens())
     .map(|account| {
         (
             Arc::new(tokio::sync::RwLock::new(account.tokens)),
@@ -2118,6 +2164,7 @@ impl Tab {
         let cube = app.cube_settings().clone();
         let datadir = app.datadir().clone();
         app.invalidate_fork_session();
+        let scrub = app.take_pending_connect_token_scrub();
         app::session::close_cube(&cube.id);
         // Dropping the fork App drops signing/export panels and its
         // wallet. EmbeddedDaemon Drop uses fork-scoped safe cleanup;
@@ -2132,7 +2179,10 @@ impl Tab {
         home.set_error(if capability_revoked {
             "Bitcoin Blake2b is disabled or its availability could not be verified. Check Global Settings before reopening this Cube."
         } else { "Connect session changed. Reopen this Cube after the account check finishes." });
-        (home, Task::batch([startup, adopted]).map(Message::Launch))
+        (
+            home,
+            Task::batch([Task::batch([startup, adopted]).map(Message::Launch), scrub]),
+        )
     }
 
     fn apply_launcher_auth_change(
@@ -7080,6 +7130,15 @@ mod duress_wipe_target_tests {
                 .join("manifest.json"),
         );
         touch(&net.join("mcp-pairings").join("fixture").join("clients.enc"));
+        touch(&net.join("imports").join("wallet-1").join("daemon.toml"));
+        touch(&net.join("connect_transport_key"));
+        touch(&root.join("spark").join("aabbccdd").join("spark.db"));
+        touch(&root.join("phone-signer-identity_v2.json"));
+        touch(&root.join("phone-signer-identity_v2.json.tmp"));
+        touch(&root.join("phone-signer-identity.json"));
+        touch(&root.join("paired-phones.json"));
+        touch(&root.join("pairing-transactions.json"));
+        touch(&root.join("pairing-transactions.json.tmp"));
         // bitcoind (root-level, not a network dir): the blockchain is preserved,
         // but inbound-over-Tor identifying material (Tor data + onion key) is
         // obliterated — see Decision 4.
@@ -7127,6 +7186,42 @@ mod duress_wipe_target_tests {
         assert!(
             targets.contains(&root.join("testnet").join("imported-local-keys")),
             "every network's imported keys must be wiped"
+        );
+        assert!(
+            targets.contains(&net.join("imports")),
+            "per-network imported wallet storage must be wiped"
+        );
+        assert!(
+            targets.contains(&net.join("connect_transport_key")),
+            "per-network Connect transport private key must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("spark")),
+            "root-level Spark SDK storage must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("phone-signer-identity_v2.json")),
+            "desktop local-signer TLS keypair v2 must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("phone-signer-identity_v2.json.tmp")),
+            "in-flight local-signer TLS keypair temp file must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("phone-signer-identity.json")),
+            "legacy local-signer TLS keypair v1 must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("paired-phones.json")),
+            "paired-phones store must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("pairing-transactions.json")),
+            "pairing-transactions store must be wiped"
+        );
+        assert!(
+            targets.contains(&root.join("pairing-transactions.json.tmp")),
+            "in-flight pairing-transactions temp file must be wiped"
         );
         // Cached Connect auth is preserved.
         assert!(
@@ -7192,6 +7287,46 @@ mod duress_wipe_target_tests {
             !targets.contains(&net.join("settings.json")),
             "absent settings.json must not be targeted"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_targets_interrupted_wiping_companions_when_originals_are_gone() {
+        // Simulate a crash immediately after `zero_and_remove_file` renamed
+        // standalone files to `with_extension("wiping")`: the originals are
+        // already gone, yet launch-time recovery must still target the
+        // `.wiping` companions.
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-wipe-wiping-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let net = root.join("bitcoin");
+        let expected_companions = [
+            net.join("settings.wiping"),
+            net.join("connect_transport_key.wiping"),
+            root.join("phone-signer-identity_v2.wiping"),
+            root.join("phone-signer-identity_v2.json.wiping"),
+            root.join("phone-signer-identity.wiping"),
+            root.join("paired-phones.wiping"),
+            root.join("paired-phones.json.wiping"),
+            root.join("pairing-transactions.wiping"),
+            root.join("pairing-transactions.json.wiping"),
+        ];
+        for path in &expected_companions {
+            touch(path);
+        }
+
+        let targets = duress_wipe_targets(&root);
+        for path in &expected_companions {
+            assert!(
+                targets.contains(path),
+                "interrupted .wiping companion {} must be targeted even when original is absent",
+                path.display()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

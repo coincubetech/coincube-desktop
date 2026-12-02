@@ -567,7 +567,7 @@ fn imported_pairing_revision_revokes_same_second_pending_response_and_cached_han
     };
     assert_eq!(revision(&captured), first_id);
     assert!(store.unique_signer_for(&captured, &policy).is_ok());
-    assert!(store.cached_imported_matches(&captured, &policy, &policy));
+    assert!(store.cached_signer_matches(&captured, &policy, &policy));
 
     // Rename and fallback edits do not create a new admission or retire a
     // connected handle. Removal does, even before a replacement appears.
@@ -580,7 +580,7 @@ fn imported_pairing_revision_revokes_same_second_pending_response_and_cached_han
     .unwrap();
     assert!(pairing_store::load(&dir)
         .unwrap()
-        .cached_imported_matches(&captured, &policy, &policy));
+        .cached_signer_matches(&captured, &policy, &policy));
     pairing_store::unpair(&dir, &captured.cert_pin).unwrap();
     assert!(pairing_store::load(&dir)
         .unwrap()
@@ -610,8 +610,8 @@ fn imported_pairing_revision_revokes_same_second_pending_response_and_cached_han
     )
     .unwrap());
     assert!(store.unique_signer_for(&captured, &policy).is_err());
-    assert!(!store.cached_imported_matches(&captured, &policy, &policy));
-    assert!(store.cached_imported_matches(current, &policy, &policy));
+    assert!(!store.cached_signer_matches(&captured, &policy, &policy));
+    assert!(store.cached_signer_matches(current, &policy, &policy));
 
     // The late response from the old review cannot reach the PSBT merge.
     let mut pending = psbt(&vector["psbt"]);
@@ -699,7 +699,7 @@ fn cached_live_imported_handle_is_replaced_for_another_valid_account() {
         phones: vec![captured.clone()],
         pending_unpairs: Vec::new(),
     };
-    assert!(unchanged.cached_imported_matches(&captured, &policy, &policy));
+    assert!(unchanged.cached_signer_matches(&captured, &policy, &policy));
 
     let mut replacement = phone_for_key(&input, &policy, 1);
     replacement.cert_pin = captured.cert_pin;
@@ -712,13 +712,13 @@ fn cached_live_imported_handle_is_replaced_for_another_valid_account() {
     assert!(replacement_store
         .unique_signer_for(&replacement, &policy)
         .is_ok());
-    assert!(!replacement_store.cached_imported_matches(&captured, &policy, &policy));
-    assert!(replacement_store.cached_imported_matches(&replacement, &policy, &policy));
+    assert!(!replacement_store.cached_signer_matches(&captured, &policy, &policy));
+    assert!(replacement_store.cached_signer_matches(&replacement, &policy, &policy));
 
     let wrong_policy = self::policy(case(&input, "wpkh_receive"));
-    assert!(!replacement_store.cached_imported_matches(&replacement, &policy, &wrong_policy));
+    assert!(!replacement_store.cached_signer_matches(&replacement, &policy, &wrong_policy));
     assert!(
-        !pairing_store::PairingStoreFile::default().cached_imported_matches(
+        !pairing_store::PairingStoreFile::default().cached_signer_matches(
             &replacement,
             &policy,
             &policy
@@ -728,7 +728,7 @@ fn cached_live_imported_handle_is_replaced_for_another_valid_account() {
         phones: vec![replacement.clone(), replacement],
         pending_unpairs: Vec::new(),
     };
-    assert!(!ambiguous.cached_imported_matches(&captured, &policy, &policy));
+    assert!(!ambiguous.cached_signer_matches(&captured, &policy, &policy));
 }
 
 #[test]

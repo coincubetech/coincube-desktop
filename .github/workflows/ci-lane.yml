@@ -1,0 +1,87 @@
+name: CI lane
+
+# Decides how much hosted CI a pull request gets (batched CI, Robert's rules of
+# 2026-12-02). Callers run their fast jobs on every ready PR and gate their
+# heavy jobs on `heavy == 'true'`.
+#
+#   full:  workflow_dispatch, a `feature/*` head (the batched feature PR), or a
+#          PR carrying the `ci:full` label. Any other head into the primary
+#          branch gets the fast lane only. The label is read at the PR's next
+#          push, reopen or ready transition; it adds no run by itself, so a
+#          stray label event cannot replace an earlier result. To force a full
+#          run now, use "Run workflow" on the branch.
+#   docs_only: every changed file is Markdown or a LICENSE file. Heavy jobs
+#          skip (they report `skipped`, never pending); fast jobs still run,
+#          because some tests read Markdown (design tokens, API contracts).
+#   heavy: full && !docs_only.
+on:
+  workflow_call:
+    outputs:
+      full:
+        description: "true when this event gets the full suite"
+        value: ${{ jobs.decide.outputs.full }}
+      docs_only:
+        description: "true when every changed file is Markdown or LICENSE"
+        value: ${{ jobs.decide.outputs.docs_only }}
+      heavy:
+        description: "true when heavy jobs should run"
+        value: ${{ jobs.decide.outputs.heavy }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.decide.outputs.full }}
+      docs_only: ${{ steps.decide.outputs.docs_only }}
+      heavy: ${{ steps.decide.outputs.heavy }}
+    steps:
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          full=false
+          if [ "$EVENT" != pull_request ]; then
+            full=true
+          elif [[ "$HEAD_REF" == feature/* ]]; then
+            full=true
+          elif jq -e 'index("ci:full") != null' <<<"$LABELS" >/dev/null; then
+            full=true
+          fi
+
+          docs_only=false
+          if [ "$EVENT" = pull_request ]; then
+            files=""
+            page=1
+            while :; do
+              batch=$(gh api "repos/$REPO/pulls/$PR/files?per_page=100&page=$page" --jq '.[].filename')
+              [ -z "$batch" ] && break
+              files+="$batch"$'\n'
+              page=$((page + 1))
+            done
+            # Count changed files that are not Markdown or LICENSE. No -q:
+            # under pipefail an early grep exit would read as "docs only".
+            nondoc=$(grep -v '^$' <<<"$files" | grep -cvE '(\.md$|(^|/)LICENSE[^/]*$)' || true)
+            if [ -n "$files" ] && [ "${nondoc:-1}" = 0 ]; then
+              docs_only=true
+            fi
+          fi
+
+          heavy=false
+          if [ "$full" = true ] && [ "$docs_only" = false ]; then heavy=true; fi
+          echo "head=$HEAD_REF full=$full docs_only=$docs_only heavy=$heavy"
+          {
+            echo "full=$full"
+            echo "docs_only=$docs_only"
+            echo "heavy=$heavy"
+          } >> "$GITHUB_OUTPUT"

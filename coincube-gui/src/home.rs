@@ -866,10 +866,7 @@ impl Home {
 
     pub(crate) fn on_global_connect_logout(&mut self) -> Task<Message> {
         self.connect_account.invalidate_auth();
-        map_connect_task(
-            self.connect_account
-                .update_message(ConnectAccountMessage::LogOut),
-        )
+        map_connect_task(self.connect_account.log_out_locally())
     }
 
     /// Refresh persisted completion/reorg changes when returning to the list,
@@ -2695,7 +2692,12 @@ impl Home {
             self.leave_recovery_services();
             self.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::PlanBilling);
         }
-        let explicit_logout = matches!(&msg, ConnectAccountMessage::LogOut);
+        let explicit_logout = matches!(
+            &msg,
+            ConnectAccountMessage::LogOut | ConnectAccountMessage::SessionRevokedLogOut
+        );
+        let email_before = self.connect_account.session_email();
+        let gen_before = self.connect_account.session_generation();
         if explicit_logout {
             self.connect_account.forget_shared_session_for_logout();
         }
@@ -2703,6 +2705,31 @@ impl Home {
         let account_before = self.launcher_account_key();
         let task = map_connect_task(self.connect_account.update_message(msg));
         let now_authenticated = self.connect_account.is_authenticated();
+        let panel_session_cleared = self.connect_account.session_generation() != gen_before
+            && self.connect_account.session_email().is_none()
+            && self.connect_account.client.token().is_none();
+        let scrub_cache = if !now_authenticated
+            && (was_authenticated || explicit_logout || panel_session_cleared)
+        {
+            let datadir = self.datadir_path.clone();
+            crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
+                &datadir,
+                crate::chain::ChainId::ALL,
+            );
+            Task::future(async move {
+                crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_email_or_active(
+                    &datadir,
+                    email_before.as_deref(),
+                    crate::chain::ChainId::ALL,
+                    None,
+                )
+                .await;
+            })
+            .discard()
+        } else {
+            Task::none()
+        };
+        let task = Task::batch([task, scrub_cache]);
         // The Cube list is filtered by the signed-in account, so a sign-in,
         // sign-out, account switch or profile load must re-read it.
         let task = if self.launcher_account_key() != account_before {
@@ -5775,6 +5802,12 @@ impl Home {
         }
     }
 
+    fn creation_passkey_mode(&self) -> bool {
+        self.passkey_mode
+            && feature_flags::passkey_creation_available()
+            && self.pending_bitcoin_import.is_none()
+    }
+
     fn creation_form(&self, submit_in_form: bool) -> Element<ViewMessage> {
         create_cube_form(
             &self.create_cube_name,
@@ -5784,7 +5817,7 @@ impl Home {
             CreateCubeFormOptions {
                 spark_available: crate::app::features::spark(self.network).is_available(),
                 creating_cube: self.creating_cube,
-                passkey_mode: self.passkey_mode,
+                passkey_mode: self.creation_passkey_mode(),
                 importing_bitcoin: self.pending_bitcoin_import.is_some(),
                 // Import or restore is reachable wherever Home lets it open.
                 can_import_bitcoin: !self.network.is_blake2b(),
@@ -6075,10 +6108,10 @@ impl Home {
         } else if restoring {
             restore_frame::import_steps()
         } else {
-            create_cube_steps(self.passkey_mode)
+            create_cube_steps(self.creation_passkey_mode())
         };
         // Import sets a PIN only, so its Cube step has no Passkey after it.
-        let passkey_step = self.passkey_mode && !restoring;
+        let passkey_step = self.creation_passkey_mode() && !restoring;
         let active_step = match (backing_up, passkey_step) {
             (true, true) => 2,
             (true, false) => 1,
@@ -6233,7 +6266,7 @@ impl Home {
                                 &self.create_cube_name,
                                 &self.create_cube_pin,
                                 &self.create_cube_pin_confirm,
-                                self.passkey_mode,
+                                self.creation_passkey_mode(),
                                 self.creating_cube,
                             )
                             .then_some(ViewMessage::CreateCube),
@@ -16270,6 +16303,40 @@ mod tests {
     }
 
     #[test]
+    fn create_journey_masks_stale_passkey_mode_when_creation_is_unavailable() {
+        use crate::app::view::shared::landing::capture;
+        let _capability = feature_flags::test_override::passkey_creation(false);
+        let mut home = home();
+        home.state = State::NoCube { create_cube: true };
+        home.passkey_mode = true;
+        home.create_cube_name.value = "Candidate".into();
+        home.create_cube_name.valid = true;
+        for complete_pin in [false, true] {
+            if complete_pin {
+                home.create_cube_pin.digits = ["1", "2", "3", "4"].map(str::to_string);
+                home.create_cube_pin_confirm.digits = home.create_cube_pin.digits.clone();
+            }
+            let frame = capture::inspect_full_window(
+                "journey-passkey-unavailable",
+                home.create_journey_frame().map(Message::View),
+                (1440, 900),
+                "dark",
+                theme::Theme::dark(),
+            );
+            assert!(frame.contains("Enter PIN:"));
+            assert!(frame.contains("Confirm PIN:"));
+            assert!(!frame.contains("Passkey"));
+            assert!(frame.contains("Create Cube"));
+            // Action exposes focusability only while its on_press is present.
+            let submit_enabled = frame
+                .focus
+                .iter()
+                .any(|(id, _)| *id == Id::new("tenshu.create:cube-submit"));
+            assert_eq!(submit_enabled, complete_pin);
+        }
+    }
+
+    #[test]
     fn unsupported_passkey_creation_renders_and_validates_pin_despite_stale_mode() {
         use crate::app::view::shared::landing::capture;
         let _capability = feature_flags::test_override::passkey_creation(false);
@@ -18382,5 +18449,55 @@ mod chain_identity_open_tests {
             without_style.assert();
             without_style.delete();
         }
+    }
+
+    #[tokio::test]
+    async fn cold_start_session_revoked_logout_scrubs_connect_cache_without_loaded_user() {
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{update_connect_cache, CacheAccountAction, ConnectCache},
+        };
+        use iced::futures::StreamExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let btc_dir = datadir.network_directory(crate::chain::ChainId::Bitcoin);
+        std::fs::create_dir_all(btc_dir.path()).unwrap();
+
+        let seeded = AccessTokenResponse {
+            access_token: format!("tok-{}", uuid::Uuid::new_v4()),
+            refresh_token: format!("ref-{}", uuid::Uuid::new_v4()),
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+        };
+        update_connect_cache(
+            &btc_dir,
+            &seeded,
+            "coldstart@example.invalid",
+            CacheAccountAction::NewLogin,
+        )
+        .await
+        .unwrap();
+
+        let (mut home, _) = Home::new(datadir, None);
+        assert!(home.connect_account.user.is_none());
+        assert!(home.connect_account.session_email().is_none());
+
+        let task = home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::SessionRevokedLogOut,
+        )));
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+
+        let after = ConnectCache::from_file(&btc_dir).unwrap();
+        assert!(after.active_account().is_none());
+        let acct = after
+            .accounts
+            .iter()
+            .find(|a| a.email == "coldstart@example.invalid")
+            .unwrap();
+        assert!(acct.tokens.access_token.is_empty());
+        assert!(acct.tokens.refresh_token.is_empty());
+        assert_eq!(acct.tokens.expires_at, 0);
     }
 }

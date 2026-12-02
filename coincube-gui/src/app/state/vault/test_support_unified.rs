@@ -224,5 +224,18 @@ pub fn unified(psbt: &Psbt, signer: &MasterSigner) -> Psbt {
 /// (`partial_sigs`, the ordinary Bitcoin path).
 pub fn legacy(psbt: &Psbt, signer: &MasterSigner) -> Psbt {
     let secp = secp256k1::Secp256k1::new();
-    signer.sign_psbt(psbt.clone(), &secp).unwrap()
+    let mut legacy_input = psbt.clone();
+    for input in &mut legacy_input.inputs {
+        input.sighash_type = None;
+    }
+    let signed = signer.sign_psbt(legacy_input, &secp).unwrap();
+    let mut out = psbt.clone();
+    for (dst, src) in out.inputs.iter_mut().zip(signed.inputs) {
+        dst.partial_sigs.extend(src.partial_sigs);
+        dst.tap_script_sigs.extend(src.tap_script_sigs);
+        if src.tap_key_sig.is_some() {
+            dst.tap_key_sig = src.tap_key_sig;
+        }
+    }
+    out
 }

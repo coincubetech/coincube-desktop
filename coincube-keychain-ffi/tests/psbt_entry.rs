@@ -303,7 +303,11 @@ fn verify_all_through_ffi(bytes: &[u8]) -> (FfiResult, usize, usize) {
 
 fn add_legacy(psbt: &UnifiedPsbt, signer: &MasterSigner) -> UnifiedPsbt {
     let secp = secp256k1::Secp256k1::new();
-    let signed = signer.sign_psbt(psbt.psbt().clone(), &secp).unwrap();
+    let mut legacy_psbt = psbt.psbt().clone();
+    for input in &mut legacy_psbt.inputs {
+        input.sighash_type = None;
+    }
+    let signed = signer.sign_psbt(legacy_psbt, &secp).unwrap();
     let mut out = psbt.clone();
     for (destination, source) in out.psbt_mut().inputs.iter_mut().zip(signed.inputs) {
         destination.partial_sigs.extend(source.partial_sigs);
@@ -614,6 +618,67 @@ fn verify_all_refuses_non_all_legacy_signatures() {
     let (result, _, _) = verify_all_through_ffi(&bytes);
     assert_eq!(result.code, CC_ERR_INVALID_PSBT);
     assert!(result.message.contains("sighash 0x81"));
+}
+
+#[test]
+fn verify_all_refuses_foreign_key_legacy_signature_and_accepts_script_members() {
+    use bitcoin::{hashes::Hash, sighash::SighashCache, PublicKey};
+
+    let secp = secp256k1::Secp256k1::new();
+    let fixture = fixture(1);
+
+    // Valid legacy signatures for both primary multi(...) and RawPkH recovery
+    // keys (both held by signer 2) must verify cleanly through the FFI.
+    let legitimate = add_legacy(&fixture.psbt, &fixture.signers[2]);
+    assert_eq!(legitimate.psbt().inputs[0].partial_sigs.len(), 2);
+    let legitimate_bytes = export_standard(&legitimate).unwrap();
+    let (result, unified, legacy) = verify_all_through_ffi(&legitimate_bytes);
+    assert_eq!(result.code, CC_OK, "{}", result.message);
+    assert_eq!((unified, legacy), (0, 2));
+
+    // A valid BIP-143 SIGHASH_ALL signature from an unrelated foreign key must
+    // be refused with CC_ERR_PSBT_VALIDATION rather than inflating legacy_out.
+    let witness_script = fixture.psbt.psbt().inputs[0]
+        .witness_script
+        .as_ref()
+        .unwrap();
+    let spent_value = fixture.psbt.psbt().inputs[0]
+        .witness_utxo
+        .as_ref()
+        .unwrap()
+        .value;
+    let mut cache = SighashCache::new(&fixture.psbt.psbt().unsigned_tx);
+    let digest = cache
+        .p2wsh_signature_hash(0, witness_script, spent_value, EcdsaSighashType::All)
+        .unwrap();
+    let message = secp256k1::Message::from_digest(digest.to_byte_array());
+    let foreign_secret = secp256k1::SecretKey::from_slice(&[0x55; 32]).unwrap();
+    let foreign_pk = PublicKey::new(secp256k1::PublicKey::from_secret_key(
+        &secp,
+        &foreign_secret,
+    ));
+    let foreign_sig = ecdsa::Signature {
+        signature: secp.sign_ecdsa(&message, &foreign_secret),
+        sighash_type: EcdsaSighashType::All,
+    };
+
+    let mut spoofed = fixture.psbt.clone();
+    spoofed.psbt_mut().inputs[0]
+        .partial_sigs
+        .insert(foreign_pk, foreign_sig);
+    let spoofed_bytes = export_standard(&spoofed).unwrap();
+    let (result, unified, legacy) = verify_all_through_ffi(&spoofed_bytes);
+    assert_eq!(
+        result.code, CC_ERR_PSBT_VALIDATION,
+        "expected validation refusal, got {} ({})",
+        result.code, result.message
+    );
+    assert!(
+        result.message.contains("not a key in the witness script"),
+        "unexpected error message: {}",
+        result.message
+    );
+    assert_eq!((unified, legacy), (0, 0));
 }
 
 /// A second signer's signatures accumulate rather than replacing the first's.

@@ -3502,14 +3502,12 @@ pub struct UpsertRecoveryKitRequest<'a> {
 ///
 /// The enrolling desktop has already generated its own duress code and
 /// argon2id-hashed it; only `duress_code_hash` crosses the wire. The raw code
-/// lives solely in this desktop's `DuressLocalState`. `duress_crk_password_hash`
-/// is `None` for Tier 2/3 (no CRK), `Some(..)` for Tier 1 (Approach C).
+/// lives solely in this desktop's `DuressLocalState`. CDSK-4: no Recovery Kit
+/// password verifier can be serialized, even by the retained enrollment code.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollDuressRequest {
     pub all_clear_hash: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duress_crk_password_hash: Option<String>,
     pub unlock_delay_minutes: u32,
     pub device_fingerprint: String,
     pub duress_code_hash: String,
@@ -3693,11 +3691,10 @@ mod duress_check_outcome_tests {
     }
 }
 
-/// Typed failure modes for the password-gated recovery-kit download
-/// (Approach C, Phase 7). The server returns `423 Locked` with a
-/// discriminating `error.code` for both the duress-lock and
+/// Typed failure modes for the headerless recovery-kit download (CDSK-4).
+/// The server returns `423 Locked` with a discriminating `error.code` for both the duress-lock and
 /// trusted-device-delay cases; everything else collapses to `Invalid`
-/// (wrong password / malformed) or `Other`.
+/// (authentication / malformed request) or `Other`.
 #[derive(Debug)]
 pub enum DownloadError {
     /// `423 DURESS_LOCKED` — the account is in duress; the kit is withheld
@@ -6136,6 +6133,43 @@ mod two_factor_tests {
             client.get_two_factor_status().await,
             Err(CoincubeError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn logout_calls_endpoint_best_effort_and_ignores_errors() {
+        let server = MockServer::start();
+        let bearer = uuid::Uuid::new_v4().to_string();
+        let expected_auth = format!("Bearer {bearer}");
+        let ok_mock = server.mock(|when, then| {
+            when.method(Method::POST)
+                .path("/api/v1/auth/logout")
+                .header("authorization", expected_auth.as_str());
+            then.status(200);
+        });
+        let mut client = CoincubeClient::for_test(server.base_url());
+        // No token: no HTTP call is sent.
+        client.logout().await;
+        ok_mock.assert_hits(0);
+
+        // With token: sends POST /api/v1/auth/logout.
+        client.set_token(&bearer);
+        client.logout().await;
+        ok_mock.assert_hits(1);
+
+        // 401 and network failure are ignored cleanly without panicking.
+        let unauth_server = MockServer::start();
+        let unauth_mock = unauth_server.mock(|when, then| {
+            when.method(Method::POST).path("/api/v1/auth/logout");
+            then.status(401);
+        });
+        let mut unauth_client = CoincubeClient::for_test(unauth_server.base_url());
+        unauth_client.set_token(&bearer);
+        unauth_client.logout().await;
+        unauth_mock.assert_hits(1);
+
+        let mut offline_client = CoincubeClient::for_test("http://127.0.0.1:1");
+        offline_client.set_token(&bearer);
+        offline_client.logout().await;
     }
 }
 

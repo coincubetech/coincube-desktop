@@ -141,6 +141,12 @@ pub enum UnifiedFinalizeError {
         public_key: PublicKey,
         sighash: u32,
     },
+    /// A legacy partial signature whose public key does not appear in the
+    /// input's witness script.
+    LegacyKeyNotInWitnessScript {
+        input: usize,
+        public_key: PublicKey,
+    },
     /// A legacy partial signature that does not verify against the BIP-143
     /// digest of this transaction.
     InvalidLegacySignature {
@@ -213,6 +219,10 @@ impl fmt::Display for UnifiedFinalizeError {
             } => write!(
                 f,
                 "input {input} legacy signature for {public_key} uses refused sighash 0x{sighash:02x}"
+            ),
+            Self::LegacyKeyNotInWitnessScript { input, public_key } => write!(
+                f,
+                "input {input} legacy signature for {public_key} is not a key in the witness script"
             ),
             Self::InvalidLegacySignature { input, public_key } => write!(
                 f,
@@ -435,6 +445,12 @@ fn verify_legacy_signature<C: secp256k1::Verification>(
             input: input_index,
             public_key: *public_key,
             sighash: signature.sighash_type.to_u32(),
+        });
+    }
+    if !crate::unified_signing::script_uses_key(&context.miniscript, public_key) {
+        return Err(UnifiedFinalizeError::LegacyKeyNotInWitnessScript {
+            input: input_index,
+            public_key: *public_key,
         });
     }
     let digest = cache

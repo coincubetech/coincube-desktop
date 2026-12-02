@@ -708,9 +708,14 @@ fn select_escrow(
             // Descriptor-only escrow needs no seed (no PIN). Build the
             // descriptor blob from the live wallet and enrol. `enroll_escrow`
             // turns alerts on too, so this auto-enables alerts when off.
-            let Some(descriptor_json) =
-                descriptor_blob_json(wallet.as_deref(), local_cube_id, cache.chain())
-            else {
+            let (Some(descriptor_json), Some(trusted_descriptor_xpubs)) = (
+                descriptor_blob_json(wallet.as_deref(), local_cube_id, cache.chain()),
+                wallet
+                    .as_deref()
+                    .filter(|w| w.chain == cache.chain())
+                    .and_then(|w| w.inheritance_descriptor())
+                    .map(crate::services::inheritance::escrow::descriptor_xpubs),
+            ) else {
                 ra.error = Some(
                     "This Vault's descriptor isn't available on this device, so recovery \
                      escrow can't be set up here."
@@ -732,6 +737,7 @@ fn select_escrow(
                         server_cube_id,
                         cube_enc_key.as_deref(),
                         network.bitcoin_network(),
+                        &trusted_descriptor_xpubs,
                         descriptor_json,
                         None,
                     )
@@ -792,9 +798,14 @@ fn admit_full_cube_upload(
         ra.error = Some("Full-Cube PIN result expired. Try again.".into());
         return Task::none();
     };
-    let Some(descriptor_json) =
-        descriptor_blob_json(wallet.as_deref(), local_cube_id, cache.chain())
-    else {
+    let (Some(descriptor_json), Some(trusted_descriptor_xpubs)) = (
+        descriptor_blob_json(wallet.as_deref(), local_cube_id, cache.chain()),
+        wallet
+            .as_deref()
+            .filter(|w| w.chain == cache.chain())
+            .and_then(|w| w.inheritance_descriptor())
+            .map(crate::services::inheritance::escrow::descriptor_xpubs),
+    ) else {
         ra.cancel_pin_attempt();
         ra.submitting = false;
         ra.error = Some("This Vault's descriptor isn't available on this device.".into());
@@ -818,6 +829,7 @@ fn admit_full_cube_upload(
                 server_cube_id,
                 cube_enc_key.as_deref(),
                 network.bitcoin_network(),
+                &trusted_descriptor_xpubs,
                 descriptor_json,
                 Some(seed_json),
                 EscrowAdmission {

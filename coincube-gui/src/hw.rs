@@ -948,10 +948,8 @@ fn phone_already_connected(
     //       phone is not a current signing handle.
     let prior_alive = state.phone_signers.get(id).is_some_and(|s| {
         s.is_alive()
-            && (matches!(
-                policy.kind(),
-                crate::phone_signer::policy::PhonePolicyKind::Vault(_)
-            ) || store.cached_imported_matches(&s.paired_phone, &s.policy, policy))
+            && !s.peer_unpaired()
+            && store.cached_signer_matches(&s.paired_phone, &s.policy, policy)
     });
     state
         .connected_supported_hws

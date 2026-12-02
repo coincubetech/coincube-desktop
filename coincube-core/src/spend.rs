@@ -162,6 +162,128 @@ impl fmt::Display for InputAuthError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultSighashError {
+    /// `input.sighash_type` requests a sighash mode outside the strict Vault policy.
+    UnsupportedRequestedSighash { input: usize, sighash: u32 },
+    /// A signature on the input carries a sighash mode outside the strict Vault policy.
+    UnsupportedSignatureSighash { input: usize, sighash: u32 },
+    /// A P2WSH input carries Taproot signatures, or a Taproot input carries ECDSA `partial_sigs`.
+    CrossScriptTypeSignature { input: usize },
+}
+
+impl fmt::Display for VaultSighashError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::UnsupportedRequestedSighash { input, sighash } => write!(
+                f,
+                "input {} requests unsupported sighash type 0x{:02x}",
+                input, sighash
+            ),
+            Self::UnsupportedSignatureSighash { input, sighash } => write!(
+                f,
+                "input {} carries signature with unsupported sighash type 0x{:02x}",
+                input, sighash
+            ),
+            Self::CrossScriptTypeSignature { input } => write!(
+                f,
+                "input {} carries signatures for the wrong script type",
+                input
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VaultSighashError {}
+
+/// Validate strict Bitcoin Vault sighash policy for a single PSBT input.
+///
+/// - P2WSH (`!is_taproot`): `sighash_type` must be `None` or
+///   `Some(EcdsaSighashType::All)`; every `partial_sigs` entry must have
+///   `EcdsaSighashType::All`; `tap_key_sig` and `tap_script_sigs` are rejected.
+/// - Taproot (`is_taproot`): `sighash_type` must be `None`,
+///   `Some(TapSighashType::Default)`, or `Some(TapSighashType::All)`; every
+///   `tap_key_sig` and `tap_script_sigs` entry must have `Default` or `All`;
+///   `partial_sigs` are rejected.
+pub fn validate_bitcoin_vault_input_sighash(
+    is_taproot: bool,
+    input_index: usize,
+    input: &PsbtIn,
+) -> Result<(), VaultSighashError> {
+    use bitcoin::psbt::PsbtSighashType;
+    use bitcoin::sighash::{EcdsaSighashType, TapSighashType};
+
+    if is_taproot {
+        if let Some(st) = input.sighash_type {
+            if st != PsbtSighashType::from(TapSighashType::Default)
+                && st != PsbtSighashType::from(TapSighashType::All)
+            {
+                return Err(VaultSighashError::UnsupportedRequestedSighash {
+                    input: input_index,
+                    sighash: st.to_u32(),
+                });
+            }
+        }
+        if !input.partial_sigs.is_empty() {
+            return Err(VaultSighashError::CrossScriptTypeSignature { input: input_index });
+        }
+        if let Some(sig) = &input.tap_key_sig {
+            if !matches!(
+                sig.sighash_type,
+                TapSighashType::Default | TapSighashType::All
+            ) {
+                return Err(VaultSighashError::UnsupportedSignatureSighash {
+                    input: input_index,
+                    sighash: sig.sighash_type as u32,
+                });
+            }
+        }
+        for sig in input.tap_script_sigs.values() {
+            if !matches!(
+                sig.sighash_type,
+                TapSighashType::Default | TapSighashType::All
+            ) {
+                return Err(VaultSighashError::UnsupportedSignatureSighash {
+                    input: input_index,
+                    sighash: sig.sighash_type as u32,
+                });
+            }
+        }
+    } else {
+        if let Some(st) = input.sighash_type {
+            if st != PsbtSighashType::from(EcdsaSighashType::All) {
+                return Err(VaultSighashError::UnsupportedRequestedSighash {
+                    input: input_index,
+                    sighash: st.to_u32(),
+                });
+            }
+        }
+        if input.tap_key_sig.is_some() || !input.tap_script_sigs.is_empty() {
+            return Err(VaultSighashError::CrossScriptTypeSignature { input: input_index });
+        }
+        for sig in input.partial_sigs.values() {
+            if sig.sighash_type != EcdsaSighashType::All {
+                return Err(VaultSighashError::UnsupportedSignatureSighash {
+                    input: input_index,
+                    sighash: sig.sighash_type.to_u32(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate strict Bitcoin Vault sighash policy across every input of `psbt`.
+pub fn validate_bitcoin_vault_sighash(
+    is_taproot: bool,
+    psbt: &Psbt,
+) -> Result<(), VaultSighashError> {
+    for (i, input) in psbt.inputs.iter().enumerate() {
+        validate_bitcoin_vault_input_sighash(is_taproot, i, input)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpendCreationError {
     InvalidImportedWallet(&'static str),
     InvalidFeerate(/* sats/vb */ u64),
@@ -173,6 +295,9 @@ pub enum SpendCreationError {
     /// outpoint and the precise reason so callers and users can tell a missing
     /// previous transaction from a txid, vout, amount or script mismatch.
     InputAuthentication(bitcoin::OutPoint, InputAuthError),
+    /// A Bitcoin Vault PSBT requests or carries a non-SIGHASH_ALL sighash or
+    /// cross-script-type signature.
+    UnsupportedSighash(VaultSighashError),
     CoinSelection(InsufficientFunds),
 }
 
@@ -197,6 +322,9 @@ impl fmt::Display for SpendCreationError {
             ),
             Self::InputAuthentication(op, reason) => {
                 write!(f, "Unauthenticated input {}: {}.", op, reason)
+            }
+            Self::UnsupportedSighash(reason) => {
+                write!(f, "Unsupported Vault sighash: {}.", reason)
             }
             Self::CoinSelection(e) => write!(f, "Coin selection error: '{}'", e),
             Self::SanityCheckFailure(psbt) => write!(
@@ -1880,5 +2008,150 @@ mod tests {
         assert_eq!(mcp_fee_cap(&psbt), None);
         stamp_mcp_fee_cap(&mut psbt, 1_000, 2);
         assert_eq!(mcp_fee_cap(&psbt), Some((1_000, 2)));
+    }
+
+    #[test]
+    fn validate_bitcoin_vault_sighash_p2wsh_and_taproot_matrix() {
+        use bitcoin::{
+            ecdsa,
+            psbt::PsbtSighashType,
+            secp256k1::{self, Message, SecretKey},
+            sighash::{EcdsaSighashType, TapSighashType},
+            taproot, PublicKey,
+        };
+
+        let secp = secp256k1::Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let pk = PublicKey::new(sk.public_key(&secp));
+        let msg = Message::from_digest([0x22; 32]);
+        let ecdsa_raw = secp.sign_ecdsa(&msg, &sk);
+        let keypair = secp256k1::Keypair::from_secret_key(&secp, &sk);
+        let schnorr_raw = secp.sign_schnorr_no_aux_rand(&msg, &keypair);
+
+        let base_psbt = || {
+            Psbt::from_unsigned_tx(bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![bitcoin::TxIn::default()],
+                output: vec![bitcoin::TxOut::NULL],
+            })
+            .unwrap()
+        };
+
+        // --- P2WSH ---
+        // None and SIGHASH_ALL are accepted.
+        assert!(validate_bitcoin_vault_sighash(false, &base_psbt()).is_ok());
+        let mut p2wsh_all = base_psbt();
+        p2wsh_all.inputs[0].sighash_type = Some(PsbtSighashType::from(EcdsaSighashType::All));
+        p2wsh_all.inputs[0].partial_sigs.insert(
+            pk,
+            ecdsa::Signature {
+                signature: ecdsa_raw,
+                sighash_type: EcdsaSighashType::All,
+            },
+        );
+        assert!(validate_bitcoin_vault_sighash(false, &p2wsh_all).is_ok());
+
+        // Requested non-ALL sighash types are rejected on P2WSH.
+        for bad_st in [
+            PsbtSighashType::from(TapSighashType::Default),
+            PsbtSighashType::from(EcdsaSighashType::None),
+            PsbtSighashType::from(EcdsaSighashType::Single),
+            PsbtSighashType::from(EcdsaSighashType::AllPlusAnyoneCanPay),
+            PsbtSighashType::from(EcdsaSighashType::NonePlusAnyoneCanPay),
+            PsbtSighashType::from(EcdsaSighashType::SinglePlusAnyoneCanPay),
+        ] {
+            let mut bad = base_psbt();
+            bad.inputs[0].sighash_type = Some(bad_st);
+            assert!(matches!(
+                validate_bitcoin_vault_sighash(false, &bad),
+                Err(VaultSighashError::UnsupportedRequestedSighash { input: 0, .. })
+            ));
+        }
+
+        // Partial sig with non-ALL sighash is rejected on P2WSH.
+        for bad_sig_st in [
+            EcdsaSighashType::None,
+            EcdsaSighashType::Single,
+            EcdsaSighashType::AllPlusAnyoneCanPay,
+        ] {
+            let mut bad = base_psbt();
+            bad.inputs[0].partial_sigs.insert(
+                pk,
+                ecdsa::Signature {
+                    signature: ecdsa_raw,
+                    sighash_type: bad_sig_st,
+                },
+            );
+            assert!(matches!(
+                validate_bitcoin_vault_sighash(false, &bad),
+                Err(VaultSighashError::UnsupportedSignatureSighash { input: 0, .. })
+            ));
+        }
+
+        // Cross-type Taproot signature on P2WSH is rejected.
+        let mut cross_p2wsh = base_psbt();
+        cross_p2wsh.inputs[0].tap_key_sig = Some(taproot::Signature {
+            signature: schnorr_raw,
+            sighash_type: TapSighashType::Default,
+        });
+        assert_eq!(
+            validate_bitcoin_vault_sighash(false, &cross_p2wsh),
+            Err(VaultSighashError::CrossScriptTypeSignature { input: 0 })
+        );
+
+        // --- Taproot ---
+        // None, Default, and All are accepted on Taproot.
+        assert!(validate_bitcoin_vault_sighash(true, &base_psbt()).is_ok());
+        for good_st in [TapSighashType::Default, TapSighashType::All] {
+            let mut good = base_psbt();
+            good.inputs[0].sighash_type = Some(PsbtSighashType::from(good_st));
+            good.inputs[0].tap_key_sig = Some(taproot::Signature {
+                signature: schnorr_raw,
+                sighash_type: good_st,
+            });
+            assert!(validate_bitcoin_vault_sighash(true, &good).is_ok());
+        }
+
+        // Requested non-Default/All sighash types are rejected on Taproot.
+        for bad_st in [
+            TapSighashType::None,
+            TapSighashType::Single,
+            TapSighashType::AllPlusAnyoneCanPay,
+            TapSighashType::NonePlusAnyoneCanPay,
+            TapSighashType::SinglePlusAnyoneCanPay,
+        ] {
+            let mut bad = base_psbt();
+            bad.inputs[0].sighash_type = Some(PsbtSighashType::from(bad_st));
+            assert!(matches!(
+                validate_bitcoin_vault_sighash(true, &bad),
+                Err(VaultSighashError::UnsupportedRequestedSighash { input: 0, .. })
+            ));
+        }
+
+        // Taproot signature with SIGHASH_NONE is rejected.
+        let mut bad_tap_sig = base_psbt();
+        bad_tap_sig.inputs[0].tap_key_sig = Some(taproot::Signature {
+            signature: schnorr_raw,
+            sighash_type: TapSighashType::None,
+        });
+        assert!(matches!(
+            validate_bitcoin_vault_sighash(true, &bad_tap_sig),
+            Err(VaultSighashError::UnsupportedSignatureSighash { input: 0, .. })
+        ));
+
+        // Cross-type legacy partial_sig on Taproot is rejected.
+        let mut cross_taproot = base_psbt();
+        cross_taproot.inputs[0].partial_sigs.insert(
+            pk,
+            ecdsa::Signature {
+                signature: ecdsa_raw,
+                sighash_type: EcdsaSighashType::All,
+            },
+        );
+        assert_eq!(
+            validate_bitcoin_vault_sighash(true, &cross_taproot),
+            Err(VaultSighashError::CrossScriptTypeSignature { input: 0 })
+        );
     }
 }

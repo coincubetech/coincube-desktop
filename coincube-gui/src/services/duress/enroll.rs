@@ -19,6 +19,10 @@ use argon2::{
 };
 use rand::RngCore;
 
+/// CDSK-4: new duress enrollment is on hold. The legacy wizard and its
+/// validation remain unreachable; existing PIN, disable, and recovery flows stay active.
+pub const ENROLLMENT_ON_HOLD: bool = true;
+
 /// Minimum all-clear passphrase length (characters).
 pub const MIN_ALL_CLEAR_LEN: usize = 12;
 
@@ -309,9 +313,9 @@ pub fn generate_duress_code() -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Argon2id-hashes a duress secret (code, all-clear, CRK password) into a PHC
-/// string suitable for sending to the server. A fresh random salt is generated
-/// per call.
+/// Argon2id-hashes a duress secret (device duress code or all-clear
+/// passphrase) into a PHC string suitable for sending to the server. A fresh
+/// random salt is generated per call.
 pub fn hash_duress_secret(secret: &str) -> Result<String, String> {
     let salt = SaltString::generate(&mut ArgonOsRng);
     let params = Params::new(ARGON_M_COST, ARGON_T_COST, ARGON_P_COST, None)

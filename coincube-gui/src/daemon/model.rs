@@ -100,23 +100,40 @@ fn spend_coins_and_status(
 }
 
 fn spend_inputs_amount(psbt: &Psbt, coins_map: &HashMap<OutPoint, Coin>) -> Option<Amount> {
+    if psbt.inputs.len() != psbt.unsigned_tx.input.len() || psbt.inputs.is_empty() {
+        return None;
+    }
     let mut inputs_amount = Amount::from_sat(0);
-    for (i, input) in psbt.inputs.iter().enumerate() {
-        if let Some(utxo) = &input.witness_utxo {
-            inputs_amount += utxo.value;
-        // we try to have it from the coin
-        } else if let Some(coin) = psbt
-            .unsigned_tx
-            .input
-            .get(i)
-            .and_then(|inpt| coins_map.get(&inpt.previous_output))
-        {
-            inputs_amount += coin.amount;
-        // Information is missing, it is better to set inputs_amount to None.
+    for (input, txin) in psbt.inputs.iter().zip(psbt.unsigned_tx.input.iter()) {
+        let verified_amount = if let Some(coin) = coins_map.get(&txin.previous_output) {
+            if input.non_witness_utxo.is_some() {
+                let authenticated = coincube_core::spend::authenticate_previous_output(
+                    &txin.previous_output,
+                    input.non_witness_utxo.as_ref(),
+                    input.witness_utxo.as_ref(),
+                )
+                .ok()?;
+                if authenticated.value != coin.amount {
+                    return None;
+                }
+            } else if let Some(utxo) = &input.witness_utxo {
+                if utxo.value != coin.amount {
+                    return None;
+                }
+            }
+            coin.amount
         } else {
-            inputs_amount = Amount::from_sat(0);
-            break;
-        }
+            // Without a known wallet coin, never trust bare `witness_utxo`
+            // metadata: require an authenticated `non_witness_utxo` prevout.
+            coincube_core::spend::authenticate_previous_output(
+                &txin.previous_output,
+                input.non_witness_utxo.as_ref(),
+                input.witness_utxo.as_ref(),
+            )
+            .ok()?
+            .value
+        };
+        inputs_amount = inputs_amount.checked_add(verified_amount)?;
     }
     if inputs_amount.to_sat() == 0 {
         None
@@ -958,5 +975,80 @@ mod tests {
         assert!(expected.primary_path().threshold > 1);
         assert_eq!(spend.sigs, expected);
         assert!(spend.path_ready().is_none());
+    }
+
+    #[test]
+    fn spend_inputs_amount_rejects_forged_witness_utxo_and_unauthenticated_prevouts() {
+        let prevout = TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: coincube_core::miniscript::bitcoin::ScriptBuf::new(),
+        };
+        let funding = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![prevout.clone()],
+        };
+        let op = OutPoint {
+            txid: funding.compute_txid(),
+            vout: 0,
+        };
+        let unsigned = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: op,
+                ..TxIn::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: coincube_core::miniscript::bitcoin::ScriptBuf::new(),
+            }],
+        };
+        let coin = Coin {
+            outpoint: op,
+            amount: Amount::from_sat(100_000),
+            derivation_index: coincube_core::miniscript::bitcoin::bip32::ChildNumber::from(0),
+            block_height: None,
+            is_immature: false,
+            is_change: false,
+            is_from_self: false,
+            spend_info: None,
+            address: "bc1qvklensptw5lk7d470ds60pcpsr0psdpgyvwepv"
+                .parse::<coincube_core::miniscript::bitcoin::Address<_>>()
+                .unwrap()
+                .assume_checked(),
+        };
+        let mut coins_map = HashMap::new();
+        coins_map.insert(op, coin);
+
+        // Authentic `non_witness_utxo` + matching `witness_utxo` + coin succeeds.
+        let mut psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+        psbt.inputs[0].non_witness_utxo = Some(funding.clone());
+        psbt.inputs[0].witness_utxo = Some(prevout.clone());
+        assert_eq!(
+            spend_inputs_amount(&psbt, &coins_map),
+            Some(Amount::from_sat(100_000))
+        );
+
+        // Forged `witness_utxo.value` with coin present returns None.
+        let mut forged = psbt.clone();
+        forged.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(91_000);
+        assert_eq!(spend_inputs_amount(&forged, &coins_map), None);
+
+        // Forged `witness_utxo.value` without `non_witness_utxo` also returns None.
+        forged.inputs[0].non_witness_utxo = None;
+        assert_eq!(spend_inputs_amount(&forged, &coins_map), None);
+
+        // Without `coins_map`, bare `witness_utxo` without `non_witness_utxo` is never trusted.
+        let mut bare = psbt.clone();
+        bare.inputs[0].non_witness_utxo = None;
+        assert_eq!(spend_inputs_amount(&bare, &HashMap::new()), None);
+
+        // Without `coins_map`, an authenticated `non_witness_utxo` still yields its value.
+        assert_eq!(
+            spend_inputs_amount(&psbt, &HashMap::new()),
+            Some(Amount::from_sat(100_000))
+        );
     }
 }
