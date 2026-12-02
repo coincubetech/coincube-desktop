@@ -7142,6 +7142,131 @@ mod fork_auth_dispatch_tests {
             std::fs::remove_dir_all(root_path).unwrap();
         }
     }
+
+    /// A login accepted in one launcher reaches a sibling launcher signed in
+    /// with a Duress enrollment in flight. Only another account resets it.
+    #[test]
+    fn accepted_home_login_keeps_a_same_account_sibling_launcher_session() {
+        use crate::app::state::connect::account::ConnectFlowStep;
+        // GUI updates reach teardown paths that close the process-global session.
+        let _guard = crate::app::session::test_guard();
+        let result = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _enter = runtime.enter();
+                for signed_in_user in [7, 8] {
+                    let root_path = std::env::temp_dir()
+                        .join(format!("sibling-launcher-sign-in-{}", uuid::Uuid::new_v4()));
+                    let root = CoincubeDirectory::new(root_path.clone());
+                    std::fs::create_dir_all(&root_path).unwrap();
+                    let client = |token: &str| {
+                        let mut client = crate::services::coincube::CoincubeClient::for_test(
+                            "http://127.0.0.1:1",
+                        );
+                        client.set_token(token);
+                        client
+                    };
+
+                    let (mut origin, startup) = home::Home::new_for_chain(root.clone(), None);
+                    drop(startup);
+                    origin.connect_account.client = client("old-session");
+                    origin.connect_account.step = ConnectFlowStep::OtpVerification {
+                        email: "fixture@example.invalid".into(),
+                        otp: "123456".into(),
+                        sending: true,
+                        is_signup: false,
+                        cooldown: 0,
+                    };
+                    let (mut sibling, startup) = home::Home::new_for_chain(root.clone(), None);
+                    drop(startup);
+                    sibling.connect_account.client = client("first-bearer");
+                    sibling.connect_account.step = ConnectFlowStep::Dashboard;
+                    sibling.connect_account.user = Some(User {
+                        id: 7,
+                        email: "fixture@example.invalid".into(),
+                        email_verified: Some(true),
+                        display_name: None,
+                    });
+                    sibling
+                        .connect_account
+                        .submitting_enrollment_for_test("1234", "synthetic-code");
+                    let generation = sibling.connect_account.session_generation();
+
+                    let mut pane = pane::Pane::new_with_tab(tab::State::Home(origin));
+                    pane.tabs.push(tab::Tab::new(2, tab::State::Home(sibling)));
+                    let (panes, pane_id) = pane_grid::State::new(pane);
+                    let mut gui = GUI {
+                        panes,
+                        focus: Some(pane_id),
+                        config: Config::new(root, None),
+                        window_id: None,
+                        window_init: None,
+                        window_config: None,
+                        global_cache: GlobalCache::default(),
+                        theme_mode: Default::default(),
+                        system_theme: None,
+                        system_reduces_motion: None,
+                        preferences_sheet: None,
+                        connect_sheet: None,
+                        preferences: unresolved_test_preferences(),
+                        zoom: ZoomState::default(),
+                        worldview_sharing: worldview::Sharing::default(),
+                    };
+                    let login = LoginResponse {
+                        requires_2fa: false,
+                        token: "new-session".into(),
+                        refresh_token: "new-refresh".into(),
+                        user: User {
+                            id: signed_in_user,
+                            email: "fixture@example.invalid".into(),
+                            email_verified: Some(true),
+                            display_name: None,
+                        },
+                    };
+                    drop(gui.update(Message::Pane(
+                        pane_id,
+                        pane::Message::tab(
+                            1,
+                            tab::Message::Launch(home::Message::View(
+                                home::ViewMessage::ConnectAccount(
+                                    crate::app::view::ConnectAccountMessage::OtpVerified(
+                                        login, 0, 0,
+                                    ),
+                                ),
+                            )),
+                        ),
+                    )));
+
+                    let tab::State::Home(sibling) = &gui.panes.get(pane_id).unwrap().tabs[1].state
+                    else {
+                        unreachable!()
+                    };
+                    let account = &sibling.connect_account;
+                    if signed_in_user == 7 {
+                        assert_eq!(account.session_generation(), generation);
+                        assert!(matches!(account.step, ConnectFlowStep::Dashboard));
+                        assert!(account.duress_enroll.as_ref().is_some_and(|w| w.submitting));
+                        assert_eq!(account.client.token(), Some("new-session"));
+                    } else {
+                        assert_ne!(account.session_generation(), generation);
+                        assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
+                        assert!(account.user.is_none());
+                        assert!(account.duress_enroll.is_none());
+                    }
+                    drop(gui);
+                    std::fs::remove_dir_all(root_path).unwrap();
+                }
+            })
+            .unwrap()
+            .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -11323,6 +11323,29 @@ mod launcher_sibling_sign_in_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A sibling logs out, then signs back in to the same account: Home is
+    /// no longer signed in, so it takes the full reset.
+    #[test]
+    fn a_same_account_sign_in_after_a_sibling_logout_resets_the_home_session() {
+        let root = temp_root("relogin");
+        let mut tab = enrolling_home_tab(&root, 7);
+        let generation = home(&mut tab).connect_account.session_generation();
+
+        drop(tab.invalidate_fork_session(AuthChange::LogOut, false));
+        let logged_out = home(&mut tab).connect_account.session_generation();
+        assert!(home(&mut tab).connect_account.duress_enroll.is_none());
+        sign_in(&mut tab, 7, "rotated-bearer");
+
+        let home = home(&mut tab);
+        let account = &home.connect_account;
+        assert_ne!(account.session_generation(), logged_out);
+        assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
+        assert!(account.user.is_none());
+        assert!(account.duress_enroll.is_none());
+        assert!(enroll_result(home, generation).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The same order with another account signing in: nothing is written.
     #[test]
     fn an_enrollment_finished_across_another_accounts_sign_in_is_not_armed() {

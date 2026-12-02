@@ -14532,7 +14532,14 @@ mod admitted_session_tests {
 
     #[test]
     fn token_rotation_refuses_another_or_unknown_account() {
-        for case in ["another account", "user not loaded", "session check"] {
+        for case in [
+            "another account",
+            "user not loaded",
+            "session check",
+            "duress check",
+            "duress recovery",
+            "reopen required",
+        ] {
             let mut panel = signed_in_shared_panel(7);
             let sign_in = match case {
                 "another account" => 8,
@@ -14540,8 +14547,29 @@ mod admitted_session_tests {
                     panel.user = None;
                     7
                 }
-                _ => {
+                "session check" => {
                     panel.step = ConnectFlowStep::CheckingSession;
+                    7
+                }
+                "duress check" => {
+                    panel.step = ConnectFlowStep::CheckingDuress {
+                        status: DuressGateStatus::Checking,
+                    };
+                    7
+                }
+                "duress recovery" => {
+                    panel.step = ConnectFlowStep::DuressRecovery {
+                        unlock_at: None,
+                        passphrase: String::new(),
+                        submitting: false,
+                        cleared: false,
+                    };
+                    7
+                }
+                _ => {
+                    // As `revoke_admitted_client` leaves a panel whose session
+                    // was already cleared by an auth failure.
+                    panel.admitted_reopen_required = true;
                     7
                 }
             };
