@@ -201,6 +201,14 @@ pub enum Message {
     /// the import panel stood in for it (a forwarded signature). Delivered to
     /// that panel, never to the import panel; see `App::update_dispatch`.
     RoutePanelResult(Box<Message>),
+    /// A `Signed` or `Updated` result of the Transfer signer's own work,
+    /// tagged with the signing request `(request_id, generation, direction)`
+    /// that opened it. Delivered to the Overview whichever page is open; a
+    /// result for a signer since closed (Close, then Sign again) is dropped.
+    TransferSignerResult {
+        request: (u64, u64, view::global_home::TransferDirection),
+        result: Box<Message>,
+    },
     /// UI-only signal to recompute collected signatures and re-evaluate the
     /// Sign picker's close/broadcast state after an in-memory PSBT merge —
     /// distinct from `Updated(Ok)`, which additionally marks the spend tx as

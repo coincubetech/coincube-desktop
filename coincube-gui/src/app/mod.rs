@@ -9424,6 +9424,12 @@ impl App {
                         });
                 }
             }
+            msg @ Message::TransferSignerResult { .. } => {
+                return self
+                    .panels
+                    .global_home
+                    .update(self.daemon.clone(), &self.cache, msg);
+            }
             Message::RoutePanelResult(msg) => {
                 if let (Some(daemon), Some(panel)) =
                     (self.daemon.clone(), self.panels.route_panel_mut())
