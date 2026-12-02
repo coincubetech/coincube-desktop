@@ -267,6 +267,12 @@ impl PinInput {
     /// apart and the 40px `.pineye` toggle 4px after them. The Delete Cube
     /// dialog and the installer's Restore PIN setup keep [`PinInput::view`].
     pub fn face_view(&self) -> Element<Message> {
+        self.face_view_locked(false)
+    }
+
+    /// [`PinInput::face_view`] whose digits ignore typing while `locked`,
+    /// as a form's fields do while its write runs.
+    pub fn face_view_locked(&self, locked: bool) -> Element<Message> {
         use iced::widget::{button, text_input};
         let mut row = Row::new().spacing(10).align_y(Alignment::Center);
         for i in 0..4 {
@@ -278,7 +284,7 @@ impl PinInput {
                 .align_x(iced::Alignment::Center)
                 .padding([9.0, 0.0])
                 .secure(self.hidden)
-                .on_input(move |v| Message::DigitChanged(i, v))
+                .on_input_maybe((!locked).then_some(move |v| Message::DigitChanged(i, v)))
                 .on_submit(Message::Submit)
                 .style(face_digit_style);
             row = row.push(if i == 0 {

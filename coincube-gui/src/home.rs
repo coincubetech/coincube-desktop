@@ -1729,6 +1729,13 @@ impl Home {
             Message::View(ViewMessage::ShowRestorePhone) => self.show_restore_phone(),
             Message::View(ViewMessage::RestoreFromAnyRecoveryKit) => self.restore_from_any_kit(),
             Message::View(ViewMessage::ShowImportBitcoin) => self.show_import_bitcoin(),
+            // The local restore locks its name and PINs while its write
+            // runs, as it locks the words and Cancel.
+            Message::View(
+                ViewMessage::CubeNameEdited(_)
+                | ViewMessage::PinInput(_)
+                | ViewMessage::PinConfirmInput(_),
+            ) if self.creating_cube && self.showing_local_restore() => Task::none(),
             Message::View(ViewMessage::CubeNameEdited(name)) => {
                 self.create_cube_name.value = name;
                 self.create_cube_name.valid = !self.create_cube_name.value.trim().is_empty();
@@ -3248,6 +3255,25 @@ impl Home {
         self.reload()
     }
 
+    /// Leave the local restore form for the Import or restore hub without
+    /// waiting for a datadir probe: the phrase, name and PIN are zeroed now.
+    /// The next checked list replaces the interim empty state.
+    fn close_local_restore_to_hub(&mut self) {
+        for word in &mut self.recovery_words {
+            word.clear();
+            word.shrink_to_fit();
+        }
+        self.recovery_active_index = None;
+        self.create_cube_name = coincube_ui::component::form::Value::default();
+        self.create_cube_pin = pin_input::PinInput::new();
+        self.create_cube_pin_confirm = pin_input::PinInput::new();
+        self.local_restore = false;
+        self.restore_phrase_error = None;
+        self.restore_hub = true;
+        self.restore_phone = false;
+        self.state = State::NoCube { create_cube: true };
+    }
+
     fn submit_recovery(&mut self) -> Task<Message> {
         let words = self.recovery_words.join(" ");
         match bip39::Mnemonic::parse_in(bip39::Language::English, words) {
@@ -3920,11 +3946,21 @@ impl Home {
         } else {
             self.scrub_creation_seed();
         }
-        self.error = Some(coincube_ui::localized_format!(
-            "Failed to create Cube: {}",
-            "No se pudo crear el Cube: {}",
-            e
-        ));
+        // The local restore's banner says nothing was kept, so a retry is
+        // safe; the write is ordered so that holds. Other paths keep theirs.
+        self.error = Some(if self.showing_local_restore() {
+            coincube_ui::localized_format!(
+                "The Cube wasn't saved. {} Nothing was written. Try again.",
+                "El Cube no se guardó. {} No se escribió nada. Inténtalo de nuevo.",
+                e
+            )
+        } else {
+            coincube_ui::localized_format!(
+                "Failed to create Cube: {}",
+                "No se pudo crear el Cube: {}",
+                e
+            )
+        });
         Task::none()
     }
 
@@ -4864,6 +4900,12 @@ impl Home {
             && self.showing_create_form()
             && self.pending_bitcoin_import.is_none();
         self.network = network;
+        if network.is_blake2b() && self.showing_local_restore() {
+            // Seed Cubes don't restore on Bitcoin Blake2b: close the form at
+            // once, zeroing the phrase and PIN, and go back to the hub,
+            // which shows why the path is closed there.
+            self.close_local_restore_to_hub();
+        }
         self.open_created_cube = None;
         self.delete_after_check = None;
         self.open_after_registration = None;
@@ -7933,7 +7975,7 @@ fn create_cube_form<'a>(
         .width(Length::Fill),
     );
 
-    column = create_cube_auth_fields(column, pin, pin_confirm, passkey_mode);
+    column = create_cube_auth_fields(column, pin, pin_confirm, passkey_mode, false);
 
     column = column.push(Space::new().height(Length::Fixed(10.0)));
 
@@ -8046,6 +8088,8 @@ fn create_cube_auth_fields<'a>(
     pin: &'a pin_input::PinInput,
     pin_confirm: &'a pin_input::PinInput,
     passkey_mode: bool,
+    // The digits ignore typing while the form's write runs.
+    locked: bool,
 ) -> Column<'a, ViewMessage> {
     // PIN or passkey info section
     if passkey_mode {
@@ -8077,11 +8121,13 @@ fn create_cube_auth_fields<'a>(
                 .spacing(32)
                 .push(pin_field(
                     "Enter PIN:",
-                    pin.face_view().map(ViewMessage::PinInput),
+                    pin.face_view_locked(locked).map(ViewMessage::PinInput),
                 ))
                 .push(pin_field(
                     "Confirm PIN:",
-                    pin_confirm.face_view().map(ViewMessage::PinConfirmInput),
+                    pin_confirm
+                        .face_view_locked(locked)
+                        .map(ViewMessage::PinConfirmInput),
                 ))
                 .wrap()
                 .vertical_spacing(20),
@@ -8862,17 +8908,22 @@ fn local_restore_layout<'a>(
         .push(Container::new(phrase_error).height(Length::Fixed(20.0)))
         .push(p1_regular(localized_copy("Cube name")).style(theme::text::secondary))
         .push(
-            form::Form::new(
-                coincube_ui::locale::copy("Cube name"),
-                local.cube_name,
-                ViewMessage::CubeNameEdited,
-            )
+            // Locked, not hidden, while the write runs, so the layout holds.
+            if creating {
+                form::Form::new_disabled(coincube_ui::locale::copy("Cube name"), local.cube_name)
+            } else {
+                form::Form::new(
+                    coincube_ui::locale::copy("Cube name"),
+                    local.cube_name,
+                    ViewMessage::CubeNameEdited,
+                )
+            }
             .warning(localized_copy("Please enter a name"))
             .size(20)
             .padding(10),
         );
     // PIN only: a restored seed Cube is PIN-encrypted, as Create's PIN path.
-    fields = create_cube_auth_fields(fields, local.pin, local.pin_confirm, false);
+    fields = create_cube_auth_fields(fields, local.pin, local.pin_confirm, false, creating);
 
     let footer = Row::new()
         .spacing(15)
@@ -8895,6 +8946,25 @@ fn local_restore_layout<'a>(
             )
             .width(Length::Fixed(145.0))
             .on_press_maybe(can_submit.then_some(ViewMessage::SubmitRecovery)),
+        );
+
+    // "{n} of 12" above the grid: how many words are filled in so far.
+    let filled = recovery_words
+        .iter()
+        .filter(|word| !word.trim().is_empty())
+        .count();
+    let count = Row::new()
+        .width(Length::Fixed(grid_width))
+        .align_y(Alignment::Center)
+        .push(
+            Container::new(
+                p1_regular(localized_copy("Recovery phrase")).style(theme::text::secondary),
+            )
+            .width(Length::Fill),
+        )
+        .push(
+            p2_regular(localized_format!("{} of 12", "{} de 12", filled))
+                .style(theme::text::secondary),
         );
 
     let section_base: Element<ViewMessage> = Column::new()
@@ -8926,7 +8996,10 @@ fn local_restore_layout<'a>(
                 )
                 .push(Space::new().width(Length::Fill)),
         )
-        .push(Space::new().height(Length::Fixed(24.0)))
+        .push(Space::new().height(Length::Fixed(4.0)))
+        // Outside the stack: the suggestions overlay is placed at fixed
+        // offsets from the grid's top.
+        .push(Container::new(count).center_x(Length::Fill))
         .push(Stack::new().push(section_base).push(overlay_layer))
         .into()
 }
@@ -16120,7 +16193,11 @@ mod tests {
             {
                 let view = render_in(language, || home.legacy_cube_body());
                 let labels = restore_frame::rendered_labels(view).await;
-                assert!(labels.iter().any(|label| label == expected), "{labels:?}");
+                assert!(
+                    labels.iter().any(|label| label == expected),
+                    "{:?}",
+                    labels
+                );
             }
         }
     }
@@ -16229,7 +16306,7 @@ mod tests {
                     &iced::Rectangle::with_size(size),
                 );
                 if creating {
-                    assert!(messages.is_empty(), "field {field}: {messages:?}");
+                    assert!(messages.is_empty(), "field {}: {:?}", field, messages);
                 } else {
                     assert!(
                         matches!(
@@ -16249,7 +16326,9 @@ mod tests {
                                     )]
                                 )
                         ),
-                        "field {field}: {messages:?}"
+                        "field {}: {:?}",
+                        field,
+                        messages
                     );
                 }
             }
