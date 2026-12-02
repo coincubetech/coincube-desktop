@@ -27,16 +27,22 @@
 //! - *Unknown / not yet checked*: no signatures, not enough of them, or the
 //!   verifier refused the PSBT.
 
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use coincube_core::{
     descriptors::{CoincubeDescError, PartialSpendInfo},
-    miniscript::bitcoin::{ecdsa, psbt::Psbt, secp256k1, sighash::EcdsaSighashType, Txid},
-    psbt_unified::{unified_signatures, UnifiedPsbt},
+    miniscript::bitcoin::{
+        bip32::Fingerprint, ecdsa, psbt::Psbt, secp256k1, sighash::EcdsaSighashType, Txid,
+    },
+    psbt_unified::{unified_signatures, UnifiedPsbt, UnifiedPsbtError},
     unified_finalize::{finalize_p2wsh_all_unified, UnifiedFinalizeError},
 };
 
-use crate::{chain::ChainId, services::entangled::Entanglement};
+use crate::{
+    chain::ChainId,
+    daemon::model::{least_signed_spend_info, per_input_spend_info, spend_info_signers},
+    services::entangled::Entanglement,
+};
 use coincube_ui::{locale::copy as localized_copy, localized_format};
 
 /// The acknowledgement a user gives before broadcasting a replayable spend
@@ -59,6 +65,27 @@ pub const UNSAFE_LEGACY_POLICY_COPY: &str =
 pub fn unsafe_legacy_policy_copy(error: &UnifiedFinalizeError) -> Option<&'static str> {
     matches!(error, UnifiedFinalizeError::UnsafeLegacyAlternative { .. })
         .then_some(UNSAFE_LEGACY_POLICY_COPY)
+}
+
+pub const CONFLICTING_SIGNATURE_COPY: &str = "This signer returned a different signature for an \
+     input it had already signed, so none of its new signatures were added. Ask the other signers \
+     to sign the inputs that still need signatures.";
+
+/// The copy for a signer's result the merge refuses, where one says more than
+/// the generic report.
+///
+/// A signer whose signatures are not deterministic (a fresh nonce for every
+/// signature) signs an input it already signed with a different signature.
+/// The adapter keeps the stored one and refuses the whole result, so a signer
+/// that first signed only some of the inputs cannot add the rest by signing
+/// again; the other signers can.
+pub fn signer_merge_refusal_copy(error: &UnifiedFinalizeError) -> Option<&'static str> {
+    match error {
+        UnifiedFinalizeError::Adapter(UnifiedPsbtError::ConflictingSignature { .. }) => {
+            Some(CONFLICTING_SIGNATURE_COPY)
+        }
+        _ => unsafe_legacy_policy_copy(error),
+    }
 }
 
 /// Why a spend's replay status is not known yet.
@@ -274,7 +301,8 @@ pub fn refuse_before_dispatch(psbt: &Psbt) -> Result<(), DispatchRefused> {
     Ok(())
 }
 
-/// `CoincubeDescriptor::partial_spend_info` keyed on the chain.
+/// `CoincubeDescriptor::partial_spend_info` keyed on the chain, read at the
+/// least signed input when the inputs disagree.
 ///
 /// The descriptor analysis reads `partial_sigs` only, so on Bitcoin Blake2b a
 /// unified signature — stored in the proprietary records — would not count
@@ -283,17 +311,48 @@ pub fn refuse_before_dispatch(psbt: &Psbt) -> Result<(), DispatchRefused> {
 /// of the PSBT where each unified record is mirrored into `partial_sigs` as
 /// its DER part with `SIGHASH_ALL`. The projection exists for this call only;
 /// it is never persisted, exported or signed (a key with both encodings is
-/// exactly what the adapter refuses). On every other chain this is the
-/// unchanged analysis of the unchanged PSBT.
+/// exactly what the adapter refuses). On every other chain the analysis reads
+/// the unchanged PSBT.
+///
+/// On every chain a signer may sign only the inputs it knows, and the daemon
+/// stores that. The analysis refuses such a PSBT as inconsistent, so it is
+/// read as its least signed input
+/// ([`crate::daemon::model::least_signed_spend_info`], the same reading the
+/// spend list uses): a signer counts once every input carries its signature.
 pub fn spend_info_for_chain(
     chain: ChainId,
     descriptor: &impl coincube_core::wallet_descriptor::SpendAnalysis,
     psbt: &Psbt,
 ) -> Result<PartialSpendInfo, CoincubeDescError> {
-    if !chain.is_blake2b() {
-        return descriptor.spend_info(psbt);
+    least_signed_spend_info(descriptor, &counted_psbt(chain, psbt))
+}
+
+/// Whether `fingerprint` signed some of the inputs of `psbt` but not all of
+/// them, each input analysed on its own as [`spend_info_for_chain`] counts it.
+/// Such a signer is not counted yet.
+pub fn signed_only_some_inputs(
+    chain: ChainId,
+    descriptor: &impl coincube_core::wallet_descriptor::SpendAnalysis,
+    psbt: &Psbt,
+    fingerprint: Fingerprint,
+) -> bool {
+    let Ok(per_input) = per_input_spend_info(descriptor, &counted_psbt(chain, psbt)) else {
+        return false;
+    };
+    let signed = per_input
+        .iter()
+        .filter(|info| spend_info_signers(info).contains(&fingerprint))
+        .count();
+    signed > 0 && signed < per_input.len()
+}
+
+/// The PSBT the spend analysis reads on `chain` (see [`spend_info_for_chain`]).
+fn counted_psbt(chain: ChainId, psbt: &Psbt) -> Cow<'_, Psbt> {
+    if chain.is_blake2b() {
+        Cow::Owned(counting_projection(psbt))
+    } else {
+        Cow::Borrowed(psbt)
     }
-    descriptor.spend_info(&counting_projection(psbt))
 }
 
 /// See [`spend_info_for_chain`]. Falls back to the PSBT as-is when the
@@ -1088,6 +1147,109 @@ mod tests {
         assert_eq!(projected.inputs[0].proprietary, two.inputs[0].proprietary);
     }
 
+    fn fingerprint_of(signer: &coincube_core::signer::MasterSigner) -> Fingerprint {
+        signer.fingerprint(&secp256k1::Secp256k1::signing_only())
+    }
+
+    /// A signer may sign only the inputs it knows, and the daemon stores the
+    /// result. The descriptor analysis refuses such a PSBT as inconsistent;
+    /// the picker reads it at its least signed input instead of failing, and
+    /// the signer counts once every input carries its signature.
+    #[test]
+    fn a_sparse_unified_result_reads_as_its_least_signed_input() {
+        let f = two_input_fixture();
+        let chain = ChainId::BitcoinBlake2b;
+        let [a, b, c] = [0, 1, 2].map(|i| fingerprint_of(&f.signers[i]));
+
+        // Signer A signs input 0 only.
+        let mut sparse = f.psbt.clone();
+        sparse.inputs[0] = unified(&f.psbt, &f.signers[0]).inputs[0].clone();
+        assert!(matches!(
+            f.descriptor
+                .partial_spend_info(&counting_projection(&sparse)),
+            Err(CoincubeDescError::InconsistentPsbt)
+        ));
+        let info = spend_info_for_chain(chain, &f.descriptor, &sparse).unwrap();
+        assert_eq!(info.primary_path().threshold, 2);
+        assert_eq!(info.primary_path().sigs_count, 0);
+        assert!(info.primary_path().signed_pubkeys.is_empty());
+        assert!(signed_only_some_inputs(chain, &f.descriptor, &sparse, a));
+        assert!(!signed_only_some_inputs(chain, &f.descriptor, &sparse, b));
+
+        // B signs both: input 0 holds A and B, input 1 holds B alone. Only B
+        // counts, and one signature on the least signed input is not enough.
+        let with_b = unified(&sparse, &f.signers[1]);
+        let info = spend_info_for_chain(chain, &f.descriptor, &with_b).unwrap();
+        assert_eq!(info.primary_path().sigs_count, 1);
+        assert_eq!(
+            info.primary_path()
+                .signed_pubkeys
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![&b]
+        );
+        assert!(!signed_only_some_inputs(chain, &f.descriptor, &with_b, b));
+        assert!(!replay_status(&with_b, &secp()).is_finalisable());
+
+        // C signs the input A skipped: every input now meets the threshold,
+        // so the spend completes without A signing again.
+        let mut complete = with_b.clone();
+        complete.inputs[1].proprietary.extend(
+            unified(&f.psbt, &f.signers[2]).inputs[1]
+                .proprietary
+                .clone(),
+        );
+        let info = spend_info_for_chain(chain, &f.descriptor, &complete).unwrap();
+        assert_eq!(info.primary_path().sigs_count, 2);
+        assert!(info.primary_path().signed_pubkeys.contains_key(&b));
+        assert!(!info.primary_path().signed_pubkeys.contains_key(&a));
+        assert!(signed_only_some_inputs(chain, &f.descriptor, &complete, c));
+        assert_eq!(replay_status(&complete, &secp()), ReplayStatus::Protected);
+    }
+
+    /// The same reading on a Bitcoin Cube, whose signers return ordinary
+    /// `partial_sigs`.
+    #[test]
+    fn a_sparse_legacy_result_on_bitcoin_reads_as_its_least_signed_input() {
+        let f = two_input_fixture();
+        let chain = ChainId::Bitcoin;
+        let [a, b, _] = [0, 1, 2].map(|i| fingerprint_of(&f.signers[i]));
+
+        let mut sparse = f.psbt.clone();
+        sparse.inputs[0] = legacy(&f.psbt, &f.signers[0]).inputs[0].clone();
+        assert!(matches!(
+            f.descriptor.partial_spend_info(&sparse),
+            Err(CoincubeDescError::InconsistentPsbt)
+        ));
+        let info = spend_info_for_chain(chain, &f.descriptor, &sparse).unwrap();
+        assert_eq!(info.primary_path().sigs_count, 0);
+        assert!(signed_only_some_inputs(chain, &f.descriptor, &sparse, a));
+
+        let mut complete = legacy(&sparse, &f.signers[1]);
+        assert_eq!(
+            spend_info_for_chain(chain, &f.descriptor, &complete)
+                .unwrap()
+                .primary_path()
+                .sigs_count,
+            1
+        );
+        complete.inputs[1].partial_sigs.extend(
+            legacy(&f.psbt, &f.signers[2]).inputs[1]
+                .partial_sigs
+                .clone(),
+        );
+        let info = spend_info_for_chain(chain, &f.descriptor, &complete).unwrap();
+        assert_eq!(info.primary_path().sigs_count, 2);
+        assert!(info.primary_path().signed_pubkeys.contains_key(&b));
+        assert!(!info.primary_path().signed_pubkeys.contains_key(&a));
+
+        // A consistent PSBT reads exactly as the descriptor analysis says.
+        let both = legacy(&legacy(&f.psbt, &f.signers[0]), &f.signers[1]);
+        assert_eq!(
+            spend_info_for_chain(chain, &f.descriptor, &both).unwrap(),
+            f.descriptor.partial_spend_info(&both).unwrap()
+        );
+    }
     #[test]
     fn broadcast_ready_needs_the_acknowledgement_only_when_replayable() {
         let f = fixture();
