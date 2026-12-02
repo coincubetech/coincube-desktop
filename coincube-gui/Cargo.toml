@@ -135,8 +135,8 @@ rfd = "0.15.1"
 qrcode = { version = "0.13", default-features = false }
 fs4 = { version = "0.13", features = ["sync"] }
 
-# Used for opening URLs in browser
-open = "5.3"
+# Used for opening URLs in browser (ShellExecuteW on Windows avoids cmd.exe metacharacters)
+open = { version = "5.3", features = ["shellexecute-on-windows"] }
 
 # Webview for embedded browser functionality (wry-based)
 iced_wry = { git = "https://github.com/sokorototo/iced_wry" }

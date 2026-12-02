@@ -818,6 +818,28 @@ pub(crate) mod tests {
         drop(panel.update(Some(mock_daemon()), &cache, Message::PsbtPasted(2, Ok(()))));
         assert!(panel.import.is_none());
         assert_eq!(panel.note, Some(ListNote::Imported));
+
+        // UnsupportedSighash preserves the actual sighash reason instead of
+        // collapsing into the Vault-ownership message for InsanePsbt.
+        let sighash_err = crate::export::Error::UnsupportedSighash(
+            coincube_core::spend::VaultSighashError::UnsupportedRequestedSighash {
+                input: 0,
+                sighash: 0x81,
+            },
+        );
+        let sighash_msg = paste_import_error(&sighash_err);
+        assert!(
+            sighash_msg.contains("Unsupported Vault sighash") && sighash_msg.contains("0x81"),
+            "unexpected sighash paste import error: {}",
+            sighash_msg
+        );
+        assert!(
+            !sighash_msg.contains("doesn't spend from this Vault"),
+            "sighash rejection must not be mislabeled as an ownership error: {}",
+            sighash_msg
+        );
+        assert!(paste_import_error(&crate::export::Error::InsanePsbt)
+            .contains("doesn't spend from this Vault"));
     }
 
     /// A delete whose detail was closed while it ran still reaches the list:

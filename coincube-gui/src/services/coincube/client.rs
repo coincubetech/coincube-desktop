@@ -287,6 +287,25 @@ impl CoincubeClient {
         Ok(response.json().await?)
     }
 
+    /// Best-effort server-side session revocation (`POST /api/v1/auth/logout`).
+    /// Ignores network, timeout, and 401/error responses cleanly so explicit
+    /// local sign-out never blocks offline or when the session already ended.
+    pub async fn logout(&self) {
+        if self.token.is_none() {
+            return;
+        }
+        let url = format!("{}/api/v1/auth/logout", self.base_url);
+        if let Err(err) = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            log::debug!("[CONNECT] Best-effort logout failed (ignored): {err}");
+        }
+    }
+
     pub async fn login_send_otp(&self, request: OtpRequest) -> Result<(), CoincubeError> {
         let response = {
             let url = format!("{}{}", self.base_url, "/api/v1/auth/login/request-otp");

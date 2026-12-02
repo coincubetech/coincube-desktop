@@ -860,10 +860,7 @@ impl Home {
 
     pub(crate) fn on_global_connect_logout(&mut self) -> Task<Message> {
         self.connect_account.invalidate_auth();
-        map_connect_task(
-            self.connect_account
-                .update_message(ConnectAccountMessage::LogOut),
-        )
+        map_connect_task(self.connect_account.log_out_locally())
     }
 
     /// Refresh persisted completion/reorg changes when returning to the list,
@@ -2689,7 +2686,12 @@ impl Home {
             self.leave_recovery_services();
             self.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::PlanBilling);
         }
-        let explicit_logout = matches!(&msg, ConnectAccountMessage::LogOut);
+        let explicit_logout = matches!(
+            &msg,
+            ConnectAccountMessage::LogOut | ConnectAccountMessage::SessionRevokedLogOut
+        );
+        let email_before = self.connect_account.session_email();
+        let gen_before = self.connect_account.session_generation();
         if explicit_logout {
             self.connect_account.forget_shared_session_for_logout();
         }
@@ -2697,6 +2699,31 @@ impl Home {
         let account_before = self.launcher_account_key();
         let task = map_connect_task(self.connect_account.update_message(msg));
         let now_authenticated = self.connect_account.is_authenticated();
+        let panel_session_cleared = self.connect_account.session_generation() != gen_before
+            && self.connect_account.session_email().is_none()
+            && self.connect_account.client.token().is_none();
+        let scrub_cache = if !now_authenticated
+            && (was_authenticated || explicit_logout || panel_session_cleared)
+        {
+            let datadir = self.datadir_path.clone();
+            crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
+                &datadir,
+                crate::chain::ChainId::ALL,
+            );
+            Task::future(async move {
+                crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_email_or_active(
+                    &datadir,
+                    email_before.as_deref(),
+                    crate::chain::ChainId::ALL,
+                    None,
+                )
+                .await;
+            })
+            .discard()
+        } else {
+            Task::none()
+        };
+        let task = Task::batch([task, scrub_cache]);
         // The Cube list is filtered by the signed-in account, so a sign-in,
         // sign-out, account switch or profile load must re-read it.
         let task = if self.launcher_account_key() != account_before {
@@ -18415,5 +18442,55 @@ mod chain_identity_open_tests {
             without_style.assert();
             without_style.delete();
         }
+    }
+
+    #[tokio::test]
+    async fn cold_start_session_revoked_logout_scrubs_connect_cache_without_loaded_user() {
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{update_connect_cache, CacheAccountAction, ConnectCache},
+        };
+        use iced::futures::StreamExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let btc_dir = datadir.network_directory(crate::chain::ChainId::Bitcoin);
+        std::fs::create_dir_all(btc_dir.path()).unwrap();
+
+        let seeded = AccessTokenResponse {
+            access_token: format!("tok-{}", uuid::Uuid::new_v4()),
+            refresh_token: format!("ref-{}", uuid::Uuid::new_v4()),
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+        };
+        update_connect_cache(
+            &btc_dir,
+            &seeded,
+            "coldstart@example.invalid",
+            CacheAccountAction::NewLogin,
+        )
+        .await
+        .unwrap();
+
+        let (mut home, _) = Home::new(datadir, None);
+        assert!(home.connect_account.user.is_none());
+        assert!(home.connect_account.session_email().is_none());
+
+        let task = home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::SessionRevokedLogOut,
+        )));
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+
+        let after = ConnectCache::from_file(&btc_dir).unwrap();
+        assert!(after.active_account().is_none());
+        let acct = after
+            .accounts
+            .iter()
+            .find(|a| a.email == "coldstart@example.invalid")
+            .unwrap();
+        assert!(acct.tokens.access_token.is_empty());
+        assert!(acct.tokens.refresh_token.is_empty());
+        assert_eq!(acct.tokens.expires_at, 0);
     }
 }

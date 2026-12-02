@@ -594,9 +594,10 @@ fn an_ended_session_ends_a_connect_served_stream_without_a_reconnect_loop() {
         let before = seed_bitcoin(root.path(), CUBE_TOKEN);
         let mut app = served_cube_with_stream(root.path(), "returned-device").await;
         drop(app.update(Message::ConnectStream(M::Connected)));
-        drop(app.update(Message::ConnectStream(M::SessionEnded(
+        let _ = outputs(app.update(Message::ConnectStream(M::SessionEnded(
             "token expired".into(),
-        ))));
+        ))))
+        .await;
         assert!(app.connect_stream_config.is_none());
         assert!(app.cache.connect_device_id.is_none());
         assert!(app.cache.connect_grpc_url.is_none());
@@ -604,11 +605,12 @@ fn an_ended_session_ends_a_connect_served_stream_without_a_reconnect_loop() {
         assert_eq!(app.cache.connect_stream_status, ConnectionStatus::Inactive);
         assert!(app.fork_connect_client.is_none());
         assert!(app.panels.connect.account.requires_authenticated_reopen());
-        // The session saved in the chain folder stays, as a Bitcoin Cube's does.
-        assert_eq!(
-            fork_entry(root.path()).unwrap().tokens.access_token,
-            CUBE_TOKEN
-        );
+        // The ended Connect-served session scrubs only its own chain folder's
+        // tokens (invariant I3: bitcoin/connect.json is untouched).
+        let fork = fork_entry(root.path()).unwrap();
+        assert!(fork.tokens.access_token.is_empty());
+        assert!(fork.tokens.refresh_token.is_empty());
+        assert_eq!(fork.tokens.expires_at, 0);
         assert_bitcoin_untouched(root.path(), &before);
 
         let bitcoin_root = tempfile::tempdir().unwrap();
@@ -815,7 +817,10 @@ fn an_unsaved_device_id_is_dropped_on_a_revoked_device() {
         }
         assert!(app.cache.connect_device_id.is_none());
         assert!(app.connect_stream_config.is_none());
-        assert!(fork_entry(root.path()).unwrap().device_id.is_none());
+        let fork = fork_entry(root.path()).unwrap();
+        assert!(fork.device_id.is_none());
+        assert!(fork.tokens.access_token.is_empty());
+        assert!(fork.tokens.refresh_token.is_empty());
         assert_bitcoin_untouched(root.path(), &before);
     });
 }
@@ -1219,5 +1224,150 @@ fn a_local_cube_never_presents_another_hosts_saved_session() {
         assert_eq!(entry.tokens.access_token, CUBE_TOKEN);
         assert_eq!(entry.device_id.as_deref(), Some("cube-host-device"));
         assert_bitcoin_untouched(root.path(), &before);
+    });
+}
+
+/// Regression for Tab::finish_update dropping App::update's Task when tearing
+/// down a Connect-served BTCB2 Cube: the Connect token scrub for the fork chain
+/// folder MUST still run on the returned teardown Task while leaving Bitcoin's
+/// connect.json untouched (invariant I3).
+#[test]
+fn tab_finish_update_teardown_of_connect_served_cube_still_scrubs_fork_tokens() {
+    use crate::gui::tab::{Message as TabMessage, State, Tab};
+    use crate::services::connect::grpc::ConnectStreamMessage as M;
+    use iced::futures::StreamExt;
+
+    let _guard = crate::app::session::test_guard();
+    runtime().block_on(async {
+        for trigger in ["session-ended", "log-out"] {
+            let root = tempfile::tempdir().unwrap();
+            let before = seed_bitcoin(root.path(), CUBE_TOKEN);
+            let fork = served_cube_with_stream(root.path(), "returned-device").await;
+            assert!(fork.requires_connect());
+            assert_eq!(
+                fork_entry(root.path()).unwrap().tokens.access_token,
+                CUBE_TOKEN
+            );
+
+            let mut tab = Tab::new(1, State::App(fork));
+            let msg = match trigger {
+                "session-ended" => TabMessage::Run(Message::ConnectStream(M::SessionEnded(
+                    "token expired".into(),
+                ))),
+                "log-out" => TabMessage::Run(Message::View(view::Message::ConnectAccount(
+                    view::ConnectAccountMessage::LogOut,
+                ))),
+                _ => unreachable!(),
+            };
+
+            let task = tab.update(msg);
+            assert!(
+                matches!(tab.state, State::Home(_)),
+                "{}: Tab::finish_update must tear down the Connect-served App",
+                trigger
+            );
+
+            if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                while stream.next().await.is_some() {}
+            }
+
+            let entry = fork_entry(root.path()).unwrap();
+            assert!(
+                entry.tokens.access_token.is_empty(),
+                "{}: fork access_token must be scrubbed on disk",
+                trigger
+            );
+            assert!(
+                entry.tokens.refresh_token.is_empty(),
+                "{}: fork refresh_token must be scrubbed on disk",
+                trigger
+            );
+            assert_eq!(entry.tokens.expires_at, 0, "{}", trigger);
+            let fork_dir = CoincubeDirectory::new(root.path().to_path_buf())
+                .network_directory(crate::chain::ChainId::BitcoinBlake2b);
+            assert!(
+                ConnectCache::from_file(&fork_dir)
+                    .unwrap()
+                    .active_account()
+                    .is_none(),
+                "{}: fork active_account must be None after scrub",
+                trigger
+            );
+            assert_bitcoin_untouched(root.path(), &before);
+        }
+    });
+}
+
+/// Non-sign-out invalidations on a Connect-served BTCB2 Cube (a sibling tab
+/// signing in, or the BTCB2 feature flag being denied) close the tab to Home
+/// without scrubbing persisted tokens from `bitcoin-blake2b/connect.json` or
+/// `bitcoin/connect.json`.
+#[test]
+fn non_sign_out_invalidation_of_connect_served_cube_preserves_persisted_tokens() {
+    use crate::gui::tab::{AuthChange, Message as TabMessage, State, Tab};
+    use crate::services::coincube::FeaturesResponse;
+    use iced::futures::StreamExt;
+
+    let _guard = crate::app::session::test_guard();
+    runtime().block_on(async {
+        // 1. Sibling tab AuthChange::SignIn closes the Connect-served tab without scrubbing.
+        let root = tempfile::tempdir().unwrap();
+        let before = seed_bitcoin(root.path(), CUBE_TOKEN);
+        let fork = served_cube_with_stream(root.path(), "returned-device").await;
+        assert_eq!(
+            fork_entry(root.path()).unwrap().tokens.access_token,
+            CUBE_TOKEN
+        );
+
+        let mut tab = Tab::new(1, State::App(fork));
+        let sibling_token = format!("sibling-tok-{}", uuid::Uuid::new_v4());
+        let task = tab.invalidate_fork_session(
+            AuthChange::SignIn {
+                user_id: 8,
+                token: zeroize::Zeroizing::new(sibling_token),
+            },
+            false,
+        );
+        assert!(matches!(tab.state, State::Home(_)));
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+        assert_eq!(
+            fork_entry(root.path()).unwrap().tokens.access_token,
+            CUBE_TOKEN,
+            "sibling SignIn must not scrub bitcoin-blake2b/connect.json"
+        );
+        assert_bitcoin_untouched(root.path(), &before);
+
+        // 2. Feature denial (`current_features_denied`) closes the Connect-served tab without scrubbing.
+        let root_feat = tempfile::tempdir().unwrap();
+        let before_feat = seed_bitcoin(root_feat.path(), CUBE_TOKEN);
+        let fork_feat = served_cube_with_stream(root_feat.path(), "returned-device").await;
+        let generation = fork_feat.panels.connect.account.session_generation();
+        let denied: FeaturesResponse = serde_json::from_value(serde_json::json!({
+            "plans": [],
+            "bitcoin_blake2b_enabled": false
+        }))
+        .unwrap();
+        let mut feat_tab = Tab::new(2, State::App(fork_feat));
+        let task = feat_tab.update(TabMessage::Run(Message::View(
+            view::Message::ConnectAccount(view::ConnectAccountMessage::FeaturesLoaded(
+                Some(denied),
+                generation,
+            )),
+        )));
+        assert!(
+            matches!(feat_tab.state, State::Home(_)),
+            "feature denial must tear down Connect-served App to Home"
+        );
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+        assert_eq!(
+            fork_entry(root_feat.path()).unwrap().tokens.access_token,
+            CUBE_TOKEN,
+            "feature denial must not scrub bitcoin-blake2b/connect.json"
+        );
+        assert_bitcoin_untouched(root_feat.path(), &before_feat);
     });
 }

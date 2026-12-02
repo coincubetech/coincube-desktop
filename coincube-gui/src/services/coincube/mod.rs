@@ -6137,6 +6137,43 @@ mod two_factor_tests {
             Err(CoincubeError::NotFound)
         ));
     }
+
+    #[tokio::test]
+    async fn logout_calls_endpoint_best_effort_and_ignores_errors() {
+        let server = MockServer::start();
+        let bearer = uuid::Uuid::new_v4().to_string();
+        let expected_auth = format!("Bearer {bearer}");
+        let ok_mock = server.mock(|when, then| {
+            when.method(Method::POST)
+                .path("/api/v1/auth/logout")
+                .header("authorization", expected_auth.as_str());
+            then.status(200);
+        });
+        let mut client = CoincubeClient::for_test(server.base_url());
+        // No token: no HTTP call is sent.
+        client.logout().await;
+        ok_mock.assert_hits(0);
+
+        // With token: sends POST /api/v1/auth/logout.
+        client.set_token(&bearer);
+        client.logout().await;
+        ok_mock.assert_hits(1);
+
+        // 401 and network failure are ignored cleanly without panicking.
+        let unauth_server = MockServer::start();
+        let unauth_mock = unauth_server.mock(|when, then| {
+            when.method(Method::POST).path("/api/v1/auth/logout");
+            then.status(401);
+        });
+        let mut unauth_client = CoincubeClient::for_test(unauth_server.base_url());
+        unauth_client.set_token(&bearer);
+        unauth_client.logout().await;
+        unauth_mock.assert_hits(1);
+
+        let mut offline_client = CoincubeClient::for_test("http://127.0.0.1:1");
+        offline_client.set_token(&bearer);
+        offline_client.logout().await;
+    }
 }
 
 #[cfg(test)]

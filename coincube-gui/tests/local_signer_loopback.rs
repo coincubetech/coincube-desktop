@@ -293,6 +293,9 @@ enum FakeResponse {
     },
     /// A pre-send refusal must close the transport without a frame.
     NoPresentSession,
+    /// Send TLS close_notify so the desktop reader exits and marks the
+    /// correlator Disconnected, then assert no PresentSession bytes arrive.
+    ShutdownWriteThenNoPresentSession,
     /// Answer as the inner response would, but with this
     /// `PartialSignature.network` instead of echoing the session's.
     Network(Box<FakeResponse>, String),
@@ -325,7 +328,13 @@ async fn fake_phone(
     // signer is dropped after sign_tx returns; even one received byte means
     // it began emitting a frame.
     let mut len_buf = [0u8; 4];
-    if matches!(&response, FakeResponse::NoPresentSession) {
+    if matches!(
+        &response,
+        FakeResponse::NoPresentSession | FakeResponse::ShutdownWriteThenNoPresentSession
+    ) {
+        if matches!(&response, FakeResponse::ShutdownWriteThenNoPresentSession) {
+            tls.shutdown().await?;
+        }
         let mut first_byte = [0u8; 1];
         match tls.read(&mut first_byte).await {
             Ok(0) => {}
@@ -497,7 +506,9 @@ async fn fake_phone(
                 )),
             })
         }
-        FakeResponse::NoPresentSession | FakeResponse::Network(..) => unreachable!(),
+        FakeResponse::NoPresentSession
+        | FakeResponse::ShutdownWriteThenNoPresentSession
+        | FakeResponse::Network(..) => unreachable!(),
     };
     let reply = reply.map(|mut envelope| {
         if let Some(local_v1::local_envelope::Payload::Partial(partial)) = envelope.payload.as_mut()
@@ -583,6 +594,14 @@ async fn sign_tx_rejects_unsigned_echo_through_fake_phone() {
         network: Some(coincube_core::chain::ChainId::Regtest.api_str().into()),
         capabilities: Vec::new(),
     };
+    let pairing_root = std::env::temp_dir().join(format!(
+        "coincube-loopback-pairing-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&pairing_root).expect("pairing dir");
+    let pairing_dir = coincube_gui::dir::CoincubeDirectory::new(pairing_root);
+    coincube_gui::phone_signer::pairing_store::upsert(&pairing_dir, paired.clone())
+        .expect("persist test pairing");
     let signer = PhoneSigner::new(
         transport,
         Fingerprint::default(),
@@ -593,7 +612,7 @@ async fn sign_tx_rejects_unsigned_echo_through_fake_phone() {
             coincube_core::chain::ChainId::Regtest,
         )
         .expect("vault policy"),
-        coincube_gui::dir::CoincubeDirectory::new(std::env::temp_dir()),
+        pairing_dir,
         Some(Arc::new(fresh_transport_key("desktop"))),
     );
     let mut psbt = empty_psbt();
@@ -699,6 +718,14 @@ async fn signer_against_pairing(
         network: Some(paired_network.into()),
         capabilities,
     };
+    let pairing_root = std::env::temp_dir().join(format!(
+        "coincube-loopback-pairing-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&pairing_root).expect("pairing dir");
+    let pairing_dir = coincube_gui::dir::CoincubeDirectory::new(pairing_root);
+    coincube_gui::phone_signer::pairing_store::upsert(&pairing_dir, paired.clone())
+        .expect("persist test pairing");
     let signer = PhoneSigner::new(
         transport,
         Fingerprint::default(),
@@ -706,7 +733,7 @@ async fn signer_against_pairing(
         paired,
         coincube_gui::phone_signer::policy::PhonePolicy::vault(TEST_DESCRIPTOR, chain)
             .expect("vault policy"),
-        coincube_gui::dir::CoincubeDirectory::new(std::env::temp_dir()),
+        pairing_dir,
         Some(Arc::new(fresh_transport_key("desktop"))),
     );
     (signer, handle)
@@ -1185,4 +1212,218 @@ async fn imported_cached_signer_refuses_before_present_session_after_revocation(
             .expect("phone saw transport close without PresentSession")
             .unwrap();
     }
+}
+
+/// Vault LAN signers must re-read the pairing store both before sending
+/// `PresentSession` and again before merging a returned signature, so local
+/// unpair or re-pair immediately revokes a cached Vault handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vault_cached_signer_revokes_pre_sign_and_pre_merge_on_unpair_or_repair() {
+    for replace in [false, true] {
+        // Pre-sign: unpair or re-pair before calling sign_tx must refuse before PresentSession.
+        let (desk_cert, desk_key) = mint_ed25519_cert("Coincube Desktop (vault-revoke)");
+        let (phone_cert, phone_key) = mint_ed25519_cert("Coincube Phone (vault-revoke)");
+        let desktop_pin = tls::fingerprint_of(&desk_cert);
+        let phone_pin = tls::fingerprint_of(&phone_cert);
+        let desktop = DesktopIdentity {
+            cert_der: desk_cert,
+            key_der: desk_key,
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind fake phone");
+        let phone_addr = listener.local_addr().expect("local_addr");
+        let phone_transport = fresh_transport_key("vault-phone");
+        let phone_pubkey = phone_transport.public_key().to_vec();
+        let phone_handle = tokio::spawn(async move {
+            fake_phone(
+                listener,
+                phone_cert,
+                phone_key,
+                desktop_pin,
+                FakeResponse::NoPresentSession,
+                phone_transport,
+            )
+            .await
+            .expect("fake phone");
+        });
+        let transport = PairedTransport::connect(phone_addr, &desktop, phone_pin)
+            .await
+            .expect("dial fake phone");
+        let paired = PairedPhone {
+            signer_binding: Some(lan_binding::binding(TEST_DESCRIPTOR)),
+            cert_pin: phone_pin,
+            name: "Vault phone".into(),
+            paired_at_unix: 1_700_000_000,
+            wallet_fingerprints: vec![Fingerprint::default()],
+            vault_fingerprint: lan_binding::vault(TEST_DESCRIPTOR),
+            transport_pubkey: phone_pubkey,
+            fallback_addr: None,
+            network: Some(coincube_core::chain::ChainId::Regtest.api_str().into()),
+            capabilities: Vec::new(),
+        };
+        let pairing_root = std::env::temp_dir().join(format!(
+            "coincube-vault-revoke-presign-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&pairing_root).unwrap();
+        let dir = coincube_gui::dir::CoincubeDirectory::new(pairing_root);
+        pairing_store::upsert(&dir, paired.clone()).unwrap();
+        let signer = PhoneSigner::new(
+            transport,
+            Fingerprint::default(),
+            None,
+            paired.clone(),
+            coincube_gui::phone_signer::policy::PhonePolicy::vault(
+                TEST_DESCRIPTOR,
+                coincube_core::chain::ChainId::Regtest,
+            )
+            .unwrap(),
+            dir.clone(),
+            Some(Arc::new(fresh_transport_key("vault-desktop"))),
+        );
+        if replace {
+            let mut repaired = paired.clone();
+            repaired.paired_at_unix += 1;
+            pairing_store::upsert(&dir, repaired).unwrap();
+        } else {
+            pairing_store::unpair(&dir, &paired.cert_pin).unwrap();
+        }
+        let mut psbt = empty_psbt();
+        let before = psbt.serialize();
+        let err = async_hwi::HWI::sign_tx(&signer, &mut psbt)
+            .await
+            .expect_err("revoked Vault handle must be rejected pre-sign");
+        let expected = if replace {
+            "This phone pairing is ambiguous; pair it again."
+        } else {
+            "This phone is no longer paired; pair it again."
+        };
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(psbt.serialize(), before);
+        drop(signer);
+        tokio::time::timeout(std::time::Duration::from_secs(10), phone_handle)
+            .await
+            .expect("phone closed without PresentSession")
+            .unwrap();
+    }
+
+    // Pre-merge: unpair while the phone is reviewing must reject BEFORE merging.
+    let (desk_cert, desk_key) = mint_ed25519_cert("Coincube Desktop (vault-premerge)");
+    let (phone_cert, phone_key) = mint_ed25519_cert("Coincube Phone (vault-premerge)");
+    let desktop_pin = tls::fingerprint_of(&desk_cert);
+    let phone_pin = tls::fingerprint_of(&phone_cert);
+    let desktop = DesktopIdentity {
+        cert_der: desk_cert,
+        key_der: desk_key,
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind fake phone");
+    let phone_addr = listener.local_addr().expect("local_addr");
+    let phone_transport = fresh_transport_key("vault-phone-premerge");
+    let phone_pubkey = phone_transport.public_key().to_vec();
+    let original = empty_psbt();
+    let before = original.serialize();
+    let (review_started_tx, review_started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let phone_handle = tokio::spawn(async move {
+        fake_phone(
+            listener,
+            phone_cert,
+            phone_key,
+            desktop_pin,
+            FakeResponse::Imported {
+                expected_descriptor: TEST_DESCRIPTOR.to_string(),
+                expected_psbt: before.clone(),
+                signed_psbt: before,
+                review_started: review_started_tx,
+                release_review: release_rx,
+            },
+            phone_transport,
+        )
+        .await
+        .expect("fake phone");
+    });
+    let transport = PairedTransport::connect(phone_addr, &desktop, phone_pin)
+        .await
+        .expect("dial fake phone");
+    let paired = PairedPhone {
+        signer_binding: Some(lan_binding::binding(TEST_DESCRIPTOR)),
+        cert_pin: phone_pin,
+        name: "Vault phone".into(),
+        paired_at_unix: 1_700_000_000,
+        wallet_fingerprints: vec![Fingerprint::default()],
+        vault_fingerprint: lan_binding::vault(TEST_DESCRIPTOR),
+        transport_pubkey: phone_pubkey,
+        fallback_addr: None,
+        network: Some(coincube_core::chain::ChainId::Regtest.api_str().into()),
+        capabilities: Vec::new(),
+    };
+    let pairing_root = std::env::temp_dir().join(format!(
+        "coincube-vault-revoke-premerge-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&pairing_root).unwrap();
+    let dir = coincube_gui::dir::CoincubeDirectory::new(pairing_root);
+    pairing_store::upsert(&dir, paired.clone()).unwrap();
+    let signer = PhoneSigner::new(
+        transport,
+        Fingerprint::default(),
+        None,
+        paired.clone(),
+        coincube_gui::phone_signer::policy::PhonePolicy::vault(
+            TEST_DESCRIPTOR,
+            coincube_core::chain::ChainId::Regtest,
+        )
+        .unwrap(),
+        dir.clone(),
+        Some(Arc::new(fresh_transport_key("vault-desktop-premerge"))),
+    );
+    let before_sign = original.serialize();
+    let signing = tokio::spawn(async move {
+        let mut psbt = original;
+        let res = async_hwi::HWI::sign_tx(&signer, &mut psbt).await;
+        (res, psbt)
+    });
+    review_started_rx.await.unwrap();
+    pairing_store::unpair(&dir, &paired.cert_pin).unwrap();
+    release_tx.send(()).unwrap();
+    let (res, after) = signing.await.unwrap();
+    phone_handle.await.unwrap();
+    let err = res.expect_err("mid-review unpair must reject before merge");
+    assert_eq!(
+        err.to_string(),
+        "This phone is no longer paired; pair it again."
+    );
+    assert_eq!(after.serialize(), before_sign);
+}
+
+#[tokio::test]
+async fn sign_tx_does_not_write_present_session_when_correlator_already_closed() {
+    let (signer, phone_handle) =
+        signer_against_response(FakeResponse::ShutdownWriteThenNoPresentSession).await;
+    // Wait until the reader task sees TLS close_notify and marks the correlator closed.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while signer.is_alive() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reader did not exit after peer TLS shutdown"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut psbt = empty_psbt();
+    let err = async_hwi::HWI::sign_tx(&signer, &mut psbt)
+        .await
+        .expect_err("closed correlator must fail sign_tx before writing PresentSession");
+    assert!(
+        matches!(err, async_hwi::Error::DeviceDisconnected),
+        "expected DeviceDisconnected, got {:?}",
+        err
+    );
+    drop(signer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), phone_handle)
+        .await
+        .expect("fake phone timed out")
+        .expect("fake phone task failed");
 }

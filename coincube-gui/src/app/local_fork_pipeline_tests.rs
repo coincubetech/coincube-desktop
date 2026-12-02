@@ -332,8 +332,8 @@ fn a_local_node_cube_restores_its_saved_session_at_open() {
 
 /// The same sign-in, sign-out and reopen on a Bitcoin Cube and on a
 /// local-node Bitcoin Blake2b Cube give the same Connect state, each in its
-/// own chain folder: sign-out ends the stream and keeps the saved session,
-/// and the reopen restores it.
+/// own chain folder: sign-out ends the stream and scrubs stored tokens in
+/// `connect.json`, so reopening does not resurrect the signed-out session.
 #[test]
 fn bitcoin_and_a_local_blake2b_cube_follow_the_same_sign_in_sequence() {
     let _guard = crate::app::session::test_guard();
@@ -348,6 +348,9 @@ fn bitcoin_and_a_local_blake2b_cube_follow_the_same_sign_in_sequence() {
             } else {
                 tests::local_app(root.path())
             };
+            // Keep best-effort logout off the public network during unit tests.
+            app.panels.connect.account.client =
+                crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:1");
             let answers = commit_sign_in(&mut app, false).await;
             assert_no_refusal(&answers);
             let signed_in = (
@@ -357,9 +360,10 @@ fn bitcoin_and_a_local_blake2b_cube_follow_the_same_sign_in_sequence() {
                     .iter()
                     .any(|m| matches!(m, Message::InAppConnectLoginCompleted { .. })),
             );
-            drop(app.update(Message::View(view::Message::ConnectAccount(
+            let _ = outputs(app.update(Message::View(view::Message::ConnectAccount(
                 view::ConnectAccountMessage::LogOut,
-            ))));
+            ))))
+            .await;
             let file = ConnectCache::from_file(&chain_dir(&app)).unwrap();
             let kept = file.active_account().map(|a| a.tokens.access_token.clone());
             let reopened = crate::gui::tab::saved_connect_session(&app.datadir, app.cache.chain())
@@ -373,7 +377,52 @@ fn bitcoin_and_a_local_blake2b_cube_follow_the_same_sign_in_sequence() {
             ));
         }
         assert_eq!(states[0], states[1]);
-        assert_eq!(states[0].3.as_deref(), Some(TOKEN));
+        assert_eq!(states[0].3, None);
+        assert_eq!(states[0].4, None);
+    });
+}
+
+/// A 401 SessionEnded on either a Bitcoin Cube or a local-node Bitcoin Blake2b
+/// Cube scrubs `connect.json` tokens so reopening does not resurrect the ended
+/// session.
+#[test]
+fn session_ended_401_scrubs_connect_cache_on_bitcoin_and_local_blake2b() {
+    let _guard = crate::app::session::test_guard();
+    runtime().block_on(async {
+        for kind in ["bitcoin", "local-blake2b"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = if kind == "bitcoin" {
+                let (mut app, _) = super::shell_tests::bitcoin_app(root.path());
+                app.cache.datadir_path = CoincubeDirectory::new(root.path().to_path_buf());
+                app
+            } else {
+                tests::local_app(root.path())
+            };
+            app.panels.connect.account.client =
+                crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:1");
+            let answers = commit_sign_in(&mut app, false).await;
+            assert_no_refusal(&answers);
+            let gen = app.panels.connect.account.session_generation();
+            let _ = outputs(app.update(Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::DuressStateChecked(
+                    crate::services::coincube::DuressCheckOutcome::Unauthorized,
+                    gen,
+                    0,
+                ),
+            ))))
+            .await;
+            let file = ConnectCache::from_file(&chain_dir(&app)).unwrap();
+            assert!(
+                file.active_account().is_none(),
+                "{}: active_account must be None after 401 SessionEnded",
+                kind
+            );
+            assert!(
+                crate::gui::tab::saved_connect_session(&app.datadir, app.cache.chain()).is_none(),
+                "{}: saved_connect_session must not resurrect after 401",
+                kind
+            );
+        }
     });
 }
 
@@ -639,4 +688,102 @@ fn a_remote_lock_on_a_local_cube_records_its_own_folder() {
             chain: crate::chain::ChainId::BitcoinBlake2b,
         })
     );
+}
+
+/// Disabling the BTCB2 feature toggle (`capability_revoked = true`) on a local
+/// BTCB2 Cube closes the tab to Home without scrubbing persisted Connect tokens
+/// in either `bitcoin/connect.json` or `bitcoin-blake2b/connect.json`.
+#[test]
+fn local_btcb2_feature_revocation_preserves_bitcoin_and_fork_tokens() {
+    use crate::gui::tab::{Message as TabMessage, State, Tab};
+    use crate::services::connect::client::{
+        auth::AccessTokenResponse,
+        cache::{update_connect_cache, CacheAccountAction, ConnectCache},
+    };
+    use iced::futures::StreamExt;
+
+    let _guard = crate::app::session::test_guard();
+    runtime().block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let btc_dir = datadir.network_directory(crate::chain::ChainId::Bitcoin);
+        let fork_dir = datadir.network_directory(crate::chain::ChainId::BitcoinBlake2b);
+        std::fs::create_dir_all(btc_dir.path()).unwrap();
+        std::fs::create_dir_all(fork_dir.path()).unwrap();
+
+        let btc_access = format!("btc-tok-{}", uuid::Uuid::new_v4());
+        let btc_refresh = format!("btc-ref-{}", uuid::Uuid::new_v4());
+        let fork_access = format!("fork-tok-{}", uuid::Uuid::new_v4());
+        let fork_refresh = format!("fork-ref-{}", uuid::Uuid::new_v4());
+
+        update_connect_cache(
+            &btc_dir,
+            &AccessTokenResponse {
+                access_token: btc_access.clone(),
+                refresh_token: btc_refresh,
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+            },
+            EMAIL,
+            CacheAccountAction::NewLogin,
+        )
+        .await
+        .unwrap();
+        update_connect_cache(
+            &fork_dir,
+            &AccessTokenResponse {
+                access_token: fork_access.clone(),
+                refresh_token: fork_refresh,
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+            },
+            EMAIL,
+            CacheAccountAction::NewLogin,
+        )
+        .await
+        .unwrap();
+
+        let mut app = vault_less(root.path());
+        assert!(!app.cache.connect_served);
+        app.connect_email = Some(EMAIL.into());
+        app.panels.connect.account.user = Some(crate::services::coincube::User {
+            id: 11,
+            email: EMAIL.into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        app.panels.connect.account.step = state::connect::account::ConnectFlowStep::Dashboard;
+        app.cache.connect_authenticated = true;
+        // Simulate feature toggle revocation (`local_feature_revoked() == true`).
+        app.local_feature_valid = false;
+        assert!(app.local_feature_revoked());
+
+        let mut tab = Tab::new(1, State::App(app));
+        let task = tab.update(TabMessage::Run(Message::Tick));
+        assert!(
+            matches!(tab.state, State::Home(_)),
+            "capability_revoked must tear down the local BTCB2 tab to Home"
+        );
+
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+
+        let btc_after = ConnectCache::from_file(&btc_dir).unwrap();
+        assert_eq!(
+            btc_after
+                .active_account()
+                .expect("bitcoin session must survive BTCB2 feature revocation")
+                .tokens
+                .access_token,
+            btc_access
+        );
+        let fork_after = ConnectCache::from_file(&fork_dir).unwrap();
+        assert_eq!(
+            fork_after
+                .active_account()
+                .expect("fork session must survive BTCB2 feature revocation")
+                .tokens
+                .access_token,
+            fork_access
+        );
+    });
 }

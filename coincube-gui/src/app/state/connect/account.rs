@@ -1525,6 +1525,10 @@ pub struct ConnectAccountPanel {
     /// network or Connect didn't answer. The session stays in the keyring
     /// and is re-checked with backoff; nobody is signed out for it.
     pub unverified: Option<UnverifiedSession>,
+    /// Email of a keyring-restored session whose refresh is still in flight on
+    /// cold start, so a 401 rejection before `SessionLoaded` still identifies
+    /// the account whose `connect.json` tokens must be scrubbed.
+    pending_restore_email: Option<String>,
     /// Connect, not the user, signed this computer out. The GUI mirrors it
     /// to every tab; sign-in or Not now clears it.
     pub signed_out_by: Option<crate::app::SignedOutBy>,
@@ -1684,6 +1688,7 @@ impl ConnectAccountPanel {
             contacts_state: ContactsState::new(),
             error: None,
             unverified: None,
+            pending_restore_email: None,
             signed_out_by: None,
             session_generation: 0,
             accepted_auth_revision: 0,
@@ -1948,6 +1953,7 @@ impl ConnectAccountPanel {
         self.admitted_user_loading = false;
         // An adopted session supersedes one that was waiting on the network.
         self.unverified = None;
+        self.pending_restore_email = None;
         self.user = None;
         self.plan = None;
         self.features = None;
@@ -2260,7 +2266,7 @@ impl ConnectAccountPanel {
                     self.your_name.save_finished(result, seq)
                 {
                     log::warn!("[CONNECT] your name: session rejected; signing out");
-                    let logout = self.update_message(ConnectAccountMessage::LogOut);
+                    let logout = self.log_out_connect_account(false);
                     return iced::Task::batch([
                         iced::Task::done(Message::ConnectSignedOutBy(
                             crate::app::SignedOutBy::SessionEnded,
@@ -2465,7 +2471,10 @@ impl ConnectAccountPanel {
             | ConnectAccountMessage::RefreshRecoveryServices
             | ConnectAccountMessage::OpenRecoveryService(_)
             | ConnectAccountMessage::ReviewSignOut(_)
-            | ConnectAccountMessage::LogOut) => self.dispatch_account_overview(message),
+            | ConnectAccountMessage::LogOut
+            | ConnectAccountMessage::SessionRevokedLogOut) => {
+                self.dispatch_account_overview(message)
+            }
             message @ (ConnectAccountMessage::EmailChanged(_)
             | ConnectAccountMessage::SubmitLogin
             | ConnectAccountMessage::SubmitRegistration
@@ -2591,6 +2600,7 @@ impl ConnectAccountPanel {
                 // Not a network wait any more: show the retryable error and
                 // stop the automatic re-checks.
                 self.unverified = None;
+                self.pending_restore_email = None;
                 self.scrub_recovery_passphrase();
                 self.step = ConnectFlowStep::Login {
                     email: String::new(),
@@ -2754,7 +2764,10 @@ impl ConnectAccountPanel {
                 self.review_sign_out = show && self.user.is_some();
             }
 
-            ConnectAccountMessage::LogOut => return self.log_out_connect_account(),
+            ConnectAccountMessage::LogOut => return self.log_out_connect_account(true),
+            ConnectAccountMessage::SessionRevokedLogOut => {
+                return self.log_out_connect_account(false);
+            }
             _ => {}
         }
         iced::Task::none()
@@ -3320,6 +3333,8 @@ impl ConnectAccountPanel {
         self.pending_campaign_code = None;
         if let Some(session) = load_session_from_keyring() {
             let refresh_token = session.login.refresh_token.clone();
+            self.pending_restore_email =
+                Some(session.login.user.email.clone()).filter(|e| !e.is_empty());
             // Transition out of CheckingSession so re-navigation
             // won't re-trigger Init while the refresh is in flight.
             self.step = ConnectFlowStep::Login {
@@ -3361,7 +3376,7 @@ impl ConnectAccountPanel {
             }
             Err((error, auth_error)) => {
                 if auth_error {
-                    let logout = self.update_message(ConnectAccountMessage::LogOut);
+                    let logout = self.log_out_connect_account(false);
                     return iced::Task::batch([
                         iced::Task::done(Message::ConnectSignedOutBy(
                             crate::app::SignedOutBy::SessionEnded,
@@ -3419,7 +3434,7 @@ impl ConnectAccountPanel {
                 crate::app::SignedOutBy::SessionEnded,
             )),
             iced::Task::done(Message::View(view::Message::ConnectAccount(
-                ConnectAccountMessage::LogOut,
+                ConnectAccountMessage::SessionRevokedLogOut,
             ))),
         ])
     }
@@ -3658,6 +3673,7 @@ impl ConnectAccountPanel {
             self.your_name.reset();
             self.backup_codes_notice = None;
         }
+        self.pending_restore_email = None;
         self.user = Some(user);
         self.plan = plan;
         // The previous session's AI access grant must not carry into this
@@ -3777,21 +3793,55 @@ impl ConnectAccountPanel {
         iced::Task::none()
     }
 
-    fn log_out_connect_account(&mut self) -> iced::Task<Message> {
+    pub(crate) fn session_email(&self) -> Option<String> {
+        self.user
+            .as_ref()
+            .map(|u| u.email.clone())
+            .or_else(|| self.unverified.as_ref().map(|u| u.email.clone()))
+            .or_else(|| self.pending_restore_email.clone())
+    }
+
+    /// Local-only teardown for sibling tabs reacting to a global sign-out
+    /// broadcast (never calls `POST /api/v1/auth/logout`).
+    pub(crate) fn log_out_locally(&mut self) -> iced::Task<Message> {
+        self.log_out_connect_account(false)
+    }
+
+    fn log_out_connect_account(&mut self, revoke_server: bool) -> iced::Task<Message> {
         let was_logged_in = self.user.is_some();
+        // Best-effort server-side revocation (`POST /api/v1/auth/logout`)
+        // strictly on explicit user sign-out, before `clear_session` drops the
+        // bearer token. Home tabs that adopted a shared session
+        // (`shared_client == true`) still perform server logout on explicit
+        // user sign-out, whereas Connect-served admitted clients
+        // (`admitted_client && !shared_client`) never revoke the global
+        // session (invariant I3).
+        let logout_client = (revoke_server
+            && (!self.admitted_client || self.shared_client)
+            && self.client.token().is_some())
+        .then(|| self.client.clone());
         self.clear_session();
         self.step = ConnectFlowStep::Login {
             email: String::new(),
             loading: false,
         };
+        let mut tasks = Vec::new();
+        if let Some(client) = logout_client {
+            tasks.push(
+                iced::Task::future(async move {
+                    client.logout().await;
+                })
+                .discard(),
+            );
+        }
         // Only notify BuySell if this logout originated here (not
         // forwarded back from BuySell) to avoid a redundant cycle.
         if was_logged_in {
-            return iced::Task::done(Message::View(view::Message::BuySell(
+            tasks.push(iced::Task::done(Message::View(view::Message::BuySell(
                 view::BuySellMessage::LogOut,
-            )));
+            ))));
         }
-        iced::Task::none()
+        iced::Task::batch(tasks)
     }
 
     fn apply_set_session(
@@ -5276,6 +5326,7 @@ impl ConnectAccountPanel {
         self.signing_in_with_authenticator = false;
         self.signed_out_by = None;
         self.unverified = None;
+        self.pending_restore_email = None;
         // Plan & billing opened while the session was still
         // being checked loaded nothing; load its history now,
         // on every return path below. With it goes the profile read a
@@ -5378,7 +5429,7 @@ impl ConnectAccountPanel {
     /// signed-out notice.
     fn deletion_session_ended(&mut self) -> iced::Task<Message> {
         log::warn!("[CONNECT] account deletion: session rejected; signing out");
-        let logout = self.update_message(ConnectAccountMessage::LogOut);
+        let logout = self.log_out_connect_account(false);
         iced::Task::batch([
             iced::Task::done(Message::ConnectSignedOutBy(
                 crate::app::SignedOutBy::SessionEnded,
@@ -5961,6 +6012,7 @@ impl ConnectAccountPanel {
         self.auth_commit_pending = false;
         self.awaiting_session_load = false;
         self.unverified = None;
+        self.pending_restore_email = None;
         let owns_saved_session = !self.admitted_client;
         self.session_generation += 1;
         self.user = None;
@@ -6429,6 +6481,7 @@ impl ConnectAccountPanel {
                 self.signing_in_with_authenticator = false;
                 self.signed_out_by = None;
                 self.unverified = None;
+                self.pending_restore_email = None;
                 self.error = None;
                 let billing = self.billing_history_if_open();
                 return iced::Task::batch([billing, self.your_name_after_sign_in()]);
@@ -14773,7 +14826,9 @@ mod unverified_session_tests {
                     Message::ConnectSignedOutBy(crate::app::SignedOutBy::SessionEnded) => {
                         saw_signed_out = true;
                     }
-                    Message::View(view::Message::ConnectAccount(ConnectAccountMessage::LogOut)) => {
+                    Message::View(view::Message::ConnectAccount(
+                        ConnectAccountMessage::SessionRevokedLogOut,
+                    )) => {
                         saw_logout = true;
                     }
                     other => panic!("unexpected refresh rejection output: {:?}", other),
@@ -14785,7 +14840,7 @@ mod unverified_session_tests {
             "a refused refresh tells every tab the session ended"
         );
         assert!(saw_logout, "a refused refresh logs the account out");
-        drop(panel.update_message(ConnectAccountMessage::LogOut));
+        drop(panel.update_message(ConnectAccountMessage::SessionRevokedLogOut));
         assert_eq!(panel.unverified, None);
     }
 }
@@ -16085,5 +16140,173 @@ mod your_name_panel_tests {
             YourNameMessage::Saved(Ok(user(Some("Kofi"))), sent),
         ));
         assert!(panel.your_name.saved.is_none());
+    }
+}
+
+#[cfg(test)]
+mod logout_revocation_tests {
+    use super::*;
+    use httpmock::{Method as MockMethod, MockServer};
+    use iced::futures::StreamExt;
+
+    async fn drain_task(task: iced::Task<Message>) {
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+    }
+
+    fn signed_in_panel(server: &MockServer, token: &str) -> ConnectAccountPanel {
+        let mut panel = ConnectAccountPanel::new();
+        panel.client = CoincubeClient::for_test(server.base_url());
+        panel.client.set_token(token);
+        panel.user = Some(User {
+            id: 42,
+            email: "alice@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        panel.step = ConnectFlowStep::Dashboard;
+        panel
+    }
+
+    #[tokio::test]
+    async fn explicit_logout_calls_server_on_owning_and_shared_home_clients_only() {
+        let server = MockServer::start();
+        let tok_owner = format!("tok-{}", uuid::Uuid::new_v4());
+        let tok_shared = format!("tok-{}", uuid::Uuid::new_v4());
+        let tok_served = format!("tok-{}", uuid::Uuid::new_v4());
+
+        let owner_mock = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/auth/logout")
+                .header("authorization", format!("Bearer {}", tok_owner));
+            then.status(200).body("");
+        });
+        let shared_mock = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/auth/logout")
+                .header("authorization", format!("Bearer {}", tok_shared));
+            then.status(200).body("");
+        });
+        let served_mock = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/auth/logout")
+                .header("authorization", format!("Bearer {}", tok_served));
+            then.status(200).body("");
+        });
+
+        // 1. Owning panel (`admitted_client == false`): explicit LogOut calls server.
+        let mut owner_panel = signed_in_panel(&server, &tok_owner);
+        drain_task(owner_panel.update_message(ConnectAccountMessage::LogOut)).await;
+        owner_mock.assert_hits(1);
+        assert!(owner_panel.client.token().is_none());
+
+        // 2. Home with adopted shared client (`admitted_client == true, shared_client == true`):
+        //    explicit LogOut MUST call server.
+        let mut shared_panel = ConnectAccountPanel::new();
+        let mut shared_client = CoincubeClient::for_test(server.base_url());
+        shared_client.set_token(&tok_shared);
+        shared_panel.install_shared_client(shared_client);
+        shared_panel.user = Some(User {
+            id: 42,
+            email: "alice@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        shared_panel.step = ConnectFlowStep::Dashboard;
+        drain_task(shared_panel.update_message(ConnectAccountMessage::LogOut)).await;
+        shared_mock.assert_hits(1);
+        assert!(shared_panel.client.token().is_none());
+
+        // 3. Connect-served admitted client (`admitted_client == true, shared_client == false`):
+        //    explicit LogOut MUST NOT call server (invariant I3).
+        let mut served_panel = ConnectAccountPanel::new();
+        let mut served_client = CoincubeClient::for_test(server.base_url());
+        served_client.set_token(&tok_served);
+        served_panel.install_admitted_client(served_client);
+        served_panel.user = Some(User {
+            id: 42,
+            email: "alice@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        served_panel.step = ConnectFlowStep::Dashboard;
+        drain_task(served_panel.update_message(ConnectAccountMessage::LogOut)).await;
+        served_mock.assert_hits(0);
+        assert!(served_panel.client.token().is_none());
+    }
+
+    #[tokio::test]
+    async fn revoked_401_and_sibling_logout_paths_never_call_server_logout() {
+        let server = MockServer::start();
+        let logout_mock = server.mock(|when, then| {
+            when.method(MockMethod::POST).path("/api/v1/auth/logout");
+            then.status(200).body("");
+        });
+
+        // 1. SessionRevokedLogOut (used by DeviceRevoked and RefreshRejected).
+        let tok_revoked = format!("tok-{}", uuid::Uuid::new_v4());
+        let mut panel = signed_in_panel(&server, &tok_revoked);
+        drain_task(panel.update_message(ConnectAccountMessage::SessionRevokedLogOut)).await;
+        assert!(panel.client.token().is_none());
+
+        // 2. Sibling Home local-only teardown (`Home::on_global_connect_logout`).
+        let tok_sibling = format!("tok-{}", uuid::Uuid::new_v4());
+        let mut sibling_panel = signed_in_panel(&server, &tok_sibling);
+        drain_task(sibling_panel.log_out_locally()).await;
+        assert!(sibling_panel.client.token().is_none());
+
+        // 3. Internal 401: AdmittedUserLoaded with auth_error == true.
+        let tok_admitted = format!("tok-{}", uuid::Uuid::new_v4());
+        let mut admitted_401 = ConnectAccountPanel::new();
+        let mut shared_client = CoincubeClient::for_test(server.base_url());
+        shared_client.set_token(&tok_admitted);
+        admitted_401.install_shared_client(shared_client);
+        let generation = admitted_401.session_generation();
+        let epoch = admitted_401.auth_epoch();
+        drain_task(
+            admitted_401.update_message(ConnectAccountMessage::AdmittedUserLoaded {
+                user: Err((
+                    (&crate::services::coincube::CoincubeError::Api("unauthorized".into())).into(),
+                    true,
+                )),
+                generation,
+                epoch,
+            }),
+        )
+        .await;
+        assert!(admitted_401.client.token().is_none());
+
+        // 4. Internal 401: YourNameFailure::SessionEnded.
+        let tok_name = format!("tok-{}", uuid::Uuid::new_v4());
+        let mut name_401 = signed_in_panel(&server, &tok_name);
+        let seq = name_401.your_name.begin_load();
+        let mut loaded_user = name_401.user.clone().unwrap();
+        loaded_user.display_name = Some("Alice".into());
+        drop(
+            name_401.update_message(ConnectAccountMessage::YourName(YourNameMessage::Loaded(
+                Ok(loaded_user),
+                seq,
+            ))),
+        );
+        drop(
+            name_401.update_message(ConnectAccountMessage::YourName(YourNameMessage::Edited(
+                "Bob".into(),
+            ))),
+        );
+        let save_seq = name_401.your_name.begin_save().unwrap().1;
+        drain_task(name_401.update_message(ConnectAccountMessage::YourName(
+            YourNameMessage::Saved(Err(YourNameFailure::SessionEnded), save_seq),
+        )))
+        .await;
+        assert!(name_401.client.token().is_none());
+
+        // 5. Internal 401: deletion_session_ended.
+        let tok_del = format!("tok-{}", uuid::Uuid::new_v4());
+        let mut del_401 = signed_in_panel(&server, &tok_del);
+        drain_task(del_401.deletion_session_ended()).await;
+        assert!(del_401.client.token().is_none());
+
+        logout_mock.assert_hits(0);
     }
 }
