@@ -3355,7 +3355,7 @@ impl SignModal {
             // Nothing was merged and nothing is persisted: a
             // signature the adapter refuses (conflicting or
             // ambiguous encoding) must not reach the daemon.
-            let err_msg = replay::unsafe_legacy_policy_copy(&e)
+            let err_msg = replay::signer_merge_refusal_copy(&e)
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
                     crate::user_error::report(&Error::Unexpected(format!(
@@ -6547,6 +6547,82 @@ mod tests {
             assert_eq!(stored.inputs[0].proprietary, returned.inputs[0].proprietary);
         }
 
+        /// A signer that first signed only some of the inputs and signs again
+        /// with a fresh nonce returns a different signature for an input it
+        /// already signed. The merge refuses the whole result, nothing changes,
+        /// and the copy says what happened and that other signers can finish.
+        #[test]
+        fn a_sparse_signer_signing_again_differently_is_refused_with_its_own_copy() {
+            use crate::app::state::vault::test_support::unified::two_input_fixture;
+            let f = two_input_fixture();
+            let secp = secp256k1::Secp256k1::new();
+            let fingerprint = f.signers[0].fingerprint(&secp);
+            let full = unified(&f.psbt, &f.signers[0]);
+            let mut stored = f.psbt.clone();
+            stored.inputs[0] = full.inputs[0].clone();
+
+            // The same key's record on input 0 with other (well-formed) bytes:
+            // input 1's signature stands in for a fresh-nonce re-signature.
+            let mut again = full.clone();
+            let other = full.inputs[1].proprietary.values().next().unwrap().clone();
+            let record = again.inputs[0].proprietary.values_mut().next().unwrap();
+            assert_ne!(*record, other);
+            *record = other;
+
+            let mut merged = stored.clone();
+            let refused = merge_signatures_for_chain(true, &mut merged, &again).unwrap_err();
+            assert!(matches!(
+                refused,
+                UnifiedFinalizeError::Adapter(
+                    coincube_core::psbt_unified::UnifiedPsbtError::ConflictingSignature {
+                        input: 0,
+                        ..
+                    }
+                )
+            ));
+            assert_eq!(merged, stored, "the refusal is atomic");
+            assert_eq!(
+                replay::signer_merge_refusal_copy(&refused),
+                Some(replay::CONFLICTING_SIGNATURE_COPY)
+            );
+
+            // Through the picker: nothing is merged and the row stays unsigned.
+            let wallet =
+                Arc::new(Wallet::new(f.descriptor.clone()).with_chain(ChainId::BitcoinBlake2b));
+            let mut tx = SpendTx::new(
+                None,
+                stored.clone(),
+                Vec::new(),
+                &f.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            let mut modal = SignModal::new(
+                HashSet::new(),
+                wallet,
+                CoincubeDirectory::new(PathBuf::new()),
+                Network::Bitcoin,
+                true,
+                None,
+                None,
+                false,
+            );
+            let daemon: Arc<dyn Daemon + Sync + Send> = Arc::new(
+                crate::daemon::client::Coincubed::new(MockDaemon::new(vec![]).run()),
+            );
+            let _ = modal.update(daemon, Message::Signed(fingerprint, Ok(again)), &mut tx);
+            assert_eq!(tx.psbt, stored);
+            assert!(modal.error.is_some());
+            assert!(!modal.signed.contains(&fingerprint));
+            // The unsafe-legacy copy is still chosen for its own refusal.
+            assert_eq!(
+                replay::signer_merge_refusal_copy(&UnifiedFinalizeError::UnsafeLegacyAlternative {
+                    input: 0,
+                    legacy_signatures: 2,
+                }),
+                Some(replay::UNSAFE_LEGACY_POLICY_COPY)
+            );
+        }
         /// The generation of the re-check currently in flight, or a panic.
         fn in_flight_generation(state: &PsbtState) -> u64 {
             match &state.entangled_check {

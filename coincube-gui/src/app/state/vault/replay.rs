@@ -34,7 +34,7 @@ use coincube_core::{
     miniscript::bitcoin::{
         bip32::Fingerprint, ecdsa, psbt::Psbt, secp256k1, sighash::EcdsaSighashType, Txid,
     },
-    psbt_unified::{unified_signatures, UnifiedPsbt},
+    psbt_unified::{unified_signatures, UnifiedPsbt, UnifiedPsbtError},
     unified_finalize::{finalize_p2wsh_all_unified, UnifiedFinalizeError},
 };
 
@@ -65,6 +65,27 @@ pub const UNSAFE_LEGACY_POLICY_COPY: &str =
 pub fn unsafe_legacy_policy_copy(error: &UnifiedFinalizeError) -> Option<&'static str> {
     matches!(error, UnifiedFinalizeError::UnsafeLegacyAlternative { .. })
         .then_some(UNSAFE_LEGACY_POLICY_COPY)
+}
+
+pub const CONFLICTING_SIGNATURE_COPY: &str = "This signer returned a different signature for an \
+     input it had already signed, so none of its new signatures were added. Ask the other signers \
+     to sign the inputs that still need signatures.";
+
+/// The copy for a signer's result the merge refuses, where one says more than
+/// the generic report.
+///
+/// A signer whose signatures are not deterministic (a fresh nonce for every
+/// signature) signs an input it already signed with a different signature.
+/// The adapter keeps the stored one and refuses the whole result, so a signer
+/// that first signed only some of the inputs cannot add the rest by signing
+/// again; the other signers can.
+pub fn signer_merge_refusal_copy(error: &UnifiedFinalizeError) -> Option<&'static str> {
+    match error {
+        UnifiedFinalizeError::Adapter(UnifiedPsbtError::ConflictingSignature { .. }) => {
+            Some(CONFLICTING_SIGNATURE_COPY)
+        }
+        _ => unsafe_legacy_policy_copy(error),
+    }
 }
 
 /// Why a spend's replay status is not known yet.
