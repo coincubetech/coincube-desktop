@@ -156,13 +156,12 @@ jobs:
       # Both binaries ship inside one archive, in one directory. Two loose
       # assets would let a user extract them to different places and reproduce
       # the "Spark is not configured" bug the packaging fixes — the gui only
-      # finds the bridge as a sibling of its own executable. The tarball also
-      # survives GitHub's artifact zip with its exec bits intact, which a bare
-      # uploaded binary does not.
+      # finds the bridge as a sibling of its own executable. The tarball keeps
+      # executable permissions intact and is uploaded directly without a ZIP.
       - name: Package Linux archive
         if: matrix.platform == 'linux'
         run: |
-          stage=coincube-desktop-${{ env.COINCUBE_VERSION }}-${{ matrix.target }}
+          stage=coincube-desktop-${{ env.COINCUBE_VERSION }}-nightly-${{ env.BUILD_TAG }}-${{ matrix.target }}
           mkdir -p "$stage"
           cp target/${{ matrix.target }}/minimal/coincube "$stage/"
           cp target/${{ matrix.target }}/minimal/coincube-mcp "$stage/"
@@ -187,10 +186,11 @@ jobs:
 
       - name: Upload Linux artifact
         if: matrix.platform == 'linux'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: coincube-desktop-nightly-${{ env.BUILD_TAG }}-${{ matrix.target }}
           path: ${{ env.STAGE }}.tar.gz
+          archive: false
+          if-no-files-found: error
 
       # --------------------------------------------------
       # macOS (arm64; the x64 leg ships from releases.yml only)
