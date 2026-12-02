@@ -123,7 +123,7 @@ impl CredentialApi for SsCredential {
     /// matching item.
     ///
     /// When creating, the item is put into a collection named by the credential's `target`
-    /// attribute.  
+    /// attribute.
     fn set_password(&self, password: &str) -> Result<()> {
         self.set_secret(password.as_bytes())
     }
@@ -135,7 +135,7 @@ impl CredentialApi for SsCredential {
     /// matching item.
     ///
     /// When creating, the item is put into a collection named by the credential's `target`
-    /// attribute.  
+    /// attribute.
     fn set_secret(&self, secret: &[u8]) -> Result<()> {
         #[cfg(any(feature = "crypto-rust", feature = "crypto-openssl"))]
         let session_type = EncryptionType::Dh;
@@ -511,7 +511,8 @@ pub fn create_collection<'a>(ss: &'a SecretService, name: &str) -> Result<Collec
 
 /// Given an existing item, set its secret.
 pub fn set_item_secret(item: &Item, secret: &[u8]) -> Result<()> {
-    item.set_secret(secret, "application/octet-stream").map_err(decode_error)
+    item.set_secret(secret, "application/octet-stream")
+        .map_err(decode_error)
 }
 
 /// Given an existing item, retrieve and decode its password.
