@@ -1334,6 +1334,10 @@ pub struct DuressDisableState {
     /// are in flight; disables the dialog's confirm button.
     pub submitting: bool,
     pub error: Option<String>,
+    /// The passkey step-up this dialog raised, if it raised one. The
+    /// ceremony slot is shared with other screens and other tabs, so the
+    /// dialog cancels by this id and leaves a prompt that is not its own.
+    pub passkey_ceremony: Option<crate::services::passkey::reauth::CeremonyId>,
 }
 
 impl DuressDisableState {
@@ -1342,6 +1346,16 @@ impl DuressDisableState {
     fn zeroize_secrets(&mut self) {
         use zeroize::Zeroize;
         self.pin.zeroize();
+    }
+
+    /// Takes down the passkey prompt this dialog raised, which also wakes
+    /// the task waiting on it. Otherwise a dialog that goes away leaves a
+    /// Touch ID sheet on screen with nothing behind it. A prompt another
+    /// screen has raised since is not this dialog's and stays up.
+    fn cancel_passkey_step_up(&mut self) {
+        if let Some(ceremony) = self.passkey_ceremony.take() {
+            crate::services::passkey::reauth::cancel_if(ceremony);
+        }
     }
 }
 
@@ -1994,17 +2008,9 @@ impl ConnectAccountPanel {
         self.clear_duress_enroll();
         // Its disable result is stale too and would be dropped, leaving the
         // dialog stuck in "submitting" for the replacement account. A passkey
-        // step-up it was waiting on goes with it, as on `DisableCancel`:
-        // otherwise the system sheet stays up with no dialog behind it. The
-        // ceremony slot is shared with other screens, so cancel only one
-        // this dialog started: it is on the passkey method and submitting,
-        // which it becomes as it raises the sheet. An idle dialog, or one
-        // asking for a PIN, has none, and a sheet up now is another screen's.
+        // step-up it raised goes with it, as on `DisableCancel`.
         if let Some(mut d) = self.duress_disable.take() {
-            if d.submitting && matches!(d.method, Some(crate::app::DuressStepUpMethod::Passkey(_)))
-            {
-                crate::services::passkey::reauth::cancel();
-            }
+            d.cancel_passkey_step_up();
             d.zeroize_secrets();
         }
         self.client = client;
@@ -6192,6 +6198,7 @@ impl ConnectAccountPanel {
         // dropping them, so they don't survive the session reset.
         self.clear_duress_enroll();
         if let Some(mut d) = self.duress_disable.take() {
+            d.cancel_passkey_step_up();
             d.zeroize_secrets();
         }
         self.scrub_recovery_passphrase();
@@ -6255,7 +6262,7 @@ impl ConnectAccountPanel {
             self.clear_duress_enroll();
         }
         if let Some(mut d) = self.duress_disable.take() {
-            crate::services::passkey::reauth::cancel();
+            d.cancel_passkey_step_up();
             d.zeroize_secrets();
         }
     }
@@ -6774,11 +6781,8 @@ impl ConnectAccountPanel {
                 }
             }
             DuressMessage::DisableCancel => {
-                // Drops the parked ceremony, which cancels the system sheet and
-                // wakes the waiting task — otherwise a dismissed dialog leaves a
-                // Touch ID prompt on screen with nothing behind it.
-                crate::services::passkey::reauth::cancel();
                 if let Some(mut d) = self.duress_disable.take() {
+                    d.cancel_passkey_step_up();
                     d.zeroize_secrets();
                 }
             }
@@ -7400,6 +7404,9 @@ impl ConnectAccountPanel {
         // plain future, so no polling subscription is needed here.
         match crate::services::passkey::reauth::begin(&cube) {
             Ok(fut) => {
+                // `begin` has just parked the ceremony on this thread, so
+                // the parked one is this dialog's.
+                d.passkey_ceremony = crate::services::passkey::reauth::current();
                 iced::Task::perform(
                     async move {
                         // The words are dropped (and zeroized) right
@@ -7562,6 +7569,7 @@ impl ConnectAccountPanel {
                 }
                 if !orphan_only {
                     if let Some(mut d) = self.duress_disable.take() {
+                        d.cancel_passkey_step_up();
                         d.zeroize_secrets();
                     }
                 }
@@ -12266,6 +12274,7 @@ mod plan_lifecycle_tests {
             method: Some(crate::app::DuressStepUpMethod::Pin),
             submitting: false,
             error: None,
+            passkey_ceremony: None,
         });
 
         panel.scrub_duress_dialogs();
@@ -12365,6 +12374,7 @@ mod plan_lifecycle_tests {
             method: Some(crate::app::DuressStepUpMethod::Pin),
             submitting: true,
             error: None,
+            passkey_ceremony: None,
         });
         let old_generation = panel.session_generation();
 
@@ -14704,6 +14714,7 @@ mod admitted_session_tests {
             method: Some(crate::app::DuressStepUpMethod::Pin),
             submitting: true,
             error: None,
+            passkey_ceremony: None,
         }
     }
 
