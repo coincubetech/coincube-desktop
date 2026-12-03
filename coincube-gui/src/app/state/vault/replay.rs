@@ -104,6 +104,12 @@ pub fn signer_merge_refusal_copy(error: &UnifiedFinalizeError) -> Option<&'stati
     }
 }
 
+/// Whether `copy` is one of [`signer_merge_refusal_copy`]'s explanations, as
+/// stored on a Mobile signer's failed row.
+pub fn is_signer_merge_refusal_copy(copy: &str) -> bool {
+    copy == CONFLICTING_SIGNATURE_COPY || copy == UNSAFE_LEGACY_POLICY_COPY
+}
+
 /// [`signer_merge_refusal_copy`] for an imported PSBT, which no signer in
 /// the picker returned.
 pub fn import_merge_refusal_copy(error: &UnifiedFinalizeError) -> Option<&'static str> {

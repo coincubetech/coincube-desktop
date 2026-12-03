@@ -3037,6 +3037,29 @@ impl SignModal {
         for u in k.unresolved() {
             notices.push(super::keychain_sign::friendly_unresolved_signer(u));
         }
+        // A Mobile signer's result that the merge refused. This picker draws
+        // a failed row as Retry alone and never its error, and asking the
+        // phone for the same thing again cannot help: say why, with the copy
+        // a local signer's refusal shows.
+        for row in k.pending() {
+            if !matches!(
+                row.status,
+                super::keychain_sign::PendingSessionStatus::Failed
+            ) {
+                continue;
+            }
+            let Some(reason) = row
+                .error
+                .as_deref()
+                .filter(|error| replay::is_signer_merge_refusal_copy(error))
+            else {
+                continue;
+            };
+            let notice = coincube_ui::locale::notice(reason.to_string());
+            if !notices.contains(&notice) {
+                notices.push(notice);
+            }
+        }
         notices
     }
 }

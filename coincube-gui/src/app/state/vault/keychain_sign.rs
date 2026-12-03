@@ -4314,6 +4314,30 @@ pub(crate) mod tests {
                 if case != "wrong-chain" {
                     assert!(drive(task).await.is_empty(), "{}", case);
                 }
+                // The picker draws the failed row as Retry alone. A conflict
+                // is not cured by asking the phone again, so its explanation
+                // has to reach the picker's notices; a reason that is not a
+                // merge refusal's stays on the row.
+                let picker = crate::app::state::vault::psbt::SignModal::new(
+                    std::collections::HashSet::new(),
+                    modal.wallet.clone(),
+                    crate::dir::CoincubeDirectory::new(std::path::PathBuf::new()),
+                    coincube_core::miniscript::bitcoin::Network::Signet,
+                    false,
+                    None,
+                    Some(modal),
+                    true,
+                );
+                let conflict = crate::app::state::vault::replay::CONFLICTING_SIGNATURE_COPY;
+                assert_eq!(
+                    picker
+                        .keychain_notices()
+                        .iter()
+                        .any(|notice| notice == conflict),
+                    case == "conflict",
+                    "{}",
+                    case
+                );
             }
         }
 
