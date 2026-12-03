@@ -62,9 +62,29 @@ impl Home {
     /// The kit file path opens where it is not closed on this network and
     /// the plan has a Cube slot left, as Import and the phrase restore. The
     /// installer's step checks the limit again from disk once the kit opens.
+    ///
+    /// The path cannot know which kit will be picked: a kit for a Cube
+    /// Connect already lists adds no Cube. So only Cubes on this device can
+    /// close it; a plan full only once Connect-only Cubes are counted leaves
+    /// it open, and the step decides on the kit it opens. An unknown count
+    /// leaves it open too: the step counts from disk.
     pub(super) fn can_start_kit_file_restore(&self) -> bool {
         self.kit_file_restore_reason().is_none()
-            && !super::launcher_catalog::project(self).at_limit()
+            && !self
+                .cube_usage(self.network)
+                .0
+                .is_some_and(|local| local >= self.cube_limit())
+    }
+
+    /// The ids of the Cubes Connect lists on `chain` that are not on this
+    /// device, as the Launcher holds them.
+    fn connect_only_ids(&self, chain: ChainId) -> Vec<String> {
+        let network = crate::app::settings::network_to_api_str(chain);
+        self.remote_cubes
+            .iter()
+            .filter(|cube| cube.network == network)
+            .map(|cube| cube.uuid.clone())
+            .collect()
     }
 
     pub(super) fn kit_file_restore_reason(&self) -> Option<&'static str> {
@@ -179,7 +199,7 @@ impl Home {
         // decide.
         let limit = KitFileCubeLimit {
             limit: self.cube_limit(),
-            remote: self.cube_usage(chain).1,
+            remote_ids: self.connect_only_ids(chain),
             tier: self.account_tier,
             signed_in: self.connect_account.authenticated_client().is_some(),
             user_id: self.connect_account.user.as_ref().map(|user| user.id),
@@ -812,7 +832,7 @@ mod tests {
             .collect();
         assert_eq!(limits.len(), 1, "one restore started");
         assert_eq!(limits[0].limit, 5);
-        assert_eq!(limits[0].remote, 0);
+        assert!(limits[0].remote_ids.is_empty());
         assert!(!limits[0].signed_in);
     }
 

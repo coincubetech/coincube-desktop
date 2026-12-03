@@ -7689,6 +7689,49 @@ pub(crate) mod tests {
             "a stale Show opens nothing"
         );
 
+        // Full only once Connect-only Cubes are counted: the path stays
+        // open, since a kit for one of those Cubes adds none; the step
+        // decides on the kit it opens. Import and the phrase restore,
+        // which always add a Cube, stay closed.
+        let mut home = home_with(&[]);
+        home.state = State::NoCube { create_cube: false };
+        home.server_cube_limit = Some(1);
+        home.remote_cubes = vec![crate::home::RemoteCube {
+            id: 1,
+            uuid: "connect-only".to_string(),
+            name: "On Connect".to_string(),
+            network: crate::app::settings::network_to_api_string(home.network),
+            has_recovery_kit: true,
+            has_encrypted_seed: true,
+            status_probe_failed: false,
+            phone_recoverable: false,
+            phone_full_cube: false,
+            encryption_pubkey: None,
+            has_vault: None,
+            mark_variation: 0,
+            mark_style: 0,
+        }];
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        assert!(project(&home).at_limit());
+        assert!(home.can_start_kit_file_restore());
+        assert!(!home.can_start_bitcoin_import());
+        assert!(!home.can_start_phrase_restore());
+        assert!(matches!(
+            press_in_journey(&home, start).as_slice(),
+            [ViewMessage::RestoreKitFile(
+                super::super::KitFileMessage::Show
+            )]
+        ));
+
+        // Pro at its limit with every Cube on this device: closed.
+        let mut home = home_with(&[("a", "A"), ("b", "B"), ("c", "C")]);
+        home.server_cube_limit = None;
+        home.account_tier = crate::app::settings::global::AccountTier::Pro;
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        assert!(!home.can_start_kit_file_restore());
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+
         // Signed out with no plan seen, the Free plan's limit applies.
         let mut home = home_with(&[("a", "Alpha")]);
         home.server_cube_limit = None;

@@ -118,9 +118,11 @@ pub struct OpenedKit {
     /// The Cube already on this device with the kit's id or its master
     /// seed, when there is one.
     existing: Option<ExistingCube>,
-    /// The owner each Cube recorded on this network has, as read with
+    /// Each Cube recorded on this network, by id and owner, as read with
     /// `existing`: what the plan's Cube limit is checked against.
-    owners_here: Vec<Option<settings::ConnectOwner>>,
+    cubes_here: CubesHere,
+    /// The kit's own Cube id.
+    kit_cube_id: String,
 }
 
 /// The plan's Cube limit as the Launcher knew it when it started the
@@ -130,8 +132,11 @@ pub struct OpenedKit {
 pub struct KitFileCubeLimit {
     /// Cubes the plan allows on this network.
     pub limit: usize,
-    /// Cubes registered in Connect for this network but not on this device.
-    pub remote: usize,
+    /// The ids of the Cubes registered in Connect for this network that
+    /// were not on this device when the restore started. The step leaves
+    /// out the kit's own Cube and any that has since reached this device,
+    /// so a Cube is never counted twice.
+    pub remote_ids: Vec<String>,
     /// The plan, for the refusal's words.
     pub tier: crate::app::settings::global::AccountTier,
     /// Whether a Connect account is signed in, and which: Cubes another
@@ -142,20 +147,38 @@ pub struct KitFileCubeLimit {
 }
 
 impl KitFileCubeLimit {
-    /// The refusal when restoring a new Cube would pass the limit, given
-    /// the owners of the Cubes on this network; `None` while there is room.
-    fn refusal(&self, chain: ChainId, owners: &[Option<settings::ConnectOwner>]) -> Option<String> {
-        let local = owners
+    /// The refusal when restoring the kit's Cube (`kit_cube_id`) would
+    /// pass the limit, given the Cubes on this network (id, owner); `None`
+    /// while there is room.
+    ///
+    /// Restoring a Cube Connect already lists turns a Connect-only Cube
+    /// into one on this device and adds nothing, so the kit's own Cube is
+    /// never counted; nor is a Connect Cube that has since reached this
+    /// device (another window restored it), which the device's own count
+    /// already holds.
+    fn refusal(
+        &self,
+        chain: ChainId,
+        kit_cube_id: &str,
+        cubes: &[(String, Option<settings::ConnectOwner>)],
+    ) -> Option<String> {
+        let local = cubes
             .iter()
-            .filter(|owner| {
+            .filter(|(_, owner)| {
                 !settings::cube_hidden_from_account(owner.as_ref(), self.signed_in, self.user_id)
             })
             .count();
-        (local + self.remote >= self.limit).then(|| {
+        let remote = self
+            .remote_ids
+            .iter()
+            .filter(|id| id.as_str() != kit_cube_id)
+            .filter(|id| !cubes.iter().any(|(here, _)| here == *id))
+            .count();
+        (local + remote >= self.limit).then(|| {
             crate::home::cube_limit_refusal(
                 crate::home::launcher_network_name(chain),
                 Some(local),
-                self.remote,
+                remote,
                 self.limit,
                 self.tier,
             )
@@ -180,6 +203,9 @@ impl std::fmt::Debug for OpenedKit {
             .finish()
     }
 }
+
+/// The Cubes recorded on a network, by id and Connect owner.
+type CubesHere = Vec<(String, Option<settings::ConnectOwner>)>;
 
 /// Why a kit file is not restored. None restores anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,9 +390,10 @@ impl RecoveryKitFileRestoreStep {
             Ok(OpenedKit {
                 seed,
                 wallet,
-                owners_here,
+                cubes_here,
+                kit_cube_id,
                 ..
-            }) => match self.limit.refusal(self.chain, &owners_here) {
+            }) => match self.limit.refusal(self.chain, &kit_cube_id, &cubes_here) {
                 Some(why) => Phase::Refused(Refusal::AtLimit(why)),
                 None => Phase::Ready { seed, wallet },
             },
@@ -419,13 +446,15 @@ pub(crate) fn open_kit(
     )
     .ok()
     .map(|master| crate::signer::Signer::new(master).fingerprint());
-    let (existing, owners_here) =
+    let (existing, cubes_here) =
         existing_cube(network_dir, &unpacked.seed.cube.uuid, seed_fingerprint)?;
+    let kit_cube_id = unpacked.seed.cube.uuid.clone();
     Ok(OpenedKit {
         seed: unpacked.seed,
         wallet: unpacked.wallet,
         existing,
-        owners_here,
+        cubes_here,
+        kit_cube_id,
     })
 }
 
@@ -444,7 +473,7 @@ fn existing_cube(
     network_dir: &NetworkDirectory,
     cube_id: &str,
     seed_fingerprint: Option<coincube_core::miniscript::bitcoin::bip32::Fingerprint>,
-) -> Result<(Option<ExistingCube>, Vec<Option<settings::ConnectOwner>>), OpenError> {
+) -> Result<(Option<ExistingCube>, CubesHere), OpenError> {
     // No settings file is a network with no Cubes. Asking the loader would
     // spend its retry budget on a file that is not there.
     if !network_dir
@@ -468,11 +497,11 @@ fn existing_cube(
             id: cube.id.clone(),
             name: cube.name.clone(),
         });
-    let owners = cubes
+    let here = cubes
         .iter()
-        .map(|cube| cube.connect_owner.clone())
+        .map(|cube| (cube.id.clone(), cube.connect_owner.clone()))
         .collect();
-    Ok((existing, owners))
+    Ok((existing, here))
 }
 
 /// The wallet part a file restore brings back. An imported Bitcoin wallet's
@@ -767,7 +796,7 @@ pub(crate) mod tests {
     pub(crate) fn roomy_limit() -> KitFileCubeLimit {
         KitFileCubeLimit {
             limit: 10,
-            remote: 0,
+            remote_ids: Vec::new(),
             tier: crate::app::settings::global::AccountTier::Estate,
             signed_in: false,
             user_id: None,
@@ -983,7 +1012,7 @@ pub(crate) mod tests {
         use crate::app::settings::global::AccountTier;
         let full = KitFileCubeLimit {
             limit: 1,
-            remote: 0,
+            remote_ids: Vec::new(),
             tier: AccountTier::Free,
             signed_in: true,
             user_id: Some(7),
@@ -1071,10 +1100,44 @@ pub(crate) mod tests {
         open_with(&mut step, password().as_str());
         assert!(matches!(step.phase, Phase::Ready { .. }));
 
-        // Connect-only Cubes count toward it.
+        // The kit's own Cube, listed on Connect but not on this device, is
+        // not counted against it: restoring it adds no Cube (a new device,
+        // Free, its one Cube on Connect).
+        let dir = TempDir::new("at-limit-own-connect-cube");
+        let mut own = full.clone();
+        own.remote_ids = vec![CUBE_UUID.to_string()];
+        let mut step = RecoveryKitFileRestoreStep::new(
+            kit_source(here(), true),
+            CHAIN,
+            dir.network_dir(),
+            own,
+        );
+        open_with(&mut step, password().as_str());
+        assert!(
+            matches!(step.phase, Phase::Ready { .. }),
+            "its own Cube adds nothing"
+        );
+
+        // A Connect Cube another window restored since (on disk now, still
+        // in the list the Launcher passed) is counted once, not twice.
+        let dir = TempDir::new("at-limit-restored-elsewhere");
+        let _ = with_cubes(&dir, vec![mine("restored-elsewhere")]).await;
+        let mut two = full.clone();
+        two.limit = 2;
+        two.remote_ids = vec!["restored-elsewhere".to_string()];
+        let mut step = RecoveryKitFileRestoreStep::new(
+            kit_source(here(), true),
+            CHAIN,
+            dir.network_dir(),
+            two,
+        );
+        open_with(&mut step, password().as_str());
+        assert!(matches!(step.phase, Phase::Ready { .. }), "counted once");
+
+        // Another Connect-only Cube counts toward it.
         let dir = TempDir::new("at-limit-remote");
         let mut remote_full = full.clone();
-        remote_full.remote = 1;
+        remote_full.remote_ids = vec!["connect-only-cube".to_string()];
         let mut step = RecoveryKitFileRestoreStep::new(
             kit_source(here(), true),
             CHAIN,
