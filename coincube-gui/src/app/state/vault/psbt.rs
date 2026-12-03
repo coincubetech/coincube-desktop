@@ -2292,9 +2292,10 @@ pub const SIGNED_ONLY_SOME_INPUTS: &str = "This signer signed only some of this 
 
 /// One save of the merged PSBT that a signing picker started.
 struct LocalSave {
-    /// The signers whose merged signature the daemon was not known to hold
-    /// when this save started. The PSBT it stores carries all of them.
-    signers: HashSet<Fingerprint>,
+    /// The last merge the saved PSBT holds ([`SignatureSaves::merges`] when
+    /// this save started). It carries every signature merged up to then and
+    /// none merged after.
+    through: u64,
     /// Whether the daemon stored it, set by the save itself as it finishes.
     /// `Message::Updated` names no save, and a Mobile signer's save answers
     /// with one too, so the picker reads each outcome here instead of
@@ -2307,25 +2308,37 @@ struct LocalSave {
 /// not read Signed in the picker.
 #[derive(Default)]
 pub struct SignatureSaves {
-    /// Signers whose signature is merged into the PSBT while no save that
-    /// carried it is known to have succeeded.
-    unsaved: HashSet<Fingerprint>,
+    /// How many local signatures have been merged so far. Each merge takes
+    /// the next number, which orders it against the saves.
+    merges: u64,
+    /// Signers whose latest merged signature no successful save has
+    /// carried, with that merge's number. A signer can merge more than
+    /// once: one that signed only some inputs may sign the rest later.
+    unsaved: HashMap<Fingerprint, u64>,
     /// Saves whose outcome has not been read yet ([`Self::read_outcomes`]).
     out: Vec<LocalSave>,
 }
 
 impl SignatureSaves {
+    /// `fingerprint`'s signature was merged into the PSBT just now.
+    fn merged(&mut self, fingerprint: Fingerprint) {
+        self.merges += 1;
+        self.unsaved.insert(fingerprint, self.merges);
+    }
+
     /// Apply the outcome of every save that has finished: a stored PSBT
-    /// carried the signatures it was started with, so they are saved. A
-    /// failed save changes nothing; its signatures stay unsaved, and with
-    /// no other save carrying them their rows offer to save again.
+    /// held the signatures merged before that save started, so they are
+    /// saved. One merged after it started is not, even from a signer whose
+    /// earlier signature that PSBT held. A failed save changes nothing; its
+    /// signatures stay unsaved, and with no other save carrying them their
+    /// rows offer to save again.
     fn read_outcomes(&mut self) {
         let unsaved = &mut self.unsaved;
         self.out.retain(|save| match save.stored.get() {
             None => true,
             Some(stored) => {
                 if *stored {
-                    unsaved.retain(|fp| !save.signers.contains(fp));
+                    unsaved.retain(|_, merge| *merge > save.through);
                 }
                 false
             }
@@ -2333,25 +2346,25 @@ impl SignatureSaves {
     }
 
     /// Whether a save whose outcome has not been read carries
-    /// `fingerprint`'s merged signature.
+    /// `fingerprint`'s latest merged signature.
     fn carried(&self, fingerprint: &Fingerprint) -> bool {
-        self.out
-            .iter()
-            .any(|save| save.signers.contains(fingerprint))
+        self.unsaved
+            .get(fingerprint)
+            .is_some_and(|merge| self.out.iter().any(|save| save.through >= *merge))
     }
 
     /// A merged signature is unsaved and no save that carries it is out:
     /// its row offers to save again.
     fn any_to_save_again(&self) -> bool {
-        self.unsaved.iter().any(|fp| !self.carried(fp))
+        self.unsaved.keys().any(|fp| !self.carried(fp))
     }
 
-    /// Note a save that is starting. It carries every unsaved signature,
-    /// and records in the returned cell whether the daemon stored it.
+    /// Note a save that is starting. It carries every signature merged so
+    /// far, and records in the returned cell whether the daemon stored it.
     fn start(&mut self) -> Arc<std::sync::OnceLock<bool>> {
         let stored = Arc::new(std::sync::OnceLock::new());
         self.out.push(LocalSave {
-            signers: self.unsaved.clone(),
+            through: self.merges,
             stored: stored.clone(),
         });
         stored
@@ -2872,7 +2885,7 @@ impl SignModal {
         // conflict with the one already merged.
         {
             let saves = self.saves();
-            if saves.unsaved.contains(&fp) {
+            if saves.unsaved.contains_key(&fp) {
                 let state = if saves.carried(&fp) {
                     St::InProgress("Saving…".to_string())
                 } else {
@@ -3591,7 +3604,7 @@ impl SignModal {
             self.partial_notice_psbt = Some(tx.psbt.clone());
         }
         // Merged, and not stored until a save that carries it succeeds.
-        self.saves().unsaved.insert(fingerprint);
+        self.saves().merged(fingerprint);
         self.save_merged_psbt(daemon, tx)
     }
 
@@ -3663,7 +3676,7 @@ impl SignModal {
         self.error = None;
         // The failed save's report replaced the partial-signature notice.
         // It still describes this PSBT, so it comes back with the retry.
-        let unsaved = self.saves().unsaved.clone();
+        let unsaved: Vec<Fingerprint> = self.saves().unsaved.keys().copied().collect();
         let partial = unsaved.iter().any(|fp| {
             replay::signed_only_some_inputs(
                 self.wallet.chain,
@@ -6642,6 +6655,78 @@ mod tests {
                 assert!(state.modal.is_none(), "{:?}: the picker stayed open", case);
                 assert_eq!(state.tx.sigs.primary_path().sigs_count, 2, "{:?}", case);
             }
+        }
+    }
+
+    /// A signer that signed only some inputs signs the rest while an older
+    /// save, started before it did, is still out. That save's PSBT holds
+    /// the signer's first signature only, so its success must not make the
+    /// second one saved: the row waits on the save that carries it, offers
+    /// to save again when that fails, and the picker stays open meanwhile.
+    #[tokio::test]
+    async fn an_older_save_does_not_save_a_signature_merged_after_it_started() {
+        use crate::app::state::vault::test_support::unified::two_input_fixture;
+        use view::vault::psbt::SigningKeyState;
+        let f = two_input_fixture();
+        for (chain, sign, fingerprints, _, _) in save_cases(&f) {
+            let full = sign(&f.psbt, &f.signers[0]);
+            let (mut first_input, mut second_input) = (f.psbt.clone(), f.psbt.clone());
+            first_input.inputs[0] = full.inputs[0].clone();
+            second_input.inputs[1] = full.inputs[1].clone();
+            let other = sign(&f.psbt, &f.signers[1]);
+            let merge = |into: &Psbt, from: &Psbt| {
+                let mut merged = into.clone();
+                merge_signatures_for_chain(chain.is_blake2b(), &mut merged, from).unwrap();
+                merged
+            };
+            let partial = merge(&f.psbt, &first_input);
+            let with_other = merge(&partial, &other);
+            let complete = merge(&with_other, &second_input);
+            // In the order the daemon answers them.
+            let (mut state, daemon) = open_picker_saving_to(
+                &f,
+                chain,
+                true,
+                vec![
+                    (save_of(&with_other), true),
+                    (save_of(&partial), true),
+                    (save_of(&complete), false),
+                    (save_of(&complete), true),
+                ],
+            );
+            let cache = Cache::default();
+            let signed = |signer: usize, psbt: &Psbt| {
+                Message::Signed(fingerprints[signer], Ok(psbt.clone()))
+            };
+            let row = |state: &PsbtState| picker_row(state, fingerprints[0]);
+
+            let oldest = state.update(daemon.clone(), &cache, signed(0, &first_input));
+            settle(&mut state, &daemon, signed(1, &other)).await;
+            // The partial signature is stored, and its signer signs the rest.
+            let newest = state.update(daemon.clone(), &cache, signed(0, &second_input));
+            assert!(state.tx.psbt == complete, "{:?}", chain);
+
+            // The oldest save is stored. It does not hold the new signature.
+            for reply in drive(oldest).await {
+                let _ = state.update(daemon.clone(), &cache, reply);
+            }
+            assert!(
+                matches!(row(&state), SigningKeyState::InProgress(_)),
+                "{:?}",
+                chain
+            );
+            for reply in drive(newest).await {
+                let _ = state.update(daemon.clone(), &cache, reply);
+            }
+            assert!(
+                matches!(row(&state), SigningKeyState::NotSaved),
+                "{:?}",
+                chain
+            );
+
+            settle(&mut state, &daemon, save_again()).await;
+            assert!(state.modal.is_none(), "{:?}: the picker stayed open", chain);
+            assert_eq!(state.tx.sigs.primary_path().sigs_count, 2, "{:?}", chain);
         }
     }
 
