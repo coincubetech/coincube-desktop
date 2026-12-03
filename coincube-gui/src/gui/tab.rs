@@ -1485,12 +1485,16 @@ async fn migrate_seed_files_on_unlock_now(
             // there was an enrolment to lose. This branch is where one
             // demonstrably was.
             if st.enrolled || st.arming {
-                let _change = crate::services::duress::changing_enrollment(&root);
                 st.disarm();
                 // Saved with the disarm, so the warning survives a Cancel
                 // that drops the unlock before it can show one.
                 st.migration_disarm_notice = true;
-                let _ = st.save(&root);
+                match st.save(&root) {
+                    Ok(()) => crate::services::duress::enrollment_changed(&root),
+                    Err(e) => error!(
+                        "migration: could not record that duress is off on cube {cube_id}: {e}"
+                    ),
+                }
             }
         }
     }

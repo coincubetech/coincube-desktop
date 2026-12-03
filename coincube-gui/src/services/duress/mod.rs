@@ -429,23 +429,19 @@ pub(crate) fn active_enrollment_revision() -> Option<EnrollmentRevision> {
         .map(|dir| enrollment_revision(dir.path()))
 }
 
-/// Advances `root`'s [`EnrollmentRevision`] when dropped. Held by an
-/// operation that may change the enrollment, inside [`lock_operation`], so it
-/// lands when the operation ends: a revision taken while one was still
-/// running is stale too.
-pub(crate) struct EnrollmentChange(PathBuf);
-
-pub(crate) fn changing_enrollment(root: &Path) -> EnrollmentChange {
-    EnrollmentChange(root.to_path_buf())
-}
-
-impl Drop for EnrollmentChange {
-    fn drop(&mut self) {
-        let mut revisions = ENROLLMENT_REVISIONS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *revisions.entry(std::mem::take(&mut self.0)).or_insert(0) += 1;
-    }
+/// Advances `root`'s [`EnrollmentRevision`]. Called by an operation once it
+/// has saved a change to who is enrolled, inside [`lock_operation`] and as
+/// its last step: a revision taken while the operation was still running is
+/// then stale too.
+///
+/// Never called by an operation that failed or changed nothing. A reconcile
+/// keeps a matching enrollment whose revision moved, so a revision that moved
+/// for no change would make it skip a disable that is still due.
+pub(crate) fn enrollment_changed(root: &Path) {
+    let mut revisions = ENROLLMENT_REVISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *revisions.entry(root.to_path_buf()).or_insert(0) += 1;
 }
 
 #[cfg(test)]

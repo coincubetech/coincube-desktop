@@ -1784,7 +1784,6 @@ pub(crate) async fn persist_duress_enrollment(
     account_id: Option<String>,
 ) -> Result<(), String> {
     let _operation = crate::services::duress::lock_operation().await;
-    let _change = crate::services::duress::changing_enrollment(datadir.path());
     // A duress wipe takes every Cube on EVERY network under the datadir, so the
     // duress PIN must trip from any of them — set it (and verify against it) on
     // all per-network settings, not just the active one.
@@ -1915,6 +1914,10 @@ pub(crate) async fn persist_duress_enrollment(
         let still_armed = rollback_duress_markers(&armed_cubes);
         return Err(describe_rollback(e, still_armed, lost));
     }
+    // Only now, with the enrollment recorded: a server answer read before
+    // this is older than it. A persist that failed above recorded none, so it
+    // leaves the revision alone and a disable still due is not skipped.
+    crate::services::duress::enrollment_changed(&root);
     Ok(())
 }
 
@@ -2117,7 +2120,6 @@ pub(crate) async fn clear_duress_enrollment(datadir: CoincubeDirectory) -> Resul
 /// [`clear_duress_enrollment`] for a caller already holding the duress
 /// operation lock.
 fn clear_duress_enrollment_locked(datadir: &CoincubeDirectory) -> Result<(), String> {
-    let _change = crate::services::duress::changing_enrollment(datadir.path());
     let root = datadir.path().to_path_buf();
 
     // 0. Whole-operation preflight (`duress_cube_inventory`): every directory
@@ -2191,6 +2193,10 @@ fn clear_duress_enrollment_locked(datadir: &CoincubeDirectory) -> Result<(), Str
         st.save(&root)
             .map_err(|e| format!("Couldn't update local duress state: {e}"))?;
     }
+    // The enrollment is gone as of that save. A disarm that failed before it
+    // returns above with the revision unmoved, so a reconcile still holding
+    // the revision it read retries the Cubes this one did not reach.
+    crate::services::duress::enrollment_changed(&root);
 
     // 3. Empty the durable activation queue — no pending activation should
     //    survive an un-enroll. Best-effort: a stale entry would only retry an
@@ -16202,6 +16208,105 @@ mod duress_chain_identity_tests {
         );
         assert!(!DuressLocalState::load(&root).unwrap().enrolled);
         assert!(!duress_pin_opens());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An enrollment that fails records none, so it does not make a disable
+    /// read before it look older than this device's enrollment. Here the
+    /// account is enrolled, a second enrollment is refused (a Cube sits on a
+    /// chain this build cannot run), and the disable the server reported
+    /// before it still disarms.
+    #[test]
+    fn a_failed_enrollment_does_not_hold_back_a_disable_read_before_it() {
+        let root = temp_root("failed-enrol");
+        let main = armed_cube(&root, "main", ChainId::Bitcoin, "8765");
+        write_settings(&root, "bitcoin", vec![main.clone()]);
+        enrolled_state(&root);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let read_before = crate::services::duress::enrollment_revision(&root);
+
+        // A dormant-chain Cube appears: the enrollment is refused whole.
+        let mut fork = CubeSettings::new_with_raw_id(
+            "fork".to_string(),
+            "fork".to_string(),
+            ChainId::BitcoinBlake2b,
+        );
+        fork.created_at = 1_700_000_000;
+        write_settings(&root, "bitcoin-blake2b", vec![fork]);
+        block_on(persist_duress_enrollment(
+            datadir.clone(),
+            zeroize::Zeroizing::new("4321".to_string()),
+            zeroize::Zeroizing::new("code".to_string()),
+            Some("acct-1".to_string()),
+        ))
+        .expect_err("the enrollment is refused");
+        assert_eq!(
+            crate::services::duress::enrollment_revision(&root),
+            read_before,
+            "a failed enrollment moved the revision"
+        );
+
+        // The Cube is gone again; the disable read before all this applies.
+        std::fs::remove_dir_all(root.join("bitcoin-blake2b")).unwrap();
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir,
+                "acct-1".to_string(),
+                read_before
+            )),
+            Ok(true)
+        );
+        assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        assert!(!crate::services::unlock::marker::verify(
+            &root,
+            ChainId::Bitcoin,
+            &main.id,
+            main.duress_slot_file.as_deref(),
+            "8765",
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two reconciles hold the same read of one disable (the stream's event
+    /// and a sign-in check, say). The first fails; the second must still
+    /// disarm. A failed disarm that moved the revision would make the second
+    /// keep the enrollment, and its duress PIN would stay live.
+    #[test]
+    fn a_failed_disarm_is_retried_by_a_reconcile_holding_the_same_read() {
+        let root = temp_root("failed-disarm");
+        let main = armed_cube(&root, "main", ChainId::Bitcoin, "8765");
+        let fork = armed_cube(&root, "fork", ChainId::BitcoinBlake2b, "8765");
+        write_settings(&root, "bitcoin", vec![main.clone()]);
+        write_settings(&root, "bitcoin-blake2b", vec![fork]);
+        enrolled_state(&root);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let seen = crate::services::duress::enrollment_revision(&root);
+
+        // Refused by the preflight: a Cube on a chain this build cannot run.
+        block_on(reconcile_duress_disarm(
+            datadir.clone(),
+            "acct-1".to_string(),
+            seen,
+        ))
+        .expect_err("the first disarm fails");
+        assert!(DuressLocalState::load(&root).unwrap().enrolled);
+
+        std::fs::remove_dir_all(root.join("bitcoin-blake2b")).unwrap();
+        assert_eq!(
+            block_on(reconcile_duress_disarm(datadir, "acct-1".to_string(), seen)),
+            Ok(true),
+            "the failed disarm blocked its own retry"
+        );
+        assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        assert!(!crate::services::unlock::marker::verify(
+            &root,
+            ChainId::Bitcoin,
+            &main.id,
+            main.duress_slot_file.as_deref(),
+            "8765",
+            None,
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

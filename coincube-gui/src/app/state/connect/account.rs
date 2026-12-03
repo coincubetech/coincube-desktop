@@ -9187,6 +9187,115 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
     )
 }
 
+/// The local half of [`register_device_duress_task`]: holds a duress code for
+/// `account_id` on this device (the one already held, else a fresh one) and
+/// records the enrollment, under the duress operation lock. Returns the
+/// device fingerprint and the code's hash to register with the server, or
+/// `None` when nothing was saved, so nothing is to be registered.
+async fn hold_device_duress_code(
+    root: &std::path::Path,
+    account_id: String,
+) -> Option<(String, String)> {
+    use crate::services::duress::{cipher::DeviceKey, enroll, DuressLocalState};
+    // Held until the code is saved, so no enrollment or disarm runs
+    // between reading the held code and recording the one sent.
+    let _operation = crate::services::duress::lock_operation().await;
+    // Skip on a real read error (vs a missing file): registering off a
+    // default would overwrite valid state (enrolled / account_id /
+    // existing code) on the save below. Retry happens on the next check.
+    let st = match DuressLocalState::load(root) {
+        Ok(st) => st,
+        Err(e) => {
+            log::warn!(
+                "[CONNECT] device duress register: reading state failed; \
+                 not overwriting: {e}"
+            );
+            return None;
+        }
+    };
+    let fingerprint = match crate::services::duress::device_fingerprint(root) {
+        Ok(f) => f,
+        Err(e) => {
+            log::warn!("[CONNECT] device duress register: fingerprint error: {e}");
+            return None;
+        }
+    };
+    let key = match DeviceKey::load_or_create(root) {
+        Ok(k) => k,
+        Err(e) => {
+            log::warn!("[CONNECT] device duress register: key error: {e}");
+            return None;
+        }
+    };
+    // Reuse an existing local code (re-hash it for the server) when one
+    // is already held, so a re-fire after a failed registration — or a
+    // stale `this_device_registered` from the server — re-registers the
+    // SAME code instead of churning it. Otherwise mint a fresh one.
+    let (enc, code_hash) = match st.duress_code.as_ref().and_then(|e| key.decrypt(e).ok()) {
+        Some(existing) => match enroll::hash_duress_secret(&existing) {
+            Ok(h) => (st.duress_code.clone().unwrap(), h),
+            Err(e) => {
+                log::warn!("[CONNECT] device duress register: hash error: {e}");
+                return None;
+            }
+        },
+        None => {
+            let code = enroll::generate_duress_code();
+            let enc = match key.encrypt(&code) {
+                Ok(enc) => enc,
+                Err(e) => {
+                    log::warn!("[CONNECT] device duress register: encrypt error: {e}");
+                    return None;
+                }
+            };
+            let hash = match enroll::hash_duress_secret(&code) {
+                Ok(h) => h,
+                Err(e) => {
+                    log::warn!("[CONNECT] device duress register: hash error: {e}");
+                    return None;
+                }
+            };
+            (enc, hash)
+        }
+    };
+    // Persist the code locally BEFORE registering with the server, so
+    // the server never marks this device registered while this install
+    // lacks the matching code — which would block both activation's
+    // trigger-with-code and the auto re-registration retry (gated on the
+    // server's `!this_device_registered`). If the local save fails the
+    // server is left untouched; if the server register fails, local
+    // keeps the code and the next sign-in re-registers it.
+    let _file = crate::services::duress::lock_state_file();
+    // Re-read: a UI-thread writer may have changed the lock fields
+    // while the code was hashed.
+    let mut st = match DuressLocalState::load(root) {
+        Ok(current) => current,
+        Err(e) => {
+            log::warn!(
+                "[CONNECT] device duress register: reading state failed; \
+                 not overwriting: {e}"
+            );
+            return None;
+        }
+    };
+    // Registering again the code of an enrollment this device already
+    // holds for this account changes nothing about who is enrolled.
+    // It must not move the revision: a disable of that enrollment,
+    // waiting for this operation, would then be skipped as older.
+    let newly_enrolled = !st.enrolled || st.account_id.as_deref() != Some(account_id.as_str());
+    st.enrolled = true;
+    st.account_id = Some(account_id);
+    st.duress_code = Some(enc);
+    if let Err(e) = st.save(root) {
+        log::warn!("[CONNECT] device duress register: local save failed: {e}");
+        return None;
+    }
+    if newly_enrolled {
+        crate::services::duress::enrollment_changed(root);
+    }
+    Some((fingerprint, code_hash))
+}
+
 /// Phase 0 device-code registration: for a signed-in desktop on an
 /// already-enrolled account that the server doesn't yet recognise, mint a fresh
 /// ~128-bit duress code, send only its argon2id hash via
@@ -9197,104 +9306,15 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
 fn register_device_duress_task(client: CoincubeClient, account_id: String) -> iced::Task<Message> {
     iced::Task::perform(
         async move {
-            use crate::services::duress::{cipher::DeviceKey, enroll, DuressLocalState};
             let Ok(datadir) = crate::dir::CoincubeDirectory::active() else {
                 log::warn!("[CONNECT] device duress register skipped: no data directory");
                 return;
             };
-            let root = datadir.path();
-            // Held until the code is saved, so no enrollment or disarm runs
-            // between reading the held code and recording the one sent.
-            let operation = crate::services::duress::lock_operation().await;
-            // Skip on a real read error (vs a missing file): registering off a
-            // default would overwrite valid state (enrolled / account_id /
-            // existing code) on the save below. Retry happens on the next check.
-            let st = match DuressLocalState::load(root) {
-                Ok(st) => st,
-                Err(e) => {
-                    log::warn!(
-                        "[CONNECT] device duress register: reading state failed; \
-                         not overwriting: {e}"
-                    );
-                    return;
-                }
-            };
-            let fingerprint = match crate::services::duress::device_fingerprint(root) {
-                Ok(f) => f,
-                Err(e) => {
-                    log::warn!("[CONNECT] device duress register: fingerprint error: {e}");
-                    return;
-                }
-            };
-            let key = match DeviceKey::load_or_create(root) {
-                Ok(k) => k,
-                Err(e) => {
-                    log::warn!("[CONNECT] device duress register: key error: {e}");
-                    return;
-                }
-            };
-            // Reuse an existing local code (re-hash it for the server) when one
-            // is already held, so a re-fire after a failed registration — or a
-            // stale `this_device_registered` from the server — re-registers the
-            // SAME code instead of churning it. Otherwise mint a fresh one.
-            let (enc, code_hash) = match st.duress_code.as_ref().and_then(|e| key.decrypt(e).ok()) {
-                Some(existing) => match enroll::hash_duress_secret(&existing) {
-                    Ok(h) => (st.duress_code.clone().unwrap(), h),
-                    Err(e) => {
-                        log::warn!("[CONNECT] device duress register: hash error: {e}");
-                        return;
-                    }
-                },
-                None => {
-                    let code = enroll::generate_duress_code();
-                    let enc = match key.encrypt(&code) {
-                        Ok(enc) => enc,
-                        Err(e) => {
-                            log::warn!("[CONNECT] device duress register: encrypt error: {e}");
-                            return;
-                        }
-                    };
-                    let hash = match enroll::hash_duress_secret(&code) {
-                        Ok(h) => h,
-                        Err(e) => {
-                            log::warn!("[CONNECT] device duress register: hash error: {e}");
-                            return;
-                        }
-                    };
-                    (enc, hash)
-                }
-            };
-            // Persist the code locally BEFORE registering with the server, so
-            // the server never marks this device registered while this install
-            // lacks the matching code — which would block both activation's
-            // trigger-with-code and the auto re-registration retry (gated on the
-            // server's `!this_device_registered`). If the local save fails the
-            // server is left untouched; if the server register fails, local
-            // keeps the code and the next sign-in re-registers it.
-            let file = crate::services::duress::lock_state_file();
-            // Re-read: a UI-thread writer may have changed the lock fields
-            // while the code was hashed.
-            let mut st = match DuressLocalState::load(root) {
-                Ok(current) => current,
-                Err(e) => {
-                    log::warn!(
-                        "[CONNECT] device duress register: reading state failed; \
-                         not overwriting: {e}"
-                    );
-                    return;
-                }
-            };
-            let change = crate::services::duress::changing_enrollment(root);
-            st.enrolled = true;
-            st.account_id = Some(account_id);
-            st.duress_code = Some(enc);
-            if let Err(e) = st.save(root) {
-                log::warn!("[CONNECT] device duress register: local save failed: {e}");
+            let Some((fingerprint, code_hash)) =
+                hold_device_duress_code(datadir.path(), account_id).await
+            else {
                 return;
-            }
-            drop(change);
-            drop(file);
-            drop(operation);
+            };
             if let Err(e) = client
                 .register_device_duress_code(&fingerprint, &code_hash)
                 .await
@@ -9387,6 +9407,86 @@ fn validate_enroll_step(e: &DuressEnrollState) -> Result<(), String> {
                 Err("Confirm you have memorized all credentials.".to_string())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod device_duress_code_tests {
+    use super::hold_device_duress_code;
+    use crate::services::duress::clear_check::tests::TempRoot;
+    use crate::services::duress::{enrollment_revision, DuressLocalState};
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    /// A device that already holds this account's enrollment registers its
+    /// code again (the server lost the registration, say). Nothing about who
+    /// is enrolled changed, so a disable the server reported before the
+    /// registration finished still disarms the device. A first registration,
+    /// which does record an enrollment, moves the revision.
+    #[test]
+    fn registering_again_for_the_enrolled_account_does_not_hold_back_its_disable() {
+        let root = TempRoot::new("device-code-again");
+        let unregistered = enrollment_revision(&root.0);
+        let (fingerprint, _) =
+            block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("a code is held");
+        assert_ne!(
+            enrollment_revision(&root.0),
+            unregistered,
+            "a first registration records an enrollment"
+        );
+        let held = DuressLocalState::load(&root.0).unwrap();
+        assert!(held.enrolled);
+        assert_eq!(held.account_id.as_deref(), Some("7"));
+        assert!(held.duress_code.is_some());
+
+        // The disable is read here; the registration below finishes after.
+        let seen = enrollment_revision(&root.0);
+        let (again, _) =
+            block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("still held");
+        assert_eq!(again, fingerprint);
+        assert_eq!(
+            DuressLocalState::load(&root.0).unwrap().duress_code,
+            held.duress_code,
+            "the same code is registered again"
+        );
+        assert_eq!(
+            enrollment_revision(&root.0),
+            seen,
+            "registering the same enrollment again moved the revision"
+        );
+        assert_eq!(
+            block_on(crate::app::reconcile_duress_disarm(
+                root.dir(),
+                "7".to_string(),
+                seen
+            )),
+            Ok(true),
+            "the disable was skipped as older than the enrollment"
+        );
+        assert!(!DuressLocalState::load(&root.0).unwrap().enrolled);
+    }
+
+    /// Registering for another account changes who is enrolled.
+    #[test]
+    fn registering_for_another_account_moves_the_revision() {
+        let root = TempRoot::new("device-code-other-account");
+        block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("a code is held");
+        let seen = enrollment_revision(&root.0);
+        block_on(hold_device_duress_code(&root.0, "8".to_string())).expect("a code is held");
+        assert_ne!(enrollment_revision(&root.0), seen);
+        assert_eq!(
+            DuressLocalState::load(&root.0)
+                .unwrap()
+                .account_id
+                .as_deref(),
+            Some("8")
+        );
     }
 }
 
