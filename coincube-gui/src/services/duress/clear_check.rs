@@ -5,7 +5,8 @@
 //! already saved on this computer. Which sessions it may trust depends on
 //! whether the lock records the account it belongs to
 //! ([`DuressLocalState::lock_account`], a Connect user id: the account whose
-//! stream delivered a remote lock, else the enrolling account):
+//! stream delivered a remote lock, else the account a local activation was
+//! sent to, else the enrolling account):
 //!
 //! * **An account is recorded.** Saved sessions are tried in this order: the
 //!   one in the OS keyring, then every account entry (not only the active one)
@@ -1036,7 +1037,7 @@ pub(crate) mod tests {
         state.record_remote_lock_account(Some("8".into()), None);
         assert_eq!(state.lock_origin(), None);
         state.record_remote_lock_account(Some("9".into()), Some(origin("https://b")));
-        state.record_local_lock();
+        state.record_local_lock(None);
         assert_eq!(state.lock_origin(), None);
         state.record_remote_lock_account(Some("9".into()), Some(origin("https://b")));
         state.clear_lock();

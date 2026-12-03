@@ -138,11 +138,16 @@ pub struct DuressLocalState {
     #[serde(default)]
     pub account_id: Option<String>,
     /// The Connect account whose stream delivered a remote duress activation
-    /// that locked this device. Set only by the remote path and cleared with
-    /// the lock ([`Self::clear_lock`]). Kept apart from [`Self::account_id`],
-    /// which is the on-device enrolment's identity: a remote lock raised by
-    /// another account must not redirect that enrolment's activation POST or
-    /// its remote-disable reconcile.
+    /// that locked this device. Cleared with the lock ([`Self::clear_lock`]).
+    /// Kept apart from [`Self::account_id`], which is the on-device
+    /// enrolment's identity: a remote lock raised by another account must
+    /// not redirect that enrolment's activation POST or its remote-disable
+    /// reconcile.
+    ///
+    /// A local lock records here the account its activation was sent to, if
+    /// it was sent to one ([`Self::record_local_lock`]). That is the
+    /// enrolling account at the time, kept so the lock stays judged by it
+    /// when the enrolment on file changes afterwards.
     #[serde(default)]
     pub locked_by_account_id: Option<String>,
     /// The current lock was raised remotely, over a Connect stream. Such a
@@ -273,6 +278,11 @@ impl DuressLocalState {
         activating_account: Option<String>,
         origin: Option<LockOrigin>,
     ) {
+        if !self.remote_lock {
+            // An account recorded for a local lock is the one its
+            // activation was sent to. It did not raise this remote lock.
+            self.locked_by_account_id = None;
+        }
         self.remote_lock = true;
         if activating_account.is_some() {
             self.locked_by_account_id = activating_account;
@@ -292,22 +302,36 @@ impl DuressLocalState {
         }
     }
 
-    /// Marks the lock as raised on this computer (a duress PIN or code):
-    /// judged by the enrolling account, whatever an earlier remote lock left.
-    pub fn record_local_lock(&mut self) {
+    /// Marks the lock as raised on this computer (a duress PIN or code),
+    /// whatever an earlier remote lock left. `sent_to` is the account the
+    /// activation was sent to, and the lock is judged by it.
+    ///
+    /// That is the enrolling account when the duress PIN was entered. It is
+    /// recorded on the lock because the enrollment on file can change while
+    /// the device is locked or as the lock is saved: an enrollment or a
+    /// disarm in another tab does not wait for an activation. The
+    /// server-side lock stays on the account the activation went to, and
+    /// another account would answer "not active" and lift this one. With
+    /// nothing sent (`None`: no Connect enrollment, or no code to send), the
+    /// lock is left to the enrollment on file.
+    pub fn record_local_lock(&mut self, sent_to: Option<&str>) {
         self.remote_lock = false;
-        self.locked_by_account_id = None;
         self.locked_by_origin = None;
+        self.locked_by_account_id = sent_to.map(str::to_owned);
     }
 
     /// The account whose sessions alone may confirm that this lock was
     /// cleared: for a remote lock, the account that raised it; for a local
-    /// one, the enrolling account. `None` when that account is unknown.
+    /// one, the account its activation was sent to, or the enrolling
+    /// account when none was recorded for the lock. `None` when that
+    /// account is unknown.
     pub fn lock_account(&self) -> Option<&str> {
         if self.remote_lock {
             self.locked_by_account_id.as_deref()
         } else {
-            self.account_id.as_deref()
+            self.locked_by_account_id
+                .as_deref()
+                .or(self.account_id.as_deref())
         }
     }
 
@@ -607,11 +631,16 @@ mod tests {
 
     #[test]
     fn disarm_resets_to_unenrolled_baseline() {
-        // Locked by this device's own duress PIN: the lock goes with the
-        // enrollment that raised it.
+        // Locked by this device's own duress PIN: a disarm lifts a local
+        // lock with the enrollment, whichever account it was sent to.
         let mut st = sample_state();
         st.active = true;
-        st.record_local_lock();
+        st.record_local_lock(None);
+        st.disarm();
+        assert_eq!(st, DuressLocalState::default());
+        let mut st = sample_state();
+        st.active = true;
+        st.record_local_lock(Some("acct_123"));
         st.disarm();
         assert_eq!(st, DuressLocalState::default());
         assert!(!st.enrolled);
@@ -626,6 +655,53 @@ mod tests {
         assert!(st.remote_lock && !st.active);
         st.disarm();
         assert_eq!(st, DuressLocalState::default());
+    }
+
+    /// A local lock is judged by the account its activation was sent to,
+    /// whatever the enrollment on file says before or after the lock is
+    /// saved. A remote lock raised afterwards does not inherit that account.
+    #[test]
+    fn a_local_lock_is_judged_by_the_account_it_was_sent_to() {
+        let mut st = DuressLocalState {
+            enrolled: true,
+            account_id: Some("acct_1".to_string()),
+            ..Default::default()
+        };
+        st.active = true;
+        st.record_local_lock(Some("acct_1"));
+        assert_eq!(st.lock_account(), Some("acct_1"));
+
+        // Another account enrolls after the lock was saved.
+        st.account_id = Some("acct_2".to_string());
+        assert_eq!(st.lock_account(), Some("acct_1"));
+
+        // Another account enrolled while the activation ran.
+        st.record_local_lock(Some("acct_1"));
+        assert_eq!(st.lock_account(), Some("acct_1"));
+        assert_eq!(st.account_id.as_deref(), Some("acct_2"));
+
+        // A disarm saved while it ran: no enrollment is left on file.
+        st.account_id = None;
+        st.record_local_lock(Some("acct_1"));
+        assert_eq!(st.lock_account(), Some("acct_1"));
+
+        // Nothing was sent: the enrollment on file judges it.
+        st.account_id = Some("acct_2".to_string());
+        st.record_local_lock(None);
+        assert_eq!(st.locked_by_account_id, None);
+        assert_eq!(st.lock_account(), Some("acct_2"));
+
+        // A remote lock whose account is unknown is not judged by the
+        // account a local activation went to.
+        st.record_local_lock(Some("acct_1"));
+        st.record_remote_lock_account(None, None);
+        assert_eq!(st.lock_account(), None);
+
+        // Lifting the lock forgets the account.
+        st.record_local_lock(Some("acct_1"));
+        st.clear_lock();
+        assert_eq!(st.locked_by_account_id, None);
+        assert_eq!(st.lock_account(), Some("acct_2"));
     }
 
     /// A remote lock is not this device's enrollment: disarming removes the
