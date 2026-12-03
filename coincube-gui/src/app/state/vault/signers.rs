@@ -431,6 +431,10 @@ pub fn classify_signers(
     // the inputs it did sign, which the merge refuses as conflicting.
     // Signers who signed no input therefore come first, and a partial
     // signer is asked only when there are not enough of them.
+    // `signed_some_input` counts signatures on every spending path, not
+    // only the one classified here, on purpose: a device asked again
+    // signs with all its keys, and on Bitcoin Blake2b its fresh signature
+    // conflicts with the one already stored.
     //
     // Within each group, `classify_signers` only runs from the Mobile
     // flow, so the user has already chosen to sign via Mobile: when the
