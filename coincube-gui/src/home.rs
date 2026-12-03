@@ -853,7 +853,13 @@ impl Home {
     /// A sibling tab has just accepted a Connect login or token refresh.
     /// Reuse that accepted bearer instead of starting another keyring refresh:
     /// concurrent refreshes can rotate the token while a Cube is opening.
-    pub(crate) fn adopt_connect_session(&mut self, token: &str) -> Task<Message> {
+    /// A sign-in to the account already signed in here keeps its session and
+    /// re-reads its Duress state (`ConnectAccountPanel::rotate_shared_token`).
+    pub(crate) fn adopt_connect_session(&mut self, user_id: u32, token: &str) -> Task<Message> {
+        if let Some(recheck) = self.connect_account.rotate_shared_token(user_id, token) {
+            self.connect_account.invalidate_auth();
+            return map_connect_task(recheck);
+        }
         let mut client = self.connect_account.client.clone();
         client.set_token(token);
         self.adopt_connect_client(client)
@@ -2522,17 +2528,25 @@ impl Home {
             account_id,
             ..
         } = payload;
+        // The persist waits for the duress operation lock: it asks this
+        // again before it writes.
+        let session = self.connect_account.session_watch();
         Task::perform(
-            app::persist_duress_enrollment(
+            app::persist_duress_enrollment_in_session(
                 self.datadir_path.clone(),
                 duress_pin,
                 duress_code,
                 account_id,
+                Some(session),
             ),
             |res| res,
         )
         .then(|res| match res {
-            Ok(()) => Task::batch([
+            Ok(false) => {
+                log::warn!("duress: enrollment not persisted: its session ended first");
+                Task::none()
+            }
+            Ok(true) => Task::batch([
                 // Reflect the enabled state only now that the duress PIN
                 // is actually armed on every Cube.
                 Task::done(Message::View(ViewMessage::ConnectAccount(
@@ -18271,6 +18285,7 @@ mod chain_identity_open_tests {
                     }),
                     generation,
                     0,
+                    crate::services::duress::active_enrollment_revision(),
                 ),
             ))));
             let refreshes: Vec<_> = messages

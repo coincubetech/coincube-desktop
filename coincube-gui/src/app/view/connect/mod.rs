@@ -5890,6 +5890,7 @@ mod renewal_banner_tests {
                 method,
                 submitting: false,
                 error: Some("bad pin".to_string()),
+                passkey_ceremony: None,
             });
             let _ = duress_ux(&account);
         }
@@ -5907,6 +5908,7 @@ mod renewal_banner_tests {
             ))),
             submitting: true,
             error: None,
+            passkey_ceremony: None,
         });
         let _ = duress_ux(&account);
     }

@@ -55,6 +55,49 @@ use crate::services::passkey::PasskeyError;
 #[cfg(target_os = "macos")]
 const CEREMONY_DEADLINE: Duration = Duration::from_secs(180);
 
+/// Names one parked ceremony, so a screen can cancel the one it started and
+/// no other. The slot is shared by every screen in every tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CeremonyId(u64);
+
+/// The one parked ceremony and the id it was parked under.
+#[cfg(any(target_os = "macos", test))]
+struct Slot<T> {
+    parked: u64,
+    live: Option<T>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<T> Slot<T> {
+    const fn new() -> Self {
+        Self {
+            parked: 0,
+            live: None,
+        }
+    }
+
+    /// Parks `ceremony`, dropping (and so cancelling) the one before it.
+    fn park(&mut self, ceremony: T) -> CeremonyId {
+        self.parked += 1;
+        self.live = Some(ceremony);
+        CeremonyId(self.parked)
+    }
+
+    fn current(&self) -> Option<CeremonyId> {
+        self.live.as_ref().map(|_| CeremonyId(self.parked))
+    }
+
+    fn cancel(&mut self) {
+        self.live = None;
+    }
+
+    fn cancel_if(&mut self, id: CeremonyId) {
+        if self.current() == Some(id) {
+            self.live = None;
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 thread_local! {
     /// The in-flight ceremony, parked so its request stays alive after
@@ -66,8 +109,8 @@ thread_local! {
     /// AuthenticationServices may be driven from, and any other thread simply
     /// sees `None`.
     static LIVE: std::cell::RefCell<
-        Option<crate::services::passkey::macos::NativePasskeyCeremony>,
-    > = const { std::cell::RefCell::new(None) };
+        Slot<crate::services::passkey::macos::NativePasskeyCeremony>,
+    > = const { std::cell::RefCell::new(Slot::new()) };
 }
 
 /// Cancel and drop any parked ceremony. Idempotent.
@@ -75,11 +118,35 @@ thread_local! {
 /// Dropping the sender is what lets [`begin`]'s future resolve, so a caller
 /// that abandons a re-auth should call this rather than leaving the waiter to
 /// time out.
+///
+/// This drops whichever ceremony is parked, whoever started it. A screen
+/// that may be torn down while another screen's prompt is up uses
+/// [`cancel_if`] instead.
 pub fn cancel() {
     #[cfg(target_os = "macos")]
-    LIVE.with(|c| {
-        let _ = c.borrow_mut().take();
-    });
+    LIVE.with(|c| c.borrow_mut().cancel());
+}
+
+/// The parked ceremony's id. Called right after a successful [`begin`], on
+/// the same thread, it names the ceremony that call started.
+pub fn current() -> Option<CeremonyId> {
+    #[cfg(target_os = "macos")]
+    {
+        LIVE.with(|c| c.borrow().current())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Cancel and drop the parked ceremony only if it is the one `id` names. A
+/// ceremony another screen has started since is left alone.
+pub fn cancel_if(id: CeremonyId) {
+    #[cfg(target_os = "macos")]
+    LIVE.with(|c| c.borrow_mut().cancel_if(id));
+    #[cfg(not(target_os = "macos"))]
+    let _ = id;
 }
 
 /// Start a re-authentication for `cube` and return a future that resolves to
@@ -122,7 +189,9 @@ pub fn begin(
     let receiver = ceremony
         .take_receiver()
         .expect("a freshly started ceremony still owns its result channel");
-    LIVE.with(|c| *c.borrow_mut() = Some(ceremony));
+    LIVE.with(|c| {
+        c.borrow_mut().park(ceremony);
+    });
 
     let network = cube.network;
     let expected = cube.master_signer_fingerprint;
@@ -200,4 +269,66 @@ pub fn begin(
                 .to_string(),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slot;
+
+    /// A parked ceremony that records being dropped, which is what cancels
+    /// the real one.
+    struct Parked(std::rc::Rc<std::cell::Cell<bool>>);
+
+    impl Drop for Parked {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    fn parked() -> (Parked, std::rc::Rc<std::cell::Cell<bool>>) {
+        let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
+        (Parked(dropped.clone()), dropped)
+    }
+
+    /// A screen cancelling its own ceremony after another screen has started
+    /// one must leave that newer prompt up.
+    #[test]
+    fn cancelling_an_older_ceremony_leaves_the_one_parked_since() {
+        let mut slot = Slot::new();
+        let (first, first_dropped) = parked();
+        let mine = slot.park(first);
+        assert_eq!(slot.current(), Some(mine));
+
+        let (second, second_dropped) = parked();
+        let theirs = slot.park(second);
+        assert!(first_dropped.get(), "parking did not replace the first");
+        assert_ne!(mine, theirs);
+
+        slot.cancel_if(mine);
+        assert!(
+            !second_dropped.get(),
+            "another screen's ceremony was cancelled"
+        );
+        assert_eq!(slot.current(), Some(theirs));
+
+        slot.cancel_if(theirs);
+        assert!(second_dropped.get());
+        assert_eq!(slot.current(), None);
+    }
+
+    /// An id outlives its ceremony: once the slot is empty it names nothing,
+    /// and it never names a ceremony parked later.
+    #[test]
+    fn an_id_does_not_name_a_later_ceremony() {
+        let mut slot = Slot::new();
+        let (first, _) = parked();
+        let mine = slot.park(first);
+        slot.cancel();
+        assert_eq!(slot.current(), None);
+
+        let (second, second_dropped) = parked();
+        slot.park(second);
+        slot.cancel_if(mine);
+        assert!(!second_dropped.get());
+    }
 }

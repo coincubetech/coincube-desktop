@@ -114,12 +114,37 @@ fn default_transfer_feerate() -> form::Value<String> {
     }
 }
 
+/// `task` with the signer's `Signed` and `Updated` results tagged with the
+/// signing request that started them ([`Message::TransferSignerResult`]).
+fn tag_transfer_signer_results(
+    task: Task<Message>,
+    request: (u64, u64, TransferDirection),
+) -> Task<Message> {
+    task.map(move |message| match message {
+        Message::Signed(..) | Message::Updated(_) => Message::TransferSignerResult {
+            request,
+            result: Box::new(message),
+        },
+        other => other,
+    })
+}
+
+/// A transfer request generation or signing request id never handed out
+/// before in this process. A tab delivers a finished task's result to
+/// whichever App it holds by then, and every Overview counts from the same
+/// start, so per-instance counters would let one App's late result match
+/// another's request.
+fn next_transfer_key() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn transfer_signing_completion_message(
     persisted: bool,
-    threshold_met: bool,
+    finalizes: bool,
     request: Option<(u64, u64, TransferDirection)>,
 ) -> Option<HomeMessage> {
-    if persisted && threshold_met {
+    if persisted && finalizes {
         request.map(
             |(request_id, generation, direction)| HomeMessage::TransferSigningComplete {
                 request_id,
@@ -512,6 +537,9 @@ pub struct GlobalHome {
     is_sending: bool,
     transfer_spend_tx: Option<SpendTx>,
     transfer_signed: bool,
+    /// Signatures for the open signer that arrived while a save was out,
+    /// with the request they belong to. Each goes in once that save returns.
+    transfer_held_signatures: Vec<((u64, u64, TransferDirection), Message)>,
     spend_tx_fees: Option<Amount>,
     /// Vault-sourced transfers let the user pick their own sats/vbyte feerate
     /// on the confirm screen (§Design section 9). Kept as a `form::Value` so
@@ -688,7 +716,7 @@ impl GlobalHome {
             current_view: HomeView::default(),
             entered_amount: form::Value::default(),
             receive_address_info: None,
-            transfer_request_generation: 0,
+            transfer_request_generation: next_transfer_key(),
             destination_ready: None,
             transfer_psbt_ready_for: None,
             next_psbt_request_id: 0,
@@ -700,6 +728,7 @@ impl GlobalHome {
             is_sending: false,
             transfer_spend_tx: None,
             transfer_signed: false,
+            transfer_held_signatures: Vec::new(),
             spend_tx_fees: None,
             transfer_feerate: default_transfer_feerate(),
             transfer_feerate_loading: None,
@@ -768,7 +797,7 @@ impl GlobalHome {
             current_view: HomeView::default(),
             entered_amount: form::Value::default(),
             receive_address_info: None,
-            transfer_request_generation: 0,
+            transfer_request_generation: next_transfer_key(),
             destination_ready: None,
             transfer_psbt_ready_for: None,
             next_psbt_request_id: 0,
@@ -780,6 +809,7 @@ impl GlobalHome {
             is_sending: false,
             transfer_spend_tx: None,
             transfer_signed: false,
+            transfer_held_signatures: Vec::new(),
             spend_tx_fees: None,
             transfer_feerate: default_transfer_feerate(),
             transfer_feerate_loading: None,
@@ -1148,12 +1178,12 @@ impl State for GlobalHome {
                         fee_sat,
                     ),
                     HomeMessage::ConfirmSparkSend => self.confirm_spark_send(cache),
-                    HomeMessage::SparkTransferFinished {
+                    HomeMessage::TransferFinished {
                         generation,
                         direction,
                         amount_sat,
                         result,
-                    } => self.on_spark_transfer_finished(
+                    } => self.on_transfer_finished(
                         daemon, cache, generation, direction, amount_sat, result,
                     ),
                     HomeMessage::TransferBroadcast {
@@ -1261,7 +1291,6 @@ impl State for GlobalHome {
                         self.on_spark_payment_succeeded(amount_sat)
                     }
 
-                    HomeMessage::TransferSuccessful => self.on_transfer_successful(),
                     HomeMessage::BackToHome => self.back_to_home(),
                     HomeMessage::TransferDestinationReady {
                         generation,
@@ -1338,7 +1367,12 @@ impl State for GlobalHome {
             }
             Message::View(view::Message::ShowQrCode(_)) => self.show_transfer_address_qr(),
             Message::View(view::Message::Close) => self.close_transfer_modal(),
-            Message::Updated(result) => self.on_transfer_signing_updated(daemon, result),
+            Message::TransferSignerResult { request, result } => {
+                self.on_transfer_signer_result(daemon, cache, request, *result)
+            }
+            // The Transfer signer's own results arrive tagged (above); an
+            // untagged one belongs to another panel's signer.
+            Message::Signed(..) | Message::Updated(_) => Task::none(),
             Message::Tick => self.reconcile_pending_vault_receive(cache),
             // The signer's Close button and a click outside it. The signer
             // leaves this to whoever opened it.
@@ -1553,12 +1587,22 @@ impl GlobalHome {
         let Some(spend_tx) = &self.transfer_spend_tx else {
             return Task::none();
         };
+        if let Some(refusal) = self.wallet.as_ref().and_then(|wallet| {
+            crate::app::state::vault::psbt::refusal_without_acknowledgement(
+                wallet,
+                &spend_tx.psbt,
+                cache,
+            )
+        }) {
+            self.transfer_signed = false;
+            return Task::done(Message::View(view::Message::ShowError(refusal.to_string())));
+        }
         let Some(daemon) = daemon else {
             return Task::none();
         };
         let txid = spend_tx.psbt.unsigned_tx.compute_txid();
         let daemon_clone = daemon.clone();
-        let to_kind = transfer_direction.to_kind();
+        let generation = self.transfer_request_generation;
         let Ok(amount_sat) = Amount::from_str_in(
             &self.entered_amount.value,
             if matches!(self.transfer_unit, BitcoinDisplayUnit::BTC) {
@@ -1606,40 +1650,18 @@ impl GlobalHome {
                 }
                 Ok(())
             },
-            move |result| Self::vault_broadcast_message(to_kind, amount_sat, result),
-        )
-    }
-
-    fn vault_broadcast_message(
-        to_kind: WalletKind,
-        amount_sat: u64,
-        result: Result<(), String>,
-    ) -> Message {
-        match result {
-            Ok(()) => match to_kind {
-                // Vault→Spark: reuse the Spark-send
-                // success handler so both legs land
-                // in the same `PendingDeposit` state.
-                WalletKind::Spark => {
-                    Message::View(view::Message::Home(HomeMessage::TransferBroadcast {
-                        amount_sat,
-                        destination_kind: to_kind,
-                    }))
-                }
-                // Vault to Vault is only ever
-                // another Cube's Vault: nothing is
-                // pending in this Cube.
-                WalletKind::Vault => {
-                    Message::View(view::Message::Home(HomeMessage::TransferSuccessful))
-                }
+            move |result| {
+                Message::View(view::Message::Home(HomeMessage::TransferFinished {
+                    generation,
+                    direction: transfer_direction,
+                    amount_sat,
+                    result: result.map_err(|detail| TransferError::BroadcastFailed {
+                        from: WalletKind::Vault,
+                        detail,
+                    }),
+                }))
             },
-            Err(e) => Message::View(view::Message::Home(HomeMessage::Error(
-                TransferError::BroadcastFailed {
-                    from: WalletKind::Vault,
-                    detail: e,
-                },
-            ))),
-        }
+        )
     }
 
     fn sign_vault_transfer_tx(
@@ -1731,12 +1753,13 @@ impl GlobalHome {
         };
         self.is_sending = true;
         self.transfer_feerate_loading = None;
-        self.next_psbt_request_id = self.next_psbt_request_id.wrapping_add(1);
+        self.next_psbt_request_id = next_transfer_key();
         let request_id = self.next_psbt_request_id;
         self.active_psbt_request = Some(request_id);
         self.transfer_spend_tx = None;
         self.transfer_psbt_ready_for = None;
         self.transfer_signed = false;
+        self.transfer_held_signatures.clear();
         Task::perform(
             async move {
                 let built = match &sweep {
@@ -1942,6 +1965,16 @@ impl GlobalHome {
         {
             return Task::none();
         }
+        // A signature merged since the completing save is being saved, or
+        // waits to be: that save's reply decides instead.
+        if matches!(&self.modal, Modal::Sign(sign_modal) if sign_modal.saving())
+            || self
+                .transfer_held_signatures
+                .iter()
+                .any(|(held, _)| *held == (request_id, generation, direction))
+        {
+            return Task::none();
+        }
         self.transfer_signed = true;
         self.modal = Modal::None;
         self.is_sending = false;
@@ -2055,39 +2088,96 @@ impl GlobalHome {
         self.vault_transfer_preview_task(cache, daemon)
     }
 
+    /// A tagged result of the signer's own work, accepted only while the
+    /// signer that request opened is still the open one.
+    fn on_transfer_signer_result(
+        &mut self,
+        daemon: Option<Arc<dyn Daemon + Sync + Send>>,
+        cache: &Cache,
+        request: (u64, u64, TransferDirection),
+        result: Message,
+    ) -> Task<Message> {
+        if self.transfer_psbt_ready_for != Some(request) || !self.signer_is_open() {
+            return Task::none();
+        }
+        match result {
+            Message::Updated(result) => {
+                self.on_transfer_signing_updated(daemon, cache, request, result)
+            }
+            // One save at a time: a signature merged while a save is out
+            // would be judged with that save's reply, which did not store it.
+            message @ Message::Signed(_, Ok(_)) if matches!(&self.modal, Modal::Sign(sign_modal) if sign_modal.saving()) =>
+            {
+                self.transfer_held_signatures.push((request, message));
+                Task::none()
+            }
+            message => self.update_transfer_signer(daemon, message),
+        }
+    }
+
     fn on_transfer_signing_updated(
         &mut self,
         daemon: Option<Arc<dyn Daemon + Sync + Send>>,
+        cache: &Cache,
+        request: (u64, u64, TransferDirection),
         result: Result<(), crate::app::error::Error>,
     ) -> Task<Message> {
         let persisted = result.is_ok();
-        let signing_request = self.transfer_psbt_ready_for;
         let wallet = self.wallet.clone();
         if let (Modal::Sign(ref mut sign_modal), Some(daemon)) = (&mut self.modal, daemon) {
             if let Some(ref mut spend_tx) = self.transfer_spend_tx {
                 use crate::app::state::vault::psbt::Modal as PsbtModalTrait;
-                let task = sign_modal.update(daemon, Message::Updated(result), spend_tx);
-                let threshold_met = wallet
-                    .as_ref()
-                    .and_then(|wallet| {
-                        crate::app::state::vault::replay::spend_info_for_chain(
-                            wallet.chain,
-                            &wallet.main_descriptor,
-                            &spend_tx.psbt,
-                        )
-                        .ok()
-                    })
-                    .is_some_and(|info| {
-                        let primary = info.primary_path();
-                        primary.sigs_count >= primary.threshold
-                            || info
-                                .recovery_paths()
-                                .values()
-                                .any(|path| path.sigs_count >= path.threshold)
-                    });
-                if let Some(completion) =
-                    transfer_signing_completion_message(persisted, threshold_met, signing_request)
-                {
+                let mut tasks = vec![tag_transfer_signer_results(
+                    sign_modal.update(daemon.clone(), Message::Updated(result), spend_tx),
+                    request,
+                )];
+                // Signatures held while this save was out go in now. The
+                // first that merges starts a save, which stores every
+                // signature merged so far and decides whether the transfer
+                // is signed. One whose merge is refused starts none and
+                // leaves the PSBT as this save stored it, so if none merges
+                // this reply decides below.
+                self.transfer_held_signatures
+                    .retain(|(held, _)| *held == request);
+                while !sign_modal.saving() && !self.transfer_held_signatures.is_empty() {
+                    let (_, held) = self.transfer_held_signatures.remove(0);
+                    tasks.push(tag_transfer_signer_results(
+                        sign_modal.update(daemon.clone(), held, spend_tx),
+                        request,
+                    ));
+                }
+                let task = Task::batch(tasks);
+                if sign_modal.saving() {
+                    return task;
+                }
+                // Signature counts include signatures that do not verify:
+                // only a PSBT the finalizer accepts is signed.
+                let finalizes = wallet.as_ref().is_some_and(|wallet| {
+                    crate::app::state::vault::psbt::signatures_finalize(wallet, &spend_tx.psbt)
+                });
+                // Transfer has no replay acknowledgement: a spend that needs
+                // one is finished from the Vault's PSBTs instead. Only once
+                // saved: until then the daemon's copy lacks this signature,
+                // and the picker keeps reporting the failed save.
+                let refusal =
+                    wallet
+                        .as_ref()
+                        .filter(|_| finalizes && persisted)
+                        .and_then(|wallet| {
+                            crate::app::state::vault::psbt::refusal_without_acknowledgement(
+                                wallet,
+                                &spend_tx.psbt,
+                                cache,
+                            )
+                        });
+                if let Some(refusal) = refusal {
+                    sign_modal.show_signer_notice(refusal);
+                }
+                if let Some(completion) = transfer_signing_completion_message(
+                    persisted,
+                    finalizes && refusal.is_none(),
+                    Some(request),
+                ) {
                     return Task::batch(vec![
                         task,
                         Task::done(Message::View(view::Message::Home(completion))),
@@ -2111,7 +2201,11 @@ impl GlobalHome {
         if let (Modal::Sign(ref mut sign_modal), Some(daemon)) = (&mut self.modal, daemon) {
             if let Some(ref mut spend_tx) = self.transfer_spend_tx {
                 use crate::app::state::vault::psbt::Modal as PsbtModalTrait;
-                return sign_modal.update(daemon, message, spend_tx);
+                let task = sign_modal.update(daemon, message, spend_tx);
+                return match self.transfer_psbt_ready_for {
+                    Some(request) => tag_transfer_signer_results(task, request),
+                    None => task,
+                };
             }
         }
         Task::none()
@@ -2427,7 +2521,7 @@ impl GlobalHome {
                         detail: error.to_string(),
                     },
                 });
-                Message::View(view::Message::Home(HomeMessage::SparkTransferFinished {
+                Message::View(view::Message::Home(HomeMessage::TransferFinished {
                     generation,
                     direction,
                     amount_sat: transfer_amount.to_sat(),
@@ -2437,7 +2531,7 @@ impl GlobalHome {
         )
     }
 
-    fn on_spark_transfer_finished(
+    fn on_transfer_finished(
         &mut self,
         daemon: Option<Arc<dyn Daemon + Sync + Send>>,
         cache: &Cache,
@@ -3496,20 +3590,6 @@ impl GlobalHome {
         Task::none()
     }
 
-    fn on_transfer_successful(&mut self) -> Task<Message> {
-        self.current_view.next();
-        self.is_sending = false;
-        // A Vault-to-Vault transfer goes to another Cube; it
-        // locks again now that the transaction is broadcast.
-        if self
-            .transfer_direction
-            .is_some_and(|direction| direction.is_other_cube())
-        {
-            self.finish_other_cube();
-        }
-        Task::none()
-    }
-
     fn back_to_home(&mut self) -> Task<Message> {
         self.current_view.reset();
         self.transfer_origin = None;
@@ -3719,6 +3799,7 @@ impl GlobalHome {
             self.transfer_spend_tx = None;
             self.transfer_psbt_ready_for = None;
             self.transfer_signed = false;
+            self.transfer_held_signatures.clear();
         }
         self.modal = Modal::None;
         Task::none()
@@ -4151,13 +4232,14 @@ impl GlobalHome {
     }
 
     fn invalidate_transfer_destination(&mut self) -> u64 {
-        self.transfer_request_generation = self.transfer_request_generation.wrapping_add(1);
+        self.transfer_request_generation = next_transfer_key();
         self.destination_ready = None;
         self.receive_address_info = None;
         self.transfer_spend_tx = None;
         self.transfer_psbt_ready_for = None;
         self.active_psbt_request = None;
         self.transfer_signed = false;
+        self.transfer_held_signatures.clear();
         self.spend_tx_fees = None;
         self.spark_send_handle = None;
         self.spark_send_fee_sat = None;
@@ -4597,7 +4679,7 @@ mod tests {
     const MAINNET_ADDR: &str = "bc1qvrl2849aggm6qry9ea7xqp2kk39j8vaa8r3cwg";
 
     #[test]
-    fn transfer_signing_completion_requires_persisted_threshold() {
+    fn transfer_signing_completion_requires_a_persisted_finalizing_psbt() {
         let request = Some((3, 7, TransferDirection::VaultToSpark));
         assert!(transfer_signing_completion_message(false, true, request).is_none());
         assert!(transfer_signing_completion_message(true, false, request).is_none());
@@ -5269,8 +5351,9 @@ mod tests {
             assert!(transfer_broadcast_record(&wallet, &spending(&[]), &cache_coins).is_none());
         }
 
-        /// Records what the preview asks the daemon for. Everything else is off
-        /// limits: a preview that touched any other daemon call would be a
+        /// Records what the transfer asks the daemon for: spends built or
+        /// previewed, PSBTs saved and spends broadcast. Everything else is off
+        /// limits: a transfer that touched any other daemon call would be a
         /// different bug.
         #[derive(Debug, Default)]
         struct RecordingDaemon {
@@ -5278,6 +5361,12 @@ mod tests {
             /// How many of `calls` asked for a spend the daemon keeps
             /// (`create_spend_tx`) rather than a preview.
             kept: Mutex<usize>,
+            /// The PSBT every spend request answers with; an empty one if unset.
+            spend: Mutex<Option<Psbt>>,
+            saved: Mutex<Vec<Psbt>>,
+            /// How many of the next saves to refuse, storing nothing.
+            failing_saves: Mutex<usize>,
+            broadcast: Mutex<Vec<Txid>>,
         }
 
         impl RecordingDaemon {
@@ -5290,14 +5379,17 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((feerate_vb, change_address));
-                let tx = coincube_core::miniscript::bitcoin::Transaction {
-                    version: coincube_core::miniscript::bitcoin::transaction::Version::TWO,
-                    lock_time: coincube_core::miniscript::bitcoin::absolute::LockTime::ZERO,
-                    input: vec![],
-                    output: vec![],
-                };
+                let psbt = self.spend.lock().unwrap().clone().unwrap_or_else(|| {
+                    let tx = coincube_core::miniscript::bitcoin::Transaction {
+                        version: coincube_core::miniscript::bitcoin::transaction::Version::TWO,
+                        lock_time: coincube_core::miniscript::bitcoin::absolute::LockTime::ZERO,
+                        input: vec![],
+                        output: vec![],
+                    };
+                    Psbt::from_unsigned_tx(tx).expect("empty unsigned tx")
+                });
                 crate::daemon::model::CreateSpendResult::Success {
-                    psbt: Psbt::from_unsigned_tx(tx).expect("empty unsigned tx"),
+                    psbt,
                     warnings: vec![],
                 }
             }
@@ -5402,16 +5494,23 @@ mod tests {
                 unreachable!("test daemon should not be queried")
             }
 
-            async fn update_spend_tx(&self, _psbt: &Psbt) -> Result<(), DaemonError> {
-                unreachable!("test daemon should not be queried")
+            async fn update_spend_tx(&self, psbt: &Psbt) -> Result<(), DaemonError> {
+                let mut failing = self.failing_saves.lock().unwrap();
+                if *failing > 0 {
+                    *failing -= 1;
+                    return Err(DaemonError::Unexpected("synthetic save failure".into()));
+                }
+                self.saved.lock().unwrap().push(psbt.clone());
+                Ok(())
             }
 
             async fn delete_spend_tx(&self, _txid: &Txid) -> Result<(), DaemonError> {
                 unreachable!("test daemon should not be queried")
             }
 
-            async fn broadcast_spend_tx(&self, _txid: &Txid) -> Result<(), DaemonError> {
-                unreachable!("test daemon should not be queried")
+            async fn broadcast_spend_tx(&self, txid: &Txid) -> Result<(), DaemonError> {
+                self.broadcast.lock().unwrap().push(*txid);
+                Ok(())
             }
 
             async fn start_rescan(&self, _t: u32) -> Result<(), DaemonError> {
@@ -5503,7 +5602,10 @@ mod tests {
                 index: ChildNumber::from(0),
                 labels: HashMap::new(),
             });
-            home.destination_ready = Some((0, TransferDirection::VaultToSpark));
+            home.destination_ready = Some((
+                home.transfer_request_generation,
+                TransferDirection::VaultToSpark,
+            ));
             home.entered_amount = form::Value {
                 value: "100000".to_string(),
                 warning: None,
@@ -5598,20 +5700,53 @@ mod tests {
                 ))),
             ));
             assert_eq!(home.transfer_from, None);
+            assert!(daemon.calls.lock().unwrap().is_empty());
+
+            // The Vault messages themselves, on a transfer that is otherwise
+            // ready: its Vault to Spark destination is current and its PSBT
+            // signed. Only the Vault's absence stops them.
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            let vault = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &vault,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            settle(&mut home, &daemon, &vault, sign_with_master_key());
+            assert!(home.destination_is_ready());
+            assert_eq!(
+                home.transfer_direction,
+                Some(TransferDirection::VaultToSpark)
+            );
+            assert!(home.transfer_signed);
+            let calls = daemon.calls.lock().unwrap().len();
+            let saved = daemon.saved.lock().unwrap().len();
 
             for message in [
                 HomeMessage::SetTransferFeerate("25".to_string()),
                 HomeMessage::SignVaultTransferTx,
                 HomeMessage::ConfirmTransfer,
             ] {
-                drain(home.update(
-                    Some(as_daemon.clone()),
-                    &cache,
-                    Message::View(view::Message::Home(message)),
-                ));
+                let produced = settle(&mut home, &daemon, &cache, home_message(message));
+                assert!(produced.is_empty(), "{:?}", produced);
             }
-            assert!(daemon.calls.lock().unwrap().is_empty());
+            assert_eq!(daemon.calls.lock().unwrap().len(), calls);
+            assert_eq!(daemon.saved.lock().unwrap().len(), saved);
+            assert!(daemon.broadcast.lock().unwrap().is_empty());
             assert!(!home.is_sending);
+            assert!(home.transfer_signed);
+
+            // With the Vault, the same Confirm broadcasts.
+            settle(
+                &mut home,
+                &daemon,
+                &vault,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert_eq!(daemon.broadcast.lock().unwrap().len(), 1);
         }
 
         #[test]
@@ -5718,7 +5853,10 @@ mod tests {
             // switches to this Cube's Spark wallet.
             home.transfer_direction = Some(TransferDirection::VaultToOtherSpark);
             home.transfer_to = None;
-            home.destination_ready = Some((0, TransferDirection::VaultToOtherSpark));
+            home.destination_ready = Some((
+                home.transfer_request_generation,
+                TransferDirection::VaultToOtherSpark,
+            ));
             let daemon = Arc::new(RecordingDaemon::default());
             let as_daemon: Arc<dyn Daemon + Sync + Send> = daemon.clone();
             let cache = Cache {
@@ -6452,22 +6590,22 @@ mod tests {
                 // The broadcast was already out: it completes to Sent, through
                 // the callback each route really uses.
                 let mut done = setup();
-                send(&mut done, &cache, success_callback(direction));
+                let message = success_callback(&done, direction);
+                send(&mut done, &cache, message);
                 assert!(!done.is_sending);
                 assert_eq!(done.current_view.step, 3, "{:?}", direction);
                 assert!(done.other_scope.is_none() && done.other_address.is_none());
             }
         }
 
-        /// The message a successful Vault → another Cube broadcast delivers:
-        /// to its Spark, the deposit is reported like a Spark-bound transfer.
-        fn success_callback(direction: TransferDirection) -> HomeMessage {
-            match direction {
-                TransferDirection::VaultToOtherSpark => HomeMessage::TransferBroadcast {
-                    amount_sat: 100_000,
-                    destination_kind: WalletKind::Spark,
-                },
-                _ => HomeMessage::TransferSuccessful,
+        /// The message a successful Vault → another Cube broadcast delivers
+        /// for the transfer `home` is on.
+        fn success_callback(home: &GlobalHome, direction: TransferDirection) -> HomeMessage {
+            HomeMessage::TransferFinished {
+                generation: home.transfer_request_generation,
+                direction,
+                amount_sat: 100_000,
+                result: Ok(()),
             }
         }
 
@@ -6643,7 +6781,8 @@ mod tests {
                 assert!(!signed.is_sending, "{:?}: nothing broadcast", direction);
 
                 let mut done = at_review();
-                send(&mut done, &cache, success_callback(direction));
+                let message = success_callback(&done, direction);
+                send(&mut done, &cache, message);
                 assert_eq!(done.current_view.step, 3, "{:?}: Sent", direction);
                 assert!(done.other_locked_again, "{:?}", direction);
             }
@@ -7489,7 +7628,8 @@ mod tests {
             home.transfer_to = None;
             home.other_address = Some(checked_other_address());
             // The Vault broadcast reports a Vault destination as success.
-            send(&mut home, &cache, HomeMessage::TransferSuccessful);
+            let message = success_callback(&home, TransferDirection::VaultToOtherCube);
+            send(&mut home, &cache, message);
             assert_eq!(home.current_view.step, 3);
             assert_eq!(home.pending_vault_receive_sats, 0);
             assert!(home.other_address.is_none(), "the other Cube locked again");
@@ -7500,7 +7640,11 @@ mod tests {
             let (mut home, _wallet) = home_on_transfer_screen();
             let cache = transfer_cache();
             home.transfer_signed = true;
-            home.transfer_psbt_ready_for = Some((1, 0, TransferDirection::VaultToSpark));
+            home.transfer_psbt_ready_for = Some((
+                next_transfer_key(),
+                home.transfer_request_generation,
+                TransferDirection::VaultToSpark,
+            ));
             home.modal = Modal::ShowQrCode(
                 ShowQrCodeModal::new(
                     &Address::from_str(MAINNET_ADDR).unwrap().assume_checked(),
@@ -7520,7 +7664,11 @@ mod tests {
             use crate::app::state::vault::psbts::tests::{spend_tx, spend_wallet};
             let (mut home, _wallet) = home_on_transfer_screen();
             home.transfer_spend_tx = Some(spend_tx());
-            home.transfer_psbt_ready_for = Some((1, 0, TransferDirection::VaultToSpark));
+            home.transfer_psbt_ready_for = Some((
+                next_transfer_key(),
+                home.transfer_request_generation,
+                TransferDirection::VaultToSpark,
+            ));
             home.modal = Modal::Sign(Box::new(SignModal::new(
                 std::collections::HashSet::new(),
                 spend_wallet(),
@@ -7599,6 +7747,917 @@ mod tests {
             let mut home = home_with_signer_open();
             drain(home.update(daemon(), &cache, Message::CubeKeys(Ok(vec![]))));
             assert_eq!(home.update(daemon(), &cache, pick()).units(), 1);
+        }
+
+        /// A home on Review whose Vault signs with the fixture's first signer
+        /// as this Cube's master key, and whose daemon builds `spend`.
+        fn signing_home(
+            f: &crate::app::state::vault::test_support::unified::Fixture,
+            spend: Psbt,
+        ) -> (GlobalHome, Arc<RecordingDaemon>) {
+            signing_home_on(f, spend, crate::chain::ChainId::Bitcoin)
+        }
+
+        /// [`signing_home`] with the Vault on `chain`.
+        fn signing_home_on(
+            f: &crate::app::state::vault::test_support::unified::Fixture,
+            spend: Psbt,
+            chain: crate::chain::ChainId,
+        ) -> (GlobalHome, Arc<RecordingDaemon>) {
+            use crate::app::state::vault::test_support::unified::signer;
+            let (mut home, _) = home_on_transfer_screen();
+            let master = signer(21);
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            assert_eq!(master.fingerprint(&secp), f.signers[0].fingerprint(&secp));
+            home.wallet = Some(Arc::new(
+                Wallet::new(f.descriptor.clone())
+                    .with_chain(chain)
+                    .with_signer(crate::signer::Signer::new(master)),
+            ));
+            let daemon = Arc::new(RecordingDaemon::default());
+            *daemon.spend.lock().unwrap() = Some(spend);
+            (home, daemon)
+        }
+
+        /// What `message` produces when `home` handles it.
+        fn step(
+            home: &mut GlobalHome,
+            daemon: &Arc<RecordingDaemon>,
+            cache: &Cache,
+            message: Message,
+        ) -> Vec<Message> {
+            let daemon: Arc<dyn Daemon + Sync + Send> = daemon.clone();
+            collect(home.update(Some(daemon), cache, message))
+        }
+
+        /// Handle `message`, then everything it leads to, as the runtime
+        /// would. Returns every message produced on the way.
+        fn settle(
+            home: &mut GlobalHome,
+            daemon: &Arc<RecordingDaemon>,
+            cache: &Cache,
+            message: Message,
+        ) -> Vec<String> {
+            let mut log = Vec::new();
+            let mut queue = std::collections::VecDeque::from([message]);
+            while let Some(message) = queue.pop_front() {
+                assert!(log.len() < 32, "the transfer never settled: {:?}", log);
+                for produced in step(home, daemon, cache, message) {
+                    log.push(format!("{:?}", produced));
+                    queue.push_back(produced);
+                }
+            }
+            log
+        }
+
+        fn sign_with_master_key() -> Message {
+            Message::View(view::Message::Spend(
+                view::SpendTxMessage::SelectMasterSigner,
+            ))
+        }
+
+        fn home_message(message: HomeMessage) -> Message {
+            Message::View(view::Message::Home(message))
+        }
+
+        /// Close, then Sign again over the same transaction: the first
+        /// signer's late signature and save result touch neither the second
+        /// PSBT, its saved copy nor the signed flag. Untagged results from
+        /// another panel's signer are ignored too. The second signer's own
+        /// results still complete it.
+        #[test]
+        fn a_closed_signers_late_results_never_reach_the_next_one() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            let cache = transfer_cache();
+
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(home.signer_is_open());
+            let first = home.transfer_psbt_ready_for.expect("first request");
+            // The master key signs; its result is still on the way when the
+            // signer is closed.
+            let late = step(&mut home, &daemon, &cache, sign_with_master_key());
+            assert!(
+                matches!(
+                    late.as_slice(),
+                    [Message::TransferSignerResult { request, result }]
+                        if *request == first && matches!(**result, Message::Signed(_, Ok(_)))
+                ),
+                "{:?}",
+                late
+            );
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                Message::View(view::Message::Spend(view::SpendTxMessage::Cancel)),
+            );
+            assert!(!home.signer_is_open());
+
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(home.signer_is_open());
+            let second = home.transfer_psbt_ready_for.expect("second request");
+            assert_ne!(first, second);
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            assert_eq!(
+                unsigned.unsigned_tx, f.psbt.unsigned_tx,
+                "the same transaction"
+            );
+            let saved = daemon.saved.lock().unwrap().len();
+
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            let foreign = legacy(&unsigned, &f.signers[0]);
+            for message in late.into_iter().chain([
+                Message::TransferSignerResult {
+                    request: first,
+                    result: Box::new(Message::Updated(Ok(()))),
+                },
+                Message::Signed(f.signers[0].fingerprint(&secp), Ok(foreign)),
+                Message::Updated(Ok(())),
+            ]) {
+                assert!(step(&mut home, &daemon, &cache, message).is_empty());
+            }
+            assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, unsigned);
+            assert_eq!(daemon.saved.lock().unwrap().len(), saved, "nothing saved");
+            assert!(!home.transfer_signed);
+            assert!(home.signer_is_open());
+
+            let log = settle(&mut home, &daemon, &cache, sign_with_master_key());
+            assert!(home.transfer_signed, "{:?}", log);
+            assert!(!home.signer_is_open());
+            assert_eq!(home.transfer_psbt_ready_for, Some(second));
+        }
+
+        /// Sign through Confirm, driven through the transfer's own update:
+        /// the PSBT is built and the signer opens on it, the master key signs,
+        /// the merged PSBT is saved and finalizes, so the transfer is signed,
+        /// and Confirm broadcasts it.
+        #[test]
+        fn a_vault_transfer_signs_and_confirms_through_the_update_path() {
+            use crate::app::state::vault::psbt::signatures_finalize;
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            let cache = transfer_cache();
+
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(home.signer_is_open());
+            assert!(!home.transfer_signed);
+
+            let log = settle(&mut home, &daemon, &cache, sign_with_master_key());
+            let position = |needle: &str| {
+                log.iter()
+                    .position(|message| message.contains(needle))
+                    .unwrap_or_else(|| panic!("no {} in {:?}", needle, log))
+            };
+            assert!(position("result: Signed(") < position("result: Updated(Ok"));
+            assert!(position("result: Updated(Ok") < position("TransferSigningComplete"));
+            assert!(home.transfer_signed);
+            assert!(!home.signer_is_open());
+            let saved = daemon.saved.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(saved, home.transfer_spend_tx.as_ref().unwrap().psbt);
+            assert!(signatures_finalize(home.wallet.as_ref().unwrap(), &saved));
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert_eq!(
+                *daemon.broadcast.lock().unwrap(),
+                vec![f.psbt.unsigned_tx.compute_txid()],
+                "{:?}",
+                log
+            );
+            assert!(!home.is_sending);
+            assert_eq!(home.current_view.step, 3, "Sent");
+        }
+
+        /// The Vault broadcast's result belongs to the transfer that was
+        /// confirmed. Arriving after the user went back to Amount, or back
+        /// to a new Review, it neither advances the step, ends the new
+        /// attempt's sending state nor marks a pending deposit.
+        #[test]
+        fn a_late_vault_broadcast_result_never_advances_a_new_attempt() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            for outcome in [true, false] {
+                let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+                let cache = transfer_cache();
+                settle(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::SignVaultTransferTx),
+                );
+                settle(&mut home, &daemon, &cache, sign_with_master_key());
+                assert!(home.transfer_signed);
+                let late = step(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::ConfirmTransfer),
+                );
+                assert!(home.is_sending);
+                let (generation, direction, amount_sat) = match late.as_slice() {
+                    [Message::View(view::Message::Home(HomeMessage::TransferFinished {
+                        generation,
+                        direction,
+                        amount_sat,
+                        result: Ok(()),
+                    }))] => (*generation, *direction, *amount_sat),
+                    other => panic!("{:?}", other),
+                };
+                let late = || HomeMessage::TransferFinished {
+                    generation,
+                    direction,
+                    amount_sat,
+                    result: if outcome {
+                        Ok(())
+                    } else {
+                        Err(TransferError::BroadcastFailed {
+                            from: WalletKind::Vault,
+                            detail: "late".into(),
+                        })
+                    },
+                };
+                // The user is back on Amount (the state handler is not
+                // gated on sending; only the view is).
+                send(&mut home, &cache, HomeMessage::PreviousStep);
+                assert_eq!(home.current_view.step, 1);
+                let produced = settle(&mut home, &daemon, &cache, home_message(late()));
+                assert!(produced.is_empty(), "{:?}", produced);
+                assert_eq!(home.current_view.step, 1);
+                assert!(home.pending_spark_incoming.is_none());
+
+                // A new Review with the same direction, sending again.
+                home.current_view.step = 2;
+                home.receive_address_info = Some(ReceiveAddressInfo {
+                    address: Address::from_str(MAINNET_ADDR).unwrap().assume_checked(),
+                    index: ChildNumber::from(1),
+                    labels: HashMap::new(),
+                });
+                home.destination_ready = Some((
+                    home.transfer_request_generation,
+                    TransferDirection::VaultToSpark,
+                ));
+                home.is_sending = true;
+                let produced = settle(&mut home, &daemon, &cache, home_message(late()));
+                assert!(produced.is_empty(), "{:?}", produced);
+                assert_eq!(home.current_view.step, 2);
+                assert!(home.is_sending, "the new attempt is still sending");
+                assert!(home.pending_spark_incoming.is_none());
+            }
+        }
+
+        /// The other signer's signature was made for another transaction. It
+        /// is still counted, so with the master key's the primary path reads
+        /// complete, but the finalizer refuses it: the transfer is not signed,
+        /// the signer stays open and Confirm broadcasts nothing.
+        #[test]
+        fn a_counted_but_invalid_signature_cannot_enable_confirm() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let mut tampered = legacy(&f.psbt, &f.signers[1]);
+            tampered.unsigned_tx.output[0].value = Amount::from_sat(40_001);
+            let (mut home, daemon) = signing_home(&f, tampered);
+            let cache = transfer_cache();
+
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let log = settle(&mut home, &daemon, &cache, sign_with_master_key());
+            assert!(
+                log.iter()
+                    .any(|message| message.contains("result: Updated(Ok")),
+                "{:?}",
+                log
+            );
+            let info = crate::app::state::vault::replay::spend_info_for_chain(
+                crate::chain::ChainId::Bitcoin,
+                &f.descriptor,
+                &home.transfer_spend_tx.as_ref().unwrap().psbt,
+            )
+            .unwrap();
+            assert!(info.primary_path().sigs_count >= info.primary_path().threshold);
+            assert!(
+                !log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(!home.transfer_signed);
+            assert!(home.signer_is_open());
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+            assert!(!home.is_sending);
+            assert_eq!(home.current_view.step, 2);
+        }
+
+        /// On Bitcoin Blake2b, signatures that finalize into a spend
+        /// replayable on Bitcoin do not sign the transfer: Transfer has no
+        /// acknowledgement to take, so the signer stays open saying where to
+        /// finish it, and Confirm broadcasts nothing, even if the signed flag
+        /// were set some other way.
+        #[test]
+        fn a_replayable_blake2b_transfer_is_not_signed_and_never_broadcast() {
+            use crate::app::state::vault::psbt::{signatures_finalize, REPLAYABLE_ELSEWHERE_COPY};
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home_on(
+                &f,
+                legacy(&f.psbt, &f.signers[1]),
+                crate::chain::ChainId::BitcoinBlake2b,
+            );
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(home.signer_is_open());
+            let request = home.transfer_psbt_ready_for.expect("request");
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+
+            // A signer that makes ordinary signatures completes the path.
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                Message::TransferSignerResult {
+                    request,
+                    result: Box::new(Message::Signed(
+                        f.signers[0].fingerprint(&secp),
+                        Ok(legacy(&unsigned, &f.signers[0])),
+                    )),
+                },
+            );
+            let signed = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            assert_eq!(daemon.saved.lock().unwrap().last(), Some(&signed));
+            let wallet = home.wallet.clone().unwrap();
+            assert!(signatures_finalize(&wallet, &signed), "{:?}", log);
+            let secp =
+                coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::verification_only();
+            assert!(crate::app::state::vault::replay::ReplayReview::for_wallet(
+                &wallet.main_descriptor,
+                &signed,
+                &secp
+            )
+            .status()
+            .needs_acknowledgement());
+            assert!(
+                !log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(!home.transfer_signed);
+            assert!(home.signer_is_open());
+            let Modal::Sign(sign_modal) = &home.modal else {
+                panic!("the signer is open");
+            };
+            assert_eq!(sign_modal.signer_notice(), Some(REPLAYABLE_ELSEWHERE_COPY));
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+
+            home.transfer_signed = true;
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+            assert!(
+                log.iter()
+                    .any(|message| message.contains(REPLAYABLE_ELSEWHERE_COPY)),
+                "{:?}",
+                log
+            );
+            assert!(!home.transfer_signed);
+            assert!(!home.is_sending);
+            assert_eq!(home.current_view.step, 2);
+        }
+
+        /// A replayable Blake2b spend whose save the daemon refused: the
+        /// picker reports the failed save, not a pointer to the Vault's
+        /// PSBTs, whose copy lacks the last signature. The transfer stays
+        /// unsigned.
+        #[test]
+        fn a_failed_save_of_a_replayable_blake2b_transfer_reports_the_save() {
+            use crate::app::state::vault::psbt::{signatures_finalize, REPLAYABLE_ELSEWHERE_COPY};
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home_on(
+                &f,
+                legacy(&f.psbt, &f.signers[1]),
+                crate::chain::ChainId::BitcoinBlake2b,
+            );
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let request = home.transfer_psbt_ready_for.expect("request");
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let stored = daemon.saved.lock().unwrap().clone();
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            *daemon.failing_saves.lock().unwrap() = 1;
+            let mut reply = step(
+                &mut home,
+                &daemon,
+                &cache,
+                Message::TransferSignerResult {
+                    request,
+                    result: Box::new(Message::Signed(
+                        f.signers[0].fingerprint(&secp),
+                        Ok(legacy(&unsigned, &f.signers[0])),
+                    )),
+                },
+            );
+            let expected = match reply.as_slice() {
+                [Message::TransferSignerResult { result, .. }] => match &**result {
+                    Message::Updated(Err(error)) => crate::user_error::report(error),
+                    other => panic!("{:?}", other),
+                },
+                other => panic!("{:?}", other),
+            };
+            let merged = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            assert!(signatures_finalize(home.wallet.as_ref().unwrap(), &merged));
+            assert_eq!(*daemon.saved.lock().unwrap(), stored, "nothing stored");
+
+            let log = settle(&mut home, &daemon, &cache, reply.remove(0));
+            assert!(
+                !log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(!home.transfer_signed);
+            assert!(home.signer_is_open());
+            let Modal::Sign(sign_modal) = &home.modal else {
+                panic!("the signer is open");
+            };
+            assert_ne!(
+                sign_modal.picker_notice().as_deref(),
+                Some(REPLAYABLE_ELSEWHERE_COPY)
+            );
+            assert_eq!(sign_modal.picker_notice(), Some(expected));
+            assert_eq!(*daemon.saved.lock().unwrap(), stored, "nothing stored");
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+        }
+        /// On Bitcoin Blake2b, replay-protected signatures sign the transfer
+        /// and Confirm broadcasts it, as on Bitcoin.
+        #[test]
+        fn a_protected_blake2b_transfer_signs_and_confirms() {
+            use crate::app::state::vault::test_support::unified::{fixture, unified};
+            let f = fixture();
+            let (mut home, daemon) = signing_home_on(
+                &f,
+                unified(&f.psbt, &f.signers[1]),
+                crate::chain::ChainId::BitcoinBlake2b,
+            );
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(home.signer_is_open());
+
+            let log = settle(&mut home, &daemon, &cache, sign_with_master_key());
+            assert!(
+                log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(home.transfer_signed);
+            assert!(!home.signer_is_open());
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert_eq!(
+                *daemon.broadcast.lock().unwrap(),
+                vec![f.psbt.unsigned_tx.compute_txid()],
+                "{:?}",
+                log
+            );
+            assert_eq!(home.current_view.step, 3, "Sent");
+        }
+
+        /// The Transfer signer's work outlives a change of route: its tagged
+        /// result, handled by the App while another panel is on screen,
+        /// still reaches the signer open on the Overview.
+        #[test]
+        fn the_app_hands_a_transfer_signer_result_to_the_open_signer_off_its_route() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let mut signed = step(&mut home, &daemon, &cache, sign_with_master_key());
+            assert!(
+                matches!(signed.as_slice(), [Message::TransferSignerResult { .. }]),
+                "{:?}",
+                signed
+            );
+            let signed = signed.remove(0);
+            assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, unsigned);
+
+            let root = tempfile::tempdir().unwrap();
+            let (mut app, _) = {
+                let _guard = crate::app::session::test_guard();
+                crate::app::shell_tests::bitcoin_app(root.path())
+            };
+            app.panels.global_home = home;
+            app.panels.current =
+                crate::app::menu::Menu::Vault(crate::app::menu::VaultSubMenu::PSBTs(None));
+            drop(app.update(signed));
+
+            let home = &app.panels.global_home;
+            assert!(home.signer_is_open());
+            let merged = &home.transfer_spend_tx.as_ref().unwrap().psbt;
+            assert_ne!(*merged, unsigned, "the open signer merged the signature");
+            assert!(crate::app::state::vault::psbt::signatures_finalize(
+                home.wallet.as_ref().unwrap(),
+                merged
+            ));
+        }
+
+        /// Every Overview used to count its transfer keys from the same
+        /// start, and a tab hands a finished task's result to whichever App
+        /// it holds by then. A Vault broadcast confirmed in one Overview and
+        /// finishing once another reached the same Review neither sends that
+        /// one's transfer nor marks a pending deposit there; the second's own
+        /// result still does.
+        #[test]
+        fn another_overviews_vault_broadcast_result_is_ignored() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let cache = transfer_cache();
+            let signed_home = || {
+                let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+                settle(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::SignVaultTransferTx),
+                );
+                settle(&mut home, &daemon, &cache, sign_with_master_key());
+                assert!(home.transfer_signed);
+                (home, daemon)
+            };
+            let (mut first, first_daemon) = signed_home();
+            let finished = step(
+                &mut first,
+                &first_daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(
+                matches!(
+                    finished.as_slice(),
+                    [Message::View(view::Message::Home(
+                        HomeMessage::TransferFinished { result: Ok(()), .. }
+                    ))]
+                ),
+                "{:?}",
+                finished
+            );
+
+            let (mut second, second_daemon) = signed_home();
+            let own = step(
+                &mut second,
+                &second_daemon,
+                &cache,
+                home_message(HomeMessage::ConfirmTransfer),
+            );
+            assert!(second.is_sending);
+            for message in finished {
+                let produced = settle(&mut second, &second_daemon, &cache, message);
+                assert!(produced.is_empty(), "{:?}", produced);
+            }
+            assert_eq!(second.current_view.step, 2);
+            assert!(second.is_sending, "still sending its own transfer");
+            assert!(second.pending_spark_incoming.is_none());
+
+            for message in own {
+                settle(&mut second, &second_daemon, &cache, message);
+            }
+            assert_eq!(second.current_view.step, 3, "Sent");
+            assert!(!second.is_sending);
+        }
+
+        /// A signer result keyed for one Overview's signer, delivered to
+        /// another Overview with a signer open at the same stage, changes
+        /// nothing there: neither a signature nor a signing failure. The
+        /// second's own signature still signs it.
+        #[test]
+        fn another_overviews_signer_result_never_reaches_this_signer() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let cache = transfer_cache();
+            let (mut first, first_daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            settle(
+                &mut first,
+                &first_daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let first_request = first.transfer_psbt_ready_for.expect("first request");
+            let late = step(&mut first, &first_daemon, &cache, sign_with_master_key());
+            assert_eq!(late.len(), 1, "{:?}", late);
+
+            let (mut second, second_daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            settle(
+                &mut second,
+                &second_daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(second.signer_is_open());
+            let unsigned = second.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let saved = second_daemon.saved.lock().unwrap().len();
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            let failed = Message::TransferSignerResult {
+                request: first_request,
+                result: Box::new(Message::Signed(
+                    f.signers[0].fingerprint(&secp),
+                    Err(crate::app::error::Error::Unexpected(
+                        "device unplugged".into(),
+                    )),
+                )),
+            };
+            for message in late.into_iter().chain([failed]) {
+                let produced = step(&mut second, &second_daemon, &cache, message);
+                assert!(produced.is_empty(), "{:?}", produced);
+            }
+            assert_eq!(second.transfer_spend_tx.as_ref().unwrap().psbt, unsigned);
+            assert_eq!(second_daemon.saved.lock().unwrap().len(), saved);
+            let Modal::Sign(sign_modal) = &second.modal else {
+                panic!("the signer is open");
+            };
+            assert_eq!(sign_modal.picker_notice(), None);
+            assert!(!second.transfer_signed);
+
+            settle(&mut second, &second_daemon, &cache, sign_with_master_key());
+            assert!(second.transfer_signed);
+        }
+
+        /// The Transfer signer reports a failed save of a sparse signature
+        /// instead of the partial-signature notice, and keeps the notice
+        /// once such a signature is saved.
+        #[test]
+        fn a_failed_save_of_a_sparse_transfer_signature_shows_the_save_error() {
+            use crate::app::state::vault::psbt::SIGNED_ONLY_SOME_INPUTS;
+            use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture};
+            let f = two_input_fixture();
+            let (mut home, daemon) = signing_home(&f, f.psbt.clone());
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let request = home.transfer_psbt_ready_for.expect("request");
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            let mut sparse = unsigned.clone();
+            sparse.inputs[0] = legacy(&unsigned, &f.signers[1]).inputs[0].clone();
+            let signed = || Message::TransferSignerResult {
+                request,
+                result: Box::new(Message::Signed(
+                    f.signers[1].fingerprint(&secp),
+                    Ok(sparse.clone()),
+                )),
+            };
+            let shown = |home: &GlobalHome| match &home.modal {
+                Modal::Sign(sign_modal) => sign_modal.picker_notice(),
+                _ => panic!("the signer closed"),
+            };
+
+            // The save's reply is replaced by a failure.
+            step(&mut home, &daemon, &cache, signed());
+            assert_eq!(shown(&home).as_deref(), Some(SIGNED_ONLY_SOME_INPUTS));
+            let failure = crate::app::error::Error::Unexpected("synthetic disk failure".into());
+            let expected = crate::user_error::report(&failure);
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                Message::TransferSignerResult {
+                    request,
+                    result: Box::new(Message::Updated(Err(failure))),
+                },
+            );
+            assert_eq!(shown(&home), Some(expected));
+            assert!(!home.transfer_signed);
+
+            settle(&mut home, &daemon, &cache, signed());
+            assert_eq!(shown(&home).as_deref(), Some(SIGNED_ONLY_SOME_INPUTS));
+            assert!(!home.transfer_signed);
+        }
+
+        /// Two signatures, the second arriving while the first one's save is
+        /// out. The second is held until that save returns, so the first
+        /// save's success, judged on a PSBT that would already hold the
+        /// second signature, never signs the transfer. The second's own save
+        /// decides: a failure leaves the transfer unsigned and Confirm
+        /// refuses; a success signs it.
+        #[test]
+        fn a_signature_saved_while_another_save_is_out_waits_for_its_own_save() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            for second_save_fails in [true, false] {
+                let (mut home, daemon) = signing_home(&f, f.psbt.clone());
+                let cache = transfer_cache();
+                settle(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::SignVaultTransferTx),
+                );
+                let request = home.transfer_psbt_ready_for.expect("request");
+                let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+                let signed = |signer: usize| Message::TransferSignerResult {
+                    request,
+                    result: Box::new(Message::Signed(
+                        f.signers[signer].fingerprint(&secp),
+                        Ok(legacy(&unsigned, &f.signers[signer])),
+                    )),
+                };
+
+                // The first save runs; its reply is held back.
+                let mut first_reply = step(&mut home, &daemon, &cache, signed(0));
+                assert_eq!(first_reply.len(), 1, "{:?}", first_reply);
+                let first = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+                // The second signature arrives meanwhile: held, not merged.
+                let held = step(&mut home, &daemon, &cache, signed(1));
+                assert!(held.is_empty(), "{:?}", held);
+                assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, first);
+
+                // The first save returns: not signed; the held signature goes
+                // in and its save starts, with its reply held back.
+                *daemon.failing_saves.lock().unwrap() = usize::from(second_save_fails);
+                let mut second_reply = step(&mut home, &daemon, &cache, first_reply.remove(0));
+                assert!(!home.transfer_signed, "the second save is still out");
+                assert!(
+                    !second_reply
+                        .iter()
+                        .any(|message| format!("{:?}", message).contains("TransferSigningComplete")),
+                    "{:?}",
+                    second_reply
+                );
+                assert_eq!(second_reply.len(), 1, "{:?}", second_reply);
+                let log = settle(&mut home, &daemon, &cache, second_reply.remove(0));
+
+                let stored = daemon.saved.lock().unwrap().last().cloned().unwrap();
+                if second_save_fails {
+                    assert_eq!(stored, first, "the daemon holds the first signature only");
+                    assert!(!home.transfer_signed, "{:?}", log);
+                    assert!(home.signer_is_open());
+                    let log = settle(
+                        &mut home,
+                        &daemon,
+                        &cache,
+                        home_message(HomeMessage::ConfirmTransfer),
+                    );
+                    assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
+                } else {
+                    assert_eq!(stored, home.transfer_spend_tx.as_ref().unwrap().psbt);
+                    assert!(home.transfer_signed, "{:?}", log);
+                    assert!(!home.signer_is_open());
+                }
+            }
+        }
+
+        /// A signature held while a save was out, whose merge is then refused
+        /// (a conflicting re-signature), starts no save of its own. The PSBT
+        /// is still the one the earlier save stored, and it finalizes, so
+        /// that save's success signs the transfer; the refusal is reported.
+        #[test]
+        fn a_refused_held_signature_leaves_the_stored_signatures_to_decide() {
+            use crate::app::state::vault::replay::CONFLICTING_SIGNATURE_COPY;
+            use crate::app::state::vault::test_support::unified::{two_input_fixture, unified};
+            let f = two_input_fixture();
+            let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+            let (mut home, daemon) = signing_home_on(
+                &f,
+                unified(&f.psbt, &f.signers[1]),
+                crate::chain::ChainId::BitcoinBlake2b,
+            );
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            let request = home.transfer_psbt_ready_for.expect("request");
+            let unsigned = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let fingerprint = f.signers[0].fingerprint(&secp);
+            let signed = |psbt: Psbt| Message::TransferSignerResult {
+                request,
+                result: Box::new(Message::Signed(fingerprint, Ok(psbt))),
+            };
+            // The same key's record on input 0 with other well-formed bytes:
+            // input 1's signature stands in for a fresh-nonce re-signature.
+            let mut again = unified(&f.psbt, &f.signers[0]);
+            let other = again.inputs[1].proprietary.values().next().unwrap().clone();
+            let record = again.inputs[0].proprietary.values_mut().next().unwrap();
+            assert_ne!(*record, other);
+            *record = other;
+
+            let mut reply = step(
+                &mut home,
+                &daemon,
+                &cache,
+                signed(unified(&unsigned, &f.signers[0])),
+            );
+            assert_eq!(reply.len(), 1, "{:?}", reply);
+            let merged = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+            let held = step(&mut home, &daemon, &cache, signed(again));
+            assert!(held.is_empty(), "{:?}", held);
+
+            let produced = step(&mut home, &daemon, &cache, reply.remove(0));
+            assert!(
+                produced.iter().any(|message| matches!(
+                    message,
+                    Message::View(view::Message::ShowError(copy))
+                        if copy == CONFLICTING_SIGNATURE_COPY
+                )),
+                "{:?}",
+                produced
+            );
+            assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, merged);
+            assert_eq!(
+                daemon.saved.lock().unwrap().last(),
+                Some(&merged),
+                "the stored copy holds both signatures"
+            );
+            let mut log = Vec::new();
+            for message in produced {
+                log.extend(settle(&mut home, &daemon, &cache, message));
+            }
+            assert!(home.transfer_signed, "{:?}", log);
+            assert!(!home.signer_is_open());
         }
     }
 }
