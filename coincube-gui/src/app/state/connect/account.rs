@@ -1947,8 +1947,15 @@ impl ConnectAccountPanel {
         // the replacement account can enter Duress.
         self.clear_duress_enroll();
         // Its disable result is stale too and would be dropped, leaving the
-        // dialog stuck in "submitting" for the replacement account.
+        // dialog stuck in "submitting" for the replacement account. A passkey
+        // step-up it was waiting on goes with it, as on `DisableCancel`:
+        // otherwise the system sheet stays up with no dialog behind it. Only
+        // the passkey method raises one; the ceremony slot is shared, and
+        // another screen's sheet is not this dialog's to cancel.
         if let Some(mut d) = self.duress_disable.take() {
+            if matches!(d.method, Some(crate::app::DuressStepUpMethod::Passkey(_))) {
+                crate::services::passkey::reauth::cancel();
+            }
             d.zeroize_secrets();
         }
         self.client = client;
