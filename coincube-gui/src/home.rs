@@ -558,8 +558,9 @@ pub struct Home {
     local_restore_count: Option<(ChainId, usize)>,
     /// The Cube on this device made from the phrase the local restore was
     /// given, found on submit (its id, its name). Nothing is written while
-    /// it is set; the form offers to open that Cube instead.
-    restore_existing: Option<(String, String)>,
+    /// it is set; the form offers to open that Cube instead. Boxed: the
+    /// tab's state has a stack budget (`tab_state_stays_within_debug_stack_budget`).
+    restore_existing: Option<Box<(String, String)>>,
     /// The seed phrase of the Cube currently being created, held in memory
     /// only for the duration of [`State::CreationBackup`]. `Zeroizing` because
     /// this is the whole wallet; cleared on every exit from the step —
@@ -1860,7 +1861,7 @@ impl Home {
             Message::View(ViewMessage::OpenCubeAlreadyHere(id)) => {
                 if self.creating_cube
                     || !self.showing_local_restore()
-                    || self.restore_existing.as_ref().map(|(found, _)| found) != Some(&id)
+                    || self.restore_existing.as_deref().map(|(found, _)| found) != Some(&id)
                 {
                     return Task::none();
                 }
@@ -3450,7 +3451,7 @@ impl Home {
             match local_restore_existing_cube(&network_dir, self.network, &mnemonic) {
                 Ok(Some(existing)) => {
                     self.error = None;
-                    self.restore_existing = Some(existing);
+                    self.restore_existing = Some(Box::new(existing));
                     return Task::none();
                 }
                 Ok(None) => {}
@@ -7546,7 +7547,7 @@ impl Home {
                     pin_confirm: &self.create_cube_pin_confirm,
                     network: launcher_chrome::network_name(self.network),
                     phrase_error: self.restore_phrase_error.as_ref(),
-                    existing: self.restore_existing.as_ref(),
+                    existing: self.restore_existing.as_deref(),
                 }),
             ),
             State::CreationBackup(step) => {
@@ -17007,8 +17008,8 @@ mod tests {
         assert!(!home.creating_cube);
         assert!(home.pending_cube_id.is_none());
         assert_eq!(
-            home.restore_existing,
-            Some((family.id.clone(), "Family Cube".to_string()))
+            home.restore_existing.as_deref(),
+            Some(&(family.id.clone(), "Family Cube".to_string()))
         );
         assert_eq!(datadir_snapshot(&dir), before, "nothing was written");
         // `drain` runs its own runtime, so this test is not async.
