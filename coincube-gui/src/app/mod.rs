@@ -1779,14 +1779,19 @@ fn persist_duress_local_state(
 
 /// Persists a duress enrollment on this device: arms the duress PIN on every
 /// Cube, then records the enrollment. `session` watches the Connect session
-/// it was completed under; `Ok(false)` when that session ended while this
-/// waited for the duress operation lock, in which case nothing was written.
+/// it was completed under; `Ok(false)` when that session ended before the
+/// first write, in which case nothing was written.
 ///
 /// The caller drops a completion that outlived its session before it starts
-/// this. The wait for the lock comes after that check and can last as long
-/// as another duress operation, so the session is asked about again once the
-/// lock is held, before the first write. A sign-out during the wait would
-/// otherwise still arm the duress PIN and record the account just left.
+/// this. Two waits come after that check: the one for the duress operation
+/// lock, which can last as long as another duress operation, and the
+/// preflight, which checks the duress PIN against every Cube at about a
+/// second each. So the session is asked about again once the lock is held,
+/// which spares an ended one the preflight, and once more with the state
+/// file locked, immediately before the first write. A sign-out during
+/// either wait would otherwise still arm the duress PIN and record the
+/// account just left. Once the first write is made the enrollment runs to
+/// its end: the server has it, and stopping would mean a rollback.
 pub(crate) async fn persist_duress_enrollment_in_session(
     datadir: CoincubeDirectory,
     duress_pin: zeroize::Zeroizing<String>,
@@ -1795,7 +1800,12 @@ pub(crate) async fn persist_duress_enrollment_in_session(
     session: Option<crate::app::state::connect::account::SessionWatch>,
 ) -> Result<bool, String> {
     let _operation = crate::services::duress::lock_operation().await;
-    if session.is_some_and(|session| !session.is_current()) {
+    let session_ended = || {
+        session
+            .as_ref()
+            .is_some_and(|session| !session.is_current())
+    };
+    if session_ended() {
         return Ok(false);
     }
     // A duress wipe takes every Cube on EVERY network under the datadir, so the
@@ -1851,16 +1861,25 @@ pub(crate) async fn persist_duress_enrollment_in_session(
     //    The pre-existing `enrolled` flag comes back from that same read: it is
     //    what turns "this Cube's slot was overwritten" into "a live duress PIN
     //    was overwritten", which a rollback message has to admit to.
-    let was_enrolled = match (|| -> Result<bool, String> {
+    #[cfg(test)]
+    persist_seam::pause(&root, persist_seam::At::Preflighted).await;
+
+    let was_enrolled = match (|| -> Result<Option<bool>, String> {
         let _file = crate::services::duress::lock_state_file();
+        // The preflight above took its time. Nothing is written yet, so a
+        // session that ended during it still costs nothing to drop.
+        if session_ended() {
+            return Ok(None);
+        }
         let mut st = crate::services::duress::DuressLocalState::load(&root)
             .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
         let was_enrolled = st.enrolled;
         st.arming = true;
         st.save(&root).map_err(|e| e.to_string())?;
-        Ok(was_enrolled)
+        Ok(Some(was_enrolled))
     })() {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(false),
         Err(e) => return Err(format!("{e} No changes were kept.")),
     };
 
@@ -1895,7 +1914,7 @@ pub(crate) async fn persist_duress_enrollment_in_session(
     }
 
     #[cfg(test)]
-    persist_seam::pause(&root).await;
+    persist_seam::pause(&root, persist_seam::At::Armed).await;
 
     // 1b. Record each marker's file name.
     //
@@ -15760,31 +15779,45 @@ pub(crate) mod persist_seam {
     use std::path::{Path, PathBuf};
     use tokio::sync::oneshot;
 
-    type Seam = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
+    /// Where an enrollment pauses.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum At {
+        /// Its preflight has passed and nothing is written yet.
+        Preflighted,
+        /// Its Cubes are armed and the enrollment is not recorded yet.
+        Armed,
+    }
+
+    type Seam = (PathBuf, At, oneshot::Sender<()>, oneshot::Receiver<()>);
     static SEAMS: std::sync::Mutex<Vec<Seam>> = std::sync::Mutex::new(Vec::new());
 
     /// Pauses the next enrollment persisted under `root` once its Cubes are
     /// armed. The returned receiver fires when it gets there; it resumes when
     /// the returned sender fires (or is dropped).
     pub(crate) fn install(root: &Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        install_at(root, At::Armed)
+    }
+
+    /// Like [`install`], pausing at `at`.
+    pub(crate) fn install_at(root: &Path, at: At) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (reached, reached_rx) = oneshot::channel();
         let (resume_tx, resume) = oneshot::channel();
         SEAMS
             .lock()
             .unwrap()
-            .push((root.to_path_buf(), reached, resume));
+            .push((root.to_path_buf(), at, reached, resume));
         (reached_rx, resume_tx)
     }
 
-    pub(super) async fn pause(root: &Path) {
+    pub(super) async fn pause(root: &Path, at: At) {
         let seam = {
             let mut seams = SEAMS.lock().unwrap();
             seams
                 .iter()
-                .position(|(path, ..)| path == root)
+                .position(|(path, seam_at, ..)| path == root && *seam_at == at)
                 .map(|at| seams.swap_remove(at))
         };
-        if let Some((_, reached, resume)) = seam {
+        if let Some((_, _, reached, resume)) = seam {
             let _ = reached.send(());
             let _ = resume.await;
         }
@@ -16411,6 +16444,57 @@ mod duress_chain_identity_tests {
         let st = DuressLocalState::load(&root).unwrap();
         assert!(st.enrolled);
         assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The session can also end during the preflight, which checks the
+    /// duress PIN against every Cube and takes about a second for each. That
+    /// is before the first write, so the enrollment still writes nothing.
+    #[test]
+    fn an_enrollment_whose_session_ended_during_its_preflight_writes_nothing() {
+        use crate::app::state::connect::account::SessionWatch;
+
+        let root = temp_root("enrol-sign-out-preflight");
+        let mut bitcoin =
+            CubeSettings::new_with_raw_id("btc".to_string(), "btc".to_string(), ChainId::Bitcoin);
+        bitcoin.created_at = 1_700_000_000;
+        write_settings(&root, "bitcoin", vec![bitcoin]);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let before = snapshot(&root);
+        let revision = crate::services::duress::enrollment_revision(&root);
+
+        let (session, changes) = SessionWatch::detached();
+        let (reached, resume) = persist_seam::install_at(&root, persist_seam::At::Preflighted);
+        let outcome = block_on(async {
+            let persist = tokio::spawn(persist_duress_enrollment_in_session(
+                datadir.clone(),
+                zeroize::Zeroizing::new("4321".to_string()),
+                zeroize::Zeroizing::new("code".to_string()),
+                Some("acct-1".to_string()),
+                Some(session),
+            ));
+            reached
+                .await
+                .expect("the enrollment never passed its preflight");
+            // The user signs out.
+            changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = resume.send(());
+            persist.await.unwrap()
+        });
+        assert_eq!(outcome, Ok(false));
+        // The PIN check leaves its throttle's lock file, which is empty and
+        // says nothing about duress.
+        let mut after = snapshot(&root);
+        after.retain(|(path, _)| !path.ends_with("unlock-throttle.lock"));
+        assert_eq!(after, before, "the enrollment wrote something");
+        assert_eq!(
+            DuressLocalState::load(&root).unwrap(),
+            DuressLocalState::default()
+        );
+        assert_eq!(
+            crate::services::duress::enrollment_revision(&root),
+            revision
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
