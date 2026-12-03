@@ -2814,12 +2814,7 @@ fn restore_cube_failed_row<'a>(
                 ),
         )
         .push(
-            p2_regular(localized_format!(
-                "Connect replied: {}",
-                "Respuesta de Connect: {}",
-                error
-            ))
-            .style(theme::text::secondary),
+            p2_regular(coincube_ui::locale::notice(error.to_owned())).style(theme::text::secondary),
         );
     card::outlined(
         Row::new()
@@ -4821,21 +4816,22 @@ mod node_management_chain_tests {
             (
                 Language::English,
                 "Couldn't check Recovery Kit",
-                "Connect replied: HTTP 503",
+                "The request timed out.",
                 "Retry",
                 "Checking…",
             ),
             (
                 Language::Spanish,
                 "No se pudo comprobar el Kit de recuperación",
-                "Respuesta de Connect: HTTP 503",
+                "Se agotó el tiempo de espera de la solicitud.",
                 "Reintentar",
                 "Comprobando…",
             ),
         ] {
             for retrying in [false, true] {
                 render_in(language, || {
-                    let mut element = restore_cube_failed_row(42, &candidate, "HTTP 503", retrying);
+                    let mut element =
+                        restore_cube_failed_row(42, &candidate, "The request timed out.", retrying);
                     let mut tree = Tree::new(element.as_widget());
                     let node = element.as_widget_mut().layout(
                         &mut tree,

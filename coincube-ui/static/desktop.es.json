@@ -2760,6 +2760,7 @@
   "The seed stays on the device. It signs whenever this wallet spends.": "La semilla se queda en el dispositivo. Firma cada vez que esta cartera gasta.",
   "The selected account is not in both wallet branches.": "La cuenta seleccionada no está en las dos ramas de la cartera.",
   "The selected hardware wallet is no longer connected.": "La cartera de hardware seleccionada ya no está conectada.",
+  "The request timed out.": "Se agotó el tiempo de espera de la solicitud.",
   "The server took too long to respond. Check your internet connection and try again.": "El servidor tardó demasiado en responder. Revisa tu conexión a internet y vuelve a intentarlo.",
   "The signed PSBT is too large.": "La PSBT firmada es demasiado grande.",
   "The signing keys remain in your original wallet or hardware devices. Your Cube recovery seed cannot sign for this Bitcoin wallet.": "Las claves de firma siguen en tu cartera original o en tus dispositivos de hardware. La semilla de recuperación de tu Cube no puede firmar por esta cartera de Bitcoin.",
