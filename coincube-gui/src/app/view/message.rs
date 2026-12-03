@@ -1888,6 +1888,12 @@ pub enum DuressMessage {
     /// enrollment a server "not enrolled" must never touch). Shared by the
     /// explicit-disable, cross-device event, and launch-reconcile paths.
     DisarmComplete(Result<bool, String>, u64),
+    /// Result of the launch check for an account the server still reports
+    /// as enrolled (`reconcile_duress_orphan`). `Ok(true)` = markers an
+    /// unfinished enrollment left on this device were removed. The account
+    /// itself is unchanged, so this is kept apart from
+    /// [`Self::DisarmComplete`], which turns the account's state off.
+    OrphanDisarmComplete(Result<bool, String>, u64),
 }
 
 /// Outcome of a server `disable_duress()` call, classified so the panel can
@@ -1968,6 +1974,9 @@ impl std::fmt::Debug for DuressMessage {
             DisableStepUpDone(res, gen) => write!(f, "DisableStepUpDone({:?}, {})", res, gen),
             DisableResult(res, gen) => write!(f, "DisableResult({:?}, {})", res, gen),
             DisarmComplete(res, gen) => write!(f, "DisarmComplete({:?}, {})", res, gen),
+            OrphanDisarmComplete(res, gen) => {
+                write!(f, "OrphanDisarmComplete({:?}, {})", res, gen)
+            }
         }
     }
 }

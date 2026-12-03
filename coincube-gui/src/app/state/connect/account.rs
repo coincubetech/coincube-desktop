@@ -5508,9 +5508,17 @@ impl ConnectAccountPanel {
                     ))
                 };
                 let task = match (server_enrolled, seen) {
+                    // The account stays enrolled: only this device's
+                    // leftover markers go, so this is not a disable.
                     (true, _) => iced::Task::perform(
                         async move { crate::app::reconcile_duress_orphan(dir).await },
-                        done,
+                        move |res| {
+                            Message::View(view::Message::ConnectAccount(
+                                ConnectAccountMessage::Duress(DuressMessage::OrphanDisarmComplete(
+                                    res, gen,
+                                )),
+                            ))
+                        },
                     ),
                     (false, Some(seen)) => iced::Task::perform(
                         async move { crate::app::reconcile_duress_disarm(dir, account_id, seen).await },
@@ -6583,7 +6591,10 @@ impl ConnectAccountPanel {
             | DuressMessage::DisablePasskeySubmit) => self.update_duress_disable_dialog(message),
             message @ (DuressMessage::DisableStepUpDone(_, _)
             | DuressMessage::DisableResult(_, _)
-            | DuressMessage::DisarmComplete(_, _)) => self.update_duress_disable_results(message),
+            | DuressMessage::DisarmComplete(_, _)
+            | DuressMessage::OrphanDisarmComplete(_, _)) => {
+                self.update_duress_disable_results(message)
+            }
         }
     }
 
@@ -6786,7 +6797,12 @@ impl ConnectAccountPanel {
             DuressMessage::DisableResult(res, gen) => {
                 return self.apply_duress_disable_result(res, gen)
             }
-            DuressMessage::DisarmComplete(res, gen) => return self.apply_duress_disarm(res, gen),
+            DuressMessage::DisarmComplete(res, gen) => {
+                return self.apply_duress_disarm(res, gen, false)
+            }
+            DuressMessage::OrphanDisarmComplete(res, gen) => {
+                return self.apply_duress_disarm(res, gen, true)
+            }
             _ => {}
         }
         iced::Task::none()
@@ -7508,27 +7524,46 @@ impl ConnectAccountPanel {
         iced::Task::none()
     }
 
-    fn apply_duress_disarm(&mut self, res: Result<bool, String>, gen: u64) -> iced::Task<Message> {
+    /// Applies a finished local disarm. `orphan_only` is the launch check
+    /// for an account the server still reports as enrolled
+    /// ([`crate::app::reconcile_duress_orphan`]): it removes markers an
+    /// unfinished enrollment left on this device and turns nothing off on
+    /// the account.
+    fn apply_duress_disarm(
+        &mut self,
+        res: Result<bool, String>,
+        gen: u64,
+        orphan_only: bool,
+    ) -> iced::Task<Message> {
         if gen != self.session_generation {
             return iced::Task::none();
         }
-        let had_dialog = self.duress_disable.is_some();
+        // An orphan cleanup is not the disable a dialog is waiting on: it
+        // leaves an open dialog alone, on success and on failure.
+        let had_dialog = !orphan_only && self.duress_disable.is_some();
         match res {
             Ok(changed) => {
                 if changed {
-                    // This device is no longer armed; reflect the
-                    // disabled state in the panel immediately. A server
-                    // read still in flight predates this: drop it.
-                    self.duress_state_seq += 1;
+                    // This device is no longer armed.
                     self.duress_locally_armed = false;
+                }
+                if changed && !orphan_only {
+                    // Duress is off for the account: reflect that in the
+                    // panel immediately. A server read still in flight
+                    // predates this: drop it. An orphan cleanup changes
+                    // neither, so what the server says about the account
+                    // stays, and a read in flight is still true.
+                    self.duress_state_seq += 1;
                     if let Some(s) = &mut self.duress_state {
                         s.enrolled = false;
                         s.active = false;
                         s.this_device_registered = false;
                     }
                 }
-                if let Some(mut d) = self.duress_disable.take() {
-                    d.zeroize_secrets();
+                if !orphan_only {
+                    if let Some(mut d) = self.duress_disable.take() {
+                        d.zeroize_secrets();
+                    }
                 }
                 // Confirmation toast only for the explicit, user-driven
                 // disable (a dialog was open). The cross-device event and
@@ -7551,14 +7586,16 @@ impl ConnectAccountPanel {
                     true,
                     &e,
                 );
-                if let Some(d) = &mut self.duress_disable {
-                    d.submitting = false;
-                    d.error = Some(user.toast());
-                } else {
-                    // Settled on the panel card: the dialog is gone, so
-                    // there is no control left for the user to re-press
-                    // and nothing for a card button to re-run.
-                    self.error = Some(PanelError::settled(user));
+                match &mut self.duress_disable {
+                    Some(d) if !orphan_only => {
+                        d.submitting = false;
+                        d.error = Some(user.toast());
+                    }
+                    // Settled on the panel card: the dialog is gone, or is
+                    // not waiting on this, so there is no control left for
+                    // the user to re-press and nothing for a card button
+                    // to re-run.
+                    _ => self.error = Some(PanelError::settled(user)),
                 }
             }
         }
@@ -14864,6 +14901,72 @@ mod admitted_session_tests {
             DuressMessage::StateLoaded(Some(enrolled), generation, after),
         );
         assert!(panel.duress_state.as_ref().is_some_and(|s| s.enrolled));
+    }
+
+    /// The launch check removed markers an unfinished enrollment left on
+    /// this device, for an account the server reports as enrolled. Nothing
+    /// was turned off on the account: the panel keeps what the server said,
+    /// and a read begun before the cleanup still applies.
+    #[test]
+    fn an_orphan_cleanup_leaves_the_account_enrolled_and_its_read_valid() {
+        let enrolled = crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        };
+        let mut panel = signed_in_shared_panel(7);
+        panel.duress_state = Some(enrolled.clone());
+        panel.duress_locally_armed = true;
+        // A Disable dialog opened meanwhile is waiting on its own disable.
+        panel.duress_disable = Some(submitting_disable());
+        let generation = panel.session_generation();
+        let began = panel.duress_state_seq;
+
+        let failed = duress(
+            &mut panel,
+            DuressMessage::OrphanDisarmComplete(Err("synthetic".to_string()), generation),
+        );
+        assert!(failed.is_empty(), "{:?}", failed);
+        assert!(panel.duress_locally_armed);
+        let cleaned = duress(
+            &mut panel,
+            DuressMessage::OrphanDisarmComplete(Ok(true), generation),
+        );
+        assert!(cleaned.is_empty(), "nothing was disabled: {:?}", cleaned);
+        assert!(
+            panel
+                .duress_disable
+                .as_ref()
+                .is_some_and(|d| d.submitting && d.error.is_none()),
+            "an orphan cleanup answered a dialog that was not waiting on it"
+        );
+        assert!(!panel.duress_locally_armed);
+        assert!(
+            panel
+                .duress_state
+                .as_ref()
+                .is_some_and(|s| s.enrolled && s.this_device_registered),
+            "an orphan cleanup turned the account's state off"
+        );
+        assert_eq!(panel.duress_state_seq, began);
+
+        // The read begun before the cleanup.
+        let read = crate::services::coincube::DuressState {
+            this_device_registered: false,
+            ..enrolled
+        };
+        duress(
+            &mut panel,
+            DuressMessage::StateLoaded(Some(read), generation, began),
+        );
+        assert!(
+            panel
+                .duress_state
+                .as_ref()
+                .is_some_and(|s| s.enrolled && !s.this_device_registered),
+            "a read still true after an orphan cleanup was dropped"
+        );
     }
 
     #[test]
