@@ -7154,9 +7154,10 @@ mod fork_auth_dispatch_tests {
     }
 
     /// A login accepted in one launcher reaches a sibling launcher signed in
-    /// with a Duress enrollment in flight. Only another account resets it.
+    /// with a Duress enrollment in flight. It resets that launcher's session,
+    /// for the same account as for another.
     #[test]
-    fn accepted_home_login_keeps_a_same_account_sibling_launcher_session() {
+    fn accepted_home_login_resets_a_sibling_launcher_session() {
         use crate::app::state::connect::account::ConnectFlowStep;
         // GUI updates reach teardown paths that close the process-global session.
         let _guard = crate::app::session::test_guard();
@@ -7256,17 +7257,11 @@ mod fork_auth_dispatch_tests {
                         unreachable!()
                     };
                     let account = &sibling.connect_account;
-                    if signed_in_user == 7 {
-                        assert_eq!(account.session_generation(), generation);
-                        assert!(matches!(account.step, ConnectFlowStep::Dashboard));
-                        assert!(account.duress_enroll.as_ref().is_some_and(|w| w.submitting));
-                        assert_eq!(account.client.token(), Some("new-session"));
-                    } else {
-                        assert_ne!(account.session_generation(), generation);
-                        assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
-                        assert!(account.user.is_none());
-                        assert!(account.duress_enroll.is_none());
-                    }
+                    assert_ne!(account.session_generation(), generation);
+                    assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
+                    assert!(account.user.is_none());
+                    assert!(account.duress_enroll.is_none());
+                    assert_eq!(account.client.token(), Some("new-session"));
                     drop(gui);
                     std::fs::remove_dir_all(root_path).unwrap();
                 }

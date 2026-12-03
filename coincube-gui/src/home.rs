@@ -843,13 +843,11 @@ impl Home {
     /// A sibling tab has just accepted a Connect login or token refresh.
     /// Reuse that accepted bearer instead of starting another keyring refresh:
     /// concurrent refreshes can rotate the token while a Cube is opening.
-    /// A sign-in to the account already signed in here keeps its session and
-    /// re-reads its Duress state (`ConnectAccountPanel::rotate_shared_token`).
-    pub(crate) fn adopt_connect_session(&mut self, user_id: u32, token: &str) -> Task<Message> {
-        if let Some(recheck) = self.connect_account.rotate_shared_token(user_id, token) {
-            self.connect_account.invalidate_auth();
-            return map_connect_task(recheck);
-        }
+    /// The session is replaced even when the sibling signed in to the account
+    /// already signed in here: a request sent with the old bearer may still
+    /// be refused, and that refusal must land as stale, not sign the new
+    /// session out and scrub it from `connect.json`.
+    pub(crate) fn adopt_connect_session(&mut self, token: &str) -> Task<Message> {
         let mut client = self.connect_account.client.clone();
         client.set_token(token);
         self.adopt_connect_client(client)

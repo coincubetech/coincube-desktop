@@ -2184,8 +2184,8 @@ impl Tab {
         // App::stop would also stop unrelated globally managed Tor.
         let (mut home, startup) = Home::new_for_chain(datadir, Some(cube.network));
         let adopted = match change {
-            AuthChange::SignIn { user_id, token } if !capability_revoked && !originated => {
-                home.adopt_connect_session(*user_id, token)
+            AuthChange::SignIn { token, .. } if !capability_revoked && !originated => {
+                home.adopt_connect_session(token)
             }
             _ => Task::none(),
         };
@@ -2204,9 +2204,9 @@ impl Tab {
         originated: bool,
     ) -> Task<Message> {
         match change {
-            AuthChange::SignIn { user_id, token } if !originated => home
-                .adopt_connect_session(*user_id, token)
-                .map(Message::Launch),
+            AuthChange::SignIn { token, .. } if !originated => {
+                home.adopt_connect_session(token).map(Message::Launch)
+            }
             AuthChange::LogOut if !originated => {
                 home.on_global_connect_logout().map(Message::Launch)
             }
@@ -11532,74 +11532,30 @@ mod launcher_sibling_sign_in_tests {
     }
 
     #[test]
-    fn a_same_account_sibling_sign_in_keeps_the_home_session() {
-        let root = temp_root("same");
-        let mut tab = enrolling_home_tab(&root, 7);
-        let generation = home(&mut tab).connect_account.session_generation();
-        let epoch = home(&mut tab).connect_account.auth_epoch();
+    fn a_sibling_sign_in_resets_the_home_session() {
+        for user_id in [7, 8] {
+            let root = temp_root("reset");
+            let mut tab = enrolling_home_tab(&root, 7);
+            let generation = home(&mut tab).connect_account.session_generation();
+            let epoch = home(&mut tab).connect_account.auth_epoch();
 
-        sign_in(&mut tab, 7, "rotated-bearer");
+            sign_in(&mut tab, user_id, "new-bearer");
 
-        let account = &home(&mut tab).connect_account;
-        assert_eq!(account.session_generation(), generation);
-        assert!(account.auth_epoch() > epoch);
-        assert!(matches!(account.step, ConnectFlowStep::Dashboard));
-        assert_eq!(account.user.as_ref().map(|user| user.id), Some(7));
-        assert!(account.duress_enroll.as_ref().is_some_and(|w| w.submitting));
-        assert_eq!(
-            account
-                .authenticated_client()
-                .and_then(|client| client.token().map(str::to_owned)),
-            Some("rotated-bearer".into())
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn another_account_signing_in_resets_the_home_session() {
-        let root = temp_root("other");
-        let mut tab = enrolling_home_tab(&root, 7);
-        let generation = home(&mut tab).connect_account.session_generation();
-
-        sign_in(&mut tab, 8, "other-bearer");
-
-        let home = home(&mut tab);
-        let account = &home.connect_account;
-        assert_ne!(account.session_generation(), generation);
-        assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
-        assert!(account.user.is_none());
-        assert!(account.duress_enroll.is_none());
-        assert!(enroll_result(home, generation).is_empty());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// The server accepts the enrollment, then a sibling signs in to the same
-    /// account before Home writes the duress PIN: it is written, once.
-    #[test]
-    fn an_enrollment_finished_across_a_same_account_sign_in_is_armed_once() {
-        let root = temp_root("armed");
-        write_one_cube(&root);
-        let mut tab = enrolling_home_tab(&root, 7);
-        let generation = home(&mut tab).connect_account.session_generation();
-
-        let mut payloads = enroll_result(home(&mut tab), generation);
-        assert_eq!(payloads.len(), 1);
-        sign_in(&mut tab, 7, "rotated-bearer");
-        assert!(enroll_result(home(&mut tab), generation).is_empty());
-
-        let persisted = drain(
-            home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
-        );
-        assert!(persisted.iter().any(|message| matches!(
-            message,
-            home::Message::View(home::ViewMessage::ConnectAccount(
-                ConnectAccountMessage::Duress(DuressMessage::EnrollmentPersisted)
-            ))
-        )));
-        let state = DuressLocalState::load(&root).unwrap();
-        assert!(state.enrolled);
-        assert_eq!(state.account_id.as_deref(), Some("7"));
-        let _ = std::fs::remove_dir_all(root);
+            let home = home(&mut tab);
+            let account = &home.connect_account;
+            assert_ne!(account.session_generation(), generation, "{}", user_id);
+            assert!(account.auth_epoch() > epoch, "{}", user_id);
+            assert!(
+                matches!(account.step, ConnectFlowStep::CheckingSession),
+                "{}",
+                user_id
+            );
+            assert!(account.user.is_none(), "{}", user_id);
+            assert!(account.duress_enroll.is_none(), "{}", user_id);
+            assert_eq!(account.client.token(), Some("new-bearer"), "{}", user_id);
+            assert!(enroll_result(home, generation).is_empty(), "{}", user_id);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// A sibling logs out, then signs back in to the same account: Home is
@@ -11613,7 +11569,7 @@ mod launcher_sibling_sign_in_tests {
         drop(tab.invalidate_fork_session(AuthChange::LogOut, false));
         let logged_out = home(&mut tab).connect_account.session_generation();
         assert!(home(&mut tab).connect_account.duress_enroll.is_none());
-        sign_in(&mut tab, 7, "rotated-bearer");
+        sign_in(&mut tab, 7, "new-bearer");
 
         let home = home(&mut tab);
         let account = &home.connect_account;
@@ -11625,80 +11581,32 @@ mod launcher_sibling_sign_in_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// The same order with another account signing in: nothing is written.
+    /// The server accepts the enrollment, then a sibling signs in, to this
+    /// account or another, before Home writes the duress PIN: the sign-in
+    /// replaced the session, so nothing is written.
     #[test]
-    fn an_enrollment_finished_across_another_accounts_sign_in_is_not_armed() {
-        let root = temp_root("refused");
-        write_one_cube(&root);
-        let mut tab = enrolling_home_tab(&root, 7);
-        let generation = home(&mut tab).connect_account.session_generation();
+    fn an_enrollment_finished_across_a_sibling_sign_in_is_not_armed() {
+        for user_id in [7, 8] {
+            let root = temp_root("refused");
+            write_one_cube(&root);
+            let mut tab = enrolling_home_tab(&root, 7);
+            let generation = home(&mut tab).connect_account.session_generation();
 
-        let mut payloads = enroll_result(home(&mut tab), generation);
-        assert_eq!(payloads.len(), 1);
-        sign_in(&mut tab, 8, "other-bearer");
+            let mut payloads = enroll_result(home(&mut tab), generation);
+            assert_eq!(payloads.len(), 1);
+            sign_in(&mut tab, user_id, "new-bearer");
 
-        let persisted = drain(
-            home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
-        );
-        assert!(persisted.is_empty());
-        assert_eq!(
-            DuressLocalState::load(&root).unwrap(),
-            DuressLocalState::default()
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// The sibling's sign-in finds the account in active duress: Home moves to
-    /// recovery, and an enrollment the server accepted is still armed, once.
-    #[test]
-    fn a_same_account_sign_in_into_active_duress_routes_home_to_recovery_and_arms_once() {
-        let server = httpmock::MockServer::start();
-        let reread = server.mock(|when, then| {
-            when.method(httpmock::Method::GET)
-                .path("/api/v1/connect/duress")
-                .header("authorization", "Bearer rotated-bearer");
-            then.status(200).json_body(serde_json::json!({
-                "success": true,
-                "data": {"active": true, "enrolled": true, "thisDeviceRegistered": true}
-            }));
-        });
-        let root = temp_root("recovery");
-        write_one_cube(&root);
-        let mut tab = enrolling_home_tab(&root, 7);
-        let mut client = crate::services::coincube::CoincubeClient::for_test(server.base_url());
-        client.set_token("first-bearer");
-        home(&mut tab).connect_account.client = client;
-        let generation = home(&mut tab).connect_account.session_generation();
-
-        let rechecked = drain(tab.invalidate_fork_session(
-            AuthChange::SignIn {
-                user_id: 7,
-                token: zeroize::Zeroizing::new("rotated-bearer".into()),
-            },
-            false,
-        ));
-        reread.assert();
-        assert_eq!(rechecked.len(), 1);
-        for message in rechecked {
-            let Message::Launch(message) = message else {
-                panic!("the Duress re-read belongs to the launcher");
-            };
-            assert!(drain(home(&mut tab).update(message)).is_empty());
+            let persisted = drain(
+                home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
+            );
+            assert!(persisted.is_empty(), "{}", user_id);
+            assert_eq!(
+                DuressLocalState::load(&root).unwrap(),
+                DuressLocalState::default(),
+                "{}",
+                user_id
+            );
+            let _ = std::fs::remove_dir_all(root);
         }
-
-        let account = &home(&mut tab).connect_account;
-        assert!(matches!(
-            account.step,
-            ConnectFlowStep::DuressRecovery { .. }
-        ));
-        assert_eq!(account.session_generation(), generation);
-        let mut payloads = enroll_result(home(&mut tab), generation);
-        assert_eq!(payloads.len(), 1);
-        assert!(enroll_result(home(&mut tab), generation).is_empty());
-        drop(drain(home(&mut tab).update(
-            home::Message::PersistDuressEnrollment(payloads.remove(0)),
-        )));
-        assert!(DuressLocalState::load(&root).unwrap().enrolled);
-        let _ = std::fs::remove_dir_all(root);
     }
 }
