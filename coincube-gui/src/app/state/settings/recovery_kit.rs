@@ -2497,6 +2497,10 @@ fn restore_entry_on_upload_error(flow: &mut RecoveryKitState, err: &str) {
 /// must produce a byte-identical Kit to the one Settings produces later — same
 /// blob version, same KDF params, same scheme string. One function is how that
 /// stays true.
+///
+/// Since CDSK-33 the creation flow seals with `kit_file::pack` instead, and
+/// the only caller left is the native recovery runner.
+#[cfg(feature = "integration-tests")]
 pub(crate) async fn encrypt_and_upload(
     client: CoincubeClient,
     cube_id_num: u64,
