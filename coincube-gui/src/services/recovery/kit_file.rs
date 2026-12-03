@@ -5,14 +5,14 @@
 //! and restore without Connect. Each part is the same base64 envelope
 //! ([`super::envelope`]) that Connect stores in `encrypted_cube_seed` and
 //! `encrypted_wallet_descriptor`, so one [`pack`] call can feed both the file
-//! and a Connect upload.
+//! and a Connect upload ([`PackedKit::connect_parts`]).
 //!
 //! ```text
 //! {
 //!   "format": "coincube-recovery-kit",
 //!   "version": 1,
 //!   "cube_id": "<the id both parts are bound to>",
-//!   "network": "bitcoin",
+//!   "network": "<the Connect network name the seed part records>",
 //!   "created_at": "2026-12-02T18:04:05Z",
 //!   "includes_wallet_descriptor": true,
 //!   "encrypted_cube_seed": "<base64 envelope>",
@@ -23,16 +23,32 @@
 //! The first six fields are plain metadata. They let the reader refuse a file
 //! that is not a kit, a kit from a newer format and a kit for another network
 //! before it asks for the password ([`read_header`]). None of them is trusted:
-//! `cube_id` is part of each envelope's authenticated data, and [`unpack`]
-//! checks `network` and `includes_wallet_descriptor` against what decrypts.
+//!
+//! - `cube_id` is part of each envelope's authenticated data. Only version 2
+//!   envelopes bind it, so a kit file holds nothing older.
+//! - [`unpack`] checks `network` and `includes_wallet_descriptor` against what
+//!   the password opened.
+//! - `created_at` is never authenticated. It stays a claim, good for showing
+//!   and nothing else.
+//!
+//! What the format cannot tell apart: two kits made for the same Cube under
+//! the same password. A seed part from one and a wallet part from the other
+//! open together. Both belong to the same Cube, and only someone who already
+//! holds both files can pair them.
+//!
+//! For callers: check a file's size against [`MAX_KIT_FILE_BYTES`] before
+//! reading it into memory, and run [`pack`] and [`unpack`] off the UI thread,
+//! since each part costs one Argon2id derivation.
 //!
 //! This module is UI-free and network-free, and it never logs.
 
+use base64::Engine;
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::envelope::{encrypt, KdfParams};
+use super::envelope::{encrypt, KdfParams, ENVELOPE_VERSION_V2, KDF_ID_ARGON2ID_V1};
+use super::imported::IMPORTED_BLOB_VERSION;
 use super::plaintext::{SeedBlob, BLOB_VERSION};
 use super::restore::{
     decrypt_seed_blob, decrypt_wallet_descriptor_blob, RecoveredWalletBlob, RestoreError,
@@ -52,26 +68,34 @@ pub const KIT_FILE_VERSION: u32 = 1;
 pub const MAX_KIT_FILE_BYTES: usize = 1024 * 1024;
 
 /// The Argon2id cost [`pack`] seals both parts with: the same as a kit made
-/// for Connect.
+/// for Connect. A part that asks for more than this is refused unopened.
 const PACK_PARAMS: KdfParams = KdfParams::SEED;
 
-/// Why a kit file could not be written or read.
+/// One of a kit's two encrypted parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KitPart {
+    Seed,
+    WalletDescriptor,
+}
+
+/// Why a kit file could not be written or read. No variant carries anything
+/// a kit protects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KitFileError {
     /// The bytes are not a Recovery Kit file at all.
     NotAKitFile,
     /// A kit file in a format this client does not read, usually a newer one.
     UnsupportedVersion { found: u64 },
-    /// The file names itself a kit but its fields are missing or disagree
-    /// with what decrypted.
+    /// The file names itself a kit but its fields are missing, malformed or
+    /// disagree with what decrypted.
     Damaged,
     /// A part did not decrypt: the password is wrong or the file was changed.
     /// The two are not told apart, by design (see [`super::RecoveryError`]).
     BadPasswordOrCorrupt,
     /// A part decrypted but holds contents this client does not read, such as
     /// a newer blob version.
-    UnsupportedContents(String),
-    /// The kit could not be written. Never carries secrets.
+    UnsupportedContents(KitPart),
+    /// The kit could not be written.
     Write(String),
 }
 
@@ -88,9 +112,14 @@ impl std::fmt::Display for KitFileError {
                 f,
                 "the recovery password is incorrect or the Recovery Kit file is damaged"
             ),
-            Self::UnsupportedContents(what) => {
-                write!(f, "the Recovery Kit holds unsupported contents: {what}")
-            }
+            Self::UnsupportedContents(KitPart::Seed) => write!(
+                f,
+                "the Recovery Kit's seed part is in a form this client does not read"
+            ),
+            Self::UnsupportedContents(KitPart::WalletDescriptor) => write!(
+                f,
+                "the Recovery Kit's wallet descriptor part is in a form this client does not read"
+            ),
             Self::Write(why) => write!(f, "could not write the Recovery Kit: {why}"),
         }
     }
@@ -107,16 +136,30 @@ pub enum KitCompleteness {
     Full,
 }
 
+/// The id a kit's parts are bound to.
+///
+/// Connect opens a kit with the Cube's Connect id, so only parts sealed to
+/// that id can ever be restored from Connect. A Cube that Connect has never
+/// seen is sealed to its local id, and its kit lives in a file alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KitCubeId<'a> {
+    /// The Cube's id on Connect.
+    Connect(u64),
+    /// The Cube's local id, for a Cube not registered with Connect.
+    Local(&'a str),
+}
+
 /// A kit file's plain metadata. Read it with [`read_header`] before asking
-/// for the password. Treat every field as a claim until [`unpack`] succeeds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// for the password. Treat every field as a claim until [`unpack`] succeeds,
+/// and `created_at` as a claim even then.
+#[derive(Clone, PartialEq, Eq)]
 pub struct KitFileHeader {
     /// The file format version.
     pub version: u32,
     /// The id both parts are bound to: the Connect Cube id for a Cube that
     /// has one, otherwise the Cube's local id.
     pub cube_id: String,
-    /// The network name as the seed part records it, such as `bitcoin`.
+    /// The Connect network name, as the seed part records it.
     pub network: String,
     /// When the kit was made, RFC 3339 in UTC.
     pub created_at: String,
@@ -134,18 +177,64 @@ impl KitFileHeader {
     }
 }
 
+// The Cube id is redacted, as the blob types redact theirs.
+impl std::fmt::Debug for KitFileHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KitFileHeader")
+            .field("version", &self.version)
+            .field("cube_id", &"<redacted>")
+            .field("network", &self.network)
+            .field("created_at", &self.created_at)
+            .field(
+                "includes_wallet_descriptor",
+                &self.includes_wallet_descriptor,
+            )
+            .finish()
+    }
+}
+
 /// A freshly sealed kit: both parts encrypted under one password in one call.
 ///
-/// The two envelope strings are exactly what Connect stores, so the caller
-/// can upload them and write [`PackedKit::to_file_bytes`] from the same seal.
-#[derive(Debug, Clone)]
+/// Only [`pack`] makes one, and nothing can change it afterwards, so a kit
+/// file and a Connect upload written from it always hold parts from the same
+/// seal.
+#[derive(Clone)]
 pub struct PackedKit {
-    pub header: KitFileHeader,
-    pub encrypted_cube_seed: String,
-    pub encrypted_wallet_descriptor: Option<String>,
+    header: KitFileHeader,
+    connect_cube_id: Option<u64>,
+    encrypted_cube_seed: String,
+    encrypted_wallet_descriptor: Option<String>,
+}
+
+/// A sealed kit's two parts as Connect stores them, with the Cube id Connect
+/// will open them with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectKitParts<'a> {
+    pub cube_id: u64,
+    pub encrypted_cube_seed: &'a str,
+    pub encrypted_wallet_descriptor: Option<&'a str>,
 }
 
 impl PackedKit {
+    /// The plain metadata the kit file will carry.
+    pub fn header(&self) -> &KitFileHeader {
+        &self.header
+    }
+
+    pub fn completeness(&self) -> KitCompleteness {
+        self.header.completeness()
+    }
+
+    /// The parts to upload to Connect, or `None` for a kit sealed to a local
+    /// Cube id: Connect could never open that one.
+    pub fn connect_parts(&self) -> Option<ConnectKitParts<'_>> {
+        self.connect_cube_id.map(|cube_id| ConnectKitParts {
+            cube_id,
+            encrypted_cube_seed: &self.encrypted_cube_seed,
+            encrypted_wallet_descriptor: self.encrypted_wallet_descriptor.as_deref(),
+        })
+    }
+
     /// The kit file's bytes.
     pub fn to_file_bytes(&self) -> Result<Vec<u8>, KitFileError> {
         let file = KitFileJson {
@@ -162,6 +251,16 @@ impl PackedKit {
             .map_err(|e| KitFileError::Write(format!("serialize kit file: {e}")))?;
         bytes.push(b'\n');
         Ok(bytes)
+    }
+}
+
+// The ciphertext is left out: it is long, and it is the kit.
+impl std::fmt::Debug for PackedKit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackedKit")
+            .field("header", &self.header)
+            .field("for_connect", &self.connect_cube_id.is_some())
+            .finish()
     }
 }
 
@@ -200,13 +299,13 @@ struct KitFileJson {
 /// there is one, both freshly encrypted under `password` and bound to
 /// `cube_id`. There is no way to seal the wallet part on its own.
 ///
-/// `cube_id` is the Connect Cube id for a Cube registered with Connect, so
-/// the same parts can be uploaded there, and the Cube's local id otherwise.
+/// Pass [`KitCubeId::Connect`] for a Cube registered with Connect, so the
+/// same parts can be uploaded there, and [`KitCubeId::Local`] otherwise.
 pub fn pack(
     seed: &SeedBlob,
     wallet: Option<&RecoveredWalletBlob>,
     password: &Zeroizing<String>,
-    cube_id: &str,
+    cube_id: KitCubeId<'_>,
     created_at: DateTime<Utc>,
 ) -> Result<PackedKit, KitFileError> {
     pack_with_params(seed, wallet, password, cube_id, created_at, PACK_PARAMS)
@@ -216,13 +315,22 @@ fn pack_with_params(
     seed: &SeedBlob,
     wallet: Option<&RecoveredWalletBlob>,
     password: &Zeroizing<String>,
-    cube_id: &str,
+    cube_id: KitCubeId<'_>,
     created_at: DateTime<Utc>,
     params: KdfParams,
 ) -> Result<PackedKit, KitFileError> {
-    if cube_id.is_empty() {
-        return Err(KitFileError::Write("the Cube has no id".to_string()));
-    }
+    let (bound_to, connect_cube_id) = match cube_id {
+        KitCubeId::Connect(id) => (id.to_string(), Some(id)),
+        KitCubeId::Local(id) => {
+            // A local id made of digits alone would read as a Connect id.
+            if id.is_empty() || id.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(KitFileError::Write(
+                    "the Cube's local id is empty or reads as a Connect id".to_string(),
+                ));
+            }
+            (id.to_string(), None)
+        }
+    };
     if seed.version != BLOB_VERSION {
         return Err(KitFileError::Write(format!(
             "seed blob version {} is not the version this client writes",
@@ -230,6 +338,15 @@ fn pack_with_params(
         )));
     }
     if let Some(wallet) = wallet {
+        let (version, expected) = match wallet {
+            RecoveredWalletBlob::Vault(blob) => (blob.version, BLOB_VERSION),
+            RecoveredWalletBlob::Imported(blob) => (blob.version, IMPORTED_BLOB_VERSION),
+        };
+        if version != expected {
+            return Err(KitFileError::Write(format!(
+                "wallet descriptor blob version {version} is not the version this client writes"
+            )));
+        }
         let cube = wallet_cube(wallet);
         if cube.0 != seed.cube.uuid || cube.1 != seed.cube.network {
             return Err(KitFileError::Write(
@@ -244,7 +361,7 @@ fn pack_with_params(
         serde_json::to_vec(seed)
             .map_err(|e| KitFileError::Write(format!("serialize seed: {e}")))?,
     );
-    let encrypted_cube_seed = encrypt(&seed_bytes, password, params, cube_id)
+    let encrypted_cube_seed = encrypt(&seed_bytes, password, params, &bound_to)
         .map_err(|e| KitFileError::Write(format!("encrypt seed: {e}")))?;
 
     let encrypted_wallet_descriptor = match wallet {
@@ -258,30 +375,38 @@ fn pack_with_params(
                 .map_err(|e| KitFileError::Write(format!("serialize descriptor: {e}")))?,
             );
             Some(
-                encrypt(&bytes, password, params, cube_id)
+                encrypt(&bytes, password, params, &bound_to)
                     .map_err(|e| KitFileError::Write(format!("encrypt descriptor: {e}")))?,
             )
         }
     };
 
-    Ok(PackedKit {
+    let packed = PackedKit {
         header: KitFileHeader {
             version: KIT_FILE_VERSION,
-            cube_id: cube_id.to_string(),
+            cube_id: bound_to,
             network: seed.cube.network.clone(),
             created_at: created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             includes_wallet_descriptor: encrypted_wallet_descriptor.is_some(),
         },
+        connect_cube_id,
         encrypted_cube_seed,
         encrypted_wallet_descriptor,
-    })
+    };
+    // A kit this client could not read back is not handed out.
+    if packed.to_file_bytes()?.len() > MAX_KIT_FILE_BYTES {
+        return Err(KitFileError::Write(
+            "the kit is larger than a kit file may be".to_string(),
+        ));
+    }
+    Ok(packed)
 }
 
 /// Reads a kit file's plain metadata without the password.
 ///
-/// Refuses bytes that are not a kit file and a kit in a format this client
-/// does not read. The caller compares [`KitFileHeader::network`] with the
-/// network it is restoring on.
+/// Refuses bytes that are not a kit file, a kit in a format this client does
+/// not read, and a kit whose fields or parts are malformed. The caller
+/// compares [`KitFileHeader::network`] with the network it is restoring on.
 pub fn read_header(bytes: &[u8]) -> Result<KitFileHeader, KitFileError> {
     parse(bytes).map(|file| header_of(&file))
 }
@@ -296,11 +421,12 @@ pub fn unpack(bytes: &[u8], password: &Zeroizing<String>) -> Result<UnpackedKit,
     let header = header_of(&file);
 
     let seed = decrypt_seed_blob(&file.encrypted_cube_seed, password, &file.cube_id)
-        .map_err(open_error)?;
+        .map_err(|e| open_error(e, KitPart::Seed))?;
     let wallet = match &file.encrypted_wallet_descriptor {
         None => None,
         Some(part) => Some(
-            decrypt_wallet_descriptor_blob(part, password, &file.cube_id).map_err(open_error)?,
+            decrypt_wallet_descriptor_blob(part, password, &file.cube_id)
+                .map_err(|e| open_error(e, KitPart::WalletDescriptor))?,
         ),
     };
 
@@ -325,28 +451,31 @@ pub fn unpack(bytes: &[u8], password: &Zeroizing<String>) -> Result<UnpackedKit,
 
 /// The name a kit file is saved under: `{Cube name} Recovery Kit {date}.cubekit`.
 ///
-/// Characters a file system refuses are replaced, so the name is safe on
-/// macOS, Windows and Linux.
+/// Characters a file system refuses are replaced and the Cube's name is cut
+/// to fit, so the whole name is safe on macOS, Windows and Linux.
 pub fn file_name(cube_name: &str, date: NaiveDate) -> String {
-    const MAX_NAME_CHARS: usize = 60;
+    // File systems cap a name at 255 bytes. The rest of the name is 32.
+    const MAX_NAME_BYTES: usize = 120;
     let cleaned: String = cube_name
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
             c if c.is_control() => ' ',
+            // Characters that reorder or hide the text around them.
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => ' ',
             c => c,
         })
         .collect();
-    let cleaned = cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_matches(|c| c == '.' || c == ' ')
-        .chars()
-        .take(MAX_NAME_CHARS)
-        .collect::<String>();
-    let cleaned = cleaned.trim_end();
-    let name = if cleaned.is_empty() { "Cube" } else { cleaned };
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut name = String::new();
+    for c in cleaned.trim_matches(['.', ' ']).chars() {
+        if name.len() + c.len_utf8() > MAX_NAME_BYTES {
+            break;
+        }
+        name.push(c);
+    }
+    let name = name.trim_end_matches(['.', ' ']);
+    let name = if name.is_empty() { "Cube" } else { name };
     format!(
         "{name} Recovery Kit {}.{KIT_FILE_EXTENSION}",
         date.format("%Y-%m-%d")
@@ -374,13 +503,41 @@ fn parse(bytes: &[u8]) -> Result<KitFileJson, KitFileError> {
     let file: KitFileJson = serde_json::from_slice(bytes).map_err(|_| KitFileError::Damaged)?;
     if file.cube_id.is_empty()
         || file.network.is_empty()
-        || file.encrypted_cube_seed.is_empty()
-        || file.encrypted_wallet_descriptor.as_deref() == Some("")
+        || DateTime::parse_from_rfc3339(&file.created_at).is_err()
         || file.includes_wallet_descriptor != file.encrypted_wallet_descriptor.is_some()
     {
         return Err(KitFileError::Damaged);
     }
+    check_part(&file.encrypted_cube_seed)?;
+    if let Some(part) = &file.encrypted_wallet_descriptor {
+        check_part(part)?;
+    }
     Ok(file)
+}
+
+/// Refuses a part that is not an envelope this module writes, before any key
+/// is derived for it.
+///
+/// A kit file holds version 2 envelopes only: an older envelope is not bound
+/// to a Cube id, so the file's `cube_id` would go unchecked. A part may not
+/// ask for more key-derivation work than [`pack`] spends, so a hostile file
+/// cannot cost more than a real one.
+fn check_part(part_b64: &str) -> Result<(), KitFileError> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(part_b64)
+        .map_err(|_| KitFileError::Damaged)?;
+    // version, kdf id, memory (u32, big-endian), time cost, parallelism.
+    if raw.len() < 8 || raw[0] != ENVELOPE_VERSION_V2 || raw[1] != KDF_ID_ARGON2ID_V1 {
+        return Err(KitFileError::Damaged);
+    }
+    let memory_kib = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
+    if memory_kib > PACK_PARAMS.memory_kib
+        || raw[6] > PACK_PARAMS.t_cost
+        || raw[7] > PACK_PARAMS.p_cost
+    {
+        return Err(KitFileError::Damaged);
+    }
+    Ok(())
 }
 
 fn header_of(file: &KitFileJson) -> KitFileHeader {
@@ -404,11 +561,12 @@ fn wallet_cube(wallet: &RecoveredWalletBlob) -> (&str, &str) {
 }
 
 /// A part that will not open is a wrong password or a changed file, and the
-/// two are reported as one. Only a part that opened and then failed to parse
-/// is reported differently.
-fn open_error(e: RestoreError) -> KitFileError {
+/// two are reported as one. A part that opened and then failed to parse is
+/// reported by name only: the parser's own message can quote what it read,
+/// and what it read is the kit.
+fn open_error(e: RestoreError, part: KitPart) -> KitFileError {
     match e {
-        RestoreError::BlobParse(what) => KitFileError::UnsupportedContents(what),
+        RestoreError::BlobParse(_) => KitFileError::UnsupportedContents(part),
         _ => KitFileError::BadPasswordOrCorrupt,
     }
 }
@@ -422,14 +580,16 @@ mod tests {
     };
     use crate::services::recovery::{decrypt_descriptor_blob, RecoveryError};
 
-    // Cheap Argon2id cost so the suite stays fast. `pack` itself uses
-    // `KdfParams::SEED`; `pack_uses_the_connect_kit_cost` pins that.
+    // Cheap Argon2id cost so the suite stays fast. `pack` itself seals with
+    // `KdfParams::SEED`; `pack_seals_at_the_connect_kit_cost` runs it for real.
     const TEST_PARAMS: KdfParams = KdfParams {
         memory_kib: 512,
         t_cost: 1,
         p_cost: 1,
     };
-    const CUBE_ID: &str = "4217";
+    const CONNECT_ID: u64 = 4217;
+    /// What an envelope sealed for `CONNECT_ID` is bound to.
+    const BOUND_TO: &str = "4217";
     const CUBE_UUID: &str = "0e2b7d0a-3f5c-4a67-9d1e-2b6c8f4a1d33";
     const PHRASE: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -450,7 +610,7 @@ mod tests {
             cube: SeedBlobCube {
                 uuid: CUBE_UUID.to_string(),
                 name: "Family Cube".to_string(),
-                network: "bitcoin".to_string(),
+                network: "mainnet".to_string(),
                 created_at: "2026-11-30T09:00:00Z".to_string(),
                 lightning_address: None,
             },
@@ -483,19 +643,23 @@ mod tests {
     }
 
     fn vault() -> RecoveredWalletBlob {
-        vault_on(CUBE_UUID, "bitcoin")
+        vault_on(CUBE_UUID, "mainnet")
     }
 
-    fn packed(wallet: Option<&RecoveredWalletBlob>) -> PackedKit {
+    fn packed_for(cube_id: KitCubeId<'_>, wallet: Option<&RecoveredWalletBlob>) -> PackedKit {
         pack_with_params(
             &seed(),
             wallet,
             &password(),
-            CUBE_ID,
+            cube_id,
             made_at(),
             TEST_PARAMS,
         )
         .unwrap()
+    }
+
+    fn packed(wallet: Option<&RecoveredWalletBlob>) -> PackedKit {
+        packed_for(KitCubeId::Connect(CONNECT_ID), wallet)
     }
 
     /// The file as JSON, for tests that change one field.
@@ -507,14 +671,22 @@ mod tests {
         serde_json::to_vec(value).unwrap()
     }
 
+    /// A part's envelope bytes with one of them changed.
+    fn with_byte(part: &str, at: usize, value: u8) -> String {
+        let engine = base64::engine::general_purpose::STANDARD;
+        let mut raw = engine.decode(part).unwrap();
+        raw[at] = value;
+        engine.encode(raw)
+    }
+
     #[test]
     fn a_partial_kit_round_trips() {
         let file = packed(None).to_file_bytes().unwrap();
 
         let header = read_header(&file).unwrap();
         assert_eq!(header.version, KIT_FILE_VERSION);
-        assert_eq!(header.cube_id, CUBE_ID);
-        assert_eq!(header.network, "bitcoin");
+        assert_eq!(header.cube_id, BOUND_TO);
+        assert_eq!(header.network, "mainnet");
         assert_eq!(header.created_at, "2026-12-02T18:04:05Z");
         assert!(!header.includes_wallet_descriptor);
         assert_eq!(header.completeness(), KitCompleteness::Partial);
@@ -529,9 +701,12 @@ mod tests {
 
     #[test]
     fn a_full_kit_round_trips() {
-        let file = packed(Some(&vault())).to_file_bytes().unwrap();
+        let kit = packed(Some(&vault()));
+        assert_eq!(kit.completeness(), KitCompleteness::Full);
+        let file = kit.to_file_bytes().unwrap();
 
         let header = read_header(&file).unwrap();
+        assert_eq!(&header, kit.header());
         assert!(header.includes_wallet_descriptor);
         assert_eq!(header.completeness(), KitCompleteness::Full);
 
@@ -551,59 +726,121 @@ mod tests {
     #[test]
     fn both_parts_are_sealed_under_the_one_password_in_one_call() {
         let kit = packed(Some(&vault()));
-        let wallet_part = kit.encrypted_wallet_descriptor.as_deref().unwrap();
+        let parts = kit.connect_parts().unwrap();
+        let wallet_part = parts.encrypted_wallet_descriptor.unwrap();
 
         // Each part opens with the password alone, and neither opens with
         // another one.
-        decrypt_seed_blob(&kit.encrypted_cube_seed, &password(), CUBE_ID).unwrap();
-        decrypt_descriptor_blob(wallet_part, &password(), CUBE_ID).unwrap();
+        decrypt_seed_blob(parts.encrypted_cube_seed, &password(), BOUND_TO).unwrap();
+        decrypt_descriptor_blob(wallet_part, &password(), BOUND_TO).unwrap();
         let other = Zeroizing::new("CedarHarbor91Lantern".to_string());
-        assert!(decrypt_seed_blob(&kit.encrypted_cube_seed, &other, CUBE_ID).is_err());
-        assert!(decrypt_descriptor_blob(wallet_part, &other, CUBE_ID).is_err());
+        assert!(decrypt_seed_blob(parts.encrypted_cube_seed, &other, BOUND_TO).is_err());
+        assert!(decrypt_descriptor_blob(wallet_part, &other, BOUND_TO).is_err());
 
         // Each part has its own salt and nonce, and a second seal reuses none.
-        assert_ne!(kit.encrypted_cube_seed, wallet_part);
+        assert_ne!(parts.encrypted_cube_seed, wallet_part);
         assert_ne!(
-            kit.encrypted_cube_seed,
-            packed(Some(&vault())).encrypted_cube_seed
+            parts.encrypted_cube_seed,
+            packed(Some(&vault()))
+                .connect_parts()
+                .unwrap()
+                .encrypted_cube_seed
         );
     }
 
     #[test]
     fn the_file_carries_the_same_parts_connect_stores() {
         let kit = packed(Some(&vault()));
+        let parts = kit.connect_parts().unwrap();
         let file = json(&kit);
 
-        // The file's parts are the packed envelopes, byte for byte, and they
-        // open with the functions the Connect restore uses.
-        assert_eq!(file["encrypted_cube_seed"], kit.encrypted_cube_seed);
+        // The file's parts are the sealed envelopes, byte for byte, bound to
+        // the Connect Cube id, and they open with the functions the Connect
+        // restore uses.
+        assert_eq!(parts.cube_id, CONNECT_ID);
+        assert_eq!(file["cube_id"], BOUND_TO);
+        assert_eq!(file["encrypted_cube_seed"], parts.encrypted_cube_seed);
         assert_eq!(
             file["encrypted_wallet_descriptor"],
-            kit.encrypted_wallet_descriptor.clone().unwrap()
+            parts.encrypted_wallet_descriptor.unwrap()
         );
         let seed = decrypt_seed_blob(
             file["encrypted_cube_seed"].as_str().unwrap(),
             &password(),
-            CUBE_ID,
+            &CONNECT_ID.to_string(),
         )
         .unwrap();
         assert_eq!(seed.mnemonic.phrase, PHRASE);
         decrypt_wallet_descriptor_blob(
             file["encrypted_wallet_descriptor"].as_str().unwrap(),
             &password(),
-            CUBE_ID,
+            &CONNECT_ID.to_string(),
         )
         .unwrap();
 
         // A partial kit has no wallet field at all, as Connect has none.
-        assert!(json(&packed(None))
-            .get("encrypted_wallet_descriptor")
+        let partial = packed(None);
+        assert!(json(&partial).get("encrypted_wallet_descriptor").is_none());
+        assert!(partial
+            .connect_parts()
+            .unwrap()
+            .encrypted_wallet_descriptor
             .is_none());
     }
 
     #[test]
-    fn pack_uses_the_connect_kit_cost() {
-        assert_eq!(PACK_PARAMS, KdfParams::SEED);
+    fn a_kit_sealed_to_a_local_id_is_for_a_file_alone() {
+        let kit = packed_for(KitCubeId::Local(CUBE_UUID), Some(&vault()));
+
+        // Connect opens a kit with the Connect Cube id, so these parts are
+        // never offered for upload.
+        assert!(kit.connect_parts().is_none());
+        assert_eq!(kit.header().cube_id, CUBE_UUID);
+
+        let opened = unpack(&kit.to_file_bytes().unwrap(), &password()).unwrap();
+        assert_eq!(opened.seed.mnemonic.phrase, PHRASE);
+        assert_eq!(opened.completeness(), KitCompleteness::Full);
+
+        // A local id that reads as a Connect id, or none at all, is refused.
+        for id in ["", "4217", "0"] {
+            let err = pack_with_params(
+                &seed(),
+                None,
+                &password(),
+                KitCubeId::Local(id),
+                made_at(),
+                TEST_PARAMS,
+            )
+            .unwrap_err();
+            assert!(matches!(err, KitFileError::Write(_)), "{:?}", id);
+        }
+    }
+
+    #[test]
+    fn pack_seals_at_the_connect_kit_cost() {
+        // The one test that runs `pack` itself, at the real Argon2id cost.
+        let kit = pack(
+            &seed(),
+            None,
+            &password(),
+            KitCubeId::Connect(CONNECT_ID),
+            made_at(),
+        )
+        .unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(kit.connect_parts().unwrap().encrypted_cube_seed)
+            .unwrap();
+        assert_eq!(raw[0], ENVELOPE_VERSION_V2);
+        assert_eq!(raw[1], KDF_ID_ARGON2ID_V1);
+        assert_eq!(
+            u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]),
+            KdfParams::SEED.memory_kib
+        );
+        assert_eq!(raw[6], KdfParams::SEED.t_cost);
+        assert_eq!(raw[7], KdfParams::SEED.p_cost);
+
+        let opened = unpack(&kit.to_file_bytes().unwrap(), &password()).unwrap();
+        assert_eq!(opened.seed.mnemonic.phrase, PHRASE);
     }
 
     #[test]
@@ -622,29 +859,83 @@ mod tests {
     fn a_corrupted_part_opens_nothing() {
         let kit = packed(Some(&vault()));
         for field in ["encrypted_cube_seed", "encrypted_wallet_descriptor"] {
-            // One changed character inside the ciphertext.
+            // One changed byte in the ciphertext: the file still reads as a
+            // kit, and the part does not open.
             let mut file = json(&kit);
-            let mut part = file[field].as_str().unwrap().to_string();
-            let at = part.len() / 2;
-            let swap = if &part[at..at + 1] == "A" { "B" } else { "A" };
-            part.replace_range(at..at + 1, swap);
-            file[field] = part.into();
-            assert_eq!(
-                unpack(&bytes(&file), &password()).unwrap_err(),
-                KitFileError::BadPasswordOrCorrupt,
-                "{field} with one changed character"
-            );
+            let part = file[field].as_str().unwrap().to_string();
+            let last = base64::engine::general_purpose::STANDARD
+                .decode(&part)
+                .unwrap()
+                .len()
+                - 1;
+            for at in [40, last] {
+                file[field] = with_byte(&part, at, 0xA5).into();
+                assert!(read_header(&bytes(&file)).is_ok());
+                assert_eq!(
+                    unpack(&bytes(&file), &password()).unwrap_err(),
+                    KitFileError::BadPasswordOrCorrupt,
+                    "{} with byte {} changed",
+                    field,
+                    at
+                );
+            }
 
-            // A part cut short, and one that is not base64.
+            // A part cut short, and one that is not base64, are caught before
+            // the password is asked for.
             for broken in ["AgE=", "not base64 at all"] {
                 let mut file = json(&kit);
                 file[field] = broken.into();
                 assert_eq!(
+                    read_header(&bytes(&file)).unwrap_err(),
+                    KitFileError::Damaged,
+                    "{} = {:?}",
+                    field,
+                    broken
+                );
+                assert_eq!(
                     unpack(&bytes(&file), &password()).unwrap_err(),
-                    KitFileError::BadPasswordOrCorrupt,
-                    "{field} = {broken:?}"
+                    KitFileError::Damaged
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_part_that_is_not_an_envelope_this_client_writes_is_refused_unopened() {
+        let kit = packed(Some(&vault()));
+        let seed_part = kit.connect_parts().unwrap().encrypted_cube_seed.to_string();
+        // [byte, value]: an older envelope version (not bound to a Cube id),
+        // an unknown KDF, and more memory, time or lanes than `pack` spends.
+        let over_memory = (KdfParams::SEED.memory_kib + 1).to_be_bytes();
+        let cases: [(&str, Vec<(usize, u8)>); 5] = [
+            ("envelope version 1", vec![(0, 0x01)]),
+            ("unknown KDF", vec![(1, 0x02)]),
+            (
+                "more memory",
+                (0..4).map(|i| (2 + i, over_memory[i])).collect(),
+            ),
+            ("more passes", vec![(6, KdfParams::SEED.t_cost + 1)]),
+            ("more lanes", vec![(7, KdfParams::SEED.p_cost + 1)]),
+        ];
+        for (what, changes) in cases {
+            let mut part = seed_part.clone();
+            for (at, value) in changes {
+                part = with_byte(&part, at, value);
+            }
+            let mut file = json(&kit);
+            file["encrypted_cube_seed"] = part.into();
+            assert_eq!(
+                read_header(&bytes(&file)).unwrap_err(),
+                KitFileError::Damaged,
+                "{}",
+                what
+            );
+            assert_eq!(
+                unpack(&bytes(&file), &password()).unwrap_err(),
+                KitFileError::Damaged,
+                "{}",
+                what
+            );
         }
     }
 
@@ -673,16 +964,33 @@ mod tests {
             assert_eq!(
                 read_header(&file).unwrap_err(),
                 KitFileError::NotAKitFile,
-                "{what}"
+                "{}",
+                what
             );
             assert_eq!(
                 unpack(&file, &password()).unwrap_err(),
                 KitFileError::NotAKitFile,
-                "{what}"
+                "{}",
+                what
             );
         }
-        let huge = vec![b' '; MAX_KIT_FILE_BYTES + 1];
-        assert_eq!(read_header(&huge).unwrap_err(), KitFileError::NotAKitFile);
+    }
+
+    #[test]
+    fn a_file_over_the_size_cap_is_refused_unparsed() {
+        // A real kit padded with trailing whitespace is still valid JSON, so
+        // only the cap can refuse it.
+        let mut file = packed(Some(&vault())).to_file_bytes().unwrap();
+        file.resize(MAX_KIT_FILE_BYTES, b' ');
+        assert!(read_header(&file).is_ok());
+        assert!(unpack(&file, &password()).is_ok());
+
+        file.push(b' ');
+        assert_eq!(read_header(&file).unwrap_err(), KitFileError::NotAKitFile);
+        assert_eq!(
+            unpack(&file, &password()).unwrap_err(),
+            KitFileError::NotAKitFile
+        );
     }
 
     #[test]
@@ -739,21 +1047,26 @@ mod tests {
             KitFileError::Damaged
         );
 
-        // A kit file always has a seed part.
-        for empty in [serde_json::Value::Null, "".into()] {
+        // A kit file always has a seed part, an id, a network and a date.
+        for (field, broken) in [
+            ("encrypted_cube_seed", serde_json::Value::Null),
+            ("encrypted_cube_seed", "".into()),
+            ("encrypted_wallet_descriptor", "".into()),
+            ("cube_id", "".into()),
+            ("network", "".into()),
+            ("created_at", "".into()),
+            ("created_at", "yesterday".into()),
+        ] {
             let mut file = json(&full);
-            file["encrypted_cube_seed"] = empty;
+            file[field] = broken.clone();
             assert_eq!(
                 read_header(&bytes(&file)).unwrap_err(),
-                KitFileError::Damaged
+                KitFileError::Damaged,
+                "{} = {}",
+                field,
+                broken
             );
         }
-        let mut file = json(&full);
-        file["encrypted_wallet_descriptor"] = "".into();
-        assert_eq!(
-            read_header(&bytes(&file)).unwrap_err(),
-            KitFileError::Damaged
-        );
     }
 
     #[test]
@@ -761,14 +1074,14 @@ mod tests {
         // At seal time: the caller passed a descriptor for another Cube or
         // another network.
         for wallet in [
-            vault_on("another-cube", "bitcoin"),
+            vault_on("another-cube", "mainnet"),
             vault_on(CUBE_UUID, "testnet4"),
         ] {
             let err = pack_with_params(
                 &seed(),
                 Some(&wallet),
                 &password(),
-                CUBE_ID,
+                KitCubeId::Connect(CONNECT_ID),
                 made_at(),
                 TEST_PARAMS,
             )
@@ -782,15 +1095,20 @@ mod tests {
         theirs.cube.uuid = "another-cube".to_string();
         let other = pack_with_params(
             &theirs,
-            Some(&vault_on("another-cube", "bitcoin")),
+            Some(&vault_on("another-cube", "mainnet")),
             &password(),
-            CUBE_ID,
+            KitCubeId::Connect(CONNECT_ID),
             made_at(),
             TEST_PARAMS,
         )
         .unwrap();
         let mut file = json(&packed(Some(&vault())));
-        file["encrypted_wallet_descriptor"] = other.encrypted_wallet_descriptor.unwrap().into();
+        file["encrypted_wallet_descriptor"] = other
+            .connect_parts()
+            .unwrap()
+            .encrypted_wallet_descriptor
+            .unwrap()
+            .into();
         assert_eq!(
             unpack(&bytes(&file), &password()).unwrap_err(),
             KitFileError::Damaged
@@ -798,55 +1116,120 @@ mod tests {
     }
 
     #[test]
-    fn a_kit_is_not_written_without_a_cube_id_or_with_another_seed_version() {
-        let no_id = pack_with_params(&seed(), None, &password(), "", made_at(), TEST_PARAMS);
-        assert!(matches!(no_id.unwrap_err(), KitFileError::Write(_)));
-
+    fn a_kit_is_not_written_from_blobs_of_another_version() {
         let mut newer = seed();
         newer.version = BLOB_VERSION + 1;
-        let err = pack_with_params(&newer, None, &password(), CUBE_ID, made_at(), TEST_PARAMS);
+        let err = pack_with_params(
+            &newer,
+            None,
+            &password(),
+            KitCubeId::Connect(CONNECT_ID),
+            made_at(),
+            TEST_PARAMS,
+        );
+        assert!(matches!(err.unwrap_err(), KitFileError::Write(_)));
+
+        let newer_vault = match vault() {
+            RecoveredWalletBlob::Vault(mut blob) => {
+                blob.version = BLOB_VERSION + 1;
+                RecoveredWalletBlob::Vault(blob)
+            }
+            other => other,
+        };
+        let err = pack_with_params(
+            &seed(),
+            Some(&newer_vault),
+            &password(),
+            KitCubeId::Connect(CONNECT_ID),
+            made_at(),
+            TEST_PARAMS,
+        );
         assert!(matches!(err.unwrap_err(), KitFileError::Write(_)));
     }
 
     #[test]
-    fn a_part_this_client_cannot_read_is_named_as_such() {
+    fn a_part_this_client_cannot_read_is_named_without_quoting_it() {
+        let seal = |plaintext: &serde_json::Value| {
+            encrypt(
+                &serde_json::to_vec(plaintext).unwrap(),
+                &password(),
+                TEST_PARAMS,
+                BOUND_TO,
+            )
+            .unwrap()
+        };
+
         // A seed part that opens but is a newer blob version.
         let mut newer = seed();
         newer.version = BLOB_VERSION + 1;
-        let part = encrypt(
-            &serde_json::to_vec(&newer).unwrap(),
-            &password(),
-            TEST_PARAMS,
-            CUBE_ID,
-        )
-        .unwrap();
         let mut file = json(&packed(None));
-        file["encrypted_cube_seed"] = part.into();
-        assert!(matches!(
+        file["encrypted_cube_seed"] = seal(&serde_json::to_value(&newer).unwrap()).into();
+        assert_eq!(
             unpack(&bytes(&file), &password()).unwrap_err(),
-            KitFileError::UnsupportedContents(_)
-        ));
+            KitFileError::UnsupportedContents(KitPart::Seed)
+        );
+
+        // A seed part in a later shape, where the phrase sits where this
+        // client expects a struct. The JSON parser's own message quotes the
+        // value it tripped on; the error handed back must not.
+        let reshaped = serde_json::json!({
+            "version": BLOB_VERSION,
+            "cube": {"uuid": CUBE_UUID, "name": "Family Cube", "network": "mainnet",
+                     "created_at": "2026-11-30T09:00:00Z"},
+            "mnemonic": PHRASE,
+        });
+        let mut file = json(&packed(None));
+        file["encrypted_cube_seed"] = seal(&reshaped).into();
+        let err = unpack(&bytes(&file), &password()).unwrap_err();
+        assert_eq!(err, KitFileError::UnsupportedContents(KitPart::Seed));
+        let shown = format!("{} {:?}", err, err);
+        assert!(!shown.contains("abandon"), "{}", shown);
+
+        // A wallet part in a version this client does not read.
+        let mut file = json(&packed(Some(&vault())));
+        file["encrypted_wallet_descriptor"] =
+            seal(&serde_json::json!({"version": 9, "descriptor": "wsh(secret)"})).into();
+        let err = unpack(&bytes(&file), &password()).unwrap_err();
+        assert_eq!(
+            err,
+            KitFileError::UnsupportedContents(KitPart::WalletDescriptor)
+        );
+        assert!(!format!("{} {:?}", err, err).contains("secret"));
     }
 
     #[test]
-    fn errors_never_carry_the_phrase_or_the_password() {
-        let file = packed(Some(&vault())).to_file_bytes().unwrap();
+    fn nothing_a_kit_protects_is_shown_or_written_in_the_clear() {
+        let kit = packed(Some(&vault()));
+        let file = kit.to_file_bytes().unwrap();
+
+        // Not in an error.
         let wrong = Zeroizing::new("MapleOrbit27Canyon!".to_string());
-        let shown = format!(
-            "{} {:?}",
-            unpack(&file, &wrong).unwrap_err(),
-            unpack(&file, &wrong).unwrap_err()
-        );
+        let err = unpack(&file, &wrong).unwrap_err();
+        let shown = format!("{} {:?}", err, err);
         assert!(!shown.contains("abandon"));
         assert!(!shown.contains("MapleOrbit"));
 
-        // Nor does the file hold the phrase, the descriptor or the password
-        // in the clear.
+        // Not in the file.
         let text = String::from_utf8(file).unwrap();
-        for secret in ["abandon", "MapleOrbit", "sortedmulti", "xpubA", "Family"] {
+        for secret in [
+            "abandon",
+            "MapleOrbit",
+            "sortedmulti",
+            "xpubA",
+            "Family",
+            CUBE_UUID,
+        ] {
             assert!(!text.contains(secret), "{} is in the kit file", secret);
         }
-        // The envelope error it collapses is the codec's own.
+
+        // Not in debug output: no ciphertext, no Cube id.
+        let debug = format!("{:?} {:?}", kit, kit.header());
+        let parts = kit.connect_parts().unwrap();
+        assert!(!debug.contains(parts.encrypted_cube_seed));
+        assert!(!debug.contains(parts.encrypted_wallet_descriptor.unwrap()));
+        assert!(!debug.contains(BOUND_TO));
+
+        // The envelope error this module collapses is the codec's own.
         assert_eq!(
             RecoveryError::BadPasswordOrCorrupt.to_string(),
             "recovery password is incorrect or the backup is corrupted"
@@ -868,21 +1251,37 @@ mod tests {
             file_name("tab\tand\nline", date),
             "tab and line Recovery Kit 2026-12-02.cubekit"
         );
-        for empty in ["", "   ", "..", "\u{0}"] {
-            assert_eq!(
-                file_name(empty, date),
-                "Cube Recovery Kit 2026-12-02.cubekit",
-                "{empty:?}"
-            );
-        }
-        let long = file_name(&"a".repeat(400), date);
+        // A character that reverses the text after it is dropped.
         assert_eq!(
-            long.chars().count(),
-            60 + " Recovery Kit 2026-12-02.cubekit".len()
+            file_name("Cube\u{202E}tikebuc", date),
+            "Cube tikebuc Recovery Kit 2026-12-02.cubekit"
         );
         assert_eq!(
             file_name("Bóveda 家族", date),
             "Bóveda 家族 Recovery Kit 2026-12-02.cubekit"
+        );
+        for empty in ["", "   ", "..", "\u{0}", "\u{202E}"] {
+            assert_eq!(
+                file_name(empty, date),
+                "Cube Recovery Kit 2026-12-02.cubekit",
+                "{:?}",
+                empty
+            );
+        }
+
+        // A long name is cut by bytes, on a character boundary, so the whole
+        // file name fits the 255 bytes a file system allows.
+        let suffix = " Recovery Kit 2026-12-02.cubekit";
+        assert_eq!(
+            file_name(&"a".repeat(400), date),
+            format!("{}{}", "a".repeat(120), suffix)
+        );
+        let wide = file_name(&"家".repeat(400), date);
+        assert_eq!(wide, format!("{}{}", "家".repeat(40), suffix));
+        assert!(file_name(&"😀".repeat(400), date).len() <= 255);
+        assert_eq!(
+            file_name(&format!("{}. tail", "a".repeat(119)), date),
+            format!("{}{}", "a".repeat(119), suffix)
         );
     }
 }

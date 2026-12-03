@@ -33,8 +33,8 @@ pub use imported::{
 };
 pub use keyholder::{fetch_recovery_descriptor, KeyholderRecoveryError};
 pub use kit_file::{
-    KitCompleteness, KitFileError, KitFileHeader, PackedKit, UnpackedKit, KIT_FILE_EXTENSION,
-    KIT_FILE_VERSION,
+    ConnectKitParts, KitCompleteness, KitCubeId, KitFileError, KitFileHeader, KitPart, PackedKit,
+    UnpackedKit, KIT_FILE_EXTENSION, KIT_FILE_VERSION, MAX_KIT_FILE_BYTES,
 };
 pub use owner_keychain::{fetch_owner_recovery_envelope, OwnerKeychainRecoveryError};
 pub use password::{score as score_password, PasswordStrength, MIN_PASSWORD_LEN};
