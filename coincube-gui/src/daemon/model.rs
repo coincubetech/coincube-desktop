@@ -231,6 +231,16 @@ pub fn mixed_paths_ready(desc: &impl SpendAnalysis, psbt: &Psbt, whole: &Partial
     if psbt.inputs.len() != psbt.unsigned_tx.input.len() || psbt.inputs.iter().any(unsigned) {
         return false;
     }
+    // Readable as a whole, the PSBT cannot be signed across paths. A Vault
+    // descriptor reads it as a whole only when every input is signed alike,
+    // and `whole` is then each input's reading. An imported wallet always
+    // does, at its least signed input on its one path, so every input at
+    // the threshold would be counted in `whole`. Only a PSBT the analysis
+    // refuses is read input by input, which copies the transaction once
+    // per input.
+    if desc.spend_info(psbt).is_ok() {
+        return false;
+    }
     per_input_spend_info(desc, psbt).is_ok_and(|inputs| inputs.iter().all(a_path_is_counted))
 }
 
