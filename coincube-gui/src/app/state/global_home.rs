@@ -8308,6 +8308,7 @@ mod tests {
             assert_eq!(*daemon.saved.lock().unwrap(), expected);
             assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, merged);
         }
+
         /// On Bitcoin Blake2b, replay-protected signatures sign the transfer
         /// and Confirm broadcasts it, as on Bitcoin.
         #[test]

@@ -176,6 +176,10 @@ pub struct PsbtState {
     pub labels_edited: LabelsEdited,
     recipient_identities: Option<RecipientIdentities>,
     pub modal: Option<PsbtModal>,
+    /// The signatures merged into `tx` that the daemon is not known to hold.
+    /// Kept here and lent to each signing picker this screen opens, so a
+    /// picker closed and opened again still knows them.
+    signature_saves: Arc<std::sync::Mutex<SignatureSaves>>,
     /// The replay-protection review of this spend. `Some` only on a Bitcoin
     /// Blake2b Cube; Bitcoin-family readiness uses its ordinary finalizer.
     /// Recomputed from the verified witness after every
@@ -301,6 +305,7 @@ impl PsbtState {
             recipient_identities: None,
             warning: None,
             modal: None,
+            signature_saves: Arc::default(),
             tx,
             saved,
             replay,
@@ -827,12 +832,13 @@ impl PsbtState {
                     None => bitcoin_complete,
                     Some(review) => review.signatures_complete(),
                 };
-                // Nor does it close on a local signature whose save failed:
-                // only this window holds that signature, and the row that
-                // saves it again is in the picker.
+                // Nor does it close on a local signature the daemon is not
+                // known to hold. While its save is out, that save's reply
+                // decides; once the save has failed, only this window holds
+                // the signature and the row that saves it again is here.
                 (path_satisfied
                     && !sign.keychain_persistence_pending()
-                    && !sign.has_signature_to_save_again())
+                    && !sign.has_unsaved_signature())
                     || sign.should_close_after_dismiss()
             }
             _ => false,
@@ -1172,7 +1178,8 @@ impl PsbtState {
             true,
         )
         .with_connect_account(ConnectAccountStatus::from_cache(cache))
-        .with_connect_served(cache.connect_served);
+        .with_connect_served(cache.connect_served)
+        .with_signature_saves(self.signature_saves.clone());
         let cmd = modal.load(daemon);
         self.modal = Some(PsbtModal::Sign(modal));
         Task::batch([cmd, kc_launch])
@@ -2242,7 +2249,7 @@ pub const SIGNED_ONLY_SOME_INPUTS: &str = "This signer signed only some of this 
      inputs, so it doesn't count yet. The inputs it skipped still need signatures from other \
      signers.";
 
-/// One save of the merged PSBT that the picker started.
+/// One save of the merged PSBT that a signing picker started.
 struct LocalSave {
     /// The signers whose merged signature the daemon was not known to hold
     /// when this save started. The PSBT it stores carries all of them.
@@ -2252,6 +2259,62 @@ struct LocalSave {
     /// with one too, so the picker reads each outcome here instead of
     /// guessing which save an `Updated` belongs to.
     stored: Arc<std::sync::OnceLock<bool>>,
+}
+
+/// The local signatures merged into a PSBT that the daemon is not known to
+/// hold, and the saves that may yet store them. A signer in `unsaved` does
+/// not read Signed in the picker.
+#[derive(Default)]
+pub struct SignatureSaves {
+    /// Signers whose signature is merged into the PSBT while no save that
+    /// carried it is known to have succeeded.
+    unsaved: HashSet<Fingerprint>,
+    /// Saves whose outcome has not been read yet ([`Self::read_outcomes`]).
+    out: Vec<LocalSave>,
+}
+
+impl SignatureSaves {
+    /// Apply the outcome of every save that has finished: a stored PSBT
+    /// carried the signatures it was started with, so they are saved. A
+    /// failed save changes nothing; its signatures stay unsaved, and with
+    /// no other save carrying them their rows offer to save again.
+    fn read_outcomes(&mut self) {
+        let unsaved = &mut self.unsaved;
+        self.out.retain(|save| match save.stored.get() {
+            None => true,
+            Some(stored) => {
+                if *stored {
+                    unsaved.retain(|fp| !save.signers.contains(fp));
+                }
+                false
+            }
+        });
+    }
+
+    /// Whether a save whose outcome has not been read carries
+    /// `fingerprint`'s merged signature.
+    fn carried(&self, fingerprint: &Fingerprint) -> bool {
+        self.out
+            .iter()
+            .any(|save| save.signers.contains(fingerprint))
+    }
+
+    /// A merged signature is unsaved and no save that carries it is out:
+    /// its row offers to save again.
+    fn any_to_save_again(&self) -> bool {
+        self.unsaved.iter().any(|fp| !self.carried(fp))
+    }
+
+    /// Note a save that is starting. It carries every unsaved signature,
+    /// and records in the returned cell whether the daemon stored it.
+    fn start(&mut self) -> Arc<std::sync::OnceLock<bool>> {
+        let stored = Arc::new(std::sync::OnceLock::new());
+        self.out.push(LocalSave {
+            signers: self.unsaved.clone(),
+            stored: stored.clone(),
+        });
+        stored
+    }
 }
 
 pub struct SignModal {
@@ -2275,12 +2338,10 @@ pub struct SignModal {
     /// A Mobile signer's `Updated` also ends one, so only a picker without
     /// Mobile signing relies on it ([`Self::saving`]).
     saves_in_flight: usize,
-    /// Signers whose signature is merged into the PSBT while no save that
-    /// carried it is known to have succeeded. Their rows do not read Signed.
-    unsaved: HashSet<Fingerprint>,
-    /// The picker's own saves whose outcome it has not read yet
-    /// ([`Self::read_save_outcomes`]).
-    local_saves: Vec<LocalSave>,
+    /// The merged signatures the daemon is not known to hold. The picker's
+    /// own unless its host lends one that outlives it
+    /// ([`Self::with_signature_saves`]).
+    saves: Arc<std::sync::Mutex<SignatureSaves>>,
     signing: HashSet<Fingerprint>,
     signed: HashSet<Fingerprint>,
     is_saved: bool,
@@ -2354,8 +2415,7 @@ impl SignModal {
             signer_notice: None,
             partial_notice_psbt: None,
             saves_in_flight: 0,
-            unsaved: HashSet::new(),
-            local_saves: Vec::new(),
+            saves: Arc::default(),
             signed,
             is_saved,
             display_modal: true,
@@ -2394,6 +2454,20 @@ impl SignModal {
     pub fn with_connect_account(mut self, status: ConnectAccountStatus) -> Self {
         self.connect_account = status;
         self
+    }
+
+    /// Track unsaved signatures in `saves`, which the host keeps for as long
+    /// as it holds the PSBT, instead of in a record that ends with this
+    /// picker: one opened later over the same PSBT then still knows them.
+    pub fn with_signature_saves(mut self, saves: Arc<std::sync::Mutex<SignatureSaves>>) -> Self {
+        self.saves = saves;
+        self
+    }
+
+    fn saves(&self) -> std::sync::MutexGuard<'_, SignatureSaves> {
+        self.saves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record whether the Cube is Connect-served ([`Cache::connect_served`]),
@@ -2755,13 +2829,16 @@ impl SignModal {
         // failed, it offers to save again. Asking the signer instead would
         // produce a second signature, which Bitcoin Blake2b refuses as a
         // conflict with the one already merged.
-        if self.unsaved.contains(&fp) {
-            let state = if self.save_carries(&fp) {
-                St::InProgress("Saving…".to_string())
-            } else {
-                St::NotSaved
-            };
-            return (kind, state);
+        {
+            let saves = self.saves();
+            if saves.unsaved.contains(&fp) {
+                let state = if saves.carried(&fp) {
+                    St::InProgress("Saving…".to_string())
+                } else {
+                    St::NotSaved
+                };
+                return (kind, state);
+            }
         }
         // Signature already collected. `self.signed` is the single source of
         // truth — it mirrors the signers actually counted in the merged PSBT
@@ -3473,7 +3550,7 @@ impl SignModal {
             self.partial_notice_psbt = Some(tx.psbt.clone());
         }
         // Merged, and not stored until a save that carries it succeeds.
-        self.unsaved.insert(fingerprint);
+        self.saves().unsaved.insert(fingerprint);
         self.save_merged_psbt(daemon, tx)
     }
 
@@ -3492,11 +3569,7 @@ impl SignModal {
         // surface a partially-signed psbt and drop signatures
         // collected earlier in the same session.
         let merged = tx.psbt.clone();
-        let stored = Arc::new(std::sync::OnceLock::new());
-        self.local_saves.push(LocalSave {
-            signers: self.unsaved.clone(),
-            stored: stored.clone(),
-        });
+        let stored = self.saves().start();
         self.saves_in_flight += 1;
         // If the spend transaction was never saved before, then both the psbt and
         // labels attached to it must be updated.
@@ -3528,35 +3601,12 @@ impl SignModal {
         )
     }
 
-    /// Whether a save whose outcome has not been read carries
-    /// `fingerprint`'s merged signature.
-    fn save_carries(&self, fingerprint: &Fingerprint) -> bool {
-        self.local_saves
-            .iter()
-            .any(|save| save.signers.contains(fingerprint))
-    }
-
-    /// A merged signature is unsaved and no save that carries it is out:
-    /// its row offers to save again.
-    fn has_signature_to_save_again(&self) -> bool {
-        self.unsaved.iter().any(|fp| !self.save_carries(fp))
-    }
-
-    /// Apply the outcome of every save that has finished: a stored PSBT
-    /// carried the signatures it was started with, so they are saved. A
-    /// failed save changes nothing; its signatures stay unsaved, and with
-    /// no other save carrying them their rows offer to save again.
-    fn read_save_outcomes(&mut self) {
-        let unsaved = &mut self.unsaved;
-        self.local_saves.retain(|save| match save.stored.get() {
-            None => true,
-            Some(stored) => {
-                if *stored {
-                    unsaved.retain(|fp| !save.signers.contains(fp));
-                }
-                false
-            }
-        });
+    /// A merged local signature is not known to be stored: its save is out,
+    /// or failed. Reads the outcomes of finished saves first.
+    fn has_unsaved_signature(&self) -> bool {
+        let mut saves = self.saves();
+        saves.read_outcomes();
+        !saves.unsaved.is_empty()
     }
 
     /// From a row whose signature was not saved: save the merged PSBT again.
@@ -3566,13 +3616,14 @@ impl SignModal {
         daemon: Arc<dyn Daemon + Sync + Send>,
         tx: &mut SpendTx,
     ) -> Task<Message> {
-        if !self.has_signature_to_save_again() {
+        if !self.saves().any_to_save_again() {
             return Task::none();
         }
         self.error = None;
         // The failed save's report replaced the partial-signature notice.
         // It still describes this PSBT, so it comes back with the retry.
-        let partial = self.unsaved.iter().any(|fp| {
+        let unsaved = self.saves().unsaved.clone();
+        let partial = unsaved.iter().any(|fp| {
             replay::signed_only_some_inputs(
                 self.wallet.chain,
                 &self.wallet.main_descriptor,
@@ -3681,7 +3732,7 @@ impl Modal for SignModal {
         // On every message, not only `Updated`: a save's `Updated` can go to
         // another panel when the route changes while it is out, and its
         // rows must not wait on it for good.
-        self.read_save_outcomes();
+        self.saves().read_outcomes();
         match message {
             Message::View(view::Message::SelectHardwareWallet(i)) => {
                 return self.select_hardware_wallet_index(daemon, i, tx)
@@ -5911,8 +5962,8 @@ mod tests {
     /// its row never reads Signed, and the picker stays open saying why. The
     /// other signers then complete the spend and close the picker as before.
     /// On Bitcoin Blake2b (unified records) and Bitcoin (`partial_sigs`).
-    #[test]
-    fn a_sparse_signer_result_keeps_the_picker_open_without_counting_it() {
+    #[tokio::test]
+    async fn a_sparse_signer_result_keeps_the_picker_open_without_counting_it() {
         use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture, unified};
         type Sign = fn(&Psbt, &coincube_core::signer::MasterSigner) -> Psbt;
         let cases: [(ChainId, Sign); 2] = [
@@ -5944,8 +5995,12 @@ mod tests {
                 None,
                 false,
             )));
-            let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> =
-                Arc::new(Coincubed::new(Daemon::new(vec![]).run()));
+            // The daemon stores every save.
+            let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> = Arc::new(Coincubed::new(
+                Daemon::new(vec![])
+                    .with_standing_response("updatespend", json!({}))
+                    .run(),
+            ));
             let cache = Cache::default();
             let picker = |state: &PsbtState| match &state.modal {
                 Some(PsbtModal::Sign(sign)) => (
@@ -5960,7 +6015,7 @@ mod tests {
             // Signer 0 returns a signature for input 0 only.
             let mut sparse = f.psbt.clone();
             sparse.inputs[0] = sign(&f.psbt, &f.signers[0]).inputs[0].clone();
-            let _ = state.update(
+            let save = state.update(
                 daemon.clone(),
                 &cache,
                 Message::Signed(fingerprints[0], Ok(sparse.clone())),
@@ -5975,7 +6030,9 @@ mod tests {
             assert!(!error && shown, "{:?}", chain);
 
             // Saved: no error, still not counted, the picker stays open.
-            let _ = state.update(daemon.clone(), &cache, Message::Updated(Ok(())));
+            for reply in drive(save).await {
+                let _ = state.update(daemon.clone(), &cache, reply);
+            }
             let (signed, notice, error, shown) = picker(&state);
             assert!(!signed.contains(&fingerprints[0]), "{:?}", chain);
             assert_eq!(notice.as_deref(), Some(SIGNED_ONLY_SOME_INPUTS));
@@ -5985,25 +6042,27 @@ mod tests {
             assert!(state.tx.path_ready().is_none());
 
             // Signer 1 signs every input: counted, one short of the threshold.
-            let _ = state.update(
-                daemon.clone(),
-                &cache,
+            settle(
+                &mut state,
+                &daemon,
                 Message::Signed(fingerprints[1], Ok(sign(&f.psbt, &f.signers[1]))),
-            );
-            let _ = state.update(daemon.clone(), &cache, Message::Updated(Ok(())));
+            )
+            .await;
             let (signed, notice, error, _) = picker(&state);
             assert_eq!(signed, HashSet::from([fingerprints[1]]), "{:?}", chain);
             assert!(notice.is_none() && !error, "{:?}", chain);
             assert_eq!(state.tx.sigs.primary_path().sigs_count, 1);
 
             // Signer 2 completes every input: the picker closes as before.
-            let _ = state.update(
+            let save = state.update(
                 daemon.clone(),
                 &cache,
                 Message::Signed(fingerprints[2], Ok(sign(&f.psbt, &f.signers[2]))),
             );
             assert!(matches!(state.modal, Some(PsbtModal::Sign(_))));
-            let _ = state.update(daemon, &cache, Message::Updated(Ok(())));
+            for reply in drive(save).await {
+                let _ = state.update(daemon.clone(), &cache, reply);
+            }
             assert!(state.modal.is_none(), "{:?}: the picker stayed open", chain);
             assert_eq!(state.tx.sigs.primary_path().sigs_count, 2);
             assert!(state.tx.path_ready().is_some());
@@ -6292,42 +6351,37 @@ mod tests {
         }
     }
 
-    /// A 2-of-3 spend open in a picker that signs locally only, with a
-    /// daemon that answers each `updatespend` in turn: `saves` pairs the
-    /// PSBT a save must carry with whether the daemon stores it.
-    fn picker_saving_to(
+    /// The `updatespend` request that saves `psbt`.
+    fn save_of(psbt: &Psbt) -> serde_json::Value {
+        json!({"method": "updatespend", "params": vec![psbt.to_string()]})
+    }
+
+    /// The fixture's spend on its PSBT screen with the signing picker opened
+    /// from it, and a daemon that answers each request in turn: `requests`
+    /// pairs the request expected with whether the daemon accepts it.
+    fn open_picker_saving_to(
         f: &crate::app::state::vault::test_support::unified::Fixture,
         chain: ChainId,
-        saves: Vec<(&Psbt, bool)>,
+        saved: bool,
+        requests: Vec<(serde_json::Value, bool)>,
     ) -> (PsbtState, Arc<dyn crate::daemon::Daemon + Sync + Send>) {
         use crate::daemon::DaemonError;
-        let secp = secp256k1::Secp256k1::new();
         let wallet = Arc::new(Wallet::new(f.descriptor.clone()).with_chain(chain));
         let tx = SpendTx::new(
             None,
             f.psbt.clone(),
             Vec::new(),
             &f.descriptor,
-            &secp,
+            &secp256k1::Secp256k1::new(),
             Network::Bitcoin,
         );
-        let mut state = PsbtState::new(wallet.clone(), tx, true);
-        state.modal = Some(PsbtModal::Sign(SignModal::new(
-            HashSet::new(),
-            wallet,
-            CoincubeDirectory::new(PathBuf::new()),
-            Network::Bitcoin,
-            true,
-            None,
-            None,
-            false,
-        )));
-        let requests = saves
+        let mut state = PsbtState::new(wallet, tx, saved);
+        let requests = requests
             .into_iter()
-            .map(|(psbt, stored)| {
+            .map(|(request, accepted)| {
                 (
-                    Some(json!({"method": "updatespend", "params": vec![psbt.to_string()]})),
-                    if stored {
+                    Some(request),
+                    if accepted {
                         Ok(json!({}))
                     } else {
                         Err(DaemonError::Unexpected("synthetic disk failure".into()))
@@ -6335,7 +6389,38 @@ mod tests {
                 )
             })
             .collect();
-        (state, Arc::new(Coincubed::new(Daemon::new(requests).run())))
+        let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> =
+            Arc::new(Coincubed::new(Daemon::new(requests).run()));
+        open_picker(&mut state, &daemon);
+        (state, daemon)
+    }
+
+    /// Press Sign on the PSBT screen.
+    fn open_picker(state: &mut PsbtState, daemon: &Arc<dyn crate::daemon::Daemon + Sync + Send>) {
+        let _ = state.update(
+            daemon.clone(),
+            &Cache::default(),
+            Message::View(view::Message::Spend(view::SpendTxMessage::Sign)),
+        );
+        assert!(matches!(state.modal, Some(PsbtModal::Sign(_))));
+    }
+
+    /// Handle `message`, then run what it started and handle its replies.
+    async fn settle(
+        state: &mut PsbtState,
+        daemon: &Arc<dyn crate::daemon::Daemon + Sync + Send>,
+        message: Message,
+    ) {
+        let task = state.update(daemon.clone(), &Cache::default(), message);
+        for reply in drive(task).await {
+            let _ = state.update(daemon.clone(), &Cache::default(), reply);
+        }
+    }
+
+    fn save_again() -> Message {
+        Message::View(view::Message::Spend(
+            view::SpendTxMessage::SaveSignatureAgain,
+        ))
     }
 
     /// The state of `fingerprint`'s row in the open picker.
@@ -6357,42 +6442,62 @@ mod tests {
         }
     }
 
+    type SignWith = fn(&Psbt, &coincube_core::signer::MasterSigner) -> Psbt;
+
+    /// Bitcoin Blake2b (unified records) and Bitcoin (`partial_sigs`), each
+    /// with the fixture's signers' fingerprints, and the fixture's PSBT with
+    /// the first signer's signature merged and with the first two.
+    fn save_cases(
+        f: &crate::app::state::vault::test_support::unified::Fixture,
+    ) -> Vec<(ChainId, SignWith, Vec<Fingerprint>, Psbt, Psbt)> {
+        use crate::app::state::vault::test_support::unified::{legacy, unified};
+        let secp = secp256k1::Secp256k1::new();
+        let fingerprints: Vec<Fingerprint> =
+            f.signers.iter().map(|s| s.fingerprint(&secp)).collect();
+        let cases: Vec<(ChainId, SignWith)> = vec![
+            (ChainId::BitcoinBlake2b, unified),
+            (ChainId::Bitcoin, legacy),
+        ];
+        cases
+            .into_iter()
+            .map(|(chain, sign)| {
+                let mut first = f.psbt.clone();
+                merge_signatures_for_chain(
+                    chain.is_blake2b(),
+                    &mut first,
+                    &sign(&f.psbt, &f.signers[0]),
+                )
+                .unwrap();
+                let mut both = first.clone();
+                merge_signatures_for_chain(
+                    chain.is_blake2b(),
+                    &mut both,
+                    &sign(&f.psbt, &f.signers[1]),
+                )
+                .unwrap();
+                (chain, sign, fingerprints.clone(), first, both)
+            })
+            .collect()
+    }
+
     /// A save stores the whole merged PSBT, so one that succeeds also stores
     /// a signature whose own save failed: that row waits on it and then
     /// reads Signed, without being saved again by hand.
     #[tokio::test]
     async fn a_later_save_stores_a_signature_whose_own_save_failed() {
-        use crate::app::state::vault::test_support::unified::{fixture, legacy, unified};
         use view::vault::psbt::SigningKeyState;
-        type Sign = fn(&Psbt, &coincube_core::signer::MasterSigner) -> Psbt;
-        let cases: [(ChainId, Sign); 2] = [
-            (ChainId::BitcoinBlake2b, unified),
-            (ChainId::Bitcoin, legacy),
-        ];
-        for (chain, sign) in cases {
-            let f = fixture();
-            let secp = secp256k1::Secp256k1::new();
-            let fingerprints: Vec<Fingerprint> =
-                f.signers.iter().map(|s| s.fingerprint(&secp)).collect();
-            let unified_records = chain.is_blake2b();
-            let mut first = f.psbt.clone();
-            merge_signatures_for_chain(unified_records, &mut first, &sign(&f.psbt, &f.signers[0]))
-                .unwrap();
-            let mut both = first.clone();
-            merge_signatures_for_chain(unified_records, &mut both, &sign(&f.psbt, &f.signers[1]))
-                .unwrap();
-            let (mut state, daemon) =
-                picker_saving_to(&f, chain, vec![(&first, false), (&both, true)]);
-            let cache = Cache::default();
-
-            let task = state.update(
-                daemon.clone(),
-                &cache,
-                Message::Signed(fingerprints[0], Ok(sign(&f.psbt, &f.signers[0]))),
+        let f = crate::app::state::vault::test_support::unified::fixture();
+        for (chain, sign, fingerprints, first, both) in save_cases(&f) {
+            let (mut state, daemon) = open_picker_saving_to(
+                &f,
+                chain,
+                true,
+                vec![(save_of(&first), false), (save_of(&both), true)],
             );
-            for reply in drive(task).await {
-                let _ = state.update(daemon.clone(), &cache, reply);
-            }
+            let signed = |signer: usize| {
+                Message::Signed(fingerprints[signer], Ok(sign(&f.psbt, &f.signers[signer])))
+            };
+            settle(&mut state, &daemon, signed(0)).await;
             assert!(
                 matches!(
                     picker_row(&state, fingerprints[0]),
@@ -6403,11 +6508,7 @@ mod tests {
             );
 
             // The second signer's save carries both signatures.
-            let task = state.update(
-                daemon.clone(),
-                &cache,
-                Message::Signed(fingerprints[1], Ok(sign(&f.psbt, &f.signers[1]))),
-            );
+            let task = state.update(daemon.clone(), &Cache::default(), signed(1));
             for fingerprint in &fingerprints[..2] {
                 assert!(
                     matches!(
@@ -6419,7 +6520,7 @@ mod tests {
                 );
             }
             for reply in drive(task).await {
-                let _ = state.update(daemon.clone(), &cache, reply);
+                let _ = state.update(daemon.clone(), &Cache::default(), reply);
             }
             // Both are stored and the path is complete: the picker closes.
             assert!(state.modal.is_none(), "{:?}: the picker stayed open", chain);
@@ -6427,99 +6528,225 @@ mod tests {
         }
     }
 
-    /// Two saves out at once, answered out of order: the later one fails
-    /// and the earlier one, which lacks the second signature, is stored.
-    /// The path is complete in this window only, so the picker stays open on
-    /// the unsaved row until it is saved again.
+    /// Two saves out at once. Whichever is answered first, the picker stays
+    /// open at the threshold until the second signature is stored: while
+    /// its save is out, and after that save fails, when only this window
+    /// holds it. Saving it again then closes the picker.
     #[tokio::test]
     async fn the_picker_stays_open_at_the_threshold_on_an_unsaved_signature() {
-        use crate::app::state::vault::test_support::unified::{fixture, legacy, unified};
         use view::vault::psbt::SigningKeyState;
-        type Sign = fn(&Psbt, &coincube_core::signer::MasterSigner) -> Psbt;
-        let cases: [(ChainId, Sign); 2] = [
-            (ChainId::BitcoinBlake2b, unified),
-            (ChainId::Bitcoin, legacy),
-        ];
-        for (chain, sign) in cases {
-            let f = fixture();
-            let secp = secp256k1::Secp256k1::new();
-            let fingerprints: Vec<Fingerprint> =
-                f.signers.iter().map(|s| s.fingerprint(&secp)).collect();
-            let unified_records = chain.is_blake2b();
-            let mut first = f.psbt.clone();
-            merge_signatures_for_chain(unified_records, &mut first, &sign(&f.psbt, &f.signers[0]))
-                .unwrap();
-            let mut both = first.clone();
-            merge_signatures_for_chain(unified_records, &mut both, &sign(&f.psbt, &f.signers[1]))
-                .unwrap();
-            let (mut state, daemon) = picker_saving_to(
+        let f = crate::app::state::vault::test_support::unified::fixture();
+        for (chain, sign, fingerprints, first, both) in save_cases(&f) {
+            for failing_save_answers_first in [true, false] {
+                let case = (chain, failing_save_answers_first);
+                // The first signer's save is stored; the second's fails.
+                let mut requests = vec![(save_of(&first), true), (save_of(&both), false)];
+                if failing_save_answers_first {
+                    requests.swap(0, 1);
+                }
+                requests.push((save_of(&both), true));
+                let (mut state, daemon) = open_picker_saving_to(&f, chain, true, requests);
+                let cache = Cache::default();
+                let signed = |signer: usize| {
+                    Message::Signed(fingerprints[signer], Ok(sign(&f.psbt, &f.signers[signer])))
+                };
+                let first_save = state.update(daemon.clone(), &cache, signed(0));
+                let second_save = state.update(daemon.clone(), &cache, signed(1));
+
+                // The path is complete in this window. Neither a reconcile
+                // nor another signer's `Updated` closes the picker on it.
+                let _ = state.update(daemon.clone(), &cache, Message::Reconcile);
+                let _ = state.update(daemon.clone(), &cache, Message::Updated(Ok(())));
+                assert!(
+                    matches!(
+                        picker_row(&state, fingerprints[1]),
+                        SigningKeyState::InProgress(_)
+                    ),
+                    "{:?}",
+                    case
+                );
+
+                let (earlier, later) = if failing_save_answers_first {
+                    (second_save, first_save)
+                } else {
+                    (first_save, second_save)
+                };
+                for reply in drive(earlier).await {
+                    let _ = state.update(daemon.clone(), &cache, reply);
+                }
+                // One save is still out; which row waits depends on which.
+                let _ = picker_row(&state, fingerprints[1]);
+                for reply in drive(later).await {
+                    let _ = state.update(daemon.clone(), &cache, reply);
+                }
+                assert!(
+                    matches!(picker_row(&state, fingerprints[0]), SigningKeyState::Signed),
+                    "{:?}",
+                    case
+                );
+                assert!(
+                    matches!(
+                        picker_row(&state, fingerprints[1]),
+                        SigningKeyState::NotSaved
+                    ),
+                    "{:?}",
+                    case
+                );
+
+                settle(&mut state, &daemon, save_again()).await;
+                assert!(state.modal.is_none(), "{:?}: the picker stayed open", case);
+                assert_eq!(state.tx.sigs.primary_path().sigs_count, 2, "{:?}", case);
+            }
+        }
+    }
+
+    /// Closing the picker does not forget a signature that was not saved:
+    /// opened again over the same PSBT, the row still offers to save it and
+    /// does not offer to sign.
+    #[tokio::test]
+    async fn an_unsaved_signature_is_still_offered_after_the_picker_is_reopened() {
+        use view::vault::psbt::SigningKeyState;
+        let f = crate::app::state::vault::test_support::unified::fixture();
+        for (chain, sign, fingerprints, first, _) in save_cases(&f) {
+            let (mut state, daemon) = open_picker_saving_to(
                 &f,
                 chain,
-                vec![(&both, false), (&first, true), (&both, true)],
+                true,
+                vec![(save_of(&first), false), (save_of(&first), true)],
             );
-            let cache = Cache::default();
+            let signed = Message::Signed(fingerprints[0], Ok(sign(&f.psbt, &f.signers[0])));
+            settle(&mut state, &daemon, signed).await;
 
-            let first_save = state.update(
-                daemon.clone(),
-                &cache,
-                Message::Signed(fingerprints[0], Ok(sign(&f.psbt, &f.signers[0]))),
-            );
-            let second_save = state.update(
-                daemon.clone(),
-                &cache,
-                Message::Signed(fingerprints[1], Ok(sign(&f.psbt, &f.signers[1]))),
-            );
-            for reply in drive(second_save).await {
-                let _ = state.update(daemon.clone(), &cache, reply);
-            }
-            // The first save, still out, carries only the first signature.
+            let close = Message::View(view::Message::Spend(view::SpendTxMessage::Cancel));
+            let _ = state.update(daemon.clone(), &Cache::default(), close);
+            assert!(state.modal.is_none(), "{:?}", chain);
+            open_picker(&mut state, &daemon);
             assert!(
                 matches!(
                     picker_row(&state, fingerprints[0]),
-                    SigningKeyState::InProgress(_)
-                ),
-                "{:?}",
-                chain
-            );
-            assert!(
-                matches!(
-                    picker_row(&state, fingerprints[1]),
                     SigningKeyState::NotSaved
                 ),
                 "{:?}",
                 chain
             );
-            for reply in drive(first_save).await {
-                let _ = state.update(daemon.clone(), &cache, reply);
-            }
+
+            settle(&mut state, &daemon, save_again()).await;
             assert!(
                 matches!(picker_row(&state, fingerprints[0]), SigningKeyState::Signed),
                 "{:?}",
                 chain
             );
+            assert!(state.tx.psbt == first, "{:?}", chain);
+        }
+    }
+
+    /// A signer that signed only some inputs and whose save failed: saving
+    /// again brings back the notice that says its signature does not count
+    /// yet, which the failure had replaced, and the row offers it to sign.
+    #[tokio::test]
+    async fn saving_a_sparse_signature_again_restores_its_notice() {
+        use crate::app::state::vault::test_support::unified::two_input_fixture;
+        use view::vault::psbt::SigningKeyState;
+        let f = two_input_fixture();
+        for (chain, sign, fingerprints, _, _) in save_cases(&f) {
+            let mut sparse = f.psbt.clone();
+            sparse.inputs[0] = sign(&f.psbt, &f.signers[0]).inputs[0].clone();
+            let mut merged = f.psbt.clone();
+            merge_signatures_for_chain(chain.is_blake2b(), &mut merged, &sparse).unwrap();
+            let (mut state, daemon) = open_picker_saving_to(
+                &f,
+                chain,
+                true,
+                vec![(save_of(&merged), false), (save_of(&merged), true)],
+            );
+            let notice = |state: &PsbtState| match &state.modal {
+                Some(PsbtModal::Sign(sign)) => sign.picker_notice(),
+                _ => panic!("{:?}: the picker closed", chain),
+            };
+            settle(
+                &mut state,
+                &daemon,
+                Message::Signed(fingerprints[0], Ok(sparse)),
+            )
+            .await;
             assert!(
                 matches!(
-                    picker_row(&state, fingerprints[1]),
+                    picker_row(&state, fingerprints[0]),
                     SigningKeyState::NotSaved
                 ),
-                "{:?}: the picker must stay open on the unsaved row",
+                "{:?}",
+                chain
+            );
+            assert_ne!(
+                notice(&state).as_deref(),
+                Some(SIGNED_ONLY_SOME_INPUTS),
+                "{:?}",
                 chain
             );
 
-            let task = state.update(
-                daemon.clone(),
-                &cache,
-                Message::View(view::Message::Spend(
-                    view::SpendTxMessage::SaveSignatureAgain,
-                )),
+            settle(&mut state, &daemon, save_again()).await;
+            assert_eq!(
+                notice(&state).as_deref(),
+                Some(SIGNED_ONLY_SOME_INPUTS),
+                "{:?}",
+                chain
             );
-            for reply in drive(task).await {
-                let _ = state.update(daemon.clone(), &cache, reply);
-            }
-            assert!(state.modal.is_none(), "{:?}: the picker stayed open", chain);
-            assert_eq!(state.tx.sigs.primary_path().sigs_count, 2, "{:?}", chain);
+            assert!(
+                !matches!(
+                    picker_row(&state, fingerprints[0]),
+                    SigningKeyState::NotSaved
+                        | SigningKeyState::InProgress(_)
+                        | SigningKeyState::Signed
+                ),
+                "{:?}",
+                chain
+            );
         }
     }
+
+    /// A spend the daemon has never stored saves its labels with the PSBT,
+    /// on the first save and when saved again.
+    #[tokio::test]
+    async fn saving_again_stores_a_new_spends_labels_too() {
+        use view::vault::psbt::SigningKeyState;
+        let f = crate::app::state::vault::test_support::unified::fixture();
+        for (chain, sign, fingerprints, first, _) in save_cases(&f) {
+            let txid = f.psbt.unsigned_tx.compute_txid().to_string();
+            let labels = json!({"method": "updatelabels", "params": [{txid.as_str(): "Rent"}]});
+            let (mut state, daemon) = open_picker_saving_to(
+                &f,
+                chain,
+                false,
+                vec![
+                    (save_of(&first), true),
+                    (labels.clone(), false),
+                    (save_of(&first), true),
+                    (labels, true),
+                ],
+            );
+            state.tx.labels().insert(txid, "Rent".to_string());
+            let signed = Message::Signed(fingerprints[0], Ok(sign(&f.psbt, &f.signers[0])));
+            settle(&mut state, &daemon, signed).await;
+            assert!(
+                matches!(
+                    picker_row(&state, fingerprints[0]),
+                    SigningKeyState::NotSaved
+                ),
+                "{:?}: the labels were not stored",
+                chain
+            );
+            assert!(!state.saved, "{:?}", chain);
+
+            settle(&mut state, &daemon, save_again()).await;
+            assert!(
+                matches!(picker_row(&state, fingerprints[0]), SigningKeyState::Signed),
+                "{:?}",
+                chain
+            );
+            assert!(state.saved, "{:?}", chain);
+        }
+    }
+
     /// The partial-signature notice describes the merge that raised it. When
     /// a signature lands through another path (a Mobile signer's merge and
     /// its reconcile), the notice goes; a reconcile with nothing new keeps it.
