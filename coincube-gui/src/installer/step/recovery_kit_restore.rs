@@ -159,7 +159,12 @@ fn probe_from_result(res: Result<RecoveryKitStatus, CoincubeError>) -> KitStatus
             // The UI resolves the key in the window's language.
             error: match e {
                 CoincubeError::Unsuccessful(info) => format!("HTTP {}", info.status_code),
-                CoincubeError::RateLimited { .. } => "Too many attempts".into(),
+                CoincubeError::RateLimited { retry_after } => {
+                    format!(
+                        "Wait {} seconds before trying again.",
+                        retry_after.as_secs()
+                    )
+                }
                 CoincubeError::Network(err) if err.is_timeout() => "The request timed out.".into(),
                 CoincubeError::Network(err) if !err.is_decode() => {
                     "Can't reach COINCUBE | Connect".into()
@@ -221,7 +226,7 @@ impl CubeLoadError {
                 "Couldn't load Recovery Kit status for any of your {} Cubes: {}",
                 "No se pudo cargar el estado del Kit de recuperación de ninguno de tus {} Cubes: {}",
                 cube_count,
-                coincube_ui::locale::copy(first_error)
+                coincube_ui::locale::notice(first_error.clone())
             ),
         }
     }
@@ -2000,6 +2005,20 @@ pub(crate) mod tests {
         }
         let _ = step.confirm_cube();
         assert!(matches!(step.phase, Phase::CubePicker { .. }));
+    }
+
+    #[test]
+    fn rate_limit_keeps_the_retry_delay_in_the_window_language() {
+        use coincube_ui::locale::{notice, render_in, Language};
+        let detail = retry_probe(Err(CoincubeError::RateLimited {
+            retry_after: std::time::Duration::from_secs(75),
+        }))
+        .unwrap_err();
+        assert_eq!(detail, "Wait 75 seconds before trying again.");
+        assert_eq!(
+            render_in(Language::Spanish, || notice(detail)),
+            "Espera 75 segundos antes de volver a intentarlo."
+        );
     }
 
     #[test]

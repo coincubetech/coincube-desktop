@@ -2813,7 +2813,9 @@ fn restore_cube_failed_row<'a>(
                         .style(theme::text::warning),
                 ),
         )
-        .push(p2_regular(localized_copy(error).to_owned()).style(theme::text::secondary));
+        .push(
+            p2_regular(coincube_ui::locale::notice(error.to_owned())).style(theme::text::secondary),
+        );
     card::outlined(
         Row::new()
             .spacing(16)
