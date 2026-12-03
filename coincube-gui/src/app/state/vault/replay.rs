@@ -40,7 +40,9 @@ use coincube_core::{
 
 use crate::{
     chain::ChainId,
-    daemon::model::{least_signed_spend_info, per_input_spend_info, spend_info_signers},
+    daemon::model::{
+        least_signed_spend_info, mixed_paths_ready, per_input_spend_info, spend_info_signers,
+    },
     services::entangled::Entanglement,
 };
 use coincube_ui::{locale::copy as localized_copy, localized_format};
@@ -359,6 +361,18 @@ pub fn spend_info_for_chain(
     least_signed_spend_info(descriptor, &counted_psbt(chain, psbt))
 }
 
+/// [`crate::daemon::model::mixed_paths_ready`] keyed on the chain, counting
+/// what [`spend_info_for_chain`] counts. `whole` is that function's result
+/// for the same PSBT.
+pub fn mixed_paths_ready_for_chain(
+    chain: ChainId,
+    descriptor: &impl coincube_core::wallet_descriptor::SpendAnalysis,
+    psbt: &Psbt,
+    whole: &PartialSpendInfo,
+) -> bool {
+    mixed_paths_ready(descriptor, &counted_psbt(chain, psbt), whole)
+}
+
 /// Whether `fingerprint` signed some of the inputs of `psbt` but not all of
 /// them, each input analysed on its own as [`spend_info_for_chain`] counts it.
 /// Such a signer is not counted yet.
@@ -662,17 +676,18 @@ pub fn entangled_inputs(
 
 /// Whether the Broadcast action is available. One definition for the state
 /// (broadcast handler) and the view (button), so they cannot disagree: on a
-/// Bitcoin-family Cube it is the path threshold as before; on Bitcoin
-/// Blake2b it is the finaliser's verdict and, for a replayable spend, the
-/// acknowledgement. `entangled` is resolved from the cache at the point of
-/// the check, so an input confirmed on Bitcoin after the tick asks again.
+/// Bitcoin-family Cube it is `witness_finalizes`, the verified finalization
+/// of the PSBT; on Bitcoin Blake2b it is the finaliser's verdict and, for a
+/// replayable spend, the acknowledgement. `entangled` is resolved from the
+/// cache at the point of the check, so an input confirmed on Bitcoin after
+/// the tick asks again.
 pub fn broadcast_ready(
-    path_ready: bool,
+    witness_finalizes: bool,
     review: Option<&ReplayReview>,
     entangled: &[(usize, Entanglement)],
 ) -> bool {
     match review {
-        None => path_ready,
+        None => witness_finalizes,
         Some(review) => review.broadcast_ready(entangled),
     }
 }
