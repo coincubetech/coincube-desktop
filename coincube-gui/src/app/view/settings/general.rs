@@ -17,7 +17,7 @@ use crate::app::menu::{CubeSettingsOption, CubeSubMenu, Menu, SettingsOption, Va
 use crate::app::settings::display::DisplayMode;
 use crate::app::settings::fiat::PriceSetting;
 use crate::app::settings::unit::{BitcoinDisplayUnit, UnitSetting};
-use crate::app::settings::{kit_badge, KitBadge, KitFacts, KitTone, RecoveryKitFileRecord};
+use crate::app::settings::{kit_badge, DeviceKitRecord, KitBadge, KitCoverage, KitFacts, KitTone};
 use crate::app::state::settings::general::SettingsSection;
 use crate::app::state::settings::recovery_alerts::RecoveryAlerts;
 use crate::app::state::settings::recovery_kit::RecoveryKit;
@@ -637,14 +637,20 @@ fn recovery_kit_row<'a>(cache: &'a cache::Cache, rk: &'a RecoveryKit) -> Element
         rk.status.as_ref().map(|_| &overview),
         &drift,
         &DeviceKitRecord {
-            connect_kit: cache.recovery_kit_password_backed_up,
+            // As `CubeSettings::device_kit_record`, from the cache's mirror.
+            connect_kit: cache.recovery_kit_password_backed_up
+                || (cache.recovery_kit_connect_holds_descriptor.is_none()
+                    && cache.created_with_recovery_kit),
             password_descriptor: cache
                 .recovery_kit_last_backed_up_descriptor_fingerprint
                 .as_deref(),
             phone_descriptor: cache
                 .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                 .as_deref(),
+            connect_holds_descriptor: cache.recovery_kit_connect_holds_descriptor,
             file: cache.recovery_kit_file.as_ref(),
+            // Not mirrored: Settings compares digests with the live Vault.
+            vault_fingerprint: None,
         },
     ));
     let row = kit_row_head(badge, has_vault);
@@ -682,27 +688,15 @@ fn recovery_kit_row<'a>(cache: &'a cache::Cache, rk: &'a RecoveryKit) -> Element
     )
 }
 
-/// The kits this device has recorded for the Cube, from `settings.json`.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct DeviceKitRecord<'a> {
-    /// A password kit is known to be on Connect.
-    pub(crate) connect_kit: bool,
-    /// The descriptor this device last saved to the password kit.
-    pub(crate) password_descriptor: Option<&'a str>,
-    /// The descriptor this device last sealed to the phone.
-    pub(crate) phone_descriptor: Option<&'a str>,
-    /// The kit file last saved from this device.
-    pub(crate) file: Option<&'a RecoveryKitFileRecord>,
-}
-
 /// The badge facts for Settings › Backup.
 ///
 /// `connect` is Connect's answer, `None` until it has given one (signed out,
 /// still loading, or the request failed). With it, a Connect copy covers the
 /// Vault when it holds the seed and a descriptor that has not drifted from
-/// the live Vault. Without it, this device's own record stands in: a copy
-/// covers the Vault when this device saved a descriptor to it. A kit file is
-/// always judged from the record. Every copy uses the existing drift rule
+/// the live Vault, so a live drift outranks whatever was reconciled. Without
+/// it, this device's own record stands in, read the way the Launcher reads
+/// it ([`DeviceKitRecord::coverage`]). A kit file is always judged from the
+/// record. Every saved digest goes through the existing drift rule
 /// ([`method_descriptor_drift`]): only a known, different live descriptor
 /// counts as a change.
 pub(crate) fn settings_kit_facts(
@@ -712,35 +706,41 @@ pub(crate) fn settings_kit_facts(
     drift: &DescriptorDrift,
     device: &DeviceKitRecord<'_>,
 ) -> KitFacts {
-    let current =
-        |saved: Option<&str>| saved.is_some() && !method_descriptor_drift(true, live, saved);
-    let file_covers = device
-        .file
-        .is_some_and(|file| current(file.descriptor_fingerprint.as_deref()));
-    let (connect_kit, connect_covers) = match connect {
+    let is_current = |saved: &str| !method_descriptor_drift(true, live, Some(saved));
+    let (has_kit, coverage) = match connect {
         Some(overview) => {
-            let covers = |method: Option<MethodBackup>, drifted: bool| {
-                method.is_some_and(|m| m.seed && m.descriptor) && !drifted
+            // The file alone, judged as the record judges it.
+            let file = DeviceKitRecord {
+                file: device.file,
+                vault_fingerprint: device.vault_fingerprint,
+                ..Default::default()
             };
+            let covered = (method_holds_vault(overview.password) && !drift.password)
+                || (method_holds_vault(overview.keychain) && !drift.keychain)
+                || file.coverage(is_current) == KitCoverage::Covered;
             (
-                overview.any_enabled(),
-                covers(overview.password, drift.password)
-                    || covers(overview.keychain, drift.keychain),
+                overview.any_enabled() || device.file.is_some(),
+                if covered {
+                    KitCoverage::Covered
+                } else {
+                    KitCoverage::NotCovered
+                },
             )
         }
-        None => (
-            device.connect_kit
-                || device.password_descriptor.is_some()
-                || device.phone_descriptor.is_some(),
-            current(device.password_descriptor) || current(device.phone_descriptor),
-        ),
+        None => (device.has_kit(), device.coverage(is_current)),
     };
     KitFacts {
         on_this_device: true,
-        has_kit: connect_kit || device.file.is_some(),
+        has_kit,
         has_vault,
-        kit_covers_vault: connect_covers || file_covers,
+        coverage,
     }
+}
+
+/// Whether a Connect copy holds a wallet descriptor beside the seed: what it
+/// takes for that copy to bring back the Vault.
+fn method_holds_vault(method: Option<MethodBackup>) -> bool {
+    method.is_some_and(|m| m.seed && m.descriptor)
 }
 
 /// The head of the Recovery Kit row: the label, the badge with its (i), and
@@ -1170,6 +1170,15 @@ impl BackupOverview {
     /// At least one method holds restorable material.
     pub(crate) fn any_enabled(&self) -> bool {
         self.password.is_some() || self.keychain.is_some()
+    }
+
+    /// Whether a copy on Connect, the password kit or the phone copy, holds
+    /// a wallet descriptor beside the seed. Says nothing about which
+    /// descriptor: the status carries no digest of it. This is the answer
+    /// the status load persists as
+    /// `CubeSettings::recovery_kit_connect_holds_descriptor`.
+    pub(crate) fn holds_descriptor(&self) -> bool {
+        method_holds_vault(self.password) || method_holds_vault(self.keychain)
     }
 }
 
@@ -3298,6 +3307,8 @@ mod tests {
         }
     }
 
+    use crate::app::settings::RecoveryKitFileRecord;
+
     fn file_record(descriptor: Option<&str>) -> RecoveryKitFileRecord {
         RecoveryKitFileRecord {
             saved_at: 1_700_000_000,
@@ -3372,14 +3383,26 @@ mod tests {
             badge(true, Some("live"), &DeviceKitRecord::default()),
             KitBadge::NoKit
         );
-        // A password kit this device knows of, with no descriptor saved.
-        let seed_only = DeviceKitRecord {
+        // A password kit this device knows of, with no descriptor saved
+        // from here and no answer from Connect yet: with a Vault, whether
+        // the kit holds it is not known.
+        let unreconciled = DeviceKitRecord {
             connect_kit: true,
             ..Default::default()
         };
-        assert_eq!(badge(false, None, &seed_only), KitBadge::PartialNoVault);
+        assert_eq!(badge(false, None, &unreconciled), KitBadge::PartialNoVault);
         assert_eq!(
-            badge(true, Some("live"), &seed_only),
+            badge(true, Some("live"), &unreconciled),
+            KitBadge::NotChecked
+        );
+        // Connect's last answer stands in for it while signed out.
+        let holds = |answer| DeviceKitRecord {
+            connect_holds_descriptor: Some(answer),
+            ..unreconciled
+        };
+        assert_eq!(badge(true, Some("live"), &holds(true)), KitBadge::Full);
+        assert_eq!(
+            badge(true, Some("live"), &holds(false)),
             KitBadge::PartialVaultNotCovered
         );
         // A descriptor this device saved: Full while it matches the live
@@ -3400,6 +3423,109 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(badge(true, Some("live"), &phone), KitBadge::Full);
+    }
+
+    #[test]
+    fn a_live_drift_outranks_a_reconciled_true_in_settings() {
+        // Connect reported a descriptor, and this device saved one that the
+        // live Vault no longer matches.
+        let device = DeviceKitRecord {
+            connect_kit: true,
+            password_descriptor: Some("saved"),
+            connect_holds_descriptor: Some(true),
+            ..Default::default()
+        };
+        let full = status(true, true, None, None);
+        let drift = descriptor_drift(Some("live"), true, Some("saved"), false, None);
+        assert!(drift.password);
+        // With Connect's status loaded.
+        assert_eq!(
+            badge_for(true, Some("live"), Some(&full), drift, &device),
+            KitBadge::PartialVaultNotCovered
+        );
+        // And before it loads.
+        assert_eq!(
+            badge_for(
+                true,
+                Some("live"),
+                None,
+                DescriptorDrift::default(),
+                &device
+            ),
+            KitBadge::PartialVaultNotCovered
+        );
+        // No drift: Full either way.
+        let calm = descriptor_drift(Some("saved"), true, Some("saved"), false, None);
+        assert_eq!(
+            badge_for(true, Some("saved"), Some(&full), calm, &device),
+            KitBadge::Full
+        );
+        assert_eq!(
+            badge_for(true, Some("saved"), None, calm, &device),
+            KitBadge::Full
+        );
+    }
+
+    #[test]
+    fn settings_and_the_launcher_agree_once_the_status_has_loaded() {
+        use crate::app::settings::{CubeSettings, VaultIdentity, WalletId};
+        use coincube_core::miniscript::bitcoin::Network;
+        let statuses = [
+            (status(false, false, None, None), KitBadge::NoKit),
+            (
+                status(true, false, None, None),
+                KitBadge::PartialVaultNotCovered,
+            ),
+            (status(true, true, None, None), KitBadge::Full),
+            (
+                status(
+                    true,
+                    false,
+                    None,
+                    Some(owner(&["seed", "descriptor"], None)),
+                ),
+                KitBadge::Full,
+            ),
+            (
+                status(true, false, None, Some(owner(&["descriptor"], None))),
+                KitBadge::PartialVaultNotCovered,
+            ),
+        ];
+        for (st, expected) in &statuses {
+            // A kit this device never saved a descriptor to: made elsewhere,
+            // or restored here.
+            let mut cube =
+                CubeSettings::new("C".to_string(), Network::Bitcoin).with_vault(VaultIdentity {
+                    wallet_id: WalletId::new("vault".to_string(), Some(1)),
+                    fingerprint: Some("aaaaaaaa".to_string()),
+                });
+            cube.recovery_kit_password_backed_up = true;
+            // What the status load persists.
+            cube.recovery_kit_password_backed_up = st.has_recovery_kit;
+            cube.recovery_kit_connect_holds_descriptor =
+                Some(backup_overview(Some(st)).holds_descriptor());
+            let settings = badge_for(
+                true,
+                Some("live"),
+                Some(st),
+                DescriptorDrift::default(),
+                &cube.device_kit_record(),
+            );
+            assert_eq!(settings, *expected);
+            assert_eq!(cube.recovery_kit_badge(), settings, "the Launcher");
+            // Signed out afterwards, Settings reads the same record.
+            assert_eq!(
+                badge_for(
+                    true,
+                    Some("live"),
+                    None,
+                    DescriptorDrift::default(),
+                    &cube.device_kit_record(),
+                ),
+                settings,
+                "Settings without Connect"
+            );
+        }
     }
 
     #[test]

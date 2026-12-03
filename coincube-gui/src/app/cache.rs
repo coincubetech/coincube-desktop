@@ -536,6 +536,15 @@ pub struct Cache {
     /// from this device. The Settings badge reads it beside Connect's status,
     /// so a kit that exists only as a file still counts.
     pub recovery_kit_file: Option<crate::app::settings::RecoveryKitFileRecord>,
+    /// Mirrors `CubeSettings::recovery_kit_connect_holds_descriptor`: whether
+    /// a copy on Connect holds a wallet descriptor, as Connect last reported
+    /// it. `None` until reconciled once. Held here so the status load can
+    /// reconcile it without re-reading settings.json.
+    pub recovery_kit_connect_holds_descriptor: Option<bool>,
+    /// Whether this Cube's creation uploaded a Recovery Kit that held the
+    /// seed (`CubeSettings::creation_recovery_kit`). Until Connect's status
+    /// has been reconciled once, that is the only sign of the kit.
+    pub created_with_recovery_kit: bool,
     /// Connect gRPC base URL, populated once `Message::ConnectStreamReady`
     /// fires after login. `None` until then or for local-daemon installs
     /// — the Keychain "Sign via Keychain" button stays disabled while
@@ -674,6 +683,8 @@ impl std::default::Default for Cache {
             recovery_kit_last_backed_up_keychain_descriptor_fingerprint: None,
             recovery_kit_password_backed_up: false,
             recovery_kit_file: None,
+            recovery_kit_connect_holds_descriptor: None,
+            created_with_recovery_kit: false,
             connect_grpc_url: None,
             connect_base_url: None,
             connect_served: false,

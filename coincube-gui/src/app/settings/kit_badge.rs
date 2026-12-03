@@ -4,7 +4,9 @@
 //! [`kit_badge`] is the one rule. The Launcher feeds it from `settings.json`
 //! alone ([`CubeSettings::recovery_kit_facts`]); Settings › Backup feeds it
 //! from Connect's status and the live Vault descriptor when it has them. Both
-//! read the answer through [`KitBadge`], so they use the same words.
+//! read the answer through [`KitBadge`], so they use the same words, and
+//! both read this device's own record through [`DeviceKitRecord`], so they
+//! judge it the same way.
 //!
 //! Nothing here needs, stores or sees a kit password.
 
@@ -62,8 +64,21 @@ pub struct KitFacts {
     pub has_kit: bool,
     /// The Cube holds a Vault or an imported Bitcoin wallet.
     pub has_vault: bool,
-    /// At least one kit holds the Vault's current descriptor.
-    pub kit_covers_vault: bool,
+    /// Whether a kit holds the Vault's current descriptor.
+    pub coverage: KitCoverage,
+}
+
+/// Whether any kit holds the Vault's current descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KitCoverage {
+    /// At least one kit does.
+    Covered,
+    /// No kit does.
+    NotCovered,
+    /// Connect holds a kit, and this device has never learned what is in it:
+    /// it was made on another device or restored here, and Connect's status
+    /// has not loaded since.
+    Unknown,
 }
 
 /// A Cube's Recovery Kit state.
@@ -77,7 +92,8 @@ pub enum KitBadge {
     PartialVaultNotCovered,
     /// No kit.
     NoKit,
-    /// A Connect Cube that is not on this device.
+    /// A Connect Cube that is not on this device, or a Cube here whose
+    /// Vault may or may not be in its Connect kit ([`KitCoverage::Unknown`]).
     NotChecked,
 }
 
@@ -106,10 +122,81 @@ pub fn kit_badge(facts: KitFacts) -> KitBadge {
         KitBadge::NoKit
     } else if !facts.has_vault {
         KitBadge::PartialNoVault
-    } else if facts.kit_covers_vault {
-        KitBadge::Full
     } else {
-        KitBadge::PartialVaultNotCovered
+        match facts.coverage {
+            KitCoverage::Covered => KitBadge::Full,
+            KitCoverage::NotCovered => KitBadge::PartialVaultNotCovered,
+            KitCoverage::Unknown => KitBadge::NotChecked,
+        }
+    }
+}
+
+/// What this device has recorded about a Cube's kits: `settings.json` for
+/// the Launcher, its mirror in the app cache for Settings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeviceKitRecord<'a> {
+    /// Connect is known to hold a kit: the password kit's presence flag, or
+    /// a kit uploaded when the Cube was created that Connect's status has
+    /// not been checked against yet.
+    pub connect_kit: bool,
+    /// The descriptor digest this device last saved to the password kit.
+    pub password_descriptor: Option<&'a str>,
+    /// The descriptor digest this device last sealed to the phone.
+    pub phone_descriptor: Option<&'a str>,
+    /// [`CubeSettings::recovery_kit_connect_holds_descriptor`].
+    pub connect_holds_descriptor: Option<bool>,
+    /// The kit file last saved from this device.
+    pub file: Option<&'a RecoveryKitFileRecord>,
+    /// The Vault's fingerprint now, when known, for the file's own check.
+    pub vault_fingerprint: Option<&'a str>,
+}
+
+impl DeviceKitRecord<'_> {
+    /// Whether this device knows of any kit.
+    pub fn has_kit(&self) -> bool {
+        self.connect_kit
+            || self.password_descriptor.is_some()
+            || self.phone_descriptor.is_some()
+            || self.connect_holds_descriptor == Some(true)
+            || self.file.is_some()
+    }
+
+    /// Whether a kit holds the Vault's current descriptor, as far as this
+    /// device can tell. `is_current` says whether a saved descriptor digest
+    /// still matches the Vault: the Launcher has no live Vault and passes
+    /// `|_| true`, Settings passes its drift check.
+    ///
+    /// In order: a kit file that holds the descriptor covers it. Connect's
+    /// own answer, once reconciled, is next: `false` is not covered, `true`
+    /// is covered unless every digest this device saved has since drifted.
+    /// With no answer yet, a digest this device saved decides; with none of
+    /// those either, a kit on Connect is [`KitCoverage::Unknown`].
+    pub fn coverage(&self, is_current: impl Fn(&str) -> bool) -> KitCoverage {
+        let file_covers = self.file.is_some_and(|file| {
+            file.holds_descriptor_for(self.vault_fingerprint)
+                && file
+                    .descriptor_fingerprint
+                    .as_deref()
+                    .is_some_and(&is_current)
+        });
+        if file_covers {
+            return KitCoverage::Covered;
+        }
+        let saved = [self.password_descriptor, self.phone_descriptor];
+        let any_saved = saved.iter().flatten().next().is_some();
+        let any_current = saved.iter().flatten().any(|digest| is_current(digest));
+        let covered = match self.connect_holds_descriptor {
+            Some(false) => false,
+            Some(true) => !any_saved || any_current,
+            None if any_saved => any_current,
+            None if self.connect_kit => return KitCoverage::Unknown,
+            None => false,
+        };
+        if covered {
+            KitCoverage::Covered
+        } else {
+            KitCoverage::NotCovered
+        }
     }
 }
 
@@ -120,7 +207,7 @@ impl KitBadge {
             on_this_device: false,
             has_kit: false,
             has_vault: false,
-            kit_covers_vault: false,
+            coverage: KitCoverage::NotCovered,
         })
     }
 
@@ -221,37 +308,58 @@ impl CubeSettings {
         self.recovery_kit_file.take().is_some()
     }
 
-    /// Whether this device knows of any kit for this Cube: one on Connect
-    /// ([`Self::has_recovery_kit`]) or one saved as a file.
+    /// Whether this device knows of any kit for this Cube: one on Connect,
+    /// one uploaded when the Cube was created, or one saved as a file.
     pub fn has_any_recovery_kit(&self) -> bool {
-        self.has_recovery_kit() || self.recovery_kit_file.is_some()
+        self.device_kit_record().has_kit()
     }
 
-    /// The badge facts as `settings.json` alone knows them, for the Launcher
-    /// and for Settings while Connect has not answered.
-    ///
-    /// "Covers" is the best local signal, not a live check. A Connect or
-    /// phone copy counts when this device saved a wallet descriptor to it. A
-    /// file counts when it held a wallet descriptor and the Vault has the
-    /// fingerprint it had then. A descriptor that changed since is seen for
-    /// the file only, and only once the Cube has been opened; Settings checks
-    /// every copy against the live Vault.
-    pub fn recovery_kit_facts(&self) -> KitFacts {
-        let connect_covers = self
-            .recovery_kit_last_backed_up_descriptor_fingerprint
-            .is_some()
-            || self
+    /// Whether the kit uploaded when this Cube was created still stands for
+    /// a kit on Connect. Creation records it in
+    /// [`Self::creation_recovery_kit`] and sets no presence flag, so until
+    /// Connect's status has been reconciled once
+    /// ([`Self::recovery_kit_connect_holds_descriptor`] is `None`) that
+    /// record is the only sign of the kit. After that the reconciled flag
+    /// speaks, so a kit removed later is not counted forever.
+    fn has_unreconciled_creation_kit(&self) -> bool {
+        self.recovery_kit_connect_holds_descriptor.is_none()
+            && self
+                .creation_recovery_kit
+                .as_ref()
+                .is_some_and(|kit| kit.has_seed)
+    }
+
+    /// What this device has recorded about this Cube's kits.
+    pub fn device_kit_record(&self) -> DeviceKitRecord<'_> {
+        DeviceKitRecord {
+            connect_kit: self.recovery_kit_password_backed_up
+                || self.has_unreconciled_creation_kit(),
+            password_descriptor: self
+                .recovery_kit_last_backed_up_descriptor_fingerprint
+                .as_deref(),
+            phone_descriptor: self
                 .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
-                .is_some();
-        let file_covers = self
-            .recovery_kit_file
-            .as_ref()
-            .is_some_and(|file| file.holds_descriptor_for(self.vault_fingerprint.as_deref()));
+                .as_deref(),
+            connect_holds_descriptor: self.recovery_kit_connect_holds_descriptor,
+            file: self.recovery_kit_file.as_ref(),
+            vault_fingerprint: self.vault_fingerprint.as_deref(),
+        }
+    }
+
+    /// The badge facts as `settings.json` alone knows them, for the Launcher.
+    ///
+    /// Coverage is the best local signal, not a live check
+    /// ([`DeviceKitRecord::coverage`]). The Launcher cannot see a descriptor
+    /// that changed after a Connect or phone copy was saved; for a kit file
+    /// it sees a replaced Vault once the Cube has been opened. Settings
+    /// checks every copy against the live Vault.
+    pub fn recovery_kit_facts(&self) -> KitFacts {
+        let record = self.device_kit_record();
         KitFacts {
             on_this_device: true,
-            has_kit: self.has_any_recovery_kit(),
+            has_kit: record.has_kit(),
             has_vault: self.holds_vault(),
-            kit_covers_vault: connect_covers || file_covers,
+            coverage: record.coverage(|_| true),
         }
     }
 
@@ -272,7 +380,11 @@ mod tests {
             on_this_device: true,
             has_kit,
             has_vault,
-            kit_covers_vault,
+            coverage: if kit_covers_vault {
+                KitCoverage::Covered
+            } else {
+                KitCoverage::NotCovered
+            },
         }
     }
 
@@ -414,10 +526,31 @@ mod tests {
                 on_this_device: false,
                 has_kit: true,
                 has_vault: true,
-                kit_covers_vault: true,
+                coverage: KitCoverage::Covered,
             }),
             KitBadge::NotChecked
         );
+    }
+
+    #[test]
+    fn unknown_coverage_is_not_checked_only_where_coverage_matters() {
+        let unknown = |has_kit, has_vault| {
+            kit_badge(KitFacts {
+                on_this_device: true,
+                has_kit,
+                has_vault,
+                coverage: KitCoverage::Unknown,
+            })
+        };
+        let badge = unknown(true, true);
+        assert_eq!(badge, KitBadge::NotChecked);
+        assert_eq!(badge.tone(), KitTone::Muted);
+        assert_eq!(badge.launcher_hint(false), Some("Open the Cube to check"));
+        assert_eq!(badge.settings_action(), None);
+        // With no Vault there is nothing to cover, and with no kit nothing
+        // to check.
+        assert_eq!(unknown(true, false), KitBadge::PartialNoVault);
+        assert_eq!(unknown(false, true), KitBadge::NoKit);
     }
 
     #[test]
@@ -578,10 +711,166 @@ mod tests {
         let mut cube = self::cube();
         cube.recovery_kit_password_backed_up = true;
         assert_eq!(cube.recovery_kit_badge(), KitBadge::PartialNoVault);
+    }
 
-        // The same kit after a Vault was added: never "No kit".
+    // What Connect holds, when no copy saved from this device says.
+
+    /// A Cube with a Vault whose only sign of a kit is the presence flag: a
+    /// kit made on another device, or restored here.
+    fn kit_made_elsewhere() -> CubeSettings {
         let mut cube = with_vault("aaaaaaaa");
         cube.recovery_kit_password_backed_up = true;
+        cube
+    }
+
+    #[test]
+    fn a_connect_kit_never_reconciled_is_not_checked() {
+        let cube = kit_made_elsewhere();
+        assert_eq!(cube.recovery_kit_connect_holds_descriptor, None);
+        assert_eq!(cube.recovery_kit_facts().coverage, KitCoverage::Unknown);
+        let badge = cube.recovery_kit_badge();
+        assert_eq!(badge, KitBadge::NotChecked);
+        assert_eq!(badge.launcher_hint(false), Some("Open the Cube to check"));
+        // Neither a false warning nor a false Full.
+        assert_ne!(badge, KitBadge::PartialVaultNotCovered);
+        assert_ne!(badge, KitBadge::Full);
+    }
+
+    #[test]
+    fn a_connect_kit_reconciled_true_is_full() {
+        let mut cube = kit_made_elsewhere();
+        cube.recovery_kit_connect_holds_descriptor = Some(true);
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::Full);
+        // The answer alone is a sign of a kit: a phone copy made elsewhere
+        // sets no presence flag.
+        let mut phone_only = with_vault("aaaaaaaa");
+        phone_only.recovery_kit_connect_holds_descriptor = Some(true);
+        assert_eq!(phone_only.recovery_kit_badge(), KitBadge::Full);
+    }
+
+    #[test]
+    fn a_connect_kit_reconciled_false_with_a_vault_is_a_warning_partial() {
+        let mut cube = kit_made_elsewhere();
+        cube.recovery_kit_connect_holds_descriptor = Some(false);
         assert_eq!(cube.recovery_kit_badge(), KitBadge::PartialVaultNotCovered);
+        // Connect's answer outranks a digest this device saved earlier: the
+        // descriptor was removed from another device.
+        cube.recovery_kit_last_backed_up_descriptor_fingerprint = Some("blob".to_string());
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::PartialVaultNotCovered);
+        // A kit file that holds the Vault still covers it.
+        cube.record_recovery_kit_file(1_700_000_000, Some("blob".to_string()));
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::Full);
+    }
+
+    #[test]
+    fn an_older_builds_fingerprint_slot_still_reads_full_unreconciled() {
+        for phone in [false, true] {
+            let mut cube = with_vault("aaaaaaaa");
+            if phone {
+                cube.recovery_kit_last_backed_up_keychain_descriptor_fingerprint =
+                    Some("blob".to_string());
+            } else {
+                cube.recovery_kit_last_backed_up_descriptor_fingerprint = Some("blob".to_string());
+            }
+            assert_eq!(cube.recovery_kit_connect_holds_descriptor, None);
+            assert_eq!(cube.recovery_kit_facts().coverage, KitCoverage::Covered);
+            assert_eq!(cube.recovery_kit_badge(), KitBadge::Full);
+        }
+    }
+
+    #[test]
+    fn a_file_kit_is_never_unknown() {
+        // A Cube that never registered has nothing on Connect to check.
+        let mut cube = with_vault("aaaaaaaa");
+        cube.record_recovery_kit_file(1_700_000_000, None);
+        assert_eq!(cube.recovery_kit_connect_holds_descriptor, None);
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::PartialVaultNotCovered);
+    }
+
+    #[test]
+    fn a_live_drift_outranks_a_reconciled_true() {
+        let record = DeviceKitRecord {
+            connect_kit: true,
+            password_descriptor: Some("saved"),
+            connect_holds_descriptor: Some(true),
+            ..Default::default()
+        };
+        // The Launcher has no live Vault to compare with.
+        assert_eq!(record.coverage(|_| true), KitCoverage::Covered);
+        // Settings does, and its verdict wins.
+        assert_eq!(record.coverage(|_| false), KitCoverage::NotCovered);
+        // One current copy is enough.
+        let both = DeviceKitRecord {
+            phone_descriptor: Some("current"),
+            ..record
+        };
+        assert_eq!(
+            both.coverage(|digest| digest == "current"),
+            KitCoverage::Covered
+        );
+    }
+
+    // The kit uploaded when the Cube was created.
+
+    fn creation_kit(has_seed: bool) -> crate::services::unlock::creation_gate::CreationRecoveryKit {
+        crate::services::unlock::creation_gate::CreationRecoveryKit {
+            at: 1_700_000_000,
+            cube_id: 7,
+            has_seed,
+        }
+    }
+
+    #[test]
+    fn a_kit_uploaded_at_creation_counts_before_the_first_status_load() {
+        // Creation records the kit and sets no presence flag.
+        let mut cube = cube();
+        cube.creation_recovery_kit = Some(creation_kit(true));
+        assert!(!cube.recovery_kit_password_backed_up);
+        assert!(!cube.has_recovery_kit(), "the Connect answer is unchanged");
+        assert!(cube.has_any_recovery_kit());
+        // Seed-only at creation, and no Vault yet: a neutral Partial.
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::PartialNoVault);
+
+        // A record of a kit that held no seed is not a kit.
+        let mut seedless = self::cube();
+        seedless.creation_recovery_kit = Some(creation_kit(false));
+        assert_eq!(seedless.recovery_kit_badge(), KitBadge::NoKit);
+
+        // A Vault added before Connect was ever asked: not checked.
+        let mut with_a_vault = with_vault("aaaaaaaa");
+        with_a_vault.creation_recovery_kit = Some(creation_kit(true));
+        assert_eq!(with_a_vault.recovery_kit_badge(), KitBadge::NotChecked);
+    }
+
+    #[test]
+    fn a_creation_kit_stops_counting_once_connect_has_answered() {
+        let mut cube = cube();
+        cube.creation_recovery_kit = Some(creation_kit(true));
+        // Reconciled, and the kit is still there: the flag carries it.
+        cube.recovery_kit_password_backed_up = true;
+        cube.recovery_kit_connect_holds_descriptor = Some(false);
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::PartialNoVault);
+        // Removed later: the creation record must not keep it alive.
+        cube.recovery_kit_password_backed_up = false;
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
+    }
+
+    #[test]
+    fn settings_written_before_the_reconciled_fact_read_it_as_absent() {
+        let mut value = serde_json::to_value(cube()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        assert!(
+            !object.contains_key("recovery_kit_connect_holds_descriptor"),
+            "an unset fact writes nothing, so old files round-trip unchanged"
+        );
+        let read: CubeSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(read.recovery_kit_connect_holds_descriptor, None);
+        for answer in [true, false] {
+            let mut cube = cube();
+            cube.recovery_kit_connect_holds_descriptor = Some(answer);
+            let json = serde_json::to_string(&cube).unwrap();
+            let read: CubeSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(read.recovery_kit_connect_holds_descriptor, Some(answer));
+        }
     }
 }

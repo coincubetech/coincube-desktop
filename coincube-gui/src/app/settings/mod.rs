@@ -5,7 +5,10 @@ pub use bitcoin_import::{BitcoinImport, BitcoinImportStage, ImportedWalletAttach
 pub mod display;
 pub mod fiat;
 pub mod kit_badge;
-pub use kit_badge::{kit_badge, KitAction, KitBadge, KitFacts, KitTone, RecoveryKitFileRecord};
+pub use kit_badge::{
+    kit_badge, DeviceKitRecord, KitAction, KitBadge, KitCoverage, KitFacts, KitTone,
+    RecoveryKitFileRecord,
+};
 pub mod preferences;
 pub mod system_accessibility;
 pub mod unit;
@@ -1011,6 +1014,21 @@ pub struct CubeSettings {
     /// existed load as `None`, and `None` writes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_kit_file: Option<RecoveryKitFileRecord>,
+    /// Whether a copy on Connect, the password kit or the phone copy, holds
+    /// a wallet descriptor beside the seed, as Connect last reported it.
+    ///
+    /// `None` until this build has reconciled it once. Then `Some(true)` or
+    /// `Some(false)`, rewritten whenever `/recovery-kit/status` loads with a
+    /// different answer, and kept in step when this device uploads a
+    /// descriptor or removes the kit. It says that a descriptor is held, not
+    /// which one: Connect cannot tell whether it is the Vault's current one.
+    ///
+    /// The Launcher has no network. Without this it could not tell a kit made
+    /// on another device, or restored here, that holds the Vault from one
+    /// that does not. Not a secret. Files written before the field existed
+    /// load as `None`, and `None` writes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_kit_connect_holds_descriptor: Option<bool>,
     /// Whether the one-time "turn on recovery alerts?" consent prompt has been
     /// answered for this Cube's Vault (PLAN-recovery-alerts-cleanup PR 3). Once
     /// `true` — whether the user accepted or declined — the prompt never fires
@@ -1235,6 +1253,7 @@ impl CubeSettings {
             recovery_kit_last_backed_up_keychain_descriptor_fingerprint: None,
             recovery_kit_password_backed_up: false,
             recovery_kit_file: None,
+            recovery_kit_connect_holds_descriptor: None,
             recovery_alerts_prompt_answered: false,
             spark_stable_balance: None,
             creation_backup_bypass: None,

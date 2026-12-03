@@ -809,11 +809,27 @@ fn apply_kit_status(
     // status response is authoritative for the password kit, so adopt
     // it. Only written on an actual mismatch: a settings write on every
     // Settings-page visit would be pure churn.
-    let reconcile = presence_to_reconcile(
+    let presence = presence_to_reconcile(
         rk.status.as_ref().map(|s| s.has_recovery_kit),
         cache.recovery_kit_password_backed_up,
-    )
-    .map(|present| persist_password_kit_presence(cache, local_cube_id, present));
+    );
+    // The same for what the copies on Connect hold. The Launcher cannot ask
+    // Connect, so without this a kit made on another device, or restored
+    // here, could not be told from one that leaves the Vault out. The status
+    // says whether the password kit and the phone copy each hold a
+    // descriptor, not which descriptor.
+    let holds_descriptor = descriptor_to_reconcile(
+        rk.status
+            .as_ref()
+            .map(|s| backup_overview(Some(s)).holds_descriptor()),
+        cache.recovery_kit_connect_holds_descriptor,
+    );
+    // One settings write for both, so they cannot race each other.
+    let reconcile = (presence.is_some() || holds_descriptor.is_some()).then(|| {
+        update_cube_settings(cache, local_cube_id, move |cube| {
+            apply_status_reconciliation(cube, presence, holds_descriptor)
+        })
+    });
     // W10 post-vault-creation nudge: fires only against a
     // freshly-loaded status so we don't nag users whose kit
     // already has a descriptor backed up. One-shot flag is
@@ -2614,6 +2630,12 @@ fn apply_descriptor_fingerprint(
     slot: DescriptorFingerprintSlot,
     fingerprint: Option<String>,
 ) {
+    // A descriptor this device just saved to Connect is one Connect holds.
+    // Clearing a slot says nothing here: the clear paths set the fact
+    // themselves, and the next status load reconciles it either way.
+    if fingerprint.is_some() {
+        cube.recovery_kit_connect_holds_descriptor = Some(true);
+    }
     match slot {
         DescriptorFingerprintSlot::Password => {
             cube.recovery_kit_last_backed_up_descriptor_fingerprint = fingerprint;
@@ -2708,22 +2730,35 @@ fn presence_to_reconcile(server: Option<bool>, local: bool) -> Option<bool> {
     server.filter(|s| *s != local)
 }
 
-/// Adopt the server's verdict on whether a password Recovery Kit exists for
-/// this Cube, without touching the descriptor drift slot.
+/// The same decision for what Connect's copies hold
+/// ([`settings::CubeSettings::recovery_kit_connect_holds_descriptor`]): the
+/// server's answer when it differs from the local one, including the first
+/// answer this build ever gets. `None` means "leave it alone".
+fn descriptor_to_reconcile(server: Option<bool>, local: Option<bool>) -> Option<bool> {
+    server.filter(|answer| Some(*answer) != local)
+}
+
+/// Adopt the server's verdicts from a fresh status load: whether a password
+/// Recovery Kit exists, and whether a copy on Connect holds a wallet
+/// descriptor. Either may be `None`, which leaves that fact as it is.
 ///
-/// Called from the status-load handler on a mismatch. Deliberately one-field:
-/// the server knows whether a *kit* exists, but the fingerprint records which
-/// descriptor **this device** last uploaded — a kit created elsewhere gives us
-/// nothing to compare against, and clobbering the slot either way would
-/// manufacture a false drift verdict. Presence and drift stay separate facts.
-fn persist_password_kit_presence(
-    cache: &Cache,
-    local_cube_id: &str,
-    present: bool,
-) -> Task<Message> {
-    update_cube_settings(cache, local_cube_id, move |cube| {
+/// Called from the status-load handler on a mismatch. Deliberately leaves the
+/// descriptor drift slots alone: the server knows whether a *kit* exists and
+/// what it holds, but a slot records which descriptor **this device** last
+/// uploaded — a kit created elsewhere gives us nothing to compare against,
+/// and clobbering the slot either way would manufacture a false drift
+/// verdict. Presence, contents and drift stay separate facts.
+fn apply_status_reconciliation(
+    cube: &mut settings::CubeSettings,
+    presence: Option<bool>,
+    holds_descriptor: Option<bool>,
+) {
+    if let Some(present) = presence {
         cube.recovery_kit_password_backed_up = present;
-    })
+    }
+    if let Some(holds) = holds_descriptor {
+        cube.recovery_kit_connect_holds_descriptor = Some(holds);
+    }
 }
 
 /// Clear the password kit's presence flag and drift slot — used when the
@@ -2737,16 +2772,28 @@ fn clear_password_kit_state(cache: &Cache, local_cube_id: &str) -> Task<Message>
 fn apply_password_kit_cleared(cube: &mut settings::CubeSettings) {
     cube.recovery_kit_password_backed_up = false;
     apply_descriptor_fingerprint(cube, DescriptorFingerprintSlot::Password, None);
+    // With the password kit gone, Connect holds a descriptor only if the
+    // phone copy does, and the phone slot is all this device knows of that.
+    // The status load that follows a removal settles it.
+    cube.recovery_kit_connect_holds_descriptor = Some(
+        cube.recovery_kit_last_backed_up_keychain_descriptor_fingerprint
+            .is_some(),
+    );
 }
 
 /// Clear **all** local kit bookkeeping in a single settings write — the
 /// Remove-all path leaves nothing backed up, by either method, and so nothing to
 /// compare a live descriptor against (per-method drift, PR 3).
 fn clear_recovery_kit_state(cache: &Cache, local_cube_id: &str) -> Task<Message> {
-    update_cube_settings(cache, local_cube_id, |cube| {
-        apply_password_kit_cleared(cube);
-        apply_descriptor_fingerprint(cube, DescriptorFingerprintSlot::Keychain, None);
-    })
+    update_cube_settings(cache, local_cube_id, apply_recovery_kit_cleared)
+}
+
+/// Pure half of [`clear_recovery_kit_state`].
+fn apply_recovery_kit_cleared(cube: &mut settings::CubeSettings) {
+    apply_password_kit_cleared(cube);
+    apply_descriptor_fingerprint(cube, DescriptorFingerprintSlot::Keychain, None);
+    // Nothing is left on Connect, so nothing there holds a descriptor.
+    cube.recovery_kit_connect_holds_descriptor = Some(false);
 }
 
 #[cfg(test)]
@@ -3608,6 +3655,133 @@ mod tests {
         // persisted flag alone rather than treating "unknown" as "absent".
         assert_eq!(presence_to_reconcile(None, true), None);
         assert_eq!(presence_to_reconcile(None, false), None);
+    }
+
+    #[test]
+    fn status_load_reconciles_what_connect_holds_including_the_first_answer() {
+        // Never reconciled on this build: either answer is news.
+        assert_eq!(descriptor_to_reconcile(Some(true), None), Some(true));
+        assert_eq!(descriptor_to_reconcile(Some(false), None), Some(false));
+        // A descriptor added or removed from another device.
+        assert_eq!(descriptor_to_reconcile(Some(true), Some(false)), Some(true));
+        assert_eq!(
+            descriptor_to_reconcile(Some(false), Some(true)),
+            Some(false)
+        );
+        // Agreement writes nothing.
+        assert_eq!(descriptor_to_reconcile(Some(true), Some(true)), None);
+        assert_eq!(descriptor_to_reconcile(Some(false), Some(false)), None);
+        // No status loaded: unknown stays as it was, reconciled or not.
+        assert_eq!(descriptor_to_reconcile(None, None), None);
+        assert_eq!(descriptor_to_reconcile(None, Some(true)), None);
+    }
+
+    /// The answer a status load persists, from the status itself.
+    fn status_holds_descriptor(status: &RecoveryKitStatus) -> bool {
+        backup_overview(Some(status)).holds_descriptor()
+    }
+
+    fn phone_copy(kinds: &[&str]) -> crate::services::coincube::OwnerSelfRecoverySummary {
+        crate::services::coincube::OwnerSelfRecoverySummary {
+            has_recipient: true,
+            tier: "full_cube".into(),
+            envelope_kinds: kinds.iter().map(|kind| kind.to_string()).collect(),
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn the_status_says_whether_either_connect_copy_holds_a_descriptor() {
+        // The password kit, from its two halves.
+        assert!(status_holds_descriptor(&status_complete()));
+        let mut seed_only = status_complete();
+        seed_only.has_encrypted_wallet_descriptor = false;
+        assert!(!status_holds_descriptor(&seed_only));
+        // The phone copy, from its envelope kinds.
+        let mut phone = seed_only.clone();
+        phone.owner_self = Some(phone_copy(&["seed", "descriptor"]));
+        assert!(status_holds_descriptor(&phone));
+        phone.owner_self = Some(phone_copy(&["seed"]));
+        assert!(!status_holds_descriptor(&phone));
+        // A descriptor with no seed beside it restores nothing by itself.
+        let mut descriptor_only = status_complete();
+        descriptor_only.has_encrypted_seed = false;
+        assert!(!status_holds_descriptor(&descriptor_only));
+    }
+
+    #[test]
+    fn a_kit_made_elsewhere_reads_full_in_the_launcher_once_the_status_loads() {
+        use settings::KitBadge;
+        // Restored here, with its Vault: the presence flag is all there is.
+        let mut cube = settings::CubeSettings::new("C".to_string(), Network::Bitcoin).with_vault(
+            settings::VaultIdentity {
+                wallet_id: settings::WalletId::new("vault".to_string(), Some(1)),
+                fingerprint: Some("aaaaaaaa".to_string()),
+            },
+        );
+        cube.recovery_kit_password_backed_up = true;
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::NotChecked);
+
+        // The status loads and Connect's kit holds the descriptor.
+        let holds = descriptor_to_reconcile(
+            Some(status_holds_descriptor(&status_complete())),
+            cube.recovery_kit_connect_holds_descriptor,
+        );
+        apply_status_reconciliation(&mut cube, None, holds);
+        assert_eq!(cube.recovery_kit_connect_holds_descriptor, Some(true));
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::Full);
+        assert!(
+            cube.recovery_kit_last_backed_up_descriptor_fingerprint
+                .is_none(),
+            "reconciling never invents a drift slot"
+        );
+
+        // Or it does not: the warning is now a known one.
+        let mut seed_only = status_complete();
+        seed_only.has_encrypted_wallet_descriptor = false;
+        let holds = descriptor_to_reconcile(
+            Some(status_holds_descriptor(&seed_only)),
+            cube.recovery_kit_connect_holds_descriptor,
+        );
+        apply_status_reconciliation(&mut cube, None, holds);
+        assert_eq!(cube.recovery_kit_connect_holds_descriptor, Some(false));
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::PartialVaultNotCovered);
+
+        // Presence and contents are reconciled together or apart.
+        apply_status_reconciliation(&mut cube, Some(false), None);
+        assert!(!cube.recovery_kit_password_backed_up);
+        assert_eq!(cube.recovery_kit_connect_holds_descriptor, Some(false));
+    }
+
+    #[test]
+    fn uploads_and_removals_keep_what_connect_holds_in_step() {
+        let mut cube = settings::CubeSettings::new("C".to_string(), Network::Bitcoin);
+        // A seed-only upload says nothing about a descriptor.
+        apply_password_kit_uploaded(&mut cube, None);
+        assert_eq!(cube.recovery_kit_connect_holds_descriptor, None);
+        // An upload that carried one, by either method.
+        apply_password_kit_uploaded(&mut cube, Some("pw-fp".to_string()));
+        assert_eq!(cube.recovery_kit_connect_holds_descriptor, Some(true));
+        let mut sealed = settings::CubeSettings::new("C".to_string(), Network::Bitcoin);
+        apply_descriptor_fingerprint(
+            &mut sealed,
+            DescriptorFingerprintSlot::Keychain,
+            Some("kc-fp".to_string()),
+        );
+        assert_eq!(sealed.recovery_kit_connect_holds_descriptor, Some(true));
+
+        // The password kit removed, the phone copy kept.
+        let mut both = cube_with_both_slots();
+        apply_password_kit_cleared(&mut both);
+        assert_eq!(both.recovery_kit_connect_holds_descriptor, Some(true));
+        // The password kit removed, and no phone copy from this device.
+        apply_password_kit_cleared(&mut cube);
+        assert_eq!(cube.recovery_kit_connect_holds_descriptor, Some(false));
+        // Remove-all leaves nothing on Connect.
+        let mut all = cube_with_both_slots();
+        apply_recovery_kit_cleared(&mut all);
+        assert_eq!(all.recovery_kit_connect_holds_descriptor, Some(false));
+        assert!(!all.has_any_recovery_kit());
     }
 
     #[test]

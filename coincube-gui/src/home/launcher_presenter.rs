@@ -5065,7 +5065,7 @@ mod tests {
         assert!(mounted.has_focus(launcher_catalog::remote_delete_id("remote-id")));
     }
 
-    /// Four local Cubes, one per Recovery Kit state, and one Cube that is
+    /// Five local Cubes, one per Recovery Kit state, and one Cube that is
     /// only in Connect.
     fn home_with_kit_states() -> Home {
         use crate::app::settings::{CubeSettings, VaultIdentity, WalletId};
@@ -5081,15 +5081,20 @@ mod tests {
         let none = cube("none", "Old Cube");
         let mut seed_only = cube("seed", "Savings");
         seed_only.recovery_kit_password_backed_up = true;
+        // Connect has said its kit holds no descriptor.
         let mut uncovered = vault(cube("uncovered", "Business"));
         uncovered.recovery_kit_password_backed_up = true;
+        uncovered.recovery_kit_connect_holds_descriptor = Some(false);
+        // A kit made on another device, and Connect not asked yet.
+        let mut unknown = vault(cube("unknown", "Restored"));
+        unknown.recovery_kit_password_backed_up = true;
         let mut full = vault(cube("full", "Family Cube"));
         full.record_recovery_kit_file(1_700_000_000, Some("blob".to_string()));
 
         let mut home = home_with_cubes();
         home.catalog.selected = None;
         if let super::super::State::Cubes { cubes, .. } = &mut home.state {
-            *cubes = vec![none, seed_only, uncovered, full];
+            *cubes = vec![none, seed_only, uncovered, full, unknown];
         }
         home.remote_cubes.push(super::super::RemoteCube {
             mark_variation: 0,
@@ -5180,6 +5185,11 @@ mod tests {
                 // A kit file that holds the Vault.
                 assert!(has("full", "Full"), "{:?}", size);
                 assert!(!has("full", "Vault not in kit") && !has("full", "No Vault yet"));
+                // A kit on Connect that this device has not checked: neither
+                // a warning nor Full.
+                assert!(has("unknown", "Not checked"));
+                assert!(has("unknown", "Open the Cube to check"));
+                assert!(!has("unknown", "Partial") && !has("unknown", "Full"));
                 // A Cube that is only in Connect is not checked, and keeps
                 // its restore line.
                 assert!(mounted.contains("Not checked"));
@@ -5210,6 +5220,7 @@ mod tests {
         assert!(has("seed", "Parcial") && has("seed", "Aún no hay Vault"));
         assert!(has("uncovered", "Parcial") && has("uncovered", "El Vault no está en el kit"));
         assert!(has("full", "Completo"));
+        assert!(has("unknown", "Sin comprobar") && has("unknown", "Abre el Cube para comprobar"));
         assert!(mounted.contains("Sin comprobar"));
         assert!(mounted.contains("Abre el Cube para comprobar"));
         assert!(mounted
