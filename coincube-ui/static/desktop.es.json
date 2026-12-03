@@ -764,6 +764,7 @@
   "Couldn't broadcast the transaction": "No se pudo publicar la transacción",
   "Couldn't build this transaction": "No se pudo preparar la transacción",
   "Couldn't change the mark. Nothing was changed.": "No se pudo cambiar la marca. No se cambió nada.",
+  "Couldn't check Recovery Kit": "No se pudo comprobar el Kit de recuperación",
   "Couldn't complete the passkey check, so this Cube was not deleted. Try again.": "No se pudo verificar la llave de acceso, así que el Cube no se eliminó. Inténtalo de nuevo.",
   "Couldn't confirm the all-clear": "No se pudo confirmar el fin de la coacción",
   "Couldn't fetch a rate for Swap All. Please try again.": "No se pudo obtener una tasa para Intercambiar todo. Inténtalo de nuevo.",
