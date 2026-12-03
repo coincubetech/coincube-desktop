@@ -6,6 +6,7 @@ pub mod keychain_backfill;
 pub mod local_signing;
 pub mod recovery_alerts;
 pub mod recovery_kit;
+pub mod vault_descriptor;
 
 use std::sync::Arc;
 
@@ -46,6 +47,9 @@ pub struct SettingsState {
     /// for the same reason as `recovery_kit`: the App-level handler injects
     /// the authenticated client, cube id, wallet, and keyholders.
     pub recovery_alerts: recovery_alerts::RecoveryAlerts,
+    /// Backup › Advanced › Vault descriptor. Held here for the same reason
+    /// as `recovery_kit`: the App-level handler supplies the Vault.
+    pub vault_descriptor: vault_descriptor::VaultDescriptorBackup,
 }
 
 impl SettingsState {
@@ -61,7 +65,7 @@ impl SettingsState {
             self.current_unit_setting.clone(),
             datadir,
         );
-        recovery.backup_state = general::BackupSeedState::RecoveryPhrase;
+        recovery.backup_state = general::BackupSeedState::RecoveryPhrase { failed: None };
         recovery.backup_mnemonic = Some(zeroize::Zeroizing::new(vec!["synthetic".into(); 12]));
         self.setting = Some(recovery.into());
     }
@@ -88,6 +92,7 @@ impl SettingsState {
             current_unit_setting: unit_setting,
             recovery_kit: recovery_kit::RecoveryKit::new(),
             recovery_alerts: recovery_alerts::RecoveryAlerts::new(),
+            vault_descriptor: vault_descriptor::VaultDescriptorBackup::default(),
         }
     }
 }
@@ -191,6 +196,7 @@ impl SettingsState {
             Message::View(view::Message::Settings(view::SettingsMessage::RecoverySection)) => {
                 // Same content state, Recovery face — it hosts the local backup
                 // flow plus the Recovery-Kit and Vault-Alerts cards.
+                self.vault_descriptor.close();
                 self.setting = Some(
                     GeneralSettingsState::new(
                         self.cube_id.clone(),
@@ -308,6 +314,12 @@ impl State for SettingsState {
                 );
             }
         }
+        // So does the Vault descriptor, opened from Advanced on Backup.
+        if let Some(step) =
+            crate::app::view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
+        {
+            return crate::app::view::dashboard(menu, cache, Column::new().spacing(20).push(step));
+        }
         if let Some(setting) = &self.setting {
             // Reach into the concrete `GeneralSettingsState` (when
             // that's the active section) so its view can receive the
@@ -341,7 +353,17 @@ impl State for SettingsState {
         _wallet: Option<Arc<Wallet>>,
     ) -> Task<Message> {
         self.setting = None;
+        self.vault_descriptor.close();
         Task::none()
+    }
+
+    /// Leaving the page closes the recovery phrase and Vault descriptor
+    /// steps: neither stays in memory behind another page.
+    fn interrupt(&mut self) {
+        if let Some(setting) = &mut self.setting {
+            setting.interrupt();
+        }
+        self.vault_descriptor.close();
     }
 }
 

@@ -196,6 +196,15 @@ pub fn kit_badge(facts: KitFacts) -> KitBadge {
     }
 }
 
+/// Whether the Cube asks for attention about its backup: the sidebar's
+/// "No Recovery Kit" and the Launcher's resting-Cube mark. Only a Cube with
+/// no kit whose recovery phrase was never confirmed (`backed_up`, set by
+/// Cube creation) does; any other badge, Not checked included, already
+/// says what it knows on its own.
+pub fn backup_needs_attention(badge: KitBadge, backed_up: bool) -> bool {
+    badge == KitBadge::NoKit && !backed_up
+}
+
 /// What this device has recorded about a Cube's kits: `settings.json` for
 /// the Launcher, its mirror in the app cache for Settings.
 #[derive(Debug, Clone, Copy, Default)]
@@ -549,6 +558,23 @@ mod tests {
             wallet_id: WalletId::new("vault".to_string(), Some(1)),
             fingerprint: Some(fingerprint.to_string()),
         })
+    }
+
+    #[test]
+    fn only_no_kit_and_no_confirmed_phrase_needs_attention() {
+        assert!(backup_needs_attention(KitBadge::NoKit, false));
+        assert!(!backup_needs_attention(KitBadge::NoKit, true));
+        for badge in [
+            KitBadge::Full,
+            KitBadge::PartialNoVault,
+            KitBadge::PartialVaultNotCovered,
+            KitBadge::PartialVaultChanged,
+            KitBadge::NotChecked,
+        ] {
+            for backed_up in [false, true] {
+                assert!(!backup_needs_attention(badge, backed_up), "{:?}", badge);
+            }
+        }
     }
 
     // The rule, one test per case.
