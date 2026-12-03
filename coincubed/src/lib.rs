@@ -1187,6 +1187,18 @@ pub struct DaemonControl {
     // record as spending yet, kept out of automatic coin selection. Shared by
     // every clone of this control.
     broadcast_holds: sync::Arc<commands::BroadcastHolds>,
+    // Held while a stored Spend PSBT is read, merged with incoming signatures
+    // and written back, and while one is deleted, so that two overlapping
+    // `update_spend` calls cannot both merge into the same old copy and the
+    // later write drop the earlier one's signatures. Shared by every clone of
+    // this control, which is every JSON-RPC connection and the embedded
+    // controller. Nothing is waited on while it is held but the database, and
+    // the poller never takes it.
+    spend_store_lock: sync::Arc<sync::Mutex<()>>,
+    // Called by `update_spend` once it has read the stored PSBT, so a test can
+    // hold one call there while another runs.
+    #[cfg(test)]
+    after_spend_read: Option<sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DaemonControl {
@@ -1214,6 +1226,9 @@ impl DaemonControl {
             history_sync_cache,
             tip_time_cache,
             broadcast_holds: Default::default(),
+            spend_store_lock: Default::default(),
+            #[cfg(test)]
+            after_spend_read: None,
         }
     }
 
