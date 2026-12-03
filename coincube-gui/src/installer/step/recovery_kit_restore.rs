@@ -560,8 +560,7 @@ impl RecoveryKitRestoreStep {
         let Phase::CubePicker { cubes, .. } = &mut self.phase else {
             return;
         };
-        // Drop replies for a Cube that isn't awaiting a retry (user left
-        // the picker, or the row changed). The selection is untouched.
+        // Drop replies for a Cube that isn't awaiting a retry.
         if let Some(c) = cubes
             .iter_mut()
             .find(|c| c.id == id && matches!(c.status, KitStatusProbe::Retrying { .. }))
@@ -570,6 +569,10 @@ impl RecoveryKitRestoreStep {
                 Ok(s) => KitStatusProbe::Loaded(s),
                 Err(error) => KitStatusProbe::Failed { error },
             };
+            if cubes.len() == 1 {
+                let phase = phase_after_cubes_loaded(self.scope, std::mem::take(cubes));
+                self.set_phase(phase);
+            }
         }
     }
 
@@ -1652,10 +1655,29 @@ pub(crate) mod tests {
         let task = step.retry_cube_status(1);
         apply_task(&mut step, task).await;
         status.assert_hits(1);
-        assert!(has_required_half(
-            RestoreScope::Full,
-            &picker_cubes(&step)[0]
+        assert!(matches!(
+            &step.phase,
+            Phase::CubePicker {
+                selected: Some(1),
+                ..
+            }
         ));
+        let _ = step.confirm_cube();
+        assert!(matches!(&step.phase, Phase::PasswordEntry { .. }));
+    }
+
+    #[test]
+    fn lone_cube_retry_explains_a_missing_kit() {
+        let mut cube = candidate("Only", false);
+        cube.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        let mut step = picker_step(vec![cube], None);
+        let _ = step.retry_cube_status(1);
+        step.cube_status_retried(step.picker_load, 1, Ok(empty_kit_status()));
+        assert!(
+            matches!(&step.phase, Phase::Error { message } if message.contains("Only") && message.contains("Master Seed Phrase"))
+        );
     }
 
     #[test]
