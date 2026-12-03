@@ -384,12 +384,13 @@ pub(crate) async fn lock_operation() -> tokio::sync::MutexGuard<'static, ()> {
 /// wait out an operation take only this: the UI thread, a duress-PIN
 /// activation (which wipes), and every write that raises or lifts the lock
 /// (a remote lock, whose write the lock screen follows, and the remote clear
-/// and all-clear reset). Locks and clears therefore reach the file in the
-/// order they arrive; a clear queued behind an operation could otherwise
-/// land after a newer lock and undo it. Their write is still never lost to
-/// another's, because every operation re-reads the file in each of its own
-/// steps under this lock. A disarm also resets the lock fields but stays
-/// part of its operation.
+/// and all-clear reset). A clear queued behind an operation could otherwise
+/// land after a newer lock and undo it. This lock does not order the remote
+/// lock and clear tasks themselves; [`remote_clear_is_current`] keeps a clear
+/// from being written after a lock that arrived later. Their write is still
+/// never lost to another's, because every operation re-reads the file in
+/// each of its own steps under this lock. A disarm also resets the lock
+/// fields but stays part of its operation.
 pub(crate) fn lock_state_file() -> std::sync::MutexGuard<'static, ()> {
     STATE_FILE
         .lock()
@@ -442,6 +443,53 @@ pub(crate) fn enrollment_changed(root: &Path) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *revisions.entry(root.to_path_buf()).or_insert(0) += 1;
+}
+
+/// How many remote locks and clears have arrived in this process.
+static LOCK_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The latest remote lock written to each data directory's state file, as
+/// its [`LockEventOrder`].
+static REMOTE_LOCKS_WRITTEN: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// When a remote lock or clear arrived, relative to the others. Each one is
+/// written by a task of its own, and the tasks may run in any order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LockEventOrder(u64);
+
+/// The order of a remote lock or clear that has just arrived. Taken on the
+/// thread the events are delivered to, before its write is handed to a task.
+pub(crate) fn lock_event_arrived() -> LockEventOrder {
+    LockEventOrder(LOCK_EVENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+}
+
+/// Records that the remote lock that arrived as `order` is being written to
+/// `root`'s state file. Called holding [`lock_state_file`], before the write,
+/// so a write that then fails still holds back an older clear: the lock
+/// screen's own persist follows it.
+pub(crate) fn remote_lock_written(root: &Path, order: LockEventOrder) {
+    let mut written = REMOTE_LOCKS_WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let latest = written.entry(root.to_path_buf()).or_insert(0);
+    *latest = (*latest).max(order.0);
+}
+
+/// Whether the remote clear that arrived as `order` may still lift `root`'s
+/// lock. False once a remote lock that arrived after it has been written:
+/// that lock is the newer, and clearing would leave the device unlocked on
+/// disk under a lock the server still holds.
+///
+/// Called holding [`lock_state_file`], immediately before the write. Only a
+/// clear yields this way. A lock is always written, as it always was, even
+/// after a clear that arrived later: that errs toward locked, and the lock
+/// screen's check of the server lifts it.
+pub(crate) fn remote_clear_is_current(root: &Path, order: LockEventOrder) -> bool {
+    let written = REMOTE_LOCKS_WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    written.get(root).copied().unwrap_or(0) < order.0
 }
 
 #[cfg(test)]
