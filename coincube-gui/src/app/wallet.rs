@@ -147,9 +147,7 @@ pub struct Wallet {
     pub main_descriptor: WalletDescriptor,
     pub descriptor_checksum: String,
     pub pinned_at: Option<i64>,
-    // TODO: We could replace these two fields with `keys: HashMap<Fingerprint, settings::KeySetting>`.
     pub keys_aliases: HashMap<Fingerprint, String>,
-    pub provider_keys: HashMap<Fingerprint, settings::ProviderKey>,
     pub border_wallet_fingerprints: HashSet<Fingerprint>,
     /// Recorded grid-seed provenance for the Border Wallet keys that have one.
     ///
@@ -224,7 +222,6 @@ impl Wallet {
             pinned_at: None,
             main_descriptor,
             keys_aliases: HashMap::new(),
-            provider_keys: HashMap::new(),
             border_wallet_fingerprints: HashSet::new(),
             border_wallet_grid_seed: HashMap::new(),
             replay_marks: HashMap::new(),
@@ -515,14 +512,6 @@ impl Wallet {
         self
     }
 
-    pub fn with_provider_keys(
-        mut self,
-        provider_keys: HashMap<Fingerprint, settings::ProviderKey>,
-    ) -> Self {
-        self.provider_keys = provider_keys;
-        self
-    }
-
     pub fn with_border_wallet_fingerprints(
         mut self,
         border_wallet_fingerprints: HashSet<Fingerprint>,
@@ -668,7 +657,6 @@ impl Wallet {
         } else {
             Ok(self
                 .with_key_aliases(wallet_settings.keys_aliases())
-                .with_provider_keys(wallet_settings.provider_keys())
                 .with_border_wallet_fingerprints(wallet_settings.border_wallet_fingerprints())
                 .with_border_wallet_grid_seed(wallet_settings.border_wallet_grid_seed_sources())
                 .with_replay_marks(wallet_settings.replay_marks())
@@ -856,19 +844,12 @@ impl Wallet {
                 settings::KeySetting {
                     name: alias.clone(),
                     master_fingerprint: *fg,
-                    provider_key: None,
                     is_border_wallet: self.border_wallet_fingerprints.contains(fg),
                     grid_seed_source: self.border_wallet_grid_seed.get(fg).copied(),
                     replay_protected: self.replay_marks.get(fg).copied(),
                     keychain_key_id: self.keychain_key_ids.get(fg).copied(),
                 },
             );
-        });
-
-        self.provider_keys.iter().for_each(|(fg, key)| {
-            if let Some(entry) = map.get_mut(fg) {
-                entry.provider_key = Some(key.clone())
-            }
         });
 
         map
@@ -1334,7 +1315,6 @@ mod tests {
             pinned_at: None,
             keys: keys.values().cloned().collect(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: None,
             pending_rescan: None,
             keychain_keys_recorded: recorded,
@@ -1412,7 +1392,6 @@ mod tests {
             pinned_at: None,
             keys: keys.values().cloned().collect(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: None,
             pending_rescan: None,
             keychain_keys_recorded: false,

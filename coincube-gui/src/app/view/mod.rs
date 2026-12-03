@@ -50,16 +50,6 @@ use crate::app::{
     menu::Menu,
 };
 
-/// Wraps `content` in the shared balance card style used across wallet overview and send screens
-/// (themed card background, orange border, rounded corners).
-pub fn balance_header_card<'a, Msg: 'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
-    container(content)
-        .padding(20)
-        .width(Length::Fill)
-        .style(theme::container::balance_header)
-        .into()
-}
-
 /// The user-facing sentence for a [`SparkNotice`]. Split out so the copy
 /// is testable without rendering.
 pub fn spark_notice_text(notice: &SparkNotice) -> String {

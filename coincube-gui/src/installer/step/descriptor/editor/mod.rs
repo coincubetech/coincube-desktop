@@ -437,7 +437,6 @@ impl DefineDescriptor {
                         KeySetting {
                             master_fingerprint,
                             name: key.name.clone(),
-                            provider_key: None,
                             is_border_wallet: matches!(
                                 key.source,
                                 crate::installer::descriptor::KeySource::BorderWallet { .. }

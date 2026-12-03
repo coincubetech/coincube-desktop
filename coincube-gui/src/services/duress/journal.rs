@@ -47,18 +47,6 @@ impl WipeJournal {
         self.path.exists()
     }
 
-    /// The account id recorded in the marker, if any (best-effort, for
-    /// reconciling the retry queue on relaunch).
-    pub fn pending_account_id(&self) -> Option<String> {
-        let contents = std::fs::read_to_string(&self.path).ok()?;
-        contents
-            .lines()
-            .next()
-            .and_then(|line| line.split('\t').next())
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty())
-    }
-
     /// Removes the marker — called only after the wipe has fully completed.
     pub fn clear(&self) -> io::Result<()> {
         match std::fs::remove_file(&self.path) {
@@ -92,7 +80,6 @@ mod tests {
         assert!(!j.is_pending());
         j.mark_pending_activation("acct_1").unwrap();
         assert!(j.is_pending());
-        assert_eq!(j.pending_account_id().as_deref(), Some("acct_1"));
         j.clear().unwrap();
         assert!(!j.is_pending());
         // Clearing an absent marker is a no-op.

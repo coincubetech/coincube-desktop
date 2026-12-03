@@ -75,7 +75,7 @@ impl JsonRPCClient {
 
     /// Set the total deadline for connecting, writing and reading a response.
     /// `None` restores the finite 30-second default.
-    #[allow(dead_code)]
+    #[cfg(all(test, not(windows)))]
     pub fn set_timeout(&mut self, timeout: Option<Duration>) {
         self.timeout = timeout.unwrap_or(DEFAULT_RPC_TIMEOUT);
     }
@@ -276,12 +276,6 @@ impl<T> Response<T> {
         }
 
         self.result.ok_or(Error::NoErrorOrResult)
-    }
-
-    /// Returns whether or not the `result` field is empty
-    #[allow(dead_code)]
-    pub fn is_none(&self) -> bool {
-        self.result.is_none()
     }
 }
 

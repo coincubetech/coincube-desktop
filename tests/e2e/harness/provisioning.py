@@ -460,7 +460,12 @@ class FreshRunner(Runner):
             raise Failed("KEY_RECOVERY_CHANGED", "Recovery account, device or Cube identity changed.")
         headers = {"Authorization": "Bearer " + self.account["tokens"]["access_token"]}
         plan = json.loads(http(REST + "/api/v1/connect/plan", headers=headers))
-        active = json.loads(http(REST + "/api/v1/keychains/active", headers=headers))["data"]
+        chains_resp = json.loads(http(REST + "/api/v1/keychains", headers=headers))
+        chain_rows = chains_resp.get("data", {}).get("keychains") if isinstance(chains_resp, dict) else None
+        testnet4_chains = [r for r in (chain_rows or []) if isinstance(r, dict) and r.get("network") == "testnet4"]
+        if len(testnet4_chains) != 1:
+            raise Failed("KEY_RECOVERY_KEYCHAIN", "The verified previous signer and Testnet4 Keychain must remain bound to this account.")
+        active = testnet4_chains[0]
         keys = self.keys()
         if any(key.get("name") in (binding["original_key_label"], binding["new_key_label"]) for key in keys):
             raise Blocked("KEY_RECOVERY_REMOTE_APPEARED", "An old or replacement key appeared; no new creation or PIN input is allowed.")
@@ -907,8 +912,10 @@ class FreshRunner(Runner):
                 return
         headers = {"Authorization": "Bearer " + self.account["tokens"]["access_token"]}
         plan = json.loads(http(REST + "/api/v1/connect/plan", headers=headers))
-        keychain = json.loads(http(REST + "/api/v1/keychains/active", headers=headers))
-        active = keychain.get("data", {})
+        keychain = json.loads(http(REST + "/api/v1/keychains", headers=headers))
+        rows = keychain.get("data", {}).get("keychains") if isinstance(keychain, dict) else None
+        candidates = [r for r in (rows or []) if isinstance(r, dict) and r.get("network") == "testnet4"]
+        active = candidates[0] if len(candidates) == 1 else {}
         limit = plan.get("data", {}).get("entitlements", {}).get("personalKeyLimit")
         count, key_limit = active.get("noOfKeys"), active.get("keyLimit")
         if (plan.get("success") is not True or keychain.get("success") is not True

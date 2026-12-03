@@ -342,38 +342,6 @@ impl DuressOrchestrator {
             }
         }
     }
-
-    /// Remote activation received over the gRPC stream (Phase 7b). Locks the
-    /// screen but does **NOT** wipe — remote activation can be accidental
-    /// (Keychain Settings tap, mis-entered CRK password) and wiping then would
-    /// be too destructive.
-    pub fn handle_remote_activation(
-        &mut self,
-        unlock_at: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<(), DuressError> {
-        self.local_state.active = true;
-        self.local_state.unlock_at = unlock_at;
-        self.local_state
-            .save(&self.data_dir)
-            .map_err(DuressError::Io)?;
-        if let Some(tx) = &self.event_tx {
-            let _ = tx.send(DuressEvent::ActivatedRemote);
-        }
-        Ok(())
-    }
-
-    /// Duress cleared server-side (gRPC `DuressCleared` or a launch/sign-in
-    /// reconcile). Exits the cryptic screen.
-    pub fn handle_remote_clear(&mut self) -> Result<(), DuressError> {
-        self.local_state.clear_lock();
-        self.local_state
-            .save(&self.data_dir)
-            .map_err(DuressError::Io)?;
-        if let Some(tx) = &self.event_tx {
-            let _ = tx.send(DuressEvent::Cleared);
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -617,28 +585,6 @@ mod tests {
         );
         // The trigger was never spawned/called.
         assert!(h.calls.lock().unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(&h.dir);
-    }
-
-    #[tokio::test]
-    async fn remote_activation_does_not_wipe() {
-        let mut h = build(Behavior::Ok);
-        h.orch.handle_remote_activation(None).unwrap();
-        // Cube data still present — remote activation never wipes.
-        assert!(h.dir.join("bitcoin").join("data").join("cube_a").exists());
-        assert!(DuressLocalState::load(&h.dir).unwrap().active);
-        assert_eq!(h.rx.recv().await, Some(DuressEvent::ActivatedRemote));
-        let _ = std::fs::remove_dir_all(&h.dir);
-    }
-
-    #[tokio::test]
-    async fn remote_clear_exits() {
-        let mut h = build(Behavior::Ok);
-        h.orch.handle_remote_activation(None).unwrap();
-        let _ = h.rx.recv().await;
-        h.orch.handle_remote_clear().unwrap();
-        assert!(!DuressLocalState::load(&h.dir).unwrap().active);
-        assert_eq!(h.rx.recv().await, Some(DuressEvent::Cleared));
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 

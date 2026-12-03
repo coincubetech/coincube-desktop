@@ -1051,7 +1051,7 @@ def key_generation_case(runner, tmp_path, monkeypatch):
     def http(url, **kwargs):
         assert kwargs["headers"]["Authorization"] == "Bearer synthetic-token"
         if url.endswith("/connect/plan"): return json.dumps(plan).encode()
-        if url.endswith("/keychains/active"): return json.dumps({"data": active}).encode()
+        if url.endswith("/keychains"): return json.dumps({"success": True, "data": {"keychains": [active], "count": 1}}).encode()
         raise AssertionError("Unexpected recovery API endpoint")
     monkeypatch.setattr(provision, "http", http)
     runner.keys = lambda: deepcopy(current)

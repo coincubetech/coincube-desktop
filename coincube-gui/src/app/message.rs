@@ -245,7 +245,6 @@ pub enum Message {
     /// for fetching payments. This limit may differ from HISTORY_EVENT_PAGE_SIZE when
     /// multiple events occur in the same block, and is used to accurately detect the last page.
     PaymentsExtension(Result<(Vec<Payment>, u64), Error>),
-    Payment(Result<(HistoryTransaction, usize), Error>),
     LabelsUpdated(Result<HashMap<String, Option<String>>, Error>),
     BroadcastModal(Result<HashSet<Txid>, Error>),
     RbfModal(Box<HistoryTransaction>, bool, Result<HashSet<Txid>, Error>),

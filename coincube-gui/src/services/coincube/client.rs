@@ -812,23 +812,6 @@ impl CoincubeClient {
         Ok(resp.data)
     }
 
-    /// GET /api/v1/connect/cubes/{cubeId}/encryption-pubkey — read back what is
-    /// registered, so the desktop can tell whether the registration wave still
-    /// needs to run. Owner-only; carries no secret material.
-    pub async fn get_cube_encryption_pubkey(
-        &self,
-        cube_id: u64,
-    ) -> Result<CubeEncryptionPubkeyResponse, CoincubeError> {
-        let url = format!(
-            "{}/api/v1/connect/cubes/{}/encryption-pubkey",
-            self.base_url, cube_id
-        );
-        let res = self.client.get(&url).send().await?;
-        let res = res.check_success().await?;
-        let resp: ApiResponse<CubeEncryptionPubkeyResponse> = res.json().await?;
-        Ok(resp.data)
-    }
-
     /// POST /api/v1/connect/cubes/{cubeId}/keys/{keyId}/envelope-invalid —
     /// report that this key's xpub envelope can't be opened, or opened but
     /// failed validation (`coincube-api` PR A4).
@@ -1468,22 +1451,6 @@ impl CoincubeClient {
         let resp: ApiResponse<VaultMemberResponse> = res.json().await?;
         Ok(resp.data)
     }
-
-    /// DELETE /api/v1/connect/cubes/{cubeId}/vault/members/{memberId} —
-    /// remove a vault member. Used by rollback paths.
-    pub async fn remove_vault_member(
-        &self,
-        cube_id: u64,
-        member_id: u64,
-    ) -> Result<(), CoincubeError> {
-        let url = format!(
-            "{}/api/v1/connect/cubes/{}/vault/members/{}",
-            self.base_url, cube_id, member_id
-        );
-        let res = self.client.delete(&url).send().await?;
-        res.check_success().await?;
-        Ok(())
-    }
 }
 
 // =============================================================================
@@ -1705,17 +1672,6 @@ impl CoincubeClient {
             duress_code: duress_code.to_string(),
         };
         let res = self.client.post(&url).json(&req).send().await?;
-        let res = res.check_success().await?;
-        let resp: ApiResponse<super::DuressUnlockAt> = res.json().await?;
-        Ok(resp.data)
-    }
-
-    /// `POST /api/v1/connect/duress/trigger` (authenticated). Used by
-    /// activation paths where the user is already signed in (e.g. an in-app
-    /// "Activate Duress Mode" button), parallel to the Keychain fallback.
-    pub async fn trigger_duress_authed(&self) -> Result<super::DuressUnlockAt, CoincubeError> {
-        let url = format!("{}/api/v1/connect/duress/trigger", self.base_url);
-        let res = self.client.post(&url).send().await?;
         let res = res.check_success().await?;
         let resp: ApiResponse<super::DuressUnlockAt> = res.json().await?;
         Ok(resp.data)
@@ -4032,29 +3988,6 @@ mod duress_tests {
             .expect("trigger should succeed");
         mock.assert();
         assert_eq!(out.unlock_at.to_rfc3339(), "2026-06-09T12:00:00+00:00");
-    }
-
-    #[tokio::test]
-    async fn trigger_authed_200_decodes_unlock_at() {
-        let server = MockServer::start();
-        let mock = server.mock(|when, then| {
-            when.method(MockMethod::POST)
-                .path("/api/v1/connect/duress/trigger");
-            then.status(200)
-                .header("content-type", "application/json")
-                .json_body(json!({
-                    "success": true,
-                    "data": { "unlockAt": "2026-07-01T00:00:00Z" }
-                }));
-        });
-
-        let client = CoincubeClient::for_test(server.base_url());
-        let out = client
-            .trigger_duress_authed()
-            .await
-            .expect("trigger should succeed");
-        mock.assert();
-        assert_eq!(out.unlock_at.to_rfc3339(), "2026-07-01T00:00:00+00:00");
     }
 
     #[tokio::test]

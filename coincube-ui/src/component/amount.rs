@@ -111,15 +111,6 @@ pub fn amount_with_size_and_colors<'a, T: 'a>(
     )
 }
 
-pub fn unconfirmed_amount_with_size<'a, T: 'a>(a: &Amount, size: u32) -> Row<'a, T> {
-    render_unconfirmed_amount(
-        a.to_formatted_string(),
-        size,
-        BitcoinDisplayUnit::BTC,
-        BitcoinDisplayUnit::BTC.label(),
-    )
-}
-
 /// Amount with default size and colors, respecting display unit preference.
 pub fn amount_with_unit<'a, T: 'a>(a: &Amount, unit: BitcoinDisplayUnit) -> Row<'a, T> {
     amount_with_size_and_unit(a, P1_SIZE, unit)
@@ -145,25 +136,7 @@ pub fn amount_with_size_and_unit_labelled<'a, T: 'a>(
     amount_with_size_colors_and_unit_labelled(a, size, color::GREY_3, None, unit, unit_text)
 }
 
-/// Amount with given size, colors, and display unit.
-pub fn amount_with_size_colors_and_unit<'a, T: 'a>(
-    a: &Amount,
-    size: u32,
-    color_before: Color,
-    color_after: Option<Color>,
-    unit: BitcoinDisplayUnit,
-) -> Row<'a, T> {
-    amount_with_size_colors_and_unit_labelled(
-        a,
-        size,
-        color_before,
-        color_after,
-        unit,
-        unit.label(),
-    )
-}
-
-/// [`amount_with_size_colors_and_unit`] with the unit word given.
+/// Amount with given size, colors, display unit, and unit word.
 pub fn amount_with_size_colors_and_unit_labelled<'a, T: 'a>(
     a: &Amount,
     size: u32,
@@ -186,17 +159,6 @@ pub fn amount_with_size_colors_and_unit_labelled<'a, T: 'a>(
 /// and `line_height` in `weight`, the leading zeros and the unit muted, so it
 /// takes the same line box as the same tier's fiat figure. The figure names
 /// no colour of its own; the caller sets it (ink, on the balance boards).
-pub fn amount_figure<'a, T: 'a>(
-    a: &Amount,
-    size: f32,
-    line_height: f32,
-    weight: iced::Font,
-    unit: BitcoinDisplayUnit,
-) -> Row<'a, T> {
-    amount_figure_labelled(a, size, line_height, weight, unit, unit.label())
-}
-
-/// [`amount_figure`] with the unit word given.
 pub fn amount_figure_labelled<'a, T: 'a>(
     a: &Amount,
     size: f32,
@@ -225,15 +187,6 @@ pub fn amount_figure_labelled<'a, T: 'a>(
     .align_y(iced::Alignment::Center)
 }
 
-pub fn unconfirmed_amount_with_size_and_unit<'a, T: 'a>(
-    a: &Amount,
-    size: u32,
-    unit: BitcoinDisplayUnit,
-) -> Row<'a, T> {
-    unconfirmed_amount_with_size_and_unit_labelled(a, size, unit, unit.label())
-}
-
-/// [`unconfirmed_amount_with_size_and_unit`] with the unit word given.
 pub fn unconfirmed_amount_with_size_and_unit_labelled<'a, T: 'a>(
     a: &Amount,
     size: u32,

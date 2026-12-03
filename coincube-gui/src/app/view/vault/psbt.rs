@@ -7,13 +7,13 @@ use coincube_ui::locale::Text as CopyText;
 use iced::advanced::widget::Id;
 use iced::{
     alignment::Horizontal,
-    widget::{checkbox, scrollable, text::Wrapping, tooltip, Space},
+    widget::{checkbox, scrollable, text::Wrapping, Space},
     Alignment, Length,
 };
 
 use coincube_core::border_wallet::{CellRef, WordGrid, PATTERN_LENGTH};
 use coincube_core::{
-    descriptors::{CoincubePolicy, PathInfo, PathSpendInfo},
+    descriptors::CoincubePolicy,
     miniscript::bitcoin::{
         bip32::Fingerprint, blockdata::transaction::TxOut, Address, Network, OutPoint, Transaction,
         Txid,
@@ -28,7 +28,7 @@ use coincube_ui::{
         amount::*,
         button, card,
         collapse::Collapse,
-        form, separation, spinner,
+        form, spinner,
         text::{self, *},
     },
     icon, theme,
@@ -65,7 +65,6 @@ use crate::{
         view::{dashboard, message::*, vault::label},
     },
     daemon::model::{Coin, SpendStatus, SpendTx},
-    hw::HardwareWallet,
     services::entangled::Entanglement,
 };
 
@@ -1564,39 +1563,6 @@ pub fn save_action<'a>(saved: bool) -> Element<'a, Message> {
     }
 }
 
-/// Return the modal view to broadcast a transaction.
-///
-/// `conflicting_txids` contains the IDs of any directly conflicting transactions
-/// of the transaction to be broadcast.
-/// `broadcasting` is `true` while the daemon's `broadcast_spend_tx` RPC is in
-/// flight — between the user pressing "Broadcast" and the daemon's reply.
-/// In that window the button swaps to a disabled "Broadcasting…" label so the
-/// user can see their click registered and isn't tempted to click again.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub fn broadcast_action<'a>(
-    conflicting_txids: &HashSet<Txid>,
-    saved: bool,
-    broadcasting: bool,
-    error: Option<String>,
-    spend_amount_display: &'a str,
-    sent_quote: &'a coincube_ui::component::quote_display::Quote,
-    is_self_transfer: bool,
-) -> Element<'a, Message> {
-    broadcast_action_with_identity_review(
-        crate::chain::ChainId::Bitcoin,
-        conflicting_txids,
-        saved,
-        broadcasting,
-        error,
-        spend_amount_display,
-        sent_quote,
-        is_self_transfer,
-        None,
-        BroadcastReceipt::default(),
-    )
-}
-
 /// The receipt's status line for a broadcast.
 ///
 /// A self-transfer that replaces a pending transaction is a cancel: the coins
@@ -1818,108 +1784,6 @@ pub fn keychain_unavailable_action<'a>(action_scope: u64, signed_in: bool) -> El
     .into()
 }
 
-// Display a fingerprint first by its alias if there is any, or in hex otherwise.
-fn container_from_fg(
-    fg: Fingerprint,
-    aliases: &HashMap<Fingerprint, String>,
-) -> Container<Message> {
-    if let Some(alias) = aliases.get(&fg) {
-        Container::new(
-            tooltip::Tooltip::new(
-                Container::new(text(alias))
-                    .padding(10)
-                    .style(theme::pill::simple),
-                coincube_ui::widget::Text::new(fg.to_string()),
-                tooltip::Position::Bottom,
-            )
-            .style(theme::card::tooltip),
-        )
-    } else {
-        Container::new(text(fg.to_string()))
-            .padding(10)
-            .style(theme::pill::simple)
-    }
-}
-
-pub fn path_view<'a>(
-    path: &'a PathInfo,
-    sigs: &'a PathSpendInfo,
-    key_aliases: &'a HashMap<Fingerprint, String>,
-) -> Element<'a, Message> {
-    // We get a sorted list of all the fingerprints (which correspond to a signer) from this
-    // spending path, and from it get an iterator on those of these fingerprints for which a
-    // signature was provided in the PSBT, and those for which there isn't any.
-    let mut all_fgs: Vec<Fingerprint> = path.thresh_origins().1.into_keys().collect();
-    all_fgs.sort();
-    let signed_fgs = sigs.signed_pubkeys.keys();
-    let non_signed_fgs = all_fgs
-        .into_iter()
-        .filter(|fg| !sigs.signed_pubkeys.contains_key(fg));
-    let missing_signatures = sigs.threshold.saturating_sub(sigs.sigs_count);
-
-    // From these iterators, create the appropriate rows to be displayed.
-    let row_unsigned = non_signed_fgs.into_iter().fold(None, |row, fg| {
-        Some(
-            row.unwrap_or_else(|| Row::new().spacing(5))
-                .push(container_from_fg(fg, key_aliases)),
-        )
-    });
-    let row_signed = signed_fgs
-        .into_iter()
-        .fold(Row::new().spacing(5), |row, fg| {
-            row.push(container_from_fg(*fg, key_aliases))
-        });
-
-    scrollable(
-        Row::new()
-            .align_y(Alignment::Center)
-            .push(
-                Row::new()
-                    .push(if missing_signatures == 0 {
-                        icon::square_check_icon().style(theme::text::success)
-                    } else {
-                        icon::square_cross_icon().style(theme::text::secondary)
-                    })
-                    .push(Space::new().width(Length::Fixed(20.0))),
-            )
-            .push(
-                p1_regular(match missing_signatures {
-                    0 => localized_copy("0 more signature").to_owned(),
-                    1 => localized_format!("{} more signature from ", "Falta {} firma de ", 1),
-                    n => localized_format!("{} more signatures from ", "Faltan {} firmas de ", n),
-                })
-                .style(theme::text::secondary),
-            )
-            .push(row_unsigned)
-            .push((!sigs.signed_pubkeys.is_empty()).then_some(
-                p1_regular(localized_copy(", already signed by ")).style(theme::text::secondary),
-            ))
-            .push(row_signed),
-    )
-    .direction(scrollable::Direction::Horizontal(
-        scrollable::Scrollbar::new().width(2).scroller_width(2),
-    ))
-    .into()
-}
-
-pub fn inputs_view<'a>(
-    coins: &'a HashMap<OutPoint, Coin>,
-    tx: &'a Transaction,
-    labels: &'a HashMap<String, String>,
-    labels_editing: &'a HashMap<String, form::Value<String>>,
-    bitcoin_unit: BitcoinDisplayUnit,
-) -> Element<'a, Message> {
-    history_inputs_view(
-        coins,
-        tx,
-        labels,
-        labels_editing,
-        bitcoin_unit,
-        bitcoin_unit.label(),
-        false,
-    )
-}
-
 /// History detail can hide passive coin values without changing the PSBT
 /// signing/review presentation, which always shows exact authorization values.
 pub fn history_inputs_view<'a>(
@@ -1967,31 +1831,6 @@ fn history_amount_redaction(mask_amounts: bool) -> Option<&'static str> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn outputs_view<'a>(
-    tx: &'a Transaction,
-    network: Network,
-    change_indexes: &'a [usize],
-    labels: &'a HashMap<String, String>,
-    labels_editing: &'a HashMap<String, form::Value<String>>,
-    bitcoin_unit: BitcoinDisplayUnit,
-    is_single_payment: bool,
-    is_external: bool,
-) -> Element<'a, Message> {
-    history_outputs_view(
-        tx,
-        network,
-        change_indexes,
-        labels,
-        labels_editing,
-        bitcoin_unit,
-        bitcoin_unit.label(),
-        is_single_payment,
-        is_external,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn history_outputs_view<'a>(
     tx: &'a Transaction,
     network: Network,
@@ -2017,35 +1856,6 @@ pub fn history_outputs_view<'a>(
         &[],
         coincube_ui::theme::palette::ThemeMode::default(),
         mask_amounts,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn outputs_view_with_identities<'a>(
-    tx: &'a Transaction,
-    network: Network,
-    change_indexes: &'a [usize],
-    labels: &'a HashMap<String, String>,
-    labels_editing: &'a HashMap<String, form::Value<String>>,
-    bitcoin_unit: BitcoinDisplayUnit,
-    is_single_payment: bool,
-    is_external: bool,
-    identities: &'a [(usize, crate::services::branta::LookupResult)],
-    theme_mode: coincube_ui::theme::palette::ThemeMode,
-) -> Element<'a, Message> {
-    outputs_view_with_identities_masked(
-        tx,
-        network,
-        change_indexes,
-        labels,
-        labels_editing,
-        bitcoin_unit,
-        bitcoin_unit.label(),
-        is_single_payment,
-        is_external,
-        identities,
-        theme_mode,
-        false,
     )
 }
 
@@ -3161,106 +2971,6 @@ fn border_wallet_recon_grid_view(recon: &BorderWalletReconstructionState) -> Ele
         .into()
 }
 
-pub fn sign_action_toasts<'a>(
-    hws: &'a [HardwareWallet],
-    signing: &HashSet<Fingerprint>,
-) -> Vec<Element<'a, Message>> {
-    let vec: Vec<Element<'a, Message>> = hws
-        .iter()
-        .filter_map(|hw| {
-            if let HardwareWallet::Supported {
-                kind,
-                fingerprint,
-                version,
-                alias,
-                ..
-            } = &hw
-            {
-                if signing.contains(fingerprint) {
-                    Some(
-                        coincube_ui::component::notification::processing_hardware_wallet(
-                            kind,
-                            version.as_ref(),
-                            fingerprint,
-                            alias.as_ref().map(|x| x.as_str()),
-                        )
-                        .max_width(400.0)
-                        .into(),
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    vec
-}
-
-pub fn update_spend_view<'a>(
-    psbt: String,
-    updated: &form::Value<String>,
-    processing: bool,
-) -> Element<'a, Message> {
-    Column::new()
-        .push(card::simple(
-            Column::new()
-                .spacing(20)
-                .push(
-                    Row::new()
-                        .push(text("PSBT:").bold().width(Length::Fill))
-                        .push(
-                            button::secondary(Some(icon::clipboard_icon()), "Copy")
-                                .on_press(Message::Clipboard(psbt)),
-                        )
-                        .align_y(Alignment::Center),
-                )
-                .push(separation().width(Length::Fill))
-                .push(
-                    Column::new()
-                        .spacing(10)
-                        .push(text(localized_copy("Insert updated PSBT:")).bold())
-                        .push(
-                            form::Form::new_trimmed("PSBT", updated, move |msg| {
-                                Message::ImportSpend(ImportSpendMessage::PsbtEdited(msg))
-                            })
-                            .warning(localized_copy(
-                                "Please enter the correct base64 encoded PSBT",
-                            ))
-                            .size(P1_SIZE)
-                            .padding(10),
-                        )
-                        .push(Row::new().push(Space::new().width(Length::Fill)).push(
-                            if updated.valid && !updated.value.is_empty() && !processing {
-                                button::secondary(None, "Update")
-                                    .on_press(Message::ImportSpend(ImportSpendMessage::Confirm))
-                            } else if processing {
-                                button::secondary(None, "Processing...")
-                            } else {
-                                button::secondary(None, "Update")
-                            },
-                        )),
-                ),
-        ))
-        .max_width(400)
-        .into()
-}
-
-pub fn update_spend_success_view<'a>() -> Element<'a, Message> {
-    Column::new()
-        .push(
-            card::simple(Container::new(
-                text(localized_copy("Spend transaction is updated")).style(theme::text::secondary),
-            ))
-            .padding(50),
-        )
-        .width(Length::Fixed(400.0))
-        .align_x(Alignment::Center)
-        .into()
-}
-
 fn saved_broadcast_result<'a>(
     spend_amount_display: &'a str,
     sent_quote: &'a coincube_ui::component::quote_display::Quote,
@@ -3456,14 +3166,12 @@ mod tests {
     use crate::app::view::shared::landing::capture;
     use coincube_core::{
         border_wallet::OrderedPattern,
-        descriptors::CoincubeDescriptor,
         miniscript::bitcoin::{absolute, bip32::ChildNumber, transaction, Amount, Sequence, TxIn},
     };
     use coincubed::commands::LCSpendInfo;
     use iced::keyboard::key::Named;
     use std::str::FromStr;
 
-    const DESC: &str = "wsh(or_d(multi(2,[f714c228/48'/1'/0'/2']tpubDEwJnTwfKoMvu8AXXBPydBVWDpzNP5tatjjZ56q4TQioGL7iL9xzTbMoCCQ3tfGihtff7vtR4xsjcRuhZ7HWARVAkGZ1HZcpBhVdou76k7j/<0;1>/*,[2522f23c/48'/1'/0'/2']tpubDEoTU4bDW1EXN1rnLXnRfue1a7DeqjJcs39PkEeLcVXhVKzCnFo9yQX2EeeXJ6kh4hgbz5o9v7YAc1EE97AEJpJbKNmDxE3ZQo4msGPSp2J/<0;1>/*),and_v(v:thresh(1,pkh([f714c228/48'/1'/0'/2']tpubDEwJnTwfKoMvu8AXXBPydBVWDpzNP5tatjjZ56q4TQioGL7iL9xzTbMoCCQ3tfGihtff7vtR4xsjcRuhZ7HWARVAkGZ1HZcpBhVdou76k7j/<2;3>/*),a:pkh([2522f23c/48'/1'/0'/2']tpubDEoTU4bDW1EXN1rnLXnRfue1a7DeqjJcs39PkEeLcVXhVKzCnFo9yQX2EeeXJ6kh4hgbz5o9v7YAc1EE97AEJpJbKNmDxE3ZQo4msGPSp2J/<2;3>/*)),older(65535))))#9s8ekrce";
     const MAINNET_ADDR: &str = "bc1qvrl2849aggm6qry9ea7xqp2kk39j8vaa8r3cwg";
     const GRID_PHRASE: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -4282,7 +3990,8 @@ mod tests {
         );
         let _ = keychain_unavailable_action(1, false);
         let _ = keychain_unavailable_action(1, true);
-        let _ = broadcast_action(
+        let _ = broadcast_action_with_identity_review(
+            crate::chain::ChainId::Bitcoin,
             &HashSet::new(),
             false,
             false,
@@ -4290,8 +3999,11 @@ mod tests {
             "40,000 sats",
             &quote,
             false,
+            None,
+            BroadcastReceipt::default(),
         );
-        let _ = broadcast_action(
+        let _ = broadcast_action_with_identity_review(
+            crate::chain::ChainId::Bitcoin,
             &conflicts,
             false,
             true,
@@ -4299,8 +4011,11 @@ mod tests {
             "40,000 sats",
             &quote,
             false,
+            None,
+            BroadcastReceipt::default(),
         );
-        let _ = broadcast_action(
+        let _ = broadcast_action_with_identity_review(
+            crate::chain::ChainId::Bitcoin,
             &HashSet::new(),
             true,
             false,
@@ -4308,6 +4023,8 @@ mod tests {
             "40,000 sats",
             &quote,
             true,
+            None,
+            BroadcastReceipt::default(),
         );
     }
 
@@ -4365,46 +4082,17 @@ mod tests {
         let mut labels_editing = HashMap::new();
         labels_editing.insert(outpoint(1).to_string(), form_value("editing", true));
 
-        let _ = inputs_view(
+        assert_eq!(history_amount_redaction(true), Some("••••"));
+        assert_eq!(history_amount_redaction(false), None);
+        let _ = history_inputs_view(
             &coins,
             &tx,
             &labels,
             &labels_editing,
             BitcoinDisplayUnit::Sats,
-        );
-        let _ = outputs_view(
-            &tx,
-            Network::Bitcoin,
-            &[1],
-            &labels,
-            &labels_editing,
-            BitcoinDisplayUnit::Sats,
-            true,
+            BitcoinDisplayUnit::Sats.label(),
             false,
         );
-        let _ = outputs_view(
-            &tx,
-            Network::Bitcoin,
-            &[0, 1],
-            &labels,
-            &labels_editing,
-            BitcoinDisplayUnit::BTC,
-            false,
-            false,
-        );
-        let _ = outputs_view(
-            &tx,
-            Network::Bitcoin,
-            &[1],
-            &labels,
-            &labels_editing,
-            BitcoinDisplayUnit::Sats,
-            false,
-            true,
-        );
-
-        assert_eq!(history_amount_redaction(true), Some("••••"));
-        assert_eq!(history_amount_redaction(false), None);
         let _ = history_inputs_view(
             &coins,
             &tx,
@@ -4424,6 +4112,30 @@ mod tests {
             BitcoinDisplayUnit::Sats.label(),
             true,
             false,
+            false,
+        );
+        let _ = history_outputs_view(
+            &tx,
+            Network::Bitcoin,
+            &[0, 1],
+            &labels,
+            &labels_editing,
+            BitcoinDisplayUnit::BTC,
+            BitcoinDisplayUnit::BTC.label(),
+            false,
+            false,
+            false,
+        );
+        let _ = history_outputs_view(
+            &tx,
+            Network::Bitcoin,
+            &[1],
+            &labels,
+            &labels_editing,
+            BitcoinDisplayUnit::Sats,
+            BitcoinDisplayUnit::Sats.label(),
+            false,
+            true,
             true,
         );
     }
@@ -4582,18 +4294,7 @@ mod tests {
     }
 
     #[test]
-    fn path_and_border_wallet_reconstruction_views_build_each_step() {
-        let policy = CoincubeDescriptor::from_str(DESC).unwrap().policy();
-        let mut signed_pubkeys = HashMap::new();
-        signed_pubkeys.insert(fingerprint("f714c228"), 1);
-        let sigs = PathSpendInfo {
-            threshold: 2,
-            sigs_count: 1,
-            signed_pubkeys,
-        };
-        let aliases = HashMap::from([(fingerprint("f714c228"), "Laptop key".to_string())]);
-        let _ = path_view(policy.primary_path(), &sigs, &aliases);
-
+    fn border_wallet_reconstruction_views_build_each_step() {
         let mut phrase_words = vec![form_value("", false); 12];
         phrase_words[0].value = "abandon".to_string();
         let phrase_recon = BorderWalletReconstructionState {
@@ -4659,17 +4360,6 @@ mod tests {
             error: None,
         };
         let _ = border_wallet_recon_view(&complete_grid_recon);
-    }
-
-    #[test]
-    fn update_spend_views_build_valid_invalid_processing_and_success_states() {
-        let valid = form_value("cHNidP8=", true);
-        let invalid = form_value("not psbt", false);
-
-        let _ = update_spend_view("original-psbt".to_string(), &valid, false);
-        let _ = update_spend_view("original-psbt".to_string(), &valid, true);
-        let _ = update_spend_view("original-psbt".to_string(), &invalid, false);
-        let _ = update_spend_success_view();
     }
 
     /// The broadcast receipt leads with status and amount, lists the fee and

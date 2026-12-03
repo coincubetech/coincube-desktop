@@ -376,6 +376,7 @@ pub fn encrypt(
 }
 
 /// PIN-only seal. Prefer [`encrypt`] with a device secret.
+#[cfg(test)]
 pub fn encrypt_v2(plaintext: &[u8], password: &str, cube_id: &str) -> Result<Vec<u8>, SignerError> {
     encrypt(plaintext, password, cube_id, None)
 }

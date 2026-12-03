@@ -3,7 +3,7 @@ use async_fd_lock::LockWrite;
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::{
@@ -902,21 +902,6 @@ pub async fn discard_device_id_in_chain_folders(
 ///
 /// Under the cache file's write lock: empties `tokens.access_token` and
 /// `tokens.refresh_token`, resets `tokens.expires_at = 0`, clears
-/// `reregister_claim`, and clears `active_email` when it matches `email`.
-/// Preserves `cube_event_seqs`, `last_seen_event_seq`, `api_base_url`, and
-/// `device_id` (caller clears `device_id` separately on `DeviceRevoked`).
-///
-/// Returns `Ok(true)` if the file was updated, `Ok(false)` if no file or no
-/// matching entry needed changes. Never creates a new `connect.json` when none
-/// exists.
-pub async fn clear_tokens_for_email(
-    network_dir: &NetworkDirectory,
-    email: &str,
-    expected_issuer: Option<&str>,
-) -> Result<bool, ConnectCacheError> {
-    clear_tokens_locked(network_dir, Some(email), expected_issuer).await
-}
-
 /// Scrub the stored bearer tokens for `email` (or, when `email` is `None`, the
 /// cache's currently active account) in `network_dir`'s `connect.json` when the
 /// matching entry was issued by `expected_issuer`.
@@ -1363,70 +1348,6 @@ pub async fn set_last_seen_event_seq_for_email(
         .set_len(content.len() as u64)
         .await
         .map_err(|e| ConnectCacheError::WritingFile(format!("Failed to truncate file: {}", e)))?;
-    Ok(())
-}
-
-pub async fn filter_connect_cache(
-    network_dir: &NetworkDirectory,
-    emails: &HashSet<String>,
-) -> Result<(), ConnectCacheError> {
-    let mut path = network_dir.path().to_path_buf();
-    path.push(CONNECT_CACHE_FILENAME);
-
-    let file_exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
-
-    let mut file = open_owner_cache(&path)
-        .await
-        .map_err(|e| ConnectCacheError::ReadingFile(format!("Opening file: {}", e)))?
-        .lock_write()
-        .await
-        .map_err(|e| ConnectCacheError::ReadingFile(format!("Locking file: {:?}", e)))?;
-
-    let mut cache = if file_exists {
-        let mut file_content = Vec::new();
-        file.read_to_end(&mut file_content)
-            .await
-            .map_err(|e| ConnectCacheError::ReadingFile(format!("Reading file content: {}", e)))?;
-
-        match serde_json::from_slice::<ConnectCache>(&file_content) {
-            Ok(cache) => cache,
-            Err(e) => {
-                tracing::warn!("Something wrong with Connect cache file: {:?}", e);
-                tracing::warn!("Connect cache file is reset");
-                ConnectCache::default()
-            }
-        }
-    } else {
-        ConnectCache::default()
-    };
-
-    cache.accounts.retain(|a| emails.contains(&a.email));
-    if cache
-        .active_email
-        .as_ref()
-        .is_some_and(|email| !emails.contains(email))
-    {
-        cache.active_email = None;
-    }
-
-    let content = serde_json::to_vec_pretty(&cache).map_err(|e| {
-        ConnectCacheError::WritingFile(format!("Failed to serialize settings: {}", e))
-    })?;
-
-    file.seek(SeekFrom::Start(0)).await.map_err(|e| {
-        ConnectCacheError::WritingFile(format!("Failed to seek to start of file: {}", e))
-    })?;
-
-    file.write_all(&content).await.map_err(|e| {
-        tracing::warn!("failed to write to file: {:?}", e);
-        ConnectCacheError::WritingFile(e.to_string())
-    })?;
-
-    file.inner_mut()
-        .set_len(content.len() as u64)
-        .await
-        .map_err(|e| ConnectCacheError::WritingFile(format!("Failed to truncate file: {}", e)))?;
-
     Ok(())
 }
 
@@ -2989,7 +2910,7 @@ mod tests {
 
         // 3. Sign-out / teardown scrubs connect.json before the in-flight save
         //    has even read its snapshot.
-        assert!(super::clear_tokens_for_email(&dir, email, None)
+        assert!(super::clear_tokens_locked(&dir, Some(email), None)
             .await
             .unwrap());
         let scrubbed_snapshot = ConnectCache::from_file(&dir).unwrap();
@@ -3023,7 +2944,7 @@ mod tests {
         let empty_root = tempfile::tempdir().unwrap();
         let empty_dir = NetworkDirectory::new(empty_root.path().to_path_buf());
         let empty_epoch = super::current_token_scrub_epoch(&empty_dir);
-        assert!(!super::clear_tokens_for_email(&empty_dir, email, None)
+        assert!(!super::clear_tokens_locked(&empty_dir, Some(email), None)
             .await
             .unwrap());
         assert!(super::persist_served_tokens_with_scrub_epoch(

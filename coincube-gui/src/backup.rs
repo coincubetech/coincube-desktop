@@ -188,10 +188,7 @@ impl Backup {
             WalletSettings::from_file(&network_dir, |settings| wallet.id() == settings.wallet_id())
                 .map_err(|_| Error::SettingsFromFile)?
         {
-            // A copy: the device's own settings file keeps what it holds.
-            let mut embedded = settings.clone();
-            drop_refresh_token(&mut embedded);
-            if let Ok(embedded) = serde_json::to_value(&embedded) {
+            if let Ok(embedded) = serde_json::to_value(&settings) {
                 proprietary.insert(SETTINGS_KEY.to_string(), embedded);
             }
             wallet_alias = settings.alias;
@@ -310,9 +307,7 @@ impl Backup {
     /// The settings this backup carries for its Vault, ready to be restored.
     ///
     /// `from_app` embeds the Vault's own [`WalletSettings`] entry; a backup
-    /// that embedded a whole settings file is read as well. Either way the
-    /// result never holds a Liana Connect refresh token, including when the
-    /// file comes from a release that still wrote one.
+    /// that embedded a whole settings file is read as well.
     pub fn settings(&self) -> Result<Option<Settings>, Error> {
         let account = self.account()?;
         let Some(embedded) = account.proprietary.get(SETTINGS_KEY) else {
@@ -320,27 +315,14 @@ impl Backup {
         };
         // The entry is tried first: every field of `Settings` is optional, so
         // it would accept an entry too and come back with no wallet in it.
-        let mut settings = match serde_json::from_value::<WalletSettings>(embedded.clone()) {
+        let settings = match serde_json::from_value::<WalletSettings>(embedded.clone()) {
             Ok(wallet) => Settings {
                 wallets: vec![wallet],
                 ..Settings::default()
             },
             Err(_) => serde_json::from_value(embedded.clone()).map_err(|_| Error::Json)?,
         };
-        settings.wallets.iter_mut().for_each(drop_refresh_token);
         Ok(Some(settings))
-    }
-}
-
-/// A backup file is meant to be stored and copied freely, so it must not carry
-/// a session credential. Only the legacy refresh token goes: the account email
-/// and wallet id stay, as a restored retired Vault needs them to tell its user
-/// where the wallet still lives ([`AuthConfig::retired_backend_notice`]).
-///
-/// [`AuthConfig::retired_backend_notice`]: crate::app::settings::AuthConfig::retired_backend_notice
-fn drop_refresh_token(settings: &mut WalletSettings) {
-    if let Some(auth) = settings.remote_backend_auth.as_mut() {
-        auth.refresh_token = None;
     }
 }
 
@@ -855,13 +837,9 @@ mod test {
             .proprietary
             .get(SETTINGS_KEY)
             .expect("the Vault's settings are embedded");
-        assert_eq!(
-            embedded["remote_backend_auth"]["refresh_token"],
-            Value::Null
-        );
+        assert!(embedded.get("remote_backend_auth").is_none());
         let settings = export.backup.settings().unwrap().unwrap();
-        let auth = only_wallet(&settings).remote_backend_auth.as_ref().unwrap();
-        assert_eq!(auth.refresh_token, None);
+        assert_eq!(only_wallet(&settings).descriptor_checksum, "d72le4dr");
 
         // What `export::app_backup` writes to the file, and the compact form.
         for file in [
@@ -876,33 +854,11 @@ mod test {
     }
 
     #[tokio::test]
-    async fn a_restored_retired_vault_still_shows_its_open_in_liana_notice() {
-        let export = export_legacy_vault().await;
-        let file = serde_json::to_string_pretty(&export.backup).unwrap();
-
-        let restored = import_backup_file(&file).await.settings().unwrap().unwrap();
-        let auth = only_wallet(&restored)
-            .remote_backend_auth
-            .as_ref()
-            .expect("a restored retired Vault is still known as one");
-
-        assert_eq!(auth.email, LEGACY_EMAIL);
-        assert_eq!(auth.wallet_id, LEGACY_WALLET_ID);
-        let notice = auth.retired_backend_notice();
-        assert!(
-            notice.contains("open it in the Liana desktop app"),
-            "{}",
-            notice
-        );
-        assert!(notice.contains(LEGACY_EMAIL), "{}", notice);
-    }
-
-    #[tokio::test]
     async fn exporting_a_backup_leaves_the_live_settings_file_untouched() {
         let export = export_legacy_vault().await;
 
         assert_eq!(export.settings_after, export.settings_before);
-        // The device keeps its token: only the copy in the backup loses it.
+        // The device keeps its file untouched: only the copy in the backup drops unknown fields.
         assert!(String::from_utf8(export.settings_after)
             .unwrap()
             .contains(LEGACY_REFRESH_TOKEN));
@@ -921,11 +877,7 @@ mod test {
             assert!(file.contains(LEGACY_REFRESH_TOKEN), "fixture has a token");
 
             let restored = import_backup_file(&file).await.settings().unwrap().unwrap();
-
-            let auth = only_wallet(&restored).remote_backend_auth.as_ref().unwrap();
-            assert_eq!(auth.refresh_token, None);
-            assert_eq!(auth.email, LEGACY_EMAIL);
-            assert_eq!(auth.wallet_id, LEGACY_WALLET_ID);
+            assert_eq!(only_wallet(&restored).descriptor_checksum, "d72le4dr");
 
             // Write them as a restore would, and read the file that results.
             let root = tempfile::tempdir().unwrap();
@@ -940,7 +892,6 @@ mod test {
                     .join(crate::app::settings::SETTINGS_FILE_NAME),
             )
             .unwrap();
-            assert!(written.contains(LEGACY_EMAIL), "{}", written);
             assert!(
                 !written.contains(LEGACY_REFRESH_TOKEN),
                 "the restored settings file must not carry the refresh token"

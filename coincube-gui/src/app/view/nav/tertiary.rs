@@ -1,37 +1,19 @@
-//! Tertiary (~72px) left nav rail — the third column that appears only
-//! when the current route has a third level (e.g. Cube → Settings →
-//! {General/About/Stats}, Marketplace → P2P → {Order Book / My Trades
-//! / ...}, Vault → Settings → {Node / Wallet / Import-Export}).
-//!
-//! Styled like [`super::primary`] and [`super::secondary`], but with a
-//! slightly lighter background so the third level reads as "deeper".
-//! Renders nothing when the active route has no third level — callers
-//! check [`items_for`] for that and omit the rail entirely.
+//! Sub-page items for routes that have a nested section level (e.g. Cube →
+//! Settings → {General/About/Stats}, Marketplace → P2P → {Order Book / My
+//! Trades / ...}, Vault → Settings → {Node / Wallet / Import-Export}).
 
-use super::items::{render_item_row, RAIL_ITEM_HEIGHT};
 use super::{NavContext, SubItem};
-use crate::app::{
-    menu::{
-        CubeSettingsOption, CubeSubMenu, MarketplaceSubMenu, Menu, P2PSubMenu, SettingsOption,
-        SparkSettingsOption, SparkSubMenu, VaultSubMenu,
-    },
-    view::Message,
+use crate::app::menu::{
+    CubeSettingsOption, CubeSubMenu, MarketplaceSubMenu, Menu, P2PSubMenu, SettingsOption,
+    SparkSettingsOption, SparkSubMenu, VaultSubMenu,
 };
-use coincube_ui::{
-    icon::{
-        bitcoin_icon, chat_icon, graph_icon, home_icon, lightning_outline_icon, person_icon,
-        phone_icon, plus_icon, receipt_icon, recovery_icon, settings_icon, tooltip_icon,
-        wallet_icon, wrench_icon,
-    },
-    theme,
-    widget::{Column, Element},
+use coincube_ui::icon::{
+    bitcoin_icon, chat_icon, graph_icon, home_icon, lightning_outline_icon, person_icon,
+    phone_icon, plus_icon, receipt_icon, recovery_icon, settings_icon, tooltip_icon, wallet_icon,
+    wrench_icon,
 };
-use iced::{widget::container, Length};
 
-pub const RAIL_WIDTH: f32 = 72.0;
-
-/// Returns the tertiary-rail items for `menu`, or `None` when the route
-/// has no third level (and the rail should be hidden).
+/// Returns the sub-page items for `menu`, or `None` when the route has none.
 pub fn items_for(menu: &Menu, ctx: &NavContext) -> Option<Vec<SubItem>> {
     match menu {
         Menu::Cube(CubeSubMenu::Settings(_)) => Some(cube_settings_items(ctx.ai_access)),
@@ -42,28 +24,6 @@ pub fn items_for(menu: &Menu, ctx: &NavContext) -> Option<Vec<SubItem>> {
         }
         _ => None,
     }
-}
-
-pub fn rail<'a>(menu: &Menu, ctx: &NavContext<'a>) -> Option<Element<'a, Message>> {
-    let items = items_for(menu, ctx)?;
-
-    // Build the items column at its natural height so the tertiary
-    // background only extends behind the items themselves. No trailing
-    // fill — when used as an overlay the bottom of the rail needs to
-    // stay click-through so content beneath it stays interactive.
-    let items_height = items.len() as f32 * RAIL_ITEM_HEIGHT;
-    let mut items_col: Column<Message> = Column::new().spacing(0).width(Length::Fill);
-    for item in items {
-        items_col = items_col.push(render_item_row(menu, &item, RAIL_WIDTH));
-    }
-
-    Some(
-        container(items_col)
-            .width(Length::Fixed(RAIL_WIDTH))
-            .height(Length::Fixed(items_height))
-            .style(theme::container::sidebar_tertiary)
-            .into(),
-    )
 }
 
 fn cube_settings_items(ai_access: bool) -> Vec<SubItem> {

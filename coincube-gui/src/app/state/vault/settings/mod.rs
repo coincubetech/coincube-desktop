@@ -17,7 +17,6 @@ use crate::app::state::settings::local_signing::LocalSigningState;
 use crate::{
     app::{
         cache::Cache,
-        error::Error,
         menu::Menu,
         message::Message,
         state::State,
@@ -198,8 +197,6 @@ impl From<SettingsState> for Box<dyn State> {
 }
 
 pub struct ImportExportSettingsState {
-    #[allow(dead_code)] // Reserved for future error handling
-    warning: Option<Error>,
     modal: Option<VaultExportModal>,
     plaintext_export_review: bool,
     wallet: Arc<Wallet>,
@@ -209,7 +206,6 @@ pub struct ImportExportSettingsState {
 impl ImportExportSettingsState {
     pub fn new(wallet: Arc<Wallet>, config: Arc<Config>) -> Self {
         Self {
-            warning: None,
             modal: None,
             plaintext_export_review: false,
             wallet,

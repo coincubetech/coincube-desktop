@@ -3,7 +3,7 @@ use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::locale::Text as CopyText;
 use coincube_ui::localized_format;
 use coincube_ui::{component::design::ActionButton, theme::design::button::ActionKind};
-use std::{collections::HashMap, time::Duration, vec};
+use std::time::Duration;
 
 use iced::{
     widget::{Container, Row, Space},
@@ -15,30 +15,23 @@ use coincube_core::miniscript::bitcoin;
 use coincube_ui::component::design::{asset_row, AmountVisibility, BalanceValue, Figure};
 use coincube_ui::theme::design::size;
 use coincube_ui::{
-    component::{amount::*, button, card, form, spinner, text::*},
+    component::{amount::*, spinner, text::*},
     icon::{self, cross_icon},
     theme,
-    widget::{Button, Column, ColumnExt, Element},
+    widget::{Column, ColumnExt, Element},
 };
 
-use crate::{
-    app::{
-        cache::Cache,
-        menu::{self, Menu, VaultSubMenu},
-        settings::display::DisplayMode,
-        view::{
-            dashboard_headed,
-            message::Message,
-            shared::landing::{landing_balance_section, landing_control_id},
-            vault::coins,
-            vault::label,
-            vault_page_head,
-            wallet_header::{wallet_header, HeaderVariant, SyncState, WalletHeaderProps},
-            FiatAmountConverter,
-        },
-        wallet::SyncStatus,
+use crate::app::{
+    menu::{self, Menu, VaultSubMenu},
+    settings::display::DisplayMode,
+    view::{
+        message::Message,
+        shared::landing::{landing_balance_section, landing_control_id},
+        vault::coins,
+        wallet_header::{wallet_header, HeaderVariant, SyncState, WalletHeaderProps},
+        FiatAmountConverter,
     },
-    daemon::model::{HistoryTransaction, TransactionKind},
+    wallet::SyncStatus,
 };
 
 const RESCAN_DATE_PROMPT: &str = "This Vault was restored from a Recovery Kit that doesn't record when the wallet was created, so its past transactions can't be found without a start date. Pick one to scan the blockchain from.";
@@ -492,179 +485,6 @@ pub fn vault_overview_view<'a>(
             .spacing(20),
     )
     .into()
-}
-
-pub fn payment_view<'a>(
-    menu: &'a Menu,
-    cache: &'a Cache,
-    tx: &'a HistoryTransaction,
-    output_index: usize,
-    labels_editing: &'a HashMap<String, form::Value<String>>,
-) -> Element<'a, Message> {
-    let txid = tx.tx.compute_txid().to_string();
-    let outpoint = bitcoin::OutPoint {
-        txid: tx.tx.compute_txid(),
-        vout: output_index as u32,
-    }
-    .to_string();
-    let title =
-        match tx.kind {
-            TransactionKind::OutgoingSinglePayment(_)
-            | TransactionKind::OutgoingPaymentBatch(_) => localized_copy("Outgoing payment"),
-            TransactionKind::IncomingSinglePayment(_)
-            | TransactionKind::IncomingPaymentBatch(_) => localized_copy("Incoming payment"),
-            _ => localized_copy("Payment"),
-        };
-    dashboard_headed(
-        menu,
-        cache,
-        vault_page_head(cache, title),
-        Column::new()
-            .push(payment_label(tx, &outpoint, &txid, labels_editing))
-            .push(Container::new(if cache.balance_amounts_masked() {
-                Row::new().push(text("••••••").size(H3_SIZE))
-            } else {
-                coincube_ui::component::amount::amount_with_size_colors_and_unit_labelled(
-                    &tx.tx.output[output_index].value,
-                    H3_SIZE,
-                    coincube_ui::color::GREY_3,
-                    None,
-                    BitcoinDisplayUnit::BTC,
-                    BitcoinDisplayUnit::BTC
-                        .label_for(crate::chain::ChainIdExt::ticker(cache.chain())),
-                )
-            }))
-            .push(Space::new().height(H3_SIZE))
-            .push(Container::new(h3(localized_copy("Transaction"))).width(Length::Fill))
-            .push(batch_transaction_label(tx, &txid, labels_editing))
-            .push(tx.fee_amount.map(|fee_amount| {
-                Row::new()
-                    .align_y(Alignment::Center)
-                    .push(h3(localized_copy("Miner fee: ")).style(theme::text::secondary))
-                    .push(if cache.balance_amounts_masked() {
-                        Row::new().push(text("••••••").size(H3_SIZE))
-                    } else {
-                        coincube_ui::component::amount::amount_with_size_colors_and_unit_labelled(
-                            &fee_amount,
-                            H3_SIZE,
-                            coincube_ui::color::GREY_3,
-                            None,
-                            BitcoinDisplayUnit::BTC,
-                            BitcoinDisplayUnit::BTC
-                                .label_for(crate::chain::ChainIdExt::ticker(cache.chain())),
-                        )
-                    })
-                    .push(text(" ").size(H3_SIZE))
-                    .push(
-                        text(if cache.balance_amounts_masked() {
-                            "••••••".to_string()
-                        } else {
-                            format!(
-                                "({} sats/vbyte)",
-                                fee_amount.to_sat() / tx.tx.vsize() as u64
-                            )
-                        })
-                        .size(H4_SIZE)
-                        .style(theme::text::secondary),
-                    )
-            }))
-            .push(card::simple(
-                Column::new()
-                    .push(tx.time.map(|t| {
-                        let local = DateTime::<Utc>::from_timestamp(t as i64, 0)
-                            .unwrap()
-                            .with_timezone(&Local);
-                        let date = local
-                            .format(&coincube_ui::locale::date_pattern(
-                                "%b. %d, %Y - %T",
-                                &local,
-                            ))
-                            .to_string();
-                        Row::new()
-                            .width(Length::Fill)
-                            .push(
-                                Container::new(text(localized_copy("Date:")).bold())
-                                    .width(Length::Fill),
-                            )
-                            .push(Container::new(text(date)).width(Length::Shrink))
-                    }))
-                    .push(
-                        Row::new()
-                            .width(Length::Fill)
-                            .align_y(Alignment::Center)
-                            .push(Container::new(text("Txid:").bold()).width(Length::Fill))
-                            .push(
-                                Row::new()
-                                    .align_y(Alignment::Center)
-                                    .push(Container::new(
-                                        text(format!("{}", tx.tx.compute_txid())).small(),
-                                    ))
-                                    .push(
-                                        Button::new(icon::clipboard_icon())
-                                            .on_press(Message::Clipboard(
-                                                tx.tx.compute_txid().to_string(),
-                                            ))
-                                            .style(theme::button::transparent_border),
-                                    )
-                                    .width(Length::Shrink),
-                            ),
-                    )
-                    .spacing(5),
-            ))
-            .push(
-                button::secondary(None, localized_copy("See transaction details")).on_press(
-                    Message::Menu(Menu::Vault(VaultSubMenu::Transactions(Some(
-                        tx.tx.compute_txid(),
-                    )))),
-                ),
-            )
-            .spacing(20),
-    )
-}
-
-fn payment_label<'a>(
-    tx: &'a HistoryTransaction,
-    outpoint: &str,
-    txid: &str,
-    labels_editing: &'a HashMap<String, form::Value<String>>,
-) -> Element<'a, Message> {
-    if tx.is_single_payment().is_some() {
-        // if the payment is a payment of a single payment transaction then
-        // the label of the transaction is attached to the label of the payment outpoint
-        if let Some(label) = labels_editing.get(outpoint) {
-            label::label_editing(vec![outpoint.to_owned(), txid.to_owned()], label, H3_SIZE)
-        } else {
-            label::label_editable(
-                vec![outpoint.to_owned(), txid.to_owned()],
-                tx.labels.get(outpoint),
-                H3_SIZE,
-            )
-        }
-    } else if let Some(label) = labels_editing.get(outpoint) {
-        label::label_editing(vec![outpoint.to_owned()], label, H3_SIZE)
-    } else {
-        label::label_editable(vec![outpoint.to_owned()], tx.labels.get(outpoint), H3_SIZE)
-    }
-}
-
-fn batch_transaction_label<'a>(
-    tx: &'a HistoryTransaction,
-    txid: &str,
-    labels_editing: &'a HashMap<String, form::Value<String>>,
-) -> Option<Element<'a, Message>> {
-    if tx.is_batch() {
-        if let Some(label) = labels_editing.get(txid) {
-            Some(label::label_editing(vec![txid.to_owned()], label, H3_SIZE))
-        } else {
-            Some(label::label_editable(
-                vec![txid.to_owned()],
-                tx.labels.get(txid),
-                H3_SIZE,
-            ))
-        }
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
