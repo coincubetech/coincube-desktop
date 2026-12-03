@@ -1897,6 +1897,9 @@ impl GlobalHome {
                         coins: std::collections::HashMap::new(), // Empty for transfer
                         labels: HashMap::new(),
                         sigs,
+                        // The Transfer asks the finalizer whether its PSBT
+                        // is signed, never the counts.
+                        mixed_paths_ready: false,
                         change_indexes: vec![],
                         spend_amount,
                         fee_amount: None,

@@ -623,7 +623,9 @@ fn detail_status(
         SpendStatus::Pending if signatures_complete => {
             (localized_copy("Ready to broadcast").to_string(), Tone::Good)
         }
-        SpendStatus::Pending if tx.path_ready().is_some() => {
+        // Counted as fully signed, on one path or across paths, yet the
+        // signatures do not verify.
+        SpendStatus::Pending if tx.counted_ready() => {
             (localized_copy("Not ready").to_string(), Tone::Bad)
         }
         _ => crate::app::view::vault::psbts::row_status(tx),
@@ -694,18 +696,47 @@ fn detail_note<'a>(
     signatures_complete: bool,
     broadcast_ready: bool,
 ) -> Option<Element<'a, Message>> {
+    use coincube_ui::theme::design::Tone;
+    let (tone, title, body) = detail_note_copy(tx, signatures_complete, broadcast_ready)?;
+    let glyph = if tone == Tone::Good {
+        icon::check_icon()
+    } else {
+        icon::warning_icon()
+    };
+    Some(note(glyph, tone, title, body))
+}
+
+/// What [`detail_note`] says, if anything: its tone, title and body.
+fn detail_note_copy(
+    tx: &SpendTx,
+    signatures_complete: bool,
+    broadcast_ready: bool,
+) -> Option<(coincube_ui::theme::design::Tone, &'static str, &'static str)> {
+    use coincube_ui::theme::design::Tone;
     match tx.status {
-        SpendStatus::Deprecated => Some(note(
-            icon::warning_icon(),
-            coincube_ui::theme::design::Tone::Warn,
+        SpendStatus::Deprecated => Some((
+            Tone::Warn,
             localized_copy("This PSBT can't be broadcast any more"),
             localized_copy(
                 "A coin it spends was already used by another transaction, so it can't be signed or sent. Delete it when you no longer need it.",
             ),
         )),
-        SpendStatus::Pending if signatures_complete && broadcast_ready => Some(note(
-            icon::check_icon(),
-            coincube_ui::theme::design::Tone::Good,
+        // No one spending path is signed on every coin: at least one coin
+        // goes through a recovery path, and nothing else on the page says
+        // so. Said before the user broadcasts, in place of the plain note.
+        SpendStatus::Pending
+            if signatures_complete && broadcast_ready && tx.mixed_paths_ready =>
+        {
+            Some((
+                Tone::Warn,
+                localized_copy("Signed on more than one spending path"),
+                localized_copy(
+                    "No single path is signed for every coin, so at least one coin is spent through a recovery path. Broadcast it only if that is what you intend. Nothing is sent until you do.",
+                ),
+            ))
+        }
+        SpendStatus::Pending if signatures_complete && broadcast_ready => Some((
+            Tone::Good,
             localized_copy("Enough keys have signed"),
             localized_copy("Broadcast it when you're ready. Nothing is sent until you do."),
         )),
@@ -1137,7 +1168,14 @@ fn signatures_card<'a>(
     keys.sort();
     let signed = primary_sigs.sigs_count.min(primary_sigs.threshold);
     let met = primary_sigs.sigs_count >= primary_sigs.threshold;
-    let hint = if signatures_complete {
+    let hint = if signatures_complete && tx.mixed_paths_ready && !met {
+        // The meter and the rows below read the primary path on every coin,
+        // which this spend does not complete.
+        localized_copy(
+            "Each coin is signed on a path of its own, so the primary path is not complete on every coin.",
+        )
+        .to_string()
+    } else if signatures_complete {
         localized_copy("Enough keys have signed.").to_string()
     } else if tx.status == SpendStatus::Deprecated {
         localized_copy("No longer collecting signatures.").to_string()
@@ -3602,6 +3640,51 @@ mod tests {
             assert!(mask_passive_psbt_detail(true, &status));
             assert!(!mask_passive_psbt_detail(false, &status));
         }
+    }
+
+    /// A spend counted as signed across spending paths reads as ready in
+    /// the list, as it does on Overview. The detail says ready only once the
+    /// signatures verify, and then names the recovery path before Broadcast.
+    #[test]
+    fn a_spend_signed_across_paths_reads_the_same_in_the_list_and_the_detail() {
+        use crate::app::view::vault::overview::waiting_for_signatures;
+        use crate::app::view::vault::psbts::{reported_progress, row_status};
+        use coincube_ui::theme::design::Tone;
+        let mut tx = crate::app::state::vault::psbts::tests::spend_tx();
+        tx.status = SpendStatus::Pending;
+        let threshold = tx.sigs.primary_path().threshold;
+        assert!(tx.path_ready().is_none());
+        assert_eq!(row_status(&tx).0, "Not signed");
+        assert_eq!(reported_progress(&tx), (0, threshold));
+        assert_eq!(waiting_for_signatures(std::slice::from_ref(&tx)), 1);
+
+        tx.mixed_paths_ready = true;
+        assert_eq!(
+            row_status(&tx),
+            ("Ready to broadcast".to_string(), Tone::Good)
+        );
+        // No one path's count describes it: the meter reads full.
+        assert_eq!(reported_progress(&tx), (threshold, threshold));
+        assert_eq!(waiting_for_signatures(std::slice::from_ref(&tx)), 0);
+        // Counted, and the signatures do not verify.
+        assert_eq!(
+            detail_status(&tx, false),
+            ("Not ready".to_string(), Tone::Bad)
+        );
+        assert_eq!(detail_note_copy(&tx, false, false), None);
+        // Verified.
+        assert_eq!(detail_status(&tx, true).0, "Ready to broadcast");
+        let (tone, title, body) = detail_note_copy(&tx, true, true).unwrap();
+        assert_eq!(
+            (tone, title),
+            (Tone::Warn, "Signed on more than one spending path")
+        );
+        assert!(body.contains("recovery path"), "{}", body);
+
+        // One path signed on every coin keeps the plain note.
+        tx.mixed_paths_ready = false;
+        let (tone, title, _) = detail_note_copy(&tx, true, true).unwrap();
+        assert_eq!((tone, title), (Tone::Good, "Enough keys have signed"));
     }
 
     #[test]
