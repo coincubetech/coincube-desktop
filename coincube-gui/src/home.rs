@@ -8917,10 +8917,19 @@ fn local_restore_layout<'a>(
     // A phrase whose Cube is already here restores nothing: "Open it" is
     // the one primary action, or none when the list hides that Cube.
     let can_submit = !creating && blocker.is_none() && local.existing.is_none();
+    // While the inline line shows a refusal, the footer names it rather
+    // than reading as ready.
+    let inline = if local.existing.is_some() {
+        Some(localized_copy("Already on this device").to_string())
+    } else if local.phrase_error.is_some() {
+        Some(localized_copy("Check the words above").to_string())
+    } else {
+        None
+    };
     let status = if creating {
         localized_format!("Restoring on {}…", "Restaurando en {}…", local.network)
     } else {
-        match &blocker {
+        match inline.as_ref().or(blocker.as_ref()) {
             Some(reason) => localized_format!(
                 "Restores on {} · {}",
                 "Se restaura en {} · {}",
@@ -17016,6 +17025,86 @@ mod tests {
         assert!(phrase > y(RESTORE_KIT_ID));
         assert!(phrase > y(RESTORE_KIT_FILE_ID));
         assert!(phrase > y(RESTORE_IMPORT_ID));
+    }
+
+    /// While the inline line shows a refused phrase or the Cube already
+    /// here, the footer says so instead of reading as ready, in both
+    /// languages; a changed word brings back the ready line.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_footer_names_an_inline_refusal_instead_of_reading_as_ready() {
+        use coincube_ui::locale::{render_in, Language};
+        let swapped = "legal winner thank year wave sausage worth useful winner legal thank yellow";
+        let mut home = home();
+        home.state = State::NoCube { create_cube: false };
+        home.network = ChainId::Bitcoin;
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        type_phrase(&mut home, swapped);
+        type_restore_pin(&mut home, "1234");
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(home.restore_phrase_error.is_some());
+        // The PIN is entered again with the words unchanged: Restore Cube
+        // can be pressed (a retry), but the footer is not "ready".
+        type_restore_pin(&mut home, "1234");
+        async fn labels(home: &Home, language: Language) -> Vec<String> {
+            let view = render_in(language, || home.legacy_cube_body());
+            restore_frame::rendered_labels(view).await
+        }
+        let shown = labels(&home, Language::English).await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Restores on Bitcoin mainnet · Check the words above"),
+            "{:?}",
+            shown
+        );
+        assert!(
+            !shown.iter().any(|l| l == "Restores on Bitcoin mainnet"),
+            "{:?}",
+            shown
+        );
+        let shown = labels(&home, Language::Spanish).await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l
+                    == "Se restaura en Red principal de Bitcoin · Revisa las palabras de arriba"),
+            "{:?}",
+            shown
+        );
+
+        home.restore_phrase_error = None;
+        home.restore_existing = Some(Box::new((
+            "cube-id".to_string(),
+            "Family Cube".to_string(),
+            true,
+        )));
+        let shown = labels(&home, Language::English).await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Restores on Bitcoin mainnet · Already on this device"),
+            "{:?}",
+            shown
+        );
+        assert!(!shown.iter().any(|l| l == "Restore Cube"), "{:?}", shown);
+        let shown = labels(&home, Language::Spanish).await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l
+                    == "Se restaura en Red principal de Bitcoin · Ya está en este dispositivo"),
+            "{:?}",
+            shown
+        );
+
+        // A changed word clears both: the ready line is back.
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        let shown = labels(&home, Language::English).await;
+        assert!(
+            shown.iter().any(|l| l == "Restores on Bitcoin mainnet"),
+            "{:?}",
+            shown
+        );
     }
 
     /// Writes `cubes` as `chain`'s settings file under `dir`.
