@@ -22,7 +22,7 @@ use zeroize::{Zeroize, Zeroizing};
 use coincube_ui::component::form;
 use coincube_ui::{widget::modal, widget::Element};
 
-use crate::daemon::model::LabelsLoader;
+use crate::daemon::model::{spend_info_signers, LabelsLoader};
 
 static NEXT_PSBT_ACTION_SCOPE: AtomicU64 = AtomicU64::new(1);
 
@@ -215,6 +215,12 @@ pub const SPLIT_KEY_CHECKING_COPY: &str =
 /// Shown when the last positive re-qualification has lapsed.
 pub const SPLIT_KEY_STALE_COPY: &str =
     "The split key needs checking again before this split can be signed or sent.";
+/// Shown by a signer that cannot take the replay acknowledgement (Transfer)
+/// once its signatures finalize into a spend replayable on Bitcoin.
+pub const REPLAYABLE_ELSEWHERE_COPY: &str = "These signatures can also spend your Bitcoin on the other chain. To broadcast anyway, open this transaction from the Vault's PSBTs and confirm there.";
+/// Shown by a signer that cannot re-qualify a split key (Transfer) for a
+/// spend this Cube recorded as a split-key split.
+pub const SPLIT_KEY_ELSEWHERE_COPY: &str = "This transaction spends a split key that must be checked again first. To broadcast it, open this transaction from the Vault's PSBTs and confirm there.";
 
 /// State of [`PsbtState::split_key_check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -728,7 +734,6 @@ impl PsbtState {
     /// Verify the Bitcoin witness using the same finalizer as the daemon and
     /// the interpreter-backed extractor, without mutating the stored PSBT.
     fn bitcoin_signatures_complete(&self) -> bool {
-        use coincube_core::miniscript::psbt::PsbtExt;
         if self.wallet.chain.is_blake2b() || self.tx.path_ready().is_none() {
             return false;
         }
@@ -742,27 +747,7 @@ impl PsbtState {
                 return ready;
             }
         }
-        let secp = secp256k1::Secp256k1::verification_only();
-        let ready = if let Some(imported) = self.wallet.main_descriptor.as_imported() {
-            // The daemon's own check for an imported wallet: every signature
-            // verified against the unsigned construction, then finalized.
-            let mut original = self.tx.psbt.clone();
-            for input in &mut original.inputs {
-                input.partial_sigs.clear();
-                input.final_script_sig = None;
-                input.final_script_witness = None;
-            }
-            coincube_core::imported_spend::finalize_imported_spend(
-                imported,
-                &original,
-                &self.tx.psbt,
-                &secp,
-            )
-            .is_ok()
-        } else {
-            let mut candidate = self.tx.psbt.clone();
-            candidate.finalize_mut(&secp).is_ok() && candidate.extract(&secp).is_ok()
-        };
+        let ready = bitcoin_witness_finalizes(&self.wallet, &self.tx.psbt);
         *cached = Some((digest, ready));
         ready
     }
@@ -827,6 +812,7 @@ impl PsbtState {
         let close = match self.modal.as_mut() {
             Some(PsbtModal::Sign(sign)) => {
                 sign.set_counted_signers(counted);
+                sign.clear_stale_partial_notice(&self.tx.psbt);
                 // Threshold close waits for any Keychain signature that is
                 // merged in memory but not yet durably persisted — otherwise a
                 // slow or failing persist would tear the picker down before the
@@ -1277,7 +1263,7 @@ impl PsbtState {
             &mut self.tx.psbt,
             &psbt,
         ) {
-            let err_msg = replay::unsafe_legacy_policy_copy(&e)
+            let err_msg = replay::import_merge_refusal_copy(&e)
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
                     crate::user_error::report(&Error::Unexpected(format!(
@@ -2241,6 +2227,13 @@ impl Drop for BorderWalletReconstructionState {
     }
 }
 
+/// Shown in the picker when a signer's result carries signatures for some of
+/// the transaction's inputs only.
+pub const SIGNED_ONLY_SOME_INPUTS: &str = "This signer signed only some of this transaction's \
+     inputs, so it doesn't count yet. The inputs it skipped still need signatures from other \
+     signers. If those inputs can't be completed without this signer, create a new transaction \
+     and have every signer sign every input.";
+
 pub struct SignModal {
     action_scope: u64,
     wallet: Arc<Wallet>,
@@ -2256,6 +2249,12 @@ pub struct SignModal {
     error: Option<Error>,
     /// A signer-specific limitation that should be visible inside the picker.
     signer_notice: Option<String>,
+    /// The merged PSBT a partial-signature notice was raised on.
+    partial_notice_psbt: Option<Psbt>,
+    /// Saves of merged local signatures whose `Updated` has not returned.
+    /// A Mobile signer's `Updated` also ends one, so only a picker without
+    /// Mobile signing relies on it ([`Self::saving`]).
+    saves_in_flight: usize,
     signing: HashSet<Fingerprint>,
     signed: HashSet<Fingerprint>,
     is_saved: bool,
@@ -2327,6 +2326,8 @@ impl SignModal {
             network,
             error: None,
             signer_notice: None,
+            partial_notice_psbt: None,
+            saves_in_flight: 0,
             signed,
             is_saved,
             display_modal: true,
@@ -2520,6 +2521,45 @@ impl SignModal {
     /// optimistic `signed.insert` on local-sign return is corrected here.
     pub fn set_counted_signers(&mut self, counted: HashSet<Fingerprint>) {
         self.signed = counted;
+    }
+
+    /// Drop the partial-signature notice once the PSBT is no longer the one
+    /// it was raised on: a signature from another path (a Mobile signer) has
+    /// landed since, so the inputs it says still need signatures may not.
+    pub fn clear_stale_partial_notice(&mut self, psbt: &Psbt) {
+        if self
+            .partial_notice_psbt
+            .as_ref()
+            .is_some_and(|raised_on| raised_on != psbt)
+        {
+            self.partial_notice_psbt = None;
+            if self.signer_notice.as_deref() == Some(SIGNED_ONLY_SOME_INPUTS) {
+                self.signer_notice = None;
+            }
+        }
+    }
+
+    /// Show `notice` in the picker, where signing failures appear.
+    pub fn show_signer_notice(&mut self, notice: &str) {
+        self.signer_notice = Some(notice.to_string());
+    }
+
+    #[cfg(test)]
+    pub fn signer_notice(&self) -> Option<&str> {
+        self.signer_notice.as_deref()
+    }
+
+    /// A merged local signature is being saved. Meaningful only for a picker
+    /// that signs locally only (`keychain_enabled` false).
+    pub fn saving(&self) -> bool {
+        self.saves_in_flight > 0
+    }
+
+    /// What the picker shows under its signers: a notice, else the error.
+    pub fn picker_notice(&self) -> Option<String> {
+        self.signer_notice
+            .clone()
+            .or_else(|| self.error.as_ref().map(crate::user_error::report))
     }
 
     /// True while the nested Keychain flow has a signature merged into the
@@ -2997,6 +3037,22 @@ impl SignModal {
         for u in k.unresolved() {
             notices.push(super::keychain_sign::friendly_unresolved_signer(u));
         }
+        // A Mobile signer's result that the merge refused. This picker draws
+        // a failed row as Retry alone and never its error, and asking the
+        // phone for the same thing again cannot help: say why, with the copy
+        // a local signer's refusal shows.
+        for row in k.pending() {
+            if !row.signature_refused() {
+                continue;
+            }
+            let Some(reason) = row.error.as_deref() else {
+                continue;
+            };
+            let notice = coincube_ui::locale::notice(reason.to_string());
+            if !notices.contains(&notice) {
+                notices.push(notice);
+            }
+        }
         notices
     }
 }
@@ -3335,6 +3391,7 @@ impl SignModal {
     ) -> Task<Message> {
         self.error = None;
         self.signer_notice = None;
+        self.partial_notice_psbt = None;
         // Bring the picker back into view after a local sign
         // (the border-wallet path hides it during the async
         // reconstruction). The picker now closes only when the
@@ -3349,7 +3406,7 @@ impl SignModal {
             // Nothing was merged and nothing is persisted: a
             // signature the adapter refuses (conflicting or
             // ambiguous encoding) must not reach the daemon.
-            let err_msg = replay::unsafe_legacy_policy_copy(&e)
+            let err_msg = replay::signer_merge_refusal_copy(&e)
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
                     crate::user_error::report(&Error::Unexpected(format!(
@@ -3362,7 +3419,24 @@ impl SignModal {
             self.error = Some(e);
             return Task::done(Message::View(view::Message::ShowError(err_msg)));
         }
-        self.signed.insert(fingerprint);
+        // A signer may sign only the inputs it knows, which the daemon
+        // accepts. It is not counted until every input carries its signature,
+        // so its row must not read Signed in the meantime; say why instead.
+        let counted =
+            replay::spend_info_for_chain(self.wallet.chain, &self.wallet.main_descriptor, &tx.psbt)
+                .map(|info| spend_info_signers(&info))
+                .unwrap_or_default();
+        if counted.contains(&fingerprint) {
+            self.signed.insert(fingerprint);
+        } else if replay::signed_only_some_inputs(
+            self.wallet.chain,
+            &self.wallet.main_descriptor,
+            &tx.psbt,
+            fingerprint,
+        ) {
+            self.signer_notice = Some(SIGNED_ONLY_SOME_INPUTS.to_string());
+            self.partial_notice_psbt = Some(tx.psbt.clone());
+        }
         // Persist the *merged* PSBT (not the lone single-signer
         // result) so the daemon's stored copy always matches the
         // desktop's in-memory set. Otherwise a later re-read of
@@ -3370,6 +3444,7 @@ impl SignModal {
         // surface a partially-signed psbt and drop signatures
         // collected earlier in the same session.
         let merged = tx.psbt.clone();
+        self.saves_in_flight += 1;
         if self.is_saved {
             Task::perform(
                 async move { daemon.update_spend_tx(&merged).await.map_err(|e| e.into()) },
@@ -3424,6 +3499,7 @@ impl SignModal {
         result: Result<(), Error>,
         tx: &mut SpendTx,
     ) -> Task<Message> {
+        self.saves_in_flight = self.saves_in_flight.saturating_sub(1);
         let result = result.and_then(|()| {
             // Keep the typed descriptor error so reporting can name the
             // failing part of the descriptor.
@@ -3436,6 +3512,10 @@ impl SignModal {
                 Task::none()
             }
             Err(e) => {
+                // The picker shows a notice before an error: a notice from
+                // the signature this save carried must not hide its failure.
+                self.signer_notice = None;
+                self.partial_notice_psbt = None;
                 let err_msg = crate::user_error::report(&e);
                 self.error = Some(e);
                 Task::done(Message::View(view::Message::ShowError(err_msg)))
@@ -3572,10 +3652,7 @@ impl Modal for SignModal {
             } else {
                 let paths = self.signing_paths();
                 let notices = self.sign_notices(&paths);
-                let error = self
-                    .signer_notice
-                    .clone()
-                    .or_else(|| self.error.as_ref().map(crate::user_error::report));
+                let error = self.picker_notice();
                 modal::Modal::new(
                     content,
                     view::vault::psbt::sign_action(
@@ -3592,6 +3669,70 @@ impl Modal for SignModal {
         } else {
             content
         }
+    }
+}
+
+/// Whether `psbt`'s signatures finalize into a transaction for `wallet`: on
+/// Bitcoin Blake2b the unified finalizer's verdict
+/// ([`ReplayReview::signatures_complete`]), otherwise the daemon's finalizer
+/// and the interpreter-backed extractor. Signature counts are not consulted,
+/// so a counted but invalid signature does not pass, and inputs completed
+/// along different spending paths do. `psbt` is not mutated.
+pub(crate) fn signatures_finalize(wallet: &Wallet, psbt: &Psbt) -> bool {
+    if wallet.chain.is_blake2b() {
+        let secp = secp256k1::Secp256k1::verification_only();
+        return ReplayReview::for_wallet(&wallet.main_descriptor, psbt, &secp)
+            .signatures_complete();
+    }
+    bitcoin_witness_finalizes(wallet, psbt)
+}
+
+/// Why a spend whose signatures finalize may still not be broadcast from a
+/// screen that offers neither the replay acknowledgement nor split-key
+/// re-qualification (Transfer). It refuses what [`PsbtState::broadcast_ready`]
+/// refuses without either: on Bitcoin Blake2b, a replayable spend
+/// ([`ReplayReview::broadcast_ready`] with no acknowledgement) and any spend
+/// this Cube recorded as a split-key split, whose key only the PSBT screen
+/// re-qualifies. The Bitcoin family needs neither, so nothing is refused
+/// there. Finalization itself is [`signatures_finalize`]'s to judge.
+pub(crate) fn refusal_without_acknowledgement(
+    wallet: &Wallet,
+    psbt: &Psbt,
+    cache: &Cache,
+) -> Option<&'static str> {
+    if !wallet.chain.is_blake2b() {
+        return None;
+    }
+    if cache
+        .recorded_split_key(psbt.unsigned_tx.compute_txid())
+        .is_some()
+    {
+        return Some(SPLIT_KEY_ELSEWHERE_COPY);
+    }
+    let secp = secp256k1::Secp256k1::verification_only();
+    let review = ReplayReview::for_wallet(&wallet.main_descriptor, psbt, &secp);
+    (review.signatures_complete() && !review.broadcast_ready(&[]))
+        .then_some(REPLAYABLE_ELSEWHERE_COPY)
+}
+
+/// The Bitcoin-family finalization check behind [`signatures_finalize`].
+fn bitcoin_witness_finalizes(wallet: &Wallet, psbt: &Psbt) -> bool {
+    use coincube_core::miniscript::psbt::PsbtExt;
+    let secp = secp256k1::Secp256k1::verification_only();
+    if let Some(imported) = wallet.main_descriptor.as_imported() {
+        // The daemon's own check for an imported wallet: every signature
+        // verified against the unsigned construction, then finalized.
+        let mut original = psbt.clone();
+        for input in &mut original.inputs {
+            input.partial_sigs.clear();
+            input.final_script_sig = None;
+            input.final_script_witness = None;
+        }
+        coincube_core::imported_spend::finalize_imported_spend(imported, &original, psbt, &secp)
+            .is_ok()
+    } else {
+        let mut candidate = psbt.clone();
+        candidate.finalize_mut(&secp).is_ok() && candidate.extract(&secp).is_ok()
     }
 }
 
@@ -5640,6 +5781,309 @@ mod tests {
         assert_eq!(tx.psbt, before);
     }
 
+    /// A signer may sign only the inputs it knows, and the daemon stores the
+    /// result. Through the picker such a result is saved without an error,
+    /// its row never reads Signed, and the picker stays open saying why. The
+    /// other signers then complete the spend and close the picker as before.
+    /// On Bitcoin Blake2b (unified records) and Bitcoin (`partial_sigs`).
+    #[test]
+    fn a_sparse_signer_result_keeps_the_picker_open_without_counting_it() {
+        use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture, unified};
+        type Sign = fn(&Psbt, &coincube_core::signer::MasterSigner) -> Psbt;
+        let cases: [(ChainId, Sign); 2] = [
+            (ChainId::BitcoinBlake2b, unified),
+            (ChainId::Bitcoin, legacy),
+        ];
+        for (chain, sign) in cases {
+            let f = two_input_fixture();
+            let secp = secp256k1::Secp256k1::new();
+            let fingerprints: Vec<Fingerprint> =
+                f.signers.iter().map(|s| s.fingerprint(&secp)).collect();
+            let wallet = Arc::new(Wallet::new(f.descriptor.clone()).with_chain(chain));
+            let tx = SpendTx::new(
+                None,
+                f.psbt.clone(),
+                Vec::new(),
+                &f.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            let mut state = PsbtState::new(wallet.clone(), tx, true);
+            state.modal = Some(PsbtModal::Sign(SignModal::new(
+                HashSet::new(),
+                wallet,
+                CoincubeDirectory::new(PathBuf::new()),
+                Network::Bitcoin,
+                true,
+                None,
+                None,
+                false,
+            )));
+            let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> =
+                Arc::new(Coincubed::new(Daemon::new(vec![]).run()));
+            let cache = Cache::default();
+            let picker = |state: &PsbtState| match &state.modal {
+                Some(PsbtModal::Sign(sign)) => (
+                    sign.signed.clone(),
+                    sign.signer_notice.clone(),
+                    sign.error.is_some(),
+                    sign.display_modal,
+                ),
+                _ => panic!("{:?}: the picker closed", chain),
+            };
+
+            // Signer 0 returns a signature for input 0 only.
+            let mut sparse = f.psbt.clone();
+            sparse.inputs[0] = sign(&f.psbt, &f.signers[0]).inputs[0].clone();
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprints[0], Ok(sparse.clone())),
+            );
+            let merged = &state.tx.psbt.inputs;
+            assert_eq!(merged[0].partial_sigs, sparse.inputs[0].partial_sigs);
+            assert_eq!(merged[0].proprietary, sparse.inputs[0].proprietary);
+            assert!(merged[1].partial_sigs.is_empty() && merged[1].proprietary.is_empty());
+            let (signed, notice, error, shown) = picker(&state);
+            assert!(!signed.contains(&fingerprints[0]), "{:?}", chain);
+            assert_eq!(notice.as_deref(), Some(SIGNED_ONLY_SOME_INPUTS));
+            assert!(!error && shown, "{:?}", chain);
+
+            // Saved: no error, still not counted, the picker stays open.
+            let _ = state.update(daemon.clone(), &cache, Message::Updated(Ok(())));
+            let (signed, notice, error, shown) = picker(&state);
+            assert!(!signed.contains(&fingerprints[0]), "{:?}", chain);
+            assert_eq!(notice.as_deref(), Some(SIGNED_ONLY_SOME_INPUTS));
+            assert!(!error && shown, "{:?}", chain);
+            assert!(state.warning.is_none(), "{:?}", chain);
+            assert_eq!(state.tx.sigs.primary_path().sigs_count, 0);
+            assert!(state.tx.path_ready().is_none());
+
+            // Signer 1 signs every input: counted, one short of the threshold.
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprints[1], Ok(sign(&f.psbt, &f.signers[1]))),
+            );
+            let _ = state.update(daemon.clone(), &cache, Message::Updated(Ok(())));
+            let (signed, notice, error, _) = picker(&state);
+            assert_eq!(signed, HashSet::from([fingerprints[1]]), "{:?}", chain);
+            assert!(notice.is_none() && !error, "{:?}", chain);
+            assert_eq!(state.tx.sigs.primary_path().sigs_count, 1);
+
+            // Signer 2 completes every input: the picker closes as before.
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprints[2], Ok(sign(&f.psbt, &f.signers[2]))),
+            );
+            assert!(matches!(state.modal, Some(PsbtModal::Sign(_))));
+            let _ = state.update(daemon, &cache, Message::Updated(Ok(())));
+            assert!(state.modal.is_none(), "{:?}: the picker stayed open", chain);
+            assert_eq!(state.tx.sigs.primary_path().sigs_count, 2);
+            assert!(state.tx.path_ready().is_some());
+        }
+    }
+    /// Finalization, not signature counts, decides whether a spend is
+    /// signed: a counted but invalid signature does not finalize, and inputs
+    /// signed along different spending paths do, though no one path is
+    /// complete on every input.
+    #[test]
+    fn signatures_finalize_follows_the_finalizer_not_the_counts() {
+        use crate::app::state::vault::test_support::unified::{
+            fixture, legacy, two_input_fixture, unified,
+        };
+        use coincube_core::miniscript::bitcoin::{Amount, Sequence};
+        let f = fixture();
+        let bitcoin = Wallet::new(f.descriptor.clone()).with_chain(ChainId::Bitcoin);
+        let signed = legacy(&legacy(&f.psbt, &f.signers[0]), &f.signers[1]);
+        assert!(signatures_finalize(&bitcoin, &signed));
+        assert!(!signatures_finalize(
+            &bitcoin,
+            &legacy(&f.psbt, &f.signers[0])
+        ));
+        let mut tampered = signed;
+        tampered.unsigned_tx.output[0].value = Amount::from_sat(40_001);
+        let counted =
+            replay::spend_info_for_chain(ChainId::Bitcoin, &f.descriptor, &tampered).unwrap();
+        assert!(counted.primary_path().sigs_count >= counted.primary_path().threshold);
+        assert!(!signatures_finalize(&bitcoin, &tampered));
+
+        let blake2b = Wallet::new(f.descriptor.clone()).with_chain(ChainId::BitcoinBlake2b);
+        let one = unified(&f.psbt, &f.signers[0]);
+        assert!(!signatures_finalize(&blake2b, &one));
+        assert!(signatures_finalize(&blake2b, &unified(&one, &f.signers[1])));
+
+        // Input 0 completes the 2-of-3 primary path; input 1, its recovery
+        // path alone (signer 2's recovery key, after 46 blocks).
+        let t = two_input_fixture();
+        let mut psbt = t.psbt.clone();
+        psbt.unsigned_tx.input[1].sequence = Sequence::from_height(46);
+        let mut mixed = legacy(&legacy(&psbt, &t.signers[0]), &t.signers[1]);
+        mixed.inputs[1] = legacy(&psbt, &t.signers[2]).inputs[1].clone();
+        let counted =
+            replay::spend_info_for_chain(ChainId::Bitcoin, &t.descriptor, &mixed).unwrap();
+        assert!(counted.primary_path().sigs_count < counted.primary_path().threshold);
+        assert!(counted
+            .recovery_paths()
+            .values()
+            .all(|path| path.sigs_count < path.threshold));
+        let wallet = Wallet::new(t.descriptor.clone()).with_chain(ChainId::Bitcoin);
+        assert!(signatures_finalize(&wallet, &mixed));
+    }
+
+    /// A save that fails after a sparse signature reports the failure in the
+    /// picker instead of the partial-signature notice; a sparse signature
+    /// that is saved keeps the notice. On Bitcoin Blake2b and Bitcoin.
+    #[test]
+    fn a_failed_save_of_a_sparse_signature_shows_the_save_error() {
+        use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture, unified};
+        type Sign = fn(&Psbt, &coincube_core::signer::MasterSigner) -> Psbt;
+        let cases: [(ChainId, Sign); 2] = [
+            (ChainId::BitcoinBlake2b, unified),
+            (ChainId::Bitcoin, legacy),
+        ];
+        for (chain, sign) in cases {
+            let f = two_input_fixture();
+            let secp = secp256k1::Secp256k1::new();
+            let fingerprint = f.signers[0].fingerprint(&secp);
+            let wallet = Arc::new(Wallet::new(f.descriptor.clone()).with_chain(chain));
+            let tx = SpendTx::new(
+                None,
+                f.psbt.clone(),
+                Vec::new(),
+                &f.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            let mut state = PsbtState::new(wallet.clone(), tx, true);
+            state.modal = Some(PsbtModal::Sign(SignModal::new(
+                HashSet::new(),
+                wallet,
+                CoincubeDirectory::new(PathBuf::new()),
+                Network::Bitcoin,
+                true,
+                None,
+                None,
+                false,
+            )));
+            let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> =
+                Arc::new(Coincubed::new(Daemon::new(vec![]).run()));
+            let cache = Cache::default();
+            let shown = |state: &PsbtState| match &state.modal {
+                Some(PsbtModal::Sign(sign)) => sign.picker_notice(),
+                _ => panic!("{:?}: the picker closed", chain),
+            };
+            let mut sparse = f.psbt.clone();
+            sparse.inputs[0] = sign(&f.psbt, &f.signers[0]).inputs[0].clone();
+
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprint, Ok(sparse.clone())),
+            );
+            assert_eq!(
+                shown(&state).as_deref(),
+                Some(SIGNED_ONLY_SOME_INPUTS),
+                "{:?}",
+                chain
+            );
+            let failure = Error::Unexpected("synthetic disk failure".into());
+            let expected = crate::user_error::report(&failure);
+            let _ = state.update(daemon.clone(), &cache, Message::Updated(Err(failure)));
+            assert_eq!(shown(&state), Some(expected), "{:?}", chain);
+
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprint, Ok(sparse)),
+            );
+            let _ = state.update(daemon, &cache, Message::Updated(Ok(())));
+            assert_eq!(
+                shown(&state).as_deref(),
+                Some(SIGNED_ONLY_SOME_INPUTS),
+                "{:?}",
+                chain
+            );
+        }
+    }
+    /// The partial-signature notice describes the merge that raised it. When
+    /// a signature lands through another path (a Mobile signer's merge and
+    /// its reconcile), the notice goes; a reconcile with nothing new keeps it.
+    #[test]
+    fn a_later_signature_from_another_path_clears_the_partial_notice() {
+        use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture, unified};
+        type Sign = fn(&Psbt, &coincube_core::signer::MasterSigner) -> Psbt;
+        let cases: [(ChainId, Sign); 2] = [
+            (ChainId::BitcoinBlake2b, unified),
+            (ChainId::Bitcoin, legacy),
+        ];
+        for (chain, sign) in cases {
+            let f = two_input_fixture();
+            let secp = secp256k1::Secp256k1::new();
+            let fingerprints: Vec<Fingerprint> =
+                f.signers.iter().map(|s| s.fingerprint(&secp)).collect();
+            let wallet = Arc::new(Wallet::new(f.descriptor.clone()).with_chain(chain));
+            let tx = SpendTx::new(
+                None,
+                f.psbt.clone(),
+                Vec::new(),
+                &f.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            let mut state = PsbtState::new(wallet.clone(), tx, true);
+            state.modal = Some(PsbtModal::Sign(SignModal::new(
+                HashSet::new(),
+                wallet.clone(),
+                CoincubeDirectory::new(PathBuf::new()),
+                Network::Bitcoin,
+                true,
+                None,
+                None,
+                false,
+            )));
+            let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> =
+                Arc::new(Coincubed::new(Daemon::new(vec![]).run()));
+            let cache = Cache::default();
+            let notice = |state: &PsbtState| match &state.modal {
+                Some(PsbtModal::Sign(sign)) => sign.signer_notice.clone(),
+                _ => panic!("{:?}: the picker closed", chain),
+            };
+
+            let mut sparse = f.psbt.clone();
+            sparse.inputs[0] = sign(&f.psbt, &f.signers[0]).inputs[0].clone();
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprints[0], Ok(sparse)),
+            );
+            let _ = state.update(daemon.clone(), &cache, Message::Updated(Ok(())));
+            let _ = state.update(daemon.clone(), &cache, Message::Reconcile);
+            assert_eq!(
+                notice(&state).as_deref(),
+                Some(SIGNED_ONLY_SOME_INPUTS),
+                "{:?}",
+                chain
+            );
+
+            // A Mobile signer's result is merged in memory, then reconciled.
+            merge_signatures_for_chain(
+                uses_unified_signatures(&wallet),
+                &mut state.tx.psbt,
+                &sign(&f.psbt, &f.signers[1]),
+            )
+            .unwrap();
+            let _ = state.update(daemon.clone(), &cache, Message::Reconcile);
+            assert_eq!(notice(&state), None, "{:?}", chain);
+            match &state.modal {
+                Some(PsbtModal::Sign(sign)) => {
+                    assert_eq!(sign.signed, HashSet::from([fingerprints[1]]), "{:?}", chain)
+                }
+                _ => panic!("{:?}: the picker closed", chain),
+            }
+        }
+    }
     #[test]
     fn psbt_device_selection_uses_fingerprint_after_list_reorders() {
         let mut modal = picker_with_phone(None);
@@ -6468,6 +6912,133 @@ mod tests {
             assert_eq!(stored.inputs[0].proprietary, returned.inputs[0].proprietary);
         }
 
+        /// A signer that first signed only some of the inputs and signs again
+        /// with a fresh nonce returns a different signature for an input it
+        /// already signed. The merge refuses the whole result, nothing changes,
+        /// and the copy says what happened and that other signers can finish.
+        #[test]
+        fn a_sparse_signer_signing_again_differently_is_refused_with_its_own_copy() {
+            use crate::app::state::vault::test_support::unified::two_input_fixture;
+            let f = two_input_fixture();
+            let secp = secp256k1::Secp256k1::new();
+            let fingerprint = f.signers[0].fingerprint(&secp);
+            let full = unified(&f.psbt, &f.signers[0]);
+            let mut stored = f.psbt.clone();
+            stored.inputs[0] = full.inputs[0].clone();
+
+            // The same key's record on input 0 with other (well-formed) bytes:
+            // input 1's signature stands in for a fresh-nonce re-signature.
+            let mut again = full.clone();
+            let other = full.inputs[1].proprietary.values().next().unwrap().clone();
+            let record = again.inputs[0].proprietary.values_mut().next().unwrap();
+            assert_ne!(*record, other);
+            *record = other;
+
+            let mut merged = stored.clone();
+            let refused = merge_signatures_for_chain(true, &mut merged, &again).unwrap_err();
+            assert!(matches!(
+                refused,
+                UnifiedFinalizeError::Adapter(
+                    coincube_core::psbt_unified::UnifiedPsbtError::ConflictingSignature {
+                        input: 0,
+                        ..
+                    }
+                )
+            ));
+            assert_eq!(merged, stored, "the refusal is atomic");
+            assert_eq!(
+                replay::signer_merge_refusal_copy(&refused),
+                Some(replay::CONFLICTING_SIGNATURE_COPY)
+            );
+
+            // Through the picker: nothing is merged and the row stays unsigned.
+            let wallet =
+                Arc::new(Wallet::new(f.descriptor.clone()).with_chain(ChainId::BitcoinBlake2b));
+            let mut tx = SpendTx::new(
+                None,
+                stored.clone(),
+                Vec::new(),
+                &f.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            let mut modal = SignModal::new(
+                HashSet::new(),
+                wallet,
+                CoincubeDirectory::new(PathBuf::new()),
+                Network::Bitcoin,
+                true,
+                None,
+                None,
+                false,
+            );
+            let daemon: Arc<dyn Daemon + Sync + Send> = Arc::new(
+                crate::daemon::client::Coincubed::new(MockDaemon::new(vec![]).run()),
+            );
+            let _ = modal.update(daemon, Message::Signed(fingerprint, Ok(again)), &mut tx);
+            assert_eq!(tx.psbt, stored);
+            assert!(modal.error.is_some());
+            assert!(!modal.signed.contains(&fingerprint));
+            // The unsafe-legacy copy is still chosen for its own refusal.
+            assert_eq!(
+                replay::signer_merge_refusal_copy(&UnifiedFinalizeError::UnsafeLegacyAlternative {
+                    input: 0,
+                    legacy_signatures: 2,
+                }),
+                Some(replay::UNSAFE_LEGACY_POLICY_COPY)
+            );
+        }
+        /// An imported PSBT whose signature for an input differs from the
+        /// one already stored for the same key is refused whole, with copy
+        /// that does not speak of a signer the picker asked.
+        #[test]
+        fn an_imported_psbt_with_a_conflicting_signature_is_refused_with_its_own_copy() {
+            use crate::app::state::vault::test_support::unified::two_input_fixture;
+            use iced::futures::StreamExt;
+            let f = two_input_fixture();
+            let secp = secp256k1::Secp256k1::new();
+            let full = unified(&f.psbt, &f.signers[0]);
+            let mut stored = f.psbt.clone();
+            stored.inputs[0] = full.inputs[0].clone();
+            let mut imported = unified(&full, &f.signers[1]);
+            let other = full.inputs[1].proprietary.values().next().unwrap().clone();
+            let first_key = full.inputs[0].proprietary.keys().next().unwrap().clone();
+            imported.inputs[0].proprietary.insert(first_key, other);
+
+            let wallet =
+                Arc::new(Wallet::new(f.descriptor.clone()).with_chain(ChainId::BitcoinBlake2b));
+            let tx = SpendTx::new(
+                None,
+                stored.clone(),
+                Vec::new(),
+                &f.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            let mut state = PsbtState::new(wallet, tx, true);
+            let daemon: Arc<dyn Daemon + Sync + Send> = Arc::new(
+                crate::daemon::client::Coincubed::new(MockDaemon::new(vec![]).run()),
+            );
+            let task = state.update(
+                daemon,
+                &Cache::default(),
+                Message::Export(ImportExportMessage::Progress(Progress::Psbt(imported))),
+            );
+            let mut shown = Vec::new();
+            if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                while let Some(action) = iced::futures::executor::block_on(stream.next()) {
+                    if let iced_runtime::Action::Output(Message::View(view::Message::ShowError(
+                        text,
+                    ))) = action
+                    {
+                        shown.push(text);
+                    }
+                }
+            }
+            assert_eq!(shown, vec![replay::CONFLICTING_IMPORT_COPY.to_string()]);
+            assert_eq!(state.tx.psbt, stored, "nothing of the import lands");
+            assert!(state.warning.is_some());
+        }
         /// The generation of the re-check currently in flight, or a panic.
         fn in_flight_generation(state: &PsbtState) -> u64 {
             match &state.entangled_check {
