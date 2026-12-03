@@ -539,7 +539,6 @@ pub enum SettingsMessage {
     ToggleRecipientIdentityChecks(bool),
     /// Master seed backup flow (Cube/General Settings).
     BackupMasterSeed(BackupWalletMessage),
-    BackupMasterSeedUpdated,
     /// Open or close Advanced under the Recovery Kit (Settings › Backup).
     ToggleBackupAdvanced,
     /// Settings › Backup › Advanced › Vault descriptor. Handled by the App,
@@ -965,9 +964,10 @@ pub enum VaultDescriptorMessage {
     Copy,
     /// Choose where to save the descriptor file, then write it.
     Save,
-    /// The save finished: the folder the file went to, `Ok(None)` when the
-    /// file dialog was dismissed, `Err` when the file could not be written.
-    Saved(Result<Option<String>, ()>),
+    /// Save number `.0` finished: the folder the file went to, `Ok(None)`
+    /// when the file dialog was dismissed, `Err` when the file could not be
+    /// written. Only the save on screen takes its result.
+    Saved(u64, Result<Option<String>, ()>),
     /// Cancel or Done.
     Close,
 }
@@ -1000,9 +1000,6 @@ pub enum BackupWalletMessage {
         crate::app::cache::AppGeneration,
         Result<zeroize::Zeroizing<Vec<String>>, String>,
     ),
-    /// Async result of persisting `backed_up = true` to settings.json after
-    /// the user successfully completed the verification step.
-    BackupSaveResult(Result<(), String>),
     /// Settings' three-word check: the choice picked for the word asked,
     /// as its place in the list on screen. Never the word itself, so no
     /// copy of a seed word rides the message queue.
@@ -1038,7 +1035,6 @@ impl std::fmt::Debug for BackupWalletMessage {
                 .debug_tuple("PinVerifiedAttempt")
                 .field(&Err::<(), _>(e))
                 .finish(),
-            Self::BackupSaveResult(res) => f.debug_tuple("BackupSaveResult").field(res).finish(),
             // Which choice was picked narrows a seed word to one in four.
             Self::PickWord(_) => f.debug_tuple("PickWord").field(&"<redacted>").finish(),
             Self::ShowWordsAgain => write!(f, "ShowWordsAgain"),

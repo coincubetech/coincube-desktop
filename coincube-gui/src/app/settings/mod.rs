@@ -6,8 +6,8 @@ pub mod display;
 pub mod fiat;
 pub mod kit_badge;
 pub use kit_badge::{
-    kit_badge, ConnectKitHolds, DeviceKitRecord, KitAction, KitBadge, KitCoverage, KitFacts,
-    KitPresence, KitTone, RecoveryKitFileRecord,
+    backup_needs_attention, kit_badge, ConnectKitHolds, DeviceKitRecord, KitAction, KitBadge,
+    KitCoverage, KitFacts, KitPresence, KitTone, RecoveryKitFileRecord,
 };
 pub mod preferences;
 pub mod system_accessibility;

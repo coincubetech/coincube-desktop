@@ -222,7 +222,7 @@ pub fn verification_view<'a, M: Clone + 'a>(
 
 pub fn passkey_reauth_view() -> Element<'static, Message> {
     flow(
-        CopyText::UnlockYourSeedPhrase.get(),
+        CopyText::UnlockYourRecoveryPhrase.get(),
         CopyText::ConfirmWithTouchIdToShowThisCubeS.get(),
     )
     .push(page::status(
@@ -239,7 +239,7 @@ pub fn passkey_reauth_view() -> Element<'static, Message> {
 }
 
 pub fn backup_error_view(message: &str) -> Element<'_, Message> {
-    flow(CopyText::CouldnTUnlockYourSeedPhrase.get(), "")
+    flow(CopyText::CouldnTUnlockYourRecoveryPhrase.get(), "")
         .push(error_note(message))
         .push(page::rule())
         .push(page::primary(
@@ -253,6 +253,77 @@ pub fn backup_error_view(message: &str) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::view::shared::landing::capture;
+
+    /// Cube creation's intro, words and typed check fit the minimum desktop
+    /// window and a larger one, in both palettes, with every word and the
+    /// network visible. Settings' own steps are checked in `advanced.rs`.
+    #[test]
+    fn creation_backup_steps_fit_desktop_sizes_and_themes() {
+        // Deliberately not a mnemonic: no wallet material belongs in captures.
+        let words: Vec<String> = (1..=12).map(|i| format!("sample-{:02}", i)).collect();
+        let indices = [2, 6, 11];
+        let empty: [String; 3] = Default::default();
+        let typed: [String; 3] = ["sample-02".into(), "sample-06".into(), "sample-11".into()];
+        for (appearance, palette) in [
+            ("dark", theme::Theme::dark()),
+            ("light", theme::Theme::light()),
+        ] {
+            for size in [(1024, 768), (1440, 900)] {
+                let steps: Vec<(&str, Element<'_, Message>)> =
+                    vec![
+                    ("intro", intro_view(false, None, wrap)),
+                    ("intro-checked", intro_view(true, None, wrap)),
+                    (
+                        // One of the longest canonical names, so the network
+                        // line is measured at its widest.
+                        "words",
+                        recovery_phrase_view(&words, ChainId::BitcoinBlake2bTestnet4, wrap),
+                    ),
+                    (
+                        "verification",
+                        verification_view(&indices, &empty, None, false, wrap),
+                    ),
+                    (
+                        "verification-error",
+                        verification_view(
+                            &indices,
+                            &empty,
+                            Some("Those words don't match. Check your written copy and try again."),
+                            false,
+                            wrap,
+                        ),
+                    ),
+                    ("saving", verification_view(&indices, &typed, None, true, wrap)),
+                ];
+                for (name, view) in steps {
+                    let inspection = capture::inspect(
+                        &format!("creation-backup-{}", name),
+                        view,
+                        size,
+                        appearance,
+                        palette,
+                    );
+                    assert!(!inspection.text.is_empty(), "{} shows nothing", name);
+                    assert!(
+                        inspection
+                            .text
+                            .iter()
+                            .all(|(_, bounds)| bounds.y + bounds.height <= (size.1 - 100) as f32),
+                        "{} must fit above the fold at {:?}",
+                        name,
+                        size
+                    );
+                    if name == "words" {
+                        for word in &words {
+                            assert!(inspection.contains(word), "every numbered word shows");
+                        }
+                        assert!(inspection.contains("Bitcoin BLAKE2b · Testnet4"));
+                    }
+                }
+            }
+        }
+    }
 
     /// The seed words are the same on every chain, so the paper copy must
     /// carry the network. Each chain gets its stable technical name.

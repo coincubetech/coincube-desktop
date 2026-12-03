@@ -88,12 +88,6 @@ pub struct WordCheck {
     pub picks: Vec<usize>,
     /// This check follows one that did not match.
     pub retry: bool,
-    /// True while the async settings.json write is in flight after the
-    /// three answers matched. Nothing can be picked or cancelled meanwhile.
-    pub saving: bool,
-    /// The settings.json write failed; the last pick was taken back so it
-    /// can be made again.
-    pub error: Option<String>,
 }
 
 impl WordCheck {
@@ -106,8 +100,6 @@ impl WordCheck {
             choices: positions.map(|position| check_choices(mnemonic, position)),
             picks: Vec::new(),
             retry: avoid.is_some(),
-            saving: false,
-            error: None,
         })
     }
 
@@ -779,6 +771,56 @@ mod tests {
         }
     }
 
+    /// Leaving the page with a PIN check in flight: the flow closes, and the
+    /// check's late answer does not load the words or reopen it.
+    #[test]
+    fn leaving_the_pin_step_drops_a_late_answer() {
+        let mut state = state();
+        let attempt = crate::app::cache::AppGeneration::next();
+        state.backup_state = BackupSeedState::PinEntry { error: None };
+        state.backup_pin_attempt = Some(attempt);
+        state.backup_pin.digits = ["1".into(), "2".into(), "3".into(), "4".into()];
+        state.interrupt();
+        assert_closed(&state, "leaving the PIN step");
+        let _ = state.update(
+            None,
+            &Cache::default(),
+            backup_msg(view::BackupWalletMessage::PinVerifiedAttempt(
+                attempt,
+                Ok(Zeroizing::new(words())),
+            )),
+        );
+        assert_closed(&state, "late PIN answer");
+    }
+
+    /// Leaving the page, or Cancel, on the passkey step: the flow closes,
+    /// and the ceremony's late answer does not load the words.
+    #[test]
+    fn leaving_or_cancelling_the_passkey_step_drops_a_late_answer() {
+        for leave in [true, false] {
+            let mut state = state();
+            state.backup_state = BackupSeedState::PasskeyReauth;
+            if leave {
+                state.interrupt();
+            } else {
+                let _ = state.update(
+                    None,
+                    &Cache::default(),
+                    backup_msg(view::BackupWalletMessage::PreviousStep),
+                );
+            }
+            assert_closed(&state, "passkey step");
+            let _ = state.update(
+                None,
+                &Cache::default(),
+                backup_msg(view::BackupWalletMessage::PinVerified(Ok(Zeroizing::new(
+                    words(),
+                )))),
+            );
+            assert_closed(&state, "late passkey answer");
+        }
+    }
+
     #[test]
     fn the_words_advance_to_the_check_only_with_loaded_words() {
         let mut state = state();
@@ -797,7 +839,7 @@ mod tests {
         let BackupSeedState::Check(check) = &state.backup_state else {
             unreachable!()
         };
-        assert!(!check.retry && !check.saving && check.picks.is_empty());
+        assert!(!check.retry && check.picks.is_empty());
         assert_eq!(check.question(), 0);
         assert!(check.positions.windows(2).all(|w| w[0] < w[1]));
         assert!(check.positions.iter().all(|p| (1..=12).contains(p)));
@@ -836,42 +878,108 @@ mod tests {
             choices: [vec![6, 4], vec![2, 4], vec![3, 4]],
             picks: vec![0, 0, 0],
             retry: false,
-            saving: false,
-            error: None,
         };
         assert!(check.matches(&doubled));
         assert!(!check.matches(&words()));
     }
 
-    /// Three right answers record the backup, once.
-    #[test]
-    fn a_matching_check_records_the_backup() {
-        let mut state = on_check();
-        assert_eq!(pick(&mut state, true).units(), 0);
-        assert_eq!(pick(&mut state, true).units(), 0);
-        assert_eq!(pick(&mut state, true).units(), 1);
-        let BackupSeedState::Check(check) = &state.backup_state else {
-            panic!("{:?}", state.backup_state)
+    /// A Cube in `network_dir`'s settings, not backed up, and a cache that
+    /// points at it.
+    async fn cube_on_disk() -> (tempfile::TempDir, Cache) {
+        use crate::{chain::ChainId, dir::CoincubeDirectory};
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = CoincubeDirectory::new(root_dir.path().to_path_buf());
+        let chain = ChainId::Bitcoin;
+        let mut cube =
+            settings::CubeSettings::new_with_raw_id("cube-1".into(), "Home".into(), chain);
+        cube.backed_up = false;
+        crate::app::settings::update_settings_file(&root.network_directory(chain), move |mut s| {
+            s.cubes.push(cube);
+            Some(s)
+        })
+        .await
+        .unwrap();
+        let cache = Cache {
+            datadir_path: root,
+            fiat_chain: chain,
+            ..Cache::default()
         };
-        assert!(check.saving);
-        // While it is written, nothing can be picked, shown again or cancelled.
-        for msg in [
-            view::BackupWalletMessage::PickWord(0),
-            view::BackupWalletMessage::ShowWordsAgain,
-            view::BackupWalletMessage::PreviousStep,
-        ] {
-            assert_eq!(
-                state
-                    .update(None, &Cache::default(), backup_msg(msg))
-                    .units(),
-                0
-            );
-            assert!(matches!(
-                &state.backup_state,
-                BackupSeedState::Check(WordCheck { saving: true, .. })
-            ));
+        (root_dir, cache)
+    }
+
+    fn backed_up_on_disk(cache: &Cache) -> bool {
+        crate::app::settings::Settings::from_file(
+            &cache.datadir_path.network_directory(cache.chain()),
+        )
+        .unwrap()
+        .cubes
+        .iter()
+        .find(|cube| cube.id == "cube-1")
+        .unwrap()
+        .backed_up
+    }
+
+    fn pick_with(state: &mut GeneralSettingsState, cache: &Cache, right: bool) -> Task<Message> {
+        let choice = choice(state, right);
+        state.update(
+            None,
+            cache,
+            backup_msg(view::BackupWalletMessage::PickWord(choice)),
+        )
+    }
+
+    /// Three right answers go straight to "Recovery phrase checked" and
+    /// save nothing: the check stays, the saved status is gone (the kit
+    /// badge replaces it). The words are dropped.
+    #[tokio::test]
+    async fn a_matching_check_saves_nothing_and_shows_done() {
+        let (_root, cache) = cube_on_disk().await;
+        let mut state = on_check();
+        for _ in 0..3 {
+            assert_eq!(pick_with(&mut state, &cache, true).units(), 0);
         }
-        assert!(state.backup_mnemonic.is_some());
+        assert_eq!(state.backup_state, BackupSeedState::Completed);
+        assert!(state.backup_mnemonic.is_none());
+        assert!(!backed_up_on_disk(&cache));
+
+        let _ = state.update(
+            None,
+            &cache,
+            backup_msg(view::BackupWalletMessage::Complete),
+        );
+        assert_closed(&state, "done");
+    }
+
+    /// A failed check and a cancel save nothing either.
+    #[tokio::test]
+    async fn a_failed_check_and_a_cancel_save_nothing() {
+        let (_root, cache) = cube_on_disk().await;
+        let mut state = on_check();
+        for right in [false, true, true] {
+            assert_eq!(pick_with(&mut state, &cache, right).units(), 0);
+        }
+        assert!(matches!(
+            state.backup_state,
+            BackupSeedState::RecoveryPhrase { failed: Some(_) }
+        ));
+        let _ = state.update(
+            None,
+            &cache,
+            backup_msg(view::BackupWalletMessage::NextStep),
+        );
+        let _ = pick_with(&mut state, &cache, true);
+        assert_eq!(
+            state
+                .update(
+                    None,
+                    &cache,
+                    backup_msg(view::BackupWalletMessage::PreviousStep)
+                )
+                .units(),
+            0
+        );
+        assert_closed(&state, "cancel");
+        assert!(!backed_up_on_disk(&cache));
     }
 
     /// A wrong answer is told only after the third: the words show again,
@@ -963,72 +1071,6 @@ mod tests {
         assert_eq!(state.backup_state, before);
     }
 
-    #[test]
-    fn backup_save_failure_restores_the_check_with_an_error() {
-        let mut state = on_check();
-        for _ in 0..3 {
-            let _ = pick(&mut state, true);
-        }
-
-        let _ = state.update(
-            None,
-            &Cache::default(),
-            backup_msg(view::BackupWalletMessage::BackupSaveResult(Err(
-                "disk full".to_string(),
-            ))),
-        );
-
-        // The inline error keeps the user informed without echoing the
-        // underlying failure ("disk full" is the tame case; the same path
-        // carries IO paths and keyring errors). The detail goes to the log
-        // under the reference shown here.
-        let BackupSeedState::Check(WordCheck {
-            error: Some(error),
-            saving: false,
-            picks,
-            ..
-        }) = &state.backup_state
-        else {
-            panic!("expected a check error, got {:?}", state.backup_state);
-        };
-        assert_eq!(picks.len(), 2, "the last pick is taken back");
-        assert!(
-            !error.contains("disk full"),
-            "raw detail reached the user: {}",
-            error
-        );
-        assert!(
-            error.contains(crate::user_error::CC_CONFIG),
-            "no reference: {}",
-            error
-        );
-        assert!(
-            error.starts_with("Couldn't record that your seed is backed up"),
-            "got {}",
-            error
-        );
-        // Picking it again tries the write again.
-        assert_eq!(pick(&mut state, true).units(), 1);
-    }
-
-    /// A write that lands after the user left does not reopen the flow.
-    #[test]
-    fn a_late_backup_write_does_not_reopen_the_flow() {
-        let mut state = on_check();
-        for _ in 0..3 {
-            let _ = pick(&mut state, true);
-        }
-        state.interrupt();
-        let _ = state.update(
-            None,
-            &Cache::default(),
-            Message::View(view::Message::Settings(
-                view::SettingsMessage::BackupMasterSeedUpdated,
-            )),
-        );
-        assert_closed(&state, "late write");
-    }
-
     /// No state, check or message prints a seed word.
     #[test]
     fn no_seed_word_reaches_debug_output() {
@@ -1039,39 +1081,6 @@ mod tests {
             assert!(!debug.contains(&word), "{}", debug);
         }
         assert!(!format!("{:?}", view::BackupWalletMessage::PickWord(2)).contains('2'));
-    }
-
-    #[test]
-    fn backup_completed_message_clears_pin_and_mnemonic() {
-        let mut state = on_check();
-        for _ in 0..3 {
-            let _ = pick(&mut state, true);
-        }
-        state.backup_pin.digits = [
-            "1".to_string(),
-            "2".to_string(),
-            "3".to_string(),
-            "4".to_string(),
-        ];
-
-        let _ = state.update(
-            None,
-            &Cache::default(),
-            Message::View(view::Message::Settings(
-                view::SettingsMessage::BackupMasterSeedUpdated,
-            )),
-        );
-
-        assert_eq!(state.backup_state, BackupSeedState::Completed);
-        assert_eq!(state.backup_pin.value().as_str(), "");
-        assert!(state.backup_mnemonic.is_none());
-
-        let _ = state.update(
-            None,
-            &Cache::default(),
-            backup_msg(view::BackupWalletMessage::Complete),
-        );
-        assert_eq!(state.backup_state, BackupSeedState::None);
     }
 
     #[test]
@@ -1380,55 +1389,22 @@ impl GeneralSettingsState {
             }
             BackupWalletMessage::NextStep => self.advance_seed_backup(cache),
             // Cancel, on every step: the flow closes and the words are
-            // dropped. While the check's result is being written there is
-            // nothing left to cancel.
+            // dropped.
             BackupWalletMessage::PreviousStep => {
-                if !self.seed_backup_is_saving() {
-                    self.close_seed_backup();
-                }
+                self.close_seed_backup();
                 Task::none()
             }
-            BackupWalletMessage::PickWord(choice) => self.pick_seed_backup_word(cache, choice),
+            BackupWalletMessage::PickWord(choice) => {
+                self.pick_seed_backup_word(choice);
+                Task::none()
+            }
             BackupWalletMessage::ShowWordsAgain => {
                 if let BackupSeedState::Check(check) = &self.backup_state {
-                    if !check.saving {
-                        self.backup_state = BackupSeedState::RecoveryPhrase {
-                            failed: check.retry.then_some(check.positions),
-                        };
-                    }
+                    self.backup_state = BackupSeedState::RecoveryPhrase {
+                        failed: check.retry.then_some(check.positions),
+                    };
                 }
                 Task::none()
-            }
-            BackupWalletMessage::BackupSaveResult(res) => {
-                // The async settings.json write completed. On success, fan out
-                // `BackupMasterSeedUpdated` so the App-level interceptor can
-                // refresh `cache.current_cube_backed_up` and the global
-                // settings panel transitions to Completed (which clears the
-                // mnemonic). On failure, restore the check with an inline
-                // error and surface a top-level toast.
-                match res {
-                    Ok(()) => Task::done(Message::View(view::Message::Settings(
-                        view::SettingsMessage::BackupMasterSeedUpdated,
-                    ))),
-                    Err(e) => {
-                        let msg = crate::user_error::UserError::logged(
-                            "Couldn't record that your seed is backed up",
-                            "Your seed is safe — only the reminder didn't save. Try again.",
-                            crate::user_error::CC_CONFIG,
-                            true,
-                            &e,
-                        )
-                        .toast();
-                        if let BackupSeedState::Check(check) = &mut self.backup_state {
-                            // Take the last pick back: picking it again
-                            // tries the write again.
-                            check.picks.pop();
-                            check.saving = false;
-                            check.error = Some(msg.clone());
-                        }
-                        Task::done(Message::View(view::Message::ShowError(msg)))
-                    }
-                }
             }
             BackupWalletMessage::Complete => {
                 // User dismissed the Completed screen — return to settings.
@@ -1441,14 +1417,6 @@ impl GeneralSettingsState {
                 Task::none()
             }
         }
-    }
-
-    /// Whether the check's result is being written to settings.json.
-    fn seed_backup_is_saving(&self) -> bool {
-        matches!(
-            &self.backup_state,
-            BackupSeedState::Check(WordCheck { saving: true, .. })
-        )
     }
 
     /// Close the recovery phrase flow from any step: cancel, done, an error,
@@ -1679,73 +1647,36 @@ impl GeneralSettingsState {
     }
 
     /// One answer of the three-word check. The third one judges all three:
-    /// a match records the backup, anything else shows the words again and
-    /// records nothing.
-    fn pick_seed_backup_word(&mut self, cache: &Cache, choice: u8) -> Task<Message> {
+    /// a match goes to "Recovery phrase checked", anything else shows the
+    /// words again. Neither saves anything: the check is for the user, and
+    /// the kit badge, not a saved status, says whether the Cube is backed up.
+    fn pick_seed_backup_word(&mut self, choice: u8) {
         let BackupSeedState::Check(check) = &mut self.backup_state else {
-            return Task::none();
+            return;
         };
         let question = check.picks.len();
-        // Ignore picks while the async save is in flight.
-        if check.saving
-            || question >= check.positions.len()
-            || usize::from(choice) >= check.choices[question].len()
+        if question >= check.positions.len() || usize::from(choice) >= check.choices[question].len()
         {
-            return Task::none();
+            return;
         }
-        check.error = None;
         check.picks.push(usize::from(choice));
         if check.picks.len() < check.positions.len() {
-            return Task::none();
+            return;
         }
+        let positions = check.positions;
         let matched = self
             .backup_mnemonic
             .as_ref()
             .is_some_and(|mnemonic| check.matches(mnemonic));
-        if !matched {
+        if matched {
+            // The words are no longer needed.
+            self.close_seed_backup();
+            self.backup_state = BackupSeedState::Completed;
+        } else {
             self.backup_state = BackupSeedState::RecoveryPhrase {
-                failed: Some(check.positions),
+                failed: Some(positions),
             };
-            return Task::none();
         }
-        // The check passed — mark the state as saving so nothing more can
-        // be picked, then persist `backed_up = true` to settings.json. The
-        // async result is handled by `BackupSaveResult`: success transitions
-        // to Completed via `BackupMasterSeedUpdated`, failure restores the
-        // check with an error message.
-        check.saving = true;
-        self.record_seed_backup(cache)
-    }
-
-    /// Persist `backed_up = true` for this Cube, as a passed check always has.
-    fn record_seed_backup(&self, cache: &Cache) -> Task<Message> {
-        let cube_id = self.cube_id.clone();
-        let network = cache.chain();
-        let datadir = cache.datadir_path.clone();
-        Task::perform(
-            async move {
-                let network_dir = datadir.network_directory(network);
-                update_settings_file(&network_dir, |mut s| {
-                    if let Some(cube) = s
-                        .cubes
-                        .iter_mut()
-                        .find(|c| c.id == cube_id && c.network == network)
-                    {
-                        cube.backed_up = true;
-                    }
-                    Some(s)
-                })
-                .await
-                .map_err(|e| format!("Failed to update settings: {}", e))
-            },
-            |res: Result<(), String>| {
-                Message::View(view::Message::Settings(
-                    view::SettingsMessage::BackupMasterSeed(
-                        view::BackupWalletMessage::BackupSaveResult(res),
-                    ),
-                ))
-            },
-        )
     }
 }
 
@@ -2235,20 +2166,6 @@ impl State for GeneralSettingsState {
             Message::View(view::Message::Settings(view::SettingsMessage::BackupMasterSeed(
                 backup_msg,
             ))) => self.handle_backup_message(cache, backup_msg),
-            Message::View(view::Message::Settings(
-                view::SettingsMessage::BackupMasterSeedUpdated,
-            )) => {
-                // Cube's backed_up flag has been persisted. The done step
-                // shows only if the check that asked for the write is still
-                // on screen: leaving the page already closed the flow and
-                // dropped the words, and a late write must not reopen it or
-                // touch a flow started since.
-                if self.seed_backup_is_saving() {
-                    self.close_seed_backup();
-                    self.backup_state = BackupSeedState::Completed;
-                }
-                Task::none()
-            }
             _ => Task::none(),
         }
     }

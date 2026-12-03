@@ -68,8 +68,12 @@ impl std::fmt::Debug for DescriptorStep {
 #[derive(Debug, Default)]
 pub struct VaultDescriptorBackup {
     pub step: DescriptorStep,
-    /// The file dialog is open or the file is being written.
-    pub saving: bool,
+    /// The save whose file dialog is open or whose file is being written,
+    /// by number. Only its result is taken, like the PIN attempt number.
+    pub saving: Option<u64>,
+    /// The number the next save gets. Kept across `close`, so a save from a
+    /// closed screen never matches one asked for since.
+    next_save: u64,
 }
 
 impl VaultDescriptorBackup {
@@ -77,9 +81,16 @@ impl VaultDescriptorBackup {
         self.step != DescriptorStep::None
     }
 
+    pub fn is_saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
     /// Cancel, Done, or leaving the page: drop the descriptor.
     pub fn close(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            next_save: self.next_save,
+            ..Self::default()
+        };
     }
 }
 
@@ -132,17 +143,23 @@ pub fn update(
             let DescriptorStep::Shown { descriptor, .. } = &state.step else {
                 return Task::none();
             };
-            if state.saving {
+            if state.is_saving() {
                 return Task::none();
             }
-            state.saving = true;
-            Task::perform(save(descriptor.as_ref().clone()), |result| {
-                message(VaultDescriptorMessage::Saved(result))
+            let number = state.next_save;
+            state.next_save += 1;
+            state.saving = Some(number);
+            Task::perform(save(descriptor.as_ref().clone()), move |result| {
+                message(VaultDescriptorMessage::Saved(number, result))
             })
         }
-        VaultDescriptorMessage::Saved(result) => {
-            state.saving = false;
-            // A result that outlives the screen it was asked from is dropped.
+        VaultDescriptorMessage::Saved(number, result) => {
+            // A result from a save no longer on screen is dropped: it must
+            // not show "Saved" on a new screen or end a save in flight.
+            if state.saving != Some(number) {
+                return Task::none();
+            }
+            state.saving = None;
             if let DescriptorStep::Shown { outcome, .. } = &mut state.step {
                 match result {
                     Ok(Some(folder)) => *outcome = DescriptorOutcome::Saved { folder },
@@ -267,14 +284,14 @@ mod tests {
         assert_eq!(state.step, DescriptorStep::None);
         // From the descriptor, with a save in flight.
         let mut state = open(&wallet);
-        state.saving = true;
+        state.saving = Some(0);
         let _ = update(&mut state, VaultDescriptorMessage::Close, Some(&wallet));
         assert_eq!(state.step, DescriptorStep::None);
-        assert!(!state.saving);
+        assert!(!state.is_saving());
         // The save's late result does not reopen it.
         let _ = update(
             &mut state,
-            VaultDescriptorMessage::Saved(Ok(Some("Backups".into()))),
+            VaultDescriptorMessage::Saved(0, Ok(Some("Backups".into()))),
             Some(&wallet),
         );
         assert!(!state.is_active());
@@ -308,7 +325,7 @@ mod tests {
             update(&mut state, VaultDescriptorMessage::Save, Some(&wallet)).units(),
             1
         );
-        assert!(state.saving);
+        assert!(state.is_saving());
         assert_eq!(
             update(&mut state, VaultDescriptorMessage::Save, Some(&wallet)).units(),
             0
@@ -317,24 +334,70 @@ mod tests {
         // Dismissing the dialog changes nothing.
         let _ = update(
             &mut state,
-            VaultDescriptorMessage::Saved(Ok(None)),
+            VaultDescriptorMessage::Saved(0, Ok(None)),
             Some(&wallet),
         );
-        assert!(!state.saving);
+        assert!(!state.is_saving());
         assert_eq!(shown(&state).1, &DescriptorOutcome::None);
 
+        let _ = update(&mut state, VaultDescriptorMessage::Save, Some(&wallet));
+        assert_eq!(state.saving, Some(1));
         let _ = update(
             &mut state,
-            VaultDescriptorMessage::Saved(Err(())),
+            VaultDescriptorMessage::Saved(1, Err(())),
             Some(&wallet),
         );
         assert_eq!(shown(&state).1, &DescriptorOutcome::SaveFailed);
 
+        let _ = update(&mut state, VaultDescriptorMessage::Save, Some(&wallet));
         let _ = update(
             &mut state,
-            VaultDescriptorMessage::Saved(Ok(Some("Backups".into()))),
+            VaultDescriptorMessage::Saved(2, Ok(Some("Backups".into()))),
             Some(&wallet),
         );
+        assert_eq!(
+            shown(&state).1,
+            &DescriptorOutcome::Saved {
+                folder: "Backups".into()
+            }
+        );
+    }
+
+    /// A save asked for on a screen that has since closed: its result does
+    /// not show "Saved" on the new screen, and does not end the save the new
+    /// screen has in flight.
+    #[test]
+    fn a_stale_save_result_is_dropped() {
+        let wallet = vault();
+        let mut state = open(&wallet);
+        let _ = update(&mut state, VaultDescriptorMessage::Save, Some(&wallet));
+        assert_eq!(state.saving, Some(0));
+        let _ = update(&mut state, VaultDescriptorMessage::Close, Some(&wallet));
+
+        // Reopened, with its own save in flight.
+        let _ = update(&mut state, VaultDescriptorMessage::Start, Some(&wallet));
+        let _ = update(&mut state, VaultDescriptorMessage::Show, Some(&wallet));
+        let _ = update(&mut state, VaultDescriptorMessage::Save, Some(&wallet));
+        assert_eq!(state.saving, Some(1));
+
+        let _ = update(
+            &mut state,
+            VaultDescriptorMessage::Saved(0, Ok(Some("Old".into()))),
+            Some(&wallet),
+        );
+        assert_eq!(state.saving, Some(1), "the new save is still in flight");
+        assert_eq!(shown(&state).1, &DescriptorOutcome::None);
+        // Save stays disabled until its own result comes back.
+        assert_eq!(
+            update(&mut state, VaultDescriptorMessage::Save, Some(&wallet)).units(),
+            0
+        );
+        let _ = update(
+            &mut state,
+            VaultDescriptorMessage::Saved(1, Ok(Some("Backups".into()))),
+            Some(&wallet),
+        );
+        assert!(!state.is_saving());
         assert_eq!(
             shown(&state).1,
             &DescriptorOutcome::Saved {
@@ -379,7 +442,7 @@ mod tests {
             VaultDescriptorMessage::Show,
             VaultDescriptorMessage::Copy,
             VaultDescriptorMessage::Save,
-            VaultDescriptorMessage::Saved(Ok(Some("Backups".into()))),
+            VaultDescriptorMessage::Saved(0, Ok(Some("Backups".into()))),
             VaultDescriptorMessage::Close,
         ] {
             assert!(!format!("{:?}", msg).contains("tpub"));

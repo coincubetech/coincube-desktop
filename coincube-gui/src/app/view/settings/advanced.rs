@@ -285,14 +285,10 @@ fn pin_view<'a>(pin: &'a PinInput, error: Option<&'a str>) -> Element<'a, Messag
         None,
         Some(CopyText::PhrasePinBody.get()),
     )
+    // The design's PIN step has no label over the field: the title names it.
     .push(
-        Column::new()
-            .spacing(8)
-            .push(design::label(CopyText::CubePin.get()))
-            .push(
-                pin.face_view()
-                    .map(|m| phrase(BackupWalletMessage::PinInput(m))),
-            ),
+        pin.face_view()
+            .map(|m| phrase(BackupWalletMessage::PinInput(m))),
     );
     if let Some(error) = error {
         content = content.push(sentence_note(
@@ -440,9 +436,7 @@ fn check_view<'a>(check: &'a WordCheck, mnemonic: &'a [String]) -> Element<'a, M
                     ..Default::default()
                 }
             })
-            .on_press_maybe(
-                (!check.saving).then(|| phrase(BackupWalletMessage::PickWord(index as u8))),
-            ),
+            .on_press(phrase(BackupWalletMessage::PickWord(index as u8))),
         );
     }
 
@@ -468,28 +462,20 @@ fn check_view<'a>(check: &'a WordCheck, mnemonic: &'a [String]) -> Element<'a, M
                     ),
                 )),
         );
-    if let Some(error) = &check.error {
-        content = content.push(sentence_note(
-            Tone::Bad,
-            coincube_ui::locale::notice(error.clone()),
-        ));
-    } else if check.retry {
+    if check.retry {
         content = content.push(sentence_note(
             Tone::Bad,
             CopyText::PhraseCheckFailed.get().to_owned(),
         ));
     }
     content = content.push(Container::new(picks).max_width(360).style(filled(10.0)));
-    if check.saving {
-        content = content.push(page::status(page::Status::Busy, CopyText::Saving.get()));
-    }
     content
         .push(foot(
-            Some(phrase_cancel(!check.saving)),
+            Some(phrase_cancel(true)),
             [page::button(
                 PHRASE_AGAIN_ID,
                 CopyText::PhraseCheckShowAgain.get(),
-                (!check.saving).then(|| phrase(BackupWalletMessage::ShowWordsAgain)),
+                Some(phrase(BackupWalletMessage::ShowWordsAgain)),
             )],
         ))
         .into()
@@ -668,7 +654,7 @@ pub fn descriptor_step<'a>(
             &cache.cube_name,
             canonical_network_name(cache.chain()),
             outcome,
-            state.saving,
+            state.is_saving(),
         )),
     }
 }
@@ -685,14 +671,12 @@ mod tests {
         (1..=12).map(|i| format!("sample-{i:02}")).collect()
     }
 
-    fn check(retry: bool, picks: usize, saving: bool, error: Option<&str>) -> WordCheck {
+    fn check(retry: bool, picks: usize) -> WordCheck {
         WordCheck {
             positions: [3, 7, 11],
             choices: [vec![1, 3, 5, 8], vec![2, 4, 7, 9], vec![6, 10, 11, 12]],
             picks: vec![0; picks],
             retry,
-            saving,
-            error: error.map(str::to_owned),
         }
     }
 
@@ -716,34 +700,9 @@ mod tests {
                     failed: Some([3, 7, 11]),
                 },
             ),
-            (
-                "check-1",
-                BackupSeedState::Check(check(false, 0, false, None)),
-            ),
-            (
-                "check-3",
-                BackupSeedState::Check(check(false, 2, false, None)),
-            ),
-            (
-                "check-retry",
-                BackupSeedState::Check(check(true, 0, false, None)),
-            ),
-            (
-                "check-saving",
-                BackupSeedState::Check(check(false, 3, true, None)),
-            ),
-            (
-                "check-save-failed",
-                BackupSeedState::Check(check(
-                    false,
-                    2,
-                    false,
-                    Some(
-                        "Couldn't record that your seed is backed up — Your seed is safe — \
-                         only the reminder didn't save. Try again. (Ref: CC-CONFIG)",
-                    ),
-                )),
-            ),
+            ("check-1", BackupSeedState::Check(check(false, 0))),
+            ("check-3", BackupSeedState::Check(check(false, 2))),
+            ("check-retry", BackupSeedState::Check(check(true, 0))),
             ("done", BackupSeedState::Completed),
         ]
     }
@@ -896,13 +855,7 @@ mod tests {
                 &["That didn't match"],
             ),
             ("check-3", &["Which is word 11?", "Check 3 of 3"], &[]),
-            ("check-retry", &["That didn't match"], &[]),
-            ("check-saving", &["Saving…"], &[]),
-            (
-                "check-save-failed",
-                &["Couldn't record that your seed is backed up"],
-                &[],
-            ),
+            ("check-retry", &["That didn't match"], &["Saving…"]),
             (
                 "done",
                 &[
@@ -998,34 +951,41 @@ mod tests {
             ("descriptor-saved", "Guardado en Documents."),
             ("descriptor-save-failed", "Reintentar"),
         ];
-        let views = render_in(Language::Spanish, || {
-            steps(&states, &outcomes, &pin, &words)
-                .into_iter()
-                .map(|(name, view)| {
-                    (
-                        name,
-                        capture::inspect(
-                            &format!("advanced-es-{}", name),
-                            view,
-                            (1024, 768),
-                            "light",
-                            coincube_ui::theme::Theme::light(),
-                        ),
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
-        for (name, mut inspection) in views {
-            // The descriptor is data, not copy; its `or`/`and` read as English.
-            inspection.text.retain(|(value, _)| value != DESCRIPTOR);
-            // The settings.json write error predates this page and has no
-            // Spanish copy yet (reported, not written here).
-            if name == "check-save-failed" {
-                continue;
-            }
-            inspection.assert_spanish(&format!("Settings › Backup › Advanced › {}", name));
-            if let Some((_, copy)) = expect.iter().find(|(n, _)| *n == name) {
-                assert!(inspection.contains(copy), "{}: missing {:?}", name, copy);
+        for (appearance, palette) in capture_tests::themes() {
+            let views = render_in(Language::Spanish, || {
+                steps(&states, &outcomes, &pin, &words)
+                    .into_iter()
+                    .map(|(name, view)| {
+                        (
+                            name,
+                            capture::inspect(
+                                &format!("advanced-es-{}", name),
+                                view,
+                                (1024, 768),
+                                appearance,
+                                palette,
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (name, mut inspection) in views {
+                assert!(
+                    inspection
+                        .text
+                        .iter()
+                        .all(|(_, bounds)| bounds.y + bounds.height <= 668.0),
+                    "{} must fit above the fold in Spanish ({})",
+                    name,
+                    appearance
+                );
+                // The descriptor is data, not copy; its `or`/`and` read as
+                // English.
+                inspection.text.retain(|(value, _)| value != DESCRIPTOR);
+                inspection.assert_spanish(&format!("Settings › Backup › Advanced › {}", name));
+                if let Some((_, copy)) = expect.iter().find(|(n, _)| *n == name) {
+                    assert!(inspection.contains(copy), "{}: missing {:?}", name, copy);
+                }
             }
         }
     }
@@ -1058,8 +1018,7 @@ mod tests {
                 // are not, so no pick looks like the right one.
                 let expected = match name {
                     "warning" | "pin" | "pin-wrong" | "descriptor-saving" => None, // disabled
-                    "passkey" | "check-1" | "check-3" | "check-retry" | "check-saving"
-                    | "check-save-failed" => Some(0),
+                    "passkey" | "check-1" | "check-3" | "check-retry" => Some(0),
                     _ => Some(1),
                 };
                 if let Some(expected) = expected {
