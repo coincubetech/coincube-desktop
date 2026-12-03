@@ -4763,6 +4763,106 @@ mod node_management_chain_tests {
     }
 
     #[test]
+    fn recovery_failed_row_retry_is_the_only_action_and_disables_while_checking() {
+        use crate::installer::message::RecoveryKitRestoreMsg;
+        use crate::installer::step::recovery_kit_restore::KitStatusProbe;
+
+        let mut candidate = restore_candidate();
+        candidate.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        for key in [keyboard::key::Named::Enter, keyboard::key::Named::Space] {
+            let messages = activate_node_action(
+                restore_cube_choice(42, RestoreScope::Full, &candidate, &None),
+                "tenshu.installer.restore.42.cube.7.retry",
+                keyboard::Key::Named(key),
+                true,
+            );
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::RecoveryKitRestore(
+                    RecoveryKitRestoreMsg::RetryCubeStatus(7)
+                )]
+            ));
+        }
+        // A stale selection on the failed row does not make it pressable.
+        let messages = activate_node_action(
+            restore_cube_choice(42, RestoreScope::Full, &candidate, &Some(7)),
+            "tenshu.installer.restore.42.cube.7",
+            keyboard::Key::Named(keyboard::key::Named::Enter),
+            false,
+        );
+        assert!(messages.is_empty());
+
+        candidate.status = KitStatusProbe::Retrying {
+            last_error: "HTTP 503".into(),
+        };
+        let messages = activate_node_action(
+            restore_cube_choice(42, RestoreScope::Full, &candidate, &None),
+            "tenshu.installer.restore.42.cube.7.retry",
+            keyboard::Key::Named(keyboard::key::Named::Enter),
+            false,
+        );
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn recovery_failed_row_explains_the_error_in_both_languages() {
+        use coincube_ui::locale::{render_in, Language};
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let candidate = restore_candidate();
+        for (language, reason, detail, retry, checking) in [
+            (
+                Language::English,
+                "Couldn't check Recovery Kit",
+                "Connect replied: HTTP 503",
+                "Retry",
+                "Checking…",
+            ),
+            (
+                Language::Spanish,
+                "No se pudo comprobar el Kit de recuperación",
+                "Respuesta de Connect: HTTP 503",
+                "Reintentar",
+                "Comprobando…",
+            ),
+        ] {
+            for retrying in [false, true] {
+                render_in(language, || {
+                    let mut element = restore_cube_failed_row(42, &candidate, "HTTP 503", retrying);
+                    let mut tree = Tree::new(element.as_widget());
+                    let node = element.as_widget_mut().layout(
+                        &mut tree,
+                        &renderer,
+                        &layout::Limits::new(Size::ZERO, Size::new(600.0, 400.0)),
+                    );
+                    let mut labels = Labels::default();
+                    element.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &mut labels,
+                    );
+                    for expected in [reason, detail, if retrying { checking } else { retry }] {
+                        assert!(
+                            labels.0.iter().any(|label| label == expected),
+                            "missing {} in {:?}",
+                            expected,
+                            labels.0
+                        );
+                    }
+                    assert!(!labels.0.iter().any(|label| label == "No Recovery Kit"));
+                });
+            }
+        }
+    }
+
+    #[test]
     fn failed_recovery_row_offers_retry_and_cannot_be_selected() {
         use crate::installer::{
             message::RecoveryKitRestoreMsg,

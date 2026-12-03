@@ -267,16 +267,19 @@ pub enum RecoveryKitRestoreMsg {
                 Vec<super::step::recovery_kit_restore::RestoreCubeCandidate>,
                 String,
             ),
-            String,
+            super::step::recovery_kit_restore::CubeLoadError,
         >,
     ),
     SelectCube(u64),
     /// Re-run the status check for one failed Cube row only.
     RetryCubeStatus(u64),
-    CubeStatusRetried(
-        u64,
-        Result<crate::services::coincube::RecoveryKitStatus, String>,
-    ),
+    /// A row retry's answer. `load` is the picker list it was started
+    /// for; a reply for an older list is dropped.
+    CubeStatusRetried {
+        load: u64,
+        cube_id: u64,
+        result: Result<crate::services::coincube::RecoveryKitStatus, String>,
+    },
     ConfirmCube,
     PasswordEdited(zeroize::Zeroizing<String>),
     SubmitPassword,
@@ -320,10 +323,15 @@ impl std::fmt::Debug for RecoveryKitRestoreMsg {
             Self::CubesLoaded(Err(e)) => f.debug_tuple("CubesLoaded").field(e).finish(),
             Self::SelectCube(id) => f.debug_tuple("SelectCube").field(id).finish(),
             Self::RetryCubeStatus(id) => f.debug_tuple("RetryCubeStatus").field(id).finish(),
-            Self::CubeStatusRetried(id, r) => f
-                .debug_tuple("CubeStatusRetried")
-                .field(id)
-                .field(&r.is_ok())
+            Self::CubeStatusRetried {
+                load,
+                cube_id,
+                result,
+            } => f
+                .debug_struct("CubeStatusRetried")
+                .field("load", load)
+                .field("cube_id", cube_id)
+                .field("ok", &result.is_ok())
                 .finish(),
             Self::ConfirmCube => write!(f, "ConfirmCube"),
             Self::PasswordEdited(_) => f
