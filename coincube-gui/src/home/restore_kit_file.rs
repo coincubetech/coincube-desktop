@@ -564,7 +564,11 @@ mod tests {
         assert_eq!(home.network, ChainId::Bitcoin);
 
         // With the network listed, Switch is the step's one primary button.
+        // The switch probes the new network's directory, so this Launcher
+        // gets a real one: the fixture's is the working directory.
+        let datadir = tempfile::tempdir().unwrap();
         let mut home = new_home();
+        home.datadir_path = crate::dir::CoincubeDirectory::new(datadir.path().to_path_buf());
         home.developer_mode = true;
         home.refresh_displayed_networks();
         let mut home = at_file_step(home);
