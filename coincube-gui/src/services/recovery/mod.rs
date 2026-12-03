@@ -19,6 +19,7 @@ pub mod imported_restore_v3;
 #[allow(dead_code)]
 pub(crate) mod imported_key_v3;
 pub mod keyholder;
+pub mod kit_file;
 pub mod owner_keychain;
 pub mod password;
 pub mod plaintext;
@@ -31,6 +32,10 @@ pub use imported::{
     IMPORTED_BLOB_VERSION,
 };
 pub use keyholder::{fetch_recovery_descriptor, KeyholderRecoveryError};
+pub use kit_file::{
+    ConnectKitParts, KitCompleteness, KitCubeId, KitFileError, KitFileHeader, KitPart, PackedKit,
+    UnpackedKit, KIT_FILE_EXTENSION, KIT_FILE_VERSION, MAX_KIT_FILE_BYTES,
+};
 pub use owner_keychain::{fetch_owner_recovery_envelope, OwnerKeychainRecoveryError};
 pub use password::{score as score_password, PasswordStrength, MIN_PASSWORD_LEN};
 pub use plaintext::{

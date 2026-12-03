@@ -2476,7 +2476,7 @@ pub(super) fn layout<'a>(projection: &Projection<'_>, width: f32) -> Element<'a,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::app::view::shared::landing::capture;
     use crate::dir::CoincubeDirectory;
@@ -7355,7 +7355,7 @@ mod tests {
     /// Presses `target` in the Create journey with the keyboard, as a user
     /// does: focus, then Enter. A disabled control is not focusable, so it
     /// yields nothing.
-    fn press_in_journey(home: &Home, target: &'static str) -> Vec<ViewMessage> {
+    pub(crate) fn press_in_journey(home: &Home, target: &'static str) -> Vec<ViewMessage> {
         use iced::advanced::widget::operation::focusable;
         let target = Id::new(target);
         let mut mounted = mount_window(home.create_journey_frame(), 1440.0, 900.0);
@@ -7571,6 +7571,51 @@ mod tests {
         ));
     }
 
+    /// The recovery phrase (CDSK-5) opens signed out, from its row under
+    /// Advanced restore and from the path list, and closes at the plan limit
+    /// and on Bitcoin Blake2b, where it shows the kit file's reason.
+    #[test]
+    fn the_phrase_restore_path_opens_signed_out_and_closes_when_it_cannot_restore() {
+        let start = super::super::RESTORE_START_PHRASE_ID;
+        let nav = super::super::RESTORE_PHRASE_ID;
+        let mut home = home_with(&[("a", "Alpha"), ("b", "Beta")]);
+        assert!(!home.connect_account.is_authenticated());
+        home.server_cube_limit = Some(3);
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        // The row sits under Advanced restore, which starts folded.
+        assert!(press_in_journey(&home, start).is_empty());
+        let _ = home.update(Message::View(ViewMessage::ToggleRestoreAdvanced));
+        for target in [start, nav] {
+            let pressed = press_in_journey(&home, target);
+            assert!(
+                matches!(pressed.as_slice(), [ViewMessage::RestoreFromPhrase]),
+                "{} {:?}",
+                target,
+                pressed
+            );
+        }
+
+        // Full: nothing opens, and a stale press is refused.
+        home.server_cube_limit = Some(2);
+        assert!(project(&home).at_limit());
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(!matches!(home.state, State::RecoveryInput));
+        assert!(!home.local_restore);
+
+        // Bitcoin Blake2b: closed, with the kit file's reason.
+        home.server_cube_limit = Some(10);
+        crate::home::tests::enable_btcb2(&mut home);
+        home.network = ChainId::BitcoinBlake2b;
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+        assert_eq!(
+            home.kit_file_restore_reason(),
+            Some("Not yet on Bitcoin Blake2b in this build.")
+        );
+    }
+
     /// The design's Recovery Kit and Recover with phone paths: the Kit
     /// path opens the installer's sign-in and Cube picker; the phone path
     /// lists only Cubes a phone can recover.
@@ -7578,6 +7623,8 @@ mod tests {
     fn import_or_restore_offers_the_kit_and_phone_paths() {
         let mut home = home_with(&[("a", "Alpha")]);
         crate::home::tests::enable_btcb2(&mut home);
+        // The Overview lists Restore from Connect on Pro and Estate.
+        home.account_tier = crate::app::settings::global::AccountTier::Pro;
         home.remote_cubes = vec![
             remote("kit", "Kit only", true, true, false, false),
             remote("phone", "Phone only", false, false, true, true),
@@ -7599,18 +7646,13 @@ mod tests {
         if !feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED {
             return;
         }
-        for target in [
-            super::super::RESTORE_START_PHONE_ID,
-            super::super::RESTORE_PHONE_ID,
-        ] {
-            let pressed = press_in_journey(&home, target);
-            assert!(
-                matches!(pressed.as_slice(), [ViewMessage::ShowRestorePhone]),
-                "{} {:?}",
-                target,
-                pressed
-            );
-        }
+        // The Overview has no phone row; the path list opens the path.
+        let pressed = press_in_journey(&home, super::super::RESTORE_PHONE_ID);
+        assert!(
+            matches!(pressed.as_slice(), [ViewMessage::ShowRestorePhone]),
+            "{:?}",
+            pressed
+        );
         let _ = home.update(Message::View(ViewMessage::ShowRestorePhone));
         assert!(home.restore_hub && home.restore_phone);
         let pressed = press_in_journey(&home, "tenshu.restore:phone:phone");

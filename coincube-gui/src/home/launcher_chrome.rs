@@ -619,7 +619,7 @@ pub(super) fn dock<'a>(
     let import = dock_action(
         launcher_catalog::import_id(),
         IMPORT,
-        "Import or restore Bitcoin wallet",
+        "Import or restore",
         false,
         full.is_none().then_some(ViewMessage::ShowRestoreHub),
         quiet,
@@ -2064,7 +2064,7 @@ pub(crate) fn quiet_dock<'a, M: 'a>(chrome: &ChromeSnapshot) -> Element<'a, M> {
         .push(action(PLUS, coincube_ui::locale::copy("Create Cube")))
         .push(action(
             IMPORT,
-            coincube_ui::locale::copy("Import or restore Bitcoin wallet"),
+            coincube_ui::locale::copy("Import or restore"),
         ));
     for link in &chrome.links {
         row = row.push(
@@ -2435,7 +2435,7 @@ mod top_bar_tests {
             assert!(live
                 .text
                 .iter()
-                .any(|(value, _)| value == "Import or restore Bitcoin wallet"));
+                .any(|(value, _)| value == "Import or restore"));
             assert!(!live.text.iter().any(|(value, _)| value == "Upgrade plan"));
         }
 
@@ -2457,7 +2457,7 @@ mod top_bar_tests {
                 .find(|(text, _)| text == value)
                 .map(|(_, bounds)| *bounds)
         };
-        let import = at("Import or restore Bitcoin wallet").unwrap();
+        let import = at("Import or restore").unwrap();
         let shown = at(&caption).unwrap();
         assert!(
             shown.x > import.x + import.width,

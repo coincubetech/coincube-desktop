@@ -711,6 +711,95 @@ pub(crate) fn stage_restore(
     })
 }
 
+/// Commit a decrypted password Recovery Kit into the installer context.
+///
+/// The one seam every password-kit restore goes through, whether the kit
+/// came from Connect ([`RecoveryKitRestoreStep`]) or from a kit file
+/// (`RecoveryKitFileRestoreStep`), so staging, the commit and the Cube's
+/// identity are decided in one place. All-or-nothing: on `Err` the context
+/// is untouched and the message is the user-visible reason.
+pub(crate) fn apply_password_kit(
+    ctx: &mut Context,
+    scope: RestoreScope,
+    seed: Option<&SeedBlob>,
+    wallet: Option<&RecoveredWalletBlob>,
+) -> Result<(), String> {
+    // Stage 1+2 — parse the descriptor and derive the seed signer (Full
+    // only) into locals via the shared [`stage_restore`] seam. Any failure
+    // returns before `ctx` is touched, so a partial result never survives
+    // into a later step.
+    let (vault_blob, imported_blob) = match wallet {
+        Some(RecoveredWalletBlob::Vault(vault)) => (Some(vault), None),
+        Some(RecoveredWalletBlob::Imported(imported)) => (None, Some(imported.clone())),
+        None => (None, None),
+    };
+    if let Some(imported) = &imported_blob {
+        imported.validate(ctx.bitcoin_config.chain)?;
+        // Imported keys remain external. A descriptor-only restore must
+        // attach to the same already-open Cube named by the Kit.
+        if imported.wallet.descriptor.chain() != ctx.bitcoin_config.chain
+            || (matches!(scope, RestoreScope::DescriptorOnly)
+                && ctx.cube_id.as_deref() != Some(imported.cube.uuid.as_str()))
+        {
+            return Err(
+                "This imported wallet Recovery Kit belongs to a different Cube or chain.".into(),
+            );
+        }
+    }
+    let staged = stage_restore(ctx.bitcoin_config.network, scope, seed, vault_blob)?;
+
+    // Stage 3 — commit both results atomically. We only reach here after
+    // every fallible step above succeeded, so `ctx` transitions from
+    // "nothing applied" to "fully applied" in one go. `Arc::new` happens
+    // here rather than at staging so we don't allocate the refcounted handle
+    // for a signer that ultimately gets dropped on the error path.
+    staged.commit(ctx, RestoreSource::PasswordKit);
+    ctx.restored_imported_wallet = imported_blob;
+    if let Some(imported) = &ctx.restored_imported_wallet {
+        ctx.descriptor = None;
+        ctx.restore_source = Some(RestoreSource::PasswordKit);
+        ctx.restored_wallet_birthday = Some(imported.wallet.birthday);
+        ctx.wallet_alias = imported.wallet.name.clone();
+    }
+
+    // Carry the *original* Cube identity (UUID + name) out of the
+    // decrypted kit so the post-install `find_or_create_cube` re-mints
+    // the same Cube instead of a fresh one. Reusing the UUID makes the
+    // Connect `register_cube` call (idempotent on UUID) reactivate the
+    // deleted Cube rather than create a duplicate — without this, a
+    // Recovery-Kit restore spawned a brand-new Cube and left the
+    // original still listed as recoverable, so the flow could be
+    // repeated indefinitely.
+    //
+    // Full scope only: `DescriptorOnly` (W14/W15) restores into a Cube
+    // that already exists on disk with its own identity, so we must not
+    // overwrite `cube_id`/`cube_name` there.
+    if matches!(scope, RestoreScope::Full) {
+        if let Some(seed) = seed {
+            ctx.cube_id = Some(seed.cube.uuid.clone());
+            ctx.cube_name = Some(seed.cube.name.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Undo [`apply_password_kit`], so a user who steps back can redo the
+/// restore cleanly.
+pub(crate) fn revert_password_kit(ctx: &mut Context, scope: RestoreScope) {
+    if matches!(scope, RestoreScope::Full) {
+        ctx.recovered_signer = None;
+        // Drop the original Cube identity stamped by the apply (Full scope
+        // only, matching where it is set) so a subsequent forward pass
+        // doesn't re-mint the restored Cube from stale values.
+        ctx.cube_id = None;
+        ctx.cube_name = None;
+    }
+    // Always clear the descriptor and the rescan metadata set from it —
+    // if the user navigates back from a later step through this one,
+    // keeping either would leak into a subsequent decision.
+    StagedRestore::revert_commit(ctx);
+}
+
 /// Filter applied to the server cube list before status probing:
 /// keep cubes on the network we're installing for, and — when a
 /// specific cube was preselected from a home "Your Cubes" row — only
@@ -1016,78 +1105,11 @@ impl Step for RecoveryKitRestoreStep {
             return false;
         };
 
-        // Stage 1+2 — parse the descriptor and derive the seed signer (Full
-        // only) into locals via the shared [`stage_restore`] seam. All-or-
-        // nothing: any failure transitions to `Phase::Error` and bails without
-        // touching `ctx`, so a partial result never survives into a later step.
-        let (vault_blob, imported_blob) = match descriptor.as_ref() {
-            Some(RecoveredWalletBlob::Vault(vault)) => (Some(vault), None),
-            Some(RecoveredWalletBlob::Imported(imported)) => (None, Some(imported.clone())),
-            None => (None, None),
-        };
-        if let Some(imported) = &imported_blob {
-            if let Err(message) = imported.validate(ctx.bitcoin_config.chain) {
-                self.set_phase(Phase::Error { message });
-                return false;
-            }
-            // Imported keys remain external. A descriptor-only restore must
-            // attach to the same already-open Cube named by the Kit.
-            if imported.wallet.descriptor.chain() != ctx.bitcoin_config.chain
-                || (matches!(self.scope, RestoreScope::DescriptorOnly)
-                    && ctx.cube_id.as_deref() != Some(imported.cube.uuid.as_str()))
-            {
-                self.set_phase(Phase::Error {
-                    message:
-                        "This imported wallet Recovery Kit belongs to a different Cube or chain."
-                            .into(),
-                });
-                return false;
-            }
-        }
-        let staged = match stage_restore(
-            ctx.bitcoin_config.network,
-            self.scope,
-            seed.as_ref(),
-            vault_blob,
-        ) {
-            Ok(staged) => staged,
-            Err(message) => {
-                self.set_phase(Phase::Error { message });
-                return false;
-            }
-        };
-
-        // Stage 3 — commit both results atomically. We only reach here after
-        // every fallible step above succeeded, so `ctx` transitions from
-        // "nothing applied" to "fully applied" in one go. `Arc::new` happens
-        // here rather than at staging so we don't allocate the refcounted handle
-        // for a signer that ultimately gets dropped on the error path.
-        staged.commit(ctx, RestoreSource::PasswordKit);
-        ctx.restored_imported_wallet = imported_blob;
-        if let Some(imported) = &ctx.restored_imported_wallet {
-            ctx.descriptor = None;
-            ctx.restore_source = Some(RestoreSource::PasswordKit);
-            ctx.restored_wallet_birthday = Some(imported.wallet.birthday);
-            ctx.wallet_alias = imported.wallet.name.clone();
-        }
-
-        // Carry the *original* Cube identity (UUID + name) out of the
-        // decrypted kit so the post-install `find_or_create_cube` re-mints
-        // the same Cube instead of a fresh one. Reusing the UUID makes the
-        // Connect `register_cube` call (idempotent on UUID) reactivate the
-        // deleted Cube rather than create a duplicate — without this, a
-        // Recovery-Kit restore spawned a brand-new Cube and left the
-        // original still listed as recoverable, so the flow could be
-        // repeated indefinitely.
-        //
-        // Full scope only: `DescriptorOnly` (W14/W15) restores into a Cube
-        // that already exists on disk with its own identity, so we must not
-        // overwrite `cube_id`/`cube_name` there.
-        if matches!(self.scope, RestoreScope::Full) {
-            if let Some(seed) = seed {
-                ctx.cube_id = Some(seed.cube.uuid.clone());
-                ctx.cube_name = Some(seed.cube.name.clone());
-            }
+        if let Err(message) =
+            apply_password_kit(ctx, self.scope, seed.as_ref(), descriptor.as_ref())
+        {
+            self.set_phase(Phase::Error { message });
+            return false;
         }
 
         // Thread the JWT we captured during the OTP step into the
@@ -1115,18 +1137,7 @@ impl Step for RecoveryKitRestoreStep {
     fn revert(&self, ctx: &mut Context) {
         // Back-out: drop anything this step wrote to context so the
         // user can re-do the restore cleanly.
-        if matches!(self.scope, RestoreScope::Full) {
-            ctx.recovered_signer = None;
-            // Drop the original Cube identity we stamped in `apply` (Full
-            // scope only, matching where we set it) so a subsequent forward
-            // pass doesn't re-mint the restored Cube from stale values.
-            ctx.cube_id = None;
-            ctx.cube_name = None;
-        }
-        // Always clear the descriptor and the rescan metadata set from it —
-        // if the user navigates back from a later step through this one,
-        // keeping either would leak into a subsequent decision.
-        StagedRestore::revert_commit(ctx);
+        revert_password_kit(ctx, self.scope);
         // Also drop the Connect auth bits we pushed in `apply`.
         // `CoincubeConnectStep` skips itself when `connect_jwt` is
         // `Some`, so failing to clear here would "teleport" the user
@@ -1173,7 +1184,7 @@ pub fn classify_password(password: &str) -> PasswordStrength {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A server-side Bitcoin Blake2b Cube never passes a Bitcoin-family
@@ -1903,7 +1914,9 @@ mod tests {
         );
     }
 
-    fn imported_blob_for_restore(uuid: &str) -> crate::services::recovery::ImportedDescriptorBlob {
+    pub(crate) fn imported_blob_for_restore(
+        uuid: &str,
+    ) -> crate::services::recovery::ImportedDescriptorBlob {
         use coincube_core::{
             miniscript::bitcoin::{
                 bip32::{DerivationPath, Xpriv, Xpub},
