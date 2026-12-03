@@ -1160,6 +1160,19 @@ impl PsbtState {
         }
         self.signer_focus_return = false;
 
+        // A save answered while no picker was open may not have been read.
+        // The rows show the signers counted in the PSBT itself, so one whose
+        // signature was stored meanwhile reads Signed, and one whose save
+        // failed offers to save again; neither is offered to sign again.
+        self.read_saves_without_a_picker();
+        let signed = replay::spend_info_for_chain(
+            self.wallet.chain,
+            &self.wallet.main_descriptor,
+            &self.tx.psbt,
+        )
+        .map(|info| spend_info_signers(&info))
+        .unwrap_or_else(|_| self.tx.signers());
+
         // Build (and launch) the nested Keychain flow up front when
         // Connect is ready, so keychain rows populate with friendly
         // labels by the time the user reads the picker. When Connect
@@ -1168,7 +1181,7 @@ impl PsbtState {
         // imported wallet never has the flow: it has no Keychain key.
         let (keychain, kc_launch) = build_keychain_if_ready(cache, &self.wallet, &self.tx.psbt);
         let modal = SignModal::new(
-            self.tx.signers(),
+            signed,
             self.wallet.clone(),
             cache.datadir_path.clone(),
             cache.network,
@@ -1434,7 +1447,35 @@ impl PsbtState {
             let cmd = modal.as_mut().update(daemon.clone(), message, &mut self.tx);
             return Task::batch([cmd, self.reconcile_and_maybe_close(cache)]);
         }
+        // The reply of a save whose picker has been closed since.
+        self.read_saves_without_a_picker();
         Task::none()
+    }
+
+    /// Read the saves that finished while no signing picker was open. Once
+    /// every merged signature is stored, count them, so the page shows what
+    /// the daemon holds. While one is not, the count is left alone: the
+    /// page keeps offering Sign, which leads to the row that saves it again.
+    fn read_saves_without_a_picker(&mut self) {
+        let all_stored = {
+            let mut saves = self
+                .signature_saves
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            saves.read_outcomes();
+            saves.unsaved.is_empty()
+        };
+        if !all_stored {
+            return;
+        }
+        if let Ok(sigs) = replay::spend_info_for_chain(
+            self.wallet.chain,
+            &self.wallet.main_descriptor,
+            &self.tx.psbt,
+        ) {
+            self.tx.sigs = sigs;
+        }
+        self.refresh_replay();
     }
 
     fn update_inner(
@@ -6574,8 +6615,12 @@ mod tests {
                 for reply in drive(earlier).await {
                     let _ = state.update(daemon.clone(), &cache, reply);
                 }
-                // One save is still out; which row waits depends on which.
-                let _ = picker_row(&state, fingerprints[1]);
+                // One save is still out: the picker is open.
+                assert!(
+                    matches!(state.modal, Some(PsbtModal::Sign(_))),
+                    "{:?}",
+                    case
+                );
                 for reply in drive(later).await {
                     let _ = state.update(daemon.clone(), &cache, reply);
                 }
@@ -6640,9 +6685,60 @@ mod tests {
         }
     }
 
+    /// A save answered after the picker was closed is read when the picker
+    /// is opened again: the row reads Signed if the daemon stored the
+    /// signature and offers to save again if it did not. Neither offers to
+    /// sign, and no further message is needed.
+    #[tokio::test]
+    async fn a_save_answered_while_the_picker_is_closed_shows_on_reopening() {
+        use view::vault::psbt::SigningKeyState;
+        let f = crate::app::state::vault::test_support::unified::fixture();
+        for (chain, sign, fingerprints, first, _) in save_cases(&f) {
+            for stored in [true, false] {
+                let case = (chain, stored);
+                let (mut state, daemon) =
+                    open_picker_saving_to(&f, chain, true, vec![(save_of(&first), stored)]);
+                let cache = Cache::default();
+                let signed = Message::Signed(fingerprints[0], Ok(sign(&f.psbt, &f.signers[0])));
+                let save = state.update(daemon.clone(), &cache, signed);
+                let close = Message::View(view::Message::Spend(view::SpendTxMessage::Cancel));
+                let _ = state.update(daemon.clone(), &cache, close);
+                assert!(state.modal.is_none(), "{:?}", case);
+                // The reply finds no picker. The page counts the signature
+                // only if the daemon stored it.
+                for reply in drive(save).await {
+                    let _ = state.update(daemon.clone(), &cache, reply);
+                }
+                assert!(state.modal.is_none(), "{:?}", case);
+                let counted = usize::from(stored);
+                assert_eq!(
+                    state.tx.sigs.primary_path().sigs_count,
+                    counted,
+                    "{:?}",
+                    case
+                );
+
+                open_picker(&mut state, &daemon);
+                let row = picker_row(&state, fingerprints[0]);
+                if stored {
+                    assert!(matches!(row, SigningKeyState::Signed), "{:?}", case);
+                } else {
+                    assert!(matches!(row, SigningKeyState::NotSaved), "{:?}", case);
+                }
+                assert_eq!(
+                    state.tx.sigs.primary_path().sigs_count,
+                    counted,
+                    "{:?}",
+                    case
+                );
+            }
+        }
+    }
+
     /// A signer that signed only some inputs and whose save failed: saving
     /// again brings back the notice that says its signature does not count
-    /// yet, which the failure had replaced, and the row offers it to sign.
+    /// yet, which the failure had replaced. Once stored, its row neither
+    /// reads Signed nor offers to save again.
     #[tokio::test]
     async fn saving_a_sparse_signature_again_restores_its_notice() {
         use crate::app::state::vault::test_support::unified::two_input_fixture;
