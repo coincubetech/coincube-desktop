@@ -1484,6 +1484,8 @@ impl PsbtState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             saves.read_outcomes();
+            // No picker will take these saves' replies.
+            saves.failures_unreported = 0;
             saves.unsaved.is_empty()
         };
         if !all_stored {
@@ -2302,8 +2304,8 @@ impl Drop for BorderWalletReconstructionState {
 
 /// Why a spend whose signatures are complete in this window cannot be
 /// broadcast while one of them is not stored.
-pub const UNSAVED_SIGNATURE_COPY: &str = "A signature on this transaction isn't saved yet. \
-     Choose Sign to save it before broadcasting.";
+pub const UNSAVED_SIGNATURE_COPY: &str = "A signature's save hasn't finished. Choose Sign to \
+     check it or save again before broadcasting.";
 
 /// Shown in the picker when a signer's result carries signatures for some of
 /// the transaction's inputs only.
@@ -2339,6 +2341,9 @@ pub struct SignatureSaves {
     unsaved: HashMap<Fingerprint, u64>,
     /// Saves whose outcome has not been read yet ([`Self::read_outcomes`]).
     out: Vec<LocalSave>,
+    /// Saves read as failed whose `Updated(Err)` has not arrived yet. It
+    /// tells a failed local save's reply from any other `Updated(Err)`.
+    failures_unreported: usize,
 }
 
 impl SignatureSaves {
@@ -2356,11 +2361,14 @@ impl SignatureSaves {
     /// rows offer to save again.
     fn read_outcomes(&mut self) {
         let unsaved = &mut self.unsaved;
+        let failures = &mut self.failures_unreported;
         self.out.retain(|save| match save.stored.get() {
             None => true,
             Some(stored) => {
                 if *stored {
                     unsaved.retain(|_, merge| *merge > save.through);
+                } else {
+                    *failures += 1;
                 }
                 false
             }
@@ -2644,6 +2652,7 @@ impl SignModal {
                 let e = Error::Unexpected(refused.to_string());
                 let err_msg = crate::user_error::report(&e);
                 self.error = Some(e);
+                self.save_failed = false;
                 Some(Task::done(Message::View(view::Message::ShowError(err_msg))))
             }
         }
@@ -3582,10 +3591,12 @@ impl SignModal {
                     .is_some_and(|(_, status)| status.is_idle());
                 let err_msg = crate::user_error::report_lan_keychain(&e, connect_available);
                 self.error = Some(e);
+                self.save_failed = false;
                 return Task::done(Message::View(view::Message::ShowError(err_msg)));
             }
             let err_msg = crate::user_error::report(&e);
             self.error = Some(e);
+            self.save_failed = false;
             return Task::done(Message::View(view::Message::ShowError(err_msg)));
         }
         Task::none()
@@ -3626,6 +3637,7 @@ impl SignModal {
                 "Couldn't merge the signature from {fingerprint}: {e}"
             ));
             self.error = Some(e);
+            self.save_failed = false;
             return Task::done(Message::View(view::Message::ShowError(err_msg)));
         }
         // A signer may sign only the inputs it knows, which the daemon
@@ -3780,6 +3792,19 @@ impl SignModal {
                 Task::none()
             }
             Err(e) => {
+                // A local save failed after another had already stored
+                // every signature it carried: nothing is unsaved, so there
+                // is nothing to report or to save again.
+                let superseded = {
+                    let mut saves = self.saves();
+                    let own = saves.failures_unreported > 0;
+                    saves.failures_unreported = saves.failures_unreported.saturating_sub(1);
+                    own && saves.unsaved.is_empty()
+                };
+                if superseded {
+                    log::info!("A save that a later save made good failed: {e}");
+                    return Task::none();
+                }
                 // The picker shows a notice before an error: a notice from
                 // the signature this save carried must not hide its failure.
                 self.signer_notice = None;
@@ -3886,6 +3911,7 @@ impl Modal for SignModal {
                     let e: Error = e.into();
                     let err_msg = crate::user_error::report(&e);
                     self.error = Some(e);
+                    self.save_failed = false;
                     return Task::done(Message::View(view::Message::ShowError(err_msg)));
                 }
             },
@@ -7186,6 +7212,118 @@ mod tests {
                 chain
             );
             assert_eq!(notice(&state), None, "{:?}: the stale error is gone", chain);
+        }
+    }
+
+    /// The other order: the retry stores every signature first, and the
+    /// older save fails afterwards. Nothing is unsaved by then, so its
+    /// failure is not reported and the picker keeps what it was showing.
+    #[tokio::test]
+    async fn a_save_that_fails_after_a_later_one_stored_everything_reports_nothing() {
+        use crate::app::state::vault::test_support::unified::two_input_fixture;
+        use view::vault::psbt::SigningKeyState;
+        let f = two_input_fixture();
+        for (chain, sign, fingerprints, first, _) in save_cases(&f) {
+            let mut sparse = f.psbt.clone();
+            sparse.inputs[0] = sign(&f.psbt, &f.signers[1]).inputs[0].clone();
+            let mut both = first.clone();
+            merge_signatures_for_chain(chain.is_blake2b(), &mut both, &sparse).unwrap();
+            // In the order the daemon answers them.
+            let (mut state, daemon) = open_picker_saving_to(
+                &f,
+                chain,
+                true,
+                vec![
+                    (save_of(&both), false),
+                    (save_of(&both), true),
+                    (save_of(&first), false),
+                ],
+            );
+            let cache = Cache::default();
+            let notice = |state: &PsbtState| match &state.modal {
+                Some(PsbtModal::Sign(sign)) => sign.picker_notice(),
+                _ => panic!("{:?}: the picker closed", chain),
+            };
+            let older = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprints[0], Ok(sign(&f.psbt, &f.signers[0]))),
+            );
+            settle(
+                &mut state,
+                &daemon,
+                Message::Signed(fingerprints[1], Ok(sparse)),
+            )
+            .await;
+            settle(&mut state, &daemon, save_again()).await;
+            assert!(
+                matches!(picker_row(&state, fingerprints[0]), SigningKeyState::Signed),
+                "{:?}",
+                chain
+            );
+            let shown = notice(&state);
+            assert_eq!(
+                shown.as_deref(),
+                Some(SIGNED_ONLY_SOME_INPUTS),
+                "{:?}",
+                chain
+            );
+
+            let replies = drive(older).await;
+            assert!(
+                matches!(replies.as_slice(), [Message::Updated(Err(_))]),
+                "{:?}: {:?}",
+                chain,
+                replies
+            );
+            for reply in replies {
+                let task = state.update(daemon.clone(), &cache, reply);
+                assert!(drive(task).await.is_empty(), "{:?}: no toast", chain);
+            }
+            assert_eq!(notice(&state), shown, "{:?}", chain);
+        }
+    }
+
+    /// A signer's failure reported while Save again is out is not a save's
+    /// report: the retry's success leaves it showing.
+    #[tokio::test]
+    async fn a_successful_retry_keeps_a_signing_failure_showing() {
+        let f = crate::app::state::vault::test_support::unified::fixture();
+        for (chain, sign, fingerprints, first, _) in save_cases(&f) {
+            let (mut state, daemon) = open_picker_saving_to(
+                &f,
+                chain,
+                true,
+                vec![(save_of(&first), false), (save_of(&first), true)],
+            );
+            let cache = Cache::default();
+            let notice = |state: &PsbtState| match &state.modal {
+                Some(PsbtModal::Sign(sign)) => sign.picker_notice(),
+                _ => panic!("{:?}: the picker closed", chain),
+            };
+            settle(
+                &mut state,
+                &daemon,
+                Message::Signed(fingerprints[0], Ok(sign(&f.psbt, &f.signers[0]))),
+            )
+            .await;
+            let retry = state.update(daemon.clone(), &cache, save_again());
+            assert_eq!(notice(&state), None, "{:?}", chain);
+
+            // Another signer's device fails while the retry is out.
+            let failure = Error::Unexpected("the device went away".into());
+            let expected = crate::user_error::report(&failure);
+            let _ = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprints[1], Err(failure)),
+            );
+            assert_eq!(notice(&state), Some(expected.clone()), "{:?}", chain);
+
+            for reply in drive(retry).await {
+                let _ = state.update(daemon.clone(), &cache, reply);
+            }
+            assert_eq!(notice(&state), Some(expected), "{:?}", chain);
         }
     }
 
