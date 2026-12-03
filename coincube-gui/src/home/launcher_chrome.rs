@@ -2492,6 +2492,7 @@ mod top_bar_tests {
                 network: crate::app::settings::network_to_api_string(ChainId::Bitcoin),
                 has_recovery_kit: true,
                 has_encrypted_seed: true,
+                status_probe_failed: false,
                 phone_recoverable: false,
                 phone_full_cube: false,
                 encryption_pubkey: None,

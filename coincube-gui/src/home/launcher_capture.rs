@@ -330,6 +330,7 @@ fn ghost(uuid: &str, name: &str, kit: bool) -> super::RemoteCube {
         network: crate::app::settings::network_to_api_string(ChainId::Bitcoin),
         has_recovery_kit: kit,
         has_encrypted_seed: kit,
+        status_probe_failed: false,
         phone_recoverable: false,
         phone_full_cube: false,
         encryption_pubkey: None,

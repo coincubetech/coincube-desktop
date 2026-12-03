@@ -342,6 +342,11 @@ pub struct RemoteCube {
     /// full restore needs. Password recovery is offered only when this is
     /// `true` (kit present *and* the seed inside it).
     pub has_encrypted_seed: bool,
+    /// The Recovery Kit status probe for this Cube failed with a transport
+    /// or server error, so `has_encrypted_seed` and the phone fields are not
+    /// known (they read `false`). A NotFound is an answer, "no kit", and
+    /// leaves this `false`.
+    pub status_probe_failed: bool,
     /// Whether an owner-keychain ("phone") envelope set has been sealed and
     /// uploaded for this cube — the signal that passwordless phone recovery
     /// is available. Derived from `/recovery-kit/status`'s `ownerSelf` block.
@@ -6672,6 +6677,16 @@ impl Home {
             .count()
     }
 
+    /// Whether a Recovery Kit status probe failed for a Connect Cube on the
+    /// current network, so [`Self::kit_restorable_here`] may undercount: a
+    /// failed probe reads as "no kit" there.
+    fn kit_count_unknown_here(&self) -> bool {
+        let network = settings::network_to_api_string(self.network);
+        self.remote_cubes
+            .iter()
+            .any(|cube| cube.network == network && cube.status_probe_failed)
+    }
+
     /// Import or restore's path list (P-Restore's `nav`). A Cube being
     /// created or backed up keeps the user on its path. A path closed on
     /// this network or without Connect says why under its name.
@@ -6794,7 +6809,9 @@ impl Home {
         let layout = restore_hub::layout(
             self.connect_account.is_authenticated(),
             self.account_tier,
-            self.kit_restorable_here() > 0,
+            // A failed probe may hide a kit: offer Connect rather than
+            // drop it on a count that may be wrong.
+            self.kit_restorable_here() > 0 || self.kit_count_unknown_here(),
             self.recover_vault_offered(),
         );
         let projection = launcher_catalog::project(self);
@@ -6905,25 +6922,28 @@ impl Home {
             HubOption::Connect => {
                 let (state, press) = if self.connect_account.is_authenticated() {
                     // Counts the Connect Cubes missing from this device
-                    // that a kit on Connect can restore.
+                    // that a kit on Connect can restore. When a probe
+                    // failed the count is not known: no count is shown.
                     let count = self.kit_restorable_here();
                     (
-                        if count == 1 {
-                            localized_format!(
+                        if self.kit_count_unknown_here() {
+                            None
+                        } else if count == 1 {
+                            Some(localized_format!(
                                 "{count} Cube to restore",
                                 "{count} Cube para restaurar"
-                            )
+                            ))
                         } else {
-                            localized_format!(
+                            Some(localized_format!(
                                 "{count} Cubes to restore",
                                 "{count} Cubes para restaurar"
-                            )
+                            ))
                         },
                         Some(ViewMessage::RestoreFromAnyRecoveryKit),
                     )
                 } else {
                     (
-                        localized_copy("Sign in").to_string(),
+                        Some(localized_copy("Sign in").to_string()),
                         (!self.connect_account.is_checking_session()).then_some(
                             ViewMessage::GoToSection(HomeSection::Connect(
                                 app::menu::ConnectSubMenu::Overview,
@@ -6935,7 +6955,7 @@ impl Home {
                     RESTORE_START_KIT_ID,
                     localized_copy("Restore from Connect"),
                     localized_copy("A Recovery Kit saved to Connect."),
-                    Some(state),
+                    state,
                     None,
                     press,
                 )
@@ -11993,10 +12013,85 @@ mod tests {
             network: settings::network_to_api_string(chain),
             has_recovery_kit: kit,
             has_encrypted_seed: kit,
+            status_probe_failed: false,
             phone_recoverable: false,
             phone_full_cube: false,
             encryption_pubkey: None,
             has_vault: None,
+        }
+    }
+
+    /// A failed Recovery Kit status probe is not "no kit": Free still sees
+    /// Restore from Connect, and no plan prints a count that claims zero. A
+    /// NotFound (no kit, `status_probe_failed` false) still hides the row
+    /// for Free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_kit_probe_keeps_restore_from_connect_without_a_count() {
+        // As the probe leaves a kit-backed Cube whose status call failed.
+        let mut failed = connect_cube(1, ChainId::Bitcoin, false);
+        failed.has_recovery_kit = true;
+        failed.status_probe_failed = true;
+        // As it leaves one whose status call said NotFound.
+        let not_found = connect_cube(2, ChainId::Bitcoin, false);
+        let at = |tier: AccountTier, cube: &RemoteCube| {
+            let mut home = signed_in_home();
+            home.account_tier = tier;
+            home.network = ChainId::Bitcoin;
+            home.state = State::NoCube { create_cube: false };
+            home.remote_cubes = vec![cube.clone()];
+            let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+            home
+        };
+
+        let home = at(AccountTier::Free, &failed);
+        assert_eq!(home.kit_restorable_here(), 0);
+        assert!(home.kit_count_unknown_here());
+        let shown = restore_frame::rendered_labels(home.restore_hub_view()).await;
+        assert!(
+            shown.iter().any(|l| l == "Restore from Connect"),
+            "{:?}",
+            shown
+        );
+        assert!(
+            !shown.iter().any(|l| l.ends_with("to restore")),
+            "{:?}",
+            shown
+        );
+        assert!(matches!(
+            launcher_catalog::tests::press_in_journey(&home, RESTORE_START_KIT_ID).as_slice(),
+            [ViewMessage::RestoreFromAnyRecoveryKit]
+        ));
+
+        let home = at(AccountTier::Free, &not_found);
+        assert!(!home.kit_count_unknown_here());
+        let shown = restore_frame::rendered_labels(home.restore_hub_view()).await;
+        assert!(
+            !shown.iter().any(|l| l == "Restore from Connect"),
+            "{:?}",
+            shown
+        );
+
+        for tier in [AccountTier::Pro, AccountTier::Estate] {
+            let home = at(tier, &failed);
+            let shown = restore_frame::rendered_labels(home.restore_hub_view()).await;
+            assert!(
+                shown.iter().any(|l| l == "Restore from Connect"),
+                "{:?}",
+                shown
+            );
+            assert!(
+                !shown.iter().any(|l| l == "0 Cubes to restore"),
+                "{:?}: {:?}",
+                tier,
+                shown
+            );
+            let home = at(tier, &not_found);
+            let shown = restore_frame::rendered_labels(home.restore_hub_view()).await;
+            assert!(
+                shown.iter().any(|l| l == "0 Cubes to restore"),
+                "{:?}",
+                shown
+            );
         }
     }
 
@@ -12233,6 +12328,7 @@ mod tests {
             network: settings::network_to_api_string(chain),
             has_recovery_kit: true,
             has_encrypted_seed: true,
+            status_probe_failed: false,
             phone_recoverable: true,
             phone_full_cube: true,
             encryption_pubkey: None,
@@ -12744,6 +12840,7 @@ mod tests {
             network: settings::network_to_api_string(network),
             has_recovery_kit: true,
             has_encrypted_seed: true,
+            status_probe_failed: false,
             phone_recoverable: false,
             phone_full_cube: false,
             encryption_pubkey: None,

@@ -2770,6 +2770,7 @@ pub(crate) mod tests {
             network: settings::network_to_api_string(ChainId::Bitcoin),
             has_recovery_kit: kit,
             has_encrypted_seed: seed,
+            status_probe_failed: false,
             phone_recoverable: phone,
             phone_full_cube: full,
             encryption_pubkey: None,
