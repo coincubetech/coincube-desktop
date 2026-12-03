@@ -1110,7 +1110,11 @@ pub enum RecoveryKitMessage {
     LoadStatus,
     /// Async result of `LoadStatus`. `Ok(None)` means the backend
     /// returned 404 (no kit on this cube yet).
-    StatusLoaded(Result<Option<crate::services::coincube::RecoveryKitStatus>, String>),
+    /// The generation identifies requests started before a successful phone seal.
+    StatusLoaded(
+        Result<Option<crate::services::coincube::RecoveryKitStatus>, String>,
+        u64,
+    ),
     /// User clicked the card CTA — enter the wizard in the given
     /// mode. Kicks off PIN entry for mnemonic cubes or jumps
     /// straight to password entry for passkey cubes.
@@ -1289,7 +1293,11 @@ impl std::fmt::Debug for RecoveryKitMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LoadStatus => write!(f, "LoadStatus"),
-            Self::StatusLoaded(r) => f.debug_tuple("StatusLoaded").field(r).finish(),
+            Self::StatusLoaded(r, generation) => f
+                .debug_tuple("StatusLoaded")
+                .field(r)
+                .field(generation)
+                .finish(),
             Self::Start(m) => f.debug_tuple("Start").field(m).finish(),
             Self::Cancel => write!(f, "Cancel"),
             Self::PinInput(_) => f.debug_tuple("PinInput").field(&"<redacted>").finish(),

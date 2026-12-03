@@ -453,6 +453,8 @@ pub struct RecoveryKit {
     /// True while a `LoadStatus` round-trip is in flight. Card can
     /// show a skeleton while this is set.
     pub status_loading: bool,
+    /// Incremented when a seal invalidates answers from earlier requests.
+    status_generation: u64,
     /// A failed refresh leaves the last response visible for context, but it
     /// must not be presented as current or used to start a mutation.
     pub status_stale: bool,
@@ -484,6 +486,7 @@ impl RecoveryKit {
         Self {
             status: None,
             status_loading: false,
+            status_generation: 0,
             status_stale: false,
             flow: RecoveryKitState::None,
             pin: PinInput::new(),
@@ -558,7 +561,12 @@ pub fn update_with_imported(
     match msg {
         RecoveryKitMessage::LoadStatus => load_status(rk, client, server_cube_id),
 
-        RecoveryKitMessage::StatusLoaded(res) => apply_kit_status(rk, res, cache, local_cube_id),
+        RecoveryKitMessage::StatusLoaded(res, generation) => {
+            if generation != rk.status_generation {
+                return Task::none();
+            }
+            apply_kit_status(rk, res, cache, local_cube_id)
+        }
 
         RecoveryKitMessage::Start(mode) => start_recovery_kit(
             rk,
@@ -1090,6 +1098,8 @@ fn apply_phone_seal_result(
             // The cached answer predates the seal. Until Connect answers again,
             // Settings and the Launcher both use the newly persisted record.
             rk.status = None;
+            rk.status_generation = rk.status_generation.wrapping_add(1);
+            rk.status_loading = false;
             // Persist the keychain drift slot from the descriptor that was
             // actually sealed (per-method drift, PR 3). Mirror
             // `next_fingerprint_to_persist`'s rule: only a seal that
@@ -1348,6 +1358,7 @@ fn load_status(
         return Task::none();
     }
     rk.status_loading = true;
+    let generation = rk.status_generation;
     Task::perform(
         async move {
             match client.get_recovery_kit_status(cube_id).await {
@@ -1358,9 +1369,9 @@ fn load_status(
                 Err(e) => Err(e.to_string()),
             }
         },
-        |res| {
+        move |res| {
             Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
-                RecoveryKitMessage::StatusLoaded(res),
+                RecoveryKitMessage::StatusLoaded(res, generation),
             )))
         },
     )
@@ -1501,9 +1512,8 @@ fn submit_password(
     // `cache.cube_id`. Both come from `self.cube_settings.id` today,
     // but they refresh on different cadences — routing everything in
     // this module through the same `local_cube_id` parameter keeps
-    // `verify_pin`, `submit_password`, and the upload settings write all pointing at the same
-    // cube even if a mid-session settings reload ever desynchronizes
-    // the two sources.
+    // PIN verification, password submission, and the upload settings write
+    // pointed at the same Cube across a mid-session settings reload.
     local_cube_id: &str,
     client: Option<CoincubeClient>,
     server_cube_id: Option<u64>,
@@ -2132,8 +2142,8 @@ fn start_guard(client: Option<&CoincubeClient>, server_cube_id: Option<u64>) -> 
 /// After a successful upload, what fingerprint (if any) should be
 /// written to the local drift cache? `None` means "leave the existing
 /// cache untouched" — the key distinction from "clear it", which the
-/// Remove path handles explicitly when clearing the removed method’s slot. Seed-only uploads don't compute a descriptor
-/// fingerprint, so they must not overwrite the previously-stored one
+/// Remove path handles when clearing the removed method’s slot. Seed-only
+/// uploads compute no descriptor fingerprint, so they must keep the old one
 /// — otherwise the still-on-server descriptor would become invisible
 /// to drift detection.
 fn next_fingerprint_to_persist(outcome: &RecoveryKitUploadOutcome) -> Option<String> {
@@ -2279,9 +2289,8 @@ fn include_halves(
 /// Treat a `CoincubeError::NotFound` from `delete_recovery_kit` as
 /// success — the server state we wanted (no kit) is already what the
 /// server reports, so DELETE is idempotent from the caller's
-/// perspective. This lets the `RemoveResult(Ok)` branch run
-/// the same local cleanup and status reload just
-/// as it would on a first-time-successful delete, instead of hitting
+/// perspective. The `RemoveResult(Ok)` branch runs the same local cleanup
+/// and status reload as on a first-time-successful delete, instead of hitting
 /// the Error screen and leaving a stale local fingerprint cache
 /// behind. Other errors (auth, 429, 5xx) propagate as `Err(String)`
 /// so the user can retry.
@@ -2895,7 +2904,7 @@ mod tests {
         kit.status_loading = true;
         let _ = update(
             &mut kit,
-            RecoveryKitMessage::StatusLoaded(Err("offline".into())),
+            RecoveryKitMessage::StatusLoaded(Err("offline".into()), 0),
             &Cache::default(),
             "fixture-cube",
             SeedSource::Mnemonic,
@@ -2917,7 +2926,7 @@ mod tests {
         let cache = Cache::default();
         let _ = update(
             &mut kit,
-            RecoveryKitMessage::StatusLoaded(Err("offline".into())),
+            RecoveryKitMessage::StatusLoaded(Err("offline".into()), 0),
             &cache,
             "fixture-cube",
             SeedSource::Mnemonic,
@@ -4121,7 +4130,7 @@ mod tests {
         let mut rk = RecoveryKit::new();
         saved.send(
             &mut rk,
-            RecoveryKitMessage::StatusLoaded(Ok(Some(status_complete()))),
+            RecoveryKitMessage::StatusLoaded(Ok(Some(status_complete())), 0),
         );
         let after = saved.saved();
         assert_eq!(
@@ -4141,7 +4150,7 @@ mod tests {
         let saved = SavedCube::new(cube);
         assert!(saved.saved().has_any_recovery_kit());
         let mut rk = RecoveryKit::new();
-        saved.send(&mut rk, RecoveryKitMessage::StatusLoaded(Ok(None)));
+        saved.send(&mut rk, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
         let after = saved.saved();
         assert!(!after.recovery_kit_password_backed_up);
         assert_eq!(after.recovery_kit_connect_holds, Some(Holds::Nothing));
@@ -4256,6 +4265,8 @@ mod tests {
                 mode: RecoveryKitMode::Create,
             };
             rk.status = Some(status_both_modes());
+            rk.status_loading = true;
+            let before_seal = rk.status_generation;
             saved.send(
                 &mut rk,
                 RecoveryKitMessage::PhoneSealResult(Ok(PhoneSealOutcome {
@@ -4267,7 +4278,13 @@ mod tests {
             assert!(!rk.status_loading, "no reload went out");
             saved.send(
                 &mut rk,
-                RecoveryKitMessage::StatusLoaded(Err("offline".into())),
+                RecoveryKitMessage::StatusLoaded(Ok(None), before_seal),
+            );
+            assert!(rk.status.is_none(), "a late pre-seal 404 is obsolete");
+            let after_seal = rk.status_generation;
+            saved.send(
+                &mut rk,
+                RecoveryKitMessage::StatusLoaded(Err("offline".into()), after_seal),
             );
             assert!(
                 rk.status.is_none(),

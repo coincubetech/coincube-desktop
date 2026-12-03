@@ -22575,9 +22575,10 @@ mod recovery_settings_routing_tests {
             app.panels.global_settings.recovery_kit.status_loading = true;
             app.panels.global_settings.recovery_kit.status_stale = true;
             drop(app.update(Message::View(view::Message::Settings(
-                view::SettingsMessage::RecoveryKit(view::RecoveryKitMessage::StatusLoaded(Ok(
-                    None,
-                ))),
+                view::SettingsMessage::RecoveryKit(view::RecoveryKitMessage::StatusLoaded(
+                    Ok(None),
+                    0,
+                )),
             ))));
             let card = &app.panels.global_settings.recovery_kit;
             assert!(!card.status_loading);
