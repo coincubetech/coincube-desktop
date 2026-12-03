@@ -524,6 +524,30 @@ impl RecoveryKitRestoreStep {
         )
     }
 
+    /// Called whenever the installer makes this step current again. A row
+    /// retry started before the user left the step had its reply routed
+    /// to another step and dropped, so the row would sit on "Checking…"
+    /// with Retry disabled. Put such rows back to `Failed` with their last
+    /// error, and bump `picker_load` so a reply for the abandoned retry
+    /// that still arrives later cannot land on a newer retry of the row.
+    fn abandon_row_retries(&mut self) {
+        let Phase::CubePicker { cubes, .. } = &mut self.phase else {
+            return;
+        };
+        let mut abandoned = false;
+        for c in cubes.iter_mut() {
+            if let KitStatusProbe::Retrying { last_error } = &mut c.status {
+                c.status = KitStatusProbe::Failed {
+                    error: std::mem::take(last_error),
+                };
+                abandoned = true;
+            }
+        }
+        if abandoned {
+            self.picker_load += 1;
+        }
+    }
+
     fn cube_status_retried(&mut self, load: u64, id: u64, res: Result<RecoveryKitStatus, String>) {
         // A reply for an earlier list (reloaded, or the user left the
         // picker and came back) is stale even if the same Cube is
@@ -1050,6 +1074,7 @@ impl Step for RecoveryKitRestoreStep {
     ///     unauthenticated `CoincubeClient` is useless for
     ///     `list_cubes` and would just surface as a 401 further down.
     fn load_context(&mut self, ctx: &Context) {
+        self.abandon_row_retries();
         if !matches!(self.phase, Phase::Email) || self.jwt.is_some() {
             return;
         }
@@ -1814,6 +1839,117 @@ mod tests {
         assert!(matches!(
             &picker_cubes(&step)[1].status,
             KitStatusProbe::Failed { error } if error == "HTTP 500"
+        ));
+    }
+
+    /// Add-wallet flow: a row fails, the user presses Retry, then
+    /// Previous before the reply arrives (the reply goes to the other
+    /// step and is dropped), then Next. The installer calls
+    /// `load_context` and `load` on re-entry; the row must be retryable
+    /// again, the abandoned retry's late reply must be dropped, and the
+    /// new retry's reply must land.
+    #[test]
+    fn retry_abandoned_by_leaving_the_step_is_retryable_on_return() {
+        let mut hws = HardwareWallets::new(
+            crate::dir::CoincubeDirectory::new("/synthetic/recovery-leave".into()),
+            Network::Bitcoin,
+        );
+        let mut failed = candidate("Family", true);
+        failed.id = 2;
+        failed.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        let mut step =
+            RecoveryKitRestoreStep::new(RestoreScope::DescriptorOnly, "mainnet".into(), None);
+        step.phase = Phase::CubePicker {
+            cubes: vec![candidate("Daily", true), failed],
+            selected: Some(1),
+        };
+        let abandoned_load = step.picker_load;
+        assert!(iced_runtime::task::into_stream(step.retry_cube_status(2)).is_some());
+        assert!(matches!(
+            picker_cubes(&step)[1].status,
+            KitStatusProbe::Retrying { .. }
+        ));
+
+        // Previous, then Next: the installer re-enters the step.
+        let ctx = Context::new(
+            Network::Bitcoin,
+            crate::dir::CoincubeDirectory::new("/synthetic/recovery-leave".into()),
+            None,
+            None,
+        );
+        step.load_context(&ctx);
+        assert!(iced_runtime::task::into_stream(step.load()).is_none());
+        assert!(matches!(
+            &picker_cubes(&step)[1].status,
+            KitStatusProbe::Failed { error } if error == "HTTP 503"
+        ));
+        assert!(matches!(
+            step.phase,
+            Phase::CubePicker {
+                selected: Some(1),
+                ..
+            }
+        ));
+
+        // Retry is live again.
+        assert!(iced_runtime::task::into_stream(step.retry_cube_status(2)).is_some());
+
+        // The abandoned retry's reply turns up late: dropped.
+        let _ = step.update(
+            &mut hws,
+            Message::RecoveryKitRestore(RecoveryKitRestoreMsg::CubeStatusRetried {
+                load: abandoned_load,
+                cube_id: 2,
+                result: Ok(kit_ok()),
+            }),
+        );
+        assert!(matches!(
+            picker_cubes(&step)[1].status,
+            KitStatusProbe::Retrying { .. }
+        ));
+
+        // The new retry's reply lands.
+        let _ = step.update(
+            &mut hws,
+            Message::RecoveryKitRestore(RecoveryKitRestoreMsg::CubeStatusRetried {
+                load: step.picker_load,
+                cube_id: 2,
+                result: Err("HTTP 500".into()),
+            }),
+        );
+        assert!(matches!(
+            &picker_cubes(&step)[1].status,
+            KitStatusProbe::Failed { error } if error == "HTTP 500"
+        ));
+    }
+
+    /// Re-entering the step without a retry in flight changes nothing.
+    #[test]
+    fn reentering_the_step_leaves_settled_rows_and_load_alone() {
+        let mut failed = candidate("Family", true);
+        failed.id = 2;
+        failed.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        let mut step = picker_step(vec![candidate("Daily", true), failed], Some(1));
+        let load = step.picker_load;
+        let ctx = Context::new(
+            Network::Bitcoin,
+            crate::dir::CoincubeDirectory::new("/synthetic/recovery-reenter".into()),
+            None,
+            None,
+        );
+        step.load_context(&ctx);
+        assert_eq!(step.picker_load, load);
+        assert!(matches!(
+            &picker_cubes(&step)[1].status,
+            KitStatusProbe::Failed { error } if error == "HTTP 503"
+        ));
+        assert!(matches!(
+            picker_cubes(&step)[0].status,
+            KitStatusProbe::Loaded(_)
         ));
     }
 
