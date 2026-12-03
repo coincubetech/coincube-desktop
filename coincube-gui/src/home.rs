@@ -539,7 +539,7 @@ pub struct Home {
     /// A ghost import's write in flight: the reclaimed ID and the account
     /// it was listed under.
     ghost_claim: Option<(String, Option<u32>)>,
-    recovery_words: [zeroize::Zeroizing<String>; 12],
+    recovery_words: Box<[zeroize::Zeroizing<String>; 12]>,
     recovery_active_index: Option<usize>,
     /// The recovery form was opened by Import or restore's "Restore from
     /// recovery phrase" path (CDSK-5): a new local seed Cube, with no ghost
@@ -3179,7 +3179,7 @@ impl Home {
     /// Zeroes the recovery form's words. Each word's buffer is scrubbed as
     /// it is dropped, not merely emptied.
     fn clear_recovery_words(&mut self) {
-        for word in &mut self.recovery_words {
+        for word in self.recovery_words.iter_mut() {
             *word = zeroize::Zeroizing::default();
         }
     }
