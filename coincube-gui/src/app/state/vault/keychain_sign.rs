@@ -161,6 +161,19 @@ impl PendingSession {
     fn signature_captured(&self) -> bool {
         self.signed_psbt_merged || self.signed_psbt_persisted
     }
+
+    /// True while this row is failed because the signature its session
+    /// returned was refused when it was merged. The picker explains the
+    /// refusal and offers Retry, and the row stays that way until the user
+    /// retries, which opens a new session: nothing the old session reports
+    /// afterwards changes what it returned.
+    pub(super) fn signature_refused(&self) -> bool {
+        matches!(self.status, PendingSessionStatus::Failed)
+            && self
+                .error
+                .as_deref()
+                .is_some_and(super::replay::is_signer_merge_refusal_copy)
+    }
 }
 
 /// View-friendly mirror of the gRPC `SessionStatus` enum, plus a
@@ -1508,6 +1521,13 @@ impl KeychainSignModal {
             event_type = event.event_type,
             "SessionEvent received"
         );
+        // A status that arrives after the refusal (the session's own
+        // `SessionCompleted`, say) would take the row out of Failed and
+        // fetch the same signature again, hiding the explanation and the
+        // Retry button while it does.
+        if entry.signature_refused() {
+            return Task::none();
+        }
         use crate::services::connect::grpc::connect_v1::EventType;
         let event_type = event_type_from_i32(event.event_type);
         let mut fetch_session_id = None;
@@ -4314,6 +4334,45 @@ pub(crate) mod tests {
                 if case != "wrong-chain" {
                     assert!(drive(task).await.is_empty(), "{}", case);
                 }
+                // The session's completion can arrive after the refusal.
+                // It must not put the row back in flight: that hides the
+                // explanation and Retry behind a fetch of the same signature.
+                if case == "conflict" {
+                    use crate::services::connect::grpc::connect_v1::{EventType, SessionEvent};
+                    for event_type in [EventType::SignatureSubmitted, EventType::SessionCompleted] {
+                        let late = modal.on_session_event(SessionEvent {
+                            session_id: SESSION_ID.into(),
+                            event_type: event_type as i32,
+                            ..Default::default()
+                        });
+                        assert!(drive(late).await.is_empty(), "{:?}", event_type);
+                        assert_refused(&modal, &tx, &before, needle);
+                    }
+                }
+                // The picker draws the failed row as Retry alone. A conflict
+                // is not cured by asking the phone again, so its explanation
+                // has to reach the picker's notices; a reason that is not a
+                // merge refusal's stays on the row.
+                let picker = crate::app::state::vault::psbt::SignModal::new(
+                    std::collections::HashSet::new(),
+                    modal.wallet.clone(),
+                    crate::dir::CoincubeDirectory::new(std::path::PathBuf::new()),
+                    coincube_core::miniscript::bitcoin::Network::Signet,
+                    false,
+                    None,
+                    Some(modal),
+                    true,
+                );
+                let conflict = crate::app::state::vault::replay::CONFLICTING_SIGNATURE_COPY;
+                assert_eq!(
+                    picker
+                        .keychain_notices()
+                        .iter()
+                        .any(|notice| notice == conflict),
+                    case == "conflict",
+                    "{}",
+                    case
+                );
             }
         }
 

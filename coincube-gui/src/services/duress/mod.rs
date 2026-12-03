@@ -138,11 +138,16 @@ pub struct DuressLocalState {
     #[serde(default)]
     pub account_id: Option<String>,
     /// The Connect account whose stream delivered a remote duress activation
-    /// that locked this device. Set only by the remote path and cleared with
-    /// the lock ([`Self::clear_lock`]). Kept apart from [`Self::account_id`],
-    /// which is the on-device enrolment's identity: a remote lock raised by
-    /// another account must not redirect that enrolment's activation POST or
-    /// its remote-disable reconcile.
+    /// that locked this device. Cleared with the lock ([`Self::clear_lock`]).
+    /// Kept apart from [`Self::account_id`], which is the on-device
+    /// enrolment's identity: a remote lock raised by another account must
+    /// not redirect that enrolment's activation POST or its remote-disable
+    /// reconcile.
+    ///
+    /// A local lock records here the account its activation was sent to, if
+    /// it was sent to one ([`Self::record_local_lock`]). That is the
+    /// enrolling account at the time, kept so the lock stays judged by it
+    /// when the enrolment on file changes afterwards.
     #[serde(default)]
     pub locked_by_account_id: Option<String>,
     /// The current lock was raised remotely, over a Connect stream. Such a
@@ -273,6 +278,11 @@ impl DuressLocalState {
         activating_account: Option<String>,
         origin: Option<LockOrigin>,
     ) {
+        if !self.remote_lock {
+            // An account recorded for a local lock is the one its
+            // activation was sent to. It did not raise this remote lock.
+            self.locked_by_account_id = None;
+        }
         self.remote_lock = true;
         if activating_account.is_some() {
             self.locked_by_account_id = activating_account;
@@ -292,22 +302,36 @@ impl DuressLocalState {
         }
     }
 
-    /// Marks the lock as raised on this computer (a duress PIN or code):
-    /// judged by the enrolling account, whatever an earlier remote lock left.
-    pub fn record_local_lock(&mut self) {
+    /// Marks the lock as raised on this computer (a duress PIN or code),
+    /// whatever an earlier remote lock left. `sent_to` is the account the
+    /// activation was sent to, and the lock is judged by it.
+    ///
+    /// That is the enrolling account when the duress PIN was entered. It is
+    /// recorded on the lock because the enrollment on file can change while
+    /// the device is locked or as the lock is saved: an enrollment or a
+    /// disarm in another tab does not wait for an activation. The
+    /// server-side lock stays on the account the activation went to, and
+    /// another account would answer "not active" and lift this one. With
+    /// nothing sent (`None`: no Connect enrollment, or no code to send), the
+    /// lock is left to the enrollment on file.
+    pub fn record_local_lock(&mut self, sent_to: Option<&str>) {
         self.remote_lock = false;
-        self.locked_by_account_id = None;
         self.locked_by_origin = None;
+        self.locked_by_account_id = sent_to.map(str::to_owned);
     }
 
     /// The account whose sessions alone may confirm that this lock was
     /// cleared: for a remote lock, the account that raised it; for a local
-    /// one, the enrolling account. `None` when that account is unknown.
+    /// one, the account its activation was sent to, or the enrolling
+    /// account when none was recorded for the lock. `None` when that
+    /// account is unknown.
     pub fn lock_account(&self) -> Option<&str> {
         if self.remote_lock {
             self.locked_by_account_id.as_deref()
         } else {
-            self.account_id.as_deref()
+            self.locked_by_account_id
+                .as_deref()
+                .or(self.account_id.as_deref())
         }
     }
 
@@ -323,11 +347,17 @@ impl DuressLocalState {
 
     /// Resets this state to the un-enrolled baseline for a duress *disable*
     /// (disarm, not wipe): zeroizes the encrypted device code (and any queued
-    /// copy of it) in place before dropping it, then clears every duress field —
-    /// `enrolled`/`active` flags, `unlock_at`, the Connect `account_id`, and any
-    /// mirrored pending activation. Cube funds and data are untouched (this
-    /// struct holds none); the caller separately clears the per-Cube duress PIN
-    /// hashes and the durable queue.
+    /// copy of it) in place before dropping it, then clears the enrollment —
+    /// the `enrolled` flag, the Connect `account_id`, any mirrored pending
+    /// activation — and a local lock with it. Cube funds and data are
+    /// untouched (this struct holds none); the caller separately clears the
+    /// per-Cube duress PIN hashes and the durable queue.
+    ///
+    /// A remote lock is kept. It was raised by an account's stream, not by
+    /// this device's enrollment, and only a clear lifts it. A remote lock is
+    /// written without waiting for a duress operation, so one can commit
+    /// while a disarm is clearing Cubes; resetting it here would leave the
+    /// device unlocked on disk under a lock the server still holds.
     pub fn disarm(&mut self) {
         use zeroize::Zeroize;
         if let Some(code) = self.duress_code.as_mut() {
@@ -336,7 +366,21 @@ impl DuressLocalState {
         if let Some(pending) = self.pending_activation.as_mut() {
             pending.duress_code.zeroize();
         }
+        let remote_lock = (self.active && self.remote_lock).then(|| {
+            (
+                self.unlock_at,
+                self.locked_by_account_id.take(),
+                self.locked_by_origin.take(),
+            )
+        });
         *self = DuressLocalState::default();
+        if let Some((unlock_at, account, origin)) = remote_lock {
+            self.active = true;
+            self.remote_lock = true;
+            self.unlock_at = unlock_at;
+            self.locked_by_account_id = account;
+            self.locked_by_origin = origin;
+        }
     }
 }
 
@@ -384,12 +428,14 @@ pub(crate) async fn lock_operation() -> tokio::sync::MutexGuard<'static, ()> {
 /// wait out an operation take only this: the UI thread, a duress-PIN
 /// activation (which wipes), and every write that raises or lifts the lock
 /// (a remote lock, whose write the lock screen follows, and the remote clear
-/// and all-clear reset). Locks and clears therefore reach the file in the
-/// order they arrive; a clear queued behind an operation could otherwise
-/// land after a newer lock and undo it. Their write is still never lost to
-/// another's, because every operation re-reads the file in each of its own
-/// steps under this lock. A disarm also resets the lock fields but stays
-/// part of its operation.
+/// and all-clear reset). A clear queued behind an operation could otherwise
+/// land after a newer lock and undo it. This lock does not order the remote
+/// lock and clear tasks themselves; [`remote_clear_is_current`] keeps a clear
+/// from being written after a lock that arrived later. Their write is still
+/// never lost to another's, because every operation re-reads the file in
+/// each of its own steps under this lock. A disarm resets a local lock with
+/// the enrollment and leaves a remote one ([`DuressLocalState::disarm`]); it
+/// stays part of its operation.
 pub(crate) fn lock_state_file() -> std::sync::MutexGuard<'static, ()> {
     STATE_FILE
         .lock()
@@ -429,23 +475,66 @@ pub(crate) fn active_enrollment_revision() -> Option<EnrollmentRevision> {
         .map(|dir| enrollment_revision(dir.path()))
 }
 
-/// Advances `root`'s [`EnrollmentRevision`] when dropped. Held by an
-/// operation that may change the enrollment, inside [`lock_operation`], so it
-/// lands when the operation ends: a revision taken while one was still
-/// running is stale too.
-pub(crate) struct EnrollmentChange(PathBuf);
-
-pub(crate) fn changing_enrollment(root: &Path) -> EnrollmentChange {
-    EnrollmentChange(root.to_path_buf())
+/// Advances `root`'s [`EnrollmentRevision`]. Called by an operation once it
+/// has saved a change to who is enrolled, inside [`lock_operation`] and as
+/// its last step: a revision taken while the operation was still running is
+/// then stale too.
+///
+/// Never called by an operation that failed or changed nothing. A reconcile
+/// keeps a matching enrollment whose revision moved, so a revision that moved
+/// for no change would make it skip a disable that is still due.
+pub(crate) fn enrollment_changed(root: &Path) {
+    let mut revisions = ENROLLMENT_REVISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *revisions.entry(root.to_path_buf()).or_insert(0) += 1;
 }
 
-impl Drop for EnrollmentChange {
-    fn drop(&mut self) {
-        let mut revisions = ENROLLMENT_REVISIONS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *revisions.entry(std::mem::take(&mut self.0)).or_insert(0) += 1;
-    }
+/// How many remote locks and clears have arrived in this process.
+static LOCK_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The latest remote lock written to each data directory's state file, as
+/// its [`LockEventOrder`].
+static REMOTE_LOCKS_WRITTEN: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// When a remote lock or clear arrived, relative to the others. Each one is
+/// written by a task of its own, and the tasks may run in any order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LockEventOrder(u64);
+
+/// The order of a remote lock or clear that has just arrived. Taken on the
+/// thread the events are delivered to, before its write is handed to a task.
+pub(crate) fn lock_event_arrived() -> LockEventOrder {
+    LockEventOrder(LOCK_EVENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+}
+
+/// Records that the remote lock that arrived as `order` is being written to
+/// `root`'s state file. Called holding [`lock_state_file`], before the write,
+/// so a write that then fails still holds back an older clear: the lock
+/// screen's own persist follows it.
+pub(crate) fn remote_lock_written(root: &Path, order: LockEventOrder) {
+    let mut written = REMOTE_LOCKS_WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let latest = written.entry(root.to_path_buf()).or_insert(0);
+    *latest = (*latest).max(order.0);
+}
+
+/// Whether the remote clear that arrived as `order` may still lift `root`'s
+/// lock. False once a remote lock that arrived after it has been written:
+/// that lock is the newer, and clearing would leave the device unlocked on
+/// disk under a lock the server still holds.
+///
+/// Called holding [`lock_state_file`], immediately before the write. Only a
+/// clear yields this way. A lock is always written, as it always was, even
+/// after a clear that arrived later: that errs toward locked, and the lock
+/// screen's check of the server lifts it.
+pub(crate) fn remote_clear_is_current(root: &Path, order: LockEventOrder) -> bool {
+    let written = REMOTE_LOCKS_WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    written.get(root).copied().unwrap_or(0) < order.0
 }
 
 #[cfg(test)]
@@ -542,8 +631,16 @@ mod tests {
 
     #[test]
     fn disarm_resets_to_unenrolled_baseline() {
+        // Locked by this device's own duress PIN: a disarm lifts a local
+        // lock with the enrollment, whichever account it was sent to.
         let mut st = sample_state();
         st.active = true;
+        st.record_local_lock(None);
+        st.disarm();
+        assert_eq!(st, DuressLocalState::default());
+        let mut st = sample_state();
+        st.active = true;
+        st.record_local_lock(Some("acct_123"));
         st.disarm();
         assert_eq!(st, DuressLocalState::default());
         assert!(!st.enrolled);
@@ -552,6 +649,81 @@ mod tests {
         assert!(st.duress_code.is_none());
         assert!(st.account_id.is_none());
         assert!(st.pending_activation.is_none());
+
+        // A remote lock that is no longer active leaves nothing behind.
+        let mut st = sample_state();
+        assert!(st.remote_lock && !st.active);
+        st.disarm();
+        assert_eq!(st, DuressLocalState::default());
+    }
+
+    /// A local lock is judged by the account its activation was sent to,
+    /// whatever the enrollment on file says before or after the lock is
+    /// saved. A remote lock raised afterwards does not inherit that account.
+    #[test]
+    fn a_local_lock_is_judged_by_the_account_it_was_sent_to() {
+        let mut st = DuressLocalState {
+            enrolled: true,
+            account_id: Some("acct_1".to_string()),
+            ..Default::default()
+        };
+        st.active = true;
+        st.record_local_lock(Some("acct_1"));
+        assert_eq!(st.lock_account(), Some("acct_1"));
+
+        // Another account enrolls after the lock was saved.
+        st.account_id = Some("acct_2".to_string());
+        assert_eq!(st.lock_account(), Some("acct_1"));
+
+        // Another account enrolled while the activation ran.
+        st.record_local_lock(Some("acct_1"));
+        assert_eq!(st.lock_account(), Some("acct_1"));
+        assert_eq!(st.account_id.as_deref(), Some("acct_2"));
+
+        // A disarm saved while it ran: no enrollment is left on file.
+        st.account_id = None;
+        st.record_local_lock(Some("acct_1"));
+        assert_eq!(st.lock_account(), Some("acct_1"));
+
+        // Nothing was sent: the enrollment on file judges it.
+        st.account_id = Some("acct_2".to_string());
+        st.record_local_lock(None);
+        assert_eq!(st.locked_by_account_id, None);
+        assert_eq!(st.lock_account(), Some("acct_2"));
+
+        // A remote lock whose account is unknown is not judged by the
+        // account a local activation went to.
+        st.record_local_lock(Some("acct_1"));
+        st.record_remote_lock_account(None, None);
+        assert_eq!(st.lock_account(), None);
+
+        // Lifting the lock forgets the account.
+        st.record_local_lock(Some("acct_1"));
+        st.clear_lock();
+        assert_eq!(st.locked_by_account_id, None);
+        assert_eq!(st.lock_account(), Some("acct_2"));
+    }
+
+    /// A remote lock is not this device's enrollment: disarming removes the
+    /// enrollment and leaves the device locked, by the account that locked it.
+    #[test]
+    fn disarm_keeps_an_active_remote_lock() {
+        let mut st = sample_state();
+        st.active = true;
+        let locked = st.clone();
+        st.disarm();
+        assert!(!st.enrolled);
+        assert!(st.duress_code.is_none());
+        assert!(st.account_id.is_none());
+        assert!(st.pending_activation.is_none());
+        assert!(st.active && st.remote_lock);
+        assert_eq!(st.unlock_at, locked.unlock_at);
+        assert_eq!(st.locked_by_account_id, locked.locked_by_account_id);
+        assert_eq!(st.locked_by_origin, locked.locked_by_origin);
+        assert_eq!(st.lock_account(), Some("acct_456"));
+        // Lifting the lock then leaves the baseline.
+        st.clear_lock();
+        assert_eq!(st, DuressLocalState::default());
     }
 
     #[test]

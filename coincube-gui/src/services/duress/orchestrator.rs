@@ -244,6 +244,12 @@ impl DuressOrchestrator {
         //    transiently unreadable. Only the in-session drainer needs the key to
         //    decrypt in-flight; without it, the launch-time drainer fires the
         //    POST on a later launch once the key is readable again.
+        //
+        //    `sent_to` is the account that POST is addressed to, for the
+        //    lock recorded in step 5: none when there is no code to send.
+        let sent_to = account_id
+            .clone()
+            .filter(|_| self.local_state.duress_code.is_some());
         self.enqueue_connect_activation(account_id.as_ref());
 
         // 4. Wipe (anchor) — runs IN PARALLEL with the POST above; starts
@@ -272,10 +278,28 @@ impl DuressOrchestrator {
         //    Only the state-file lock, so another writer's load and save
         //    cannot straddle this one: a wipe never waits on another duress
         //    operation.
+        //
+        //    The state is read again here, under that lock. `local_state` was
+        //    read before the wipe, and an enrollment, a disarm or a device
+        //    registration may have saved since; writing the older copy back
+        //    would undo theirs. If the read fails, the copy in hand is saved
+        //    instead: the device must come back locked whatever else is lost.
+        //
+        //    What was read again may name another enrolling account, or
+        //    none, and so may a later save. The server-side lock is on the
+        //    account the activation above was sent to, so the lock records
+        //    that account and stays judged by it.
         {
             let _file = super::lock_state_file();
+            match DuressLocalState::load(&self.data_dir) {
+                Ok(current) => self.local_state = current,
+                Err(e) => log::error!(
+                    "duress: re-reading duress state before persisting the lock failed; \
+                     saving the copy read before the wipe: {e}"
+                ),
+            }
             self.local_state.active = true;
-            self.local_state.record_local_lock();
+            self.local_state.record_local_lock(sent_to.as_deref());
             self.local_state.last_activation_attempt = Some(Utc::now());
             if let Err(e) = self.local_state.save(&self.data_dir) {
                 log::error!("duress: failed to persist active state: {e}");
@@ -521,16 +545,104 @@ mod tests {
         h.orch
             .local_state
             .record_remote_lock_account(Some("acct_other".to_string()), None);
+        // On disk too, as in the app, where the orchestrator's state is the
+        // file's: activation reads the file again before it saves.
+        h.orch.local_state.save(&h.dir).unwrap();
         h.orch.activate(None).await.unwrap();
         h.notify.notified().await;
         assert_eq!(
             h.calls.lock().unwrap().as_slice(),
             &["acct_enrolled".to_string()]
         );
-        // A local lock is judged by the enrolment, whatever a remote one left.
+        // A local lock is judged by the account its activation was sent
+        // to, the enrolment's, whatever a remote one left.
         let state = DuressLocalState::load(&h.dir).unwrap();
         assert!(state.active);
         assert_eq!(state.lock_account(), Some("acct_enrolled"));
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    /// A device registration (or an enrollment, or a disarm) that saves
+    /// while the wipe runs is kept: activation adds the lock to the state on
+    /// disk and does not write back the copy it read before the wipe.
+    #[tokio::test]
+    async fn activate_keeps_a_change_saved_after_its_state_was_read() {
+        let mut h = build(Behavior::Ok);
+        // Saved by another writer after the orchestrator was built.
+        let mut concurrent = DuressLocalState::load(&h.dir).unwrap();
+        concurrent.account_id = Some("acct_registered".to_string());
+        concurrent.duress_code = Some("enc:registered".to_string());
+        concurrent.save(&h.dir).unwrap();
+        assert_eq!(h.orch.local_state.account_id, None);
+
+        h.orch.activate(None).await.unwrap();
+
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active);
+        assert!(state.last_activation_attempt.is_some());
+        assert!(state.enrolled);
+        assert_eq!(state.account_id.as_deref(), Some("acct_registered"));
+        assert_eq!(state.duress_code.as_deref(), Some("enc:registered"));
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    /// An enrollment for another account that saves while the wipe runs is
+    /// kept, and the lock is still judged by the account the activation was
+    /// sent to: that account holds the server-side lock, and the other
+    /// would answer "not active" and lift this one.
+    #[tokio::test]
+    async fn activate_keeps_its_lock_judged_by_the_account_it_was_sent_to() {
+        let mut h = build(Behavior::Ok);
+        h.orch.local_state.account_id = Some("acct_1".to_string());
+        h.orch.local_state.save(&h.dir).unwrap();
+        // Saved by another writer after the orchestrator read its state.
+        let mut concurrent = DuressLocalState::load(&h.dir).unwrap();
+        concurrent.account_id = Some("acct_other".to_string());
+        concurrent.save(&h.dir).unwrap();
+
+        h.orch.activate(Some("acct_1".to_string())).await.unwrap();
+        h.notify.notified().await;
+
+        assert_eq!(h.calls.lock().unwrap().as_slice(), &["acct_1".to_string()]);
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active && !state.remote_lock);
+        assert_eq!(state.account_id.as_deref(), Some("acct_other"));
+        assert_eq!(state.lock_account(), Some("acct_1"));
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    /// With no code to send, nothing goes to the server, so no account is
+    /// recorded for the lock and the enrollment on file judges it, as
+    /// before.
+    #[tokio::test]
+    async fn activate_records_no_lock_account_when_nothing_was_sent() {
+        let mut h = build(Behavior::Ok);
+        h.orch.local_state.account_id = Some("acct_1".to_string());
+        h.orch.local_state.duress_code = None;
+        h.orch.local_state.save(&h.dir).unwrap();
+
+        h.orch.activate(Some("acct_1".to_string())).await.unwrap();
+
+        assert!(h.calls.lock().unwrap().is_empty());
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active);
+        assert_eq!(state.locked_by_account_id, None);
+        assert_eq!(state.lock_account(), Some("acct_1"));
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    /// If the state cannot be read again, the lock is still persisted, from
+    /// the copy read before the wipe.
+    #[tokio::test]
+    async fn activate_persists_the_lock_when_the_state_cannot_be_read_again() {
+        let mut h = build(Behavior::Ok);
+        std::fs::write(h.dir.join(super::super::DURESS_STATE_FILE), b"not json").unwrap();
+
+        h.orch.activate(None).await.unwrap();
+
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active);
+        assert!(state.enrolled, "the copy read before the wipe was saved");
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 
