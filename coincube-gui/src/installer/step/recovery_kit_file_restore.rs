@@ -1240,8 +1240,17 @@ pub(crate) mod tests {
                 result: Err(OpenError::Kit(KitFileError::BadPasswordOrCorrupt))
             }),
         );
-        for secret in [typed, "abandon", CUBE_UUID, CUBE_NAME, "tpubD"] {
-            assert!(!shown.contains(secret), "{} in {}", secret, shown);
+        // The message names the fixture's index, never the secret or the
+        // text that holds it.
+        for (index, secret) in [typed, "abandon", CUBE_UUID, CUBE_NAME, "tpubD"]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                !shown.contains(secret),
+                "secret #{} is in the debug output",
+                index
+            );
         }
         // An error names no password and nothing from the kit.
         for error in [
