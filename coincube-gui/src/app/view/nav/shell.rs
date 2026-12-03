@@ -902,7 +902,7 @@ fn backup_attention_style(
     }
 }
 
-/// `.attn`: one line in the sidebar, a warn dot, "Backup not confirmed" in
+/// `.attn`: one line in the sidebar, a warn dot, "No Recovery Kit" in
 /// the ink and "Review" in the muted ink, on the 13px step. The warning
 /// lives in the dot; the row has no box (see [`backup_attention_style`]).
 fn backup_attention<'a>() -> Element<'a, Message> {
@@ -920,9 +920,9 @@ fn backup_attention<'a>() -> Element<'a, Message> {
     let body = row![
         dot,
         // The label takes the room that is left and wraps there only when it
-        // must, so a long translation ("Copia sin confirmar") never pushes
-        // "Review" out of the row at the compact sidebar width.
-        text(localized_copy("Backup not confirmed"))
+        // must, so a long translation ("Sin Kit de recuperación") never
+        // pushes "Review" out of the row at the compact sidebar width.
+        text(localized_copy("No Recovery Kit"))
             .size(BACKUP_ATTENTION_SIZE)
             .font(font::MEDIUM)
             .width(Length::Fill)
@@ -1457,8 +1457,8 @@ mod backup_strip_style_tests {
     }
 
     /// The reminder is one line at the full sidebar width, in English and in
-    /// Spanish. At the compact width the label ("Backup not confirmed",
-    /// "Copia sin confirmar") wraps instead of pushing "Review" ("Revisar")
+    /// Spanish. At the compact width the label ("No Recovery Kit",
+    /// "Sin Kit de recuperación") wraps instead of pushing "Review" ("Revisar")
     /// out of the row (Phase 1 acceptance walk).
     #[tokio::test]
     async fn review_stays_inside_the_strip_in_spanish_at_the_compact_width() {
@@ -1498,12 +1498,12 @@ mod backup_strip_style_tests {
         let cases = [
             (
                 coincube_ui::locale::Language::English,
-                "Backup not confirmed",
+                "No Recovery Kit",
                 "Review",
             ),
             (
                 coincube_ui::locale::Language::Spanish,
-                "Copia sin confirmar",
+                "Sin Kit de recuperación",
                 "Revisar",
             ),
         ];

@@ -59,6 +59,7 @@ async fn admitted_recovery_home(
                 crate::services::coincube::DuressCheckOutcome::Ok(duress),
                 generation,
                 0,
+                crate::services::duress::active_enrollment_revision(),
             ),
         ))));
         if !home.connect_account.is_authenticated() {

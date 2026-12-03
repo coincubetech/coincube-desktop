@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use coincube_core::miniscript::bitcoin::TxOut;
-use coincube_core::wallet_descriptor::SpendAnalysis;
+use coincube_core::{descriptors::CoincubeDescError, wallet_descriptor::SpendAnalysis};
 pub use coincube_core::{
     descriptors::{CoincubePolicy, PartialSpendInfo, PathSpendInfo},
     miniscript::bitcoin::{
@@ -58,6 +58,11 @@ pub struct SpendTx {
     pub max_vbytes: u64,
     pub status: SpendStatus,
     pub sigs: PartialSpendInfo,
+    /// Every input is counted as signed on some spending path, though no one
+    /// path is counted on all of them ([`mixed_paths_ready`]). `sigs` cannot
+    /// say this: it reads each path at its least signed input. Recount it
+    /// whenever `sigs` is recounted.
+    pub mixed_paths_ready: bool,
     pub updated_at: Option<u32>,
     pub kind: TransactionKind,
 }
@@ -142,52 +147,136 @@ fn spend_inputs_amount(psbt: &Psbt, coins_map: &HashMap<OutPoint, Coin>) -> Opti
     }
 }
 
-/// [`SpendAnalysis::spend_info`] for a spend the daemon has stored. Never
-/// fails, so listing never ends the process.
+/// [`SpendAnalysis::spend_info`], reading a PSBT the analysis refuses as a
+/// whole at the progress of its least signed input.
 ///
 /// The daemon stores PSBTs the analysis refuses: `updatespend` checks neither
 /// that inputs share one `nSequence` nor that they carry the same signers, and
-/// merges signatures input by input; an older or external daemon, or a backup
-/// restore, may have stored a row the current checks would refuse. Such a
-/// spend is listed with the progress of its least signed input: each input is
-/// analysed on its own and only what all of them reached counts
-/// ([`PartialSpendInfo::least_signed`]). That never shows the spend as more
-/// signed than it is; the finalizer still decides what can be broadcast.
-fn stored_spend_info(desc: &impl SpendAnalysis, psbt: &Psbt) -> PartialSpendInfo {
+/// merges signatures input by input, because a signer may legitimately sign
+/// only the inputs it knows. An older or external daemon, or a backup restore,
+/// may also have stored a row the current checks would refuse. Such a PSBT
+/// reads as its least signed input: each input is analysed on its own and only
+/// what all of them reached counts ([`PartialSpendInfo::least_signed`]). That
+/// never shows the spend as more signed than it is; the finalizer still
+/// decides what can be broadcast.
+///
+/// Fails, with the error of the analysis as a whole, only when an input cannot
+/// be analysed even on its own.
+pub fn least_signed_spend_info(
+    desc: &impl SpendAnalysis,
+    psbt: &Psbt,
+) -> Result<PartialSpendInfo, CoincubeDescError> {
     let error = match desc.spend_info(psbt) {
-        Ok(info) => return info,
+        Ok(info) => return Ok(info),
         Err(error) => error,
     };
-    tracing::warn!(
-        "Stored spend {} is not readable as a whole ({}): counting its least signed input",
+    tracing::info!(
+        "Spend {} is not readable as a whole ({}): counting its least signed input",
         psbt.unsigned_tx.compute_txid(),
         error
     );
-    // Every input of the transaction counts. One without a PSBT input map
-    // reads as unsigned, and a transaction with no input as one blank input.
-    // (A deserialized PSBT always has one map per input and output; this is
-    // defensive.)
-    let inputs = psbt.unsigned_tx.input.len().max(1);
-    let per_input: Option<Vec<_>> = (0..inputs)
-        .map(|i| desc.spend_info(&single_input(psbt, i)).ok())
-        .collect();
-    per_input
+    per_input_spend_info(desc, psbt)
+        .ok()
         .and_then(PartialSpendInfo::least_signed)
-        .unwrap_or_else(|| {
-            // An input that can't be analysed on its own makes the whole spend
-            // read as not signed rather than skipping it. Only an imported wallet
-            // whose own policy can't be read gets here, and then nothing else
-            // about it can be shown either.
-            tracing::error!(
-                "Stored spend {}: an input could not be analysed",
-                psbt.unsigned_tx.compute_txid()
-            );
-            PartialSpendInfo::primary_only(PathSpendInfo {
-                threshold: 1,
-                sigs_count: 0,
-                signed_pubkeys: HashMap::new(),
-            })
+        .ok_or(error)
+}
+
+/// Each input of `psbt` analysed as a PSBT of its own.
+///
+/// Every input of the transaction counts. One without a PSBT input map reads
+/// as unsigned, and a transaction with no input as one blank input. (A
+/// deserialized PSBT always has one map per input and output; this is
+/// defensive.)
+pub fn per_input_spend_info(
+    desc: &impl SpendAnalysis,
+    psbt: &Psbt,
+) -> Result<Vec<PartialSpendInfo>, CoincubeDescError> {
+    let inputs = psbt.unsigned_tx.input.len().max(1);
+    (0..inputs)
+        .map(|i| desc.spend_info(&single_input(psbt, i)))
+        .collect()
+}
+
+/// Whether a spending path of `info` is counted at its threshold.
+fn a_path_is_counted(info: &PartialSpendInfo) -> bool {
+    std::iter::once(info.primary_path())
+        .chain(info.recovery_paths().values())
+        .any(|path| path.sigs_count >= path.threshold)
+}
+
+/// Whether every input of `psbt` is counted as signed on a spending path
+/// available to it, while no one path is counted on all of them. `whole` is
+/// the PSBT read as a whole ([`least_signed_spend_info`]).
+///
+/// Bitcoin needs each input satisfied on its own, so such a transaction can
+/// be valid: one coin spent by the primary keys, say, and another by a
+/// recovery key after its timelock. At least one input then goes through a
+/// recovery path, since the primary path counted on every input is counted
+/// in `whole`.
+///
+/// Like the analysis it is built on, this counts claimed signatures and does
+/// not verify them: it is the lists' progress hint. The finalizer decides
+/// what can be broadcast.
+pub fn mixed_paths_ready(desc: &impl SpendAnalysis, psbt: &Psbt, whole: &PartialSpendInfo) -> bool {
+    if a_path_is_counted(whole) || psbt.unsigned_tx.input.len() < 2 {
+        return false;
+    }
+    // An input with no signature is counted on no path. Most listed spends
+    // stop here, without the analysis of each input.
+    let unsigned = |input: &coincube_core::miniscript::bitcoin::psbt::Input| {
+        input.partial_sigs.is_empty()
+            && input.tap_script_sigs.is_empty()
+            && input.tap_key_sig.is_none()
+    };
+    if psbt.inputs.len() != psbt.unsigned_tx.input.len() || psbt.inputs.iter().any(unsigned) {
+        return false;
+    }
+    // Readable as a whole, the PSBT cannot be signed across paths. A Vault
+    // descriptor reads it as a whole only when every input is signed alike,
+    // and `whole` is then each input's reading. An imported wallet always
+    // does, at its least signed input on its one path, so every input at
+    // the threshold would be counted in `whole`. Only a PSBT the analysis
+    // refuses is read input by input, which copies the transaction once
+    // per input.
+    if desc.spend_info(psbt).is_ok() {
+        return false;
+    }
+    per_input_spend_info(desc, psbt).is_ok_and(|inputs| inputs.iter().all(a_path_is_counted))
+}
+
+/// The keys counted on any spending path of `info`, by fingerprint.
+pub fn spend_info_signers(info: &PartialSpendInfo) -> HashSet<Fingerprint> {
+    info.primary_path()
+        .signed_pubkeys
+        .keys()
+        .chain(
+            info.recovery_paths()
+                .values()
+                .flat_map(|path| path.signed_pubkeys.keys()),
+        )
+        .copied()
+        .collect()
+}
+
+/// [`least_signed_spend_info`] for a spend the daemon has stored. Never
+/// fails, so listing never ends the process.
+fn stored_spend_info(desc: &impl SpendAnalysis, psbt: &Psbt) -> PartialSpendInfo {
+    least_signed_spend_info(desc, psbt).unwrap_or_else(|error| {
+        // An input that can't be analysed on its own makes the whole spend
+        // read as not signed rather than skipping it. Only an imported wallet
+        // whose own policy can't be read gets here, and then nothing else
+        // about it can be shown either.
+        tracing::error!(
+            "Stored spend {}: an input could not be analysed ({})",
+            psbt.unsigned_tx.compute_txid(),
+            error
+        );
+        PartialSpendInfo::primary_only(PathSpendInfo {
+            threshold: 1,
+            sigs_count: 0,
+            signed_pubkeys: HashMap::new(),
         })
+    })
 }
 
 /// Input `index` of `psbt` as a PSBT of its own, with one placeholder output:
@@ -293,6 +382,7 @@ impl SpendTx {
         }
 
         let sigs = stored_spend_info(desc, &psbt);
+        let mixed_paths_ready = mixed_paths_ready(desc, &psbt, &sigs);
 
         Self {
             labels: HashMap::new(),
@@ -330,8 +420,19 @@ impl SpendTx {
             max_vbytes,
             status,
             sigs,
+            mixed_paths_ready,
             network,
         }
+    }
+
+    /// Whether the signature counts say this spend is fully signed: one
+    /// spending path is counted on every input ([`Self::path_ready`]), or
+    /// every input is counted on some path ([`Self::mixed_paths_ready`]).
+    ///
+    /// A progress hint for lists. Counted signatures are not verified, so
+    /// what can be broadcast is the finalizer's to say.
+    pub fn counted_ready(&self) -> bool {
+        self.mixed_paths_ready || self.path_ready().is_some()
     }
 
     /// Returns the path ready if it exists.
@@ -351,18 +452,7 @@ impl SpendTx {
     }
 
     pub fn signers(&self) -> HashSet<Fingerprint> {
-        let mut signers = HashSet::new();
-        for fg in self.sigs.primary_path().signed_pubkeys.keys() {
-            signers.insert(*fg);
-        }
-
-        for path in self.sigs.recovery_paths().values() {
-            for fg in path.signed_pubkeys.keys() {
-                signers.insert(*fg);
-            }
-        }
-
-        signers
+        spend_info_signers(&self.sigs)
     }
 
     /// Feerate obtained if all transaction inputs have the maximum satisfaction size.

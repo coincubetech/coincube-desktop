@@ -1356,7 +1356,7 @@ pub(crate) const DURESS_DORMANT_CHAIN_MSG: &str =
 
 /// Enumerate and validate every Cube a duress operation would touch, **before
 /// anything is written** — the whole-operation preflight for
-/// [`persist_duress_enrollment`], [`clear_duress_enrollment`] and the wizard's
+/// [`persist_duress_enrollment_in_session`], [`clear_duress_enrollment`] and the wizard's
 /// [`duress_pin_collision_check_blocking`].
 ///
 /// Duress arms and disarms *every* Cube under the datadir, and each of those
@@ -1607,6 +1607,7 @@ fn rollback_duress_markers(armed: &[ArmedMarker]) -> Vec<String> {
     // an accurate rollback message with a state-write error.
     if still_armed.is_empty() {
         if let Some(m) = armed.first() {
+            let _file = crate::services::duress::lock_state_file();
             if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&m.root) {
                 st.arming = false;
                 let _ = st.save(&m.root);
@@ -1760,6 +1761,7 @@ fn persist_duress_local_state(
     // load() already maps a missing file to Ok(default); a real parse/IO
     // error must NOT be papered over with a default that save() then writes
     // back, clobbering valid state. Propagate it (rolling back step 1).
+    let _file = crate::services::duress::lock_state_file();
     let mut st = crate::services::duress::DuressLocalState::load(root)
         .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
     st.enrolled = true;
@@ -1779,12 +1781,37 @@ fn persist_duress_local_state(
     st.save(root).map_err(|e| e.to_string())
 }
 
-pub(crate) async fn persist_duress_enrollment(
+/// Persists a duress enrollment on this device: arms the duress PIN on every
+/// Cube, then records the enrollment. `session` watches the Connect session
+/// it was completed under; `Ok(false)` when that session ended before the
+/// first write, in which case nothing was written.
+///
+/// The caller drops a completion that outlived its session before it starts
+/// this. Two waits come after that check: the one for the duress operation
+/// lock, which can last as long as another duress operation, and the
+/// preflight, which checks the duress PIN against every Cube at about a
+/// second each. So the session is asked about again once the lock is held,
+/// which spares an ended one the preflight, and once more with the state
+/// file locked, immediately before the first write. A sign-out during
+/// either wait would otherwise still arm the duress PIN and record the
+/// account just left. Once the first write is made the enrollment runs to
+/// its end: the server has it, and stopping would mean a rollback.
+pub(crate) async fn persist_duress_enrollment_in_session(
     datadir: CoincubeDirectory,
     duress_pin: zeroize::Zeroizing<String>,
     duress_code: zeroize::Zeroizing<String>,
     account_id: Option<String>,
-) -> Result<(), String> {
+    session: Option<crate::app::state::connect::account::SessionWatch>,
+) -> Result<bool, String> {
+    let _operation = crate::services::duress::lock_operation().await;
+    let session_ended = || {
+        session
+            .as_ref()
+            .is_some_and(|session| !session.is_current())
+    };
+    if session_ended() {
+        return Ok(false);
+    }
     // A duress wipe takes every Cube on EVERY network under the datadir, so the
     // duress PIN must trip from any of them — set it (and verify against it) on
     // all per-network settings, not just the active one.
@@ -1838,15 +1865,25 @@ pub(crate) async fn persist_duress_enrollment(
     //    The pre-existing `enrolled` flag comes back from that same read: it is
     //    what turns "this Cube's slot was overwritten" into "a live duress PIN
     //    was overwritten", which a rollback message has to admit to.
-    let was_enrolled = match (|| -> Result<bool, String> {
+    #[cfg(test)]
+    persist_seam::pause(&root, persist_seam::At::Preflighted).await;
+
+    let was_enrolled = match (|| -> Result<Option<bool>, String> {
+        let _file = crate::services::duress::lock_state_file();
+        // The preflight above took its time. Nothing is written yet, so a
+        // session that ended during it still costs nothing to drop.
+        if session_ended() {
+            return Ok(None);
+        }
         let mut st = crate::services::duress::DuressLocalState::load(&root)
             .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
         let was_enrolled = st.enrolled;
         st.arming = true;
         st.save(&root).map_err(|e| e.to_string())?;
-        Ok(was_enrolled)
+        Ok(Some(was_enrolled))
     })() {
-        Ok(v) => v,
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(false),
         Err(e) => return Err(format!("{e} No changes were kept.")),
     };
 
@@ -1880,6 +1917,9 @@ pub(crate) async fn persist_duress_enrollment(
         );
     }
 
+    #[cfg(test)]
+    persist_seam::pause(&root, persist_seam::At::Armed).await;
+
     // 1b. Record each marker's file name.
     //
     //     The name is random, so this is the **only** way to find the file
@@ -1911,7 +1951,11 @@ pub(crate) async fn persist_duress_enrollment(
         let still_armed = rollback_duress_markers(&armed_cubes);
         return Err(describe_rollback(e, still_armed, lost));
     }
-    Ok(())
+    // Only now, with the enrollment recorded: a server answer read before
+    // this is older than it. A persist that failed above recorded none, so it
+    // leaves the revision alone and a disable still due is not skipped.
+    crate::services::duress::enrollment_changed(&root);
+    Ok(true)
 }
 
 /// User-facing message when the step-up PIN doesn't match any Cube's real unlock
@@ -2088,7 +2132,7 @@ pub(crate) fn verify_regular_cube_pin_blocking(
     Err(DURESS_STEP_UP_BAD_PIN_MSG.to_string())
 }
 
-/// Local disarm — the inverse of [`persist_duress_enrollment`]. Turns duress
+/// Local disarm — the inverse of [`persist_duress_enrollment_in_session`]. Turns duress
 /// off ON THIS DEVICE without wiping anything: clears the per-Cube duress PIN
 /// hash on every Cube across every network, resets `DuressLocalState` to the
 /// un-enrolled baseline (zeroizing the encrypted device code), and empties the
@@ -2106,6 +2150,13 @@ pub(crate) fn verify_regular_cube_pin_blocking(
 /// midway leaves a consistent "still enrolled" view that a retry completes —
 /// every step is idempotent.
 pub(crate) async fn clear_duress_enrollment(datadir: CoincubeDirectory) -> Result<(), String> {
+    let _operation = crate::services::duress::lock_operation().await;
+    clear_duress_enrollment_locked(&datadir)
+}
+
+/// [`clear_duress_enrollment`] for a caller already holding the duress
+/// operation lock.
+fn clear_duress_enrollment_locked(datadir: &CoincubeDirectory) -> Result<(), String> {
     let root = datadir.path().to_path_buf();
 
     // 0. Whole-operation preflight (`duress_cube_inventory`): every directory
@@ -2171,11 +2222,18 @@ pub(crate) async fn clear_duress_enrollment(datadir: CoincubeDirectory) -> Resul
     //    encrypted device code). `load` maps a missing file to default, so a
     //    never-enrolled device just rewrites a default; a real parse/IO error is
     //    surfaced rather than papered over. Only now is the device truly disarmed.
-    let mut st = crate::services::duress::DuressLocalState::load(&root)
-        .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
-    st.disarm();
-    st.save(&root)
-        .map_err(|e| format!("Couldn't update local duress state: {e}"))?;
+    {
+        let _file = crate::services::duress::lock_state_file();
+        let mut st = crate::services::duress::DuressLocalState::load(&root)
+            .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
+        st.disarm();
+        st.save(&root)
+            .map_err(|e| format!("Couldn't update local duress state: {e}"))?;
+    }
+    // The enrollment is gone as of that save. A disarm that failed before it
+    // returns above with the revision unmoved, so a reconcile still holding
+    // the revision it read retries the Cubes this one did not reach.
+    crate::services::duress::enrollment_changed(&root);
 
     // 3. Empty the durable activation queue — no pending activation should
     //    survive an un-enroll. Best-effort: a stale entry would only retry an
@@ -2230,16 +2288,35 @@ fn any_cube_duress_armed(root: &std::path::Path) -> Result<bool, String> {
 /// The only sovereign state this can touch is an *orphaned* (crashed, unfinished)
 /// one, which never reached the "enabled" confirmation; clearing its stale wipe
 /// trigger is the safe, recoverable (re-enrollable) outcome.
+///
+/// `seen` is the [`EnrollmentRevision`](crate::services::duress::EnrollmentRevision)
+/// taken before the server was read. If this device's enrollment changed
+/// since — a sibling tab enrolling this same account while the read and then
+/// this reconcile waited, say — the server's "not enrolled" predates it, and
+/// the matching enrollment is left alone. The orphan branch rests on local
+/// state alone and still runs.
 pub(crate) async fn reconcile_duress_disarm(
     datadir: CoincubeDirectory,
     account_id: String,
+    seen: crate::services::duress::EnrollmentRevision,
 ) -> Result<bool, String> {
+    let _operation = crate::services::duress::lock_operation().await;
     let root = datadir.path().to_path_buf();
     let st = crate::services::duress::DuressLocalState::load(&root)
         .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
 
-    let connect_enrollment_matches =
+    let mut connect_enrollment_matches =
         st.enrolled && st.account_id.as_deref() == Some(account_id.as_str());
+    if connect_enrollment_matches && crate::services::duress::enrollment_revision(&root) != seen {
+        // No account id: identifiers stay out of the log, which support
+        // bundles carry.
+        log::info!(
+            "duress: keeping this device's enrollment: it changed after the server \
+             reported the account not enrolled"
+        );
+        connect_enrollment_matches = false;
+    }
+
     // Only pay for the settings scan when the cheap flag check didn't already
     // decide it, and only when the local state claims "not enrolled" (a properly
     // enrolled device is handled by the flag check above).
@@ -2249,7 +2326,7 @@ pub(crate) async fn reconcile_duress_disarm(
     if !(connect_enrollment_matches || orphaned_armed) {
         return Ok(false);
     }
-    clear_duress_enrollment(datadir).await?;
+    clear_duress_enrollment_locked(&datadir)?;
     Ok(true)
 }
 
@@ -2265,7 +2342,14 @@ pub(crate) async fn reconcile_duress_disarm(
 /// A healthy device (local state present → `enrolled == true`) or one with no
 /// armed Cubes is a no-op, so a normally-enrolled device is NEVER disarmed here.
 /// Returns whether a disarm ran.
+///
+/// Unlike [`reconcile_duress_disarm`] this needs no revision: the server's
+/// answer only chose this reconcile, and the decision rests on the local
+/// state read under the operation lock. Only a crash or a failed enrollment
+/// leaves `arming && !enrolled` there, and disarming that is right whatever
+/// ran since the server was read.
 pub(crate) async fn reconcile_duress_orphan(datadir: CoincubeDirectory) -> Result<bool, String> {
+    let _operation = crate::services::duress::lock_operation().await;
     let root = datadir.path().to_path_buf();
     let st = crate::services::duress::DuressLocalState::load(&root)
         .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
@@ -2277,7 +2361,7 @@ pub(crate) async fn reconcile_duress_orphan(datadir: CoincubeDirectory) -> Resul
     if !any_cube_duress_armed(&root)? {
         return Ok(false);
     }
-    clear_duress_enrollment(datadir).await?;
+    clear_duress_enrollment_locked(&datadir)?;
     Ok(true)
 }
 
@@ -8408,12 +8492,25 @@ impl App {
             ..
         } = payload;
         let datadir = self.datadir.clone();
+        // The persist waits for the duress operation lock: it asks this
+        // again before it writes.
+        let session = self.panels.connect.account.session_watch();
         Task::perform(
-            persist_duress_enrollment(datadir, duress_pin, duress_code, account_id),
+            persist_duress_enrollment_in_session(
+                datadir,
+                duress_pin,
+                duress_code,
+                account_id,
+                Some(session),
+            ),
             |res| res,
         )
         .then(|res| match res {
-            Ok(()) => Task::batch([
+            Ok(false) => {
+                log::warn!("duress: enrollment not persisted: its session ended first");
+                Task::none()
+            }
+            Ok(true) => Task::batch([
                 // Reflect the enabled state only now that the duress PIN
                 // is actually armed on every Cube.
                 Task::done(Message::View(view::Message::ConnectAccount(
@@ -9500,6 +9597,12 @@ impl App {
                         });
                 }
             }
+            msg @ Message::TransferSignerResult { .. } => {
+                return self
+                    .panels
+                    .global_home
+                    .update(self.daemon.clone(), &self.cache, msg);
+            }
             Message::RoutePanelResult(msg) => {
                 if let (Some(daemon), Some(panel)) =
                     (self.daemon.clone(), self.panels.route_panel_mut())
@@ -9988,24 +10091,6 @@ impl App {
                 }
             }
 
-            // Intercept the mnemonic backup completion so the "not backed up"
-            // warning banners on the Vault home screens disappear
-            // immediately. Route the message directly to the global settings
-            // panel (rather than `current_mut()`) so the backup flow still
-            // transitions to Completed and scrubs `backup_mnemonic` even if
-            // the user navigated away from Settings before the async write
-            // resolved.
-            msg @ Message::View(view::Message::Settings(
-                view::SettingsMessage::BackupMasterSeedUpdated,
-            )) => {
-                self.cache.current_cube_backed_up = true;
-                self.cube_settings.backed_up = true;
-                return self
-                    .panels
-                    .global_settings
-                    .update(self.daemon.clone(), &self.cache, msg);
-            }
-
             // Cube Recovery Kit dispatch. Handled at App level because
             // the handler needs the authenticated CoincubeClient, the
             // Connect numeric cube id, and the live Wallet — none of
@@ -10019,6 +10104,12 @@ impl App {
             // Vault creation's "Update your Recovery Kit" (CDSK-34).
             Message::View(view::Message::VaultKit(msg)) => {
                 return self.route_vault_kit(msg);
+            }
+
+            // Backup › Advanced › Vault descriptor: the App holds the Vault
+            // whose descriptor is shown.
+            Message::View(view::Message::Settings(view::SettingsMessage::VaultDescriptor(msg))) => {
+                return self.route_vault_descriptor(msg);
             }
 
             // Inline Cube rename on Settings → Display & appearance. Mirrors
@@ -13237,6 +13328,7 @@ pub(crate) mod tests {
                 crate::services::coincube::DuressCheckOutcome::Ok(clear),
                 generation,
                 0,
+                crate::services::duress::active_enrollment_revision(),
             ),
         ))));
         let saved = routed
@@ -13912,6 +14004,7 @@ pub(crate) mod tests {
                 ),
                 generation,
                 0,
+                crate::services::duress::active_enrollment_revision(),
             );
             let messages = if features_first {
                 [features, checked]
@@ -15692,6 +15785,58 @@ pub(crate) mod tests {
     }
 }
 
+/// Lets a test hold an enrollment between arming the Cubes and recording
+/// `enrolled`, the window a crash's orphan check must not mistake for one.
+#[cfg(test)]
+pub(crate) mod persist_seam {
+    use std::path::{Path, PathBuf};
+    use tokio::sync::oneshot;
+
+    /// Where an enrollment pauses.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum At {
+        /// Its preflight has passed and nothing is written yet.
+        Preflighted,
+        /// Its Cubes are armed and the enrollment is not recorded yet.
+        Armed,
+    }
+
+    type Seam = (PathBuf, At, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static SEAMS: std::sync::Mutex<Vec<Seam>> = std::sync::Mutex::new(Vec::new());
+
+    /// Pauses the next enrollment persisted under `root` once its Cubes are
+    /// armed. The returned receiver fires when it gets there; it resumes when
+    /// the returned sender fires (or is dropped).
+    pub(crate) fn install(root: &Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        install_at(root, At::Armed)
+    }
+
+    /// Like [`install`], pausing at `at`.
+    pub(crate) fn install_at(root: &Path, at: At) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, reached_rx) = oneshot::channel();
+        let (resume_tx, resume) = oneshot::channel();
+        SEAMS
+            .lock()
+            .unwrap()
+            .push((root.to_path_buf(), at, reached, resume));
+        (reached_rx, resume_tx)
+    }
+
+    pub(super) async fn pause(root: &Path, at: At) {
+        let seam = {
+            let mut seams = SEAMS.lock().unwrap();
+            seams
+                .iter()
+                .position(|(path, seam_at, ..)| path == root && *seam_at == at)
+                .map(|at| seams.swap_remove(at))
+        };
+        if let Some((_, _, reached, resume)) = seam {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod duress_chain_identity_tests {
     //! Duress arm/disarm across a datadir that holds a Cube on a chain this
@@ -15789,6 +15934,21 @@ mod duress_chain_identity_tests {
             .build()
             .unwrap()
             .block_on(f)
+    }
+
+    /// [`persist_duress_enrollment_in_session`] with no session to watch, for
+    /// the tests of the persist itself. Here, and not beside it under its
+    /// own `cfg(test)`: `the_copy_messages_are_translated` reads this file's
+    /// production code as everything above its first `cfg(test)` item.
+    async fn persist_duress_enrollment(
+        datadir: CoincubeDirectory,
+        duress_pin: zeroize::Zeroizing<String>,
+        duress_code: zeroize::Zeroizing<String>,
+        account_id: Option<String>,
+    ) -> Result<(), String> {
+        persist_duress_enrollment_in_session(datadir, duress_pin, duress_code, account_id, None)
+            .await
+            .map(|_| ())
     }
 
     /// The reviewer's case: a Bitcoin Cube armed in `bitcoin/`, and a Cube on a
@@ -15965,6 +16125,429 @@ mod duress_chain_identity_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A reconcile that runs while an enrollment is being persisted (here a
+    /// sibling tab's sign-in check, during the seconds of Argon2 per Cube)
+    /// sees `arming && !enrolled`, exactly what a crash leaves. It must wait
+    /// for the enrollment instead of disarming the Cubes under it, which would
+    /// leave the device recorded as enrolled with no live duress PIN.
+    #[test]
+    fn a_reconcile_waits_for_an_enrollment_being_persisted() {
+        for disarm_reconcile in [false, true] {
+            let root = temp_root("serialized");
+            let mut bitcoin = CubeSettings::new_with_raw_id(
+                "btc".to_string(),
+                "btc".to_string(),
+                ChainId::Bitcoin,
+            );
+            bitcoin.created_at = 1_700_000_000;
+            write_settings(&root, "bitcoin", vec![bitcoin]);
+            let (reached, resume) = persist_seam::install(&root);
+
+            block_on(async {
+                let datadir = CoincubeDirectory::new(root.clone());
+                let persist = tokio::spawn(persist_duress_enrollment(
+                    datadir.clone(),
+                    zeroize::Zeroizing::new("4321".to_string()),
+                    zeroize::Zeroizing::new("code".to_string()),
+                    Some("acct-1".to_string()),
+                ));
+                reached.await.expect("the enrollment reaches the seam");
+                let mid = DuressLocalState::load(&root).unwrap();
+                assert!(mid.arming && !mid.enrolled);
+
+                // The disarm reconcile runs for an account the server reports
+                // as not enrolled: here another account's sign-in.
+                let reconcile = if disarm_reconcile {
+                    let seen = crate::services::duress::enrollment_revision(&root);
+                    tokio::spawn(reconcile_duress_disarm(datadir, "acct-2".to_string(), seen))
+                } else {
+                    tokio::spawn(reconcile_duress_orphan(datadir))
+                };
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    !reconcile.is_finished(),
+                    "the reconcile ran inside the enrollment (disarm: {})",
+                    disarm_reconcile
+                );
+
+                resume.send(()).unwrap();
+                persist.await.unwrap().expect("the enrollment completes");
+                assert_eq!(reconcile.await.unwrap(), Ok(false));
+            });
+
+            let st = DuressLocalState::load(&root).unwrap();
+            assert!(st.enrolled && !st.arming);
+            assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+            let settings: Settings = serde_json::from_slice(
+                &std::fs::read(root.join("bitcoin").join(SETTINGS_FILE_NAME)).unwrap(),
+            )
+            .unwrap();
+            let cube = &settings.cubes[0];
+            assert!(
+                crate::services::unlock::marker::verify(
+                    &root,
+                    ChainId::Bitcoin,
+                    &cube.id,
+                    cube.duress_slot_file.as_deref(),
+                    "4321",
+                    None,
+                ),
+                "the duress PIN no longer opens the Cube (disarm: {})",
+                disarm_reconcile
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// A sibling tab's sign-in read "not enrolled" for this same account just
+    /// before Home enrolled it, and its reconcile then waited for that
+    /// enrollment to be persisted. The server's answer is older than the
+    /// enrollment it would disarm, so the reconcile leaves it armed, as it
+    /// does for a read taken while the enrollment was still being persisted.
+    /// One whose read came after the enrollment still disarms it.
+    #[test]
+    fn a_disarm_read_before_an_enrollment_of_the_same_account_leaves_it_armed() {
+        let root = temp_root("stale-disarm");
+        let mut bitcoin =
+            CubeSettings::new_with_raw_id("btc".to_string(), "btc".to_string(), ChainId::Bitcoin);
+        bitcoin.created_at = 1_700_000_000;
+        write_settings(&root, "bitcoin", vec![bitcoin]);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let duress_pin_opens = || {
+            let settings: Settings = serde_json::from_slice(
+                &std::fs::read(root.join("bitcoin").join(SETTINGS_FILE_NAME)).unwrap(),
+            )
+            .unwrap();
+            let cube = &settings.cubes[0];
+            crate::services::unlock::marker::verify(
+                &root,
+                ChainId::Bitcoin,
+                &cube.id,
+                cube.duress_slot_file.as_deref(),
+                "4321",
+                None,
+            )
+        };
+
+        let read_before = crate::services::duress::enrollment_revision(&root);
+        block_on(persist_duress_enrollment(
+            datadir.clone(),
+            zeroize::Zeroizing::new("4321".to_string()),
+            zeroize::Zeroizing::new("code".to_string()),
+            Some("acct-1".to_string()),
+        ))
+        .expect("the enrollment completes");
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir.clone(),
+                "acct-1".to_string(),
+                read_before,
+            )),
+            Ok(false)
+        );
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+        assert!(
+            duress_pin_opens(),
+            "the duress PIN no longer opens the Cube"
+        );
+
+        // A read taken while an enrollment is still being persisted is just
+        // as old: the revision moves when the enrollment ends.
+        let (reached, resume) = persist_seam::install(&root);
+        let read_during = block_on(async {
+            let persist = tokio::spawn(persist_duress_enrollment(
+                datadir.clone(),
+                zeroize::Zeroizing::new("4321".to_string()),
+                zeroize::Zeroizing::new("code".to_string()),
+                Some("acct-1".to_string()),
+            ));
+            reached.await.expect("the enrollment reaches the seam");
+            let read_during = crate::services::duress::enrollment_revision(&root);
+            resume.send(()).unwrap();
+            persist.await.unwrap().expect("the enrollment completes");
+            read_during
+        });
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir.clone(),
+                "acct-1".to_string(),
+                read_during,
+            )),
+            Ok(false)
+        );
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+        assert!(
+            duress_pin_opens(),
+            "the duress PIN no longer opens the Cube after a read mid-enrollment"
+        );
+
+        let read_after = crate::services::duress::enrollment_revision(&root);
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir,
+                "acct-1".to_string(),
+                read_after
+            )),
+            Ok(true)
+        );
+        assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        assert!(!duress_pin_opens());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An enrollment that fails records none, so it does not make a disable
+    /// read before it look older than this device's enrollment. Here the
+    /// account is enrolled, a second enrollment is refused (a Cube sits on a
+    /// chain this build cannot run), and the disable the server reported
+    /// before it still disarms.
+    #[test]
+    fn a_failed_enrollment_does_not_hold_back_a_disable_read_before_it() {
+        let root = temp_root("failed-enrol");
+        let main = armed_cube(&root, "main", ChainId::Bitcoin, "8765");
+        write_settings(&root, "bitcoin", vec![main.clone()]);
+        enrolled_state(&root);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let read_before = crate::services::duress::enrollment_revision(&root);
+
+        // A dormant-chain Cube appears: the enrollment is refused whole.
+        let mut fork = CubeSettings::new_with_raw_id(
+            "fork".to_string(),
+            "fork".to_string(),
+            ChainId::BitcoinBlake2b,
+        );
+        fork.created_at = 1_700_000_000;
+        write_settings(&root, "bitcoin-blake2b", vec![fork]);
+        block_on(persist_duress_enrollment(
+            datadir.clone(),
+            zeroize::Zeroizing::new("4321".to_string()),
+            zeroize::Zeroizing::new("code".to_string()),
+            Some("acct-1".to_string()),
+        ))
+        .expect_err("the enrollment is refused");
+        assert_eq!(
+            crate::services::duress::enrollment_revision(&root),
+            read_before,
+            "a failed enrollment moved the revision"
+        );
+
+        // The Cube is gone again; the disable read before all this applies.
+        std::fs::remove_dir_all(root.join("bitcoin-blake2b")).unwrap();
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir,
+                "acct-1".to_string(),
+                read_before
+            )),
+            Ok(true)
+        );
+        assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        assert!(!crate::services::unlock::marker::verify(
+            &root,
+            ChainId::Bitcoin,
+            &main.id,
+            main.duress_slot_file.as_deref(),
+            "8765",
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two reconciles hold the same read of one disable (the stream's event
+    /// and a sign-in check, say). The first fails; the second must still
+    /// disarm. A failed disarm that moved the revision would make the second
+    /// keep the enrollment, and its duress PIN would stay live.
+    #[test]
+    fn a_failed_disarm_is_retried_by_a_reconcile_holding_the_same_read() {
+        let root = temp_root("failed-disarm");
+        let main = armed_cube(&root, "main", ChainId::Bitcoin, "8765");
+        let fork = armed_cube(&root, "fork", ChainId::BitcoinBlake2b, "8765");
+        write_settings(&root, "bitcoin", vec![main.clone()]);
+        write_settings(&root, "bitcoin-blake2b", vec![fork]);
+        enrolled_state(&root);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let seen = crate::services::duress::enrollment_revision(&root);
+
+        // Refused by the preflight: a Cube on a chain this build cannot run.
+        block_on(reconcile_duress_disarm(
+            datadir.clone(),
+            "acct-1".to_string(),
+            seen,
+        ))
+        .expect_err("the first disarm fails");
+        assert!(DuressLocalState::load(&root).unwrap().enrolled);
+
+        std::fs::remove_dir_all(root.join("bitcoin-blake2b")).unwrap();
+        assert_eq!(
+            block_on(reconcile_duress_disarm(datadir, "acct-1".to_string(), seen)),
+            Ok(true),
+            "the failed disarm blocked its own retry"
+        );
+        assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        assert!(!crate::services::unlock::marker::verify(
+            &root,
+            ChainId::Bitcoin,
+            &main.id,
+            main.duress_slot_file.as_deref(),
+            "8765",
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The user finishes the wizard, and the enrollment waits for another
+    /// duress operation to release the lock. They sign out during the wait.
+    /// The completion was checked against its session before the wait began,
+    /// so the enrollment asks again once it holds the lock, and writes
+    /// nothing: no breadcrumb, no marker, no account recorded. With the
+    /// session still there, the same call enrolls.
+    #[test]
+    fn an_enrollment_whose_session_ended_while_it_waited_writes_nothing() {
+        use crate::app::state::connect::account::SessionWatch;
+
+        let root = temp_root("enrol-after-sign-out");
+        let mut bitcoin =
+            CubeSettings::new_with_raw_id("btc".to_string(), "btc".to_string(), ChainId::Bitcoin);
+        bitcoin.created_at = 1_700_000_000;
+        write_settings(&root, "bitcoin", vec![bitcoin]);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let before = snapshot(&root);
+        let revision = crate::services::duress::enrollment_revision(&root);
+        let enroll = |session: SessionWatch| {
+            persist_duress_enrollment_in_session(
+                datadir.clone(),
+                zeroize::Zeroizing::new("4321".to_string()),
+                zeroize::Zeroizing::new("code".to_string()),
+                Some("acct-1".to_string()),
+                Some(session),
+            )
+        };
+
+        let (session, changes) = SessionWatch::detached();
+        let outcome = block_on(async {
+            let operation = crate::services::duress::lock_operation().await;
+            let persist = tokio::spawn(enroll(session));
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!persist.is_finished(), "the enrollment did not wait");
+            // The user signs out.
+            changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(operation);
+            persist.await.unwrap()
+        });
+        assert_eq!(outcome, Ok(false));
+        assert_eq!(snapshot(&root), before, "the enrollment wrote something");
+        assert_eq!(
+            DuressLocalState::load(&root).unwrap(),
+            DuressLocalState::default()
+        );
+        assert_eq!(
+            crate::services::duress::enrollment_revision(&root),
+            revision
+        );
+
+        let (session, _changes) = SessionWatch::detached();
+        assert_eq!(block_on(enroll(session)), Ok(true));
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The session can also end during the preflight, which checks the
+    /// duress PIN against every Cube and takes about a second for each. That
+    /// is before the first write, so the enrollment still writes nothing.
+    #[test]
+    fn an_enrollment_whose_session_ended_during_its_preflight_writes_nothing() {
+        use crate::app::state::connect::account::SessionWatch;
+
+        let root = temp_root("enrol-sign-out-preflight");
+        let mut bitcoin =
+            CubeSettings::new_with_raw_id("btc".to_string(), "btc".to_string(), ChainId::Bitcoin);
+        bitcoin.created_at = 1_700_000_000;
+        write_settings(&root, "bitcoin", vec![bitcoin]);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let before = snapshot(&root);
+        let revision = crate::services::duress::enrollment_revision(&root);
+
+        let (session, changes) = SessionWatch::detached();
+        let (reached, resume) = persist_seam::install_at(&root, persist_seam::At::Preflighted);
+        let outcome = block_on(async {
+            let persist = tokio::spawn(persist_duress_enrollment_in_session(
+                datadir.clone(),
+                zeroize::Zeroizing::new("4321".to_string()),
+                zeroize::Zeroizing::new("code".to_string()),
+                Some("acct-1".to_string()),
+                Some(session),
+            ));
+            reached
+                .await
+                .expect("the enrollment never passed its preflight");
+            // The user signs out.
+            changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = resume.send(());
+            persist.await.unwrap()
+        });
+        assert_eq!(outcome, Ok(false));
+        // The PIN check leaves its throttle's lock file, which is empty and
+        // says nothing about duress.
+        let mut after = snapshot(&root);
+        after.retain(|(path, _)| !path.ends_with("unlock-throttle.lock"));
+        assert_eq!(after, before, "the enrollment wrote something");
+        assert_eq!(
+            DuressLocalState::load(&root).unwrap(),
+            DuressLocalState::default()
+        );
+        assert_eq!(
+            crate::services::duress::enrollment_revision(&root),
+            revision
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A remote lock is written without waiting for a duress operation, so
+    /// one can commit while a disarm is clearing Cubes. The disarm's state
+    /// reset, which comes last, must not take the lock with it: the device
+    /// would relaunch unlocked under a lock the server still holds.
+    #[test]
+    fn a_disarm_leaves_a_remote_lock_written_during_it() {
+        let root = temp_root("disarm-remote-lock");
+        let main = armed_cube(&root, "main", ChainId::Bitcoin, "8765");
+        write_settings(&root, "bitcoin", vec![main.clone()]);
+        enrolled_state(&root);
+        // The lock another account's stream raised, as its task writes it.
+        let mut st = DuressLocalState::load(&root).unwrap();
+        st.active = true;
+        st.record_remote_lock_account(Some("acct-7".to_string()), None);
+        st.save(&root).unwrap();
+
+        block_on(clear_duress_enrollment(CoincubeDirectory::new(
+            root.clone(),
+        )))
+        .expect("the disarm completes");
+
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(!st.enrolled && st.account_id.is_none());
+        assert!(st.duress_code.is_none());
+        assert!(st.active, "the disarm unlocked the device");
+        assert_eq!(st.lock_account(), Some("acct-7"));
+        assert!(!crate::services::unlock::marker::verify(
+            &root,
+            ChainId::Bitcoin,
+            &main.id,
+            main.duress_slot_file.as_deref(),
+            "8765",
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The launch-time reconcilers reach `clear_duress_enrollment` through the
     /// same preflight: they surface the refusal and mutate nothing.
     #[test]
@@ -16002,6 +16585,7 @@ mod duress_chain_identity_tests {
         let err = block_on(reconcile_duress_disarm(
             CoincubeDirectory::new(root.clone()),
             "acct-1".to_string(),
+            crate::services::duress::enrollment_revision(&root),
         ))
         .expect_err("disarm reconcile must refuse");
         assert_eq!(err, DURESS_DORMANT_CHAIN_MSG);

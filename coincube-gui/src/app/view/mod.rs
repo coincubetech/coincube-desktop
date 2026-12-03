@@ -556,6 +556,17 @@ pub fn dashboard_shell<'a, T: Into<Element<'a, Message>>>(
     )
 }
 
+/// Whether the sidebar shows "No Recovery Kit · Review". One rule decides
+/// it ([`crate::app::settings::backup_needs_attention`]): no Recovery Kit,
+/// and a recovery phrase never confirmed at creation. The badge is this
+/// device's record, the one the kit row shows before Connect answers.
+pub(crate) fn backup_attention(cache: &Cache) -> bool {
+    crate::app::settings::backup_needs_attention(
+        settings::general::device_kit_badge(cache),
+        cache.current_cube_backed_up,
+    )
+}
+
 fn dashboard_shell_with_info<'a>(
     menu: &'a Menu,
     cache: &'a Cache,
@@ -563,11 +574,7 @@ fn dashboard_shell_with_info<'a>(
     cube_name: &'a str,
     lightning_address: Option<&'a str>,
 ) -> Element<'a, Message> {
-    // Passkey Cubes used to be exempt from this banner, because there was no
-    // way for one to back its seed up. There is now (**I11**), so an
-    // un-backed-up passkey Cube gets the same nudge as any other — it is the
-    // Cube that most needs it.
-    let show_backup_warning = !cache.current_cube_backed_up;
+    let show_backup_warning = backup_attention(cache);
     let nav_ctx = nav::NavContext {
         cube_name,
         lightning_address,
@@ -1968,5 +1975,70 @@ mod loading_placeholder_tests {
             let centre = |r: iced::Rectangle| r.x + r.width / 2.0;
             assert!((centre(title) - centre(cube)).abs() <= 1.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_attention_tests {
+    use super::*;
+    use crate::app::settings::ConnectKitHolds;
+    use crate::app::state::preferences::BalancePrivacy;
+    use crate::app::view::{nav::shell::capture_tests, shared::landing::capture};
+    use coincube_ui::locale::{render_in, Language};
+
+    fn cache(kit: Option<ConnectKitHolds>, backed_up: bool) -> Cache {
+        let mut cache = capture_tests::cache(false, BalancePrivacy::Shown);
+        cache.has_vault = true;
+        cache.has_imported_bitcoin = false;
+        cache.recovery_kit_file = None;
+        cache.recovery_kit_password_backed_up = false;
+        cache.created_with_recovery_kit = false;
+        cache.recovery_kit_last_backed_up_descriptor_fingerprint = None;
+        cache.recovery_kit_last_backed_up_keychain_descriptor_fingerprint = None;
+        cache.recovery_kit_connect_holds = kit;
+        cache.current_cube_backed_up = backed_up;
+        cache
+    }
+
+    fn sidebar(cache: &Cache, language: Language) -> capture::Inspection {
+        let menu = Menu::Cube(crate::app::menu::CubeSubMenu::Overview);
+        render_in(language, || {
+            capture::inspect_full_window(
+                "sidebar-backup-attention",
+                dashboard(&menu, cache, Column::new()),
+                (1440, 900),
+                "dark",
+                theme::Theme::dark(),
+            )
+        })
+    }
+
+    /// A Full kit and a phrase never confirmed: nothing to warn about. No
+    /// kit and no confirmed phrase: "No Recovery Kit", in both languages.
+    #[test]
+    fn the_sidebar_warns_only_without_a_kit_or_a_confirmed_phrase() {
+        let full = cache(Some(ConnectKitHolds::SeedAndDescriptor), false);
+        assert_eq!(
+            settings::general::device_kit_badge(&full),
+            crate::app::settings::KitBadge::Full
+        );
+        assert!(!backup_attention(&full));
+        let page = sidebar(&full, Language::English);
+        assert!(!page.contains("No Recovery Kit") && !page.contains("Backup not confirmed"));
+
+        let confirmed = cache(Some(ConnectKitHolds::Nothing), true);
+        assert!(!backup_attention(&confirmed));
+
+        let none = cache(Some(ConnectKitHolds::Nothing), false);
+        assert_eq!(
+            settings::general::device_kit_badge(&none),
+            crate::app::settings::KitBadge::NoKit
+        );
+        assert!(backup_attention(&none));
+        let page = sidebar(&none, Language::English);
+        assert!(page.contains("No Recovery Kit") && page.contains("Review"));
+        assert!(!page.contains("Backup not confirmed"));
+        let page = sidebar(&none, Language::Spanish);
+        assert!(page.contains("Sin Kit de recuperación") && page.contains("Revisar"));
     }
 }

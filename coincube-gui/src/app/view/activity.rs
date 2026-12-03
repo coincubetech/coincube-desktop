@@ -513,17 +513,13 @@ impl Entry {
 
     pub fn psbt(tx: SpendTx) -> Self {
         let txid = tx.psbt.unsigned_tx.compute_txid();
-        let sigs = tx.sigs.primary_path();
-        let signer_status = if sigs.sigs_count >= sigs.threshold {
-            format!(
-                "Ready for review · {} of {} signatures",
-                sigs.sigs_count, sigs.threshold
-            )
+        // Read as the PSBTs page reads it: ready on any path, or with each
+        // coin signed on a path of its own.
+        let (signed, threshold) = crate::app::view::vault::psbts::reported_progress(&tx);
+        let signer_status = if tx.counted_ready() {
+            format!("Ready for review · {signed} of {threshold} signatures")
         } else {
-            format!(
-                "Awaiting signatures · {} of {} collected",
-                sigs.sigs_count, sigs.threshold
-            )
+            format!("Awaiting signatures · {signed} of {threshold} collected")
         };
         Self {
             id: format!("vault:psbt:{txid}"),
@@ -532,7 +528,7 @@ impl Entry {
             timestamp: tx.updated_at.unwrap_or(0) as u64,
             direction: DirectionFilter::Sent,
             status: StatusFilter::Pending,
-            status_label: format!("{}/{} signed", sigs.sigs_count, sigs.threshold),
+            status_label: format!("{signed}/{threshold} signed"),
             status_note: None,
             title: tx
                 .labels
@@ -1818,10 +1814,7 @@ fn identifier_row<'a>(index: usize, name: &'static str, value: &str) -> Element<
 /// with its signers instead.
 fn next_step(entry: &Entry, replaceable: bool) -> Option<&'static str> {
     match &entry.target {
-        ActivityTarget::Psbt(tx) => {
-            let path = tx.sigs.primary_path();
-            (path.sigs_count >= path.threshold).then_some("Review and broadcast")
-        }
+        ActivityTarget::Psbt(tx) => tx.counted_ready().then_some("Review and broadcast"),
         // The Vault screen offers a replacement only on a wallet that
         // supports it, while unconfirmed, and with a known fee (otherwise
         // coins may be missing).
@@ -2011,13 +2004,7 @@ fn push_detail_rail_disclosure<'a>(
 
 fn detail_pane<'a>(activity: &'a Activity, entry: &Entry, cache: &'a Cache) -> Column<'a, Message> {
     let masked = cache.balance_amounts_masked();
-    let needs_signatures = matches!(
-        &entry.target,
-        ActivityTarget::Psbt(tx) if {
-            let path = tx.sigs.primary_path();
-            path.sigs_count < path.threshold
-        }
-    );
+    let needs_signatures = matches!(&entry.target, ActivityTarget::Psbt(tx) if !tx.counted_ready());
     let close = Action::new(
         DETAIL_CLOSE_ID,
         container(glyph::glyph(glyph::CLOSE, 18.0, glyph::muted))
@@ -2096,7 +2083,7 @@ fn detail_pane<'a>(activity: &'a Activity, entry: &Entry, cache: &'a Cache) -> C
 
     // A PSBT still collecting signatures leads with its signers (`.dsec`).
     if let (true, ActivityTarget::Psbt(tx)) = (needs_signatures, &entry.target) {
-        let path = tx.sigs.primary_path();
+        let (signed, threshold) = crate::app::view::vault::psbts::reported_progress(tx);
         detail = detail
             .push(Space::new().height(Length::Fixed(20.0)))
             .push(words(
@@ -2116,20 +2103,17 @@ fn detail_pane<'a>(activity: &'a Activity, entry: &Entry, cache: &'a Cache) -> C
             .push(rule::horizontal(1))
             .push(fact(
                 localized_copy("Required"),
-                format!("{} signatures", path.threshold),
+                format!("{} signatures", threshold),
                 false,
             ))
             .push(fact(
                 localized_copy("Collected"),
-                format!("{} signatures", path.sigs_count),
+                format!("{} signatures", signed),
                 false,
             ))
             .push(fact(
                 localized_copy("Remaining"),
-                format!(
-                    "{} signatures",
-                    path.threshold.saturating_sub(path.sigs_count)
-                ),
+                format!("{} signatures", threshold.saturating_sub(signed)),
                 false,
             ))
             .push(Space::new().height(Length::Fixed(16.0)))
@@ -2194,12 +2178,12 @@ fn detail_pane<'a>(activity: &'a Activity, entry: &Entry, cache: &'a Cache) -> C
         entry.signer_status.as_ref().filter(|_| !needs_signatures),
         &entry.target,
     ) {
-        let path = tx.sigs.primary_path();
+        let (signed, threshold) = crate::app::view::vault::psbts::reported_progress(tx);
         detail = detail.push(completed_psbt_disclosure(
             &entry.id,
             signer_status,
-            path.threshold,
-            path.sigs_count,
+            threshold,
+            signed,
         ));
     }
     detail
@@ -2576,6 +2560,37 @@ mod tests {
         view::shared::landing::capture,
     };
     use crate::chain::ChainId;
+
+    /// An unbroadcast spend's row reads the counts as the PSBTs page does:
+    /// fully signed on any path, or with each coin signed on a path of its
+    /// own, it is ready for review and not waiting for signatures.
+    #[test]
+    fn a_psbt_row_reads_the_counts_as_the_psbts_page_does() {
+        let mut tx = crate::app::state::vault::psbts::tests::spend_tx();
+        tx.status = crate::daemon::model::SpendStatus::Pending;
+        let threshold = tx.sigs.primary_path().threshold;
+
+        let entry = Entry::psbt(tx.clone());
+        assert_eq!(entry.status_label, format!("0/{threshold} signed"));
+        assert!(entry
+            .signer_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("Awaiting signatures")));
+        assert_eq!(next_step(&entry, false), None);
+
+        tx.mixed_paths_ready = true;
+        assert!(tx.path_ready().is_none());
+        let entry = Entry::psbt(tx);
+        assert_eq!(
+            entry.status_label,
+            format!("{threshold}/{threshold} signed")
+        );
+        assert_eq!(
+            entry.signer_status.as_deref(),
+            Some(format!("Ready for review · {threshold} of {threshold} signatures").as_str())
+        );
+        assert_eq!(next_step(&entry, false), Some("Review and broadcast"));
+    }
 
     /// Activity fills the shell's content area below the top bar and its
     /// 1px rule.
