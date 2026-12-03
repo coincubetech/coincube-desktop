@@ -7846,6 +7846,15 @@ mod tests {
             assert_eq!(home.current_view.step, 3, "Sent");
         }
 
+        /// Starts a new attempt on Amount while `home`'s send is out, as Edit
+        /// once did. No message does this mid-send any more, so tests of a
+        /// late result call it directly.
+        fn replace_attempt_on_amount(home: &mut GlobalHome) {
+            home.invalidate_transfer_destination();
+            home.is_sending = false;
+            home.current_view.previous();
+        }
+
         /// The Vault broadcast's result belongs to the transfer that was
         /// confirmed. Arriving once that attempt was replaced, on Amount or
         /// on a new Review, it neither advances the step, ends the new
@@ -7895,9 +7904,7 @@ mod tests {
                         })
                     },
                 };
-                home.invalidate_transfer_destination();
-                home.is_sending = false;
-                home.current_view.previous();
+                replace_attempt_on_amount(&mut home);
                 assert_eq!(home.current_view.step, 1);
                 let produced = settle(&mut home, &daemon, &cache, home_message(late()));
                 assert!(produced.is_empty(), "{:?}", produced);
