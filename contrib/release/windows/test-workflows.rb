@@ -1,6 +1,10 @@
 #!/usr/bin/env ruby
 # Structural regression checks use Ruby's standard-library YAML parser.
 require 'yaml'
+require 'rexml/document'
+
+# The workflow files contain non-ASCII text; do not depend on the shell locale.
+Encoding.default_external = Encoding::UTF_8
 
 root = File.expand_path('../../..', __dir__)
 checks = 0
@@ -219,4 +223,27 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
       bound['run'].include?('[ -z "$EXPECTED_DIGEST" ]'), 'checksums MSI digest source')
   end
 end
+# WiX: the advertised Start menu shortcut needs its own MSI Icon table entry.
+wxs_path = File.join(root, 'contrib/release/wix/main.wxs')
+wxs = begin
+  REXML::Document.new(File.read(wxs_path))
+rescue REXML::ParseException => e
+  abort "main.wxs does not parse as XML: #{e.message.lines.first}"
+end
+check.call(wxs.root, 'main.wxs has no root element')
+wix = { 'w' => 'http://schemas.microsoft.com/wix/2006/wi' }
+shortcut = REXML::XPath.first(wxs, "//w:Shortcut[@Id='StartMenuShortcut']", wix)
+check.call(shortcut, 'main.wxs lacks the StartMenuShortcut Shortcut')
+icon_id = shortcut.attributes['Icon']
+check.call(icon_id && !icon_id.empty?, 'StartMenuShortcut has no Icon attribute')
+icon = REXML::XPath.match(wxs, '//w:Icon', wix).find { |i| i.attributes['Id'] == icon_id }
+check.call(icon, "StartMenuShortcut names Icon #{icon_id.inspect}, which main.wxs does not define")
+check.call(icon_id.end_with?('.exe'), "StartMenuShortcut icon Id #{icon_id.inspect} must end in .exe")
+source = icon.attributes['SourceFile'].to_s
+check.call(source.start_with?('$(var.CargoTargetBinDir)') && source.end_with?('\\coincube.exe'),
+  "StartMenuShortcut icon SourceFile #{source.inspect} must be $(var.CargoTargetBinDir)\\coincube.exe")
+arp = REXML::XPath.first(wxs, "//w:Property[@Id='ARPPRODUCTICON']", wix)
+check.call(arp && arp.attributes['Value'] == 'AppIcon', 'ARPPRODUCTICON must remain AppIcon')
+check.call(REXML::XPath.first(wxs, "//w:Icon[@Id='AppIcon']", wix), 'main.wxs lost the AppIcon Icon element')
+
 puts "PASS: #{checks} Windows workflow checks"
