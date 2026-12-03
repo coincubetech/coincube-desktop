@@ -712,8 +712,10 @@ pub async fn import_psbt(
     Ok(())
 }
 
-/// Whether the wallet's spend analysis can read the signatures of `psbt`: as
-/// a whole, or input by input when its inputs carry different signers.
+/// Whether the wallet's spend analysis can read the signatures of `psbt`: the
+/// analysis of the whole PSBT passes, or it refuses the PSBT only as
+/// inconsistent (`InconsistentPsbt`) and every input has the same `nSequence`,
+/// so the inputs differ only in their signers.
 ///
 /// A device may sign only the inputs it can, and the daemon merges signatures
 /// input by input, so such a PSBT is read at its least signed input, as the
@@ -725,13 +727,11 @@ fn signatures_readable(
 ) -> bool {
     match desc.spend_info(psbt) {
         Ok(_) => true,
-        Err(coincube_core::descriptors::CoincubeDescError::InconsistentPsbt) => {
-            psbt.unsigned_tx
-                .input
-                .windows(2)
-                .all(|pair| pair[0].sequence == pair[1].sequence)
-                && crate::daemon::model::per_input_spend_info(desc, psbt).is_ok()
-        }
+        Err(coincube_core::descriptors::CoincubeDescError::InconsistentPsbt) => psbt
+            .unsigned_tx
+            .input
+            .windows(2)
+            .all(|pair| pair[0].sequence == pair[1].sequence),
         Err(_) => false,
     }
 }
