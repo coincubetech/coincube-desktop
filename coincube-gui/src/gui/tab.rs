@@ -11609,4 +11609,109 @@ mod launcher_sibling_sign_in_tests {
             let _ = std::fs::remove_dir_all(root);
         }
     }
+
+    /// COIN-701. A Connect request Home sent with its own bearer is answered
+    /// 401 only after a sibling signed in to the same account and saved its
+    /// new session. The refusal belongs to the replaced session: Home keeps
+    /// the sibling's bearer and is not signed out, and the account's saved
+    /// session in `connect.json` survives the scrub a sign-out would run.
+    #[test]
+    fn a_late_session_end_from_before_a_same_account_sign_in_keeps_the_new_session() {
+        use crate::app::view::{
+            DeleteAccountMessage, DeletionFailure, YourNameFailure, YourNameMessage,
+        };
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{update_connect_cache, CacheAccountAction, ConnectCache},
+        };
+
+        for request in ["deletion status", "deletion request", "your name"] {
+            let root = temp_root("late-401");
+            let btc_dir = CoincubeDirectory::new(root.clone()).network_directory(ChainId::Bitcoin);
+            std::fs::create_dir_all(btc_dir.path()).unwrap();
+            let sibling_session = AccessTokenResponse {
+                access_token: "sibling-bearer".into(),
+                refresh_token: "sibling-refresh".into(),
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(update_connect_cache(
+                    &btc_dir,
+                    &sibling_session,
+                    "fixture@example.invalid",
+                    CacheAccountAction::NewLogin,
+                ))
+                .unwrap();
+            let mut tab = enrolling_home_tab(&root, 7);
+
+            let account = &mut home(&mut tab).connect_account;
+            let refused = match request {
+                "deletion status" => {
+                    let seq = account.delete_account.open();
+                    ConnectAccountMessage::DeleteAccount(DeleteAccountMessage::StatusLoaded(
+                        Err(DeletionFailure::SessionEnded),
+                        seq,
+                    ))
+                }
+                "deletion request" => {
+                    let seq = account.delete_account.open();
+                    assert!(account
+                        .delete_account
+                        .status_loaded(Ok(None), seq)
+                        .is_none());
+                    account.delete_account.review(true);
+                    let seq = account.delete_account.begin_request().unwrap();
+                    ConnectAccountMessage::DeleteAccount(DeleteAccountMessage::Requested(
+                        Err(DeletionFailure::SessionEnded),
+                        seq,
+                    ))
+                }
+                _ => {
+                    let seq = account.your_name.begin_load();
+                    account.your_name.loaded(Ok(Some("Alice".into())), seq);
+                    account.your_name.edit("Bob".into());
+                    let (_, seq) = account.your_name.begin_save().unwrap();
+                    ConnectAccountMessage::YourName(YourNameMessage::Saved(
+                        Err(YourNameFailure::SessionEnded),
+                        seq,
+                    ))
+                }
+            };
+
+            sign_in(&mut tab, 7, "sibling-bearer");
+            drop(drain(home(&mut tab).update(home::Message::View(
+                home::ViewMessage::ConnectAccount(refused),
+            ))));
+
+            let account = &home(&mut tab).connect_account;
+            assert!(
+                !matches!(account.step, ConnectFlowStep::Login { .. }),
+                "{}: Home was signed out",
+                request
+            );
+            assert!(account.signed_out_by.is_none(), "{}", request);
+            assert_eq!(
+                account.client.token(),
+                Some("sibling-bearer"),
+                "{}: the sibling's session was dropped",
+                request
+            );
+            let saved = ConnectCache::from_file(&btc_dir).unwrap();
+            let entry = saved
+                .accounts
+                .iter()
+                .find(|a| a.email == "fixture@example.invalid")
+                .unwrap();
+            assert_eq!(
+                entry.tokens.access_token, "sibling-bearer",
+                "{}: the sibling's saved session was scrubbed",
+                request
+            );
+            assert_eq!(entry.tokens.refresh_token, "sibling-refresh", "{}", request);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
 }
