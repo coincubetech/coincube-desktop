@@ -4149,6 +4149,14 @@ impl App {
                 .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                 .clone(),
             recovery_kit_password_backed_up: cube_settings.recovery_kit_password_backed_up,
+            recovery_kit_file: cube_settings.recovery_kit_file.clone(),
+            recovery_kit_connect_holds: cube_settings.recovery_kit_connect_holds,
+            passkey_cube: cube_settings.is_passkey_cube(),
+            connect_registered: cube_settings.is_connect_registered(),
+            created_with_recovery_kit: cube_settings
+                .creation_recovery_kit
+                .as_ref()
+                .is_some_and(|kit| kit.has_seed),
             ..Default::default()
         };
 
@@ -7130,6 +7138,9 @@ impl App {
                     .recovery_kit_last_backed_up_keychain_descriptor_fingerprint = cube
                     .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                     .clone();
+                self.cache.recovery_kit_file = cube.recovery_kit_file.clone();
+                self.cache.recovery_kit_connect_holds = cube.recovery_kit_connect_holds;
+                self.cache.connect_registered = cube.is_connect_registered();
                 self.cube_settings = cube.clone();
                 self.panels.global_home.imported_installed = self
                     .cube_settings
@@ -10074,24 +10085,6 @@ impl App {
                 }
             }
 
-            // Intercept the mnemonic backup completion so the "not backed up"
-            // warning banners on the Vault home screens disappear
-            // immediately. Route the message directly to the global settings
-            // panel (rather than `current_mut()`) so the backup flow still
-            // transitions to Completed and scrubs `backup_mnemonic` even if
-            // the user navigated away from Settings before the async write
-            // resolved.
-            msg @ Message::View(view::Message::Settings(
-                view::SettingsMessage::BackupMasterSeedUpdated,
-            )) => {
-                self.cache.current_cube_backed_up = true;
-                self.cube_settings.backed_up = true;
-                return self
-                    .panels
-                    .global_settings
-                    .update(self.daemon.clone(), &self.cache, msg);
-            }
-
             // Cube Recovery Kit dispatch. Handled at App level because
             // the handler needs the authenticated CoincubeClient, the
             // Connect numeric cube id, and the live Wallet — none of
@@ -10100,6 +10093,12 @@ impl App {
             // pattern at `state/connect/cube_members.rs:79`.
             Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(msg))) => {
                 return self.route_recovery_kit(msg);
+            }
+
+            // Backup › Advanced › Vault descriptor: the App holds the Vault
+            // whose descriptor is shown.
+            Message::View(view::Message::Settings(view::SettingsMessage::VaultDescriptor(msg))) => {
+                return self.route_vault_descriptor(msg);
             }
 
             // Inline Cube rename on Settings → Display & appearance. Mirrors

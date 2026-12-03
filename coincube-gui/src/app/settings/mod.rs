@@ -4,6 +4,11 @@ pub mod bitcoin_import;
 pub use bitcoin_import::{BitcoinImport, BitcoinImportStage, ImportedWalletAttachment};
 pub mod display;
 pub mod fiat;
+pub mod kit_badge;
+pub use kit_badge::{
+    backup_needs_attention, kit_badge, ConnectKitHolds, DeviceKitRecord, KitAction, KitBadge,
+    KitCoverage, KitFacts, KitPresence, KitTone, RecoveryKitFileRecord,
+};
 pub mod preferences;
 pub mod system_accessibility;
 pub mod unit;
@@ -998,6 +1003,34 @@ pub struct CubeSettings {
     /// Cubes whose kit was created or removed on another device.
     #[serde(default)]
     pub recovery_kit_password_backed_up: bool,
+    /// The kit file last saved from this device, if any: when, and which
+    /// Vault descriptor it held. Not a secret.
+    ///
+    /// The Connect fields above record kits pushed to Connect. A kit saved
+    /// as a file is recorded here, so a Cube that never registered with
+    /// Connect can still show its Recovery Kit state. Written with
+    /// [`Self::record_recovery_kit_file`], removed with
+    /// [`Self::clear_recovery_kit_file`]. Files written before the field
+    /// existed load as `None`, and `None` writes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_kit_file: Option<RecoveryKitFileRecord>,
+    /// What the copies on Connect hold, the password kit and the phone copy
+    /// together: nothing, a descriptor with no seed, the seed, or the seed
+    /// and a wallet descriptor ([`ConnectKitHolds`]).
+    ///
+    /// `None` until this build has learned it once. Then it is rewritten
+    /// whenever `/recovery-kit/status` loads with a different answer, and
+    /// kept in step when this device uploads a kit or removes one. Once set
+    /// it outranks the older signs beside it: the presence flag and the two
+    /// digest slots cannot bring back a kit Connect says is gone.
+    ///
+    /// The Launcher has no network. Without this it could not tell a kit made
+    /// on another device, or restored here, that holds the Vault from one
+    /// that does not, nor a descriptor with no seed from a kit. Not a secret.
+    /// Files written before the field existed load as `None`, and `None`
+    /// writes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_kit_connect_holds: Option<ConnectKitHolds>,
     /// Whether the one-time "turn on recovery alerts?" consent prompt has been
     /// answered for this Cube's Vault (PLAN-recovery-alerts-cleanup PR 3). Once
     /// `true` — whether the user accepted or declined — the prompt never fires
@@ -1053,6 +1086,17 @@ pub struct CubeSettings {
     /// [`crate::services::unlock::creation_gate::CreationRecoveryKit`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_recovery_kit: Option<crate::services::unlock::creation_gate::CreationRecoveryKit>,
+    /// Set when the user finished Cube creation by **saving a Recovery Kit
+    /// file** in the creation flow itself.
+    ///
+    /// Offline evidence for the creation gate, which a Cube made signed out
+    /// has no other kit to offer. Written once and never cleared, unlike
+    /// [`Self::recovery_kit_file`], which the badge reads and which follows
+    /// the last file saved. See
+    /// [`crate::services::unlock::creation_gate::CreationRecoveryKitFile`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_recovery_kit_file:
+        Option<crate::services::unlock::creation_gate::CreationRecoveryKitFile>,
     /// Whether this Cube was created under the mandatory-backup gate.
     ///
     /// `false` — the serde default — for every Cube that predates it. That is
@@ -1221,10 +1265,13 @@ impl CubeSettings {
             recovery_kit_last_backed_up_descriptor_fingerprint: None,
             recovery_kit_last_backed_up_keychain_descriptor_fingerprint: None,
             recovery_kit_password_backed_up: false,
+            recovery_kit_file: None,
+            recovery_kit_connect_holds: None,
             recovery_alerts_prompt_answered: false,
             spark_stable_balance: None,
             creation_backup_bypass: None,
             creation_recovery_kit: None,
+            creation_recovery_kit_file: None,
             // Set explicitly by the creation flow; `new_*` is also used to
             // reconstruct Cubes in restore paths, which must not be gated.
             creation_backup_required: false,

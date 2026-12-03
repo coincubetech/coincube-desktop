@@ -23,7 +23,6 @@ use coincube_ui::{
 use coincubed::config::ConfigError;
 use tokio::runtime::Handle;
 
-use crate::app::state::settings::recovery_kit::encrypt_and_upload as recovery_kit_upload;
 use crate::chain::{ChainId, ChainIdExt};
 use crate::feature_flags;
 use crate::pin_input;
@@ -59,6 +58,7 @@ use crate::{
 };
 use coincube_core::signer::{MasterSigner, MASTER_SEED_LABEL};
 
+mod creation_kit;
 mod launcher_activity;
 #[cfg(test)]
 pub(crate) mod launcher_capture;
@@ -239,13 +239,14 @@ pub enum State {
 /// # One flow, both unlock methods
 ///
 /// PIN and passkey Cubes run the *same* step machine and get the same three
-/// exits: write the phrase down, create a Recovery Kit, or take the recorded
+/// exits: create a Recovery Kit (where every creation starts, see
+/// [`creation_kit`]), write the phrase down, or take the recorded
 /// acknowledgement. That is only possible because both derive a **12-word**
 /// mnemonic — `generate` and `from_prf_output` produce the same shape, so one
 /// phrase screen and one 12-word restore grid serve both. Nothing here
 /// branches on the unlock method except the copy that has to (a passkey Cube's
-/// folder-copy warning is not the PIN one) and the Kit's availability, which
-/// depends on Connect rather than on the Cube.
+/// folder-copy warning is not the PIN one) and whether the kit can also be
+/// kept on Connect, which depends on the plan and session, not on the Cube.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreationBackupStep {
     /// Intro + security warning; the bool is the "I understand" checkbox.
@@ -268,13 +269,11 @@ pub enum CreationBackupStep {
     /// Cube with whatever evidence was collected. The entry point for every
     /// Cube, whichever unlock method it uses.
     Choice,
-    /// Choosing the Recovery Kit's recovery password. The fields themselves
-    /// live on [`Home`] (`creation_kit_password` and friends) rather than in
-    /// the variant, because this enum is `Clone + PartialEq + Eq` and a
-    /// password has no business being either.
-    KitPassword,
-    /// Registering the Cube with Connect and uploading the Kit.
-    KitUploading,
+    /// "Create your Recovery Kit": every creation starts here. Its progress
+    /// lives on [`Home`] (`creation_kit` and the password fields) rather than
+    /// in the variant, because this enum is `Clone + PartialEq + Eq` and a
+    /// password has no business being either. See [`creation_kit`].
+    Kit(creation_kit::KitStep),
 }
 
 /// A passkey credential that has been registered but whose Cube has **not** been
@@ -540,7 +539,7 @@ pub struct Home {
     /// A ghost import's write in flight: the reclaimed ID and the account
     /// it was listed under.
     ghost_claim: Option<(String, Option<u32>)>,
-    recovery_words: [zeroize::Zeroizing<String>; 12],
+    recovery_words: Box<[zeroize::Zeroizing<String>; 12]>,
     recovery_active_index: Option<usize>,
     /// The recovery form was opened by Import or restore's "Restore from
     /// recovery phrase" path (CDSK-5): a new local seed Cube, with no ghost
@@ -611,8 +610,6 @@ pub struct Home {
     /// Active acceptance of "I've written this password down" — the same gate
     /// the Settings Kit flow applies.
     creation_kit_acknowledged: bool,
-    /// Failure from the Kit upload, shown on the password screen.
-    creation_kit_error: Option<String>,
     /// The backup hub's progress: the seed phrase was written down and its
     /// challenge words typed back. Either this or a Kit lets Continue finish
     /// creation; both are recorded on the Cube when both are done.
@@ -622,6 +619,10 @@ pub struct Home {
     /// upload, so a later account switch cannot misattribute the registration.
     /// `Some` only after Connect confirmed it is holding the seed.
     creation_kit_evidence: Option<(u32, creation_gate::CreationRecoveryKit)>,
+    /// "Create your Recovery Kit": the sealed kit, the file and Connect
+    /// copies saved from it, and the step's view state. No secret. Boxed:
+    /// `Home` lives inline in the tab state, which has a stack budget.
+    creation_kit: Box<creation_kit::CreationKit>,
     /// Active passkey ceremony (webview open, awaiting IPC result).
     passkey_ceremony: Option<PasskeyCeremony>,
     /// Active native macOS passkey ceremony (uses AuthenticationServices).
@@ -822,9 +823,9 @@ impl Home {
                 creation_kit_password: zeroize::Zeroizing::new(String::new()),
                 creation_kit_confirm: zeroize::Zeroizing::new(String::new()),
                 creation_kit_acknowledged: false,
-                creation_kit_error: None,
                 creation_seed_confirmed: false,
                 creation_kit_evidence: None,
+                creation_kit: Default::default(),
                 passkey_ceremony: None,
                 #[cfg(target_os = "macos")]
                 native_passkey_ceremony: None,
@@ -1892,9 +1893,7 @@ impl Home {
             }
             Message::View(ViewMessage::CreationKitRequested) => self.request_creation_kit(),
             Message::View(ViewMessage::CreationKit(msg)) => self.update_creation_kit(msg),
-            Message::View(ViewMessage::CreationKitUploaded(result)) => {
-                self.creation_kit_uploaded(result)
-            }
+            Message::View(ViewMessage::CreationKitFlow(msg)) => self.update_creation_kit_flow(msg),
             Message::View(ViewMessage::CreationBackupContinue) => self.finish_creation_backup(),
             Message::View(ViewMessage::CancelCreationBackup) => {
                 self.abandon_creation_backup();
@@ -2065,13 +2064,19 @@ impl Home {
     }
 
     fn request_creation_backup_bypass(&mut self) -> Task<Message> {
-        // Not while a Kit upload is in flight: its result decides
-        // whether a Cube gets written, and taking the acknowledgement
+        // Not while the kit is being sealed or saved: that result decides
+        // what the Cube is written with, and taking the acknowledgement
         // underneath it would race two finalizers.
-        if matches!(
-            self.state,
-            State::CreationBackup(CreationBackupStep::KitUploading)
-        ) || self.creation_backup_hub().any()
+        //
+        // Never from "Create your Recovery Kit": creation is finished by
+        // saving a kit (design decision, 2 Dec). Only the old backup hub,
+        // which the integration-tests QA runner still drives, offers it.
+        if self.creation_kit_in_flight()
+            || self.creation_backup_hub().any()
+            || matches!(
+                self.state,
+                State::CreationBackup(CreationBackupStep::Kit(_))
+            )
         {
             // A finished backup is written by Continue; the bypass
             // would record "no backup" over it.
@@ -2122,13 +2127,16 @@ impl Home {
     }
 
     fn choose_creation_backup(&mut self) -> Task<Message> {
-        // Never mid-upload: that result decides whether a Cube gets
-        // written, and stepping away underneath it would race two
-        // finalizers.
-        if matches!(
-            self.state,
-            State::CreationBackup(CreationBackupStep::KitUploading)
-        ) {
+        // Never while the kit is being sealed or saved: that result decides
+        // what the Cube is written with. And never from "Create your Recovery
+        // Kit", which has no way to the old hub: "Back up now" is the bypass
+        // screen's.
+        if self.creation_kit_in_flight()
+            || matches!(
+                self.state,
+                State::CreationBackup(CreationBackupStep::Kit(_))
+            )
+        {
             return Task::none();
         }
         if matches!(self.state, State::CreationBackup(_)) {
@@ -2139,58 +2147,13 @@ impl Home {
         Task::none()
     }
 
-    fn request_creation_kit(&mut self) -> Task<Message> {
-        // From the choice screen, or back out of "I'll do this later" —
-        // the acknowledgement is a decision the user may reverse while
-        // the Cube is still unwritten. Never while a Kit is out of
-        // reach: a signed-out session has nowhere to upload one.
-        // Applies to both unlock methods.
-        if !matches!(
+    /// The kit is being sealed, or a copy of it saved: its result decides
+    /// what the Cube is written with.
+    fn creation_kit_in_flight(&self) -> bool {
+        matches!(
             self.state,
-            State::CreationBackup(CreationBackupStep::Choice | CreationBackupStep::Bypass { .. })
-        ) || !self.can_create_recovery_kit()
-            || self.creation_kit_evidence.is_some()
-        {
-            return Task::none();
-        }
-        self.scrub_creation_kit();
-        self.state = State::CreationBackup(CreationBackupStep::KitPassword);
-        Task::none()
-    }
-
-    fn creation_kit_uploaded(
-        &mut self,
-        result: Result<(u32, creation_gate::CreationRecoveryKit), String>,
-    ) -> Task<Message> {
-        // Only the upload this step is waiting on counts.
-        if !matches!(
-            self.state,
-            State::CreationBackup(CreationBackupStep::KitUploading)
-        ) {
-            return Task::none();
-        }
-        match result {
-            Ok(evidence) => {
-                // The Kit is on Connect. Back to the hub, which shows
-                // it as backed up; Continue there writes the Cube with
-                // this evidence (and the phrase's, if confirmed too).
-                self.scrub_creation_kit();
-                self.creating_cube = false;
-                self.creation_kit_evidence = Some(evidence);
-                self.state = State::CreationBackup(CreationBackupStep::Choice);
-                Task::none()
-            }
-            Err(e) => {
-                // Nothing was written. Back to the password screen with
-                // the reason: the user can retry, or take the
-                // acknowledgement instead. Both exits still exist.
-                tracing::warn!("recovery kit upload during creation failed: {}", e);
-                self.creating_cube = false;
-                self.creation_kit_error = Some(e);
-                self.state = State::CreationBackup(CreationBackupStep::KitPassword);
-                Task::none()
-            }
-        }
+            State::CreationBackup(CreationBackupStep::Kit(creation_kit::KitStep::Packing))
+        ) || self.creation_kit.busy()
     }
 
     fn attach_passkey_webview(&mut self, window_id: iced_wry::ExtractedWindowId) -> Task<Message> {
@@ -2400,7 +2363,7 @@ impl Home {
                     | ViewMessage::CancelCreationBackup
                     | ViewMessage::CreationKitRequested
                     | ViewMessage::CreationKit(_)
-                    | ViewMessage::CreationKitUploaded(_)
+                    | ViewMessage::CreationKitFlow(_)
                     | ViewMessage::CreateNetworkMenu(_)
                     | ViewMessage::ShowRestoreHub
                     | ViewMessage::ShowRestorePhone
@@ -2490,6 +2453,7 @@ impl Home {
                     | ViewMessage::CreationBackupContinue
                     | ViewMessage::CreationKitRequested
                     | ViewMessage::CreationKit(_)
+                    | ViewMessage::CreationKitFlow(_)
             )
         ) {
             if let Some(reason) = self.chain_availability(self.network).reason() {
@@ -3215,7 +3179,7 @@ impl Home {
     /// Zeroes the recovery form's words. Each word's buffer is scrubbed as
     /// it is dropped, not merely emptied.
     fn clear_recovery_words(&mut self) {
-        for word in &mut self.recovery_words {
+        for word in self.recovery_words.iter_mut() {
             *word = zeroize::Zeroizing::default();
         }
     }
@@ -5367,12 +5331,14 @@ impl Home {
         };
         self.creation_backup_words = Some(zeroize::Zeroizing::new(words));
         self.reset_creation_backup_progress();
-        self.state = State::CreationBackup(CreationBackupStep::Choice);
+        self.state = State::CreationBackup(CreationBackupStep::Kit(creation_kit::KitStep::Intro));
     }
 
-    /// Continue from the backup hub: write the Cube with every backup the user
-    /// finished there, the confirmed phrase, the Kit, or both. Does nothing
-    /// until at least one is done; "I'll do this later" is the other way out.
+    /// Continue from the backup hub, or Open Cube when "Create your Recovery
+    /// Kit" is done: write the Cube with every backup the user finished, the
+    /// confirmed phrase, the kit file, the kit's Connect copy, or several.
+    /// Does nothing until at least one is done; "I'll do this later" is the
+    /// other way out.
     ///
     /// The two finalizers differ only in what they write — a PIN Cube gets a
     /// device secret and a sealed seed file, a passkey Cube gets neither — so
@@ -5380,14 +5346,28 @@ impl Home {
     fn finish_creation_backup(&mut self) -> Task<Message> {
         if !matches!(
             self.state,
-            State::CreationBackup(CreationBackupStep::Choice)
+            State::CreationBackup(
+                CreationBackupStep::Choice | CreationBackupStep::Kit(creation_kit::KitStep::Done)
+            )
         ) || self.creating_cube
+            || self.creation_kit_in_flight()
         {
             return Task::none();
         }
         let backed_up = self.creation_seed_confirmed;
+        // A Connect copy belongs to the account that made it. The kit step
+        // keeps that account and records the Cube as its own whoever is
+        // signed in now (`creation_kit_records`), so its records stay true.
+        // A copy with no such record of its account cannot be attributed
+        // and is refused. A registration with no Connect copy never blocks:
+        // the file is the kit, and the Cube is written unregistered.
         if let Some((account_id, _)) = &self.creation_kit_evidence {
-            if Some(*account_id) != self.connect_account_id() {
+            let owner_known = self
+                .creation_kit
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.user_id == *account_id);
+            if Some(*account_id) != self.connect_account_id() && !owner_known {
                 self.error = Some(
                     "Sign back in to the Connect account you used to create this Recovery Kit \
                      before continuing. Nothing was written."
@@ -5400,7 +5380,7 @@ impl Home {
             .creation_kit_evidence
             .as_ref()
             .map(|(_, evidence)| evidence.clone());
-        if !backed_up && kit.is_none() {
+        if !backed_up && kit.is_none() && !self.creation_kit.file_saved() {
             return Task::none();
         }
         if self.creating_passkey_cube() {
@@ -5480,7 +5460,7 @@ impl Home {
         // Which methods the hub offers depends on the session, not on the
         // unlock method.
         self.reset_creation_backup_progress();
-        self.state = State::CreationBackup(CreationBackupStep::Choice);
+        self.state = State::CreationBackup(CreationBackupStep::Kit(creation_kit::KitStep::Intro));
         Task::none()
     }
 
@@ -5499,35 +5479,28 @@ impl Home {
         feature_flags::passkey_creation_available()
     }
 
-    /// Whether the creation flow can offer a Recovery Kit.
+    /// The recovery-password screen of "Create your Recovery Kit".
     ///
-    /// The Kit lives on Connect: it needs an authenticated session to upload
-    /// to, and a Cube registered there to hang off. Signed out, neither exists,
-    /// so the exit is hidden rather than shown as a button that cannot work.
-    /// The written-phrase exit is unaffected — that one needs no account.
-    fn can_create_recovery_kit(&self) -> bool {
-        self.connect_account.authenticated_client().is_some()
-    }
-
-    /// The recovery-password screen of the creation Kit branch.
-    ///
-    /// Shares the Settings Kit flow's message type and its screen, so the two
-    /// places a user chooses this password apply the same rules. Variants that
-    /// belong to Settings alone (PIN re-entry, protection-mode choice, removal)
-    /// are inert here.
+    /// Shares the Settings Kit flow's message type, and its password rule
+    /// ([`creation_kit::password_strong_enough`]). Variants that belong to
+    /// Settings alone (PIN re-entry, protection-mode choice, removal) are
+    /// inert here.
     fn update_creation_kit(&mut self, msg: RecoveryKitMessage) -> Task<Message> {
-        if !matches!(self.state, State::CreationBackup(_)) {
+        if !matches!(
+            self.state,
+            State::CreationBackup(CreationBackupStep::Kit(creation_kit::KitStep::Password))
+        ) {
             return Task::none();
         }
         match msg {
             RecoveryKitMessage::PasswordChanged(v) => {
                 self.creation_kit_password = v;
-                self.creation_kit_error = None;
+                self.creation_kit.error = None;
                 Task::none()
             }
             RecoveryKitMessage::ConfirmChanged(v) => {
                 self.creation_kit_confirm = v;
-                self.creation_kit_error = None;
+                self.creation_kit.error = None;
                 Task::none()
             }
             RecoveryKitMessage::AcknowledgeToggled(v) => {
@@ -5535,167 +5508,14 @@ impl Home {
                 Task::none()
             }
             RecoveryKitMessage::Cancel => {
-                // Back to the choice, not out of creation: the user still has
-                // to resolve the gate one way or the other.
-                self.scrub_creation_kit();
-                self.state = State::CreationBackup(CreationBackupStep::Choice);
+                // Back into the kit step, not out of creation: the user still
+                // has to resolve the gate one way or the other.
+                self.cancel_kit_password();
                 Task::none()
             }
-            RecoveryKitMessage::SubmitPassword => self.submit_creation_kit(),
+            RecoveryKitMessage::SubmitPassword => self.start_kit_seal(),
             _ => Task::none(),
         }
-    }
-
-    /// Register the Cube with Connect and upload its Recovery Kit.
-    ///
-    /// The order is forced: `put_recovery_kit` is keyed by Connect's **numeric**
-    /// cube id, which only exists once the Cube is registered. Registering
-    /// before the local Cube is written is safe — the server record is name,
-    /// uuid and network, and a Cube that exists only there holds no funds and
-    /// cannot be opened. If the upload then fails, the local write never
-    /// happens and there is no half-created Cube; the stray server record is
-    /// reconciled by the same catch-up sync that already handles a Cube
-    /// registered from another device.
-    fn submit_creation_kit(&mut self) -> Task<Message> {
-        use crate::services::recovery::MIN_PASSWORD_LEN;
-
-        let Some(client) = self.connect_account.authenticated_client() else {
-            self.creation_kit_error = Some(
-                "You're signed out of Connect, so there's nowhere to save a Recovery Kit. \
-                 Sign in and try again, or go back and write down the seed phrase."
-                    .to_string(),
-            );
-            return Task::none();
-        };
-        let Some(account_id) = self.connect_account_id() else {
-            self.creation_kit_error = Some(
-                "Your Connect account is still loading. Please try again in a moment.".to_string(),
-            );
-            return Task::none();
-        };
-        let Some(words) = self.creation_backup_words.clone() else {
-            // The seed is what the Kit is *for*; without it there is nothing to
-            // encrypt and the Cube must not be written.
-            self.error = Some(
-                "This Cube's seed was lost before the Recovery Kit could be made. \
-                 Nothing was written — please start again."
-                    .to_string(),
-            );
-            self.abandon_creation_backup();
-            return Task::none();
-        };
-
-        // The same three gates the Settings screen shows, re-checked here: the
-        // button is only one of the two ways this message can arrive.
-        let password = self.creation_kit_password.clone();
-        if password.len() < MIN_PASSWORD_LEN {
-            self.creation_kit_error = Some(format!(
-                "Password must be at least {} characters.",
-                MIN_PASSWORD_LEN
-            ));
-            return Task::none();
-        }
-        if password.as_str() != self.creation_kit_confirm.as_str() {
-            self.creation_kit_error = Some("Passwords don't match.".to_string());
-            return Task::none();
-        }
-        if !self.creation_kit_acknowledged {
-            self.creation_kit_error =
-                Some("Confirm you've written the recovery password down.".to_string());
-            return Task::none();
-        }
-
-        let cube_id = *self.pending_cube_id.get_or_insert_with(uuid::Uuid::new_v4);
-        let cube_name = self.create_cube_name.value.trim().to_string();
-        let network = self.network;
-        let api_network = settings::network_to_api_string(network);
-        let created_at = chrono::Utc::now();
-
-        self.creation_kit_error = None;
-        self.creating_cube = true;
-        self.state = State::CreationBackup(CreationBackupStep::KitUploading);
-
-        Task::perform(
-            async move {
-                // 1. Register, so the Kit has a cube to hang off. A Cube the
-                //    user already registered from another device comes back
-                //    from the list rather than being created twice.
-                let cube_uuid = cube_id.to_string();
-                let registered = match client
-                    .register_cube(RegisterCubeRequest {
-                        uuid: cube_uuid.clone(),
-                        name: cube_name.clone(),
-                        network: api_network.clone(),
-                        // A Cube being created has no Vault yet; the flag is
-                        // monotonic and flips later. No Spark decision yet either.
-                        has_vault: None,
-                        spark_stable_balance: None,
-                        mark_variation: None,
-                        mark_style: None,
-                    })
-                    .await
-                {
-                    Ok(resp) => Ok(resp.id),
-                    Err(e) => {
-                        // Registration is not idempotent, so a retry after a
-                        // partial failure must find the existing record rather
-                        // than give up.
-                        match client.list_cubes().await {
-                            Ok(cubes) => cubes
-                                .into_iter()
-                                .find(|c| c.uuid == cube_uuid)
-                                .map(|c| c.id)
-                                .ok_or_else(|| {
-                                    format!("Couldn't register this Cube with Connect: {}", e)
-                                }),
-                            Err(_) => {
-                                Err(format!("Couldn't register this Cube with Connect: {}", e))
-                            }
-                        }
-                    }
-                }?;
-
-                // 2. Encrypt and upload — the *same* function Settings uses, so
-                //    a Kit made here and a Kit made later are the same artifact.
-                //    Seed only: a Cube at creation has no Vault, and
-                //    `cube_backup_completeness` counts a seed-only Kit as
-                //    complete for a vaultless Cube.
-                let outcome = recovery_kit_upload(
-                    client,
-                    registered,
-                    Some(words),
-                    // No Vault at creation, so no descriptor half to seal.
-                    None,
-                    crate::services::recovery::SeedBlobCube {
-                        uuid: cube_uuid,
-                        name: cube_name,
-                        network: api_network,
-                        created_at: created_at.to_rfc3339(),
-                        lightning_address: None,
-                    },
-                    password,
-                )
-                .await?;
-
-                if !outcome.now_has_seed {
-                    // Connect accepted the call but is not holding the seed —
-                    // that is not a backup, and must not be recorded as one.
-                    return Err("Connect didn't store this Cube's encrypted seed. \
-                                Nothing was written — please try again."
-                        .to_string());
-                }
-
-                Ok((
-                    account_id,
-                    creation_gate::CreationRecoveryKit {
-                        at: created_at.timestamp(),
-                        cube_id: registered,
-                        has_seed: outcome.now_has_seed,
-                    },
-                ))
-            },
-            |result| Message::View(ViewMessage::CreationKitUploaded(result)),
-        )
     }
 
     /// Wipe the recovery password and its confirmation.
@@ -5708,7 +5528,7 @@ impl Home {
         self.creation_kit_password = zeroize::Zeroizing::new(String::new());
         self.creation_kit_confirm = zeroize::Zeroizing::new(String::new());
         self.creation_kit_acknowledged = false;
-        self.creation_kit_error = None;
+        self.creation_kit.show_password = false;
     }
 
     /// The native macOS ceremony hands back a raw credential id where the
@@ -5732,13 +5552,14 @@ impl Home {
     fn reset_creation_backup_progress(&mut self) {
         self.creation_seed_confirmed = false;
         self.creation_kit_evidence = None;
+        self.creation_kit.reset();
     }
 
     /// What the backup hub has collected for the Cube being created.
     fn creation_backup_hub(&self) -> CreationBackupHub {
         CreationBackupHub {
             seed_confirmed: self.creation_seed_confirmed,
-            kit_saved: self.creation_kit_evidence.is_some(),
+            kit_saved: self.creation_kit_evidence.is_some() || self.creation_kit.file_saved(),
         }
     }
 
@@ -5774,7 +5595,9 @@ impl Home {
             self.abandon_creation_backup();
             return Task::none();
         };
-        if !backed_up && bypass.is_none() && recovery_kit.is_none() {
+        let kit_records = self.creation_kit_records();
+        if !backed_up && bypass.is_none() && recovery_kit.is_none() && kit_records.file_at.is_none()
+        {
             // Unreachable through the UI; a hard refusal rather than a Cube
             // nobody can open if it ever becomes reachable.
             tracing::error!("refusing to persist a passkey Cube with no backup evidence");
@@ -5831,6 +5654,9 @@ impl Home {
                 // retried by catch-up, which never records an owner itself.
                 cube.connect_owner = owner;
                 cube.creation_recovery_kit = recovery_kit;
+                // The kit file and Connect copy saved by "Create your Recovery
+                // Kit", and the registration its seal needed.
+                kit_records.apply(&mut cube);
                 // Armed, like every Cube created under the gate. Without this a
                 // passkey Cube reads as one that predates the gate and is waved
                 // through unbacked-up forever — the audited hole.
@@ -5838,11 +5664,12 @@ impl Home {
 
                 tracing::info!(
                     "Passkey Cube created with fingerprint: {} (no seed on disk, \
-                     backed_up={}, bypass={}, recovery_kit={})",
+                     backed_up={}, bypass={}, recovery_kit={}, kit_file={})",
                     pending.master_fingerprint,
                     backed_up,
                     cube.creation_backup_bypass.is_some(),
                     cube.creation_recovery_kit.is_some(),
+                    cube.creation_recovery_kit_file.is_some(),
                 );
 
                 settings::update_settings_file(&network_dir, |mut settings| {
@@ -5874,7 +5701,13 @@ impl Home {
         // seed, so it must not reuse that UUID: the server record would then
         // hold a Kit for a seed the new Cube doesn't have. The abandoned
         // record stays on Connect as a Cube that holds no funds.
-        if self.creation_kit_evidence.is_some() {
+        //
+        // The same goes for a kit file saved, or a kit sealed for Connect
+        // (which registered the Cube): both are bound to this UUID.
+        if self.creation_kit_evidence.is_some()
+            || self.creation_kit.file_saved()
+            || self.creation_kit.registration().is_some()
+        {
             self.pending_cube_id = None;
         }
         self.scrub_creation_seed();
@@ -5941,6 +5774,7 @@ impl Home {
         let cube_id = *self.pending_cube_id.get_or_insert_with(uuid::Uuid::new_v4);
         let owner = self.creating_account();
         let pending_bitcoin_import = self.pending_bitcoin_import.clone();
+        let kit_records = self.creation_kit_records();
 
         Task::perform(
             async move {
@@ -6063,11 +5897,15 @@ impl Home {
                 // The creating account owns it, as on the passkey path.
                 cube.connect_owner = owner;
                 cube.creation_recovery_kit = recovery_kit;
-                // Arm the gate. Reaching this line means one of the two
-                // fields above is set: the user either typed the challenge
-                // words back correctly or accepted
-                // `BYPASS_ACKNOWLEDGEMENT`. `creation_gate::evaluate` is
-                // satisfied by either, so a Cube written here always opens.
+                // The kit file and Connect copy saved by "Create your Recovery
+                // Kit", and the registration its seal needed.
+                kit_records.apply(&mut cube);
+                // Arm the gate. Reaching this line means one of the
+                // records above is set: the user typed the challenge words
+                // back correctly, saved a Recovery Kit (as a file or on
+                // Connect) or accepted `BYPASS_ACKNOWLEDGEMENT`.
+                // `creation_gate::evaluate` is satisfied by any of them, so a
+                // Cube written here always opens.
                 //
                 // The flag is per-Cube rather than global precisely so that
                 // Cubes predating the backup step are never retroactively
@@ -6175,19 +6013,15 @@ impl Home {
 
     /// Return the ID of the Connect control actually mounted by Home.
     pub(crate) fn connect_sheet_origin_id(&self) -> Id {
-        // Explicit creation takes precedence over the catalog. The Create
-        // sheet's signed-out notice carries the sign-in ID; the empty
-        // Launcher uses the catalog IDs below.
+        // Explicit creation takes precedence over the catalog. The backup
+        // hub returns focus to its Recovery Kit row; the empty Launcher uses
+        // the catalog IDs below.
         if matches!(
             self.state,
             State::CreationBackup(CreationBackupStep::Choice)
         ) && self.showing_create_journey()
         {
-            return Id::new(if self.can_create_recovery_kit() {
-                CREATE_BACKUP_KIT_ID
-            } else {
-                CREATE_BACKUP_SIGN_IN_ID
-            });
+            return Id::new(CREATE_BACKUP_KIT_ID);
         }
         if self.showing_create_journey() {
             return Id::new(if self.connect_account.is_authenticated() {
@@ -6213,7 +6047,6 @@ impl Home {
             || *saved == launcher_catalog::sign_in_id()
             || *saved == Id::new(LEGACY_CONNECT_ENTRY_ID)
             || *saved == Id::new(LEGACY_CONNECT_SIGN_IN_ID)
-            || *saved == Id::new(CREATE_BACKUP_SIGN_IN_ID)
         {
             // Both Launcher modes make the control inert while the session is
             // first checked, so there is no control to focus then. A stored
@@ -6561,11 +6394,7 @@ impl Home {
                         self.creation_backup_words.as_ref().map(|w| w.as_slice()),
                         self.creating_cube,
                         self.creating_passkey_cube(),
-                        &self.creation_kit_password,
-                        &self.creation_kit_confirm,
-                        self.creation_kit_acknowledged,
-                        self.creation_kit_error.as_deref(),
-                        self.can_create_recovery_kit(),
+                        self.creation_kit_view(),
                         self.creation_backup_hub(),
                         self.network,
                     )),
@@ -7582,11 +7411,7 @@ impl Home {
                     self.creation_backup_words.as_ref().map(|w| w.as_slice()),
                     self.creating_cube,
                     self.creating_passkey_cube(),
-                    &self.creation_kit_password,
-                    &self.creation_kit_confirm,
-                    self.creation_kit_acknowledged,
-                    self.creation_kit_error.as_deref(),
-                    self.can_create_recovery_kit(),
+                    self.creation_kit_view(),
                     self.creation_backup_hub(),
                     self.network,
                 );
@@ -8475,11 +8300,7 @@ fn creation_backup_view<'a>(
     words: Option<&'a [String]>,
     saving: bool,
     is_passkey: bool,
-    kit_password: &'a zeroize::Zeroizing<String>,
-    kit_confirm: &'a zeroize::Zeroizing<String>,
-    kit_acknowledged: bool,
-    kit_error: Option<&'a str>,
-    kit_available: bool,
+    kit: creation_kit::CreationKitView<'a>,
     hub: CreationBackupHub,
     chain: ChainId,
 ) -> Element<'a, ViewMessage> {
@@ -8512,43 +8333,8 @@ fn creation_backup_view<'a>(
         CreationBackupStep::Bypass { acknowledged } => {
             creation_backup_bypass_view(*acknowledged, is_passkey)
         }
-        CreationBackupStep::Choice => creation_choice_view(saving, is_passkey, kit_available, hub),
-        CreationBackupStep::KitPassword => {
-            // The Settings Kit flow's own screen, message-generic so both
-            // places apply the same length, strength and acknowledgement gates.
-            crate::app::view::settings::recovery_kit::password_entry_view(
-                kit_password,
-                kit_confirm,
-                kit_acknowledged,
-                kit_error,
-                ViewMessage::CreationKit,
-            )
-        }
-        CreationBackupStep::KitUploading => Container::new(
-            Column::new()
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .spacing(20)
-                .push(
-                    text(localized_copy("Saving your Recovery Kit…"))
-                        .size(24)
-                        .bold(),
-                )
-                .push(
-                    Container::new(
-                        p1_regular(localized_copy(
-                            "Encrypting this Cube's master seed with your recovery password \
-                             and saving it to COINCUBE Connect. You'll come back to Backup \
-                             when it's done.",
-                        ))
-                        .style(theme::text::secondary)
-                        .align_x(iced::alignment::Horizontal::Center),
-                    )
-                    .max_width(500),
-                ),
-        )
-        .width(Length::Fill)
-        .into(),
+        CreationBackupStep::Choice => creation_choice_view(saving, is_passkey, hub),
+        CreationBackupStep::Kit(step) => creation_kit::creation_kit_view(*step, kit),
     }
 }
 
@@ -8566,7 +8352,6 @@ impl CreationBackupHub {
 }
 
 const CREATE_BACKUP_SEED_ID: &str = "tenshu.create:backup-seed";
-const CREATE_BACKUP_SIGN_IN_ID: &str = "tenshu.create:backup-sign-in";
 const CREATE_BACKUP_KIT_ID: &str = "tenshu.create:backup-kit";
 const CREATE_BACKUP_CANCEL_ID: &str = "tenshu.create:backup-cancel";
 const CREATE_BACKUP_LATER_ID: &str = "tenshu.create:backup-later";
@@ -8577,13 +8362,12 @@ const CREATE_BACKUP_CONTINUE_ID: &str = "tenshu.create:backup-continue";
 /// here, its row then shows the result, and the footer's Continue writes the
 /// Cube (see [`Home::finish_creation_backup`]).
 ///
-/// The Recovery Kit needs a Connect account, so a signed-out row offers
-/// Sign in in place of its action. This is the one place creation asks for it:
-/// the moment it decides where a backup can go.
+/// Every creation starts on "Create your Recovery Kit"; this hub is reached
+/// from "I'll do this later" › "Back up now", and keeps the written-phrase
+/// exit. Its Recovery Kit row opens "Create your Recovery Kit" again.
 fn creation_choice_view(
     saving: bool,
     is_passkey: bool,
-    kit_available: bool,
     hub: CreationBackupHub,
 ) -> Element<'static, ViewMessage> {
     use crate::app::view::settings::page;
@@ -8607,14 +8391,12 @@ fn creation_choice_view(
         )
     };
 
+    // The kit is made by "Create your Recovery Kit", which needs no Connect
+    // account: a kit file works on every plan, signed out.
     let kit_row = page::row(localized_copy("Recovery Kit"));
     let kit_row = if hub.kit_saved {
-        kit_row
-            .description(localized_copy(
-                "Encrypted copy kept with your Connect account.",
-            ))
-            .accessory(page::status(page::Status::Ok, localized_copy("Backed up")))
-    } else if kit_available {
+        kit_row.accessory(page::status(page::Status::Ok, localized_copy("Backed up")))
+    } else {
         kit_row
             .description(localized_copy(
                 "Master seed, encrypted with a recovery password only you know.",
@@ -8628,31 +8410,6 @@ fn creation_choice_view(
                 )
                 .width(Length::Shrink)
                 .on_press_maybe((!saving).then_some(ViewMessage::CreationKitRequested)),
-            )
-    } else {
-        kit_row
-            .description(localized_copy(
-                "Kept with your Connect account. Signing in also syncs this Cube to your \
-                 other devices and COINCUBE Mobile.",
-            ))
-            .accessory(page::status(
-                page::Status::Unknown,
-                localized_copy("Sign in required"),
-            ))
-            .control(
-                // Opens the Connect sign-in sheet over this one. Its Close
-                // returns focus to this row: to Sign in, or to Create Recovery
-                // Kit once signed in (`connect_sheet_origin_id`).
-                button::secondary_action(
-                    CREATE_BACKUP_SIGN_IN_ID,
-                    None,
-                    coincube_ui::locale::copy("Sign in"),
-                    create_journey_focus,
-                )
-                .width(Length::Shrink)
-                .on_press_maybe((!saving).then_some(ViewMessage::GoToSection(
-                    HomeSection::Connect(app::menu::ConnectSubMenu::Overview),
-                ))),
             )
     };
 
@@ -9505,19 +9262,16 @@ pub enum ViewMessage {
     /// both are done: write the Cube with that evidence.
     CreationBackupContinue,
 
-    // ── Passkey creation: the Recovery Kit branch ────────────────────────
-    /// "Create Recovery Kit" from [`CreationBackupStep::Choice`] — opens the
-    /// recovery-password screen.
+    // ── "Create your Recovery Kit" ───────────────────────────────────────
+    /// "Create Recovery Kit" from [`CreationBackupStep::Choice`] — opens
+    /// "Create your Recovery Kit".
     CreationKitRequested,
-    /// The Settings Kit flow's own message type. The creation flow renders that
-    /// flow's password screen, and this is the `fn` mapper it is parameterised
-    /// over, exactly as [`Self::CreationBackup`] is for the backup wizard.
-    /// Variants belonging to Settings alone are inert here.
+    /// The password screen's inputs, in the Settings Kit flow's own message
+    /// type. Variants belonging to Settings alone are inert here.
     CreationKit(RecoveryKitMessage),
-    /// The Kit upload finished. `Ok` carries the registering account ID and
-    /// evidence to persist on the Cube; `Err` returns the user to the password
-    /// screen with the reason and **nothing written**.
-    CreationKitUploaded(Result<(u32, creation_gate::CreationRecoveryKit), String>),
+    /// Everything else on "Create your Recovery Kit": its steps, the seal,
+    /// and the file and Connect saves with their results.
+    CreationKitFlow(creation_kit::CreationKitMessage),
     ImportWallet,
     CreateWallet,
     /// W13 — launch the installer in "restore from Cube Recovery Kit"
@@ -11673,18 +11427,25 @@ mod tests {
                     }),
                 ),
                 (
+                    "backup-kit-intro",
+                    ChainId::Testnet4,
+                    true,
+                    false,
+                    Some(CreationBackupStep::Kit(creation_kit::KitStep::Intro)),
+                ),
+                (
                     "backup-kit-password",
                     ChainId::Testnet4,
                     true,
                     false,
-                    Some(CreationBackupStep::KitPassword),
+                    Some(CreationBackupStep::Kit(creation_kit::KitStep::Password)),
                 ),
                 (
-                    "backup-kit-uploading",
+                    "backup-kit-packing",
                     ChainId::Testnet4,
                     true,
                     false,
-                    Some(CreationBackupStep::KitUploading),
+                    Some(CreationBackupStep::Kit(creation_kit::KitStep::Packing)),
                 ),
             ] {
                 home.network = chain;
@@ -14888,33 +14649,49 @@ mod tests {
 
     #[test]
     fn pure_home_view_helpers_build_for_local_remote_and_form_variants() {
-        use launcher_catalog::{recovery_kit_caption, remote_restore, Tone};
+        use crate::app::settings::KitBadge;
+        use launcher_catalog::{recovery_kit_words, registration_refusal, remote_restore};
+        let refused = || Some("Out of Cube slots".to_string());
         let mut local = cube("local-a", "Local A", Network::Bitcoin);
+        assert!(!local.holds_vault());
+        // Local only and signed out: no kit, and nothing was refused.
+        assert_eq!(local.recovery_kit_badge(), KitBadge::NoKit);
+        assert_eq!(registration_refusal(&local, false, refused()), None);
+        // Unregistered and signed in, with the server's refusal recorded: its
+        // reason stays visible beside the badge.
+        assert_eq!(registration_refusal(&local, true, refused()), refused());
         assert_eq!(
-            recovery_kit_caption(&local, false, None),
-            (Tone::Warn, "None — local only".to_string())
+            recovery_kit_words(KitBadge::NoKit, refused().as_deref()),
+            "No kit · Out of Cube slots"
         );
-        // Sovereign + signed in, with the server's refusal recorded: the
-        // warning variant, carrying the server's reason as visible text.
-        assert_eq!(
-            recovery_kit_caption(&local, true, Some("Out of Cube slots".to_string())),
-            (Tone::Warn, "Out of Cube slots".to_string())
-        );
-        assert_eq!(
-            recovery_kit_caption(&local, true, None),
-            (Tone::Muted, "None yet — syncing to Connect".to_string())
-        );
+        // Still syncing is not a refusal.
+        assert_eq!(registration_refusal(&local, true, None), None);
 
+        // Registered: an old refusal no longer applies. Connect may now hold
+        // a kit this device has no sign of, so "No kit" would be a guess.
         local.remote_synced = true;
+        assert_eq!(registration_refusal(&local, true, refused()), None);
+        assert_eq!(local.recovery_kit_badge(), KitBadge::NotChecked);
         assert_eq!(
-            recovery_kit_caption(&local, true, None),
-            (Tone::Muted, "None yet".to_string())
+            recovery_kit_words(local.recovery_kit_badge(), None),
+            "Not checked"
         );
 
-        local.recovery_kit_last_backed_up_descriptor_fingerprint = Some("hash".to_string());
+        // A kit on Connect and no Vault yet. The fixed faces show the badge
+        // word alone: the hint would not fit.
+        local.recovery_kit_password_backed_up = true;
+        assert_eq!(local.recovery_kit_badge(), KitBadge::PartialNoVault);
+        for badge in [
+            KitBadge::PartialNoVault,
+            KitBadge::PartialVaultNotCovered,
+            KitBadge::PartialVaultChanged,
+        ] {
+            assert_eq!(recovery_kit_words(badge, None), "Partial");
+        }
+        assert_eq!(recovery_kit_words(KitBadge::Full, None), "Full");
         assert_eq!(
-            recovery_kit_caption(&local, true, None),
-            (Tone::Good, "On Connect".to_string())
+            recovery_kit_words(KitBadge::NotChecked, None),
+            "Not checked"
         );
 
         let mut remote = remote_cube("remote-a", "Remote A", Network::Bitcoin);
@@ -16126,6 +15903,21 @@ mod tests {
         home.enter_creation_backup(signer.words().iter().map(|w| w.to_string()).collect());
     }
 
+    /// The first screen of every creation.
+    const KIT_INTRO: CreationBackupStep = CreationBackupStep::Kit(creation_kit::KitStep::Intro);
+
+    /// From "Create your Recovery Kit" to the old backup hub. The user has
+    /// no way there any more (the kit step refuses the skip, see
+    /// `the_kit_intro_offers_no_way_past_without_a_kit`); only the
+    /// integration-tests QA runner moves there, the same way. These tests
+    /// keep the hub's own exits, and the gate evidence they write, covered.
+    fn go_to_hub(home: &mut Home) {
+        assert_eq!(step(home), KIT_INTRO, "creation must open on the kit step");
+        let _ = home.update(Message::View(ViewMessage::CreationBackupBypassRequested));
+        assert_eq!(step(home), KIT_INTRO, "the kit step offers no skip");
+        home.state = State::CreationBackup(CreationBackupStep::Choice);
+    }
+
     /// The backup step the flow is currently on. Panics if it left the step —
     /// which is the assertion every caller actually wants.
     fn step(home: &Home) -> CreationBackupStep {
@@ -16151,13 +15943,9 @@ mod tests {
     /// Walk intro → phrase → verification, answer the challenge correctly,
     /// then Continue from the backup hub. Returns the task Continue produced.
     fn walk_backup_to_verified(home: &mut Home) -> Task<Message> {
-        // Every creation now opens on the choice screen; "write down my
-        // recovery phrase" is what leads into the wizard.
-        assert_eq!(
-            step(home),
-            CreationBackupStep::Choice,
-            "creation must open on the backup choice"
-        );
+        // Every creation opens on "Create your Recovery Kit"; the written
+        // phrase is on the backup hub, behind "I'll do this later".
+        go_to_hub(home);
         let _ = home.update(backup(BackupWalletMessage::NextStep));
         let _ = home.update(backup(BackupWalletMessage::ToggleBackupIntroCheck));
         assert_eq!(
@@ -17652,6 +17440,7 @@ mod tests {
         let dir = tmp_datadir("abandon");
         let mut home = home_with_datadir(&dir);
         enter_backup_step(&mut home, "Abandoned", "1111");
+        go_to_hub(&mut home);
 
         // Get as deep as the flow allows before walking away: choice → intro →
         // phrase → verification.
@@ -17919,6 +17708,7 @@ mod tests {
         let dir = tmp_datadir("wrong-words");
         let mut home = home_with_datadir(&dir);
         enter_backup_step(&mut home, "Typo", "9876");
+        go_to_hub(&mut home);
 
         let _ = home.update(backup(BackupWalletMessage::NextStep));
         let _ = home.update(backup(BackupWalletMessage::ToggleBackupIntroCheck));
@@ -17969,6 +17759,7 @@ mod tests {
         let dir = tmp_datadir("intro-gate");
         let mut home = home_with_datadir(&dir);
         enter_backup_step(&mut home, "Careful", "1357");
+        go_to_hub(&mut home);
 
         let _ = home.update(backup(BackupWalletMessage::NextStep));
         assert_eq!(
@@ -18180,8 +17971,13 @@ mod tests {
             },
             CreationBackupStep::Bypass { acknowledged: true },
             CreationBackupStep::Choice,
-            CreationBackupStep::KitPassword,
-            CreationBackupStep::KitUploading,
+            CreationBackupStep::Kit(creation_kit::KitStep::Intro),
+            CreationBackupStep::Kit(creation_kit::KitStep::Save),
+            CreationBackupStep::Kit(creation_kit::KitStep::Password),
+            CreationBackupStep::Kit(creation_kit::KitStep::Packing),
+            CreationBackupStep::Kit(creation_kit::KitStep::Keep),
+            CreationBackupStep::Kit(creation_kit::KitStep::File),
+            CreationBackupStep::Kit(creation_kit::KitStep::Done),
         ] {
             render_creation_backup_step(&step, &words, &password, &empty);
         }
@@ -18193,52 +17989,46 @@ mod tests {
         password: &zeroize::Zeroizing<String>,
         empty: &zeroize::Zeroizing<String>,
     ) {
+        let mut home = home();
         for is_passkey in [false, true] {
-            for (pw, confirm, ack, err) in [
-                (empty, empty, false, None),
-                (password, password, true, None),
-                (password, empty, false, Some("upload failed")),
+            for (pw, confirm, ack) in [
+                (empty, empty, false),
+                (password, password, true),
+                (password, empty, false),
             ] {
-                for kit_available in [false, true] {
-                    for saving in [false, true] {
-                        for (seed_confirmed, kit_saved) in
-                            [(false, false), (true, false), (false, true), (true, true)]
-                        {
-                            let hub = CreationBackupHub {
-                                seed_confirmed,
-                                kit_saved,
-                            };
-                            let _ = creation_backup_view(
-                                step,
-                                Some(words),
-                                saving,
-                                is_passkey,
-                                pw,
-                                confirm,
-                                ack,
-                                err,
-                                kit_available,
-                                hub,
-                                ChainId::BitcoinBlake2b,
-                            );
-                            let _ = creation_choice_footer(saving, hub);
-                        }
+                home.creation_kit_password = pw.clone();
+                home.creation_kit_confirm = confirm.clone();
+                home.creation_kit_acknowledged = ack;
+                for saving in [false, true] {
+                    for (seed_confirmed, kit_saved) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        let hub = CreationBackupHub {
+                            seed_confirmed,
+                            kit_saved,
+                        };
+                        let _ = creation_backup_view(
+                            step,
+                            Some(words),
+                            saving,
+                            is_passkey,
+                            home.creation_kit_view(),
+                            hub,
+                            ChainId::BitcoinBlake2b,
+                        );
+                        let _ = creation_choice_footer(saving, hub);
                     }
-                    // The seed being gone mid-render must not panic.
-                    let _ = creation_backup_view(
-                        step,
-                        None,
-                        false,
-                        is_passkey,
-                        pw,
-                        confirm,
-                        ack,
-                        err,
-                        kit_available,
-                        CreationBackupHub::default(),
-                        ChainId::Bitcoin,
-                    );
                 }
+                // The seed being gone mid-render must not panic.
+                let _ = creation_backup_view(
+                    step,
+                    None,
+                    false,
+                    is_passkey,
+                    home.creation_kit_view(),
+                    CreationBackupHub::default(),
+                    ChainId::Bitcoin,
+                );
             }
         }
     }
@@ -18283,7 +18073,10 @@ mod tests {
 
     /// Accept the acknowledgement and let the write run.
     fn acknowledge_and_confirm(home: &mut Home) -> Vec<Message> {
-        // The acknowledgement is now one exit of the shared choice screen.
+        // The acknowledgement is one exit of the old backup hub.
+        if step(home) == KIT_INTRO {
+            go_to_hub(home);
+        }
         if !matches!(
             home.state,
             State::CreationBackup(CreationBackupStep::Bypass { .. })
@@ -18313,6 +18106,7 @@ mod tests {
                 });
                 passkey_create_form(&mut home, "Config fixture");
                 assert!(drain(webview_registration(&mut home, "fixture", 31)).is_empty());
+                go_to_hub(&mut home);
                 home.creation_seed_confirmed = true;
                 let output = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
                 let [Message::CubeCreated(Ok(cube))] = output.as_slice() else {
@@ -18351,6 +18145,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("absent-parent/gui.toml"), &config_path).unwrap();
         passkey_create_form(&mut home, "Config failure fixture");
         assert!(drain(webview_registration(&mut home, "fixture", 32)).is_empty());
+        go_to_hub(&mut home);
         home.creation_seed_confirmed = true;
         let output = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
         assert!(
@@ -18392,10 +18187,7 @@ mod tests {
                 "a registered passkey credential wrote a Cube before any backup step"
             );
             assert!(
-                matches!(
-                    home.state,
-                    State::CreationBackup(CreationBackupStep::Choice)
-                ),
+                matches!(home.state, State::CreationBackup(KIT_INTRO)),
                 "registration must hand over to the creation-backup step, got {:?}",
                 home.state
             );
@@ -18606,13 +18398,12 @@ mod tests {
     #[test]
     fn a_passkey_cube_can_take_the_written_phrase_exit() {
         let dir = tmp_datadir("passkey-phrase-exit");
-        // Signed *out*: the Kit is unreachable, so this is the only backup on
-        // offer — and it is a real one.
+        // Signed *out*: the phrase is still on offer from the backup hub,
+        // beside the kit file, and it is a real backup.
         let mut home = home_with_datadir(&dir);
-        assert!(!home.can_create_recovery_kit());
         passkey_create_form(&mut home, "WrittenDown");
         let _ = drain(webview_registration(&mut home, "cred", 13));
-        assert_eq!(step(&home), CreationBackupStep::Choice);
+        assert_eq!(step(&home), KIT_INTRO);
 
         let words = shown_words(&home);
         assert_eq!(words.len(), 12, "the wizard shows a 12-word phrase");
@@ -18656,29 +18447,16 @@ mod tests {
         let dir = tmp_datadir("pin-kit-exit");
         let mut home = signed_in_home_with_datadir(&dir);
         enter_backup_step(&mut home, "PinWithKit", "4321");
-        assert_eq!(step(&home), CreationBackupStep::Choice);
+        assert_eq!(step(&home), KIT_INTRO);
         assert!(!home.creating_passkey_cube(), "this is the PIN path");
 
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
+        creation_kit::test_support::save_on_connect(&mut home, 7, 77);
         assert_eq!(
             step(&home),
-            CreationBackupStep::KitPassword,
-            "the Kit must be offered to a PIN Cube as well"
+            CreationBackupStep::Kit(creation_kit::KitStep::Done),
+            "a saved kit waits on Done; Open Cube writes the Cube"
         );
-        type_kit_password(&mut home, "correct horse battery staple");
-        home.state = State::CreationBackup(CreationBackupStep::KitUploading);
-
-        let uploaded = drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Ok((
-                7,
-                kit_evidence(77),
-            ))))),
-        );
-        assert!(
-            uploaded.is_empty(),
-            "a saved Kit returns to the backup hub; Continue writes the Cube"
-        );
-        assert_eq!(step(&home), CreationBackupStep::Choice);
+        assert!(cubes_on_disk(&dir).is_empty());
         let out = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
         let [Message::CubeCreated(result)] = out.as_slice() else {
             panic!("expected one CubeCreated, got {:?}", out);
@@ -18808,7 +18586,7 @@ mod tests {
 
     // ── Recovery Kit during creation ─────────────────────────────────────
 
-    /// A signed-in Home rooted at `dir`, so `can_create_recovery_kit()` is true.
+    /// A signed-in Home rooted at `dir`, so the kit step can offer Connect.
     /// No network call is made by any test below: every one either stops at a
     /// synchronous gate or feeds the upload result in directly.
     /// The account signed in at creation owns the Cube even when it is not
@@ -19099,7 +18877,7 @@ mod tests {
         let mut home = signed_in_home_with_datadir(&dir);
         passkey_create_form(&mut home, "Both");
         let _ = drain(webview_registration(&mut home, "cred", 9));
-        assert_eq!(step(&home), CreationBackupStep::Choice);
+        go_to_hub(&mut home);
         assert!(
             drain(home.update(Message::View(ViewMessage::CreationBackupContinue))).is_empty(),
             "Continue must not write a Cube with no backup"
@@ -19136,23 +18914,20 @@ mod tests {
             "a confirmed phrase is not walked again"
         );
 
-        // Recovery Kit, back to the hub.
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        assert_eq!(step(&home), CreationBackupStep::KitPassword);
-        type_kit_password(&mut home, "correct horse battery staple");
-        home.state = State::CreationBackup(CreationBackupStep::KitUploading);
-        assert!(drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Ok((
-                7,
-                kit_evidence(5),
-            )))))
-        )
-        .is_empty());
-        assert_eq!(step(&home), CreationBackupStep::Choice);
+        // Recovery Kit, from the hub's row, ending on Done.
+        creation_kit::test_support::save_on_connect(&mut home, 7, 5);
+        assert_eq!(
+            step(&home),
+            CreationBackupStep::Kit(creation_kit::KitStep::Done)
+        );
+        assert!(
+            cubes_on_disk(&dir).is_empty(),
+            "nothing is written before Open Cube"
+        );
         let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
         assert_eq!(
             step(&home),
-            CreationBackupStep::Choice,
+            CreationBackupStep::Kit(creation_kit::KitStep::Done),
             "a second Kit is not offered for the same creation"
         );
 
@@ -19174,8 +18949,9 @@ mod tests {
     }
 
     /// A Kit belongs to its registering account even if the session changes
-    /// before the upload result arrives. Both creation paths must refuse to
-    /// write it under another account, including with a confirmed seed phrase.
+    /// before the upload result arrives or before Open Cube. Both creation
+    /// paths write it as that account's, never another's, including with a
+    /// confirmed seed phrase.
     #[test]
     fn backup_hub_requires_the_kits_registering_account() {
         for passkey in [false, true] {
@@ -19195,68 +18971,45 @@ mod tests {
             enter_backup_step(&mut home, "AccountBound", "4321");
         }
         confirm_seed_from_hub(&mut home);
-        home.state = State::CreationBackup(CreationBackupStep::KitUploading);
+        creation_kit::test_support::start_connect_copy(&mut home, 7, 42);
         if switch_during_upload {
             home.connect_account.user.as_mut().unwrap().id = 8;
         }
-        let _ = drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Ok((
-                7,
-                kit_evidence(42),
-            ))))),
-        );
+        creation_kit::test_support::finish_connect_copy(&mut home, 42, Ok(()));
         assert_eq!(
             home.creation_kit_evidence.as_ref().map(|(id, _)| *id),
             Some(7)
         );
+        // Another account signed in (or none) by Open Cube. The copy is on
+        // Connect under account 7, so the Cube is written as account 7's,
+        // never as the account signed in now (CDSK-33 review item 4).
         home.connect_account.user.as_mut().unwrap().id = 8;
-        let pending_id = home.pending_cube_id;
-
-        for signed_out in [false, true] {
-            if signed_out {
-                home.connect_account.user = None;
-                assert_eq!(home.connect_account_id(), None);
-            }
-            assert!(
-                drain(home.update(Message::View(ViewMessage::CreationBackupContinue))).is_empty()
-            );
-            assert_eq!(step(&home), CreationBackupStep::Choice);
-            assert!(home.error.as_deref().unwrap().contains("Sign back in"));
-            assert!(!home.creating_cube);
-            assert_eq!(home.pending_cube_id, pending_id);
-            assert!(home.creation_kit_evidence.is_some());
-            assert!(home.creation_backup_words.is_some());
-            assert!(cubes_on_disk(&dir).is_empty());
-        }
-
-        // Signing back in to the registering account can finish the
-        // same Cube with both backups and the correct Connect owner.
         if passkey {
-            home.connect_account.step = ConnectFlowStep::Dashboard;
-            home.connect_account.user = Some(User {
-                id: 7,
-                email: "founder@example.com".to_string(),
-                email_verified: Some(true),
-                display_name: None,
-            });
-            let out = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
-            let [Message::CubeCreated(Ok(cube))] = out.as_slice() else {
-                panic!("expected one successful CubeCreated, got {:?}", out);
-            };
-            assert!(cube.remote_synced);
-            assert!(cube.backed_up);
-            assert_eq!(
-                cube.connect_owner.as_ref().map(|owner| owner.user_id),
-                Some(7)
-            );
-            assert_eq!(
-                cube.creation_recovery_kit.as_ref().map(|kit| kit.cube_id),
-                Some(42)
-            );
-            let _ = drain(home.update(Message::CubeCreated(Ok(cube.clone()))));
-        } else {
-            let _ = home.update(Message::View(ViewMessage::CancelCreationBackup));
+            home.connect_account.user = None;
         }
+        let out = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
+        let [Message::CubeCreated(result)] = out.as_slice() else {
+            panic!("expected one CubeCreated, got {:?}", out);
+        };
+        // The PIN write can refuse on a machine with no usable keystore; then
+        // nothing may be on disk.
+        match result {
+            Ok(cube) => {
+                assert!(home.error.is_none());
+                assert!(cube.remote_synced);
+                assert!(cube.backed_up);
+                assert_eq!(
+                    cube.connect_owner.as_ref().map(|owner| owner.user_id),
+                    Some(7)
+                );
+                assert_eq!(
+                    cube.creation_recovery_kit.as_ref().map(|kit| kit.cube_id),
+                    Some(42)
+                );
+            }
+            Err(_) => assert!(cubes_on_disk(&dir).is_empty()),
+        }
+        let _ = drain(home.update(Message::CubeCreated(result.clone())));
         assert!(
             home.creation_kit_evidence.is_none(),
             "the registering account is cleared too"
@@ -19279,27 +19032,28 @@ mod tests {
     }
 
     /// An authenticated client without its user record cannot identify the
-    /// registering account, so no registration or upload may start yet.
+    /// registering account, so the kit step offers no Connect copy yet: it
+    /// is the file flow, which registers nothing.
     #[test]
     fn a_creation_kit_waits_for_the_connect_account_to_load() {
         let dir = tmp_datadir("kit-account-loading");
         let mut home = signed_in_home_with_datadir(&dir);
+        home.account_tier = AccountTier::Pro;
         passkey_create_form(&mut home, "Loading");
         let _ = drain(webview_registration(&mut home, "cred", 20));
-        let _ = home.update(Message::View(ViewMessage::CreationKitRequested));
-        type_kit_password(&mut home, "correct horse battery staple");
         home.connect_account
             .install_shared_client(home.connect_account.client.clone());
         home.connect_account.user = None;
-        assert!(home.can_create_recovery_kit());
-        assert!(drain(home.submit_creation_kit()).is_empty());
-        assert_eq!(step(&home), CreationBackupStep::KitPassword);
-        assert!(!home.creating_cube);
-        assert!(home
-            .creation_kit_error
-            .as_deref()
-            .unwrap()
-            .contains("still loading"));
+        assert!(!home.kit_connect_able());
+        let _ = home.update(Message::View(ViewMessage::CreationKitFlow(
+            creation_kit::CreationKitMessage::Start,
+        )));
+        assert_eq!(
+            step(&home),
+            CreationBackupStep::Kit(creation_kit::KitStep::Password),
+            "no Connect step while the account is unknown"
+        );
+        assert!(!home.creation_kit.connect_plan);
         assert!(home.creation_kit_evidence.is_none());
         assert!(cubes_on_disk(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -19308,6 +19062,9 @@ mod tests {
     /// Walk the seed phrase from the hub and answer it correctly; ends back on
     /// the hub with the phrase confirmed.
     fn confirm_seed_from_hub(home: &mut Home) {
+        if step(home) == KIT_INTRO {
+            go_to_hub(home);
+        }
         let _ = home.update(backup(BackupWalletMessage::NextStep));
         let _ = home.update(backup(BackupWalletMessage::ToggleBackupIntroCheck));
         let _ = home.update(backup(BackupWalletMessage::NextStep));
@@ -19338,15 +19095,7 @@ mod tests {
         passkey_create_form(&mut home, "First");
         let _ = drain(webview_registration(&mut home, "cred-1", 11));
         confirm_seed_from_hub(&mut home);
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        type_kit_password(&mut home, "correct horse battery staple");
-        home.state = State::CreationBackup(CreationBackupStep::KitUploading);
-        let _ = drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Ok((
-                7,
-                kit_evidence(21),
-            ))))),
-        );
+        creation_kit::test_support::save_on_connect(&mut home, 7, 21);
         let out = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
         let [Message::CubeCreated(result)] = out.as_slice() else {
             panic!("expected one CubeCreated, got {:?}", out);
@@ -19361,7 +19110,7 @@ mod tests {
 
         passkey_create_form(&mut home, "Second");
         let _ = drain(webview_registration(&mut home, "cred-2", 12));
-        assert_eq!(step(&home), CreationBackupStep::Choice);
+        go_to_hub(&mut home);
         assert_eq!(
             home.creation_backup_hub(),
             CreationBackupHub::default(),
@@ -19408,7 +19157,8 @@ mod tests {
     }
 
     /// Cancel after a Kit was saved: the retry must not reuse the UUID that
-    /// Connect now holds a Kit for, sealing the abandoned seed.
+    /// Connect now holds a Kit for, sealing the abandoned seed. (The kit's
+    /// Done screen has no Cancel; the message still has to be safe.)
     #[test]
     fn cancelling_after_a_saved_kit_gives_the_retry_a_new_uuid() {
         let dir = tmp_datadir("hub-cancel-kit");
@@ -19417,15 +19167,7 @@ mod tests {
         let _ = drain(webview_registration(&mut home, "cred", 8));
         let kit_uuid = home.pending_cube_id;
         assert!(kit_uuid.is_some());
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        type_kit_password(&mut home, "correct horse battery staple");
-        home.state = State::CreationBackup(CreationBackupStep::KitUploading);
-        let _ = drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Ok((
-                7,
-                kit_evidence(31),
-            ))))),
-        );
+        creation_kit::test_support::save_on_connect(&mut home, 7, 31);
         let _ = home.update(Message::View(ViewMessage::CancelCreationBackup));
         assert_eq!(home.pending_cube_id, None);
         assert_eq!(home.creation_backup_hub(), CreationBackupHub::default());
@@ -19465,13 +19207,8 @@ mod tests {
         passkey_create_form(&mut home, "Guarded");
         let _ = drain(webview_registration(&mut home, "cred", 13));
 
-        // A stray Kit result outside the upload is ignored.
-        let _ = drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Ok((
-                7,
-                kit_evidence(40),
-            ))))),
-        );
+        // A stray Connect result outside the upload is ignored.
+        creation_kit::test_support::finish_connect_copy(&mut home, 40, Ok(()));
         assert_eq!(home.creation_backup_hub(), CreationBackupHub::default());
 
         // Acknowledge the bypass, then make a Kit from there.
@@ -19479,17 +19216,7 @@ mod tests {
         let _ = home.update(Message::View(ViewMessage::CreationBackupAcknowledgeBypass(
             true,
         )));
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        assert_eq!(step(&home), CreationBackupStep::KitPassword);
-        type_kit_password(&mut home, "correct horse battery staple");
-        // The upload itself is Connect's; stand in for it having started.
-        home.state = State::CreationBackup(CreationBackupStep::KitUploading);
-        let _ = drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Ok((
-                7,
-                kit_evidence(41),
-            ))))),
-        );
+        creation_kit::test_support::save_on_connect(&mut home, 7, 41);
         assert!(home.creation_backup_hub().kit_saved);
 
         // Even forced back onto an acknowledged bypass, confirming it must not
@@ -19525,8 +19252,7 @@ mod tests {
         let mut home = home_with_datadir(&dir);
         passkey_create_form(&mut home, "Later");
         let _ = drain(webview_registration(&mut home, "cred", 4));
-        assert_eq!(step(&home), CreationBackupStep::Choice);
-        assert!(!home.can_create_recovery_kit());
+        go_to_hub(&mut home);
 
         let _ = home.update(Message::View(ViewMessage::GoToSection(
             HomeSection::Connect(app::menu::ConnectSubMenu::Overview),
@@ -19539,57 +19265,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The choice screen is the entry point either way; what changes with the
-    /// session is whether the **Kit** exit is on it. It is never offered as a
-    /// button that cannot work, and never reachable when it can't.
+    /// "Create your Recovery Kit" is the entry point either way, and needs no
+    /// Connect account: signed out it is the file flow. Signed in on Pro it
+    /// leads with Connect. The written-phrase exit stays on the hub.
     #[test]
-    fn the_kit_exit_appears_only_when_connect_is_reachable() {
-        // Signed out: choice screen, no Kit.
+    fn the_kit_step_needs_no_connect_account() {
+        // Signed out: the kit step, straight to the password.
         let dir = tmp_datadir("kit-offer-out");
         let mut home = home_with_datadir(&dir);
         passkey_create_form(&mut home, "SignedOut");
         let _ = drain(webview_registration(&mut home, "cred", 3));
-        assert!(!home.can_create_recovery_kit());
-        assert_eq!(step(&home), CreationBackupStep::Choice);
-
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
+        assert_eq!(step(&home), KIT_INTRO);
+        assert!(!home.kit_connect_able());
+        let _ = home.update(Message::View(ViewMessage::CreationKitFlow(
+            creation_kit::CreationKitMessage::Start,
+        )));
         assert_eq!(
             step(&home),
-            CreationBackupStep::Choice,
-            "the Kit must not be reachable with nowhere to upload it"
+            CreationBackupStep::Kit(creation_kit::KitStep::Password)
         );
-        // The written-phrase exit still is.
+        // Back out to the hub: the hub's kit row reopens the step, and the
+        // written-phrase exit is still there.
+        let _ = home.update(Message::View(ViewMessage::CreationKit(
+            RecoveryKitMessage::Cancel,
+        )));
+        go_to_hub(&mut home);
+        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
+        assert_eq!(step(&home), KIT_INTRO);
+        go_to_hub(&mut home);
         let _ = home.update(backup(BackupWalletMessage::NextStep));
         assert_eq!(step(&home), CreationBackupStep::Intro(false));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Signed in: same screen, Kit reachable.
+        // Signed in on Pro: the save step, leading with Connect.
         let dir = tmp_datadir("kit-offer-in");
         let mut home = signed_in_home_with_datadir(&dir);
+        home.account_tier = AccountTier::Pro;
         passkey_create_form(&mut home, "SignedIn");
         let _ = drain(webview_registration(&mut home, "cred", 3));
-        assert!(home.can_create_recovery_kit());
-        assert_eq!(step(&home), CreationBackupStep::Choice);
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        assert_eq!(step(&home), CreationBackupStep::KitPassword);
+        assert!(home.kit_connect_able());
+        let _ = home.update(Message::View(ViewMessage::CreationKitFlow(
+            creation_kit::CreationKitMessage::Start,
+        )));
+        assert_eq!(
+            step(&home),
+            CreationBackupStep::Kit(creation_kit::KitStep::Save)
+        );
         assert!(cubes_on_disk(&dir).is_empty(), "still nothing written");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Signed in on Free: the file flow, with no Connect call.
+        let dir = tmp_datadir("kit-offer-free");
+        let mut home = signed_in_home_with_datadir(&dir);
+        home.account_tier = AccountTier::Free;
+        passkey_create_form(&mut home, "Free");
+        let _ = drain(webview_registration(&mut home, "cred", 3));
+        assert!(!home.kit_connect_able());
+        let _ = home.update(Message::View(ViewMessage::CreationKitFlow(
+            creation_kit::CreationKitMessage::Start,
+        )));
+        assert_eq!(
+            step(&home),
+            CreationBackupStep::Kit(creation_kit::KitStep::Password)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The password gates are re-checked in the handler, not just in the view:
-    /// too short, mismatched, or unacknowledged never starts an upload and
-    /// never writes a Cube.
+    /// weak, mismatched, or unacknowledged never starts the seal and never
+    /// writes a Cube. The rule is Settings' own (12 characters, zxcvbn Strong).
     #[test]
     fn a_weak_or_unconfirmed_recovery_password_never_starts_an_upload() {
         let dir = tmp_datadir("kit-password-gates");
         let mut home = signed_in_home_with_datadir(&dir);
         passkey_create_form(&mut home, "Gates");
         let _ = drain(webview_registration(&mut home, "cred", 5));
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        assert!(matches!(
-            home.state,
-            State::CreationBackup(CreationBackupStep::KitPassword)
-        ));
+        let _ = home.update(Message::View(ViewMessage::CreationKitFlow(
+            creation_kit::CreationKitMessage::Start,
+        )));
+        let password = CreationBackupStep::Kit(creation_kit::KitStep::Password);
+        assert_eq!(step(&home), password);
 
         let submit = |home: &mut Home| {
             home.update(Message::View(ViewMessage::CreationKit(
@@ -19597,36 +19352,28 @@ mod tests {
             )))
         };
 
-        // Too short.
-        type_kit_password(&mut home, "short");
-        let _ = drain(submit(&mut home));
-        assert!(home.creation_kit_error.is_some());
-        assert!(matches!(
-            home.state,
-            State::CreationBackup(CreationBackupStep::KitPassword)
-        ));
+        // Too short, and long but weak (the length alone used to pass here).
+        for weak in ["short", "aaaaaaaaaaaaaaaa"] {
+            type_kit_password(&mut home, weak);
+            assert!(drain(submit(&mut home)).is_empty());
+            assert_eq!(step(&home), password);
+        }
 
-        // Long enough, but the confirmation doesn't match.
+        // Strong, but the confirmation doesn't match.
         type_kit_password(&mut home, "correct horse battery staple");
         let _ = home.update(Message::View(ViewMessage::CreationKit(
             RecoveryKitMessage::ConfirmChanged(zeroize::Zeroizing::new("something else".into())),
         )));
-        let _ = drain(submit(&mut home));
-        assert_eq!(
-            home.creation_kit_error.as_deref(),
-            Some("Passwords don't match.")
-        );
+        assert!(drain(submit(&mut home)).is_empty());
+        assert_eq!(step(&home), password);
 
         // Matching, but not acknowledged.
         type_kit_password(&mut home, "correct horse battery staple");
         let _ = home.update(Message::View(ViewMessage::CreationKit(
             RecoveryKitMessage::AcknowledgeToggled(false),
         )));
-        let _ = drain(submit(&mut home));
-        assert!(home
-            .creation_kit_error
-            .as_deref()
-            .is_some_and(|e| e.contains("written")));
+        assert!(drain(submit(&mut home)).is_empty());
+        assert_eq!(step(&home), password);
 
         assert!(
             cubes_on_disk(&dir).is_empty(),
@@ -19645,23 +19392,14 @@ mod tests {
         let mut home = signed_in_home_with_datadir(&dir);
         passkey_create_form(&mut home, "Kitted");
         let _ = drain(webview_registration(&mut home, "cred", 7));
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        type_kit_password(&mut home, "correct horse battery staple");
 
         // The upload's result, fed in directly — the network half is the
         // Connect client's, not this state machine's.
-        home.state = State::CreationBackup(CreationBackupStep::KitUploading);
-        let uploaded = drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Ok((
-                7,
-                kit_evidence(42),
-            ))))),
+        creation_kit::test_support::save_on_connect(&mut home, 7, 42);
+        assert_eq!(
+            step(&home),
+            CreationBackupStep::Kit(creation_kit::KitStep::Done)
         );
-        assert!(
-            uploaded.is_empty(),
-            "a saved Kit returns to the backup hub; Continue writes the Cube"
-        );
-        assert_eq!(step(&home), CreationBackupStep::Choice);
         let out = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
         let [Message::CubeCreated(Ok(cube))] = out.as_slice() else {
             panic!("expected exactly one successful CubeCreated, got {:?}", out);
@@ -19702,51 +19440,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A failed upload writes nothing and leaves both exits open — the user can
-    /// retry the Kit or take the acknowledgement.
+    /// A failed upload writes nothing and leaves the Connect retry and the
+    /// file save open. There is no skip (design decision, 2 Dec).
     #[test]
     fn a_failed_kit_upload_writes_no_cube_and_keeps_both_exits() {
         let dir = tmp_datadir("kit-upload-fails");
         let mut home = signed_in_home_with_datadir(&dir);
         passkey_create_form(&mut home, "Failed");
         let _ = drain(webview_registration(&mut home, "cred", 11));
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        type_kit_password(&mut home, "correct horse battery staple");
-        home.state = State::CreationBackup(CreationBackupStep::KitUploading);
-
-        let out = drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Err(
-                "Connect is unreachable".to_string(),
-            )))),
+        creation_kit::test_support::start_connect_copy(&mut home, 7, 11);
+        creation_kit::test_support::finish_connect_copy(
+            &mut home,
+            11,
+            Err(creation_kit::ConnectRefusal::Unreachable),
         );
-        assert!(out.is_empty(), "a failed upload must create nothing");
         assert!(cubes_on_disk(&dir).is_empty());
         assert!(!home.creating_cube);
         assert_eq!(
-            home.creation_kit_error.as_deref(),
-            Some("Connect is unreachable")
+            home.creation_kit.connect,
+            creation_kit::ConnectCopy::Failed,
+            "the Connect row offers Try again"
         );
-        assert!(matches!(
-            home.state,
-            State::CreationBackup(CreationBackupStep::KitPassword)
-        ));
+        assert_eq!(
+            step(&home),
+            CreationBackupStep::Kit(creation_kit::KitStep::Keep)
+        );
         // The seed is still staged, so a retry doesn't need a second ceremony.
         assert!(home.creation_backup_words.is_some());
 
-        // Exit 2 is still available: take the acknowledgement instead.
-        let _ = drain(home.update(Message::View(ViewMessage::CreationBackupBypassRequested)));
-        let _ = home.update(Message::View(ViewMessage::CreationBackupAcknowledgeBypass(
-            true,
-        )));
-        let out = drain(home.update(Message::View(ViewMessage::CreationBackupBypassConfirmed)));
-        let [Message::CubeCreated(Ok(cube))] = out.as_slice() else {
-            panic!("expected a bypassed Cube, got {:?}", out);
-        };
+        // The file is still there to finish with; no skip is offered.
+        let _ = home.update(Message::View(ViewMessage::CreationBackupBypassRequested));
         assert_eq!(
-            creation_gate::evaluate_for_cube(cube, None),
-            creation_gate::CreationGate::Bypassed
+            step(&home),
+            CreationBackupStep::Kit(creation_kit::KitStep::Keep)
         );
-        assert!(cube.creation_recovery_kit.is_none());
+        assert!(cubes_on_disk(&dir).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -19759,7 +19487,8 @@ mod tests {
         let mut home = signed_in_home_with_datadir(&dir);
         passkey_create_form(&mut home, "Reversible");
         let _ = drain(webview_registration(&mut home, "cred", 13));
-
+        // From the old hub, which only the QA runner reaches now.
+        go_to_hub(&mut home);
         let _ = drain(home.update(Message::View(ViewMessage::CreationBackupBypassRequested)));
         assert!(matches!(
             home.state,
@@ -19767,23 +19496,24 @@ mod tests {
         ));
 
         let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        assert!(
-            matches!(
-                home.state,
-                State::CreationBackup(CreationBackupStep::KitPassword)
-            ),
+        assert_eq!(
+            step(&home),
+            KIT_INTRO,
             "the acknowledgement must be reversible while nothing is written"
         );
         assert!(cubes_on_disk(&dir).is_empty());
 
-        // Cancelling the password screen goes back to the choice, not out of
-        // creation — the gate still has to be resolved.
+        // Cancelling the password screen goes back into the kit step, not
+        // out of creation — the gate still has to be resolved.
+        let _ = home.update(Message::View(ViewMessage::CreationKitFlow(
+            creation_kit::CreationKitMessage::Start,
+        )));
         let _ = drain(home.update(Message::View(ViewMessage::CreationKit(
             RecoveryKitMessage::Cancel,
         ))));
         assert!(matches!(
             home.state,
-            State::CreationBackup(CreationBackupStep::Choice)
+            State::CreationBackup(CreationBackupStep::Kit(_))
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -19798,22 +19528,11 @@ mod tests {
         let mut home = signed_in_home_with_datadir(&dir);
         passkey_create_form(&mut home, "Scrubbed");
         let _ = drain(webview_registration(&mut home, "cred", 17));
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
-        type_kit_password(&mut home, "correct horse battery staple");
-        assert!(!home.creation_kit_password.is_empty());
-        home.state = State::CreationBackup(CreationBackupStep::KitUploading);
-
-        let uploaded = drain(
-            home.update(Message::View(ViewMessage::CreationKitUploaded(Ok((
-                7,
-                kit_evidence(1),
-            ))))),
-        );
+        creation_kit::test_support::save_on_connect(&mut home, 7, 1);
         assert!(
-            uploaded.is_empty(),
-            "a saved Kit returns to the backup hub; Continue writes the Cube"
+            home.creation_kit_password.is_empty(),
+            "the seal took the password"
         );
-        assert_eq!(step(&home), CreationBackupStep::Choice);
         let out = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
         let [Message::CubeCreated(result)] = out.as_slice() else {
             panic!("expected one CubeCreated, got {:?}", out);
@@ -19835,8 +19554,11 @@ mod tests {
         let mut home = signed_in_home_with_datadir(&dir);
         passkey_create_form(&mut home, "Cancelled");
         let _ = drain(webview_registration(&mut home, "cred", 19));
-        let _ = drain(home.update(Message::View(ViewMessage::CreationKitRequested)));
+        let _ = home.update(Message::View(ViewMessage::CreationKitFlow(
+            creation_kit::CreationKitMessage::Start,
+        )));
         type_kit_password(&mut home, "correct horse battery staple");
+        assert!(!home.creation_kit_password.is_empty());
 
         let _ = drain(home.update(Message::View(ViewMessage::CancelCreationBackup)));
         assert!(home.creation_kit_password.is_empty());

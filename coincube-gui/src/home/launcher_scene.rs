@@ -61,7 +61,6 @@ pub(super) const BOB_SETTLE: Duration = Duration::from_millis(250);
 pub(super) struct FaceText<'a> {
     pub name: &'a str,
     pub lock: &'a str,
-    pub backup: &'a str,
     pub connect: &'a str,
     pub wallets: &'a str,
     pub passkey: bool,
@@ -96,7 +95,7 @@ impl CubeMarks {
             imported_bitcoin: false,
             spark: crate::app::features::spark(network).is_available(),
             passkey: false,
-            backup: BackupMark::Confirmed,
+            backup: BackupMark::Clear,
             ghost: Some(ghost),
         }
     }
@@ -121,14 +120,14 @@ pub(crate) enum Ghost {
     Unrestorable,
 }
 
-/// The right face's backup badge, P-Launcher's `.bdg`: "!" while the seed
-/// backup is not confirmed, "?" when this device cannot tell, and none once
-/// it is confirmed, so a badge always asks for attention.
+/// The right face's backup badge, P-Launcher's `.bdg`: "!" for a Cube with
+/// no Recovery Kit and no confirmed recovery phrase
+/// ([`crate::app::settings::backup_needs_attention`]), none otherwise, so a
+/// badge always asks for attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BackupMark {
-    Confirmed,
-    NotConfirmed,
-    Unknown,
+    Clear,
+    NoKit,
 }
 
 /// Which `.cb` phase the timeline describes. Every Cube on a page reads the
@@ -897,10 +896,9 @@ const LOCKED: &str = "M7 11h10v9H7zM9 11V8a3 3 0 0 1 6 0v3";
 const SPARK: &str = "M39.7159 25.248L40.8727 0.570312H26.4219L27.5787 25.2483L4.46555 16.5221L0 30.2656L23.8282 36.7915L8.38717 56.0763L20.0781 64.5703L33.6483 43.9245L47.2179 64.5695L58.9089 56.0755L43.4679 36.7909L67.2937 30.2657L62.8281 16.5221L39.7159 25.248Z";
 const PASSKEY: &str = "M9 5a4 4 0 1 0 0 8a4 4 0 1 0 0-8M12 11.5l7 7m-3-3 2.5-2.5m-.5 5 2.5-2.5";
 const CIRCLE: &str = "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18";
-/// `.bdg.warn`: backup not confirmed.
+/// `.bdg.warn`: no Recovery Kit
+/// ([`crate::app::settings::backup_needs_attention`]).
 const ATTENTION: &str = "M12 7.5v5.5M12 16.2v.3";
-/// `.bdg.unk`: backup status unknown.
-const QUESTION: &str = "M9.6 9.6a2.4 2.4 0 1 1 3.4 2.2c-.7.3-1 .8-1 1.5v.4M12 16.3v.3";
 
 /// The Spark mark, filled, about 18 units wide and centered in the 24-unit
 /// cell the stroked icons use.
@@ -1025,11 +1023,9 @@ fn append_rest_lock(svg: &mut String, marks: CubeMarks, light: bool, ink: &str) 
     let badge = s * 0.21;
     let gap = s * 0.02;
     let warn = if light { "#77450b" } else { "#f3b465" };
-    let muted = if light { "#575a54" } else { "#b9bbb5" };
     let mark = match marks.backup {
-        BackupMark::Confirmed => None,
-        BackupMark::NotConfirmed => Some((ATTENTION, warn)),
-        BackupMark::Unknown => Some((QUESTION, muted)),
+        BackupMark::Clear => None,
+        BackupMark::NoKit => Some((ATTENTION, warn)),
     };
     let row = if mark.is_some() {
         pad + gap + badge
@@ -1282,9 +1278,8 @@ pub(super) fn details_svg(network: ChainId, light: bool, text: FaceText<'_>) -> 
     // `.pdl`: 22px rows 10px apart, 16px under the rule.
     for (y, label, value) in [
         (141, "Lock", text.lock),
-        (173, "Seed phrase", text.backup),
-        (205, "Recovery Kit", text.connect),
-        (237, "Wallets", text.wallets),
+        (173, "Recovery Kit", text.connect),
+        (205, "Wallets", text.wallets),
     ] {
         let value: String = value.chars().take(34).collect();
         let _ = write!(
@@ -1493,7 +1488,6 @@ mod tests {
                 FaceText {
                     name: "Savings",
                     lock: "Locked",
-                    backup: "Confirmed",
                     connect: "None",
                     wallets: "Spark",
                     passkey: false,
@@ -1558,7 +1552,6 @@ mod tests {
             FaceText {
                 name: "Savings",
                 lock: "Locked",
-                backup: "Confirmed",
                 connect: "None",
                 wallets: "Spark",
                 passkey: false,
@@ -1596,7 +1589,7 @@ mod tests {
             imported_bitcoin: false,
             spark: false,
             passkey: false,
-            backup: BackupMark::NotConfirmed,
+            backup: BackupMark::NoKit,
             ghost: None,
         };
         let top = rest_face_svg(Face::Top, marks, false).unwrap();
@@ -1634,17 +1627,9 @@ mod tests {
         let right = rest_face_svg(Face::Right, marks, true).unwrap();
         assert!(right.contains(LOCKED) && right.contains(ATTENTION));
         assert!(right.contains("#77450b"), "light warn tone");
-        assert!(!right.contains(QUESTION));
-        let unknown = CubeMarks {
-            backup: BackupMark::Unknown,
-            ..marks
-        };
-        let right = rest_face_svg(Face::Right, unknown, false).unwrap();
-        assert!(right.contains(QUESTION) && right.contains("#b9bbb5"));
-        assert!(!right.contains(ATTENTION));
         let unmarked = CubeMarks {
             vault: false,
-            backup: BackupMark::Confirmed,
+            backup: BackupMark::Clear,
             passkey: true,
             network: ChainId::Bitcoin,
             ..marks
@@ -1664,7 +1649,6 @@ mod tests {
             FaceText {
                 name: "Alice & <Bob>",
                 lock: "Locked",
-                backup: "Recorded",
                 connect: "Signed in",
                 wallets: "Vault",
                 passkey: false,

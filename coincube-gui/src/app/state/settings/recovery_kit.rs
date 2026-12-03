@@ -809,11 +809,28 @@ fn apply_kit_status(
     // status response is authoritative for the password kit, so adopt
     // it. Only written on an actual mismatch: a settings write on every
     // Settings-page visit would be pure churn.
-    let reconcile = presence_to_reconcile(
+    let presence = presence_to_reconcile(
         rk.status.as_ref().map(|s| s.has_recovery_kit),
         cache.recovery_kit_password_backed_up,
-    )
-    .map(|present| persist_password_kit_presence(cache, local_cube_id, present));
+    );
+    // The same for what the copies on Connect hold. The Launcher cannot ask
+    // Connect, so without this a kit made on another device, or restored
+    // here, could not be told from one that leaves the Vault out, nor a
+    // removed kit from one this device once saved to. The status says which
+    // halves the password kit and the phone copy each hold, not which
+    // descriptor.
+    let holds = holds_to_reconcile(
+        rk.status
+            .as_ref()
+            .map(|s| backup_overview(Some(s)).connect_holds()),
+        cache.recovery_kit_connect_holds,
+    );
+    // One settings write for both, so they cannot race each other.
+    let reconcile = (presence.is_some() || holds.is_some()).then(|| {
+        update_cube_settings(cache, local_cube_id, move |cube| {
+            apply_status_reconciliation(cube, presence, holds)
+        })
+    });
     // W10 post-vault-creation nudge: fires only against a
     // freshly-loaded status so we don't nag users whose kit
     // already has a descriptor backed up. One-shot flag is
@@ -1076,16 +1093,13 @@ fn apply_phone_seal_result(
             // included a descriptor writes the slot — never wipe a stored
             // fingerprint on a descriptor-less seal (a vaultless Cube seals
             // seed-only, so `None` is the normal case until it has a Vault).
-            let persist = if let Some(fp) = descriptor_fingerprint {
-                persist_descriptor_fingerprint(
-                    cache,
-                    local_cube_id,
-                    DescriptorFingerprintSlot::Keychain,
-                    Some(fp),
-                )
-            } else {
-                Task::none()
-            };
+            //
+            // The same write records what Connect now holds. The reload
+            // below would say so too, but it can fail, and the record must
+            // not go on saying Connect holds nothing.
+            let persist = update_cube_settings(cache, local_cube_id, move |cube| {
+                apply_phone_sealed(cube, descriptor_fingerprint)
+            });
             let reload = load_status(rk, client, server_cube_id);
             let toast = Task::done(Message::View(view::Message::ShowToast(
                 log::Level::Info,
@@ -1146,6 +1160,7 @@ fn apply_kit_upload_result(
                 cache,
                 local_cube_id,
                 next_fingerprint_to_persist(&outcome),
+                (now_has_seed, now_has_descriptor),
             );
             // "Both" protection mode (PR 2): the password kit is now
             // uploaded; chain the phone seal with the same material. Pull
@@ -1273,6 +1288,9 @@ fn apply_kit_removal_result(
             // otherwise the card keeps showing a password backup Connect
             // no longer has once the user dismisses the error. Mirrors
             // the `PhoneSealResult` partial-failure handling.
+            // What the phone copy held when this device last saw the status,
+            // read before the reload below can replace it.
+            let remaining = holds_after_password_removal(rk.status.as_ref());
             let reload = load_status(rk, client, server_cube_id);
             // `load_status` only fixes the in-memory `rk.status`; the
             // persisted per-method state drives `has_recovery_kit()` /
@@ -1283,7 +1301,7 @@ fn apply_kit_removal_result(
             // well survive the failure (the very reason we failed loudly),
             // and a retry — or the phone-seal path — reconciles it.
             let clear_stale_password = if password_kit_deleted {
-                clear_password_kit_state(cache, local_cube_id)
+                clear_password_kit_state(cache, local_cube_id, remaining)
             } else {
                 Task::none()
             };
@@ -2479,6 +2497,10 @@ fn restore_entry_on_upload_error(flow: &mut RecoveryKitState, err: &str) {
 /// must produce a byte-identical Kit to the one Settings produces later — same
 /// blob version, same KDF params, same scheme string. One function is how that
 /// stays true.
+///
+/// Since CDSK-33 the creation flow seals with `kit_file::pack` instead, and
+/// the only caller left is the native recovery runner.
+#[cfg(feature = "integration-tests")]
 pub(crate) async fn encrypt_and_upload(
     client: CoincubeClient,
     cube_id_num: u64,
@@ -2607,8 +2629,8 @@ enum DescriptorFingerprintSlot {
 }
 
 /// Write one method's cached descriptor fingerprint onto a `CubeSettings`. Pure
-/// (no IO) so the slot routing is unit-testable; `persist_descriptor_fingerprint`
-/// and `clear_descriptor_fingerprints` apply it inside the settings-file update.
+/// (no IO) so the slot routing is unit-testable; the upload, phone-seal and
+/// removal writes apply it inside the settings-file update.
 fn apply_descriptor_fingerprint(
     cube: &mut settings::CubeSettings,
     slot: DescriptorFingerprintSlot,
@@ -2660,17 +2682,6 @@ fn update_cube_settings(
     )
 }
 
-fn persist_descriptor_fingerprint(
-    cache: &Cache,
-    local_cube_id: &str,
-    slot: DescriptorFingerprintSlot,
-    fingerprint: Option<String>,
-) -> Task<Message> {
-    update_cube_settings(cache, local_cube_id, move |cube| {
-        apply_descriptor_fingerprint(cube, slot, fingerprint);
-    })
-}
-
 /// Record a successful **password** kit upload: the presence flag (which is what
 /// `has_recovery_kit()` reads for this method) plus, when this upload actually
 /// carried a descriptor, the password drift slot. Both in one write.
@@ -2684,19 +2695,126 @@ fn persist_password_kit_uploaded(
     cache: &Cache,
     local_cube_id: &str,
     fingerprint: Option<String>,
+    now_holds: (bool, bool),
 ) -> Task<Message> {
     update_cube_settings(cache, local_cube_id, move |cube| {
-        apply_password_kit_uploaded(cube, fingerprint)
+        apply_password_kit_uploaded(cube, fingerprint, now_holds)
     })
 }
 
-/// Pure half of [`persist_password_kit_uploaded`].
-fn apply_password_kit_uploaded(cube: &mut settings::CubeSettings, fingerprint: Option<String>) {
+/// Pure half of [`persist_password_kit_uploaded`]. `now_holds` is whether the
+/// password kit holds the seed and a wallet descriptor after this upload, as
+/// Connect answered it.
+fn apply_password_kit_uploaded(
+    cube: &mut settings::CubeSettings,
+    fingerprint: Option<String>,
+    (seed, descriptor): (bool, bool),
+) {
     cube.recovery_kit_password_backed_up = true;
     // `None` means "this upload had no descriptor" — leave the drift slot
     // pointing at the descriptor still on the server rather than wiping it.
     if fingerprint.is_some() {
         apply_descriptor_fingerprint(cube, DescriptorFingerprintSlot::Password, fingerprint);
+    }
+    cube.recovery_kit_connect_holds = Some(holds_after_password_upload(
+        cube.recovery_kit_connect_holds,
+        seed,
+        descriptor,
+    ));
+}
+
+/// What Connect holds once the password kit holds `seed` and `descriptor`.
+/// The phone copy is not touched by a password upload, so whatever more the
+/// record already credited to Connect stands.
+fn holds_after_password_upload(
+    before: Option<settings::ConnectKitHolds>,
+    seed: bool,
+    descriptor: bool,
+) -> settings::ConnectKitHolds {
+    use settings::ConnectKitHolds as Holds;
+    let rank = |holds: Holds| match holds {
+        Holds::Nothing | Holds::Unknown => 0,
+        Holds::DescriptorOnly => 1,
+        Holds::Seed => 2,
+        Holds::SeedAndDescriptor => 3,
+    };
+    let password = Holds::from_copies(seed || descriptor, seed, seed && descriptor);
+    match before {
+        Some(before) if rank(before) > rank(password) => before,
+        _ => password,
+    }
+}
+
+/// What Connect holds once the password kit is gone and the phone copy is
+/// all that can be left, read from the last status this device loaded.
+///
+/// This is only asked after a removal failed past the password kit: the
+/// phone step failed, or the check that the phone copy is gone found one or
+/// could not run. So a status that showed no phone copy is not proof there
+/// is none, and neither is having no status: both are unknown, never
+/// "nothing". A phone copy sealed on another device leaves no trace here.
+fn holds_after_password_removal(
+    last_status: Option<&RecoveryKitStatus>,
+) -> settings::ConnectKitHolds {
+    use settings::ConnectKitHolds as Holds;
+    match last_status.and_then(|status| backup_overview(Some(status)).keychain) {
+        Some(phone) => Holds::from_copies(true, phone.seed, phone.seed && phone.descriptor),
+        None => Holds::Unknown,
+    }
+}
+
+/// Record a successful phone seal: the keychain drift slot when a descriptor
+/// was sealed, and what Connect now holds. Pure half of the write
+/// [`apply_phone_seal_result`] makes.
+fn apply_phone_sealed(cube: &mut settings::CubeSettings, descriptor_fingerprint: Option<String>) {
+    cube.recovery_kit_connect_holds = Some(holds_after_phone_seal(
+        cube,
+        descriptor_fingerprint.is_some(),
+    ));
+    if descriptor_fingerprint.is_some() {
+        apply_descriptor_fingerprint(
+            cube,
+            DescriptorFingerprintSlot::Keychain,
+            descriptor_fingerprint,
+        );
+    }
+}
+
+/// What Connect holds after a phone seal that did or did not carry a
+/// descriptor, given what the Cube's record said before it.
+///
+/// The seal reports the descriptor it sealed and nothing about the seed,
+/// which the phone key's tier decides. An empty seal is refused, so a seal
+/// with no descriptor carried the seed. A seal with a descriptor may or may
+/// not have the seed beside it: that is unknown until the status loads.
+///
+/// A seed-only seal is "the seed" when the record knows the password kit
+/// adds no descriptor beside a seed of its own. When the record credits
+/// Connect with the seed and a descriptor, or says nothing yet while this
+/// device has signs of a password kit, which copy holds what is unknown.
+fn holds_after_phone_seal(
+    cube: &settings::CubeSettings,
+    sealed_descriptor: bool,
+) -> settings::ConnectKitHolds {
+    use settings::ConnectKitHolds as Holds;
+    if sealed_descriptor {
+        return Holds::Unknown;
+    }
+    match cube.recovery_kit_connect_holds {
+        Some(Holds::Nothing | Holds::DescriptorOnly | Holds::Seed) => Holds::Seed,
+        Some(Holds::SeedAndDescriptor | Holds::Unknown) => Holds::Unknown,
+        None => {
+            let password_kit = cube.recovery_kit_password_backed_up
+                || cube
+                    .recovery_kit_last_backed_up_descriptor_fingerprint
+                    .is_some()
+                || cube.creation_recovery_kit.is_some();
+            if password_kit {
+                Holds::Unknown
+            } else {
+                Holds::Seed
+            }
+        }
     }
 }
 
@@ -2708,45 +2826,76 @@ fn presence_to_reconcile(server: Option<bool>, local: bool) -> Option<bool> {
     server.filter(|s| *s != local)
 }
 
-/// Adopt the server's verdict on whether a password Recovery Kit exists for
-/// this Cube, without touching the descriptor drift slot.
+/// The same decision for what Connect's copies hold
+/// ([`settings::CubeSettings::recovery_kit_connect_holds`]): the server's
+/// answer when it differs from the local one, including the first answer
+/// this build ever gets. `None` means "leave it alone".
+fn holds_to_reconcile(
+    server: Option<settings::ConnectKitHolds>,
+    local: Option<settings::ConnectKitHolds>,
+) -> Option<settings::ConnectKitHolds> {
+    server.filter(|answer| Some(*answer) != local)
+}
+
+/// Adopt the server's verdicts from a fresh status load: whether a password
+/// Recovery Kit exists, and what the copies on Connect hold. Either may be
+/// `None`, which leaves that fact as it is.
 ///
-/// Called from the status-load handler on a mismatch. Deliberately one-field:
-/// the server knows whether a *kit* exists, but the fingerprint records which
-/// descriptor **this device** last uploaded — a kit created elsewhere gives us
-/// nothing to compare against, and clobbering the slot either way would
-/// manufacture a false drift verdict. Presence and drift stay separate facts.
-fn persist_password_kit_presence(
-    cache: &Cache,
-    local_cube_id: &str,
-    present: bool,
-) -> Task<Message> {
-    update_cube_settings(cache, local_cube_id, move |cube| {
+/// Called from the status-load handler on a mismatch. Deliberately leaves the
+/// descriptor drift slots alone: the server knows whether a *kit* exists and
+/// what it holds, but a slot records which descriptor **this device** last
+/// uploaded — a kit created elsewhere gives us nothing to compare against,
+/// and clobbering the slot either way would manufacture a false drift
+/// verdict. Presence, contents and drift stay separate facts.
+fn apply_status_reconciliation(
+    cube: &mut settings::CubeSettings,
+    presence: Option<bool>,
+    holds: Option<settings::ConnectKitHolds>,
+) {
+    if let Some(present) = presence {
         cube.recovery_kit_password_backed_up = present;
-    })
+    }
+    if let Some(holds) = holds {
+        cube.recovery_kit_connect_holds = Some(holds);
+    }
 }
 
 /// Clear the password kit's presence flag and drift slot — used when the
 /// password kit was torn down on the server but the overall Remove failed part
-/// way through, so the keychain copy's state must be left alone.
-fn clear_password_kit_state(cache: &Cache, local_cube_id: &str) -> Task<Message> {
-    update_cube_settings(cache, local_cube_id, apply_password_kit_cleared)
+/// way through, so the keychain copy's state must be left alone. `remaining`
+/// is what Connect is left holding ([`holds_after_password_removal`]).
+fn clear_password_kit_state(
+    cache: &Cache,
+    local_cube_id: &str,
+    remaining: settings::ConnectKitHolds,
+) -> Task<Message> {
+    update_cube_settings(cache, local_cube_id, move |cube| {
+        apply_password_kit_cleared(cube, remaining)
+    })
 }
 
 /// Pure half of [`clear_password_kit_state`].
-fn apply_password_kit_cleared(cube: &mut settings::CubeSettings) {
+fn apply_password_kit_cleared(
+    cube: &mut settings::CubeSettings,
+    remaining: settings::ConnectKitHolds,
+) {
     cube.recovery_kit_password_backed_up = false;
     apply_descriptor_fingerprint(cube, DescriptorFingerprintSlot::Password, None);
+    cube.recovery_kit_connect_holds = Some(remaining);
 }
 
 /// Clear **all** local kit bookkeeping in a single settings write — the
 /// Remove-all path leaves nothing backed up, by either method, and so nothing to
 /// compare a live descriptor against (per-method drift, PR 3).
 fn clear_recovery_kit_state(cache: &Cache, local_cube_id: &str) -> Task<Message> {
-    update_cube_settings(cache, local_cube_id, |cube| {
-        apply_password_kit_cleared(cube);
-        apply_descriptor_fingerprint(cube, DescriptorFingerprintSlot::Keychain, None);
-    })
+    update_cube_settings(cache, local_cube_id, apply_recovery_kit_cleared)
+}
+
+/// Pure half of [`clear_recovery_kit_state`].
+fn apply_recovery_kit_cleared(cube: &mut settings::CubeSettings) {
+    // Nothing is left on Connect.
+    apply_password_kit_cleared(cube, settings::ConnectKitHolds::Nothing);
+    apply_descriptor_fingerprint(cube, DescriptorFingerprintSlot::Keychain, None);
 }
 
 #[cfg(test)]
@@ -3460,7 +3609,7 @@ mod tests {
     //
     // The password kit and the phone (Keychain) envelope each cache their own
     // last-sealed descriptor fingerprint so drift is judged independently. These
-    // pin the slot routing `persist_descriptor_fingerprint` /
+    // pin the slot routing the phone-seal and upload writes /
     // `clear_descriptor_fingerprints` apply inside the settings-file update.
 
     fn cube_with_both_slots() -> settings::CubeSettings {
@@ -3525,8 +3674,7 @@ mod tests {
         // so nothing to drift against, by either method.
         let mut cube = cube_with_both_slots();
         cube.recovery_kit_password_backed_up = true;
-        apply_password_kit_cleared(&mut cube);
-        apply_descriptor_fingerprint(&mut cube, DescriptorFingerprintSlot::Keychain, None);
+        apply_recovery_kit_cleared(&mut cube);
         assert!(cube
             .recovery_kit_last_backed_up_descriptor_fingerprint
             .is_none());
@@ -3559,7 +3707,11 @@ mod tests {
             now_has_descriptor: false,
             descriptor_fingerprint: None,
         };
-        apply_password_kit_uploaded(&mut cube, next_fingerprint_to_persist(&outcome));
+        apply_password_kit_uploaded(
+            &mut cube,
+            next_fingerprint_to_persist(&outcome),
+            (outcome.now_has_seed, outcome.now_has_descriptor),
+        );
 
         assert!(cube.recovery_kit_password_backed_up);
         assert!(
@@ -3582,7 +3734,7 @@ mod tests {
         // keep pointing at the descriptor Connect still holds.
         let mut cube = settings::CubeSettings::new("Add seed".to_string(), Network::Bitcoin);
         cube.recovery_kit_last_backed_up_descriptor_fingerprint = Some("pw-fp".to_string());
-        apply_password_kit_uploaded(&mut cube, None);
+        apply_password_kit_uploaded(&mut cube, None, (true, true));
         assert_eq!(
             cube.recovery_kit_last_backed_up_descriptor_fingerprint
                 .as_deref(),
@@ -3610,13 +3762,523 @@ mod tests {
         assert_eq!(presence_to_reconcile(None, false), None);
     }
 
+    use settings::{ConnectKitHolds as Holds, KitBadge};
+
+    #[test]
+    fn status_load_reconciles_what_connect_holds_including_the_first_answer() {
+        // Never learned on this build: any answer is news.
+        for answer in [Holds::Nothing, Holds::Seed, Holds::SeedAndDescriptor] {
+            assert_eq!(holds_to_reconcile(Some(answer), None), Some(answer));
+        }
+        // Changed from another device.
+        assert_eq!(
+            holds_to_reconcile(Some(Holds::Nothing), Some(Holds::SeedAndDescriptor)),
+            Some(Holds::Nothing)
+        );
+        // A removal this device could not confirm is settled by the status.
+        assert_eq!(
+            holds_to_reconcile(Some(Holds::Seed), Some(Holds::Unknown)),
+            Some(Holds::Seed)
+        );
+        // Agreement writes nothing.
+        assert_eq!(
+            holds_to_reconcile(Some(Holds::Seed), Some(Holds::Seed)),
+            None
+        );
+        // No status loaded: what is recorded stays as it was.
+        assert_eq!(holds_to_reconcile(None, None), None);
+        assert_eq!(holds_to_reconcile(None, Some(Holds::Seed)), None);
+    }
+
+    /// The answer a status load persists, from the status itself.
+    fn status_holds(status: &RecoveryKitStatus) -> Holds {
+        backup_overview(Some(status)).connect_holds()
+    }
+
+    fn phone_copy(kinds: &[&str]) -> crate::services::coincube::OwnerSelfRecoverySummary {
+        crate::services::coincube::OwnerSelfRecoverySummary {
+            has_recipient: true,
+            tier: "full_cube".into(),
+            envelope_kinds: kinds.iter().map(|kind| kind.to_string()).collect(),
+            updated_at: None,
+        }
+    }
+
+    fn status_nothing() -> RecoveryKitStatus {
+        RecoveryKitStatus {
+            has_recovery_kit: false,
+            has_encrypted_seed: false,
+            has_encrypted_wallet_descriptor: false,
+            ..status_complete()
+        }
+    }
+
+    #[test]
+    fn the_status_says_what_the_connect_copies_hold() {
+        assert_eq!(status_holds(&status_nothing()), Holds::Nothing);
+        // The password kit, from its two halves.
+        assert_eq!(status_holds(&status_complete()), Holds::SeedAndDescriptor);
+        let mut seed_only = status_complete();
+        seed_only.has_encrypted_wallet_descriptor = false;
+        assert_eq!(status_holds(&seed_only), Holds::Seed);
+        // The phone copy, from its envelope kinds.
+        let mut phone = status_nothing();
+        phone.owner_self = Some(phone_copy(&["seed", "descriptor"]));
+        assert_eq!(status_holds(&phone), Holds::SeedAndDescriptor);
+        phone.owner_self = Some(phone_copy(&["seed"]));
+        assert_eq!(status_holds(&phone), Holds::Seed);
+        // A recipient with nothing sealed to it is not a copy.
+        phone.owner_self = Some(phone_copy(&[]));
+        assert_eq!(status_holds(&phone), Holds::Nothing);
+        // A descriptor with no seed in any copy: a Vault-only phone key, or
+        // an older passkey kit.
+        phone.owner_self = Some(phone_copy(&["descriptor"]));
+        assert_eq!(status_holds(&phone), Holds::DescriptorOnly);
+        let mut descriptor_only = status_complete();
+        descriptor_only.has_encrypted_seed = false;
+        assert_eq!(status_holds(&descriptor_only), Holds::DescriptorOnly);
+        // The seed in one copy and the descriptor in the other do not make
+        // one copy that brings back the Vault.
+        let mut split = seed_only.clone();
+        split.owner_self = Some(phone_copy(&["descriptor"]));
+        assert_eq!(status_holds(&split), Holds::Seed);
+    }
+
+    fn cube_with_vault() -> settings::CubeSettings {
+        settings::CubeSettings::new("C".to_string(), Network::Bitcoin).with_vault(
+            settings::VaultIdentity {
+                wallet_id: settings::WalletId::new("vault".to_string(), Some(1)),
+                fingerprint: Some("aaaaaaaa".to_string()),
+            },
+        )
+    }
+
+    #[test]
+    fn a_kit_made_elsewhere_reads_full_in_the_launcher_once_the_status_loads() {
+        // Restored here, with its Vault: the presence flag is all there is.
+        let mut cube = cube_with_vault();
+        cube.recovery_kit_password_backed_up = true;
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::NotChecked);
+
+        // The status loads and Connect's kit holds the descriptor.
+        let holds = holds_to_reconcile(
+            Some(status_holds(&status_complete())),
+            cube.recovery_kit_connect_holds,
+        );
+        apply_status_reconciliation(&mut cube, None, holds);
+        assert_eq!(
+            cube.recovery_kit_connect_holds,
+            Some(Holds::SeedAndDescriptor)
+        );
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::Full);
+        assert!(
+            cube.recovery_kit_last_backed_up_descriptor_fingerprint
+                .is_none(),
+            "reconciling never invents a drift slot"
+        );
+
+        // Or it does not: the warning is now a known one.
+        let mut seed_only = status_complete();
+        seed_only.has_encrypted_wallet_descriptor = false;
+        let holds = holds_to_reconcile(
+            Some(status_holds(&seed_only)),
+            cube.recovery_kit_connect_holds,
+        );
+        apply_status_reconciliation(&mut cube, None, holds);
+        assert_eq!(cube.recovery_kit_connect_holds, Some(Holds::Seed));
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::PartialVaultNotCovered);
+
+        // Presence and contents are reconciled together or apart.
+        apply_status_reconciliation(&mut cube, Some(false), None);
+        assert!(!cube.recovery_kit_password_backed_up);
+        assert_eq!(cube.recovery_kit_connect_holds, Some(Holds::Seed));
+    }
+
+    #[test]
+    fn an_upload_records_what_the_password_kit_now_holds() {
+        let upload = |before, seed, descriptor| {
+            let mut cube = settings::CubeSettings::new("C".to_string(), Network::Bitcoin);
+            cube.recovery_kit_connect_holds = before;
+            apply_password_kit_uploaded(&mut cube, None, (seed, descriptor));
+            cube.recovery_kit_connect_holds
+        };
+        // The first kit: seed only, or with the Vault.
+        assert_eq!(upload(None, true, false), Some(Holds::Seed));
+        assert_eq!(upload(None, true, true), Some(Holds::SeedAndDescriptor));
+        // The descriptor added to a seed-only kit.
+        assert_eq!(
+            upload(Some(Holds::Seed), true, true),
+            Some(Holds::SeedAndDescriptor)
+        );
+        // The seed added beside a descriptor that stood alone.
+        assert_eq!(
+            upload(Some(Holds::DescriptorOnly), true, true),
+            Some(Holds::SeedAndDescriptor)
+        );
+        // A seed-only upload leaves a phone copy that holds the Vault alone.
+        assert_eq!(
+            upload(Some(Holds::SeedAndDescriptor), true, false),
+            Some(Holds::SeedAndDescriptor)
+        );
+        // An unconfirmed removal is settled by what was just uploaded.
+        assert_eq!(upload(Some(Holds::Unknown), true, false), Some(Holds::Seed));
+    }
+
+    #[test]
+    fn a_removal_records_what_is_left_from_the_last_known_status() {
+        // Remove-all leaves nothing on Connect.
+        let mut all = cube_with_both_slots();
+        all.recovery_kit_password_backed_up = true;
+        apply_recovery_kit_cleared(&mut all);
+        assert_eq!(all.recovery_kit_connect_holds, Some(Holds::Nothing));
+        assert!(!all.has_any_recovery_kit());
+
+        // The password kit is gone and the phone step failed. What is left
+        // is the phone copy the last status showed, whichever device sealed
+        // it.
+        assert_eq!(
+            holds_after_password_removal(Some(&status_both_modes())),
+            Holds::SeedAndDescriptor
+        );
+        let mut seed_phone = status_complete();
+        seed_phone.owner_self = Some(phone_copy(&["seed"]));
+        assert_eq!(holds_after_password_removal(Some(&seed_phone)), Holds::Seed);
+        // The last status showed no phone copy. This path is only reached
+        // when the phone step failed, or the check that the copy is gone
+        // found one or could not run, so that is not proof: unknown.
+        assert_eq!(
+            holds_after_password_removal(Some(&status_complete())),
+            Holds::Unknown
+        );
+        // No status to read: unknown, never "nothing".
+        assert_eq!(holds_after_password_removal(None), Holds::Unknown);
+    }
+
+    #[test]
+    fn a_phone_seal_records_what_it_is_known_to_have_stored() {
+        let sealed = |before: Option<Holds>, descriptor: bool| {
+            let mut cube = settings::CubeSettings::new("C".to_string(), Network::Bitcoin);
+            cube.recovery_kit_connect_holds = before;
+            apply_phone_sealed(&mut cube, descriptor.then(|| "kc-fp".to_string()));
+            assert_eq!(
+                cube.recovery_kit_last_backed_up_keychain_descriptor_fingerprint
+                    .as_deref(),
+                descriptor.then_some("kc-fp"),
+                "the slot is written only for a sealed descriptor"
+            );
+            cube.recovery_kit_connect_holds
+        };
+        // An empty seal is refused, so a seal with no descriptor carried
+        // the seed. Connect held nothing, or no seed: now it holds the seed.
+        for before in [
+            None,
+            Some(Holds::Nothing),
+            Some(Holds::DescriptorOnly),
+            Some(Holds::Seed),
+        ] {
+            assert_eq!(sealed(before, false), Some(Holds::Seed), "{:?}", before);
+        }
+        // Which copy held the seed and descriptor is not recorded, so after
+        // a seed-only seal that is unknown, as an unconfirmed removal stays.
+        for before in [Some(Holds::SeedAndDescriptor), Some(Holds::Unknown)] {
+            assert_eq!(sealed(before, false), Some(Holds::Unknown), "{:?}", before);
+        }
+        // A sealed descriptor has the seed beside it or not by the phone
+        // key's tier, which the seal does not report: unknown, never
+        // "nothing" and never a guess.
+        for before in [
+            None,
+            Some(Holds::Nothing),
+            Some(Holds::Seed),
+            Some(Holds::SeedAndDescriptor),
+        ] {
+            assert_eq!(sealed(before, true), Some(Holds::Unknown), "{:?}", before);
+        }
+
+        // Never reconciled, with signs of a password kit this device cannot
+        // weigh against the seal: unknown.
+        let mut flagged = settings::CubeSettings::new("C".to_string(), Network::Bitcoin);
+        flagged.recovery_kit_password_backed_up = true;
+        apply_phone_sealed(&mut flagged, None);
+        assert_eq!(flagged.recovery_kit_connect_holds, Some(Holds::Unknown));
+        // A seal must not drop a slot it did not write.
+        let mut slotted = cube_with_both_slots();
+        apply_phone_sealed(&mut slotted, None);
+        assert_eq!(
+            slotted
+                .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
+                .as_deref(),
+            Some("kc-fp")
+        );
+        assert_eq!(slotted.recovery_kit_connect_holds, Some(Holds::Unknown));
+    }
+
+    /// A Cube saved in a datadir of its own, and the cache that points at
+    /// it, so a handler's settings write can be read back.
+    struct SavedCube {
+        root: tempfile::TempDir,
+        runtime: tokio::runtime::Runtime,
+        cache: Cache,
+        id: String,
+    }
+
+    impl SavedCube {
+        fn new(cube: settings::CubeSettings) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let cache = Cache {
+                datadir_path: crate::dir::CoincubeDirectory::new(root.path().to_path_buf()),
+                recovery_kit_password_backed_up: cube.recovery_kit_password_backed_up,
+                recovery_kit_connect_holds: cube.recovery_kit_connect_holds,
+                ..Cache::default()
+            };
+            assert_eq!(cache.chain(), cube.network);
+            let dir = cache.datadir_path.network_directory(cache.chain());
+            std::fs::create_dir_all(dir.path()).unwrap();
+            let id = cube.id.clone();
+            let saved = settings::Settings {
+                cubes: vec![cube],
+                ..Default::default()
+            };
+            std::fs::write(
+                dir.path().join(settings::SETTINGS_FILE_NAME),
+                serde_json::to_vec(&saved).unwrap(),
+            )
+            .unwrap();
+            Self {
+                root,
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                cache,
+                id,
+            }
+        }
+
+        /// Send `msg` to the Recovery Kit reducer, signed out so no request
+        /// leaves, and run every task it returns.
+        fn send(&self, rk: &mut RecoveryKit, msg: RecoveryKitMessage) {
+            use iced::futures::StreamExt;
+            let task = update(
+                rk,
+                msg,
+                &self.cache,
+                &self.id,
+                SeedSource::Mnemonic,
+                None,
+                None,
+                None,
+            );
+            if let Some(stream) = iced_runtime::task::into_stream(task) {
+                self.runtime.block_on(stream.collect::<Vec<_>>());
+            }
+        }
+
+        /// The Cube as `settings.json` now has it.
+        fn saved(&self) -> settings::CubeSettings {
+            assert!(self.root.path().exists());
+            let dir = self
+                .cache
+                .datadir_path
+                .network_directory(self.cache.chain());
+            settings::Settings::from_file(&dir)
+                .unwrap()
+                .cubes
+                .into_iter()
+                .find(|cube| cube.id == self.id)
+                .expect("the Cube is still saved")
+        }
+    }
+
+    #[test]
+    fn a_status_load_saves_what_connect_holds_even_when_presence_agrees() {
+        // The presence flag already agrees with Connect, so the write is for
+        // what the kit holds alone.
+        let mut cube = cube_with_vault();
+        cube.recovery_kit_password_backed_up = true;
+        let saved = SavedCube::new(cube);
+        assert_eq!(saved.saved().recovery_kit_badge(), KitBadge::NotChecked);
+        let mut rk = RecoveryKit::new();
+        saved.send(
+            &mut rk,
+            RecoveryKitMessage::StatusLoaded(Ok(Some(status_complete()))),
+        );
+        let after = saved.saved();
+        assert_eq!(
+            after.recovery_kit_connect_holds,
+            Some(Holds::SeedAndDescriptor)
+        );
+        assert!(after.recovery_kit_password_backed_up);
+        assert_eq!(after.recovery_kit_badge(), KitBadge::Full);
+    }
+
+    #[test]
+    fn a_status_load_that_finds_no_kit_is_not_overridden_by_old_digests() {
+        // This device saved to both copies; they were then removed from
+        // another device. Connect answers 404.
+        let mut cube = cube_with_both_slots();
+        cube.recovery_kit_password_backed_up = true;
+        let saved = SavedCube::new(cube);
+        assert!(saved.saved().has_any_recovery_kit());
+        let mut rk = RecoveryKit::new();
+        saved.send(&mut rk, RecoveryKitMessage::StatusLoaded(Ok(None)));
+        let after = saved.saved();
+        assert!(!after.recovery_kit_password_backed_up);
+        assert_eq!(after.recovery_kit_connect_holds, Some(Holds::Nothing));
+        // The digests are still there, and no longer count as a kit.
+        assert!(after
+            .recovery_kit_last_backed_up_descriptor_fingerprint
+            .is_some());
+        assert!(after
+            .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
+            .is_some());
+        assert_eq!(after.recovery_kit_badge(), KitBadge::NoKit);
+    }
+
+    #[test]
+    fn an_upload_saves_the_flag_the_digest_and_what_the_kit_holds() {
+        let saved = SavedCube::new(cube_with_vault());
+        let mut rk = RecoveryKit::new();
+        saved.send(
+            &mut rk,
+            RecoveryKitMessage::UploadResult(Ok(RecoveryKitUploadOutcome {
+                updated_at: "2026-08-08T17:35:00Z".to_string(),
+                now_has_seed: true,
+                now_has_descriptor: true,
+                descriptor_fingerprint: Some("pw-fp".to_string()),
+            })),
+        );
+        let after = saved.saved();
+        assert!(after.recovery_kit_password_backed_up);
+        assert_eq!(
+            after
+                .recovery_kit_last_backed_up_descriptor_fingerprint
+                .as_deref(),
+            Some("pw-fp")
+        );
+        assert_eq!(
+            after.recovery_kit_connect_holds,
+            Some(Holds::SeedAndDescriptor)
+        );
+        assert_eq!(after.recovery_kit_badge(), KitBadge::Full);
+    }
+
+    #[test]
+    fn a_removal_saves_what_is_left() {
+        let backed_up = || {
+            let mut cube = cube_with_vault();
+            cube.recovery_kit_password_backed_up = true;
+            cube.recovery_kit_last_backed_up_descriptor_fingerprint = Some("pw-fp".to_string());
+            cube.recovery_kit_connect_holds = Some(Holds::SeedAndDescriptor);
+            cube
+        };
+        // Remove-all.
+        let saved = SavedCube::new(backed_up());
+        let mut rk = RecoveryKit::new();
+        rk.status = Some(status_both_modes());
+        rk.flow = RecoveryKitState::Removing;
+        saved.send(&mut rk, RecoveryKitMessage::RemoveResult(Ok(())));
+        let after = saved.saved();
+        assert_eq!(after.recovery_kit_connect_holds, Some(Holds::Nothing));
+        assert!(!after.recovery_kit_password_backed_up);
+        assert!(after
+            .recovery_kit_last_backed_up_descriptor_fingerprint
+            .is_none());
+        assert_eq!(after.recovery_kit_badge(), KitBadge::NoKit);
+
+        let partly_failed = |last_status: Option<RecoveryKitStatus>| {
+            let saved = SavedCube::new(backed_up());
+            let mut rk = RecoveryKit::new();
+            rk.status = last_status;
+            rk.flow = RecoveryKitState::Removing;
+            saved.send(
+                &mut rk,
+                RecoveryKitMessage::RemoveResult(Err(RemoveFailure {
+                    message: "phone step failed".to_string(),
+                    password_kit_deleted: true,
+                })),
+            );
+            saved.saved()
+        };
+        // The password kit is gone, the phone step failed, and the status
+        // cannot be reloaded. The phone copy was sealed on another install,
+        // so this device has no digest for it: the last status is the only
+        // sign of it, and it must not read "No kit".
+        let after = partly_failed(Some(status_both_modes()));
+        assert!(!after.recovery_kit_password_backed_up);
+        assert!(after
+            .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
+            .is_none());
+        assert_eq!(
+            after.recovery_kit_connect_holds,
+            Some(Holds::SeedAndDescriptor)
+        );
+        assert_eq!(after.recovery_kit_badge(), KitBadge::Full);
+        // With no status to read, or one that showed no phone copy, what
+        // is left is unknown.
+        for last_status in [None, Some(status_complete())] {
+            let after = partly_failed(last_status);
+            assert!(!after.recovery_kit_password_backed_up);
+            assert_eq!(after.recovery_kit_connect_holds, Some(Holds::Unknown));
+            assert_eq!(after.recovery_kit_badge(), KitBadge::NotChecked);
+        }
+    }
+
+    #[test]
+    fn a_phone_seal_saves_what_connect_holds_when_the_status_reload_fails() {
+        // Connect was known to hold nothing. The seal succeeds and the
+        // reload that follows never answers (signed out here, so none is
+        // sent): the Launcher must not go on reading "No kit".
+        let sealing = |cube: settings::CubeSettings, sealed: Option<&str>| {
+            let saved = SavedCube::new(cube);
+            let mut rk = RecoveryKit::new();
+            rk.flow = RecoveryKitState::PhoneSealing {
+                mode: RecoveryKitMode::Create,
+            };
+            saved.send(
+                &mut rk,
+                RecoveryKitMessage::PhoneSealResult(Ok(sealed.map(str::to_string))),
+            );
+            assert!(!rk.status_loading, "no reload went out");
+            saved.saved()
+        };
+        // A Cube with no Vault seals its seed alone, and leaves no digest.
+        let mut cube = settings::CubeSettings::new("C".to_string(), Network::Bitcoin);
+        cube.recovery_kit_connect_holds = Some(Holds::Nothing);
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
+        let after = sealing(cube, None);
+        assert_eq!(after.recovery_kit_connect_holds, Some(Holds::Seed));
+        assert!(after
+            .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
+            .is_none());
+        assert_eq!(after.recovery_kit_badge(), KitBadge::PartialNoVault);
+
+        // A Cube with a Vault seals its descriptor: the digest and the
+        // record go out in one write.
+        let mut cube = cube_with_vault();
+        cube.recovery_kit_connect_holds = Some(Holds::Nothing);
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
+        let after = sealing(cube, Some("kc-fp"));
+        assert_eq!(
+            after
+                .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
+                .as_deref(),
+            Some("kc-fp")
+        );
+        assert_eq!(after.recovery_kit_connect_holds, Some(Holds::Unknown));
+        assert_eq!(after.recovery_kit_badge(), KitBadge::NotChecked);
+    }
+
     #[test]
     fn clearing_the_password_kit_leaves_the_phone_copy_backed_up() {
         // Partial Remove: the password kit is gone from Connect but the phone
         // envelope survived. The Cube still has a recovery kit.
         let mut cube = cube_with_both_slots();
         cube.recovery_kit_password_backed_up = true;
-        apply_password_kit_cleared(&mut cube);
+        apply_password_kit_cleared(
+            &mut cube,
+            holds_after_password_removal(Some(&status_both_modes())),
+        );
         assert!(!cube.recovery_kit_password_backed_up);
         assert!(cube
             .recovery_kit_last_backed_up_descriptor_fingerprint
