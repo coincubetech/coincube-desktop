@@ -272,8 +272,21 @@ impl DuressOrchestrator {
         //    Only the state-file lock, so another writer's load and save
         //    cannot straddle this one: a wipe never waits on another duress
         //    operation.
+        //
+        //    The state is read again here, under that lock. `local_state` was
+        //    read before the wipe, and an enrollment, a disarm or a device
+        //    registration may have saved since; writing the older copy back
+        //    would undo theirs. If the read fails, the copy in hand is saved
+        //    instead: the device must come back locked whatever else is lost.
         {
             let _file = super::lock_state_file();
+            match DuressLocalState::load(&self.data_dir) {
+                Ok(current) => self.local_state = current,
+                Err(e) => log::error!(
+                    "duress: re-reading duress state before persisting the lock failed; \
+                     saving the copy read before the wipe: {e}"
+                ),
+            }
             self.local_state.active = true;
             self.local_state.record_local_lock();
             self.local_state.last_activation_attempt = Some(Utc::now());
@@ -521,6 +534,9 @@ mod tests {
         h.orch
             .local_state
             .record_remote_lock_account(Some("acct_other".to_string()), None);
+        // On disk too, as in the app, where the orchestrator's state is the
+        // file's: activation reads the file again before it saves.
+        h.orch.local_state.save(&h.dir).unwrap();
         h.orch.activate(None).await.unwrap();
         h.notify.notified().await;
         assert_eq!(
@@ -531,6 +547,45 @@ mod tests {
         let state = DuressLocalState::load(&h.dir).unwrap();
         assert!(state.active);
         assert_eq!(state.lock_account(), Some("acct_enrolled"));
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    /// A device registration (or an enrollment, or a disarm) that saves
+    /// while the wipe runs is kept: activation adds the lock to the state on
+    /// disk and does not write back the copy it read before the wipe.
+    #[tokio::test]
+    async fn activate_keeps_a_change_saved_after_its_state_was_read() {
+        let mut h = build(Behavior::Ok);
+        // Saved by another writer after the orchestrator was built.
+        let mut concurrent = DuressLocalState::load(&h.dir).unwrap();
+        concurrent.account_id = Some("acct_registered".to_string());
+        concurrent.duress_code = Some("enc:registered".to_string());
+        concurrent.save(&h.dir).unwrap();
+        assert_eq!(h.orch.local_state.account_id, None);
+
+        h.orch.activate(None).await.unwrap();
+
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active);
+        assert!(state.last_activation_attempt.is_some());
+        assert!(state.enrolled);
+        assert_eq!(state.account_id.as_deref(), Some("acct_registered"));
+        assert_eq!(state.duress_code.as_deref(), Some("enc:registered"));
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    /// If the state cannot be read again, the lock is still persisted, from
+    /// the copy read before the wipe.
+    #[tokio::test]
+    async fn activate_persists_the_lock_when_the_state_cannot_be_read_again() {
+        let mut h = build(Behavior::Ok);
+        std::fs::write(h.dir.join(super::super::DURESS_STATE_FILE), b"not json").unwrap();
+
+        h.orch.activate(None).await.unwrap();
+
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active);
+        assert!(state.enrolled, "the copy read before the wipe was saved");
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 
