@@ -1942,7 +1942,8 @@ impl Installer {
             Column::new()
                 .spacing(20)
                 .padding([24, 28])
-                .push((!done).then(|| h2(path.title())))
+                // The kit file path's steps each carry their own title.
+                .push((!done && path != RestorePath::KitFile).then(|| h2(path.title())))
                 .push(content),
         )
         .width(Length::Fill)
@@ -5466,12 +5467,16 @@ mod kit_file_restore_flow_tests {
     }
 
     fn installer(root: &CoincubeDirectory, kit: KitFileSource) -> Installer {
+        installer_on(root, fixtures::CHAIN, kit)
+    }
+
+    fn installer_on(root: &CoincubeDirectory, chain: ChainId, kit: KitFileSource) -> Installer {
         // Launched while signed in: the restore must still hold no client.
         let mut client = crate::services::coincube::CoincubeClient::new();
         client.set_token("synthetic-session-token");
         Installer::try_new_for_chain(
             root.clone(),
-            fixtures::CHAIN,
+            chain,
             UserFlow::RestoreFromRecoveryKitFile { kit },
             false,
             None,
@@ -5700,6 +5705,177 @@ mod kit_file_restore_flow_tests {
         );
         assert_eq!(std::fs::read(&settings_path).unwrap(), before);
         std::fs::remove_dir_all(root.path()).unwrap();
+    }
+
+    /// An installer at each state of the kit file restore, by name.
+    async fn states() -> Vec<(&'static str, Installer, CoincubeDirectory)> {
+        let here = |full| fixtures::kit_source(fixtures::here(), full);
+        let mut states = Vec::new();
+        let mut add = |name, installer: Installer, root: CoincubeDirectory| {
+            states.push((name, installer, root));
+        };
+
+        let dir = root("fit");
+        add("password", installer(&dir, here(true)), dir);
+
+        let dir = root("fit");
+        let mut wrong = installer(&dir, here(true));
+        open(&mut wrong, "not the password").await;
+        add("wrong-password", wrong, dir);
+
+        let dir = root("fit");
+        let mut decrypting = installer(&dir, here(true));
+        let _ = decrypting.update(Message::RecoveryKitFileRestore(
+            RecoveryKitFileRestoreMsg::PasswordEdited(fixtures::password()),
+        ));
+        drop(decrypting.update(Message::RecoveryKitFileRestore(
+            RecoveryKitFileRestoreMsg::SubmitPassword,
+        )));
+        add("decrypting", decrypting, dir);
+
+        for (name, full) in [("ready-full", true), ("ready-partial", false)] {
+            let dir = root("fit");
+            let mut ready = installer(&dir, here(full));
+            open(&mut ready, fixtures::password().as_str()).await;
+            add(name, ready, dir);
+        }
+
+        let dir = root("fit");
+        let mut imported = installer_on(&dir, ChainId::Bitcoin, fixtures::imported_kit_source());
+        open(&mut imported, fixtures::password().as_str()).await;
+        add("ready-imported", imported, dir);
+
+        let dir = root("fit");
+        record_cube(&dir, "Long-Name Family Savings Cube Number Two").await;
+        let mut exists = installer(&dir, here(true));
+        open(&mut exists, fixtures::password().as_str()).await;
+        add("exists", exists, dir);
+
+        let dir = root("fit");
+        let network_dir = dir.network_directory(fixtures::CHAIN);
+        std::fs::create_dir_all(dir.path()).unwrap();
+        network_dir.init().unwrap();
+        std::fs::write(
+            network_dir
+                .path()
+                .join(crate::app::settings::SETTINGS_FILE_NAME),
+            b"{ not settings",
+        )
+        .unwrap();
+        let mut unreadable = installer(&dir, here(true));
+        open(&mut unreadable, fixtures::password().as_str()).await;
+        add("cubes-unreadable", unreadable, dir);
+
+        let dir = root("fit");
+        add(
+            "wrong-network",
+            installer(&dir, fixtures::kit_source(fixtures::elsewhere(), true)),
+            dir,
+        );
+        let dir = root("fit");
+        add(
+            "not-a-kit",
+            installer(&dir, KitFileSource::new("notes.txt", b"no".to_vec())),
+            dir,
+        );
+        let mut newer = fixtures::kit_json(fixtures::here(), true);
+        newer["version"] = 2.into();
+        let dir = root("fit");
+        add(
+            "newer",
+            installer(
+                &dir,
+                KitFileSource::new("kit.cubekit", serde_json::to_vec(&newer).unwrap()),
+            ),
+            dir,
+        );
+        states
+    }
+
+    /// Records one Cube with the kits' id on the test network.
+    async fn record_cube(root: &CoincubeDirectory, name: &str) {
+        let network_dir = root.network_directory(fixtures::CHAIN);
+        std::fs::create_dir_all(root.path()).unwrap();
+        network_dir.init().unwrap();
+        let cube = crate::app::settings::CubeSettings::new_with_raw_id(
+            fixtures::CUBE_UUID.to_string(),
+            name.to_string(),
+            fixtures::CHAIN,
+        );
+        crate::app::settings::update_settings_file(&network_dir, |mut settings| {
+            settings.cubes.push(cube.clone());
+            Some(settings)
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Every step fits the smallest window, 1024×768, in both themes and
+    /// both languages; its Spanish screen shows no English; and its title
+    /// sits on one line.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_step_fits_the_smallest_window_in_both_themes_and_languages() {
+        use crate::app::view::shared::landing::capture;
+        use coincube_ui::locale::{render_in, Language};
+        use coincube_ui::theme::Theme;
+
+        const SIZE: (u32, u32) = (1024, 768);
+        // `inspect_full_window` lays the screen out 100 px short of the
+        // window, as the fit tests it follows do.
+        let (width, height) = (SIZE.0 as f32, (SIZE.1 - 100) as f32);
+        let titles = [
+            "Restore from a Recovery Kit file",
+            "Restaurar desde un archivo del Kit de recuperación",
+            "Ready to restore",
+            "Listo para restaurar",
+            "Decrypting your Recovery Kit…",
+            "Descifrando tu Kit de recuperación…",
+        ];
+        let states = states().await;
+        assert_eq!(states.len(), 11);
+        for (name, installer, root) in &states {
+            for (appearance, palette) in [("dark", Theme::dark()), ("light", Theme::light())] {
+                for language in [Language::English, Language::Spanish] {
+                    let scenario = format!("kit-file-{}-{}-{:?}", name, appearance, language);
+                    let shown = capture::inspect_full_window(
+                        &scenario,
+                        render_in(language, || installer.view()),
+                        SIZE,
+                        appearance,
+                        palette,
+                    );
+                    assert!(!shown.text.is_empty(), "{}", scenario);
+                    for (text, bounds) in &shown.text {
+                        assert!(
+                            bounds.x >= 0.0
+                                && bounds.x + bounds.width <= width
+                                && bounds.y + bounds.height <= height,
+                            "{}: {:?} at {:?} leaves the window",
+                            scenario,
+                            text,
+                            bounds
+                        );
+                    }
+                    // One title, on one line: 20 px type wraps to 40 or more.
+                    let headed: Vec<_> = shown
+                        .text
+                        .iter()
+                        .filter(|(text, _)| titles.iter().any(|title| text.starts_with(title)))
+                        .collect();
+                    assert_eq!(headed.len(), 1, "{}: {:?}", scenario, headed);
+                    assert!(
+                        headed[0].1.height < 40.0,
+                        "{}: the title wraps: {:?}",
+                        scenario,
+                        headed[0]
+                    );
+                    if language == Language::Spanish {
+                        shown.assert_spanish(&scenario);
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(root.path());
+        }
     }
 
     #[test]

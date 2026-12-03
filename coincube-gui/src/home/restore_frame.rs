@@ -690,30 +690,35 @@ pub(crate) fn network_label(api: &str) -> String {
     ChainId::from_api_str(api).map_or_else(|| api.to_owned(), |chain| chain.label().to_owned())
 }
 
-/// What a kit file says it holds, for its card: "Master seed and Vault
+/// What a kit file says it holds, for its card: "Master seed and wallet
 /// descriptor · Bitcoin · Dec 02, 2026". Read from the plain header, so a
-/// claim until the password opens the kit.
+/// claim until the password opens the kit. The header says whether the kit
+/// has a wallet part, not whether that part is a Vault or an imported
+/// wallet, so the card names neither. A date that does not read is left
+/// out, with its separator.
 pub(crate) fn kit_file_meta(header: &crate::services::recovery::KitFileHeader) -> String {
-    let network = network_label(&header.network);
+    let holds = if header.includes_wallet_descriptor {
+        localized_copy("Master seed and wallet descriptor")
+    } else {
+        localized_copy("Master seed only")
+    };
     let date = chrono::DateTime::parse_from_rfc3339(&header.created_at)
+        .ok()
         .map(|made| {
             let local = made.with_timezone(&chrono::Local);
             local
                 .format(&coincube_ui::locale::date_pattern("%b %d, %Y", &local))
                 .to_string()
-        })
-        .unwrap_or_default();
-    if header.includes_wallet_descriptor {
-        coincube_ui::localized_format!(
-            "Master seed and Vault descriptor · {network} · {date}",
-            "Semilla maestra y descriptor del Vault · {network} · {date}"
-        )
-    } else {
-        coincube_ui::localized_format!(
-            "Master seed only · {network} · {date}",
-            "Solo la semilla maestra · {network} · {date}"
-        )
-    }
+        });
+    vec![
+        Some(holds.to_owned()),
+        Some(network_label(&header.network)),
+        date,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 /// A full-width horizontal rule.

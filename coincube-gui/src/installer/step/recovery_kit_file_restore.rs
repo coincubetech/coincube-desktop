@@ -115,11 +115,13 @@ impl KitFileSource {
 pub struct OpenedKit {
     seed: SeedBlob,
     wallet: Option<RecoveredWalletBlob>,
-    /// The Cube with the kit's id already on this device, when there is one.
+    /// The Cube already on this device with the kit's id or its master
+    /// seed, when there is one.
     existing: Option<ExistingCube>,
 }
 
-/// A Cube on this device with the id a kit restores.
+/// A Cube on this device that already is the kit's Cube: it has the kit's
+/// Cube id, or it was made from the kit's master seed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingCube {
     pub id: String,
@@ -147,6 +149,9 @@ pub enum Refusal {
     WrongNetwork(String),
     /// The kit opened but its contents could not be staged.
     Unusable(String),
+    /// This device's record of its Cubes could not be read, so whether the
+    /// kit's Cube is already here is not known.
+    CubesUnreadable,
 }
 
 impl Refusal {
@@ -173,6 +178,10 @@ impl Refusal {
             .to_owned(),
             Self::WrongNetwork(kit_network) => Self::wrong_network(kit_network, chain),
             Self::Unusable(why) => coincube_ui::locale::notice(why.clone()),
+            Self::CubesUnreadable => coincube_ui::locale::copy(
+                "Couldn't read the Cubes on this device. Nothing was restored.",
+            )
+            .to_owned(),
         }
     }
 }
@@ -207,6 +216,10 @@ pub enum Phase {
 }
 
 static NEXT_UI_INSTANCE: AtomicU64 = AtomicU64::new(1);
+/// Names each attempt to open a kit, across every step in the process. The
+/// GUI hands an installer message to whichever installer is current, so a
+/// result must say which attempt it answers.
+static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 pub struct RecoveryKitFileRestoreStep {
     ui_instance: u64,
@@ -218,6 +231,8 @@ pub struct RecoveryKitFileRestoreStep {
     /// Cube is already here.
     network_dir: NetworkDirectory,
     phase: Phase,
+    /// The attempt in flight while the phase is `Decrypting`.
+    attempt: Option<u64>,
     password: Zeroizing<String>,
 }
 
@@ -242,6 +257,7 @@ impl RecoveryKitFileRestoreStep {
             chain,
             network_dir,
             phase,
+            attempt: None,
             password: Zeroizing::new(String::new()),
         }
     }
@@ -253,28 +269,35 @@ impl RecoveryKitFileRestoreStep {
             return Task::none();
         }
         self.phase = Phase::Decrypting;
+        let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+        self.attempt = Some(attempt);
         let kit = self.kit.clone();
         let password = Zeroizing::new(self.password.to_string());
-        let network = self.chain.api_str().to_string();
+        let chain = self.chain;
         let network_dir = self.network_dir.clone();
         Task::perform(
             async move {
                 // Argon2id at 256 MiB per part: never on the UI thread.
-                tokio::task::spawn_blocking(move || {
-                    open_kit(&kit, &password, &network, &network_dir)
-                })
-                .await
-                .unwrap_or(Err(OpenError::Kit(KitFileError::Damaged)))
+                tokio::task::spawn_blocking(move || open_kit(&kit, &password, chain, &network_dir))
+                    .await
+                    .unwrap_or(Err(OpenError::Kit(KitFileError::Damaged)))
             },
-            |result| Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::Opened(result)),
+            move |result| {
+                Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::Opened {
+                    attempt,
+                    result,
+                })
+            },
         )
     }
 
-    fn opened(&mut self, result: Result<OpenedKit, OpenError>) {
-        if !matches!(self.phase, Phase::Decrypting) {
-            // The result of an attempt the user has left.
+    fn opened(&mut self, attempt: u64, result: Result<OpenedKit, OpenError>) {
+        // Only the answer to this step's attempt in flight: another kit's
+        // result, or one from an attempt the user has left, opens nothing.
+        if !matches!(self.phase, Phase::Decrypting) || self.attempt != Some(attempt) {
             return;
         }
+        self.attempt = None;
         self.phase = match result {
             Ok(OpenedKit {
                 existing: Some(cube),
@@ -287,6 +310,7 @@ impl RecoveryKitFileRestoreStep {
             }
             Err(OpenError::Kit(error)) => Phase::Refused(header_refusal(&error)),
             Err(OpenError::WrongNetwork(network)) => Phase::Refused(Refusal::WrongNetwork(network)),
+            Err(OpenError::CubesUnreadable) => Phase::Refused(Refusal::CubesUnreadable),
         };
         // The password has done its work once the kit is open.
         if !matches!(self.phase, Phase::Password { .. }) {
@@ -301,6 +325,9 @@ pub enum OpenError {
     Kit(KitFileError),
     /// The kit opened and is for another network; its network name.
     WrongNetwork(String),
+    /// The kit opened, but this device's Cubes could not be read to tell
+    /// whether the kit's Cube is among them.
+    CubesUnreadable,
 }
 
 /// Opens `kit` with `password` and looks for its Cube on this device.
@@ -309,16 +336,24 @@ pub enum OpenError {
 pub(crate) fn open_kit(
     kit: &KitFileSource,
     password: &Zeroizing<String>,
-    network: &str,
+    chain: ChainId,
     network_dir: &NetworkDirectory,
 ) -> Result<OpenedKit, OpenError> {
     let unpacked = kit_file::unpack(&kit.bytes, password).map_err(OpenError::Kit)?;
     // `unpack` holds the header's network to the seed part's, so this is the
     // authenticated network.
-    if unpacked.seed.cube.network != network {
+    if unpacked.seed.cube.network != chain.api_str() {
         return Err(OpenError::WrongNetwork(unpacked.seed.cube.network.clone()));
     }
-    let existing = existing_cube(network_dir, &unpacked.seed.cube.uuid);
+    // A phrase that derives no signer matches no Cube here; `apply` refuses
+    // it when it stages the restore.
+    let seed_fingerprint = coincube_core::signer::MasterSigner::from_str(
+        chain.bitcoin_network(),
+        &unpacked.seed.mnemonic.phrase,
+    )
+    .ok()
+    .map(|master| crate::signer::Signer::new(master).fingerprint());
+    let existing = existing_cube(network_dir, &unpacked.seed.cube.uuid, seed_fingerprint)?;
     Ok(OpenedKit {
         seed: unpacked.seed,
         wallet: unpacked.wallet,
@@ -326,8 +361,22 @@ pub(crate) fn open_kit(
     })
 }
 
-/// The Cube with this id recorded on this network, if any.
-fn existing_cube(network_dir: &NetworkDirectory, cube_id: &str) -> Option<ExistingCube> {
+/// The Cube recorded on this network that already is the kit's Cube: the
+/// one with the kit's Cube id, else one made from the kit's master seed.
+///
+/// A second Cube from one seed cannot be installed: the seed file is named
+/// for the seed's fingerprint, so the install would stop part-way at a file
+/// that is already there. Each Cube's settings record that fingerprint
+/// (`master_signer_fingerprint`) once the Cube has been created or opened by
+/// a build that tracks it. A Cube with none recorded cannot be matched here.
+///
+/// A record that cannot be read is an error, not an empty list: restoring
+/// over a Cube this could not see is the harm this check exists to stop.
+fn existing_cube(
+    network_dir: &NetworkDirectory,
+    cube_id: &str,
+    seed_fingerprint: Option<coincube_core::miniscript::bitcoin::bip32::Fingerprint>,
+) -> Result<Option<ExistingCube>, OpenError> {
     // No settings file is a network with no Cubes. Asking the loader would
     // spend its retry budget on a file that is not there.
     if !network_dir
@@ -335,17 +384,22 @@ fn existing_cube(network_dir: &NetworkDirectory, cube_id: &str) -> Option<Existi
         .join(settings::SETTINGS_FILE_NAME)
         .exists()
     {
-        return None;
+        return Ok(None);
     }
-    settings::Settings::from_file(network_dir)
-        .ok()?
-        .cubes
-        .into_iter()
+    let cubes = settings::Settings::from_file(network_dir)
+        .map_err(|_| OpenError::CubesUnreadable)?
+        .cubes;
+    let same_seed = |cube: &settings::CubeSettings| {
+        seed_fingerprint.is_some() && cube.master_signer_fingerprint == seed_fingerprint
+    };
+    Ok(cubes
+        .iter()
         .find(|cube| cube.id == cube_id)
+        .or_else(|| cubes.iter().find(|cube| same_seed(cube)))
         .map(|cube| ExistingCube {
-            id: cube.id,
-            name: cube.name,
-        })
+            id: cube.id.clone(),
+            name: cube.name.clone(),
+        }))
 }
 
 /// The wallet part a file restore brings back. An imported Bitcoin wallet's
@@ -380,8 +434,8 @@ impl Step for RecoveryKitFileRestoreStep {
                 Task::none()
             }
             RecoveryKitFileRestoreMsg::SubmitPassword => self.submit_password(),
-            RecoveryKitFileRestoreMsg::Opened(result) => {
-                self.opened(result);
+            RecoveryKitFileRestoreMsg::Opened { attempt, result } => {
+                self.opened(attempt, result);
                 Task::none()
             }
         }
@@ -430,6 +484,15 @@ impl Phase {
     pub(crate) fn restores_vault(wallet: Option<&RecoveredWalletBlob>) -> bool {
         restorable_wallet(wallet).is_some()
     }
+
+    /// The name of the imported Bitcoin wallet a ready kit holds and this
+    /// restore leaves out, if it holds one.
+    pub(crate) fn imported_wallet(wallet: Option<&RecoveredWalletBlob>) -> Option<&str> {
+        match wallet {
+            Some(RecoveredWalletBlob::Imported(imported)) => Some(imported.wallet.name.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -451,7 +514,7 @@ pub(crate) mod tests {
     };
     pub(crate) const CUBE_UUID: &str = "0e2b7d0a-3f5c-4a67-9d1e-2b6c8f4a1d33";
     pub(crate) const CUBE_NAME: &str = "Family Cube";
-    const PHRASE: &str =
+    pub(crate) const PHRASE: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     // A Vault descriptor the restore can parse, on the test network the
     // kits below are made for.
@@ -507,6 +570,14 @@ pub(crate) mod tests {
     /// A kit file as the app writes one, sealed at the test cost. `full`
     /// adds the Vault descriptor part.
     pub(crate) fn kit_json(network: &str, full: bool) -> serde_json::Value {
+        kit_json_holding(
+            network,
+            full.then(|| serde_json::to_vec(&vault(network)).unwrap()),
+        )
+    }
+
+    /// A kit file whose wallet part, when it has one, is `wallet`.
+    fn kit_json_holding(network: &str, wallet: Option<Vec<u8>>) -> serde_json::Value {
         // Sealed to a local Cube id, as a Cube Connect has never seen is.
         let bound_to = CUBE_UUID;
         let part = |plain: Vec<u8>| encrypt(&plain, &password(), TEST_PARAMS, bound_to).unwrap();
@@ -516,14 +587,29 @@ pub(crate) mod tests {
             "cube_id": bound_to,
             "network": network,
             "created_at": "2026-12-02T18:04:05Z",
-            "includes_wallet_descriptor": full,
+            "includes_wallet_descriptor": wallet.is_some(),
             "encrypted_cube_seed": part(serde_json::to_vec(&seed(network)).unwrap()),
         });
-        if full {
-            file["encrypted_wallet_descriptor"] =
-                part(serde_json::to_vec(&vault(network)).unwrap()).into();
+        if let Some(wallet) = wallet {
+            file["encrypted_wallet_descriptor"] = part(wallet).into();
         }
         file
+    }
+
+    /// A Bitcoin mainnet kit whose wallet part is an imported Bitcoin
+    /// wallet named "Existing Bitcoin", not a Vault.
+    pub(crate) fn imported_kit_source() -> KitFileSource {
+        let blob = crate::installer::step::recovery_kit_restore::tests::imported_blob_for_restore(
+            CUBE_UUID,
+        );
+        KitFileSource::new(
+            "Family Cube Recovery Kit 2026-12-02.cubekit",
+            serde_json::to_vec(&kit_json_holding(
+                ChainId::Bitcoin.api_str(),
+                Some(serde_json::to_vec(&blob).unwrap()),
+            ))
+            .unwrap(),
+        )
     }
 
     pub(crate) fn kit_source(network: &str, full: bool) -> KitFileSource {
@@ -590,16 +676,18 @@ pub(crate) mod tests {
             Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::SubmitPassword),
         );
         assert!(matches!(step.phase, Phase::Decrypting));
+        let attempt = step.attempt.expect("an attempt in flight");
         let result = open_kit(
             &step.kit,
             &Zeroizing::new(typed.to_string()),
-            step.chain.api_str(),
+            step.chain,
             &step.network_dir,
         );
         let _ = step.update(
             &mut hws,
-            Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::Opened(result)),
+            Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::Opened { attempt, result }),
         );
+        assert!(step.attempt.is_none());
     }
 
     fn step_for(kit: KitFileSource, dir: &TempDir) -> RecoveryKitFileRestoreStep {
@@ -750,7 +838,7 @@ pub(crate) mod tests {
             open_kit(
                 &kit_source(elsewhere(), false),
                 &password(),
-                here(),
+                CHAIN,
                 &dir.network_dir()
             )
             .err(),
@@ -854,6 +942,208 @@ pub(crate) mod tests {
         assert!(matches!(step.phase, Phase::Ready { .. }));
     }
 
+    /// The master fingerprint of the kits' phrase, as a Cube's settings
+    /// record it.
+    fn kit_seed_fingerprint() -> coincube_core::miniscript::bitcoin::bip32::Fingerprint {
+        crate::signer::Signer::new(
+            coincube_core::signer::MasterSigner::from_str(CHAIN.bitcoin_network(), PHRASE).unwrap(),
+        )
+        .fingerprint()
+    }
+
+    /// Records `cubes` as this device's Cubes on the test network.
+    async fn record_cubes(dir: &TempDir, cubes: Vec<settings::CubeSettings>) -> Vec<u8> {
+        let network_dir = dir.network_dir();
+        network_dir.init().unwrap();
+        settings::update_settings_file(&network_dir, |mut settings| {
+            settings.cubes.extend(cubes.clone());
+            Some(settings)
+        })
+        .await
+        .unwrap();
+        std::fs::read(network_dir.path().join(settings::SETTINGS_FILE_NAME)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cube_made_from_the_same_seed_under_another_id_is_not_restored_over() {
+        // A second Cube from one seed cannot install: the seed file is named
+        // for the seed. The kit's Cube id is not on this device, but its
+        // seed is, in the Cube named "Imported earlier".
+        let dir = TempDir::new("same-seed");
+        let before = record_cubes(
+            &dir,
+            vec![
+                settings::CubeSettings::new_with_raw_id(
+                    "an-unrelated-cube".to_string(),
+                    "Unrelated".to_string(),
+                    CHAIN,
+                )
+                .with_master_signer([9, 9, 9, 9].into()),
+                settings::CubeSettings::new_with_raw_id(
+                    "another-id-same-seed".to_string(),
+                    "Imported earlier".to_string(),
+                    CHAIN,
+                )
+                .with_master_signer(kit_seed_fingerprint()),
+            ],
+        )
+        .await;
+
+        for full in [true, false] {
+            let mut step = step_for(kit_source(here(), full), &dir);
+            open_with(&mut step, password().as_str());
+            assert!(
+                matches!(
+                    &step.phase,
+                    Phase::Exists(ExistingCube { id, name })
+                        if id == "another-id-same-seed" && name == "Imported earlier"
+                ),
+                "full: {}",
+                full
+            );
+            let mut ctx = context(&dir);
+            assert!(!step.apply(&mut ctx));
+            assert_untouched(&ctx);
+        }
+        let settings_path = dir.network_dir().path().join(settings::SETTINGS_FILE_NAME);
+        assert_eq!(std::fs::read(settings_path).unwrap(), before);
+
+        // Cubes from other seeds, and a Cube whose seed was never recorded,
+        // do not stand in for the kit's.
+        let other = TempDir::new("other-seeds");
+        record_cubes(
+            &other,
+            vec![
+                settings::CubeSettings::new_with_raw_id(
+                    "an-unrelated-cube".to_string(),
+                    "Unrelated".to_string(),
+                    CHAIN,
+                )
+                .with_master_signer([9, 9, 9, 9].into()),
+                settings::CubeSettings::new_with_raw_id(
+                    "no-fingerprint".to_string(),
+                    "Legacy".to_string(),
+                    CHAIN,
+                ),
+            ],
+        )
+        .await;
+        let mut step = step_for(kit_source(here(), true), &other);
+        open_with(&mut step, password().as_str());
+        assert!(matches!(step.phase, Phase::Ready { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_cube_list_that_cannot_be_read_restores_nothing() {
+        // Whether the kit's Cube is already here is not known, so the
+        // restore stops rather than risk writing over it.
+        let dir = TempDir::new("unreadable");
+        let network_dir = dir.network_dir();
+        network_dir.init().unwrap();
+        let settings_path = network_dir.path().join(settings::SETTINGS_FILE_NAME);
+        std::fs::write(&settings_path, b"{ this is not settings").unwrap();
+
+        assert_eq!(
+            open_kit(&kit_source(here(), true), &password(), CHAIN, &network_dir).err(),
+            Some(OpenError::CubesUnreadable)
+        );
+        let mut step = step_for(kit_source(here(), true), &dir);
+        open_with(&mut step, password().as_str());
+        assert!(matches!(
+            step.phase,
+            Phase::Refused(Refusal::CubesUnreadable)
+        ));
+        assert!(step.password.is_empty());
+        let mut ctx = context(&dir);
+        assert!(!step.apply(&mut ctx));
+        assert_untouched(&ctx);
+        assert_eq!(
+            std::fs::read(&settings_path).unwrap(),
+            b"{ this is not settings"
+        );
+    }
+
+    /// Presses Restore with `typed` and returns the attempt it started.
+    fn submit(step: &mut RecoveryKitFileRestoreStep, typed: &str) -> u64 {
+        let mut hws = hardware_wallets();
+        let _ = step.update(
+            &mut hws,
+            Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::PasswordEdited(
+                Zeroizing::new(typed.to_string()),
+            )),
+        );
+        let _ = step.update(
+            &mut hws,
+            Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::SubmitPassword),
+        );
+        assert!(matches!(step.phase, Phase::Decrypting));
+        step.attempt.expect("an attempt in flight")
+    }
+
+    fn deliver(
+        step: &mut RecoveryKitFileRestoreStep,
+        attempt: u64,
+        result: Result<OpenedKit, OpenError>,
+    ) {
+        let _ = step.update(
+            &mut hardware_wallets(),
+            Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::Opened { attempt, result }),
+        );
+    }
+
+    #[tokio::test]
+    async fn another_attempts_result_opens_nothing() {
+        // The GUI hands an installer message to whichever installer is
+        // current. Kit A is opening when the user leaves for kit B, a
+        // partial kit, and starts opening that: A's result arrives at B.
+        let dir = TempDir::new("stale");
+        let mut a = step_for(kit_source(here(), true), &dir);
+        let mut b = step_for(kit_source(here(), false), &dir);
+        let a_attempt = submit(&mut a, password().as_str());
+        let b_attempt = submit(&mut b, "not b's password");
+        assert_ne!(a_attempt, b_attempt, "attempts are named across steps");
+
+        let from_a = open_kit(&a.kit, &password(), CHAIN, &a.network_dir);
+        assert!(from_a.is_ok());
+        deliver(&mut b, a_attempt, from_a.clone());
+        assert!(
+            matches!(b.phase, Phase::Decrypting),
+            "kit A's result must not open kit B's step"
+        );
+        let mut ctx = context(&dir);
+        assert!(!b.apply(&mut ctx));
+        assert_untouched(&ctx);
+
+        // B's own answer still lands: its password was wrong.
+        deliver(
+            &mut b,
+            b_attempt,
+            Err(OpenError::Kit(KitFileError::BadPasswordOrCorrupt)),
+        );
+        assert!(matches!(b.phase, Phase::Password { failed: true }));
+        // And nothing answers it twice, or outside an attempt.
+        deliver(&mut b, b_attempt, from_a.clone());
+        deliver(&mut b, a_attempt, from_a.clone());
+        assert!(matches!(b.phase, Phase::Password { failed: true }));
+
+        // An earlier attempt on the same step is stale too.
+        let first = submit(&mut a, "first try");
+        deliver(
+            &mut a,
+            first,
+            Err(OpenError::Kit(KitFileError::BadPasswordOrCorrupt)),
+        );
+        let second = submit(&mut a, password().as_str());
+        deliver(
+            &mut a,
+            first,
+            Err(OpenError::Kit(KitFileError::BadPasswordOrCorrupt)),
+        );
+        assert!(matches!(a.phase, Phase::Decrypting));
+        deliver(&mut a, second, from_a);
+        assert!(matches!(a.phase, Phase::Ready { .. }));
+    }
+
     #[test]
     fn a_file_over_the_size_cap_is_refused_from_its_size_alone() {
         let dir = TempDir::new("oversize");
@@ -892,22 +1182,36 @@ pub(crate) mod tests {
     async fn an_imported_wallet_kit_brings_back_the_cube_alone() {
         // Its wallet restore scans through Connect. The file path never
         // calls Connect, so the wallet part is left out, not half restored.
-        let blob = crate::installer::step::recovery_kit_restore::tests::imported_blob_for_restore(
-            CUBE_UUID,
-        );
-        let wallet = RecoveredWalletBlob::Imported(blob);
-        assert!(!Phase::restores_vault(Some(&wallet)));
         let dir = TempDir::new("imported");
-        let mut step = step_for(kit_source(here(), false), &dir);
-        step.phase = Phase::Ready {
-            seed: seed(here()),
-            wallet: Some(wallet),
+        let network_dir = CoincubeDirectory::new(dir.0.clone()).network_directory(ChainId::Bitcoin);
+        let kit = imported_kit_source();
+        // The header cannot say what kind of wallet the kit holds.
+        assert!(kit.header().unwrap().includes_wallet_descriptor);
+        let mut step = RecoveryKitFileRestoreStep::new(kit, ChainId::Bitcoin, network_dir);
+        open_with(&mut step, password().as_str());
+        let Phase::Ready { wallet, .. } = &step.phase else {
+            panic!("an imported wallet kit opens to Ready");
         };
-        let mut ctx = context(&dir);
+        assert!(matches!(wallet, Some(RecoveredWalletBlob::Imported(_))));
+        assert!(!Phase::restores_vault(wallet.as_ref()));
+        // The step names the wallet it leaves out.
+        assert_eq!(
+            Phase::imported_wallet(wallet.as_ref()),
+            Some("Existing Bitcoin")
+        );
+        assert_eq!(Phase::imported_wallet(None), None);
+
+        let mut ctx = Context::new_for_chain(
+            ChainId::Bitcoin,
+            CoincubeDirectory::new(dir.0.clone()),
+            None,
+            None,
+        );
         assert!(step.apply(&mut ctx));
         assert!(ctx.recovered_signer.is_some());
         assert!(ctx.restored_imported_wallet.is_none());
         assert!(!ctx.installs_vault());
+        assert_eq!(ctx.cube_id.as_deref(), Some(CUBE_UUID));
     }
 
     #[test]
@@ -918,19 +1222,23 @@ pub(crate) mod tests {
         let opened = open_kit(
             &kit,
             &password(),
-            here(),
+            CHAIN,
             &NetworkDirectory::new(std::env::temp_dir().join("kit-file-restore-no-such-dir")),
         )
         .unwrap();
         let shown = format!(
             "{:?} {:?} {:?} {:?} {:?}",
             edited,
-            RecoveryKitFileRestoreMsg::Opened(Ok(opened.clone())),
+            RecoveryKitFileRestoreMsg::Opened {
+                attempt: 1,
+                result: Ok(opened.clone())
+            },
             opened,
             kit,
-            Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::Opened(Err(
-                OpenError::Kit(KitFileError::BadPasswordOrCorrupt)
-            ))),
+            Message::RecoveryKitFileRestore(RecoveryKitFileRestoreMsg::Opened {
+                attempt: 2,
+                result: Err(OpenError::Kit(KitFileError::BadPasswordOrCorrupt))
+            }),
         );
         for secret in [typed, "abandon", CUBE_UUID, CUBE_NAME, "tpubD"] {
             assert!(!shown.contains(secret), "{} in {}", secret, shown);

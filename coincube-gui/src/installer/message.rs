@@ -265,13 +265,15 @@ impl std::fmt::Debug for CoincubeConnectMsg {
 pub enum RecoveryKitFileRestoreMsg {
     PasswordEdited(zeroize::Zeroizing<String>),
     SubmitPassword,
-    /// The kit opened, or why it did not.
-    Opened(
-        Result<
+    /// The kit opened, or why it did not. `attempt` names the attempt this
+    /// answers: the step drops any other.
+    Opened {
+        attempt: u64,
+        result: Result<
             super::step::recovery_kit_file_restore::OpenedKit,
             super::step::recovery_kit_file_restore::OpenError,
         >,
-    ),
+    },
 }
 
 impl std::fmt::Debug for RecoveryKitFileRestoreMsg {
@@ -282,8 +284,18 @@ impl std::fmt::Debug for RecoveryKitFileRestoreMsg {
                 .field(&"<redacted>")
                 .finish(),
             Self::SubmitPassword => write!(f, "SubmitPassword"),
-            Self::Opened(Ok(_)) => write!(f, "Opened(Ok(<redacted>))"),
-            Self::Opened(Err(e)) => f.debug_tuple("Opened").field(&Err::<(), _>(e)).finish(),
+            Self::Opened {
+                attempt,
+                result: Ok(_),
+            } => write!(f, "Opened({attempt}, Ok(<redacted>))"),
+            Self::Opened {
+                attempt,
+                result: Err(e),
+            } => f
+                .debug_tuple("Opened")
+                .field(attempt)
+                .field(&Err::<(), _>(e))
+                .finish(),
         }
     }
 }

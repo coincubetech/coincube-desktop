@@ -106,7 +106,9 @@ impl Home {
                     return Task::none();
                 }
                 pick.choosing = true;
-                Task::perform(choose_kit_file(), |read| {
+                // Named here, where the accepted language is in scope.
+                let filter = localized_copy("COINCUBE Recovery Kit").to_owned();
+                Task::perform(choose_kit_file(filter), |read| {
                     Message::View(ViewMessage::RestoreKitFile(KitFileMessage::Chosen(read)))
                 })
             }
@@ -145,7 +147,7 @@ impl Home {
         else {
             return Task::none();
         };
-        if header.network != chain.api_str() {
+        if self.kit_file_restore_reason().is_some() || header.network != chain.api_str() {
             // Not this kit's network: it waits, and the step says why.
             return Task::none();
         }
@@ -194,6 +196,18 @@ impl Home {
             .spacing(16)
             .max_width(640)
             .push(h4_bold(localized_copy("Restore from a Recovery Kit file")));
+        // The header's network menu can bring a step that is already open
+        // to a network the path is closed on: it then says so, and offers
+        // no file to choose and nowhere to switch.
+        if let Some(why) = self.kit_file_restore_reason() {
+            return column
+                .push(restore_frame::note(
+                    restore_frame::NoteTone::Warn,
+                    localized_copy(why).to_owned(),
+                    true,
+                ))
+                .into();
+        }
         let Some((kit, header)) = &pick.kit else {
             // No kit yet, or a file that is not one.
             return column
@@ -241,7 +255,11 @@ impl Home {
         )
         .width(Length::Shrink)
         .on_press(ViewMessage::ShowRestoreHub);
-        let on: Option<Element<ViewMessage>> = pick.kit.as_ref().and_then(|(_, header)| {
+        let waiting = pick
+            .kit
+            .as_ref()
+            .filter(|_| self.kit_file_restore_reason().is_none());
+        let on: Option<Element<ViewMessage>> = waiting.and_then(|(_, header)| {
             if header.network == self.network.api_str() {
                 // The header's network menu brought the Launcher to the
                 // kit's network.
@@ -296,9 +314,10 @@ impl Home {
 }
 
 /// Asks for a kit file and reads it. `None` when the dialog is dismissed.
-async fn choose_kit_file() -> Option<KitFileRead> {
+/// `filter` names the dialog's file type.
+async fn choose_kit_file(filter: String) -> Option<KitFileRead> {
     let handle = rfd::AsyncFileDialog::new()
-        .add_filter("COINCUBE Recovery Kit", &[KIT_FILE_EXTENSION])
+        .add_filter(filter, &[KIT_FILE_EXTENSION])
         .pick_file()
         .await?;
     let path = handle.path().to_path_buf();
@@ -656,5 +675,206 @@ mod tests {
             KitFileMessage::Show,
         )));
         assert!(home.restore_kit_file.is_none());
+    }
+
+    /// A file that is refused replaces a kit that was waiting: the step
+    /// keeps no kit to go on with, by Switch, by Continue or by a late press.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_file_drops_the_kit_that_was_waiting() {
+        let datadir = tempfile::tempdir().unwrap();
+        let mut home = new_home();
+        home.datadir_path = crate::dir::CoincubeDirectory::new(datadir.path().to_path_buf());
+        home.developer_mode = true;
+        home.refresh_displayed_networks();
+        let mut home = at_file_step(home);
+        // A Testnet4 kit waits for its switch.
+        assert!(
+            installs(&chosen(&mut home, Some(Ok(kit(ChainId::Testnet4, true)))).await).is_empty()
+        );
+        let [english, _] = shown(&home).await;
+        assert!(has(&english, "Switch to Testnet4"), "{:?}", english);
+
+        // Then another file is chosen, and it is not a kit.
+        let started = chosen(&mut home, Some(Err(KitFileError::NotAKitFile))).await;
+        assert!(installs(&started).is_empty());
+        assert!(home.restore_kit_file.as_ref().unwrap().kit.is_none());
+        let [english, _] = shown(&home).await;
+        assert!(has(&english, "This file isn't a COINCUBE Recovery Kit."));
+        for gone in [
+            "Switch to Testnet4",
+            "Continue",
+            "Choose another file",
+            "Family Cube Recovery Kit 2026-12-02.cubekit",
+        ] {
+            assert!(!has(&english, gone), "{:?}: {:?}", gone, english);
+        }
+        assert!(!english.iter().any(|l| l.starts_with("This kit is for")));
+        assert!(
+            crate::home::launcher_catalog::tests::press_in_journey(&home, SWITCH_ID).is_empty()
+        );
+        // A press queued before the refusal restores nothing either.
+        let started = outputs(home.update(Message::View(ViewMessage::RestoreKitFile(
+            KitFileMessage::RestoreOn(ChainId::Testnet4),
+        ))))
+        .await;
+        assert!(installs(&started).is_empty());
+        assert_eq!(home.network, ChainId::Bitcoin);
+    }
+
+    /// The header's network menu can take an open file step to Bitcoin
+    /// Blake2b, where the path is closed: the step says so, and offers no
+    /// file to choose and no way on, with or without a kit waiting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_step_left_open_on_bitcoin_blake2b_says_the_path_is_closed() {
+        for waiting in [None, Some(ChainId::Bitcoin), Some(ChainId::Testnet4)] {
+            let mut home = signed_in_home();
+            crate::home::tests::enable_btcb2(&mut home);
+            home.developer_mode = true;
+            home.refresh_displayed_networks();
+            let mut home = at_file_step(home);
+            if let Some(chain) = waiting {
+                // Held as a kit waiting for its network is.
+                home.restore_kit_file.as_mut().unwrap().kit = Some(kit(chain, true));
+            }
+            home.network = ChainId::BitcoinBlake2b;
+            assert!(home.restore_kit_file.is_some());
+
+            let [english, spanish] = shown(&home).await;
+            assert!(
+                has(&english, "Not yet on Bitcoin Blake2b in this build."),
+                "{:?}: {:?}",
+                waiting,
+                english
+            );
+            assert!(
+                has(
+                    &spanish,
+                    "Aún no disponible en Bitcoin Blake2b en esta versión."
+                ),
+                "{:?}: {:?}",
+                waiting,
+                spanish
+            );
+            assert!(has(&english, "Cancel"));
+            for gone in ["Choose kit file…", "Choose another file", "Continue"] {
+                assert!(!has(&english, gone), "{:?}: {:?}", gone, english);
+            }
+            assert!(!english.iter().any(|l| l.starts_with("Switch to")));
+            assert!(!english.iter().any(|l| l.starts_with("This kit is for")));
+            for id in [CHOOSE_ID, OTHER_ID, SWITCH_ID, CONTINUE_ID] {
+                assert!(
+                    crate::home::launcher_catalog::tests::press_in_journey(&home, id).is_empty(),
+                    "{:?}: {} can be pressed",
+                    waiting,
+                    id
+                );
+            }
+        }
+    }
+
+    /// The file step fits the smallest window, 1024×768, in both themes and
+    /// both languages, in each of its states.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_file_step_fits_the_smallest_window_in_both_themes_and_languages() {
+        use crate::app::view::shared::landing::capture;
+        const SIZE: (u32, u32) = (1024, 768);
+        let (width, height) = (SIZE.0 as f32, (SIZE.1 - 100) as f32);
+        let listing_test_networks = || {
+            let mut home = new_home();
+            home.developer_mode = true;
+            home.refresh_displayed_networks();
+            at_file_step(home)
+        };
+        let mut cases: Vec<(&str, Home)> = vec![("choose", at_file_step(new_home()))];
+        for (name, error) in [
+            ("not-a-kit", KitFileError::NotAKitFile),
+            ("newer", KitFileError::UnsupportedVersion { found: 2 }),
+        ] {
+            let mut home = at_file_step(new_home());
+            chosen(&mut home, Some(Err(error))).await;
+            cases.push((name, home));
+        }
+        let mut home = at_file_step(new_home());
+        chosen(&mut home, Some(Ok(kit(ChainId::Testnet4, true)))).await;
+        cases.push(("wrong-network", home));
+        let mut home = listing_test_networks();
+        chosen(&mut home, Some(Ok(kit(ChainId::Testnet4, true)))).await;
+        cases.push(("wrong-network-switch", home));
+        let mut home = listing_test_networks();
+        home.restore_kit_file.as_mut().unwrap().kit = Some(kit(ChainId::Bitcoin, false));
+        cases.push(("continue", home));
+        let mut home = signed_in_home();
+        crate::home::tests::enable_btcb2(&mut home);
+        home.refresh_displayed_networks();
+        let mut home = at_file_step(home);
+        home.network = ChainId::BitcoinBlake2b;
+        cases.push(("closed-on-blake2b", home));
+
+        for (name, mut home) in cases {
+            for (appearance, palette, mode) in [
+                (
+                    "dark",
+                    theme::Theme::dark(),
+                    coincube_ui::theme::palette::ThemeMode::Dark,
+                ),
+                (
+                    "light",
+                    theme::Theme::light(),
+                    coincube_ui::theme::palette::ThemeMode::Light,
+                ),
+            ] {
+                home.theme_mode = mode;
+                for language in [Language::English, Language::Spanish] {
+                    let scenario = format!("kit-file-step-{}-{}-{:?}", name, appearance, language);
+                    let shown = capture::inspect_full_window(
+                        &scenario,
+                        render_in(language, || home.create_journey_frame()),
+                        SIZE,
+                        appearance,
+                        palette,
+                    );
+                    let title = if language == Language::Spanish {
+                        "Restaurar desde un archivo del Kit de recuperación"
+                    } else {
+                        "Restore from a Recovery Kit file"
+                    };
+                    let title = shown
+                        .text_bounds(title)
+                        .unwrap_or_else(|| panic!("{}: no title", scenario));
+                    assert!(title.height < 40.0, "{}: the title wraps", scenario);
+                    for (text, bounds) in &shown.text {
+                        assert!(
+                            bounds.x >= 0.0
+                                && bounds.x + bounds.width <= width
+                                && bounds.y + bounds.height <= height,
+                            "{}: {:?} at {:?} leaves the window",
+                            scenario,
+                            text,
+                            bounds
+                        );
+                    }
+                    // The step's own body and footer show no English in
+                    // Spanish. The path list beside them is the Launcher's.
+                    if language == Language::Spanish {
+                        let step = render_in(language, || -> Element<ViewMessage> {
+                            Column::new()
+                                .push(home.restore_kit_file_view())
+                                .push(home.restore_kit_file_footer())
+                                .into()
+                        });
+                        let step = capture::inspect_full_window(
+                            &scenario, step, SIZE, appearance, palette,
+                        );
+                        let leaks = english_leaks(
+                            step.text
+                                .iter()
+                                .map(|(text, _)| text.as_str())
+                                .filter(|text| !text.ends_with(".cubekit")),
+                        );
+                        assert!(leaks.is_empty(), "{}: {:?}", scenario, leaks);
+                    }
+                }
+            }
+        }
     }
 }

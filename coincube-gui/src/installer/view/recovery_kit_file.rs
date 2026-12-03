@@ -1,6 +1,6 @@
 //! Restore from a Recovery Kit file: the password, the wait while the kit
-//! opens, and what will come back. Import or restore draws the frame, the
-//! path's title and the stepper around it.
+//! opens, and what will come back. Import or restore draws the frame and
+//! the stepper around it. Each step carries its own title, and only one.
 
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::locale::Text as CopyText;
@@ -22,6 +22,18 @@ use crate::installer::message::{Message, RecoveryKitFileRestoreMsg};
 use crate::installer::step::recovery_kit_file_restore::{Phase, Refusal};
 use crate::installer::RestoreDestination;
 use crate::services::recovery::KitFileHeader;
+
+/// The password field's style: the error style after a password that did
+/// not open the kit.
+fn password_field_style(
+    failed: bool,
+) -> fn(&theme::Theme, iced::widget::text_input::Status) -> iced::widget::text_input::Style {
+    if failed {
+        theme::text_input::invalid
+    } else {
+        theme::text_input::primary
+    }
+}
 
 pub fn restore<'a>(
     ui_instance: u64,
@@ -75,21 +87,26 @@ pub fn restore<'a>(
             ),
         )
     };
-    let column = Column::new().spacing(16).width(Length::Fill).max_width(640);
+    let column = || Column::new().spacing(16).width(Length::Fill).max_width(640);
+    // The path's name heads every step but Ready, which names the Cube, and
+    // Decrypting, which says what it is doing.
+    let titled = || column().push(h4_bold(localized_copy("Restore from a Recovery Kit file")));
 
     match phase {
         Phase::Password { failed } => {
             let submit = (!password.is_empty()).then_some(Message::RecoveryKitFileRestore(
                 RecoveryKitFileRestoreMsg::SubmitPassword,
             ));
-            column
+            // The field takes the error style with the note under it.
+            let field = TextInput::new("", password).style(password_field_style(*failed));
+            titled()
                 .push(card())
                 .push(
                     Column::new()
                         .spacing(6)
                         .push(p2_medium(CopyText::RecoveryPassword.get()))
                         .push(
-                            TextInput::new("", password)
+                            field
                                 .id(id("password"))
                                 .on_input(|value| {
                                     // Wrapped before it enters the message
@@ -123,14 +140,18 @@ pub fn restore<'a>(
                 ))
                 .into()
         }
-        // Moves on by itself: no button.
-        Phase::Decrypting => column
+        // Moves on by itself: no button. The app's loading mark turns
+        // above the title while the kit opens.
+        Phase::Decrypting => column()
             .align_x(Alignment::Center)
             .push(Space::new().height(Length::Fixed(24.0)))
+            .push(coincube_ui::component::design::turning_cube::loading_cube(
+                24.0,
+            ))
             .push(h4_bold(localized_copy("Decrypting your Recovery Kit…")))
             .push(p1_regular(localized_copy("This takes a moment.")).style(theme::text::secondary))
             .into(),
-        Phase::Exists(cube) => column
+        Phase::Exists(cube) => titled()
             .push(restore_frame::note(
                 NoteTone::Plain,
                 localized_format!(
@@ -150,7 +171,7 @@ pub fn restore<'a>(
             ))
             .into(),
         Phase::Ready { seed, wallet } => {
-            let column = column.push(h4_bold(localized_format!(
+            let column = column().push(h4_bold(localized_format!(
                 "Ready to restore \"{}\"",
                 "Listo para restaurar \"{}\"",
                 seed.cube.name
@@ -160,11 +181,23 @@ pub fn restore<'a>(
                     p2_regular(localized_copy("Brings back this Cube and its Vault."))
                         .style(theme::text::secondary),
                 )
+            } else if let Some(name) = Phase::imported_wallet(wallet.as_ref()) {
+                // The kit holds an imported Bitcoin wallet, which this
+                // restore leaves out: say so, by its name.
+                column.push(restore_frame::note(
+                    NoteTone::Warn,
+                    localized_format!(
+                        "This kit brings back the Cube only. Its imported Bitcoin wallet \"{}\" isn't restored from a kit file.",
+                        "Este kit solo recupera el Cube. Su cartera de Bitcoin importada \"{}\" no se restaura desde un archivo del kit.",
+                        name
+                    ),
+                    true,
+                ))
             } else {
                 column.push(restore_frame::note(
                     NoteTone::Warn,
                     localized_copy(
-                        "This kit brings back the Cube only. If it had a Vault, add its descriptor file now or restore the Vault later.",
+                        "This kit brings back the Cube only. If it had a Vault, you can restore the Vault later.",
                     )
                     .to_owned(),
                     true,
@@ -181,7 +214,7 @@ pub fn restore<'a>(
                 ))
                 .into()
         }
-        Phase::Refused(why) => column
+        Phase::Refused(why) => titled()
             // A file that is not a kit has no card: there is no kit to show.
             .push((!matches!(why, Refusal::NotAKit)).then(card))
             .push(restore_frame::note(NoteTone::Bad, why.message(chain), true))
@@ -266,7 +299,7 @@ mod tests {
         assert!(
             english
                 .iter()
-                .any(|l| l.starts_with("Master seed and Vault descriptor · Bitcoin · ")),
+                .any(|l| l.starts_with("Master seed and wallet descriptor · Bitcoin · ")),
             "{:?}",
             english
         );
@@ -282,7 +315,7 @@ mod tests {
         assert!(
             spanish
                 .iter()
-                .any(|l| l.starts_with("Semilla maestra y descriptor del Vault · Bitcoin · ")),
+                .any(|l| l.starts_with("Semilla maestra y descriptor de la cartera · Bitcoin · ")),
             "{:?}",
             spanish
         );
@@ -396,7 +429,7 @@ mod tests {
         for label in [
             "Ready to restore \"Family Cube\"",
             "This kit brings back the Cube only.",
-            "If it had a Vault, add its descriptor file now or restore the Vault later.",
+            "If it had a Vault, you can restore the Vault later.",
             "Continue",
         ] {
             assert!(has(&english, label), "{:?}: {:?}", label, english);
@@ -404,9 +437,14 @@ mod tests {
         assert!(!has(&english, "Brings back this Cube and its Vault."));
         for label in [
             "Este kit solo recupera el Cube.",
-            "Si tenía un Vault, agrega ahora el archivo de su descriptor o restaura el Vault después.",
+            "Si tenía un Vault, puedes restaurarlo después.",
         ] {
             assert!(has(&spanish, label), "{:?}: {:?}", label, spanish);
+        }
+        // No button exists to add a descriptor file, so none is promised.
+        for label in english.iter().chain(&spanish) {
+            let label = label.to_lowercase();
+            assert!(!label.contains("descriptor"), "{}", label);
         }
         // Neither screen shows the phrase or a descriptor.
         for label in english.iter().chain(&spanish) {
@@ -466,5 +504,162 @@ mod tests {
                 assert!(!has(&english, label), "{:?}: {:?}", label, english);
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_imported_wallet_kit_says_the_cube_alone_comes_back_and_names_the_wallet() {
+        let blob = crate::installer::step::recovery_kit_restore::tests::imported_blob_for_restore(
+            fixtures::CUBE_UUID,
+        );
+        let unpacked = crate::services::recovery::kit_file::unpack(
+            &serde_json::to_vec(&fixtures::kit_json(fixtures::here(), false)).unwrap(),
+            &fixtures::password(),
+        )
+        .unwrap();
+        let phase = Phase::Ready {
+            seed: unpacked.seed,
+            wallet: Some(crate::services::recovery::RecoveredWalletBlob::Imported(
+                blob,
+            )),
+        };
+        let [english, spanish] = shown(&phase, None, "").await;
+        for label in [
+            "Ready to restore \"Family Cube\"",
+            "This kit brings back the Cube only.",
+            "Its imported Bitcoin wallet \"Existing Bitcoin\" isn't restored from a kit file.",
+            "Continue",
+        ] {
+            assert!(has(&english, label), "{:?}: {:?}", label, english);
+        }
+        for label in [
+            "Este kit solo recupera el Cube.",
+            "Su cartera de Bitcoin importada \"Existing Bitcoin\" no se restaura desde un archivo del kit.",
+        ] {
+            assert!(has(&spanish, label), "{:?}: {:?}", label, spanish);
+        }
+        // It promises neither a Vault nor the wallet.
+        for label in &english {
+            assert!(!label.contains("Vault"), "{}", label);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_cube_list_says_nothing_was_restored() {
+        let header = header(true);
+        let phase = Phase::Refused(Refusal::CubesUnreadable);
+        let [english, spanish] = shown(&phase, Some(&header), "").await;
+        for label in [
+            "Couldn't read the Cubes on this device.",
+            "Nothing was restored.",
+            "Cancel",
+        ] {
+            assert!(has(&english, label), "{:?}: {:?}", label, english);
+        }
+        for label in [
+            "No se pudieron leer los Cubes de este dispositivo.",
+            "No se restauró nada.",
+        ] {
+            assert!(has(&spanish, label), "{:?}: {:?}", label, spanish);
+        }
+        for label in ["Continue", "Restore", "Open it"] {
+            assert!(!has(&english, label), "{:?}: {:?}", label, english);
+        }
+    }
+
+    /// Each step has one title: the path's name, or on Ready the Cube's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_step_carries_one_title() {
+        const PATH: &str = "Restore from a Recovery Kit file";
+        let header = header(true);
+        let count = |labels: &[String], wanted: &str| {
+            labels.iter().filter(|label| *label == wanted).count()
+        };
+        for phase in [
+            Phase::Password { failed: false },
+            Phase::Password { failed: true },
+            Phase::Exists(ExistingCube {
+                id: fixtures::CUBE_UUID.to_owned(),
+                name: "Family Cube".to_owned(),
+            }),
+            Phase::Refused(Refusal::Newer),
+            Phase::Refused(Refusal::NotAKit),
+        ] {
+            let [english, _] = shown(&phase, Some(&header), "").await;
+            assert_eq!(count(&english, PATH), 1, "{:?}", english);
+        }
+        let unpacked = crate::services::recovery::kit_file::unpack(
+            &serde_json::to_vec(&fixtures::kit_json(fixtures::here(), true)).unwrap(),
+            &fixtures::password(),
+        )
+        .unwrap();
+        let ready = Phase::Ready {
+            seed: unpacked.seed,
+            wallet: unpacked.wallet,
+        };
+        let [english, _] = shown(&ready, None, "").await;
+        assert_eq!(count(&english, PATH), 0, "{:?}", english);
+        assert_eq!(
+            count(&english, "Ready to restore \"Family Cube\""),
+            1,
+            "{:?}",
+            english
+        );
+        let [english, _] = shown(&Phase::Decrypting, None, "").await;
+        assert_eq!(count(&english, PATH), 0, "{:?}", english);
+    }
+
+    /// Decrypting turns the app's loading mark; no other step does.
+    #[test]
+    fn decrypting_shows_the_loading_mark() {
+        use crate::app::view::shared::landing::capture;
+        let header = header(true);
+        let cubes = |phase: &Phase| {
+            capture::inspect_full_window(
+                "kit-file-loading-mark",
+                restore(7, "kit.cubekit", Some(&header), CHAIN, phase, ""),
+                (1024, 768),
+                "dark",
+                theme::Theme::dark(),
+            )
+            .turning_cubes()
+            .len()
+        };
+        assert_eq!(cubes(&Phase::Decrypting), 1);
+        assert_eq!(cubes(&Phase::Password { failed: false }), 0);
+    }
+
+    /// A wrong password puts the field in the error style, as the note
+    /// under it says why.
+    #[test]
+    fn a_wrong_password_marks_the_field() {
+        use iced::widget::text_input::Status;
+        let theme = theme::Theme::dark();
+        let failed = password_field_style(true)(&theme, Status::Active);
+        let fresh = password_field_style(false)(&theme, Status::Active);
+        assert_eq!(
+            failed.border,
+            theme::text_input::invalid(&theme, Status::Active).border
+        );
+        assert_eq!(
+            fresh.border,
+            theme::text_input::primary(&theme, Status::Active).border
+        );
+        assert_ne!(failed.border, fresh.border);
+    }
+
+    #[test]
+    fn a_card_drops_a_date_it_cannot_read_with_its_separator() {
+        let mut header = header(false);
+        assert!(restore_frame::kit_file_meta(&header).starts_with("Master seed only · Bitcoin · "));
+        header.created_at = "not a date".to_owned();
+        assert_eq!(
+            restore_frame::kit_file_meta(&header),
+            "Master seed only · Bitcoin"
+        );
+        header.includes_wallet_descriptor = true;
+        assert_eq!(
+            restore_frame::kit_file_meta(&header),
+            "Master seed and wallet descriptor · Bitcoin"
+        );
     }
 }
