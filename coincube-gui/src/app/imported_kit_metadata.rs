@@ -493,6 +493,43 @@ mod tests {
         assert_eq!(fixture.fingerprint(&mut cache), fixture.expected(7, 3));
     }
 
+    /// The imported-wallet refresh re-reads the Cube from settings.json. It
+    /// must bring the Recovery Kit record with it, since Settings reads the
+    /// badge from the cache.
+    #[test]
+    fn the_imported_refresh_mirrors_the_recovery_kit_record_into_the_cache() {
+        use crate::app::settings::ConnectKitHolds;
+        let mut fixture = Fixture::new();
+        let mut app = fixture.app();
+        assert_eq!(app.cache.recovery_kit_connect_holds, None);
+        assert_eq!(app.cache.recovery_kit_file, None);
+        assert!(!app.cache.connect_registered);
+
+        fixture.cube.recovery_kit_connect_holds = Some(ConnectKitHolds::Seed);
+        fixture.cube.connect_registered = true;
+        fixture
+            .cube
+            .record_recovery_kit_file(1_700_000_000, Some("file".into()));
+        fixture.settings.cubes[0] = fixture.cube.clone();
+        fixture.save();
+        app.refresh_imported_cube_metadata();
+        assert_eq!(
+            app.cache.recovery_kit_connect_holds,
+            Some(ConnectKitHolds::Seed)
+        );
+        assert_eq!(app.cache.recovery_kit_file, fixture.cube.recovery_kit_file);
+        assert!(app.cache.connect_registered);
+
+        // And takes it away again.
+        fixture.cube.recovery_kit_connect_holds = None;
+        assert!(fixture.cube.clear_recovery_kit_file());
+        fixture.settings.cubes[0] = fixture.cube.clone();
+        fixture.save();
+        app.refresh_imported_cube_metadata();
+        assert_eq!(app.cache.recovery_kit_connect_holds, None);
+        assert_eq!(app.cache.recovery_kit_file, None);
+    }
+
     #[test]
     fn imported_kit_cache_save_and_wallet_failure_invalidate_at_app_boundary() {
         let mut fixture = Fixture::new();

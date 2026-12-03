@@ -1399,6 +1399,15 @@ pub async fn load_application(
             .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
             .clone(),
         recovery_kit_password_backed_up: config.cube_settings.recovery_kit_password_backed_up,
+        recovery_kit_file: config.cube_settings.recovery_kit_file.clone(),
+        recovery_kit_connect_holds: config.cube_settings.recovery_kit_connect_holds,
+        passkey_cube: config.cube_settings.is_passkey_cube(),
+        connect_registered: config.cube_settings.is_connect_registered(),
+        created_with_recovery_kit: config
+            .cube_settings
+            .creation_recovery_kit
+            .as_ref()
+            .is_some_and(|kit| kit.has_seed),
         // Local-daemon path has no Connect tokens or gRPC URL; the user
         // would have to sign in via the Connect tab to populate these.
         connect_grpc_url: None,

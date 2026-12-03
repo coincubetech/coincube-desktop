@@ -14861,33 +14861,49 @@ mod tests {
 
     #[test]
     fn pure_home_view_helpers_build_for_local_remote_and_form_variants() {
-        use launcher_catalog::{recovery_kit_caption, remote_restore, Tone};
+        use crate::app::settings::KitBadge;
+        use launcher_catalog::{recovery_kit_words, registration_refusal, remote_restore};
+        let refused = || Some("Out of Cube slots".to_string());
         let mut local = cube("local-a", "Local A", Network::Bitcoin);
+        assert!(!local.holds_vault());
+        // Local only and signed out: no kit, and nothing was refused.
+        assert_eq!(local.recovery_kit_badge(), KitBadge::NoKit);
+        assert_eq!(registration_refusal(&local, false, refused()), None);
+        // Unregistered and signed in, with the server's refusal recorded: its
+        // reason stays visible beside the badge.
+        assert_eq!(registration_refusal(&local, true, refused()), refused());
         assert_eq!(
-            recovery_kit_caption(&local, false, None),
-            (Tone::Warn, "None — local only".to_string())
+            recovery_kit_words(KitBadge::NoKit, refused().as_deref()),
+            "No kit · Out of Cube slots"
         );
-        // Sovereign + signed in, with the server's refusal recorded: the
-        // warning variant, carrying the server's reason as visible text.
-        assert_eq!(
-            recovery_kit_caption(&local, true, Some("Out of Cube slots".to_string())),
-            (Tone::Warn, "Out of Cube slots".to_string())
-        );
-        assert_eq!(
-            recovery_kit_caption(&local, true, None),
-            (Tone::Muted, "None yet — syncing to Connect".to_string())
-        );
+        // Still syncing is not a refusal.
+        assert_eq!(registration_refusal(&local, true, None), None);
 
+        // Registered: an old refusal no longer applies. Connect may now hold
+        // a kit this device has no sign of, so "No kit" would be a guess.
         local.remote_synced = true;
+        assert_eq!(registration_refusal(&local, true, refused()), None);
+        assert_eq!(local.recovery_kit_badge(), KitBadge::NotChecked);
         assert_eq!(
-            recovery_kit_caption(&local, true, None),
-            (Tone::Muted, "None yet".to_string())
+            recovery_kit_words(local.recovery_kit_badge(), None),
+            "Not checked"
         );
 
-        local.recovery_kit_last_backed_up_descriptor_fingerprint = Some("hash".to_string());
+        // A kit on Connect and no Vault yet. The fixed faces show the badge
+        // word alone: the hint would not fit.
+        local.recovery_kit_password_backed_up = true;
+        assert_eq!(local.recovery_kit_badge(), KitBadge::PartialNoVault);
+        for badge in [
+            KitBadge::PartialNoVault,
+            KitBadge::PartialVaultNotCovered,
+            KitBadge::PartialVaultChanged,
+        ] {
+            assert_eq!(recovery_kit_words(badge, None), "Partial");
+        }
+        assert_eq!(recovery_kit_words(KitBadge::Full, None), "Full");
         assert_eq!(
-            recovery_kit_caption(&local, true, None),
-            (Tone::Good, "On Connect".to_string())
+            recovery_kit_words(KitBadge::NotChecked, None),
+            "Not checked"
         );
 
         let mut remote = remote_cube("remote-a", "Remote A", Network::Bitcoin);

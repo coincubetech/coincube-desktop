@@ -28,6 +28,7 @@ use super::{
     DeleteCubeMessage, Home, ViewMessage,
 };
 use crate::{
+    app::{settings::KitBadge, view::shared::kit_badge},
     chain::{ChainId, ChainIdExt},
     loader,
 };
@@ -65,7 +66,8 @@ const TABLE_MIN_LIST_WIDTH: f32 = 840.0;
 const AVATAR_WIDTH: f32 = 44.0;
 const NETWORK_WIDTH: f32 = 145.0;
 const WALLETS_WIDTH: f32 = 160.0;
-const BACKUP_WIDTH: f32 = 145.0;
+/// The Recovery Kit column: wide enough for "Sin comprobar" and its glyph.
+const KIT_WIDTH: f32 = 145.0;
 /// The face's term column; the details snapshot sets its values at the same
 /// x (28px margin + this + the 12px gap).
 pub(super) const FACE_TERM_WIDTH: f32 = 84.0;
@@ -277,7 +279,6 @@ fn local_facts<'a>(
     worldview: crate::app::settings::preferences::WorldviewMode,
 ) -> Element<'a, ViewMessage> {
     let network = crate::chain::worldview_chain_label(row.key.chain, worldview);
-    let (backup_text, backup_tone) = backup(row.cube);
     let name =
         Column::new()
             .spacing(2)
@@ -288,6 +289,10 @@ fn local_facts<'a>(
                     .wrapping(Wrapping::WordOrGlyph),
             )
             .push(design::caption(lock_state(row.open)))
+            .push(
+                row.kit_hint()
+                    .map(|hint| design::caption(hint).wrapping(Wrapping::WordOrGlyph)),
+            )
             .push(row.sync_warning.as_ref().map(|warning| {
                 design::caption(warning.clone()).style(text_tone(design::Tone::Warn))
             }))
@@ -314,12 +319,7 @@ fn local_facts<'a>(
                     .width(Length::Fixed(WALLETS_WIDTH))
                     .wrapping(Wrapping::WordOrGlyph),
             )
-            .push(
-                design::body(backup_text)
-                    .style(text_tone(backup_tone))
-                    .width(Length::Fixed(BACKUP_WIDTH))
-                    .wrapping(Wrapping::WordOrGlyph),
-            )
+            .push(Container::new(kit_badge::badge(row.kit)).width(Length::Fixed(KIT_WIDTH)))
             .into()
     } else {
         Column::new()
@@ -338,12 +338,14 @@ fn local_facts<'a>(
             )
             .push(network_label(row.key.chain, network, 16.0, light))
             .push(
-                design::caption(format!(
-                    "Wallets: {} · Backup: {}",
-                    row.wallets, backup_text
+                design::caption(localized_format!(
+                    "Wallets: {}",
+                    "Carteras: {}",
+                    row.wallets
                 ))
                 .wrapping(Wrapping::WordOrGlyph),
             )
+            .push(kit_badge::badge(row.kit))
             .into()
     }
 }
@@ -463,8 +465,19 @@ fn details<'a>(row: &launcher_catalog::LocalRow<'_>, light: bool) -> Element<'a,
         ))
         .push(detail_line(
             localized_copy("Recovery Kit"),
-            design::body(row.connect.1.clone())
-                .wrapping(Wrapping::WordOrGlyph)
+            Column::new()
+                .spacing(2)
+                .width(Length::Fill)
+                .push(kit_badge::badge(row.kit))
+                .push(
+                    row.kit_hint()
+                        .map(|hint| design::caption(hint).wrapping(Wrapping::WordOrGlyph)),
+                )
+                .push(row.kit_refusal.clone().map(|reason| {
+                    design::body(reason)
+                        .style(text_tone(design::Tone::Warn))
+                        .wrapping(Wrapping::WordOrGlyph)
+                }))
                 .into(),
         ))
         .push(row.connect_off.map(|note| {
@@ -741,9 +754,20 @@ fn floor_details<'a>(
                 .style(text_tone(backup_tone))
                 .into(),
         ))
+        // The badge, then a registration refusal's reason. The face has no
+        // room for the hint; the List shows it under the Cube's name.
         .push(face_fact(
             "Recovery Kit",
-            face_words(row.connect.1.clone(), 14.0, font::REGULAR, false).into(),
+            Row::new()
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(kit_badge::badge(row.kit))
+                .push(
+                    row.kit_refusal
+                        .clone()
+                        .map(|reason| face_words(reason, 14.0, font::REGULAR, false)),
+                )
+                .into(),
         ))
         .push(face_fact(
             "Wallets",
@@ -1101,8 +1125,14 @@ fn remote_row<'a>(cube: &super::RemoteCube) -> Element<'a, ViewMessage> {
                     design::label(super::catalog_display_name(&cube.name))
                         .wrapping(Wrapping::WordOrGlyph),
                 )
-                .push(design::caption(restore.status).wrapping(Wrapping::WordOrGlyph)),
+                .push(design::caption(restore.status).wrapping(Wrapping::WordOrGlyph))
+                .push(
+                    KitBadge::remote()
+                        .launcher_hint(false)
+                        .map(|hint| design::caption(hint).wrapping(Wrapping::WordOrGlyph)),
+                ),
         )
+        .push(kit_badge::badge(KitBadge::remote()))
         .push(restore.action.map(|(message, label)| {
             ActionButton::new(
                 launcher_catalog::restore_id(&cube.uuid),
@@ -1145,7 +1175,10 @@ fn table_header<'a>() -> Element<'a, ViewMessage> {
         .push(design::caption("Cube").width(Length::Fill))
         .push(design::caption(CopyText::Network.get()).width(Length::Fixed(NETWORK_WIDTH)))
         .push(design::caption(localized_copy("Wallets")).width(Length::Fixed(WALLETS_WIDTH)))
-        .push(design::caption(localized_copy("Seed phrase")).width(Length::Fixed(BACKUP_WIDTH)))
+        .push(
+            launcher_catalog::kit_heading(design::caption(localized_copy("Recovery Kit")))
+                .width(Length::Fixed(KIT_WIDTH)),
+        )
         .push(Space::new().width(Length::Fixed(ACTION_WIDTH)))
         .into()
 }
@@ -1404,7 +1437,7 @@ fn face_text<'r>(row: &'r launcher_catalog::LocalRow<'_>) -> launcher_scene::Fac
         name: &row.name,
         lock: lock_state(row.open),
         backup: backup(row.cube).0,
-        connect: &row.connect.1,
+        connect: &row.kit_words,
         wallets: &row.wallets,
         passkey: row.cube.is_passkey_cube(),
         mark: row.mark_seed.as_deref(),
@@ -5034,6 +5067,286 @@ mod tests {
         assert!(mounted.has_focus(clear_id()));
         assert!(mounted.has_focus(launcher_catalog::restore_id("remote-id")));
         assert!(mounted.has_focus(launcher_catalog::remote_delete_id("remote-id")));
+    }
+
+    /// Five local Cubes, one per Recovery Kit state, and one Cube that is
+    /// only in Connect.
+    fn home_with_kit_states() -> Home {
+        use crate::app::settings::{CubeSettings, VaultIdentity, WalletId};
+        let cube = |id: &str, name: &str| {
+            CubeSettings::new_with_raw_id(id.into(), name.into(), ChainId::Bitcoin)
+        };
+        let vault = |cube: CubeSettings| {
+            cube.with_vault(VaultIdentity {
+                wallet_id: WalletId::new("vault".to_string(), Some(1)),
+                fingerprint: Some("aaaaaaaa".to_string()),
+            })
+        };
+        let none = cube("none", "Old Cube");
+        let mut seed_only = cube("seed", "Savings");
+        seed_only.recovery_kit_password_backed_up = true;
+        // Connect has said its kit holds no descriptor.
+        let mut uncovered = vault(cube("uncovered", "Business"));
+        uncovered.recovery_kit_password_backed_up = true;
+        uncovered.recovery_kit_connect_holds = Some(crate::app::settings::ConnectKitHolds::Seed);
+        // A kit made on another device, and Connect not asked yet.
+        let mut unknown = vault(cube("unknown", "Restored"));
+        unknown.recovery_kit_password_backed_up = true;
+        let mut full = vault(cube("full", "Family Cube"));
+        full.record_recovery_kit_file(1_700_000_000, Some("blob".to_string()));
+
+        let mut home = home_with_cubes();
+        home.catalog.selected = None;
+        if let super::super::State::Cubes { cubes, .. } = &mut home.state {
+            *cubes = vec![none, seed_only, uncovered, full, unknown];
+        }
+        home.remote_cubes.push(super::super::RemoteCube {
+            mark_variation: 0,
+            mark_style: 0,
+            id: 7,
+            uuid: "remote-id".into(),
+            name: "Office".into(),
+            network: crate::app::settings::network_to_api_string(ChainId::Bitcoin),
+            has_recovery_kit: true,
+            has_encrypted_seed: true,
+            phone_recoverable: false,
+            phone_full_cube: false,
+            encryption_pubkey: None,
+            has_vault: None,
+        });
+        home
+    }
+
+    /// The List mounted as the wide table (`table`) or as the compact rows.
+    fn mount_list(
+        home: &Home,
+        table: bool,
+        appearance: &'static str,
+        palette: theme::Theme,
+    ) -> capture::Inspection {
+        let projection = launcher_catalog::project(home);
+        let width = if table { 1400.0 } else { 976.0 };
+        capture::inspect(
+            "launcher-list-kit-badges",
+            list_layout(
+                &projection,
+                &project_catalog(&projection),
+                width,
+                appearance == "light",
+                Default::default(),
+            ),
+            (if table { 2000 } else { 1024 }, 900),
+            appearance,
+            palette,
+        )
+    }
+
+    /// The texts laid out inside the List row of the local Cube `cube_id`.
+    fn row_texts(mounted: &capture::Inspection, cube_id: &str) -> Vec<String> {
+        let select = launcher_catalog::select_id(&CubeCatalogKey {
+            chain: ChainId::Bitcoin,
+            cube_id: cube_id.into(),
+        });
+        let row = mounted
+            .focus
+            .iter()
+            .find(|(id, _)| *id == select)
+            .map(|(_, bounds)| *bounds)
+            .expect("the Cube's row is mounted");
+        mounted
+            .text
+            .iter()
+            .filter(|(_, bounds)| {
+                bounds.y >= row.y
+                    && bounds.y < row.y + row.height
+                    && bounds.x >= row.x
+                    && bounds.x < row.x + row.width
+            })
+            .map(|(value, _)| value.clone())
+            .collect()
+    }
+
+    #[test]
+    fn every_list_row_shows_its_recovery_kit_badge_and_hint() {
+        let home = home_with_kit_states();
+        // The compact List and the wide table.
+        for size in [false, true] {
+            for (appearance, palette) in [
+                ("dark", theme::Theme::dark()),
+                ("light", theme::Theme::light()),
+            ] {
+                let mounted = mount_list(&home, size, appearance, palette);
+                let has = |cube: &str, text: &str| {
+                    row_texts(&mounted, cube).iter().any(|value| value == text)
+                };
+                // No kit: the badge alone.
+                assert!(has("none", "No kit"), "{:?}", size);
+                assert!(!has("none", "No Vault yet") && !has("none", "Vault not in kit"));
+                // A kit and no Vault yet.
+                assert!(has("seed", "Partial") && has("seed", "No Vault yet"));
+                // A Vault no kit covers.
+                assert!(has("uncovered", "Partial") && has("uncovered", "Vault not in kit"));
+                // A kit file that holds the Vault.
+                assert!(has("full", "Full"), "{:?}", size);
+                assert!(!has("full", "Vault not in kit") && !has("full", "No Vault yet"));
+                // A kit on Connect that this device has not checked: neither
+                // a warning nor Full.
+                assert!(has("unknown", "Not checked"));
+                assert!(has("unknown", "Open the Cube to check"));
+                assert!(!has("unknown", "Partial") && !has("unknown", "Full"));
+                // A Cube that is only in Connect is not checked, and keeps
+                // its restore line.
+                assert!(mounted.contains("Not checked"));
+                assert!(mounted.contains("Open the Cube to check"));
+                assert!(mounted.contains("Recovery Kit available"));
+                // The seed phrase status left the rows for the details.
+                assert!(!mounted.contains("Status unknown"));
+                assert!(!mounted.contains("Backup: "));
+            }
+        }
+        // The wide table names the column, in place of "Seed phrase".
+        let table = mount_list(&home, true, "dark", theme::Theme::dark());
+        assert!(!table.contains("Wallets: ") && table.contains("Network"));
+        assert!(table.text.iter().any(|(value, _)| value == "Recovery Kit"));
+        assert!(!table.contains("Seed phrase"));
+    }
+
+    #[test]
+    fn list_kit_badges_are_spanish() {
+        use coincube_ui::locale::{render_in, Language};
+        let home = home_with_kit_states();
+        // The Recovery Kit column, its badges and hints, and the Wallets
+        // caption bring no English to the Spanish List: the wide table and
+        // the compact rows, in both themes. Three older strings on this
+        // screen are not routed through the locale yet; anything else that
+        // leaks fails here.
+        const NOT_YET_LOCALIZED: [&str; 3] = ["On this device", "Locked", "Restore"];
+        for table in [true, false] {
+            for (appearance, palette) in [
+                ("dark", theme::Theme::dark()),
+                ("light", theme::Theme::light()),
+            ] {
+                let mounted = render_in(Language::Spanish, || {
+                    mount_list(&home, table, appearance, palette)
+                });
+                let leaks: Vec<String> = coincube_ui::locale::english_leaks(
+                    mounted.text.iter().map(|(value, _)| value.as_str()),
+                )
+                .into_iter()
+                .filter(|leak| !NOT_YET_LOCALIZED.contains(&leak.as_str()))
+                .collect();
+                assert!(
+                    leaks.is_empty(),
+                    "table {}, {}: English on the Spanish List: {:?}",
+                    table,
+                    appearance,
+                    leaks
+                );
+                if !table {
+                    assert!(mounted.contains("Carteras: "));
+                    assert!(!mounted.contains("Wallets: "));
+                }
+            }
+        }
+        let mounted = render_in(Language::Spanish, || {
+            mount_list(&home, true, "dark", theme::Theme::dark())
+        });
+        let has =
+            |cube: &str, text: &str| row_texts(&mounted, cube).iter().any(|value| value == text);
+        assert!(has("none", "Sin kit"));
+        assert!(has("seed", "Parcial") && has("seed", "Aún no hay Vault"));
+        assert!(has("uncovered", "Parcial") && has("uncovered", "El Vault no está en el kit"));
+        assert!(has("full", "Completo"));
+        assert!(has("unknown", "Sin comprobar") && has("unknown", "Abre el Cube para comprobar"));
+        assert!(mounted.contains("Sin comprobar"));
+        assert!(mounted.contains("Abre el Cube para comprobar"));
+        assert!(mounted
+            .text
+            .iter()
+            .any(|(value, _)| value == "Kit de recuperación"));
+        for english in [
+            "No kit",
+            "Partial",
+            "Not checked",
+            "No Vault yet",
+            "Vault not in kit",
+            "Open the Cube to check",
+        ] {
+            assert!(!mounted.contains(english), "{} on a Spanish list", english);
+        }
+    }
+
+    #[test]
+    fn details_show_the_badge_and_keep_a_registration_refusal() {
+        let mut home = home_with_kit_states();
+        let key = |cube_id: &str| CubeCatalogKey {
+            chain: ChainId::Bitcoin,
+            cube_id: cube_id.into(),
+        };
+        // The details name the state behind a Partial badge.
+        home.catalog.selected = Some(key("uncovered"));
+        let mounted = mount_list(&home, true, "dark", theme::Theme::dark());
+        let count = |text: &str| {
+            mounted
+                .text
+                .iter()
+                .filter(|(value, _)| value == text)
+                .count()
+        };
+        // Once in its row and once in its details.
+        assert_eq!(count("Vault not in kit"), 2);
+        assert!(mounted.contains("Seed phrase"));
+
+        // Signed in, and Connect refused this Cube: the reason stays in its
+        // row and in its details, beside the badge.
+        home.connect_account.user = Some(crate::services::coincube::User {
+            id: 7,
+            email: "owner@example.test".to_string(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        home.cube_sync_errors.insert(
+            "none".to_string(),
+            "Cube limit reached for this network".to_string(),
+        );
+        home.catalog.selected = Some(key("none"));
+        let mounted = mount_list(&home, true, "dark", theme::Theme::dark());
+        let row = row_texts(&mounted, "none");
+        assert!(row.iter().any(|value| value == "No kit"));
+        assert!(row
+            .iter()
+            .any(|value| value.starts_with("Out of Cube slots")));
+        let refusals = mounted
+            .text
+            .iter()
+            .filter(|(value, _)| value.starts_with("Out of Cube slots"))
+            .count();
+        assert_eq!(
+            refusals, 2,
+            "the row's short line and the details' full one"
+        );
+        let projection = launcher_catalog::project(&home);
+        let refused = &projection.locals[0];
+        assert_eq!(refused.kit, KitBadge::NoKit);
+        assert!(refused.kit_words.starts_with("No kit · Out of Cube slots"));
+        // A Cube Connect did not refuse carries no reason.
+        assert_eq!(projection.locals[1].kit_refusal, None);
+        // The fixed-size faces take the badge word alone: the turning face
+        // clips its caption at 34 characters, and the hint would not fit.
+        assert_eq!(projection.locals[1].kit_words, "Partial");
+        assert_eq!(projection.locals[4].kit, KitBadge::NotChecked);
+        assert_eq!(projection.locals[4].kit_words, "Not checked");
+        for language in [
+            coincube_ui::locale::Language::English,
+            coincube_ui::locale::Language::Spanish,
+        ] {
+            coincube_ui::locale::render_in(language, || {
+                for row in &launcher_catalog::project(&home).locals[1..] {
+                    assert!(row.kit_words.chars().count() <= 34, "{}", row.kit_words);
+                    assert!(!row.kit_words.contains('·'), "{}", row.kit_words);
+                }
+            });
+        }
     }
 
     #[test]
