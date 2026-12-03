@@ -81,10 +81,6 @@ pub struct ReplayPill<'a> {
     pub entangled: Vec<(usize, Entanglement)>,
     /// [`crate::app::state::vault::psbt::PsbtState::broadcast_ready`].
     pub broadcast_ready: bool,
-    /// A merged local signature is not stored yet
-    /// ([`crate::app::state::vault::psbt::PsbtState::signature_unsaved`]):
-    /// the page offers Sign, as it does while signatures are missing.
-    pub signature_unsaved: bool,
     /// The spend screen is re-checking the inputs against the twin chain
     /// right now; Broadcast waits for the answer.
     pub checking: bool,
@@ -279,6 +275,7 @@ pub fn proposal_sections<'a>(
     bitcoin_unit: BitcoinDisplayUnit,
     replay: Option<ReplayPill<'a>>,
     broadcast_ready: bool,
+    signature_unsaved: bool,
     recipient_identities: &'a [(usize, crate::services::branta::LookupResult)],
     mode: BodyMode,
 ) -> Column<'a, Message> {
@@ -317,7 +314,7 @@ pub fn proposal_sections<'a>(
     // signature counts are progress hints only.
     let signatures_complete = match &replay {
         None => broadcast_ready,
-        Some(pill) => pill.review.signatures_complete() && !pill.signature_unsaved,
+        Some(pill) => pill.review.signatures_complete() && !signature_unsaved,
     };
     let ledger = Column::new()
         .spacing(12)
@@ -341,6 +338,7 @@ pub fn proposal_sections<'a>(
             desc_info,
             key_aliases,
             signatures_complete,
+            signature_unsaved,
         ))
         .push_maybe(replay.as_ref().map(|pill| {
             Container::new(replay_status_view(pill))
@@ -416,6 +414,7 @@ pub fn psbt_view<'a>(
     bitcoin_unit: BitcoinDisplayUnit,
     replay: Option<ReplayPill<'a>>,
     broadcast_ready: bool,
+    signature_unsaved: bool,
     recipient_identities: &'a [(usize, crate::services::branta::LookupResult)],
     back_to_activity: bool,
     delete: DeleteState,
@@ -446,6 +445,7 @@ pub fn psbt_view<'a>(
                 bitcoin_unit,
                 replay,
                 broadcast_ready,
+                signature_unsaved,
                 recipient_identities,
                 BodyMode::Detail,
             ))
@@ -1127,6 +1127,7 @@ fn signatures_card<'a>(
     desc_info: &'a CoincubePolicy,
     key_aliases: &'a HashMap<Fingerprint, String>,
     signatures_complete: bool,
+    signature_unsaved: bool,
 ) -> Element<'a, Message> {
     use coincube_ui::component::design::text as tt;
     use coincube_ui::theme::design::{text as tone_text, Tone};
@@ -1140,6 +1141,10 @@ fn signatures_card<'a>(
         localized_copy("Enough keys have signed.").to_string()
     } else if tx.status == SpendStatus::Deprecated {
         localized_copy("No longer collecting signatures.").to_string()
+    } else if signature_unsaved {
+        // A key that signed is not waiting: its signature is. Sign opens the
+        // picker, where its row saves it again.
+        localized_copy("A signature isn't saved yet. Choose Sign to save it.").to_string()
     } else if signed == 0 {
         localized_format!(
             "Any {} of these {} keys can sign.",
@@ -3941,6 +3946,7 @@ mod tests {
                         unit,
                         None,
                         false,
+                        false,
                         &[],
                         mode,
                     );
@@ -4008,6 +4014,7 @@ mod tests {
                 BitcoinDisplayUnit::Sats,
                 None,
                 false,
+                false,
                 &[],
                 false,
                 DeleteState::Idle,
@@ -4026,6 +4033,7 @@ mod tests {
                 false,
                 BitcoinDisplayUnit::Sats,
                 None,
+                false,
                 false,
                 &[],
                 BodyMode::Detail,
@@ -4150,6 +4158,7 @@ mod tests {
                 currently_signing,
                 BitcoinDisplayUnit::Sats,
                 None,
+                false,
                 false,
                 &[],
                 BodyMode::Review {

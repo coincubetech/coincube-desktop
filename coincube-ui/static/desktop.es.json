@@ -57,6 +57,7 @@
   "42 (in sats/vbyte)": "42 (en sats/vbyte)",
   "6-digit code": "Código de 6 dígitos",
   "< Back": "< Atrás",
+  "A signature isn't saved yet. Choose Sign to save it.": "Una firma aún no se ha guardado. Elige Firmar para guardarla.",
   "A signature on this transaction isn't saved yet. Choose Sign to save it before broadcasting.": "Una firma de esta transacción aún no se ha guardado. Elige Firmar para guardarla antes de publicarla.",
   "Add to Claude Desktop": "Añadir a Claude Desktop",
   "COINCUBE's MCP adapter isn't installed next to the app.": "El adaptador MCP de COINCUBE no está instalado junto a la app.",

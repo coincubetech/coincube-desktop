@@ -2303,6 +2303,7 @@ impl Step for SaveSpend {
             psbt_state.recipient_identities(),
             psbt_state.replay_presentation(cache),
             psbt_state.broadcast_ready(cache),
+            psbt_state.signature_unsaved(),
             self.mcp_review,
             psbt_state.delete,
         );

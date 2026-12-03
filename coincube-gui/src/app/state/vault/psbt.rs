@@ -1651,7 +1651,6 @@ impl PsbtState {
                 review,
                 entangled: self.entangled_inputs(cache),
                 broadcast_ready: self.broadcast_ready(cache),
-                signature_unsaved: self.signature_unsaved(),
                 checking: self.entangled_check.in_flight(),
                 split_checking: self.split_key_checking(cache),
                 unresolved: self.unresolved_inputs(),
@@ -1691,6 +1690,7 @@ impl PsbtState {
             cache.bitcoin_unit,
             self.replay_presentation(cache),
             self.broadcast_ready(cache),
+            self.signature_unsaved(),
             self.recipient_identities(),
             self.back_to_activity,
             self.delete,
@@ -2418,6 +2418,10 @@ pub struct SignModal {
     /// A Mobile signer's `Updated` also ends one, so only a picker without
     /// Mobile signing relies on it ([`Self::saving`]).
     saves_in_flight: usize,
+    /// `error` is a failed save's report. It is cleared once every merged
+    /// signature is stored: a save that failed is then one a later save
+    /// made good, and nothing is left to save again.
+    save_failed: bool,
     /// The merged signatures the daemon is not known to hold. The picker's
     /// own unless its host lends one that outlives it
     /// ([`Self::with_signature_saves`]).
@@ -2495,6 +2499,7 @@ impl SignModal {
             signer_notice: None,
             partial_notice_psbt: None,
             saves_in_flight: 0,
+            save_failed: false,
             saves: Arc::default(),
             signed,
             is_saved,
@@ -3758,6 +3763,10 @@ impl SignModal {
         match result {
             Ok(sigs) => {
                 tx.sigs = sigs;
+                if self.save_failed && self.saves().unsaved.is_empty() {
+                    self.save_failed = false;
+                    self.error = None;
+                }
                 Task::none()
             }
             Err(e) => {
@@ -3767,6 +3776,7 @@ impl SignModal {
                 self.partial_notice_psbt = None;
                 let err_msg = crate::user_error::report(&e);
                 self.error = Some(e);
+                self.save_failed = true;
                 Task::done(Message::View(view::Message::ShowError(err_msg)))
             }
         }
@@ -6819,11 +6829,7 @@ mod tests {
                 chain
             );
             if let Some(pill) = state.replay_presentation(&cache) {
-                assert!(
-                    pill.signature_unsaved && !pill.broadcast_ready,
-                    "{:?}",
-                    chain
-                );
+                assert!(!pill.broadcast_ready, "{:?}", chain);
             }
 
             open_picker(&mut state, &daemon);
@@ -6843,6 +6849,76 @@ mod tests {
                 "{:?}: the page offers Broadcast",
                 chain
             );
+        }
+    }
+
+    /// A failed save's report does not outlive the failure. An older save
+    /// fails after Save again has started; once the retry has stored every
+    /// signature, nothing is unsaved and the picker no longer shows the
+    /// error. The second signer signed one input only, so the picker stays
+    /// open below the threshold and what it shows can be read.
+    #[tokio::test]
+    async fn a_save_error_goes_once_a_later_save_has_stored_everything() {
+        use crate::app::state::vault::test_support::unified::two_input_fixture;
+        use view::vault::psbt::SigningKeyState;
+        let f = two_input_fixture();
+        for (chain, sign, fingerprints, first, _) in save_cases(&f) {
+            let mut sparse = f.psbt.clone();
+            sparse.inputs[0] = sign(&f.psbt, &f.signers[1]).inputs[0].clone();
+            let mut both = first.clone();
+            merge_signatures_for_chain(chain.is_blake2b(), &mut both, &sparse).unwrap();
+            // In the order the daemon answers them.
+            let (mut state, daemon) = open_picker_saving_to(
+                &f,
+                chain,
+                true,
+                vec![
+                    (save_of(&both), false),
+                    (save_of(&first), false),
+                    (save_of(&both), true),
+                ],
+            );
+            let cache = Cache::default();
+            let notice = |state: &PsbtState| match &state.modal {
+                Some(PsbtModal::Sign(sign)) => sign.picker_notice(),
+                _ => panic!("{:?}: the picker closed", chain),
+            };
+            let older = state.update(
+                daemon.clone(),
+                &cache,
+                Message::Signed(fingerprints[0], Ok(sign(&f.psbt, &f.signers[0]))),
+            );
+            settle(
+                &mut state,
+                &daemon,
+                Message::Signed(fingerprints[1], Ok(sparse)),
+            )
+            .await;
+            assert!(
+                matches!(
+                    picker_row(&state, fingerprints[1]),
+                    SigningKeyState::NotSaved
+                ),
+                "{:?}",
+                chain
+            );
+
+            let retry = state.update(daemon.clone(), &cache, save_again());
+            // The older save fails while the retry is out: reported.
+            for reply in drive(older).await {
+                let _ = state.update(daemon.clone(), &cache, reply);
+            }
+            let failure = notice(&state).expect("the failed save is reported");
+            assert_ne!(failure, SIGNED_ONLY_SOME_INPUTS, "{:?}", chain);
+            for reply in drive(retry).await {
+                let _ = state.update(daemon.clone(), &cache, reply);
+            }
+            assert!(
+                matches!(picker_row(&state, fingerprints[0]), SigningKeyState::Signed),
+                "{:?}",
+                chain
+            );
+            assert_eq!(notice(&state), None, "{:?}: the stale error is gone", chain);
         }
     }
 
