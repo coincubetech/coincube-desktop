@@ -548,7 +548,7 @@ pub struct Home {
     local_restore: bool,
     /// The local restore form's inline phrase error (checksum or unknown
     /// word), shown under the word grid, and the word it names, if any.
-    restore_phrase_error: Option<(String, Option<usize>)>,
+    restore_phrase_error: Option<Box<(String, Option<usize>)>>,
     /// This device's Cubes on the local restore's network, as the launcher
     /// counts them, for the plan's Cube limit. Taken from the checked list
     /// when the form opens and from each datadir probe while it is open;
@@ -3403,7 +3403,7 @@ impl Home {
                 self.create_cube_pin = pin_input::PinInput::new();
                 self.create_cube_pin_confirm = pin_input::PinInput::new();
                 self.error = None;
-                self.restore_phrase_error = Some(Self::restore_phrase_error_copy(&error));
+                self.restore_phrase_error = Some(Box::new(Self::restore_phrase_error_copy(&error)));
                 Task::none()
             }
             Err(error) => {
@@ -7560,7 +7560,7 @@ impl Home {
                     pin: &self.create_cube_pin,
                     pin_confirm: &self.create_cube_pin_confirm,
                     network: launcher_chrome::network_name(self.network),
-                    phrase_error: self.restore_phrase_error.as_ref(),
+                    phrase_error: self.restore_phrase_error.as_deref(),
                     existing: self.restore_existing.as_deref(),
                 }),
             ),
@@ -16682,7 +16682,8 @@ mod tests {
             assert!(!home.creating_cube, "{}", case);
             let (message, word) = home
                 .restore_phrase_error
-                .clone()
+                .as_deref()
+                .cloned()
                 .unwrap_or_else(|| panic!("{}: no inline error", case));
             assert!(message.starts_with(expected), "{}: {}", case, message);
             assert_eq!(word, bad_word, "{}", case);
