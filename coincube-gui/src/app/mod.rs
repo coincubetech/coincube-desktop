@@ -2271,9 +2271,11 @@ pub(crate) async fn reconcile_duress_disarm(
     let mut connect_enrollment_matches =
         st.enrolled && st.account_id.as_deref() == Some(account_id.as_str());
     if connect_enrollment_matches && crate::services::duress::enrollment_revision(&root) != seen {
+        // No account id: identifiers stay out of the log, which support
+        // bundles carry.
         log::info!(
-            "duress: keeping the enrollment of account {account_id}: it changed after the \
-             server reported it not enrolled"
+            "duress: keeping this device's enrollment: it changed after the server \
+             reported the account not enrolled"
         );
         connect_enrollment_matches = false;
     }
