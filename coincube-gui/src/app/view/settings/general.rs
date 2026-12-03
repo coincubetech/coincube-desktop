@@ -17,7 +17,10 @@ use crate::app::menu::{CubeSettingsOption, CubeSubMenu, Menu, SettingsOption, Va
 use crate::app::settings::display::DisplayMode;
 use crate::app::settings::fiat::PriceSetting;
 use crate::app::settings::unit::{BitcoinDisplayUnit, UnitSetting};
-use crate::app::settings::{kit_badge, DeviceKitRecord, KitBadge, KitCoverage, KitFacts, KitTone};
+use crate::app::settings::{
+    kit_badge, ConnectKitHolds, DeviceKitRecord, KitAction, KitBadge, KitCoverage, KitFacts,
+    KitPresence, KitTone,
+};
 use crate::app::state::settings::general::SettingsSection;
 use crate::app::state::settings::recovery_alerts::RecoveryAlerts;
 use crate::app::state::settings::recovery_kit::RecoveryKit;
@@ -509,6 +512,11 @@ fn recovery_overview<'a>(
     recovery_kit: Option<&'a RecoveryKit>,
     recovery_alerts: Option<&'a RecoveryAlerts>,
 ) -> Element<'a, Message> {
+    // The Recovery Kit row comes first, and says whether its action takes
+    // the page's one accent button.
+    let kit = recovery_kit.map(|rk| recovery_kit_row(cache, rk));
+    let kit_accent = kit.as_ref().is_some_and(|(_, accent)| *accent);
+
     let backed_up = cache.current_cube_backed_up;
     let seed_start: Message = SettingsMessage::BackupMasterSeed(BackupWalletMessage::Start).into();
     let seed_row = page::row(localized_copy("Seed phrase"))
@@ -524,6 +532,13 @@ fn recovery_overview<'a>(
                 localized_copy("Reveal seed phrase…"),
                 Some(seed_start),
             )
+        } else if kit_accent {
+            // The Recovery Kit action is the accent one while it shows.
+            page::button(
+                SEED_REVEAL_ID,
+                localized_copy("Confirm seed phrase"),
+                Some(seed_start),
+            )
         } else {
             page::primary(
                 SEED_REVEAL_ID,
@@ -532,10 +547,11 @@ fn recovery_overview<'a>(
             )
         });
 
-    let mut methods = vec![seed_row.into()];
-    if let Some(rk) = recovery_kit {
-        methods.push(recovery_kit_row(cache, rk));
+    let mut methods = Vec::with_capacity(2);
+    if let Some((row, _)) = kit {
+        methods.push(row);
     }
+    methods.push(seed_row.into());
 
     let mut col = Column::new().width(Length::Fill);
     if let Some(notice) = cache.unswept_recovery_notice() {
@@ -611,10 +627,35 @@ pub const KIT_REMOVE_ID: &str = "tenshu.settings.backup.kit-remove";
 pub const RECOVERY_TOOLS_ID: &str = "tenshu.settings.backup.recovery-tools";
 pub const ALERTS_MANAGE_ID: &str = "tenshu.settings.backup.alerts";
 
+/// What this device has recorded about the Cube's kits, from the cache's
+/// mirror of `settings.json`. The same record as
+/// `CubeSettings::device_kit_record`, so Settings and the Launcher read it
+/// alike.
+pub(crate) fn device_kit_record(cache: &cache::Cache) -> DeviceKitRecord<'_> {
+    DeviceKitRecord {
+        password_kit: cache.recovery_kit_password_backed_up,
+        creation_kit: cache.created_with_recovery_kit,
+        passkey_cube: cache.passkey_cube,
+        password_descriptor: cache
+            .recovery_kit_last_backed_up_descriptor_fingerprint
+            .as_deref(),
+        phone_descriptor: cache
+            .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
+            .as_deref(),
+        connect: cache.recovery_kit_connect_holds,
+        file: cache.recovery_kit_file.as_ref(),
+        // Not mirrored: Settings compares digests with the live Vault.
+        vault_fingerprint: None,
+    }
+}
+
 /// The Recovery Kit row (`#recovery-kit`): the badge and its (i) beside the
-/// label, one line under it, what protects the kit and what it holds below,
-/// and the action for its state.
-fn recovery_kit_row<'a>(cache: &'a cache::Cache, rk: &'a RecoveryKit) -> Element<'a, Message> {
+/// label, one line under it, what protects the kit below, and the action for
+/// its state. Also returns whether that action is drawn as the accent button.
+fn recovery_kit_row<'a>(
+    cache: &'a cache::Cache,
+    rk: &'a RecoveryKit,
+) -> (Element<'a, Message>, bool) {
     let has_vault = cache.has_vault || cache.has_imported_bitcoin;
     let live = cache.current_descriptor_fingerprint.as_deref();
     let overview = backup_overview(rk.status.as_ref());
@@ -631,31 +672,17 @@ fn recovery_kit_row<'a>(cache: &'a cache::Cache, rk: &'a RecoveryKit) -> Element
     );
     // The badge never waits for Connect: without its answer it reads this
     // device's own record, as the Launcher does.
-    let badge = kit_badge(settings_kit_facts(
+    let facts = settings_kit_facts(
         has_vault,
         live,
         rk.status.as_ref().map(|_| &overview),
         &drift,
-        &DeviceKitRecord {
-            // As `CubeSettings::device_kit_record`, from the cache's mirror.
-            connect_kit: cache.recovery_kit_password_backed_up
-                || (cache.recovery_kit_connect_holds_descriptor.is_none()
-                    && cache.created_with_recovery_kit),
-            password_descriptor: cache
-                .recovery_kit_last_backed_up_descriptor_fingerprint
-                .as_deref(),
-            phone_descriptor: cache
-                .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
-                .as_deref(),
-            connect_holds_descriptor: cache.recovery_kit_connect_holds_descriptor,
-            file: cache.recovery_kit_file.as_ref(),
-            // Not mirrored: Settings compares digests with the live Vault.
-            vault_fingerprint: None,
-        },
-    ));
-    let row = kit_row_head(badge, has_vault);
+        &device_kit_record(cache),
+        rk.status_loading,
+    );
+    let row = kit_row_head(&facts);
     if !cache.connect_authenticated && !cache.restorable_connect_session {
-        return row
+        let row = row
             .line(page::status(
                 page::Status::Unknown,
                 localized_copy("Sign in required"),
@@ -664,17 +691,17 @@ fn recovery_kit_row<'a>(cache: &'a cache::Cache, rk: &'a RecoveryKit) -> Element
                 KIT_PRIMARY_ID,
                 localized_copy("Sign in"),
                 Some(Message::OpenConnectSignIn),
-            ))
-            .into();
+            ));
+        return (row.into(), false);
     }
     if let Some((label, action)) = unregistered_cube_action(cache) {
-        return row
+        let row = row
             .line(page::status(
                 page::Status::Unknown,
                 localized_copy("Reconnect required"),
             ))
-            .control(page::button(KIT_PRIMARY_ID, label, Some(action)))
-            .into();
+            .control(page::button(KIT_PRIMARY_ID, label, Some(action)));
+        return (row.into(), false);
     }
     recovery_kit_card(
         has_vault,
@@ -683,7 +710,7 @@ fn recovery_kit_row<'a>(cache: &'a cache::Cache, rk: &'a RecoveryKit) -> Element
         rk.status_stale,
         drift,
         cache.has_imported_bitcoin && live.is_none(),
-        badge,
+        kit_badge(facts),
         row,
     )
 }
@@ -691,49 +718,70 @@ fn recovery_kit_row<'a>(cache: &'a cache::Cache, rk: &'a RecoveryKit) -> Element
 /// The badge facts for Settings › Backup.
 ///
 /// `connect` is Connect's answer, `None` until it has given one (signed out,
-/// still loading, or the request failed). With it, a Connect copy covers the
-/// Vault when it holds the seed and a descriptor that has not drifted from
-/// the live Vault, so a live drift outranks whatever was reconciled. Without
-/// it, this device's own record stands in, read the way the Launcher reads
-/// it ([`DeviceKitRecord::coverage`]). A kit file is always judged from the
-/// record. Every saved digest goes through the existing drift rule
-/// ([`method_descriptor_drift`]): only a known, different live descriptor
-/// counts as a change.
+/// still loading, or the request failed). With it, a kit is a copy that
+/// holds the seed, and a Connect copy covers the Vault when it also holds a
+/// descriptor that has not drifted from the live Vault, so a live drift
+/// outranks whatever was reconciled. Without it, this device's own record
+/// stands in, read the way the Launcher reads it ([`DeviceKitRecord::facts`]).
+/// A kit file is always judged from the record. Every saved digest goes
+/// through the existing drift rule ([`method_descriptor_drift`]): only a
+/// known, different live descriptor counts as a change.
+///
+/// `checking` is a status request in flight. While it is, a Cube with no
+/// record either way is not checked yet rather than without a kit: the
+/// answer is seconds away, and "No kit" would be a guess.
 pub(crate) fn settings_kit_facts(
     has_vault: bool,
     live: Option<&str>,
     connect: Option<&BackupOverview>,
     drift: &DescriptorDrift,
     device: &DeviceKitRecord<'_>,
+    checking: bool,
 ) -> KitFacts {
     let is_current = |saved: &str| !method_descriptor_drift(true, live, Some(saved));
-    let (has_kit, coverage) = match connect {
-        Some(overview) => {
-            // The file alone, judged as the record judges it.
-            let file = DeviceKitRecord {
-                file: device.file,
-                vault_fingerprint: device.vault_fingerprint,
-                ..Default::default()
-            };
-            let covered = (method_holds_vault(overview.password) && !drift.password)
-                || (method_holds_vault(overview.keychain) && !drift.keychain)
-                || file.coverage(is_current) == KitCoverage::Covered;
-            (
-                overview.any_enabled() || device.file.is_some(),
-                if covered {
-                    KitCoverage::Covered
-                } else {
-                    KitCoverage::NotCovered
-                },
-            )
+    let Some(overview) = connect else {
+        let mut facts = device.facts(has_vault, is_current);
+        if checking && facts.kit == KitPresence::Absent && device.connect.is_none() {
+            facts.kit = KitPresence::Unknown;
         }
-        None => (device.has_kit(), device.coverage(is_current)),
+        return facts;
     };
+    // The file alone, judged as the record judges it.
+    let file = DeviceKitRecord {
+        file: device.file,
+        vault_fingerprint: device.vault_fingerprint,
+        ..Default::default()
+    }
+    .coverage(is_current);
+    let methods = [
+        (overview.password, drift.password),
+        (overview.keychain, drift.keychain),
+    ];
+    let holds_vault = |(method, _): &(Option<MethodBackup>, bool)| method_holds_vault(*method);
+    let coverage = if file == KitCoverage::Covered || methods.iter().any(|m| holds_vault(m) && !m.1)
+    {
+        KitCoverage::Covered
+    } else if file == KitCoverage::Changed || methods.iter().any(|m| holds_vault(m) && m.1) {
+        KitCoverage::Changed
+    } else {
+        KitCoverage::NotCovered
+    };
+    let connect_holds = overview.connect_holds();
+    let seeded = matches!(
+        connect_holds,
+        ConnectKitHolds::Seed | ConnectKitHolds::SeedAndDescriptor
+    );
     KitFacts {
         on_this_device: true,
-        has_kit,
+        kit: if seeded || device.file.is_some() {
+            KitPresence::Present
+        } else {
+            KitPresence::Absent
+        },
         has_vault,
         coverage,
+        descriptor_without_seed: device.file.is_none()
+            && connect_holds == ConnectKitHolds::DescriptorOnly,
     }
 }
 
@@ -745,7 +793,8 @@ fn method_holds_vault(method: Option<MethodBackup>) -> bool {
 
 /// The head of the Recovery Kit row: the label, the badge with its (i), and
 /// the one line that says what the kits hold or what is missing.
-fn kit_row_head<'a>(badge: KitBadge, has_vault: bool) -> page::PageRow<'a, Message> {
+fn kit_row_head<'a>(facts: &KitFacts) -> page::PageRow<'a, Message> {
+    let badge = kit_badge(*facts);
     let row = page::row(localized_copy("Recovery Kit")).accessory(
         Row::new()
             .spacing(6)
@@ -753,7 +802,7 @@ fn kit_row_head<'a>(badge: KitBadge, has_vault: bool) -> page::PageRow<'a, Messa
             .push(kit_badge_view::badge(badge))
             .push(kit_badge_view::tip(CopyText::KitBadgeSettingsTip.get())),
     );
-    let Some(line) = badge.settings_line(has_vault) else {
+    let Some(line) = facts.settings_line() else {
         return row;
     };
     // Red for no kit, amber for a Vault no kit covers, muted otherwise.
@@ -1172,13 +1221,17 @@ impl BackupOverview {
         self.password.is_some() || self.keychain.is_some()
     }
 
-    /// Whether a copy on Connect, the password kit or the phone copy, holds
-    /// a wallet descriptor beside the seed. Says nothing about which
-    /// descriptor: the status carries no digest of it. This is the answer
-    /// the status load persists as
-    /// `CubeSettings::recovery_kit_connect_holds_descriptor`.
-    pub(crate) fn holds_descriptor(&self) -> bool {
-        method_holds_vault(self.password) || method_holds_vault(self.keychain)
+    /// What the copies on Connect hold, the password kit and the phone copy
+    /// together. Says nothing about which descriptor: the status carries no
+    /// digest of it. This is the answer the status load persists as
+    /// `CubeSettings::recovery_kit_connect_holds`.
+    pub(crate) fn connect_holds(&self) -> ConnectKitHolds {
+        let seed = |m: Option<MethodBackup>| m.is_some_and(|m| m.seed);
+        ConnectKitHolds::from_copies(
+            self.any_enabled(),
+            seed(self.password) || seed(self.keychain),
+            method_holds_vault(self.password) || method_holds_vault(self.keychain),
+        )
     }
 }
 
@@ -1539,7 +1592,7 @@ fn recovery_kit_card<'a>(
     imported_state_unknown: bool,
     badge: KitBadge,
     mut row: page::PageRow<'a, Message>,
-) -> Element<'a, Message> {
+) -> (Element<'a, Message>, bool) {
     // One source of truth for what's backed up, by which method (master
     // §definitions). Drives the method lines, the action and Remove.
     let overview = backup_overview(status);
@@ -1576,6 +1629,7 @@ fn recovery_kit_card<'a>(
         );
     }
 
+    let mut accent = false;
     if status.is_none() || stale {
         row = row.control(page::button(
             KIT_PRIMARY_ID,
@@ -1584,13 +1638,15 @@ fn recovery_kit_card<'a>(
                 .then_some(SettingsMessage::RecoveryKit(RecoveryKitMessage::LoadStatus).into()),
         ));
     } else {
-        let press = (!imported_state_unknown && !loading).then_some(
-            SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(primary_mode)).into(),
-        );
+        let action = badge.settings_action();
+        let mode = kit_action_mode(action, &overview, primary_mode);
+        let press = (!imported_state_unknown && !loading)
+            .then_some(SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(mode)).into());
         // The badge decides the one accent action: Create with no kit,
-        // Update when a Vault is not covered. Either starts the flow this
-        // state already had. Any other state keeps its plain button.
-        row = row.control(match badge.settings_action() {
+        // Update when a Vault is not covered. Any other state keeps its
+        // plain button.
+        accent = action.is_some();
+        row = row.control(match action {
             Some(action) => page::primary(KIT_PRIMARY_ID, action.label(), press),
             None => {
                 let label = match primary_mode {
@@ -1608,7 +1664,23 @@ fn recovery_kit_card<'a>(
             Some(SettingsMessage::RecoveryKit(RecoveryKitMessage::Remove).into()),
         ));
     }
-    row.top().into()
+    (row.top().into(), accent)
+}
+
+/// The flow the Recovery Kit action starts: the one this state already
+/// started, with one exception. Create on a Cube whose only copy is a phone
+/// copy with no seed starts a new kit, because that state's own flow
+/// re-seals the phone copy at its tier, which may add no seed. A password
+/// kit with no seed already starts Add seed.
+fn kit_action_mode(
+    action: Option<KitAction>,
+    overview: &BackupOverview,
+    state_mode: RecoveryKitMode,
+) -> RecoveryKitMode {
+    match action {
+        Some(KitAction::Create) if overview.password.is_none() => RecoveryKitMode::Create,
+        _ => state_mode,
+    }
 }
 
 fn amounts_and_currency<'a>(
@@ -2049,33 +2121,20 @@ fn add_kit_backup_details<'a>(
                 .join(" · ")
         )));
     }
-    // What's actually *in* the backup, not only how it is protected.
-    match backup_contents(overview) {
-        BackupContents::Nothing => {}
-        BackupContents::Shared(halves) => {
+    // What each copy holds, when the copies differ. When they agree, the
+    // line under the badge has already said it.
+    if let BackupContents::PerMethod(per_method) = backup_contents(overview) {
+        for (method, halves) in per_method {
             row = row.line(page::muted(localized_format!(
-                "Includes: {}",
-                "Incluye: {}",
+                "{} holds: {}",
+                "{} contiene: {}",
+                localized_copy(method),
                 halves
                     .iter()
                     .map(|half| localized_copy(half))
                     .collect::<Vec<_>>()
                     .join(" · ")
             )));
-        }
-        BackupContents::PerMethod(per_method) => {
-            for (method, halves) in per_method {
-                row = row.line(page::muted(localized_format!(
-                    "{} holds: {}",
-                    "{} contiene: {}",
-                    localized_copy(method),
-                    halves
-                        .iter()
-                        .map(|half| localized_copy(half))
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                )));
-            }
         }
     }
     row
@@ -3309,6 +3368,13 @@ mod tests {
 
     use crate::app::settings::RecoveryKitFileRecord;
 
+    const NO_KIT_PHRASE_LINE: &str =
+        "If you lose this device, you'd need your recovery phrase to get this Cube back.";
+    const NO_KIT_VAULT_LINE: &str =
+        "If you lose this device, you'd need your recovery phrase and Vault descriptor";
+    const VAULT_CHANGED_LINE: &str = "This Cube's Vault changed after the kit was saved.";
+    const VAULT_NOT_INCLUDED_LINE: &str = "Doesn't include this Cube's Vault yet.";
+
     fn file_record(descriptor: Option<&str>) -> RecoveryKitFileRecord {
         RecoveryKitFileRecord {
             saved_at: 1_700_000_000,
@@ -3317,7 +3383,26 @@ mod tests {
         }
     }
 
-    /// The badge Settings shows for Connect's `status`, with no local record.
+    /// The facts Settings reads for Connect's `status` and this device's
+    /// record, with no status request in flight.
+    fn facts_for(
+        has_vault: bool,
+        live: Option<&str>,
+        status: Option<&RecoveryKitStatus>,
+        drift: DescriptorDrift,
+        device: &DeviceKitRecord<'_>,
+    ) -> KitFacts {
+        let overview = backup_overview(status);
+        settings_kit_facts(
+            has_vault,
+            live,
+            status.map(|_| &overview),
+            &drift,
+            device,
+            false,
+        )
+    }
+
     fn badge_for(
         has_vault: bool,
         live: Option<&str>,
@@ -3325,14 +3410,7 @@ mod tests {
         drift: DescriptorDrift,
         device: &DeviceKitRecord<'_>,
     ) -> KitBadge {
-        let overview = backup_overview(status);
-        kit_badge(settings_kit_facts(
-            has_vault,
-            live,
-            status.map(|_| &overview),
-            &drift,
-            device,
-        ))
+        kit_badge(facts_for(has_vault, live, status, drift, device))
     }
 
     #[test]
@@ -3362,14 +3440,93 @@ mod tests {
         };
         assert_eq!(
             badge(true, &full, password_drift),
-            KitBadge::PartialVaultNotCovered
+            KitBadge::PartialVaultChanged
         );
         // One current copy is enough: the phone still holds the Vault.
         let both = status(true, true, None, Some(owner(&["seed", "descriptor"], None)));
         assert_eq!(badge(true, &both, password_drift), KitBadge::Full);
-        // A descriptor with no seed beside it restores nothing by itself.
+        // The seed in one copy and the descriptor in the other: a kit, and
+        // no copy that brings back the Vault.
         let split = status(true, false, None, Some(owner(&["descriptor"], None)));
         assert_eq!(badge(true, &split, calm), KitBadge::PartialVaultNotCovered);
+    }
+
+    #[test]
+    fn a_descriptor_held_with_no_seed_reads_no_kit_in_settings() {
+        let none = DeviceKitRecord::default();
+        for st in [
+            // An older passkey kit.
+            status(false, true, None, None),
+            // A Vault-only phone key.
+            status(false, false, None, Some(owner(&["descriptor"], None))),
+        ] {
+            let facts = facts_for(
+                true,
+                Some("live"),
+                Some(&st),
+                DescriptorDrift::default(),
+                &none,
+            );
+            assert_eq!(facts.kit, KitPresence::Absent);
+            assert!(facts.descriptor_without_seed);
+            assert_eq!(kit_badge(facts), KitBadge::NoKit);
+            // The phrase-only line: the descriptor is held.
+            assert_eq!(facts.settings_line(), Some(NO_KIT_PHRASE_LINE));
+            assert_eq!(kit_badge(facts).settings_action(), Some(KitAction::Create));
+        }
+        // Nothing held at all, with a Vault: the line names the descriptor.
+        let facts = facts_for(
+            true,
+            Some("live"),
+            Some(&status(false, false, None, None)),
+            DescriptorDrift::default(),
+            &none,
+        );
+        assert!(facts
+            .settings_line()
+            .is_some_and(|line| line.starts_with(NO_KIT_VAULT_LINE)));
+    }
+
+    #[test]
+    fn create_starts_a_flow_that_adds_the_seed_to_a_seedless_copy() {
+        let mode = |st: &RecoveryKitStatus| {
+            let overview = backup_overview(Some(st));
+            let state = recovery_kit_card_state(&overview, true, false, true);
+            (
+                state.primary_mode,
+                kit_action_mode(Some(KitAction::Create), &overview, state.primary_mode),
+            )
+        };
+        // A password kit with a descriptor and no seed already starts Add
+        // seed, and keeps it.
+        assert_eq!(
+            mode(&status(false, true, None, None)),
+            (RecoveryKitMode::AddSeed, RecoveryKitMode::AddSeed)
+        );
+        // A phone copy with no seed starts a re-seal at its tier, which may
+        // add no seed. Create starts a new kit instead.
+        assert_eq!(
+            mode(&status(
+                false,
+                false,
+                None,
+                Some(owner(&["descriptor"], None))
+            )),
+            (RecoveryKitMode::Rotate, RecoveryKitMode::Create)
+        );
+        // No kit at all: Create, as before.
+        assert_eq!(
+            mode(&status(false, false, None, None)),
+            (RecoveryKitMode::Create, RecoveryKitMode::Create)
+        );
+        // Update and the plain button keep the state's own flow.
+        let seed_only = backup_overview(Some(&status(true, false, None, None)));
+        for action in [Some(KitAction::Update), None] {
+            assert_eq!(
+                kit_action_mode(action, &seed_only, RecoveryKitMode::AddDescriptor),
+                RecoveryKitMode::AddDescriptor
+            );
+        }
     }
 
     #[test]
@@ -3387,7 +3544,7 @@ mod tests {
         // from here and no answer from Connect yet: with a Vault, whether
         // the kit holds it is not known.
         let unreconciled = DeviceKitRecord {
-            connect_kit: true,
+            password_kit: true,
             ..Default::default()
         };
         assert_eq!(badge(false, None, &unreconciled), KitBadge::PartialNoVault);
@@ -3395,15 +3552,34 @@ mod tests {
             badge(true, Some("live"), &unreconciled),
             KitBadge::NotChecked
         );
-        // Connect's last answer stands in for it while signed out.
+        // What Connect last said stands in for it while signed out.
         let holds = |answer| DeviceKitRecord {
-            connect_holds_descriptor: Some(answer),
+            connect: Some(answer),
             ..unreconciled
         };
-        assert_eq!(badge(true, Some("live"), &holds(true)), KitBadge::Full);
         assert_eq!(
-            badge(true, Some("live"), &holds(false)),
+            badge(
+                true,
+                Some("live"),
+                &holds(ConnectKitHolds::SeedAndDescriptor)
+            ),
+            KitBadge::Full
+        );
+        assert_eq!(
+            badge(true, Some("live"), &holds(ConnectKitHolds::Seed)),
             KitBadge::PartialVaultNotCovered
+        );
+        assert_eq!(
+            badge(true, Some("live"), &holds(ConnectKitHolds::Nothing)),
+            KitBadge::NoKit
+        );
+        assert_eq!(
+            badge(true, Some("live"), &holds(ConnectKitHolds::DescriptorOnly)),
+            KitBadge::NoKit
+        );
+        assert_eq!(
+            badge(true, Some("live"), &holds(ConnectKitHolds::Unknown)),
+            KitBadge::NotChecked
         );
         // A descriptor this device saved: Full while it matches the live
         // Vault, or while no live descriptor is known. A cube backed up by
@@ -3416,13 +3592,53 @@ mod tests {
         assert_eq!(badge(true, None, &saved), KitBadge::Full);
         assert_eq!(
             badge(true, Some("changed"), &saved),
-            KitBadge::PartialVaultNotCovered
+            KitBadge::PartialVaultChanged
         );
+        // A phone copy alone may hold no seed: not checked.
         let phone = DeviceKitRecord {
             phone_descriptor: Some("live"),
             ..Default::default()
         };
-        assert_eq!(badge(true, Some("live"), &phone), KitBadge::Full);
+        assert_eq!(badge(true, Some("live"), &phone), KitBadge::NotChecked);
+    }
+
+    #[test]
+    fn settings_is_not_checked_while_the_first_status_check_runs() {
+        let calm = DescriptorDrift::default();
+        let checking = |device: &DeviceKitRecord<'_>| {
+            kit_badge(settings_kit_facts(
+                true,
+                Some("live"),
+                None,
+                &calm,
+                device,
+                true,
+            ))
+        };
+        // No record either way, and the answer on its way: not "No kit".
+        assert_eq!(checking(&DeviceKitRecord::default()), KitBadge::NotChecked);
+        assert_eq!(
+            badge_for(true, Some("live"), None, calm, &DeviceKitRecord::default()),
+            KitBadge::NoKit,
+            "with no check running, nothing recorded is no kit"
+        );
+        // A record either way is not overridden by a check in flight.
+        let gone = DeviceKitRecord {
+            connect: Some(ConnectKitHolds::Nothing),
+            ..Default::default()
+        };
+        assert_eq!(checking(&gone), KitBadge::NoKit);
+        let saved = DeviceKitRecord {
+            password_descriptor: Some("live"),
+            ..Default::default()
+        };
+        assert_eq!(checking(&saved), KitBadge::Full);
+        let file = file_record(None);
+        let filed = DeviceKitRecord {
+            file: Some(&file),
+            ..Default::default()
+        };
+        assert_eq!(checking(&filed), KitBadge::PartialVaultNotCovered);
     }
 
     #[test]
@@ -3430,19 +3646,18 @@ mod tests {
         // Connect reported a descriptor, and this device saved one that the
         // live Vault no longer matches.
         let device = DeviceKitRecord {
-            connect_kit: true,
+            password_kit: true,
             password_descriptor: Some("saved"),
-            connect_holds_descriptor: Some(true),
+            connect: Some(ConnectKitHolds::SeedAndDescriptor),
             ..Default::default()
         };
         let full = status(true, true, None, None);
         let drift = descriptor_drift(Some("live"), true, Some("saved"), false, None);
         assert!(drift.password);
         // With Connect's status loaded.
-        assert_eq!(
-            badge_for(true, Some("live"), Some(&full), drift, &device),
-            KitBadge::PartialVaultNotCovered
-        );
+        let facts = facts_for(true, Some("live"), Some(&full), drift, &device);
+        assert_eq!(kit_badge(facts), KitBadge::PartialVaultChanged);
+        assert_eq!(facts.settings_line(), Some(VAULT_CHANGED_LINE));
         // And before it loads.
         assert_eq!(
             badge_for(
@@ -3452,7 +3667,7 @@ mod tests {
                 DescriptorDrift::default(),
                 &device
             ),
-            KitBadge::PartialVaultNotCovered
+            KitBadge::PartialVaultChanged
         );
         // No drift: Full either way.
         let calm = descriptor_drift(Some("saved"), true, Some("saved"), false, None);
@@ -3490,20 +3705,31 @@ mod tests {
                 status(true, false, None, Some(owner(&["descriptor"], None))),
                 KitBadge::PartialVaultNotCovered,
             ),
+            // A phone copy alone, made on another device.
+            (
+                status(false, false, None, Some(owner(&["seed"], None))),
+                KitBadge::PartialVaultNotCovered,
+            ),
+            // A descriptor with no seed is not a kit, in either copy.
+            (status(false, true, None, None), KitBadge::NoKit),
+            (
+                status(false, false, None, Some(owner(&["descriptor"], None))),
+                KitBadge::NoKit,
+            ),
         ];
+        let with_vault = || {
+            CubeSettings::new("C".to_string(), Network::Bitcoin).with_vault(VaultIdentity {
+                wallet_id: WalletId::new("vault".to_string(), Some(1)),
+                fingerprint: Some("aaaaaaaa".to_string()),
+            })
+        };
         for (st, expected) in &statuses {
             // A kit this device never saved a descriptor to: made elsewhere,
             // or restored here.
-            let mut cube =
-                CubeSettings::new("C".to_string(), Network::Bitcoin).with_vault(VaultIdentity {
-                    wallet_id: WalletId::new("vault".to_string(), Some(1)),
-                    fingerprint: Some("aaaaaaaa".to_string()),
-                });
-            cube.recovery_kit_password_backed_up = true;
+            let mut cube = with_vault();
             // What the status load persists.
             cube.recovery_kit_password_backed_up = st.has_recovery_kit;
-            cube.recovery_kit_connect_holds_descriptor =
-                Some(backup_overview(Some(st)).holds_descriptor());
+            cube.recovery_kit_connect_holds = Some(backup_overview(Some(st)).connect_holds());
             let settings = badge_for(
                 true,
                 Some("live"),
@@ -3526,6 +3752,28 @@ mod tests {
                 "Settings without Connect"
             );
         }
+
+        // A kit removed from another device, with this device's digests and
+        // flag left behind: no kit on both screens.
+        let gone = status(false, false, None, None);
+        let mut cube = with_vault();
+        cube.recovery_kit_last_backed_up_descriptor_fingerprint = Some("live".to_string());
+        cube.recovery_kit_last_backed_up_keychain_descriptor_fingerprint = Some("live".to_string());
+        cube.recovery_kit_password_backed_up = gone.has_recovery_kit;
+        cube.recovery_kit_connect_holds = Some(backup_overview(Some(&gone)).connect_holds());
+        for connect in [Some(&gone), None] {
+            assert_eq!(
+                badge_for(
+                    true,
+                    Some("live"),
+                    connect,
+                    DescriptorDrift::default(),
+                    &cube.device_kit_record(),
+                ),
+                KitBadge::NoKit
+            );
+        }
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
     }
 
     #[test]
@@ -3559,7 +3807,7 @@ mod tests {
             // The Vault's descriptor changed after the file was saved.
             assert_eq!(
                 badge_for(true, Some("changed"), connect, calm, &full),
-                KitBadge::PartialVaultNotCovered
+                KitBadge::PartialVaultChanged
             );
         }
         // A seed-only kit on Connect and a full file: the file covers it.
@@ -3574,9 +3822,6 @@ mod tests {
     fn recovery_kit_cards_keep_status_details_and_action_admission() {
         use crate::app::view::shared::landing::capture;
         use iced::advanced::widget::Id;
-
-        const NO_KIT_LINE: &str =
-            "If you lose this device, you'd need your recovery phrase and Vault descriptor";
 
         struct Case {
             name: &'static str,
@@ -3619,16 +3864,16 @@ mod tests {
             Case {
                 name: "kit-loading",
                 loading: true,
-                badge: KitBadge::NoKit,
-                visible: &["No kit", NO_KIT_LINE, "Checking…"],
-                hidden: &["Remove…"],
+                badge: KitBadge::NotChecked,
+                visible: &["Not checked", "Checking…"],
+                hidden: &["Remove…", "No kit", NO_KIT_VAULT_LINE],
                 action: "Refresh status",
                 ..Case::default()
             },
             Case {
                 name: "kit-unavailable",
                 badge: KitBadge::NoKit,
-                visible: &["No kit", NO_KIT_LINE, "Status unavailable"],
+                visible: &["No kit", NO_KIT_VAULT_LINE, "Status unavailable"],
                 hidden: &["Remove…"],
                 action: "Refresh status",
                 primary_enabled: true,
@@ -3638,7 +3883,7 @@ mod tests {
                 name: "kit-not-created",
                 status: Some(status(false, false, None, None)),
                 badge: KitBadge::NoKit,
-                visible: &["No kit", NO_KIT_LINE],
+                visible: &["No kit", NO_KIT_VAULT_LINE],
                 hidden: &[
                     "Protected by:",
                     "Remove…",
@@ -3672,11 +3917,11 @@ mod tests {
                 badge: KitBadge::PartialVaultNotCovered,
                 visible: &[
                     "Partial",
-                    "Doesn't include this Cube's Vault yet.",
+                    VAULT_NOT_INCLUDED_LINE,
                     "Your password backup is missing the Wallet Descriptor.",
                     "Remove…",
                 ],
-                hidden: &["Incomplete", "Add Wallet Descriptor"],
+                hidden: &["Incomplete", "Add Wallet Descriptor", VAULT_CHANGED_LINE],
                 action: "Update Recovery Kit…",
                 primary_enabled: true,
                 remove_enabled: true,
@@ -3690,7 +3935,6 @@ mod tests {
                     "Full",
                     "Master seed and Vault descriptor",
                     "Protected by: Password",
-                    "Includes: Master Seed Phrase · Wallet Descriptor",
                     "Remove…",
                 ],
                 hidden: &["Backed up", "Update Recovery Kit…"],
@@ -3710,12 +3954,12 @@ mod tests {
                 badge: KitBadge::PartialVaultNotCovered,
                 visible: &[
                     "Partial",
-                    "Doesn't include this Cube's Vault yet.",
+                    VAULT_NOT_INCLUDED_LINE,
                     "Protected by: Password · Mobile",
                     "Password holds: Master Seed Phrase",
                     "Mobile holds: Wallet Descriptor",
                 ],
-                hidden: &["Includes:", "Incomplete"],
+                hidden: &["Incomplete"],
                 action: "Update Recovery Kit…",
                 primary_enabled: true,
                 remove_enabled: true,
@@ -3736,6 +3980,8 @@ mod tests {
                 primary_enabled: true,
                 ..Case::default()
             },
+            // The Vault changed after a full kit: its own amber line, and
+            // nothing under it that says the kit holds the Vault.
             Case {
                 name: "kit-descriptor-drift",
                 status: Some(status(true, true, None, None)),
@@ -3743,14 +3989,14 @@ mod tests {
                     password: true,
                     keychain: false,
                 },
-                badge: KitBadge::PartialVaultNotCovered,
+                badge: KitBadge::PartialVaultChanged,
                 visible: &[
                     "Partial",
-                    "Doesn't include this Cube's Vault yet.",
+                    VAULT_CHANGED_LINE,
                     "Your password backup's Wallet Descriptor is out of date",
                     "Your password descriptor is out of sync",
                 ],
-                hidden: &["Out of date", "Update now"],
+                hidden: &["Out of date", "Update now", VAULT_NOT_INCLUDED_LINE],
                 action: "Update Recovery Kit…",
                 primary_enabled: true,
                 remove_enabled: true,
@@ -3789,6 +4035,40 @@ mod tests {
                 primary_enabled: true,
                 ..Case::default()
             },
+            // A descriptor with no seed is not a kit. The line is the
+            // phrase-only one, and Create starts the flow that adds the seed.
+            Case {
+                name: "kit-descriptor-only-password",
+                status: Some(status(false, true, None, None)),
+                badge: KitBadge::NoKit,
+                visible: &[
+                    "No kit",
+                    NO_KIT_PHRASE_LINE,
+                    "Your password backup is missing the Master Seed Phrase.",
+                    "Remove…",
+                ],
+                hidden: &["Partial", "Add Master Seed Phrase", NO_KIT_VAULT_LINE],
+                action: "Create Recovery Kit…",
+                primary_enabled: true,
+                remove_enabled: true,
+                ..Case::default()
+            },
+            Case {
+                name: "kit-descriptor-only-phone",
+                status: Some(status(
+                    false,
+                    false,
+                    None,
+                    Some(owner(&["descriptor"], None)),
+                )),
+                badge: KitBadge::NoKit,
+                visible: &["No kit", NO_KIT_PHRASE_LINE, "Protected by: Mobile"],
+                hidden: &["Partial", "Finish backing up", NO_KIT_VAULT_LINE],
+                action: "Create Recovery Kit…",
+                primary_enabled: true,
+                remove_enabled: true,
+                ..Case::default()
+            },
         ];
         for (appearance, theme) in [
             ("dark", theme::Theme::dark()),
@@ -3796,18 +4076,21 @@ mod tests {
         ] {
             for case in &cases {
                 let has_vault = !case.no_vault;
-                let badge = badge_for(
+                let overview = backup_overview(case.status.as_ref());
+                let facts = settings_kit_facts(
                     has_vault,
                     Some("live"),
-                    case.status.as_ref(),
-                    case.drift,
+                    case.status.as_ref().map(|_| &overview),
+                    &case.drift,
                     &DeviceKitRecord {
                         file: case.file.as_ref(),
                         ..Default::default()
                     },
+                    case.loading,
                 );
+                let badge = kit_badge(facts);
                 assert_eq!(badge, case.badge, "{}", case.name);
-                let card = recovery_kit_card(
+                let (card, accent) = recovery_kit_card(
                     has_vault,
                     case.status.as_ref(),
                     case.loading,
@@ -3815,10 +4098,13 @@ mod tests {
                     case.drift,
                     case.imported_unknown,
                     badge,
-                    kit_row_head(badge, has_vault),
+                    kit_row_head(&facts),
                 );
                 let inspection = capture::inspect(case.name, card, (1024, 768), appearance, theme);
                 assert_recovery_card_copy(&inspection, case.visible, case.hidden);
+                // The line under the badge says what the kit holds, so no
+                // second line repeats or contradicts it.
+                assert!(!inspection.contains("Includes:"), "{}", case.name);
                 assert_eq!(
                     inspection
                         .text
@@ -3832,10 +4118,16 @@ mod tests {
                 );
                 // The accent action is the badge's own: Create with no kit,
                 // Update for a Vault no kit covers, and no other.
+                let offered = badge.settings_action().map(|action| action.label());
+                assert_eq!(
+                    accent,
+                    offered == Some(case.action),
+                    "{}: accent",
+                    case.name
+                );
                 for label in ["Create Recovery Kit…", "Update Recovery Kit…"] {
-                    let offered = badge.settings_action().map(|action| action.label());
-                    if offered != Some(label) || case.action != label {
-                        assert!(!inspection.contains(label), "{}: {label}", case.name);
+                    if case.action != label {
+                        assert!(!inspection.contains(label), "{}: {}", case.name, label);
                     }
                 }
                 assert_eq!(
@@ -3854,36 +4146,67 @@ mod tests {
         }
     }
 
-    /// The Backup page with a Recovery Kit row, as a signed-out Cube sees it.
-    fn signed_out_backup_page(
+    /// A cache for a Cube with no Vault that has no session with Connect.
+    fn signed_out_cache() -> cache::Cache {
+        use crate::app::state::preferences::BalancePrivacy;
+        use crate::app::view::nav::shell::capture_tests;
+        let mut cache = capture_tests::cache(false, BalancePrivacy::Shown);
+        cache.has_vault = false;
+        cache.has_imported_bitcoin = false;
+        cache.connect_authenticated = false;
+        cache.restorable_connect_session = false;
+        cache
+    }
+
+    /// The same Cube signed in and registered, so the Recovery Kit row
+    /// offers its own actions.
+    fn signed_in_cache() -> cache::Cache {
+        let mut cache = signed_out_cache();
+        cache.connect_authenticated = true;
+        cache.current_cube_server_id = Some(7);
+        cache
+    }
+
+    fn kit_with(status: Option<RecoveryKitStatus>) -> RecoveryKit {
+        let mut kit = RecoveryKit::new();
+        kit.status = status;
+        kit
+    }
+
+    /// The Backup page with its Recovery Kit row.
+    fn backup_page(
         cache: &cache::Cache,
+        kit: &RecoveryKit,
         scenario: &str,
     ) -> crate::app::view::shared::landing::capture::Inspection {
         use crate::app::view::shared::landing::capture;
-        let kit = RecoveryKit::new();
         capture::inspect(
             scenario,
-            recovery_overview(cache, Some(&kit), None),
+            recovery_overview(cache, Some(kit), None),
             (1440, 900),
             "dark",
             coincube_ui::theme::Theme::dark(),
         )
     }
 
+    /// The Backup page as a signed-out Cube sees it.
+    fn signed_out_backup_page(
+        cache: &cache::Cache,
+        scenario: &str,
+    ) -> crate::app::view::shared::landing::capture::Inspection {
+        backup_page(cache, &RecoveryKit::new(), scenario)
+    }
+
     #[test]
     fn the_kit_badge_shows_signed_out_from_this_devices_record() {
-        use crate::app::state::preferences::BalancePrivacy;
-        use crate::app::view::nav::shell::capture_tests;
-        let mut cache = capture_tests::cache(false, BalancePrivacy::Shown);
-        cache.has_vault = false;
-        cache.has_imported_bitcoin = false;
+        let mut cache = signed_out_cache();
 
         // No record at all: No kit, and signing in is still the way on.
         let page = signed_out_backup_page(&cache, "kit-signed-out-none");
         for copy in [
             "Recovery Kit",
             "No kit",
-            "If you lose this device, you'd need your recovery phrase to get this Cube back.",
+            NO_KIT_PHRASE_LINE,
             "Sign in required",
             "Sign in",
         ] {
@@ -3900,9 +4223,7 @@ mod tests {
         // A Vault the file does not hold.
         cache.has_vault = true;
         let page = signed_out_backup_page(&cache, "kit-signed-out-uncovered");
-        assert!(
-            page.contains("Partial") && page.contains("Doesn't include this Cube's Vault yet.")
-        );
+        assert!(page.contains("Partial") && page.contains(VAULT_NOT_INCLUDED_LINE));
 
         // A kit an older build pushed to Connect, with its descriptor.
         cache.recovery_kit_file = None;
@@ -3912,9 +4233,191 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_mirror_gives_settings_the_record_the_launcher_reads() {
+        // A kit uploaded when the Cube was created counts until Connect has
+        // been asked once.
+        let mut cache = signed_out_cache();
+        cache.created_with_recovery_kit = true;
+        let record = device_kit_record(&cache);
+        assert!(record.creation_kit && record.connect.is_none());
+        let page = signed_out_backup_page(&cache, "kit-mirror-creation");
+        assert!(page.contains("Partial") && page.contains("Master seed only. No Vault yet."));
+        assert!(!page.contains("No kit"));
+        // Once Connect has answered that nothing is there, it does not.
+        cache.recovery_kit_connect_holds = Some(ConnectKitHolds::Nothing);
+        let page = signed_out_backup_page(&cache, "kit-mirror-creation-removed");
+        assert!(page.contains("No kit") && !page.contains("Partial"));
+
+        // A passkey Cube's password kit may hold no seed.
+        let mut cache = signed_out_cache();
+        cache.recovery_kit_password_backed_up = true;
+        assert!(signed_out_backup_page(&cache, "kit-mirror-password").contains("Partial"));
+        cache.passkey_cube = true;
+        assert!(device_kit_record(&cache).passkey_cube);
+        assert!(signed_out_backup_page(&cache, "kit-mirror-passkey").contains("Not checked"));
+
+        // Every mirrored field reaches the record.
+        let mut cache = signed_out_cache();
+        cache.recovery_kit_password_backed_up = true;
+        cache.recovery_kit_last_backed_up_descriptor_fingerprint = Some("pw".to_string());
+        cache.recovery_kit_last_backed_up_keychain_descriptor_fingerprint =
+            Some("phone".to_string());
+        cache.recovery_kit_connect_holds = Some(ConnectKitHolds::Seed);
+        cache.recovery_kit_file = Some(file_record(Some("file")));
+        let record = device_kit_record(&cache);
+        assert!(record.password_kit);
+        assert_eq!(record.password_descriptor, Some("pw"));
+        assert_eq!(record.phone_descriptor, Some("phone"));
+        assert_eq!(record.connect, Some(ConnectKitHolds::Seed));
+        assert_eq!(record.file, cache.recovery_kit_file.as_ref());
+    }
+
+    #[test]
+    fn settings_shows_not_checked_for_a_kit_it_cannot_judge() {
+        // A kit made on another device, a Vault, and no word from Connect.
+        let mut cache = signed_out_cache();
+        cache.has_vault = true;
+        cache.recovery_kit_password_backed_up = true;
+        let page = signed_out_backup_page(&cache, "kit-not-checked-signed-out");
+        for copy in ["Recovery Kit", "Not checked", "Sign in required", "Sign in"] {
+            assert!(page.contains(copy), "missing {:?}", copy);
+        }
+        // No line guesses at what the kit holds, and no accent action.
+        for copy in [
+            "No kit",
+            "Partial",
+            "Full",
+            NO_KIT_PHRASE_LINE,
+            VAULT_NOT_INCLUDED_LINE,
+            "Create Recovery Kit…",
+            "Update Recovery Kit…",
+        ] {
+            assert!(!page.contains(copy), "unexpected {:?}", copy);
+        }
+
+        // Signed in, with the first status check still running and nothing
+        // recorded either way: not "No kit" yet.
+        let cache = signed_in_cache();
+        let mut kit = RecoveryKit::new();
+        kit.status_loading = true;
+        let page = backup_page(&cache, &kit, "kit-not-checked-checking");
+        assert!(page.contains("Not checked") && page.contains("Checking…"));
+        assert!(!page.contains("No kit") && !page.contains(NO_KIT_PHRASE_LINE));
+        // The check answers that there is none.
+        let page = backup_page(
+            &cache,
+            &kit_with(Some(status(false, false, None, None))),
+            "kit-not-checked-answered",
+        );
+        assert!(page.contains("No kit") && page.contains(NO_KIT_PHRASE_LINE));
+        assert!(!page.contains("Not checked"));
+    }
+
+    #[test]
+    fn the_recovery_kit_row_is_above_the_seed_phrase_row() {
+        let cache = signed_in_cache();
+        let page = backup_page(
+            &cache,
+            &kit_with(Some(status(true, false, None, None))),
+            "kit-row-order",
+        );
+        let top = |label: &str| {
+            page.text
+                .iter()
+                .find(|(value, _)| value == label)
+                .map(|(_, bounds)| bounds.y)
+                .unwrap_or_else(|| panic!("no {:?} label", label))
+        };
+        assert!(top("Recovery Kit") < top("Seed phrase"));
+        assert!(top("Backup methods") < top("Recovery Kit"));
+        // No "recommended" mark.
+        assert!(!page.contains("ecommended"));
+    }
+
+    #[test]
+    fn the_backup_page_has_at_most_one_accent_button() {
+        use crate::app::view::shared::landing::capture;
+        let near = |a: iced::Color, b: iced::Color| {
+            (a.r - b.r).abs() < 0.05 && (a.g - b.g).abs() < 0.05 && (a.b - b.b).abs() < 0.05
+        };
+        // Every focusable control drawn on the accent fill.
+        let accent_buttons = |cache: &cache::Cache, kit: &RecoveryKit, theme: &theme::Theme| {
+            let pixels = capture::render_pixels(
+                recovery_overview(cache, Some(kit), None),
+                (1100, 900),
+                theme,
+                None,
+            );
+            let accent = theme.colors.shell.accent;
+            pixels
+                .focus
+                .iter()
+                .filter(|(_, bounds)| {
+                    // Inside the left padding, clear of the label.
+                    let x = (bounds.x + 5.0) as u32;
+                    let y = (bounds.y + bounds.height / 2.0) as u32;
+                    near(pixels.at(x, y), accent)
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        };
+        let kit_id = iced::advanced::widget::Id::new(KIT_PRIMARY_ID);
+        let seed_id = iced::advanced::widget::Id::new(SEED_REVEAL_ID);
+        let no_kit = status(false, false, None, None);
+        let seed_only = status(true, false, None, None);
+        let full = status(true, true, None, None);
+        for theme in [theme::Theme::dark(), theme::Theme::light()] {
+            for confirmed in [false, true] {
+                for has_vault in [false, true] {
+                    let mut signed_in = signed_in_cache();
+                    signed_in.current_cube_backed_up = confirmed;
+                    signed_in.has_vault = has_vault;
+                    let mut signed_out = signed_out_cache();
+                    signed_out.current_cube_backed_up = confirmed;
+                    signed_out.has_vault = has_vault;
+                    let mut checking = RecoveryKit::new();
+                    checking.status_loading = true;
+                    // The kit's action is the accent one whenever it shows.
+                    let kit_accent = [
+                        (kit_with(Some(no_kit.clone())), true),
+                        (kit_with(Some(seed_only.clone())), has_vault),
+                        (kit_with(Some(full.clone())), false),
+                        (kit_with(None), false),
+                        (checking, false),
+                    ];
+                    for (kit, kit_takes_accent) in &kit_accent {
+                        let drawn = accent_buttons(&signed_in, kit, &theme);
+                        let expected = if *kit_takes_accent {
+                            vec![kit_id.clone()]
+                        } else if confirmed {
+                            vec![]
+                        } else {
+                            vec![seed_id.clone()]
+                        };
+                        assert_eq!(
+                            drawn, expected,
+                            "confirmed {}, vault {}, status {:?}",
+                            confirmed, has_vault, kit.status
+                        );
+                    }
+                    // Signed out, the kit row offers Sign in, never accent.
+                    let drawn = accent_buttons(&signed_out, &RecoveryKit::new(), &theme);
+                    assert_eq!(
+                        drawn,
+                        if confirmed {
+                            vec![]
+                        } else {
+                            vec![seed_id.clone()]
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_kit_row_is_spanish() {
-        use crate::app::state::preferences::BalancePrivacy;
-        use crate::app::view::nav::shell::capture_tests;
+        use crate::app::view::shared::landing::capture;
         use coincube_ui::locale::{render_in, Language};
         let seed_file = file_record(None);
         let full_file = file_record(Some("saved"));
@@ -3952,9 +4455,8 @@ mod tests {
                 "Semilla maestra y descriptor del Vault",
             ),
         ] {
-            let mut cache = capture_tests::cache(false, BalancePrivacy::Shown);
+            let mut cache = signed_out_cache();
             cache.has_vault = has_vault;
-            cache.has_imported_bitcoin = false;
             cache.recovery_kit_file = file.cloned();
             let page = render_in(Language::Spanish, || {
                 signed_out_backup_page(&cache, "kit-es")
@@ -3964,26 +4466,40 @@ mod tests {
                 assert!(page.contains(copy), "missing {:?}", copy);
             }
         }
-        // The two actions, on a signed-in card.
-        for (st, action) in [
+        // Not checked, signed out.
+        let mut cache = signed_out_cache();
+        cache.has_vault = true;
+        cache.recovery_kit_password_backed_up = true;
+        let page = render_in(Language::Spanish, || {
+            signed_out_backup_page(&cache, "kit-not-checked-es")
+        });
+        page.assert_spanish("Recovery Kit not checked");
+        assert!(page.contains("Sin comprobar"));
+
+        // The two actions and the changed-Vault line, on a signed-in card.
+        let drifted = DescriptorDrift {
+            password: true,
+            keychain: false,
+        };
+        for (st, drift, copy) in [
             (
                 status(false, false, None, None),
+                DescriptorDrift::default(),
                 "Crear Kit de recuperación…",
             ),
             (
                 status(true, false, None, None),
+                DescriptorDrift::default(),
                 "Actualizar Kit de recuperación…",
             ),
+            (
+                status(true, true, None, None),
+                drifted,
+                "El Vault de este Cube cambió después de guardar el kit.",
+            ),
         ] {
-            use crate::app::view::shared::landing::capture;
             let card = render_in(Language::Spanish, || {
-                let badge = badge_for(
-                    true,
-                    None,
-                    Some(&st),
-                    DescriptorDrift::default(),
-                    &DeviceKitRecord::default(),
-                );
+                let facts = facts_for(true, Some("live"), Some(&st), drift, &Default::default());
                 capture::inspect(
                     "kit-action-es",
                     recovery_kit_card(
@@ -3991,18 +4507,19 @@ mod tests {
                         Some(&st),
                         false,
                         false,
-                        DescriptorDrift::default(),
+                        drift,
                         false,
-                        badge,
-                        kit_row_head(badge, true),
-                    ),
+                        kit_badge(facts),
+                        kit_row_head(&facts),
+                    )
+                    .0,
                     (1024, 768),
                     "dark",
                     theme::Theme::dark(),
                 )
             });
             card.assert_spanish("Recovery Kit action");
-            assert!(card.contains(action), "missing {:?}", action);
+            assert!(card.contains(copy), "missing {:?}", copy);
         }
     }
 }

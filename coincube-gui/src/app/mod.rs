@@ -4066,8 +4066,8 @@ impl App {
                 .clone(),
             recovery_kit_password_backed_up: cube_settings.recovery_kit_password_backed_up,
             recovery_kit_file: cube_settings.recovery_kit_file.clone(),
-            recovery_kit_connect_holds_descriptor: cube_settings
-                .recovery_kit_connect_holds_descriptor,
+            recovery_kit_connect_holds: cube_settings.recovery_kit_connect_holds,
+            passkey_cube: cube_settings.is_passkey_cube(),
             created_with_recovery_kit: cube_settings
                 .creation_recovery_kit
                 .as_ref()
@@ -7054,8 +7054,7 @@ impl App {
                     .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                     .clone();
                 self.cache.recovery_kit_file = cube.recovery_kit_file.clone();
-                self.cache.recovery_kit_connect_holds_descriptor =
-                    cube.recovery_kit_connect_holds_descriptor;
+                self.cache.recovery_kit_connect_holds = cube.recovery_kit_connect_holds;
                 self.cube_settings = cube.clone();
                 self.panels.global_home.imported_installed = self
                     .cube_settings

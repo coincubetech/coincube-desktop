@@ -13698,7 +13698,7 @@ mod tests {
         // reason stays visible beside the badge.
         assert_eq!(registration_refusal(&local, true, refused()), refused());
         assert_eq!(
-            recovery_kit_words(KitBadge::NoKit, false, refused().as_deref()),
+            recovery_kit_words(KitBadge::NoKit, refused().as_deref()),
             "No kit · Out of Cube slots"
         );
         // Still syncing is not a refusal.
@@ -13708,26 +13708,26 @@ mod tests {
         local.remote_synced = true;
         assert_eq!(registration_refusal(&local, true, refused()), None);
         assert_eq!(
-            recovery_kit_words(local.recovery_kit_badge(), false, None),
+            recovery_kit_words(local.recovery_kit_badge(), None),
             "No kit"
         );
 
-        // A kit on Connect and no Vault yet.
+        // A kit on Connect and no Vault yet. The fixed faces show the badge
+        // word alone: the hint would not fit.
         local.recovery_kit_password_backed_up = true;
         assert_eq!(local.recovery_kit_badge(), KitBadge::PartialNoVault);
+        for badge in [
+            KitBadge::PartialNoVault,
+            KitBadge::PartialVaultNotCovered,
+            KitBadge::PartialVaultChanged,
+        ] {
+            assert_eq!(recovery_kit_words(badge, None), "Partial");
+        }
+        assert_eq!(recovery_kit_words(KitBadge::Full, None), "Full");
         assert_eq!(
-            recovery_kit_words(local.recovery_kit_badge(), false, None),
-            "Partial · No Vault yet"
+            recovery_kit_words(KitBadge::NotChecked, None),
+            "Not checked"
         );
-        assert_eq!(
-            recovery_kit_words(KitBadge::PartialVaultNotCovered, false, None),
-            "Partial · Vault not in kit"
-        );
-        assert_eq!(
-            recovery_kit_words(KitBadge::PartialVaultNotCovered, true, None),
-            "Partial · Needs updating for imported wallet"
-        );
-        assert_eq!(recovery_kit_words(KitBadge::Full, false, None), "Full");
 
         let mut remote = remote_cube("remote-a", "Remote A", Network::Bitcoin);
         let restore = remote_restore(&remote);

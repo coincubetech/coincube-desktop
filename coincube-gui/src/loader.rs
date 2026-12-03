@@ -1400,9 +1400,8 @@ pub async fn load_application(
             .clone(),
         recovery_kit_password_backed_up: config.cube_settings.recovery_kit_password_backed_up,
         recovery_kit_file: config.cube_settings.recovery_kit_file.clone(),
-        recovery_kit_connect_holds_descriptor: config
-            .cube_settings
-            .recovery_kit_connect_holds_descriptor,
+        recovery_kit_connect_holds: config.cube_settings.recovery_kit_connect_holds,
+        passkey_cube: config.cube_settings.is_passkey_cube(),
         created_with_recovery_kit: config
             .cube_settings
             .creation_recovery_kit

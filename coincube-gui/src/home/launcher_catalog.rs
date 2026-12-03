@@ -1149,15 +1149,12 @@ pub(super) fn registration_refusal(
 }
 
 /// The local Cube's Recovery Kit line for the fixed-size faces, which draw
-/// text alone: the badge word, then the hint under it or a registration
-/// refusal's reason.
-pub(super) fn recovery_kit_words(
-    badge: KitBadge,
-    imported_bitcoin: bool,
-    refusal: Option<&str>,
-) -> String {
-    match refusal.or(badge.launcher_hint(imported_bitcoin)) {
-        Some(detail) => format!("{} · {detail}", badge.label()),
+/// one short line of text: the badge word, and a registration refusal's
+/// reason after it. The hint under the name stays in the List, where it
+/// fits.
+pub(super) fn recovery_kit_words(badge: KitBadge, refusal: Option<&str>) -> String {
+    match refusal {
+        Some(reason) => format!("{} · {reason}", badge.label()),
         None => badge.label().to_string(),
     }
 }
@@ -1374,7 +1371,7 @@ pub(super) struct LocalRow<'a> {
     pub(super) vault: String,
     /// The Cube's Recovery Kit badge, from its settings alone.
     pub(super) kit: KitBadge,
-    /// The badge with its hint or a registration refusal, as one line of
+    /// The badge word, with a registration refusal after it, as one line of
     /// text for the fixed-size faces ([`recovery_kit_words`]).
     pub(super) kit_words: String,
     /// Connect's reason for refusing this Cube's registration, in full, for
@@ -1723,11 +1720,7 @@ impl<'a> LocalProjection<'a> {
                         key.chain == chain
                     },
                 index: if current { index } else { usize::MAX },
-                kit_words: recovery_kit_words(
-                    kit,
-                    cube.has_imported_bitcoin(),
-                    kit_refusal.as_deref(),
-                ),
+                kit_words: recovery_kit_words(kit, kit_refusal.as_deref()),
                 kit,
                 kit_refusal,
                 sync_warning,

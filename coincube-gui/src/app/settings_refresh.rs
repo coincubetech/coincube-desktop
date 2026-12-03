@@ -76,10 +76,8 @@ impl App {
         self.cache.recovery_kit_file = cube.recovery_kit_file.clone();
         self.cube_settings.recovery_kit_file = cube.recovery_kit_file.clone();
         // And what Connect last reported its copies hold.
-        self.cache.recovery_kit_connect_holds_descriptor =
-            cube.recovery_kit_connect_holds_descriptor;
-        self.cube_settings.recovery_kit_connect_holds_descriptor =
-            cube.recovery_kit_connect_holds_descriptor;
+        self.cache.recovery_kit_connect_holds = cube.recovery_kit_connect_holds;
+        self.cube_settings.recovery_kit_connect_holds = cube.recovery_kit_connect_holds;
     }
 
     fn refresh_fiat_selection(&mut self, setting: Option<&settings::fiat::PriceSetting>) {
@@ -198,6 +196,75 @@ mod tests {
         }
     }
 
+    /// A Cube opened with no Vault takes its Recovery Kit record into the
+    /// cache, where Settings reads the badge from.
+    #[test]
+    fn opening_a_cube_mirrors_its_recovery_kit_record_into_the_cache() {
+        let _guard = session::test_guard();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let open = |cube: settings::CubeSettings| {
+            let root = tempfile::tempdir().unwrap();
+            let (app, startup) = App::without_wallet(
+                None,
+                None,
+                Config::new(false),
+                CoincubeDirectory::new(root.path().to_path_buf()),
+                cube.network.bitcoin_network(),
+                cube,
+                None,
+            );
+            drop(startup);
+            app.cache
+        };
+        let plain = settings::CubeSettings::new("Fixture".into(), ChainId::BitcoinBlake2b);
+        let cache = open(plain.clone());
+        assert!(!cache.created_with_recovery_kit && !cache.passkey_cube);
+        assert_eq!(cache.recovery_kit_connect_holds, None);
+        assert_eq!(cache.recovery_kit_file, None);
+
+        let mut kitted = plain.clone();
+        kitted.creation_recovery_kit = Some(
+            crate::services::unlock::creation_gate::CreationRecoveryKit {
+                at: 1_700_000_000,
+                cube_id: 7,
+                has_seed: true,
+            },
+        );
+        kitted.recovery_kit_connect_holds = Some(settings::ConnectKitHolds::Seed);
+        kitted.record_recovery_kit_file(1_700_000_000, None);
+        let cache = open(kitted.clone());
+        assert!(cache.created_with_recovery_kit);
+        assert_eq!(
+            cache.recovery_kit_connect_holds,
+            Some(settings::ConnectKitHolds::Seed)
+        );
+        assert_eq!(cache.recovery_kit_file, kitted.recovery_kit_file);
+
+        // A passkey Cube is marked, since its older kits held no seed.
+        let passkey = plain.clone().with_passkey(settings::PasskeyMetadata {
+            credential_id: "credential".into(),
+            rp_id: "coincube.io".into(),
+            created_at: 1_700_000_000,
+            label: None,
+        });
+        assert!(open(passkey).passkey_cube);
+
+        // A creation record of a kit that held no seed is not a kit.
+        let mut seedless = plain;
+        seedless.creation_recovery_kit = Some(
+            crate::services::unlock::creation_gate::CreationRecoveryKit {
+                at: 1_700_000_000,
+                cube_id: 7,
+                has_seed: false,
+            },
+        );
+        assert!(!open(seedless).created_with_recovery_kit);
+    }
+
     #[test]
     fn selected_cube_refreshes_and_clears_all_backup_slots_without_using_sibling_or_other_chain() {
         with_app(ChainId::Bitcoin, |app| {
@@ -209,7 +276,8 @@ mod tests {
             selected.recovery_kit_last_backed_up_keychain_descriptor_fingerprint =
                 Some("phone".into());
             selected.record_recovery_kit_file(1_700_000_000, Some("file".into()));
-            selected.recovery_kit_connect_holds_descriptor = Some(true);
+            selected.recovery_kit_connect_holds =
+                Some(settings::ConnectKitHolds::SeedAndDescriptor);
             selected.fiat_price = Some(settings::fiat::PriceSetting {
                 currency: Currency::EUR,
                 ..Default::default()
@@ -267,15 +335,18 @@ mod tests {
             );
             assert_eq!(
                 (
-                    app.cache.recovery_kit_connect_holds_descriptor,
-                    app.cube_settings.recovery_kit_connect_holds_descriptor
+                    app.cache.recovery_kit_connect_holds,
+                    app.cube_settings.recovery_kit_connect_holds
                 ),
-                (Some(true), Some(true))
+                (
+                    Some(settings::ConnectKitHolds::SeedAndDescriptor),
+                    Some(settings::ConnectKitHolds::SeedAndDescriptor)
+                )
             );
             selected.backed_up = false;
             selected.recovery_kit_password_backed_up = false;
             assert!(selected.clear_recovery_kit_file());
-            selected.recovery_kit_connect_holds_descriptor = Some(false);
+            selected.recovery_kit_connect_holds = Some(settings::ConnectKitHolds::Nothing);
             selected.recovery_kit_last_backed_up_descriptor_fingerprint = None;
             selected.recovery_kit_last_backed_up_keychain_descriptor_fingerprint = None;
             selected.unit_setting.display_unit = settings::unit::BitcoinDisplayUnit::Sats;
@@ -308,10 +379,13 @@ mod tests {
             );
             assert_eq!(
                 (
-                    app.cache.recovery_kit_connect_holds_descriptor,
-                    app.cube_settings.recovery_kit_connect_holds_descriptor
+                    app.cache.recovery_kit_connect_holds,
+                    app.cube_settings.recovery_kit_connect_holds
                 ),
-                (Some(false), Some(false))
+                (
+                    Some(settings::ConnectKitHolds::Nothing),
+                    Some(settings::ConnectKitHolds::Nothing)
+                )
             );
             assert_eq!(
                 app.cache.bitcoin_unit,

@@ -338,8 +338,12 @@ fn local_facts<'a>(
             )
             .push(network_label(row.key.chain, network, 16.0, light))
             .push(
-                design::caption(format!("Wallets: {}", row.wallets))
-                    .wrapping(Wrapping::WordOrGlyph),
+                design::caption(localized_format!(
+                    "Wallets: {}",
+                    "Carteras: {}",
+                    row.wallets
+                ))
+                .wrapping(Wrapping::WordOrGlyph),
             )
             .push(kit_badge::badge(row.kit))
             .into()
@@ -750,7 +754,8 @@ fn floor_details<'a>(
                 .style(text_tone(backup_tone))
                 .into(),
         ))
-        // The badge, then its hint or a registration refusal's reason.
+        // The badge, then a registration refusal's reason. The face has no
+        // room for the hint; the List shows it under the Cube's name.
         .push(face_fact(
             "Recovery Kit",
             Row::new()
@@ -760,8 +765,7 @@ fn floor_details<'a>(
                 .push(
                     row.kit_refusal
                         .clone()
-                        .or(row.kit_hint().map(str::to_string))
-                        .map(|detail| face_words(detail, 14.0, font::REGULAR, false)),
+                        .map(|reason| face_words(reason, 14.0, font::REGULAR, false)),
                 )
                 .into(),
         ))
@@ -5084,7 +5088,7 @@ mod tests {
         // Connect has said its kit holds no descriptor.
         let mut uncovered = vault(cube("uncovered", "Business"));
         uncovered.recovery_kit_password_backed_up = true;
-        uncovered.recovery_kit_connect_holds_descriptor = Some(false);
+        uncovered.recovery_kit_connect_holds = Some(crate::app::settings::ConnectKitHolds::Seed);
         // A kit made on another device, and Connect not asked yet.
         let mut unknown = vault(cube("unknown", "Restored"));
         unknown.recovery_kit_password_backed_up = true;
@@ -5211,6 +5215,39 @@ mod tests {
     fn list_kit_badges_are_spanish() {
         use coincube_ui::locale::{render_in, Language};
         let home = home_with_kit_states();
+        // The Recovery Kit column, its badges and hints, and the Wallets
+        // caption bring no English to the Spanish List: the wide table and
+        // the compact rows, in both themes. Three older strings on this
+        // screen are not routed through the locale yet; anything else that
+        // leaks fails here.
+        const NOT_YET_LOCALIZED: [&str; 3] = ["On this device", "Locked", "Restore"];
+        for table in [true, false] {
+            for (appearance, palette) in [
+                ("dark", theme::Theme::dark()),
+                ("light", theme::Theme::light()),
+            ] {
+                let mounted = render_in(Language::Spanish, || {
+                    mount_list(&home, table, appearance, palette)
+                });
+                let leaks: Vec<String> = coincube_ui::locale::english_leaks(
+                    mounted.text.iter().map(|(value, _)| value.as_str()),
+                )
+                .into_iter()
+                .filter(|leak| !NOT_YET_LOCALIZED.contains(&leak.as_str()))
+                .collect();
+                assert!(
+                    leaks.is_empty(),
+                    "table {}, {}: English on the Spanish List: {:?}",
+                    table,
+                    appearance,
+                    leaks
+                );
+                if !table {
+                    assert!(mounted.contains("Carteras: "));
+                    assert!(!mounted.contains("Wallets: "));
+                }
+            }
+        }
         let mounted = render_in(Language::Spanish, || {
             mount_list(&home, true, "dark", theme::Theme::dark())
         });
@@ -5294,7 +5331,22 @@ mod tests {
         assert!(refused.kit_words.starts_with("No kit · Out of Cube slots"));
         // A Cube Connect did not refuse carries no reason.
         assert_eq!(projection.locals[1].kit_refusal, None);
-        assert_eq!(projection.locals[1].kit_words, "Partial · No Vault yet");
+        // The fixed-size faces take the badge word alone: the turning face
+        // clips its caption at 34 characters, and the hint would not fit.
+        assert_eq!(projection.locals[1].kit_words, "Partial");
+        assert_eq!(projection.locals[4].kit, KitBadge::NotChecked);
+        assert_eq!(projection.locals[4].kit_words, "Not checked");
+        for language in [
+            coincube_ui::locale::Language::English,
+            coincube_ui::locale::Language::Spanish,
+        ] {
+            coincube_ui::locale::render_in(language, || {
+                for row in &launcher_catalog::project(&home).locals[1..] {
+                    assert!(row.kit_words.chars().count() <= 34, "{}", row.kit_words);
+                    assert!(!row.kit_words.contains('·'), "{}", row.kit_words);
+                }
+            });
+        }
     }
 
     #[test]
