@@ -1,0 +1,122 @@
+//! Which ways to bring a Cube or wallet in Import or restore's Overview
+//! lists, and in what order. The order turns on the Recovery Kit: a kit
+//! saved to Connect leads for an account that can have one, and the kit
+//! file leads everywhere else.
+
+use crate::app::settings::global::AccountTier;
+
+/// One row of the Overview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HubOption {
+    /// Restore from Connect: a Recovery Kit saved to the Connect account.
+    Connect,
+    /// Restore from a Recovery Kit file and its recovery password.
+    KitFile,
+    /// Import Bitcoin wallet: another wallet's keys, as a new Cube's Vault.
+    ImportBitcoin,
+    /// Recover a Vault the account is a keyholder for.
+    RecoverVault,
+}
+
+/// The Overview's rows: the main list, then the rows under Advanced
+/// restore. Advanced restore is not drawn when it has no row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HubLayout {
+    pub(crate) main: Vec<HubOption>,
+    pub(crate) advanced: Vec<HubOption>,
+}
+
+/// The rows for this sign-in state and plan.
+///
+/// - Pro or Estate, signed in: Connect first, then the kit file.
+/// - Free, signed in: the kit file. Free keeps no kit on Connect.
+/// - Signed out: the kit file first, then Connect, which asks to sign in.
+///   The plan is not known for sure until then, so it is not read.
+///
+/// Import Bitcoin wallet closes the main list. Recover a Vault sits under
+/// Advanced restore where this build and network offer it.
+pub(crate) fn layout(signed_in: bool, tier: AccountTier, recover_vault: bool) -> HubLayout {
+    use HubOption::{Connect, ImportBitcoin, KitFile, RecoverVault};
+    let main = match (signed_in, tier) {
+        (true, AccountTier::Pro | AccountTier::Estate) => vec![Connect, KitFile, ImportBitcoin],
+        (true, AccountTier::Free) => vec![KitFile, ImportBitcoin],
+        (false, _) => vec![KitFile, Connect, ImportBitcoin],
+    };
+    let advanced = if recover_vault {
+        vec![RecoverVault]
+    } else {
+        Vec::new()
+    };
+    HubLayout { main, advanced }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HubOption::{Connect, ImportBitcoin, KitFile, RecoverVault};
+    use super::*;
+
+    const TIERS: [AccountTier; 3] = [AccountTier::Free, AccountTier::Pro, AccountTier::Estate];
+
+    #[test]
+    fn signed_out_leads_with_the_kit_file_whatever_plan_was_last_seen() {
+        for tier in TIERS {
+            assert_eq!(
+                layout(false, tier, false).main,
+                [KitFile, Connect, ImportBitcoin],
+                "{:?}",
+                tier
+            );
+        }
+    }
+
+    #[test]
+    fn free_signed_in_offers_the_kit_file_and_no_connect_restore() {
+        assert_eq!(
+            layout(true, AccountTier::Free, false).main,
+            [KitFile, ImportBitcoin]
+        );
+    }
+
+    #[test]
+    fn pro_and_estate_signed_in_lead_with_connect_then_the_kit_file() {
+        for tier in [AccountTier::Pro, AccountTier::Estate] {
+            assert_eq!(
+                layout(true, tier, false).main,
+                [Connect, KitFile, ImportBitcoin],
+                "{:?}",
+                tier
+            );
+        }
+    }
+
+    #[test]
+    fn the_kit_file_is_always_offered_and_import_always_closes_the_list() {
+        for signed_in in [false, true] {
+            for tier in TIERS {
+                let main = layout(signed_in, tier, false).main;
+                assert!(main.contains(&KitFile), "{} {:?}", signed_in, tier);
+                assert_eq!(
+                    main.last(),
+                    Some(&ImportBitcoin),
+                    "{} {:?}",
+                    signed_in,
+                    tier
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recover_a_vault_sits_under_advanced_restore_and_nowhere_else() {
+        for signed_in in [false, true] {
+            for tier in TIERS {
+                let offered = layout(signed_in, tier, true);
+                assert_eq!(offered.advanced, [RecoverVault], "{} {:?}", signed_in, tier);
+                assert!(!offered.main.contains(&RecoverVault));
+                let closed = layout(signed_in, tier, false);
+                assert!(closed.advanced.is_empty(), "{} {:?}", signed_in, tier);
+                assert!(!closed.main.contains(&RecoverVault));
+            }
+        }
+    }
+}

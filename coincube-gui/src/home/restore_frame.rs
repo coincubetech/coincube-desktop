@@ -570,6 +570,25 @@ pub(crate) fn nav_style(
     }
 }
 
+/// An Overview row's style: no fill and no outline at rest, the hover fill
+/// under the pointer, on a 10px corner.
+pub(crate) fn hub_row_style(
+    theme: &theme::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    use iced::widget::button::Status;
+    iced::widget::button::Style {
+        background: matches!(status, Status::Hovered | Status::Pressed)
+            .then_some(iced::Background::Color(theme.colors.shell.hover)),
+        text_color: theme.colors.shell.ink,
+        border: iced::Border {
+            radius: 10.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// A full-width horizontal rule.
 pub(crate) fn full_rule<'a, M: 'a>() -> Element<'a, M> {
     Container::new(Space::new())

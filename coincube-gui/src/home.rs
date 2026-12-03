@@ -71,6 +71,7 @@ pub(crate) mod launcher_presenter;
 pub(crate) mod launcher_scene;
 mod remote_catalog;
 pub(crate) mod restore_frame;
+mod restore_hub;
 pub(crate) use launcher_catalog::LauncherSceneContext;
 #[cfg(feature = "integration-tests")]
 pub mod integration;
@@ -506,6 +507,8 @@ pub struct Home {
     restore_hub: bool,
     /// Import or restore shows its Recover with phone path.
     restore_phone: bool,
+    /// The Overview's Advanced restore section is open. Presentation only.
+    restore_advanced: bool,
     /// Recover with phone's Cube step lists every network's Cubes, not
     /// only the current network's.
     restore_all_networks: bool,
@@ -753,6 +756,7 @@ impl Home {
                 pending_bitcoin_import: None,
                 restore_hub: false,
                 restore_phone: false,
+                restore_advanced: false,
                 restore_all_networks: false,
                 pending_restore_destination: None,
                 open_created_cube: None,
@@ -1715,6 +1719,10 @@ impl Home {
                 self.set_create_network_menu(open)
             }
             Message::View(ViewMessage::ShowRestoreHub) => self.show_restore_hub(),
+            Message::View(ViewMessage::ToggleRestoreAdvanced) => {
+                self.restore_advanced = !self.restore_advanced;
+                Task::none()
+            }
             Message::View(ViewMessage::ShowRestorePhone) => self.show_restore_phone(),
             Message::View(ViewMessage::RestoreFromAnyRecoveryKit) => self.restore_from_any_kit(),
             Message::View(ViewMessage::ShowImportBitcoin) => self.show_import_bitcoin(),
@@ -2431,6 +2439,10 @@ impl Home {
         }
         self.catalog.dismiss_popovers();
         self.pending_bitcoin_import = None;
+        // Arriving from outside the Overview closes Advanced restore again.
+        if !self.restore_hub || self.restore_phone {
+            self.restore_advanced = false;
+        }
         self.restore_hub = true;
         self.restore_phone = false;
         self.restore_all_networks = false;
@@ -6549,123 +6561,76 @@ impl Home {
     }
 
     /// Import or restore's Overview (P-Restore's hub): every way to bring a
-    /// wallet or Cube in, on the network the header shows.
+    /// wallet or Cube in, on the network the header shows. Each row is one
+    /// press target. [`restore_hub::layout`] picks the rows and their order.
     fn restore_hub_view(&self) -> Element<ViewMessage> {
-        let rule = || -> Element<ViewMessage> { restore_frame::full_rule() };
-        let sign_in = || -> Element<ViewMessage> {
-            button::secondary_action(
-                RESTORE_SIGN_IN_ID,
-                Some(icon::person_icon()),
-                coincube_ui::locale::copy("Sign in to Connect"),
-                create_journey_focus,
-            )
-            .width(Length::Shrink)
-            .on_press_maybe((!self.connect_account.is_checking_session()).then_some(
-                ViewMessage::GoToSection(HomeSection::Connect(app::menu::ConnectSubMenu::Overview)),
-            ))
-            .into()
-        };
-        // Counts only Connect Cubes missing from this device, so say so:
-        // a bare "N Cubes" reads as the whole account.
-        let connected = |phone: bool| -> Element<'static, ViewMessage> {
-            let count = self.restorable_here(phone);
-            Self::restore_hub_pill(
-                format!(
-                    "Connected · {count} {} not on this device",
-                    if count == 1 { "Cube" } else { "Cubes" },
-                ),
-                true,
-            )
-        };
+        let layout = restore_hub::layout(
+            self.connect_account.is_authenticated(),
+            self.account_tier,
+            self.recover_vault_offered(),
+        );
         let projection = launcher_catalog::project(self);
-        let import_why: Option<Element<ViewMessage>> =
-            self.bitcoin_import_network_reason().map(|why| {
-                Row::new()
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .push(p2_regular(why).size(12).style(theme::text::warning))
-                    .push(
-                        FocusableAction::new(
-                            Id::new(RESTORE_SWITCH_TO_BITCOIN_ID),
-                            p2_regular(localized_copy("Switch to Bitcoin")).size(12),
-                            create_journey_focus,
-                        )
-                        .padding(0)
-                        .style(theme::button::link)
-                        .on_press(ViewMessage::SelectNetwork(ChainId::Bitcoin)),
-                    )
-                    .into()
-            });
-        let import_tag = if self.bitcoin_import_network_reason().is_some() {
-            Self::restore_hub_pill(format!("Not on {}", self.network.label()), false)
-        } else {
-            Self::restore_hub_pill("No sign-in".to_string(), false)
+        let rows = |options: &[restore_hub::HubOption]| {
+            options.iter().fold(Column::new(), |column, option| {
+                column.push(self.restore_hub_row(*option))
+            })
         };
-        let mut paths = Column::new().push(rule()).push(Self::restore_hub_path(
-            "Import Bitcoin wallet",
-            "A recovery phrase, descriptor or hardware wallet, as a new Cube's Vault.",
-            import_why,
-            import_tag,
-            self.can_start_bitcoin_import()
-                .then_some(ViewMessage::ShowImportBitcoin),
-            RESTORE_START_IMPORT_ID,
-        ));
-        let signed_in = self.connect_account.is_authenticated();
-        let connect_tag = |phone: bool| -> Element<'static, ViewMessage> {
-            if signed_in {
-                connected(phone)
-            } else {
-                sign_in()
-            }
+        // A row's text sits 12px inside its hover fill; the lines around
+        // the rows line up with that text.
+        let inset = |element: Element<'static, ViewMessage>| -> Element<'static, ViewMessage> {
+            Container::new(element).padding([0, 12]).into()
         };
-        let connect_open = self.connect_restore_reason().is_none();
-        paths = paths.push(rule()).push(Self::restore_hub_path(
-            "Restore from Recovery Kit",
-            "Your Recovery Kit from Connect and its recovery password.",
-            None,
-            connect_tag(false),
-            connect_open.then_some(ViewMessage::RestoreFromAnyRecoveryKit),
-            RESTORE_START_KIT_ID,
-        ));
-        if feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED {
-            paths = paths.push(rule()).push(Self::restore_hub_path(
-                "Recover with phone",
-                "Approve on the phone that holds the Cube's backup.",
-                None,
-                connect_tag(true),
-                connect_open.then_some(ViewMessage::ShowRestorePhone),
-                RESTORE_START_PHONE_ID,
-            ));
-        }
-        if self.recover_vault_offered() {
-            paths = paths.push(rule()).push(Self::restore_hub_path(
-                "Recover a Vault",
-                "Vaults you're a keyholder for.",
-                None,
-                Self::restore_hub_pill("Connect".to_string(), true),
-                Some(ViewMessage::GoToSection(HomeSection::RecoverVault)),
-                RESTORE_START_RECOVER_VAULT_ID,
-            ));
-        }
         let mut content = Column::new()
             .spacing(16)
             .max_width(760)
-            .push(
+            .push(inset(
                 Column::new()
                     .spacing(4)
                     .push(h4_bold(localized_copy("Choose what to bring in")))
                     .push(
                         p2_regular(localized_format!(
                             "Into a new Cube on {}.",
-                            "En un nuevo Cube en {}.",
+                            "A un nuevo Cube en {}.",
                             self.network.label()
                         ))
                         .style(theme::text::secondary),
-                    ),
-            )
-            .push(paths.push(rule()));
+                    )
+                    .into(),
+            ))
+            .push(rows(&layout.main));
+        if !layout.advanced.is_empty() {
+            let mut advanced = Column::new().push(
+                FocusableAction::new(
+                    Id::new(RESTORE_ADVANCED_ID),
+                    Row::new()
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .push(
+                            if self.restore_advanced {
+                                icon::down_icon()
+                            } else {
+                                icon::collapsed_icon()
+                            }
+                            .size(12)
+                            .style(theme::text::secondary),
+                        )
+                        .push(
+                            p2_medium(localized_copy("Advanced restore"))
+                                .style(theme::text::secondary),
+                        ),
+                    create_journey_focus,
+                )
+                .padding([8, 12])
+                .style(restore_frame::hub_row_style)
+                .on_press(ViewMessage::ToggleRestoreAdvanced),
+            );
+            if self.restore_advanced {
+                advanced = advanced.push(rows(&layout.advanced));
+            }
+            content = content.push(advanced);
+        }
         if projection.at_limit() {
-            content = content.push(
+            content = content.push(inset(
                 // Estate has no higher plan, at the limit or over it:
                 // deleting a Cube is the only remedy.
                 p2_regular(if launcher_chrome::is_top_tier(projection.tier) {
@@ -6697,103 +6662,155 @@ impl Home {
                         projection.tier
                     )
                 })
-                .style(theme::text::warning),
-            );
-        }
-        if !signed_in {
-            content = content.push(
-                Container::new(
-                    Row::new()
-                        .spacing(10)
-                        .align_y(Alignment::Start)
-                        .push(icon::tooltip_icon().style(theme::text::secondary))
-                        .push(
-                            p2_regular(localized_copy(
-                                "Recovery Kit and phone recovery restore Cubes saved on your \
-                                 Connect account, so they open after you sign in. Use Sign in \
-                                 to Connect next to either one. Wallet import needs no account.",
-                            ))
-                            .style(theme::text::secondary),
-                        ),
-                )
-                .padding(12)
-                .width(Length::Fill)
-                // Inside the panel-filled journey sheet: background fill (R4).
-                .style(theme::card::inset),
-            );
+                .style(theme::text::warning)
+                .into(),
+            ));
         }
         content.into()
     }
 
-    // A closed path is greyed, with its reason (and remedy) under it.
+    /// One Overview row: what it brings in, where it leads, and for
+    /// Connect alone what it can restore or that it needs a sign-in.
+    fn restore_hub_row(&self, option: restore_hub::HubOption) -> Element<'static, ViewMessage> {
+        use restore_hub::HubOption;
+        match option {
+            HubOption::Connect => {
+                let (state, press) = if self.connect_account.is_authenticated() {
+                    // Counts the Connect Cubes missing from this device.
+                    let count = self.restorable_here(false);
+                    (
+                        if count == 1 {
+                            localized_format!(
+                                "{count} Cube to restore",
+                                "{count} Cube para restaurar"
+                            )
+                        } else {
+                            localized_format!(
+                                "{count} Cubes to restore",
+                                "{count} Cubes para restaurar"
+                            )
+                        },
+                        Some(ViewMessage::RestoreFromAnyRecoveryKit),
+                    )
+                } else {
+                    (
+                        localized_copy("Sign in").to_string(),
+                        (!self.connect_account.is_checking_session()).then_some(
+                            ViewMessage::GoToSection(HomeSection::Connect(
+                                app::menu::ConnectSubMenu::Overview,
+                            )),
+                        ),
+                    )
+                };
+                Self::restore_hub_path(
+                    RESTORE_START_KIT_ID,
+                    localized_copy("Restore from Connect"),
+                    localized_copy("A Recovery Kit saved to Connect."),
+                    Some(state),
+                    None,
+                    press,
+                )
+            }
+            // Opens with the kit file restore.
+            HubOption::KitFile => Self::restore_hub_path(
+                RESTORE_START_FILE_ID,
+                localized_copy("Restore from a Recovery Kit file"),
+                localized_copy("A .cubekit file and its recovery password."),
+                None,
+                None,
+                None,
+            ),
+            HubOption::ImportBitcoin => {
+                let why = self.bitcoin_import_network_reason().map(|why| {
+                    Row::new()
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .push(p2_regular(why).size(12).style(theme::text::warning))
+                        .push(
+                            FocusableAction::new(
+                                Id::new(RESTORE_SWITCH_TO_BITCOIN_ID),
+                                p2_regular(localized_copy("Switch to Bitcoin")).size(12),
+                                create_journey_focus,
+                            )
+                            .padding(0)
+                            .style(theme::button::link)
+                            .on_press(ViewMessage::SelectNetwork(ChainId::Bitcoin)),
+                        )
+                        .into()
+                });
+                Self::restore_hub_path(
+                    RESTORE_START_IMPORT_ID,
+                    localized_copy("Import Bitcoin wallet"),
+                    localized_copy(
+                        "Another wallet's recovery phrase, descriptor or hardware wallet, as a new Cube's Vault.",
+                    ),
+                    None,
+                    why,
+                    self.can_start_bitcoin_import()
+                        .then_some(ViewMessage::ShowImportBitcoin),
+                )
+            }
+            HubOption::RecoverVault => Self::restore_hub_path(
+                RESTORE_START_RECOVER_VAULT_ID,
+                localized_copy("Recover a Vault"),
+                localized_copy("Vaults you're a keyholder for."),
+                None,
+                None,
+                Some(ViewMessage::GoToSection(HomeSection::RecoverVault)),
+            ),
+        }
+    }
+
+    /// A row is one press target with a chevron: its title, one line, and
+    /// a state where it has one. A closed row is greyed, and the reason
+    /// (with its remedy) sits under it, outside the press target.
     fn restore_hub_path(
+        id: &'static str,
         title: &'static str,
         line: &'static str,
+        state: Option<String>,
         why: Option<Element<'static, ViewMessage>>,
-        tag: Element<'static, ViewMessage>,
-        start: Option<ViewMessage>,
-        start_id: &'static str,
+        press: Option<ViewMessage>,
     ) -> Element<'static, ViewMessage> {
-        let open = start.is_some();
-        let muted = move |theme: &theme::Theme| {
+        let open = press.is_some();
+        let ink = move |theme: &theme::Theme| {
             if open {
                 theme::text::primary(theme)
             } else {
                 theme::text::secondary(theme)
             }
         };
-        Row::new()
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .padding([14, 0])
-            .push(
-                Column::new()
-                    .spacing(3)
-                    .width(Length::Fill)
-                    .push(p1_regular(title).style(muted))
-                    .push(p2_regular(line).style(theme::text::secondary))
-                    .push_maybe(why),
-            )
-            .push(tag)
-            .push(
-                button::secondary_action(
-                    start_id,
-                    None,
-                    coincube_ui::locale::copy("Start"),
-                    create_journey_focus,
+        let row = FocusableAction::new(
+            Id::new(id),
+            Row::new()
+                .spacing(16)
+                .align_y(Alignment::Center)
+                .push(
+                    Column::new()
+                        .spacing(3)
+                        .width(Length::Fill)
+                        .push(p1_bold(title).style(ink))
+                        .push(p2_regular(line).style(theme::text::secondary)),
                 )
-                .width(Length::Shrink)
-                .on_press_maybe(start),
-            )
-            .into()
-    }
-
-    fn restore_hub_pill(label: String, ok: bool) -> Element<'static, ViewMessage> {
-        Container::new(
-            p2_regular(label)
-                .size(12)
-                .style(move |theme: &theme::Theme| iced::widget::text::Style {
-                    color: Some(if ok {
-                        theme.colors.shell.good
-                    } else {
-                        theme.colors.shell.muted
-                    }),
-                }),
+                .push(state.map(|state| p2_regular(state).style(theme::text::secondary)))
+                .push(icon::chevron_right().size(12).style(theme::text::secondary)),
+            create_journey_focus,
         )
-        .padding([2, 8])
-        .style(move |theme: &theme::Theme| iced::widget::container::Style {
-            border: iced::Border {
-                color: if ok {
-                    theme.colors.shell.good
-                } else {
-                    theme.colors.shell.line
-                },
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
+        .width(Length::Fill)
+        .padding([14, 12])
+        .style(restore_frame::hub_row_style)
+        .on_press_maybe(press);
+        Column::new()
+            .push(row)
+            .push_maybe(why.map(|why| {
+                Container::new(why).padding(iced::Padding {
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 10.0,
+                    left: 12.0,
+                })
+            }))
+            .into()
     }
 
     /// Recover with phone's Cube step: the Connect Cubes on this network
@@ -7306,7 +7323,8 @@ const RESTORE_SIGN_IN_ID: &str = "tenshu.restore:sign-in";
 const RESTORE_KIT_ID: &str = "tenshu.restore:nav:kit";
 const RESTORE_PHONE_ID: &str = "tenshu.restore:nav:phone";
 const RESTORE_START_KIT_ID: &str = "tenshu.restore:start:kit";
-const RESTORE_START_PHONE_ID: &str = "tenshu.restore:start:phone";
+const RESTORE_START_FILE_ID: &str = "tenshu.restore:start:kit-file";
+const RESTORE_ADVANCED_ID: &str = "tenshu.restore:advanced";
 const RESTORE_SWITCH_TO_BITCOIN_ID: &str = "tenshu.restore:switch-to-bitcoin";
 const RESTORE_ALL_NETWORKS_ID: &str = "tenshu.restore:all-networks";
 
@@ -8776,6 +8794,8 @@ pub enum ViewMessage {
     ShowImportBitcoin,
     /// Import or restore's Overview: every way to bring a wallet or Cube in.
     ShowRestoreHub,
+    /// Opens or closes the Overview's Advanced restore section.
+    ToggleRestoreAdvanced,
     /// Import or restore's Recover with phone path: the Connect Cubes a
     /// paired phone can recover.
     ShowRestorePhone,
@@ -11157,12 +11177,13 @@ mod tests {
         let shown = labels(&home);
         for label in [
             "Choose what to bring in",
-            "Restore from Recovery Kit",
-            "Sign in to Connect",
-            "No sign-in",
-            "Recovery Kit and phone recovery restore Cubes saved on your Connect account, so \
-             they open after you sign in. Use Sign in to Connect next to either one. Wallet \
-             import needs no account.",
+            "Restore from a Recovery Kit file",
+            "A .cubekit file and its recovery password.",
+            "Restore from Connect",
+            "A Recovery Kit saved to Connect.",
+            "Sign in",
+            "Another wallet's recovery phrase, descriptor or hardware wallet, as a new Cube's \
+             Vault.",
         ] {
             assert!(
                 shown.iter().any(|l| l == label),
@@ -11171,7 +11192,24 @@ mod tests {
                 shown
             );
         }
-        assert!(!shown.iter().any(|l| l == "Create Cube"));
+        // Each row is its own press target: no Start buttons, no pills,
+        // and no wallet backup file to restore from.
+        for label in ["Create Cube", "Start", "No sign-in"] {
+            assert!(
+                !shown.iter().any(|l| l == label),
+                "{:?} shown: {:?}",
+                label,
+                shown
+            );
+        }
+        assert!(
+            !shown.iter().any(|l| {
+                let l = l.to_lowercase();
+                l.contains("backup file") || l.contains("json")
+            }),
+            "{:?}",
+            shown
+        );
 
         // Back to the import path, then Close leaves both.
         let _ = home.update(Message::View(ViewMessage::ShowImportBitcoin));
@@ -11211,8 +11249,7 @@ mod tests {
             "Into a new Cube on Testnet4.",
             "Bitcoin and Bitcoin Blake2b only.",
             "Switch to Bitcoin",
-            "Not on Testnet4",
-            "Sign in to Connect",
+            "Sign in",
         ] {
             assert!(
                 shown.iter().any(|l| l == label),
@@ -11226,6 +11263,7 @@ mod tests {
         // Signed in, Kit and phone open on every non-Blake2b network and
         // say how many Cubes they can restore here.
         let mut home = signed_in_home();
+        home.account_tier = AccountTier::Pro;
         home.developer_mode = true;
         home.refresh_displayed_networks();
         home.state = State::NoCube { create_cube: false };
@@ -11234,9 +11272,160 @@ mod tests {
         assert_eq!(home.connect_restore_reason(), None);
         let shown = restore_frame::rendered_labels(home.create_journey_frame()).await;
         assert!(
+            shown.iter().any(|l| l == "0 Cubes to restore"),
+            "{:?}",
+            shown
+        );
+    }
+
+    /// The Overview's rows follow the plan and the sign-in state, in the
+    /// design's order and words, in both languages.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_overview_orders_its_rows_by_plan_and_sign_in() {
+        use coincube_ui::locale::{english_leaks, render_in, Language};
+        const FILE: (&str, &str) = (
+            "Restore from a Recovery Kit file",
+            "Restaurar desde un archivo del Kit de recuperación",
+        );
+        const CONNECT: (&str, &str) = ("Restore from Connect", "Restaurar desde Connect");
+        const IMPORT: (&str, &str) = ("Import Bitcoin wallet", "Importar cartera de Bitcoin");
+        const ROWS: [(&str, &str); 3] = [FILE, CONNECT, IMPORT];
+        let titled = |shown: &[String], spanish: bool| -> Vec<String> {
             shown
                 .iter()
-                .any(|l| l == "Connected · 0 Cubes not on this device"),
+                .filter(|label| {
+                    ROWS.iter()
+                        .any(|row| *label == if spanish { row.1 } else { row.0 })
+                })
+                .cloned()
+                .collect()
+        };
+        let signed_in = |tier: AccountTier| {
+            let mut home = signed_in_home();
+            home.account_tier = tier;
+            home
+        };
+        let mut signed_out_pro = home();
+        signed_out_pro.account_tier = AccountTier::Pro;
+        type Pair = (&'static str, &'static str);
+        let cases: [(&str, Home, Vec<Pair>, Option<Pair>); 5] = [
+            (
+                "signed out",
+                home(),
+                vec![FILE, CONNECT, IMPORT],
+                Some(("Sign in", "Iniciar sesión")),
+            ),
+            (
+                "signed out, Pro last seen",
+                signed_out_pro,
+                vec![FILE, CONNECT, IMPORT],
+                Some(("Sign in", "Iniciar sesión")),
+            ),
+            (
+                "Free",
+                signed_in(AccountTier::Free),
+                vec![FILE, IMPORT],
+                None,
+            ),
+            (
+                "Pro",
+                signed_in(AccountTier::Pro),
+                vec![CONNECT, FILE, IMPORT],
+                Some(("0 Cubes to restore", "0 Cubes para restaurar")),
+            ),
+            (
+                "Estate",
+                signed_in(AccountTier::Estate),
+                vec![CONNECT, FILE, IMPORT],
+                Some(("0 Cubes to restore", "0 Cubes para restaurar")),
+            ),
+        ];
+        for (name, mut home, rows, state) in cases {
+            home.network = ChainId::Bitcoin;
+            home.state = State::NoCube { create_cube: false };
+            let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+            assert!(home.restore_hub, "{}", name);
+
+            let shown = restore_frame::rendered_labels(home.restore_hub_view()).await;
+            let english: Vec<&str> = rows.iter().map(|row| row.0).collect();
+            assert_eq!(titled(&shown, false), english, "{}: {:?}", name, shown);
+            for gone in ["Start", "Recover with phone", "No sign-in"] {
+                assert!(!shown.iter().any(|l| l == gone), "{}: {} shown", name, gone);
+            }
+            match state {
+                Some((state, _)) => {
+                    assert!(shown.iter().any(|l| l == state), "{}: {:?}", name, shown)
+                }
+                None => assert!(
+                    !shown
+                        .iter()
+                        .any(|l| l == "Sign in" || l.ends_with("to restore")),
+                    "{}: {:?}",
+                    name,
+                    shown
+                ),
+            }
+            // Advanced restore holds Recover a Vault where this build
+            // offers it, closed until opened. It is not drawn empty.
+            let advanced = home.recover_vault_offered();
+            assert_eq!(
+                shown.iter().any(|l| l == "Advanced restore"),
+                advanced,
+                "{}: {:?}",
+                name,
+                shown
+            );
+            assert!(!shown.iter().any(|l| l == "Recover a Vault"), "{}", name);
+            if advanced {
+                let _ = home.update(Message::View(ViewMessage::ToggleRestoreAdvanced));
+                let open = restore_frame::rendered_labels(home.restore_hub_view()).await;
+                assert!(open.iter().any(|l| l == "Recover a Vault"), "{}", name);
+                let _ = home.update(Message::View(ViewMessage::ToggleRestoreAdvanced));
+            }
+
+            let view = render_in(Language::Spanish, || home.restore_hub_view());
+            let shown = restore_frame::rendered_labels(view).await;
+            let spanish: Vec<&str> = rows.iter().map(|row| row.1).collect();
+            assert_eq!(titled(&shown, true), spanish, "{}: {:?}", name, shown);
+            for label in ["Elige qué quieres traer", "A un nuevo Cube en Bitcoin."] {
+                assert!(shown.iter().any(|l| l == label), "{}: {:?}", name, shown);
+            }
+            if let Some((_, state)) = state {
+                assert!(shown.iter().any(|l| l == state), "{}: {:?}", name, shown);
+            }
+            let leaks = english_leaks(shown.iter().map(String::as_str));
+            assert!(leaks.is_empty(), "{}: {:?}", name, leaks);
+        }
+
+        // One Cube to restore is not "1 Cubes".
+        let mut home = signed_in(AccountTier::Pro);
+        home.network = ChainId::Bitcoin;
+        home.state = State::NoCube { create_cube: false };
+        home.remote_cubes = vec![RemoteCube {
+            mark_variation: 0,
+            mark_style: 0,
+            id: 9,
+            uuid: "uuid-9".to_string(),
+            name: "Family Cube".to_string(),
+            network: settings::network_to_api_string(ChainId::Bitcoin),
+            has_recovery_kit: true,
+            has_encrypted_seed: true,
+            phone_recoverable: false,
+            phone_full_cube: false,
+            encryption_pubkey: None,
+            has_vault: None,
+        }];
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        let shown = restore_frame::rendered_labels(home.restore_hub_view()).await;
+        assert!(
+            shown.iter().any(|l| l == "1 Cube to restore"),
+            "{:?}",
+            shown
+        );
+        let view = render_in(Language::Spanish, || home.restore_hub_view());
+        let shown = restore_frame::rendered_labels(view).await;
+        assert!(
+            shown.iter().any(|l| l == "1 Cube para restaurar"),
             "{:?}",
             shown
         );

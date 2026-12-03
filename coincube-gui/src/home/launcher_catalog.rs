@@ -7578,6 +7578,8 @@ mod tests {
     fn import_or_restore_offers_the_kit_and_phone_paths() {
         let mut home = home_with(&[("a", "Alpha")]);
         crate::home::tests::enable_btcb2(&mut home);
+        // The Overview lists Restore from Connect on Pro and Estate.
+        home.account_tier = crate::app::settings::global::AccountTier::Pro;
         home.remote_cubes = vec![
             remote("kit", "Kit only", true, true, false, false),
             remote("phone", "Phone only", false, false, true, true),
@@ -7599,18 +7601,13 @@ mod tests {
         if !feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED {
             return;
         }
-        for target in [
-            super::super::RESTORE_START_PHONE_ID,
-            super::super::RESTORE_PHONE_ID,
-        ] {
-            let pressed = press_in_journey(&home, target);
-            assert!(
-                matches!(pressed.as_slice(), [ViewMessage::ShowRestorePhone]),
-                "{} {:?}",
-                target,
-                pressed
-            );
-        }
+        // The Overview has no phone row; the path list opens the path.
+        let pressed = press_in_journey(&home, super::super::RESTORE_PHONE_ID);
+        assert!(
+            matches!(pressed.as_slice(), [ViewMessage::ShowRestorePhone]),
+            "{:?}",
+            pressed
+        );
         let _ = home.update(Message::View(ViewMessage::ShowRestorePhone));
         assert!(home.restore_hub && home.restore_phone);
         let pressed = press_in_journey(&home, "tenshu.restore:phone:phone");
