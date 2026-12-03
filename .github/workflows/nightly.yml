@@ -460,7 +460,7 @@ jobs:
           #     tokio runtime and the JSON-RPC loop, and needs no API key, no
           #     mnemonic and no network — unlike --smoke-test, which requires
           #     COINCUBE_SPARK_MNEMONIC and transacts against Spark mainnet.
-          #     Native arch only: the x64 leg cross-compiles on an arm64 runner.
+          #     Both macOS legs run natively; keep the guard for cross-builds.
           if [ "$want" = "$(uname -m)" ]; then
             out=$(echo '{"type":"request","id":1,"method":"shutdown"}' \
               | "$bridge" 2> bridge-stderr.txt) \
