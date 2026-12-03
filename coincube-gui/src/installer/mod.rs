@@ -766,6 +766,13 @@ impl Installer {
         Task::none()
     }
 
+    /// Whether this installer creates a Vault inside an open Cube: Create
+    /// Vault, not a restore, claim or proposal. Its first open offers
+    /// "Update your Recovery Kit" (CDSK-34).
+    pub(crate) fn creates_vault(&self) -> bool {
+        self.create_vault
+    }
+
     /// The path list row that left a restore, taken once by the Launcher.
     pub fn take_restore_exit(&mut self) -> Option<RestoreDestination> {
         self.restore_exit.take()

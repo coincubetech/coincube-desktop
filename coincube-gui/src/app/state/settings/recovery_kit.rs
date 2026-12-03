@@ -1378,17 +1378,54 @@ fn verify_pin(rk: &mut RecoveryKit, cache: &Cache, local_cube_id: &str) -> Task<
         };
         return Task::none();
     }
-    let pin = rk.pin.value();
+    let unlock = match seed_unlock(cache, local_cube_id, rk.pin.value()) {
+        Ok(unlock) => unlock,
+        Err(error) => {
+            rk.flow = RecoveryKitState::PinEntry {
+                mode,
+                error: Some(error),
+            };
+            return Task::none();
+        }
+    };
+    let attempt = crate::app::cache::AppGeneration::next();
+    rk.pin_attempt = Some(attempt);
+    Task::perform(unlock, move |outcome| {
+        seed_unlock_message(outcome, |result| {
+            Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                RecoveryKitMessage::PinVerifiedAttempt(attempt, result),
+            )))
+        })
+    })
+}
 
+/// What a PIN seed unlock ([`seed_unlock`]) answered.
+pub(crate) enum SeedUnlock {
+    /// The PIN opened the seed file.
+    Words(Zeroizing<Vec<String>>),
+    /// The duress PIN: handled by the App's local duress path.
+    Duress(crate::services::unlock::throttle::VerifiedSeedExportDuress),
+    /// A wrong PIN, a lockout, or a failure, as the line to show.
+    Failed(String),
+}
+
+/// Unlock this Cube's master seed with `pin`, for a Recovery Kit.
+///
+/// The one PIN unlock every Recovery Kit flow uses (Settings › Backup and the
+/// Vault creation's kit update): the seed file is opened under the shared
+/// per-Cube unlock throttle, so guesses accumulate against the same counter
+/// as every other route to the seed. `Err` is a line to show before any
+/// attempt is made (the Cube's settings could not be read).
+pub(crate) fn seed_unlock(
+    cache: &Cache,
+    local_cube_id: &str,
+    pin: Zeroizing<String>,
+) -> Result<impl std::future::Future<Output = SeedUnlock>, String> {
     // Reach into the on-disk settings for this cube to get the
     // fingerprint + PIN hash. Matches `handle_backup_message`.
     let network_dir = cache.datadir_path.network_directory(cache.chain());
     let Ok(s) = settings::Settings::from_file(&network_dir) else {
-        rk.flow = RecoveryKitState::PinEntry {
-            mode,
-            error: Some("Failed to read settings file".to_string()),
-        };
-        return Task::none();
+        return Err("Failed to read settings file".to_string());
     };
     let Some(cube) = s
         .cubes
@@ -1396,18 +1433,10 @@ fn verify_pin(rk: &mut RecoveryKit, cache: &Cache, local_cube_id: &str) -> Task<
         .find(|c| c.id == local_cube_id && c.network == cache.chain())
         .cloned()
     else {
-        rk.flow = RecoveryKitState::PinEntry {
-            mode,
-            error: Some("Cube not found in settings".to_string()),
-        };
-        return Task::none();
+        return Err("Cube not found in settings".to_string());
     };
     let Some(fingerprint) = cube.master_signer_fingerprint else {
-        rk.flow = RecoveryKitState::PinEntry {
-            mode,
-            error: Some("This Cube has no master signer.".to_string()),
-        };
-        return Task::none();
+        return Err("This Cube has no master signer.".to_string());
     };
     let datadir = cache.datadir_path.path().to_path_buf();
     let network = cache.chain();
@@ -1417,78 +1446,78 @@ fn verify_pin(rk: &mut RecoveryKit, cache: &Cache, local_cube_id: &str) -> Task<
     // second route to the same permanent secret, so guesses accumulate against
     // the shared per-Cube unlock counter rather than starting fresh here.
     let throttle_root = datadir.clone();
-    let attempt = crate::app::cache::AppGeneration::next();
-    rk.pin_attempt = Some(attempt);
     let app_generation = cache.app_generation;
-    Task::perform(
-        async move {
-            // Wrap the decrypted mnemonic in `Zeroizing` at the
-            // async boundary — before the value enters the message
-            // queue — so every in-flight copy of the subsequent
-            // `PinVerified` message gets wiped on drop, not just
-            // the final one stashed in state. `load_mnemonic_words`
-            // returns a plain `Vec<String>` because the local
-            // paper-backup flow doesn't need Zeroizing wrapping
-            // (its final consumer is a `Zeroizing<Vec<String>>`
-            // state field); here we promote at the earliest
-            // reachable point.
-            tokio::task::spawn_blocking(move || {
-                // `load_mnemonic_words` is the PIN check: the PIN the unlock
-                // authenticated when a session can answer, the seed file's GCM
-                // tag when it cannot. The cheap `verify_pin` hash that used to
-                // gate this is gone (I1).
-                crate::services::unlock::throttle::classify_seed_export_cube(
-                    &throttle_root,
-                    &cube,
-                    app_generation,
-                    &pin,
-                    || {
-                        super::general::load_mnemonic_words(
-                            &datadir,
-                            network,
-                            fingerprint,
-                            &pin,
-                            &cube_id,
-                        )
-                    },
-                )
-            })
-            .await
-            .map_err(|e| format!("PIN verification task failed: {}", e))?
-        },
-        move |res| {
-            let outcome = match res {
-                Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Words(words)) => {
-                    RecoveryKitMessage::PinVerifiedAttempt(attempt, Ok(words))
-                }
-                Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Duress(proof)) => {
-                    return Message::View(view::Message::DuressActivateLocal(proof));
-                }
-                Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Wrong(penalty)) => {
-                    RecoveryKitMessage::PinVerifiedAttempt(
-                        attempt,
-                        Err(if penalty.is_zero() {
-                            "Incorrect PIN. Please try again.".into()
-                        } else {
-                            crate::services::unlock::throttle::lockout_message(penalty)
-                        }),
+    Ok(async move {
+        // Wrap the decrypted mnemonic in `Zeroizing` at the
+        // async boundary — before the value enters the message
+        // queue — so every in-flight copy of the subsequent
+        // `PinVerified` message gets wiped on drop, not just
+        // the final one stashed in state. `load_mnemonic_words`
+        // returns a plain `Vec<String>` because the local
+        // paper-backup flow doesn't need Zeroizing wrapping
+        // (its final consumer is a `Zeroizing<Vec<String>>`
+        // state field); here we promote at the earliest
+        // reachable point.
+        let res = tokio::task::spawn_blocking(move || {
+            // `load_mnemonic_words` is the PIN check: the PIN the unlock
+            // authenticated when a session can answer, the seed file's GCM
+            // tag when it cannot. The cheap `verify_pin` hash that used to
+            // gate this is gone (I1).
+            crate::services::unlock::throttle::classify_seed_export_cube(
+                &throttle_root,
+                &cube,
+                app_generation,
+                &pin,
+                || {
+                    super::general::load_mnemonic_words(
+                        &datadir,
+                        network,
+                        fingerprint,
+                        &pin,
+                        &cube_id,
                     )
-                }
-                Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Locked(remaining)) => {
-                    RecoveryKitMessage::PinVerifiedAttempt(
-                        attempt,
-                        Err(crate::services::unlock::throttle::lockout_message(
-                            remaining,
-                        )),
-                    )
-                }
-                Err(error) => RecoveryKitMessage::PinVerifiedAttempt(attempt, Err(error)),
-            };
-            Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
-                outcome,
-            )))
-        },
-    )
+                },
+            )
+        })
+        .await
+        .map_err(|e| format!("PIN verification task failed: {}", e))
+        .and_then(|res| res);
+        match res {
+            Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Words(words)) => {
+                SeedUnlock::Words(words)
+            }
+            Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Duress(proof)) => {
+                SeedUnlock::Duress(proof)
+            }
+            Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Wrong(penalty)) => {
+                SeedUnlock::Failed(if penalty.is_zero() {
+                    "Incorrect PIN. Please try again.".into()
+                } else {
+                    crate::services::unlock::throttle::lockout_message(penalty)
+                })
+            }
+            Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Locked(remaining)) => {
+                SeedUnlock::Failed(crate::services::unlock::throttle::lockout_message(
+                    remaining,
+                ))
+            }
+            Err(error) => SeedUnlock::Failed(error),
+        }
+    })
+}
+
+/// The message a [`SeedUnlock`] becomes: the words or the line go to the
+/// flow that asked through `to_flow`, and the duress PIN always goes to the
+/// App's local duress path.
+pub(crate) fn seed_unlock_message(
+    outcome: SeedUnlock,
+    to_flow: impl FnOnce(Result<Zeroizing<Vec<String>>, String>) -> Message,
+) -> Message {
+    match outcome {
+        SeedUnlock::Words(words) => to_flow(Ok(words)),
+        SeedUnlock::Duress(proof) => Message::View(view::Message::DuressActivateLocal(proof)),
+        SeedUnlock::Failed(error) => to_flow(Err(error)),
+    }
 }
 
 fn submit_password(
@@ -1999,7 +2028,7 @@ async fn resolve_wallet_blob(
     }
 }
 
-fn wallet_blob_fingerprint(blob: &RecoveredWalletBlob) -> Option<String> {
+pub(crate) fn wallet_blob_fingerprint(blob: &RecoveredWalletBlob) -> Option<String> {
     match blob {
         RecoveredWalletBlob::Vault(blob) => descriptor_blob_fingerprint(blob),
         RecoveredWalletBlob::Imported(blob) => recovery::imported_descriptor_blob_fingerprint(blob),
@@ -2650,7 +2679,7 @@ fn apply_descriptor_fingerprint(
 /// Recovery-Kit bookkeeping write goes through here so a single write carries
 /// all the fields one outcome touches (presence flag *and* drift slot), rather
 /// than racing two settings updates against each other.
-fn update_cube_settings(
+pub(crate) fn update_cube_settings(
     cache: &Cache,
     local_cube_id: &str,
     mutate: impl FnOnce(&mut settings::CubeSettings) + Send + 'static,
@@ -2705,7 +2734,7 @@ fn persist_password_kit_uploaded(
 /// Pure half of [`persist_password_kit_uploaded`]. `now_holds` is whether the
 /// password kit holds the seed and a wallet descriptor after this upload, as
 /// Connect answered it.
-fn apply_password_kit_uploaded(
+pub(crate) fn apply_password_kit_uploaded(
     cube: &mut settings::CubeSettings,
     fingerprint: Option<String>,
     (seed, descriptor): (bool, bool),

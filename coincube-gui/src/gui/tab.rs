@@ -3824,6 +3824,7 @@ impl Tab {
         // is registered for the account; the Connect-tab sign-in
         // flow handles that registration.)
         let connect_auth = saved_connect_session(&datadir, cache.chain());
+        let offer_vault_kit_update = loader.offer_vault_kit_update;
 
         let admitted_app = App::new(
             cache,
@@ -3839,7 +3840,7 @@ impl Tab {
         );
         // App::new consumes only its exact target. Never leave a
         // staged operation globally armed after an error.
-        let (app, command) = match admitted_app {
+        let (mut app, command) = match admitted_app {
             Ok(app) => app,
             Err(error) => {
                 let error = match error {
@@ -3849,6 +3850,9 @@ impl Tab {
                 return Break(Task::done(Message::Load(loader::Message::App(Err(error)))));
             }
         };
+        if offer_vault_kit_update {
+            app.open_vault_kit_update();
+        }
         self.state = State::App(app);
         Continue(command.map(Message::Run))
     }
@@ -4589,7 +4593,7 @@ impl Tab {
             .bitcoin_import
             .as_ref()
             .is_some_and(|i| i.active_attachment().is_some());
-        let (loader, command) = if imported {
+        let (mut loader, command) = if imported {
             Loader::new_imported(
                 i.datadir.clone(),
                 cfg,
@@ -4624,6 +4628,9 @@ impl Tab {
                 restored_spark_backend.or_else(|| i.spark_backend.clone()),
             )
         };
+        // A Vault Create Vault has just made opens with "Update your
+        // Recovery Kit" over it. Restores, claims and imports don't.
+        loader.offer_vault_kit_update = !imported && i.creates_vault();
         self.state = State::Loader(loader);
         command.map(Message::Load)
     }

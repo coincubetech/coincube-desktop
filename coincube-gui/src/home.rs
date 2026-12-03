@@ -59,6 +59,7 @@ use crate::{
 use coincube_core::signer::{MasterSigner, MASTER_SEED_LABEL};
 
 mod creation_kit;
+pub(crate) mod kit_step;
 mod launcher_activity;
 #[cfg(test)]
 pub(crate) mod launcher_capture;
