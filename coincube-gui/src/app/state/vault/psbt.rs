@@ -3042,17 +3042,10 @@ impl SignModal {
         // phone for the same thing again cannot help: say why, with the copy
         // a local signer's refusal shows.
         for row in k.pending() {
-            if !matches!(
-                row.status,
-                super::keychain_sign::PendingSessionStatus::Failed
-            ) {
+            if !row.signature_refused() {
                 continue;
             }
-            let Some(reason) = row
-                .error
-                .as_deref()
-                .filter(|error| replay::is_signer_merge_refusal_copy(error))
-            else {
+            let Some(reason) = row.error.as_deref() else {
                 continue;
             };
             let notice = coincube_ui::locale::notice(reason.to_string());
