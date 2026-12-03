@@ -2483,17 +2483,25 @@ impl Home {
             account_id,
             ..
         } = payload;
+        // The persist waits for the duress operation lock: it asks this
+        // again before it writes.
+        let session = self.connect_account.session_watch();
         Task::perform(
-            app::persist_duress_enrollment(
+            app::persist_duress_enrollment_in_session(
                 self.datadir_path.clone(),
                 duress_pin,
                 duress_code,
                 account_id,
+                Some(session),
             ),
             |res| res,
         )
         .then(|res| match res {
-            Ok(()) => Task::batch([
+            Ok(false) => {
+                log::warn!("duress: enrollment not persisted: its session ended first");
+                Task::none()
+            }
+            Ok(true) => Task::batch([
                 // Reflect the enabled state only now that the duress PIN
                 // is actually armed on every Cube.
                 Task::done(Message::View(ViewMessage::ConnectAccount(

@@ -1482,6 +1482,39 @@ impl PanelError {
     }
 }
 
+/// Whether the Connect session a task was started for is still the panel's.
+///
+/// A completion is checked against `session_generation` when its message
+/// arrives. A task that then waits before it acts (an enrollment waiting for
+/// the duress operation lock, say) can outlive the session after that check,
+/// and has no message through which to be told. It asks this instead.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionWatch {
+    changes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    started: u64,
+}
+
+impl SessionWatch {
+    /// False once the user has signed out, or another session replaced the
+    /// one this watch was taken for.
+    pub(crate) fn is_current(&self) -> bool {
+        self.changes.load(std::sync::atomic::Ordering::SeqCst) == self.started
+    }
+
+    /// A watch on no panel's session, and the counter that ends it.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (Self, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        let changes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        (
+            Self {
+                changes: changes.clone(),
+                started: 0,
+            },
+            changes,
+        )
+    }
+}
+
 pub struct ConnectAccountPanel {
     /// Saved installation preference, supplied by Home/App and refreshed across tabs.
     pub(crate) bitcoin_blake2b_opt_in: bool,
@@ -1534,6 +1567,9 @@ pub struct ConnectAccountPanel {
     pub signed_out_by: Option<crate::app::SignedOutBy>,
     /// Incremented on each login/logout so stale async completions can be discarded.
     session_generation: u64,
+    /// Counts the same changes for a task that is already running and so
+    /// cannot be handed the generation again: see [`SessionWatch`].
+    session_changes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Increments only after this panel accepts a login completion and
     /// installs its bearer. GUI uses it to broadcast after acceptance.
     accepted_auth_revision: u64,
@@ -1691,6 +1727,7 @@ impl ConnectAccountPanel {
             pending_restore_email: None,
             signed_out_by: None,
             session_generation: 0,
+            session_changes: Default::default(),
             accepted_auth_revision: 0,
             auth_epoch: 0,
             defer_auth_cache_commit: false,
@@ -1942,6 +1979,7 @@ impl ConnectAccountPanel {
 
     pub fn install_admitted_client(&mut self, client: CoincubeClient) {
         self.session_generation = self.session_generation.wrapping_add(1);
+        self.session_changed();
         // The prior session's async enrollment result is now stale. Scrub its
         // retained credentials and release the abandoned-wizard gate before
         // the replacement account can enter Duress.
@@ -2094,6 +2132,23 @@ impl ConnectAccountPanel {
 
     pub fn session_generation(&self) -> u64 {
         self.session_generation
+    }
+
+    /// Called wherever `session_generation` advances.
+    fn session_changed(&self) {
+        self.session_changes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A watch on the session as it is now, for a task that must not act for
+    /// it once it has ended.
+    pub(crate) fn session_watch(&self) -> SessionWatch {
+        SessionWatch {
+            started: self
+                .session_changes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            changes: self.session_changes.clone(),
+        }
     }
 
     /// Whether a `FeaturesLoaded` carrying `generation` belongs to the
@@ -3720,6 +3775,7 @@ impl ConnectAccountPanel {
             return iced::Task::none();
         }
         self.session_generation += 1;
+        self.session_changed();
         self.awaiting_session_load = false;
         // Another account's session: nothing about this account's
         // authenticator carries over.
@@ -6071,6 +6127,7 @@ impl ConnectAccountPanel {
         self.pending_restore_email = None;
         let owns_saved_session = !self.admitted_client;
         self.session_generation += 1;
+        self.session_changed();
         self.user = None;
         self.plan = None;
         self.verified_devices = None;
@@ -9414,6 +9471,33 @@ fn validate_enroll_step(e: &DuressEnrollState) -> Result<(), String> {
                 Err("Confirm you have memorized all credentials.".to_string())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_watch_tests {
+    use super::ConnectAccountPanel;
+    use crate::services::coincube::CoincubeClient;
+
+    /// A watch ends with the session it was taken for, whichever way that
+    /// session ends, and one taken afterwards is on the new session.
+    #[test]
+    fn a_watch_ends_when_its_session_does() {
+        let mut panel = ConnectAccountPanel::new();
+        let first = panel.session_watch();
+        assert!(first.is_current());
+
+        // Another session replaces it.
+        panel.install_admitted_client(CoincubeClient::new());
+        assert!(!first.is_current());
+        let second = panel.session_watch();
+        assert!(second.is_current());
+
+        // The user signs out of this tab.
+        panel.detach_local_session();
+        assert!(!second.is_current());
+        assert!(!first.is_current());
+        assert!(panel.session_watch().is_current());
     }
 }
 

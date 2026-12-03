@@ -1352,7 +1352,7 @@ pub(crate) const DURESS_DORMANT_CHAIN_MSG: &str =
 
 /// Enumerate and validate every Cube a duress operation would touch, **before
 /// anything is written** — the whole-operation preflight for
-/// [`persist_duress_enrollment`], [`clear_duress_enrollment`] and the wizard's
+/// [`persist_duress_enrollment_in_session`], [`clear_duress_enrollment`] and the wizard's
 /// [`duress_pin_collision_check_blocking`].
 ///
 /// Duress arms and disarms *every* Cube under the datadir, and each of those
@@ -1777,13 +1777,27 @@ fn persist_duress_local_state(
     st.save(root).map_err(|e| e.to_string())
 }
 
-pub(crate) async fn persist_duress_enrollment(
+/// Persists a duress enrollment on this device: arms the duress PIN on every
+/// Cube, then records the enrollment. `session` watches the Connect session
+/// it was completed under; `Ok(false)` when that session ended while this
+/// waited for the duress operation lock, in which case nothing was written.
+///
+/// The caller drops a completion that outlived its session before it starts
+/// this. The wait for the lock comes after that check and can last as long
+/// as another duress operation, so the session is asked about again once the
+/// lock is held, before the first write. A sign-out during the wait would
+/// otherwise still arm the duress PIN and record the account just left.
+pub(crate) async fn persist_duress_enrollment_in_session(
     datadir: CoincubeDirectory,
     duress_pin: zeroize::Zeroizing<String>,
     duress_code: zeroize::Zeroizing<String>,
     account_id: Option<String>,
-) -> Result<(), String> {
+    session: Option<crate::app::state::connect::account::SessionWatch>,
+) -> Result<bool, String> {
     let _operation = crate::services::duress::lock_operation().await;
+    if session.is_some_and(|session| !session.is_current()) {
+        return Ok(false);
+    }
     // A duress wipe takes every Cube on EVERY network under the datadir, so the
     // duress PIN must trip from any of them — set it (and verify against it) on
     // all per-network settings, not just the active one.
@@ -1918,7 +1932,7 @@ pub(crate) async fn persist_duress_enrollment(
     // this is older than it. A persist that failed above recorded none, so it
     // leaves the revision alone and a disable still due is not skipped.
     crate::services::duress::enrollment_changed(&root);
-    Ok(())
+    Ok(true)
 }
 
 /// User-facing message when the step-up PIN doesn't match any Cube's real unlock
@@ -2095,7 +2109,7 @@ pub(crate) fn verify_regular_cube_pin_blocking(
     Err(DURESS_STEP_UP_BAD_PIN_MSG.to_string())
 }
 
-/// Local disarm — the inverse of [`persist_duress_enrollment`]. Turns duress
+/// Local disarm — the inverse of [`persist_duress_enrollment_in_session`]. Turns duress
 /// off ON THIS DEVICE without wiping anything: clears the per-Cube duress PIN
 /// hash on every Cube across every network, resets `DuressLocalState` to the
 /// un-enrolled baseline (zeroizing the encrypted device code), and empties the
@@ -8442,12 +8456,25 @@ impl App {
             ..
         } = payload;
         let datadir = self.datadir.clone();
+        // The persist waits for the duress operation lock: it asks this
+        // again before it writes.
+        let session = self.panels.connect.account.session_watch();
         Task::perform(
-            persist_duress_enrollment(datadir, duress_pin, duress_code, account_id),
+            persist_duress_enrollment_in_session(
+                datadir,
+                duress_pin,
+                duress_code,
+                account_id,
+                Some(session),
+            ),
             |res| res,
         )
         .then(|res| match res {
-            Ok(()) => Task::batch([
+            Ok(false) => {
+                log::warn!("duress: enrollment not persisted: its session ended first");
+                Task::none()
+            }
+            Ok(true) => Task::batch([
                 // Reflect the enabled state only now that the duress PIN
                 // is actually armed on every Cube.
                 Task::done(Message::View(view::Message::ConnectAccount(
@@ -15863,6 +15890,21 @@ mod duress_chain_identity_tests {
             .block_on(f)
     }
 
+    /// [`persist_duress_enrollment_in_session`] with no session to watch, for
+    /// the tests of the persist itself. Here, and not beside it under its
+    /// own `cfg(test)`: `the_copy_messages_are_translated` reads this file's
+    /// production code as everything above its first `cfg(test)` item.
+    async fn persist_duress_enrollment(
+        datadir: CoincubeDirectory,
+        duress_pin: zeroize::Zeroizing<String>,
+        duress_code: zeroize::Zeroizing<String>,
+        account_id: Option<String>,
+    ) -> Result<(), String> {
+        persist_duress_enrollment_in_session(datadir, duress_pin, duress_code, account_id, None)
+            .await
+            .map(|_| ())
+    }
+
     /// The reviewer's case: a Bitcoin Cube armed in `bitcoin/`, and a Cube on a
     /// dormant chain in its own folder, also holding a marker (as a build that
     /// can run that chain would have left it). Disarm must refuse as a whole:
@@ -16309,6 +16351,66 @@ mod duress_chain_identity_tests {
             "8765",
             None,
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The user finishes the wizard, and the enrollment waits for another
+    /// duress operation to release the lock. They sign out during the wait.
+    /// The completion was checked against its session before the wait began,
+    /// so the enrollment asks again once it holds the lock, and writes
+    /// nothing: no breadcrumb, no marker, no account recorded. With the
+    /// session still there, the same call enrolls.
+    #[test]
+    fn an_enrollment_whose_session_ended_while_it_waited_writes_nothing() {
+        use crate::app::state::connect::account::SessionWatch;
+
+        let root = temp_root("enrol-after-sign-out");
+        let mut bitcoin =
+            CubeSettings::new_with_raw_id("btc".to_string(), "btc".to_string(), ChainId::Bitcoin);
+        bitcoin.created_at = 1_700_000_000;
+        write_settings(&root, "bitcoin", vec![bitcoin]);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let before = snapshot(&root);
+        let revision = crate::services::duress::enrollment_revision(&root);
+        let enroll = |session: SessionWatch| {
+            persist_duress_enrollment_in_session(
+                datadir.clone(),
+                zeroize::Zeroizing::new("4321".to_string()),
+                zeroize::Zeroizing::new("code".to_string()),
+                Some("acct-1".to_string()),
+                Some(session),
+            )
+        };
+
+        let (session, changes) = SessionWatch::detached();
+        let outcome = block_on(async {
+            let operation = crate::services::duress::lock_operation().await;
+            let persist = tokio::spawn(enroll(session));
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!persist.is_finished(), "the enrollment did not wait");
+            // The user signs out.
+            changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(operation);
+            persist.await.unwrap()
+        });
+        assert_eq!(outcome, Ok(false));
+        assert_eq!(snapshot(&root), before, "the enrollment wrote something");
+        assert_eq!(
+            DuressLocalState::load(&root).unwrap(),
+            DuressLocalState::default()
+        );
+        assert_eq!(
+            crate::services::duress::enrollment_revision(&root),
+            revision
+        );
+
+        let (session, _changes) = SessionWatch::detached();
+        assert_eq!(block_on(enroll(session)), Ok(true));
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.account_id.as_deref(), Some("acct-1"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
