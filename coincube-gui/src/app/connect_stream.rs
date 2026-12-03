@@ -498,6 +498,9 @@ impl App {
         let root = self.datadir.path().to_path_buf();
         let activating_account = self.duress_activating_account();
         let origin = self.duress_lock_origin();
+        // Taken as the event arrives, here on the thread the stream delivers
+        // to: the task below may run after one started for a later event.
+        let order = crate::services::duress::lock_event_arrived();
         Task::perform(
             async move {
                 // load() already maps a missing file to Ok(default); a
@@ -514,6 +517,9 @@ impl App {
                 // follows this write. Operations re-read the file at each
                 // step, so they keep `active`.
                 let _file = crate::services::duress::lock_state_file();
+                // Before the write, so that a clear which arrived before
+                // this lock and is written after it leaves the lock alone.
+                crate::services::duress::remote_lock_written(&root, order);
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
                     Err(e) => {
@@ -598,6 +604,9 @@ impl App {
     fn handle_connect_duress_cleared(&self) -> Task<Message> {
         log::info!("[CONNECT GRPC] Duress cleared remotely");
         let root = self.datadir.path().to_path_buf();
+        // As for the remote lock: this clear's place among the locks and
+        // clears the stream delivered.
+        let order = crate::services::duress::lock_event_arrived();
         Task::perform(
             async move {
                 // As above: skip on a real read error so a transient
@@ -606,8 +615,19 @@ impl App {
                 // state on the next check.
                 //
                 // Only the state-file lock, as for the remote lock, so a
-                // clear never lands after a newer lock.
+                // clear does not wait out a duress operation.
                 let _file = crate::services::duress::lock_state_file();
+                // The lock and clear tasks run in no fixed order. A lock
+                // that arrived after this clear and was written first is the
+                // newer: clearing now would leave the device unlocked, on
+                // disk, under a lock the server still holds.
+                if !crate::services::duress::remote_clear_is_current(&root, order) {
+                    log::info!(
+                        "[CONNECT GRPC] remote duress clear not written: a lock that \
+                         arrived after it already was"
+                    );
+                    return;
+                }
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
                     Err(e) => {
@@ -1722,6 +1742,43 @@ mod remote_duress_tests {
         persist_remote_lock(&app);
         drop(operation);
         clear.join().unwrap();
+        assert!(DuressLocalState::load(&root.0).unwrap().active);
+    }
+
+    /// A clear arrives and then a lock, and the lock's task writes first.
+    /// The clear is the older of the two, so its late write must not unlock
+    /// the device: the lock would be gone from the file, and a relaunch
+    /// would open the app under a lock the server still holds.
+    #[test]
+    fn a_remote_clear_written_after_a_newer_remote_lock_leaves_it_locked() {
+        let root = TempRoot::new("remote-clear-after-newer-lock");
+        enrolled_as_3(&root);
+        let app = signed_in_app(&root);
+        // Arrival order: the clear, then the lock.
+        let clear = app.handle_connect_duress_cleared();
+        let lock = app.handle_connect_duress_activated(None, "remote".into());
+        // Write order: the lock, then the clear.
+        run(lock);
+        assert!(DuressLocalState::load(&root.0).unwrap().active);
+        run(clear);
+        let state = DuressLocalState::load(&root.0).unwrap();
+        assert!(state.active, "the older clear undid the newer lock");
+        assert_eq!(state.locked_by_account_id.as_deref(), Some("7"));
+    }
+
+    /// Only a clear yields. A lock is written whenever its task runs, even
+    /// after a clear that arrived later: that errs toward locked, and the
+    /// lock screen's check of the server lifts it.
+    #[test]
+    fn a_remote_lock_is_written_even_after_a_clear_that_arrived_later() {
+        let root = TempRoot::new("remote-lock-after-newer-clear");
+        enrolled_as_3(&root);
+        let app = signed_in_app(&root);
+        let lock = app.handle_connect_duress_activated(None, "remote".into());
+        let clear = app.handle_connect_duress_cleared();
+        run(clear);
+        assert!(!DuressLocalState::load(&root.0).unwrap().active);
+        run(lock);
         assert!(DuressLocalState::load(&root.0).unwrap().active);
     }
 }

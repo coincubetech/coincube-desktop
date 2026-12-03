@@ -1422,6 +1422,12 @@ async fn migrate_seed_files_on_unlock_now(
     // Re-read under the lock: an enrollment that ran while this waited may
     // have armed and recorded this Cube's slot, which the caller's copy
     // predates. Backfilling from that copy would record a decoy over it.
+    //
+    // If the re-read fails, nothing is known about the slot recorded now, so
+    // nothing is migrated: the caller's copy may name no slot where an
+    // enrollment has since recorded one, and a decoy backfilled from it would
+    // take the enrolled slot's place in `settings.json`. The Cube still opens
+    // on its files as they are, and the next unlock tries again.
     let cube = match app::settings::Settings::from_file(&network_dir) {
         Ok(settings) => settings
             .cubes
@@ -1430,7 +1436,10 @@ async fn migrate_seed_files_on_unlock_now(
             .unwrap_or(cube),
         Err(e) => {
             log::warn!("migration: could not re-read cube {}: {e}", cube.id);
-            cube
+            return Ok(Err(crate::services::unlock::UnlockError::Io(format!(
+                "its settings couldn't be read ({e}), so its files were not upgraded. Your \
+                 Cube is unchanged and still opens."
+            ))));
         }
     };
     let cube_id = cube.id.clone();
@@ -1485,12 +1494,16 @@ async fn migrate_seed_files_on_unlock_now(
             // there was an enrolment to lose. This branch is where one
             // demonstrably was.
             if st.enrolled || st.arming {
-                let _change = crate::services::duress::changing_enrollment(&root);
                 st.disarm();
                 // Saved with the disarm, so the warning survives a Cancel
                 // that drops the unlock before it can show one.
                 st.migration_disarm_notice = true;
-                let _ = st.save(&root);
+                match st.save(&root) {
+                    Ok(()) => crate::services::duress::enrollment_changed(&root),
+                    Err(e) => error!(
+                        "migration: could not record that duress is off on cube {cube_id}: {e}"
+                    ),
+                }
             }
         }
     }
@@ -10601,6 +10614,46 @@ mod opening_tests {
             Ok(Ok(m)) if m.slot_file == recorded().duress_slot_file
         ));
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The unlock's copy of the Cube names no second slot, and `settings.json`
+    /// cannot be read again under the lock. An enrollment may have recorded
+    /// a slot since that copy was taken, so nothing is backfilled from it: a
+    /// decoy minted here would later be recorded in the enrolled slot's
+    /// place. The migration reports the failure and writes no file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_settings_re_read_migrates_nothing() {
+        use crate::app::settings::SETTINGS_FILE_NAME;
+        use coincube_core::signer::MasterSigner;
+
+        let root = datadir();
+        let (cube, network_dir) = cube_on_disk(&root, None).await;
+        let folder = MasterSigner::mnemonics_folder(&root, Network::Bitcoin);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        let settings_file = network_dir.path().join(SETTINGS_FILE_NAME);
+        std::fs::write(&settings_file, b"not json").unwrap();
+
+        let migrated = super::migrate_seed_files_on_unlock(
+            root.clone(),
+            network_dir.clone(),
+            cube,
+            zeroize::Zeroizing::new("1234".to_string()),
+        )
+        .await;
+        assert!(
+            matches!(
+                &migrated,
+                Ok(Err(crate::services::unlock::UnlockError::Io(_)))
+            ),
+            "the migration ran on the unlock's own copy of the Cube"
+        );
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            1,
+            "a second slot was minted from a copy that may be out of date"
+        );
+        assert_eq!(std::fs::read(&settings_file).unwrap(), b"not json");
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -2231,7 +2231,8 @@ impl Drop for BorderWalletReconstructionState {
 /// the transaction's inputs only.
 pub const SIGNED_ONLY_SOME_INPUTS: &str = "This signer signed only some of this transaction's \
      inputs, so it doesn't count yet. The inputs it skipped still need signatures from other \
-     signers.";
+     signers. If those inputs can't be completed without this signer, create a new transaction \
+     and have every signer sign every input.";
 
 pub struct SignModal {
     action_scope: u64,
@@ -3035,6 +3036,22 @@ impl SignModal {
         // signer has no registered device" for every reason).
         for u in k.unresolved() {
             notices.push(super::keychain_sign::friendly_unresolved_signer(u));
+        }
+        // A Mobile signer's result that the merge refused. This picker draws
+        // a failed row as Retry alone and never its error, and asking the
+        // phone for the same thing again cannot help: say why, with the copy
+        // a local signer's refusal shows.
+        for row in k.pending() {
+            if !row.signature_refused() {
+                continue;
+            }
+            let Some(reason) = row.error.as_deref() else {
+                continue;
+            };
+            let notice = coincube_ui::locale::notice(reason.to_string());
+            if !notices.contains(&notice) {
+                notices.push(notice);
+            }
         }
         notices
     }
