@@ -540,7 +540,7 @@ pub struct Home {
     /// A ghost import's write in flight: the reclaimed ID and the account
     /// it was listed under.
     ghost_claim: Option<(String, Option<u32>)>,
-    recovery_words: [String; 12],
+    recovery_words: [zeroize::Zeroizing<String>; 12],
     recovery_active_index: Option<usize>,
     /// The recovery form was opened by Import or restore's "Restore from
     /// recovery phrase" path (CDSK-5): a new local seed Cube, with no ghost
@@ -549,6 +549,17 @@ pub struct Home {
     /// The local restore form's inline phrase error (checksum or unknown
     /// word), shown under the word grid, and the word it names, if any.
     restore_phrase_error: Option<(String, Option<usize>)>,
+    /// This device's Cubes on the local restore's network, as the launcher
+    /// counts them, for the plan's Cube limit. Taken from the checked list
+    /// when the form opens and from each datadir probe while it is open;
+    /// `None` until the network the header retargeted the form to has been
+    /// read. The form replaces the checked list, so without this the count
+    /// there would read as empty and a full plan could be exceeded.
+    local_restore_count: Option<(ChainId, usize)>,
+    /// The Cube on this device made from the phrase the local restore was
+    /// given, found on submit (its id, its name). Nothing is written while
+    /// it is set; the form offers to open that Cube instead.
+    restore_existing: Option<(String, String)>,
     /// The seed phrase of the Cube currently being created, held in memory
     /// only for the duration of [`State::CreationBackup`]. `Zeroizing` because
     /// this is the whole wallet; cleared on every exit from the step —
@@ -783,6 +794,8 @@ impl Home {
                 recovery_active_index: None,
                 local_restore: false,
                 restore_phrase_error: None,
+                local_restore_count: None,
+                restore_existing: None,
                 creation_backup_words: None,
                 creation_backup_cubes: Vec::new(),
                 developer_mode,
@@ -943,6 +956,12 @@ impl Home {
     /// that may hold Cubes on disk.
     pub(super) fn cube_usage(&self, chain: ChainId) -> (Option<usize>, usize) {
         let local = match &self.state {
+            // The local restore form stands in for the list: its own count,
+            // unknown until the network it restores onto has been read.
+            _ if chain == self.network && self.showing_local_restore() => self
+                .local_restore_count
+                .filter(|(counted, _)| *counted == chain)
+                .map(|(_, count)| count),
             State::Cubes { cubes, source, .. } if *source == chain => Some(cubes.len()),
             State::NoCube { .. } if chain == self.network => Some(0),
             _ if self.network_catalog_unread.contains(&chain) => None,
@@ -1452,13 +1471,13 @@ impl Home {
             self.abandon_creation_backup();
             self.create_cube_pin.clear();
             self.create_cube_pin_confirm.clear();
-            for word in &mut self.recovery_words {
-                word.clear();
-            }
+            self.clear_recovery_words();
             self.pending_cube_id = None;
             self.ghost_import = None;
             self.local_restore = false;
+            self.local_restore_count = None;
             self.restore_phrase_error = None;
+            self.restore_existing = None;
             self.network = ChainId::Bitcoin;
             self.error = None;
             self.server_cube_limit = None;
@@ -1832,10 +1851,25 @@ impl Home {
                 self.catalog.motion = None;
                 self.error = None;
                 self.local_restore = false;
+                self.local_restore_count = None;
                 self.restore_phrase_error = None;
+                self.restore_existing = None;
                 self.update(Message::StartRecovery)
             }
             Message::View(ViewMessage::RestoreFromPhrase) => self.start_local_restore(),
+            Message::View(ViewMessage::OpenCubeAlreadyHere(id)) => {
+                if self.creating_cube
+                    || !self.showing_local_restore()
+                    || self.restore_existing.as_ref().map(|(found, _)| found) != Some(&id)
+                {
+                    return Task::none();
+                }
+                // Cancel zeroes the form and reads the list again; the
+                // Cube opens once that list shows it.
+                let task = self.cancel_recovery();
+                self.open_cube_when_listed(id);
+                task
+            }
             Message::View(ViewMessage::CreationBackup(msg)) => self.update_creation_backup(msg),
             Message::View(ViewMessage::CreationBackupBypassRequested) => {
                 self.request_creation_backup_bypass()
@@ -3163,15 +3197,26 @@ impl Home {
         Task::none()
     }
 
-    fn edit_recovery_word(&mut self, index: usize, word: String) -> Task<Message> {
-        if index < 12 {
-            let normalized = word
-                .chars()
-                .filter(|c| c.is_ascii_alphabetic())
-                .collect::<String>()
-                .to_lowercase();
+    /// Zeroes the recovery form's words. Each word's buffer is scrubbed as
+    /// it is dropped, not merely emptied.
+    fn clear_recovery_words(&mut self) {
+        for word in &mut self.recovery_words {
+            *word = zeroize::Zeroizing::default();
+        }
+    }
 
-            let mut valid_prefix = String::new();
+    fn edit_recovery_word(&mut self, index: usize, word: String) -> Task<Message> {
+        // A word of the recovery phrase: every copy is scrubbed on drop.
+        let word = zeroize::Zeroizing::new(word);
+        if index < 12 {
+            let mut normalized = zeroize::Zeroizing::new(
+                word.chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .collect::<String>(),
+            );
+            normalized.make_ascii_lowercase();
+
+            let mut valid_prefix = zeroize::Zeroizing::new(String::new());
             for ch in normalized.chars() {
                 let mut next = valid_prefix.clone();
                 next.push(ch);
@@ -3181,24 +3226,24 @@ impl Home {
                 valid_prefix = next;
             }
 
-            self.recovery_words[index] = valid_prefix.clone();
-            self.recovery_active_index = if valid_prefix.is_empty() {
-                None
-            } else {
-                Some(index)
-            };
+            let empty = valid_prefix.is_empty();
+            self.recovery_words[index] = valid_prefix;
+            self.recovery_active_index = if empty { None } else { Some(index) };
             self.error = None;
             self.restore_phrase_error = None;
+            self.restore_existing = None;
         }
         Task::none()
     }
 
     fn select_recovery_suggestion(&mut self, index: usize, word: String) -> Task<Message> {
+        let word = zeroize::Zeroizing::new(word);
         if index < 12 {
             self.recovery_words[index] = word;
             self.recovery_active_index = None;
             self.error = None;
             self.restore_phrase_error = None;
+            self.restore_existing = None;
         }
         Task::none()
     }
@@ -3214,10 +3259,14 @@ impl Home {
             self.set_error(Self::LOCAL_RESTORE_NETWORKS);
             return Task::none();
         }
-        if self.total_cube_count() >= self.cube_limit() {
+        // Counted from the checked list before the form replaces it. An
+        // unknown count opens the form; its submit waits for a count.
+        let (local, remote) = self.cube_usage(self.network);
+        if local.is_some_and(|local| local + remote >= self.cube_limit()) {
             self.error = Some(self.cube_limit_error());
             return Task::none();
         }
+        self.local_restore_count = local.map(|local| (self.network, local));
         self.catalog.dismiss_popovers();
         self.catalog.selected = None;
         self.catalog.motion = None;
@@ -3227,12 +3276,9 @@ impl Home {
         self.restore_hub = false;
         self.restore_phone = false;
         self.passkey_mode = false;
-        for word in &mut self.recovery_words {
-            word.clear();
-            word.shrink_to_fit();
-        }
+        self.clear_recovery_words();
         self.create_cube_name = coincube_ui::component::form::Value {
-            value: "Restored Cube".to_string(),
+            value: localized_copy("Restored Cube").to_string(),
             warning: None,
             valid: true,
         };
@@ -3240,6 +3286,7 @@ impl Home {
         self.create_cube_pin_confirm = pin_input::PinInput::new();
         self.error = None;
         self.restore_phrase_error = None;
+        self.restore_existing = None;
         self.local_restore = true;
         self.update(Message::StartRecovery)
     }
@@ -3285,10 +3332,7 @@ impl Home {
         if self.creating_cube {
             return Task::none();
         }
-        for word in &mut self.recovery_words {
-            word.clear();
-            word.shrink_to_fit();
-        }
+        self.clear_recovery_words();
         self.recovery_active_index = None;
         self.create_cube_name = coincube_ui::component::form::Value::default();
         self.create_cube_pin = pin_input::PinInput::new();
@@ -3296,7 +3340,9 @@ impl Home {
         self.pending_bitcoin_import = None;
         self.ghost_import = None;
         self.local_restore = false;
+        self.local_restore_count = None;
         self.restore_phrase_error = None;
+        self.restore_existing = None;
         self.error = None;
         self.reload()
     }
@@ -3305,24 +3351,31 @@ impl Home {
     /// waiting for a datadir probe: the phrase, name and PIN are zeroed now.
     /// The next checked list replaces the interim empty state.
     fn close_local_restore_to_hub(&mut self) {
-        for word in &mut self.recovery_words {
-            word.clear();
-            word.shrink_to_fit();
-        }
+        self.clear_recovery_words();
         self.recovery_active_index = None;
         self.create_cube_name = coincube_ui::component::form::Value::default();
         self.create_cube_pin = pin_input::PinInput::new();
         self.create_cube_pin_confirm = pin_input::PinInput::new();
         self.local_restore = false;
+        self.local_restore_count = None;
         self.restore_phrase_error = None;
+        self.restore_existing = None;
         self.restore_hub = true;
         self.restore_phone = false;
         self.state = State::NoCube { create_cube: true };
     }
 
     fn submit_recovery(&mut self) -> Task<Message> {
-        let words = self.recovery_words.join(" ");
-        match bip39::Mnemonic::parse_in(bip39::Language::English, words) {
+        // The whole phrase in one buffer, scrubbed when it drops.
+        // Sized up front: growing it would leave an unscrubbed copy behind.
+        let mut words = zeroize::Zeroizing::new(String::with_capacity(128));
+        for (index, word) in self.recovery_words.iter().enumerate() {
+            if index > 0 {
+                words.push(' ');
+            }
+            words.push_str(word);
+        }
+        match bip39::Mnemonic::parse_in(bip39::Language::English, words.as_str()) {
             Ok(mnemonic) => self.recover_cube_from_mnemonic(mnemonic),
             // The local restore keeps the words so a typo can be fixed in
             // place; nothing is written. The PIN is cleared, so a second
@@ -3340,10 +3393,7 @@ impl Home {
             }
             Err(error) => {
                 // Clear recovery words on error
-                for word in &mut self.recovery_words {
-                    word.clear();
-                    word.shrink_to_fit();
-                }
+                self.clear_recovery_words();
                 self.recovery_active_index = None;
                 self.error = Some(error.to_string());
                 Task::none()
@@ -3376,9 +3426,43 @@ impl Home {
                 self.set_error(Self::LOCAL_RESTORE_NETWORKS);
                 return Task::none();
             }
-            if self.total_cube_count() >= self.cube_limit() {
-                self.error = Some(self.cube_limit_error());
-                return Task::none();
+            // Only a count known for this network decides: an unknown one
+            // is not read as zero. It asks for the count and refuses this
+            // press; the next one decides on it.
+            match self.cube_usage(self.network) {
+                (Some(local), remote) if local + remote >= self.cube_limit() => {
+                    self.error = Some(self.cube_limit_error());
+                    return Task::none();
+                }
+                (Some(_), _) => {}
+                (None, _) => {
+                    self.error = Some(localized_format!(
+                        "This device's Cubes on {} are still being counted. Try again in a moment.",
+                        "Aún se están contando los Cubes de este dispositivo en {}. Inténtalo de nuevo en un momento.",
+                        launcher_chrome::network_name(self.network)
+                    ));
+                    return self.reload();
+                }
+            }
+            // A seed already on this network is not restored twice: the
+            // kit file restore's rule, before anything is written.
+            let network_dir = self.datadir_path.network_directory(self.network);
+            match local_restore_existing_cube(&network_dir, self.network, &mnemonic) {
+                Ok(Some(existing)) => {
+                    self.error = None;
+                    self.restore_existing = Some(existing);
+                    return Task::none();
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    self.error = Some(
+                        localized_copy(
+                            "Couldn't read the Cubes on this device. Nothing was restored.",
+                        )
+                        .to_string(),
+                    );
+                    return Task::none();
+                }
             }
         }
 
@@ -3512,7 +3596,15 @@ impl Home {
                 })
                 .await
                 .map(|_| cube)
-                .map_err(|e| e.to_string())
+                .map_err(|e| {
+                    // The seed file and device secret are already stored, so
+                    // the local restore's banner must not say nothing was.
+                    if local {
+                        local_restore_settings_failure(&e.to_string())
+                    } else {
+                        e.to_string()
+                    }
+                })
             },
             Message::CubeCreated,
         )
@@ -3659,10 +3751,7 @@ impl Home {
             // state a first-time user sees.
             self.passkey_mode = self.default_passkey_mode();
             // Clear recovery words when exiting create cube flow
-            for word in &mut self.recovery_words {
-                word.clear();
-                word.shrink_to_fit();
-            }
+            self.clear_recovery_words();
             self.recovery_active_index = None;
             // Show every Cube when returning from an empty filter.
             if !self.has_cube_list() {
@@ -3841,7 +3930,9 @@ impl Home {
         self.pending_cube_id = None;
         self.ghost_import = None;
         self.local_restore = false;
+        self.local_restore_count = None;
         self.restore_phrase_error = None;
+        self.restore_existing = None;
         let ghost_claim = self.ghost_claim.take();
         // The operation identity is now durable on this exact
         // Cube. A fresh creation must not reuse it.
@@ -3876,10 +3967,7 @@ impl Home {
             };
         }
         // Explicitly clear recovery words to prevent mnemonic from lingering in memory
-        for word in &mut self.recovery_words {
-            word.clear();
-            word.shrink_to_fit();
-        }
+        self.clear_recovery_words();
         self.recovery_active_index = None;
         let reload_task = self.reload();
 
@@ -3978,10 +4066,7 @@ impl Home {
         // with its name and PIN, so the user can retry after fixing the
         // system problem; Cancel and success still zero them.
         if !self.showing_local_restore() {
-            for word in &mut self.recovery_words {
-                word.clear();
-                word.shrink_to_fit();
-            }
+            self.clear_recovery_words();
         }
         self.recovery_active_index = None;
         // A failed write means no Cube exists, so the seed the
@@ -3993,12 +4078,14 @@ impl Home {
         } else {
             self.scrub_creation_seed();
         }
-        // The local restore's banner says nothing was kept, so a retry is
-        // safe; the write is ordered so that holds. Other paths keep theirs.
+        // The local restore's banner claims nothing about what was stored:
+        // the Cube's device secret is minted first, and a failure after the
+        // seed file says so itself (`local_restore_settings_failure`). A
+        // retry reuses this Cube's id, so it finishes the same Cube.
         self.error = Some(if self.showing_local_restore() {
             coincube_ui::localized_format!(
-                "The Cube wasn't saved. {} Nothing was written. Try again.",
-                "El Cube no se guardó. {} No se escribió nada. Inténtalo de nuevo.",
+                "The Cube wasn't saved. {} Try again.",
+                "El Cube no se guardó. {} Inténtalo de nuevo.",
                 e
             )
         } else {
@@ -4052,9 +4139,16 @@ impl Home {
             // The local restore form stays open when its network changes
             // under it: the header's network picker re-targets the restore
             // rather than closing it. Cancel and success re-check the list.
-            Ok(_) if self.showing_local_restore() => {
+            // The probe's count is the form's count for the plan's limit.
+            Ok(mut state) if self.showing_local_restore() => {
                 self.catalog.pending_select = None;
                 self.create_network_selection_pending = false;
+                self.hide_foreign_cubes(&mut state);
+                self.local_restore_count = match &state {
+                    State::Cubes { cubes, .. } => Some((for_chain, cubes.len())),
+                    State::NoCube { .. } => Some((for_chain, 0)),
+                    _ => None,
+                };
                 Task::none()
             }
             Ok(mut state) => {
@@ -4947,6 +5041,10 @@ impl Home {
             && self.showing_create_form()
             && self.pending_bitcoin_import.is_none();
         self.network = network;
+        // Unknown until the probe below reads this network, and a Cube
+        // found on the old one is not on this one.
+        self.local_restore_count = None;
+        self.restore_existing = None;
         if network.is_blake2b() && self.showing_local_restore() {
             // Seed Cubes don't restore on Bitcoin Blake2b: close the form at
             // once, zeroing the phrase and PIN, and go back to the hub,
@@ -7448,6 +7546,7 @@ impl Home {
                     pin_confirm: &self.create_cube_pin_confirm,
                     network: launcher_chrome::network_name(self.network),
                     phrase_error: self.restore_phrase_error.as_ref(),
+                    existing: self.restore_existing.as_ref(),
                 }),
             ),
             State::CreationBackup(step) => {
@@ -8674,12 +8773,14 @@ struct LocalRestoreForm<'a> {
     pin_confirm: &'a pin_input::PinInput,
     network: &'static str,
     phrase_error: Option<&'a (String, Option<usize>)>,
+    /// The phrase's Cube, already on this device: (id, name).
+    existing: Option<&'a (String, String)>,
 }
 
 /// Why "Restore Cube" can't be pressed yet, one reason at a time in form
 /// order, or `None` once it can.
 fn local_restore_blocker(
-    recovery_words: &[String; 12],
+    recovery_words: &[zeroize::Zeroizing<String>; 12],
     cube_name: &coincube_ui::component::form::Value<String>,
     pin: &pin_input::PinInput,
     pin_confirm: &pin_input::PinInput,
@@ -8719,7 +8820,7 @@ fn local_restore_blocker(
 }
 
 fn recovery_input_view<'a>(
-    recovery_words: &'a [String; 12],
+    recovery_words: &'a [zeroize::Zeroizing<String>; 12],
     active_index: Option<usize>,
     creating: bool,
     local: Option<LocalRestoreForm<'a>>,
@@ -8780,7 +8881,7 @@ fn recovery_input_view<'a>(
 
         let suggestions: Vec<String> = bip39_suggestions(word_value, 12)
             .into_iter()
-            .filter(|s| s != word_value)
+            .filter(|s| s.as_str() != word_value.as_str())
             .take(6)
             .collect();
         if suggestions.is_empty() {
@@ -8932,6 +9033,54 @@ fn recovery_input_view<'a>(
         .into()
 }
 
+/// The Cube recorded on `network_dir` that was made from `mnemonic`'s seed,
+/// as (id, name): the rule a Recovery Kit file restore applies before it
+/// restores (`recovery_kit_file_restore::existing_cube`), on the master
+/// seed's fingerprint alone, since a phrase restore makes a new Cube id. A
+/// Cube with no fingerprint recorded cannot be matched.
+///
+/// No settings file is a network with no Cubes. A record that cannot be read
+/// is an error, not an empty list: restoring over a Cube this could not see
+/// is what the check exists to stop. Reads only; never logs the phrase.
+fn local_restore_existing_cube(
+    network_dir: &NetworkDirectory,
+    network: ChainId,
+    mnemonic: &bip39::Mnemonic,
+) -> Result<Option<(String, String)>, ()> {
+    if !network_dir
+        .path()
+        .join(settings::SETTINGS_FILE_NAME)
+        .exists()
+    {
+        return Ok(None);
+    }
+    let cubes = settings::Settings::from_file(network_dir)
+        .map_err(|_| ())?
+        .cubes;
+    // A signer whose seed is scrubbed when it drops; only the fingerprint
+    // leaves this function.
+    let signer =
+        MasterSigner::from_mnemonic(network.bitcoin_network(), mnemonic.clone()).map_err(|_| ())?;
+    let fingerprint =
+        signer.fingerprint(&coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new());
+    drop(signer);
+    Ok(cubes
+        .iter()
+        .find(|cube| cube.master_signer_fingerprint == Some(fingerprint))
+        .map(|cube| (cube.id.clone(), cube.name.clone())))
+}
+
+/// The local restore's error when its Cube's settings could not be saved:
+/// by then its encrypted seed file and device secret are on this device, so
+/// the copy says so rather than that nothing was written.
+fn local_restore_settings_failure(error: &str) -> String {
+    localized_format!(
+        "{} Its encrypted seed is already on this device, but the Cube isn't in this device's list.",
+        "{} Su semilla cifrada ya está en este dispositivo, pero el Cube no está en la lista de este dispositivo.",
+        error
+    )
+}
+
 /// The scope line of the local restore form: native seed Cubes only.
 const LOCAL_RESTORE_SCOPE: &str = "Restores a COINCUBE seed Cube from its 12-word recovery \
      phrase. Passkey Cubes and imported wallets can't be restored here.";
@@ -8942,7 +9091,7 @@ const LOCAL_RESTORE_SCOPE: &str = "Restores a COINCUBE seed Cube from its 12-wor
 /// pressed yet. It offers no passkey, Bitcoin Blake2b or imported-key
 /// option.
 fn local_restore_layout<'a>(
-    recovery_words: &'a [String; 12],
+    recovery_words: &'a [zeroize::Zeroizing<String>; 12],
     creating: bool,
     local: LocalRestoreForm<'a>,
     grid_row: Element<'a, ViewMessage>,
@@ -8973,14 +9122,32 @@ fn local_restore_layout<'a>(
         }
     };
 
-    let phrase_error: Element<'a, ViewMessage> = match local.phrase_error {
-        Some((message, _)) => Row::new()
+    let phrase_error: Element<'a, ViewMessage> = match (local.existing, local.phrase_error) {
+        // The phrase's Cube is already here: the kit file restore's words,
+        // and a way to open it. Nothing was written.
+        (Some((id, name)), _) => Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(p2_regular(localized_format!(
+                "\"{}\" is already on this device.",
+                "\"{}\" ya está en este dispositivo.",
+                name
+            )))
+            .push(
+                button::link(None, localized_copy("Open it"))
+                    .padding(0)
+                    .on_press_maybe(
+                        (!creating).then(|| ViewMessage::OpenCubeAlreadyHere(id.clone())),
+                    ),
+            )
+            .into(),
+        (None, Some((message, _))) => Row::new()
             .spacing(8)
             .align_y(Alignment::Center)
             .push(icon::cross_icon().style(theme::text::error))
             .push(p2_regular(message.clone()).style(theme::text::error))
             .into(),
-        None => Space::new().into(),
+        (None, None) => Space::new().into(),
     };
 
     let mut fields = Column::new()
@@ -9324,6 +9491,9 @@ pub enum ViewMessage {
     /// for a new local seed Cube on the launcher's network. No Connect
     /// session or ghost is involved (CDSK-5).
     RestoreFromPhrase,
+    /// The local restore found its phrase's Cube already on this device:
+    /// leave the form, writing nothing, and open the Cube with this id.
+    OpenCubeAlreadyHere(String),
     /// Launch the installer in passwordless owner-keychain ("phone")
     /// restore mode for a specific remote cube. `cube_id` is the numeric
     /// Connect id; `full_cube` picks Full-Cube vs Vault-only scope. Home
@@ -12850,7 +13020,7 @@ mod tests {
             uuid.into(),
         )));
         for (index, word) in phrase.words().enumerate() {
-            home.recovery_words[index] = word.to_string();
+            home.recovery_words[index] = zeroize::Zeroizing::new(word.to_string());
         }
         for (index, digit) in ["1", "2", "3", "4"].iter().enumerate() {
             let _ = home
@@ -12898,7 +13068,7 @@ mod tests {
             Some(ChainId::BitcoinBlake2b)
         );
         for (index, word) in phrase.words().enumerate() {
-            home.recovery_words[index] = word.to_string();
+            home.recovery_words[index] = zeroize::Zeroizing::new(word.to_string());
         }
         for (index, digit) in ["1", "2", "3", "4"].iter().enumerate() {
             let _ = home
@@ -12928,7 +13098,7 @@ mod tests {
             uuid.into(),
         )));
         for (index, word) in phrase.words().enumerate() {
-            home.recovery_words[index] = word.to_string();
+            home.recovery_words[index] = zeroize::Zeroizing::new(word.to_string());
         }
         for (index, digit) in ["1", "2", "3", "4"].iter().enumerate() {
             let _ = home
@@ -13084,7 +13254,7 @@ mod tests {
             "3".to_string(),
             "4".to_string(),
         ];
-        home.recovery_words[0] = "abandon".to_string();
+        home.recovery_words[0] = zeroize::Zeroizing::new("abandon".to_string());
         home.recovery_active_index = Some(0);
         home.passkey_mode = !home.default_passkey_mode();
 
@@ -13100,7 +13270,7 @@ mod tests {
         assert!(home.create_cube_name.value.is_empty());
         assert_eq!(home.create_cube_pin.value().as_str(), "");
         assert_eq!(home.create_cube_pin_confirm.value().as_str(), "");
-        assert!(home.recovery_words.iter().all(String::is_empty));
+        assert!(home.recovery_words.iter().all(|word| word.is_empty()));
         assert!(home.recovery_active_index.is_none());
         let expected_default = home.default_passkey_mode();
         assert_eq!(
@@ -13328,7 +13498,7 @@ mod tests {
             word: "ABANDON123!".to_string(),
         }));
 
-        assert_eq!(home.recovery_words[0], "abandon");
+        assert_eq!(home.recovery_words[0].as_str(), "abandon");
         assert_eq!(home.recovery_active_index, Some(0));
         assert!(home.error.is_none());
 
@@ -13336,25 +13506,25 @@ mod tests {
             index: 0,
             word: "ability".to_string(),
         }));
-        assert_eq!(home.recovery_words[0], "ability");
+        assert_eq!(home.recovery_words[0].as_str(), "ability");
         assert!(home.recovery_active_index.is_none());
 
         let _ = home.update(Message::View(ViewMessage::RecoveryWordInput {
             index: 20,
             word: "zoo".to_string(),
         }));
-        assert_eq!(home.recovery_words[0], "ability");
+        assert_eq!(home.recovery_words[0].as_str(), "ability");
     }
 
     #[test]
     fn invalid_recovery_submit_clears_words_and_sets_parse_error() {
         let mut home = home();
-        home.recovery_words[0] = "abandon".to_string();
+        home.recovery_words[0] = zeroize::Zeroizing::new("abandon".to_string());
         home.recovery_active_index = Some(0);
 
         let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
 
-        assert!(home.recovery_words.iter().all(String::is_empty));
+        assert!(home.recovery_words.iter().all(|word| word.is_empty()));
         assert!(home.recovery_active_index.is_none());
         assert!(home.error.is_some());
     }
@@ -14079,7 +14249,7 @@ mod tests {
         home.view();
 
         home.state = State::RecoveryInput;
-        home.recovery_words[0] = "ab".to_string();
+        home.recovery_words[0] = zeroize::Zeroizing::new("ab".to_string());
         home.recovery_active_index = Some(0);
         home.view();
 
@@ -14765,10 +14935,10 @@ mod tests {
             },
         );
 
-        let mut words: [String; 12] = Default::default();
-        words[0] = "ab".to_string();
+        let mut words: [zeroize::Zeroizing<String>; 12] = Default::default();
+        words[0] = zeroize::Zeroizing::new("ab".to_string());
         let _ = recovery_input_view(&words, Some(0), false, None);
-        words.fill("abandon".to_string());
+        words.fill(zeroize::Zeroizing::new("abandon".to_string()));
         let _ = recovery_input_view(&words, None, true, None);
     }
 
@@ -14816,7 +14986,7 @@ mod tests {
         assert!(cube.contains("A Cube is an account. On this network it holds a Vault."));
         assert!(!cube.contains("Spark wallet"));
 
-        let words: [String; 12] = Default::default();
+        let words: [zeroize::Zeroizing<String>; 12] = Default::default();
         let recovery = inspect(recovery_input_view(&words, None, false, None).map(Message::View));
         assert!(recovery.contains("Enter your 12-word recovery phrase to restore your Cube."));
         assert!(!recovery.contains("Liquid"));
@@ -16122,6 +16292,19 @@ mod tests {
     // CDSK-5: restore a native seed Cube from its recovery phrase, signed out
     // ---------------------------------------------------------------------
 
+    /// The recovery form's words, joined as typed.
+    fn recovery_phrase(home: &Home) -> String {
+        recovery_word_list(home).join(" ")
+    }
+
+    /// The recovery form's words, each as a plain `String`.
+    fn recovery_word_list(home: &Home) -> Vec<String> {
+        home.recovery_words
+            .iter()
+            .map(|word| word.as_str().to_string())
+            .collect()
+    }
+
     /// Every network the launcher lists: mainnet and the test networks.
     const LOCAL_RESTORE_CHAINS: [ChainId; 5] = [
         ChainId::Bitcoin,
@@ -16266,7 +16449,7 @@ mod tests {
         type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
         let _ = home.update(Message::View(ViewMessage::CancelRecovery));
         assert!(!home.local_restore);
-        assert!(home.recovery_words.iter().all(String::is_empty));
+        assert!(home.recovery_words.iter().all(|word| word.is_empty()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16327,7 +16510,7 @@ mod tests {
                 "{}: a signed-out restore must not register with Connect",
                 chain
             );
-            assert!(home.recovery_words.iter().all(String::is_empty));
+            assert!(home.recovery_words.iter().all(|word| word.is_empty()));
             assert!(!home.local_restore);
 
             let on_disk =
@@ -16421,7 +16604,7 @@ mod tests {
         assert!(!home.creating_cube);
         assert!(matches!(home.state, State::RecoveryInput));
         assert!(home.showing_local_restore());
-        assert_eq!(home.recovery_words.join(" "), LOCAL_RESTORE_PHRASE);
+        assert_eq!(recovery_phrase(&home), LOCAL_RESTORE_PHRASE);
         assert!(home.create_cube_pin.is_complete());
         assert!(home
             .error
@@ -16429,7 +16612,7 @@ mod tests {
             .unwrap_or_default()
             .contains("disk full"));
         let _ = home.update(Message::View(ViewMessage::CancelRecovery));
-        assert!(home.recovery_words.iter().all(String::is_empty));
+        assert!(home.recovery_words.iter().all(|word| word.is_empty()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16468,7 +16651,7 @@ mod tests {
             let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
             // Set directly: the input filter would stop an unknown word.
             for (index, word) in words.iter().enumerate() {
-                home.recovery_words[index] = word.clone();
+                home.recovery_words[index] = zeroize::Zeroizing::new(word.clone());
             }
             type_restore_pin(&mut home, "1234");
             let settings_file = home
@@ -16490,7 +16673,7 @@ mod tests {
             assert_eq!(word, bad_word, "{}", case);
             assert!(home.error.is_none(), "{}: inline, not a banner", case);
             // The words stay so the typo can be fixed; the PIN goes.
-            assert_eq!(home.recovery_words.to_vec(), words, "{}", case);
+            assert_eq!(recovery_word_list(&home), words, "{}", case);
             assert!(!home.create_cube_pin.is_complete(), "{}", case);
             assert!(!home.create_cube_pin_confirm.is_complete(), "{}", case);
             assert!(matches!(home.state, State::RecoveryInput));
@@ -16602,7 +16785,7 @@ mod tests {
         }
         assert_eq!(home.network, ChainId::Signet);
         assert!(home.showing_local_restore(), "{:?}", home.state);
-        assert_eq!(home.recovery_words.join(" "), LOCAL_RESTORE_PHRASE);
+        assert_eq!(recovery_phrase(&home), LOCAL_RESTORE_PHRASE);
         let _ = home.update(Message::View(ViewMessage::CancelRecovery));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16624,7 +16807,7 @@ mod tests {
         assert_eq!(home.network, ChainId::BitcoinBlake2b);
         assert!(!matches!(home.state, State::RecoveryInput));
         assert!(!home.local_restore);
-        assert!(home.recovery_words.iter().all(String::is_empty));
+        assert!(home.recovery_words.iter().all(|word| word.is_empty()));
         assert!(!home.create_cube_pin.is_complete());
         assert!(!home.create_cube_pin_confirm.is_complete());
         assert!(home.restore_hub);
@@ -16638,11 +16821,11 @@ mod tests {
         for (language, expected) in [
             (
                 Language::English,
-                "The Cube wasn't saved. disk full Nothing was written. Try again.",
+                "The Cube wasn't saved. disk full Try again.",
             ),
             (
                 Language::Spanish,
-                "El Cube no se guardó. disk full No se escribió nada. Inténtalo de nuevo.",
+                "El Cube no se guardó. disk full Inténtalo de nuevo.",
             ),
         ] {
             let mut home = home();
@@ -16660,6 +16843,227 @@ mod tests {
                 Some("Failed to create Cube: disk full")
             );
         }
+    }
+
+    /// A settings failure comes after the seed file and device secret are
+    /// stored: the banner says so instead of claiming nothing was written,
+    /// in both languages (Bugbot, medium).
+    #[test]
+    fn a_local_restore_settings_failure_says_the_seed_is_already_stored() {
+        use coincube_ui::locale::{render_in, Language};
+        for (language, expected) in [
+            (
+                Language::English,
+                "The Cube wasn't saved. Permission denied Its encrypted seed is already on \
+                 this device, but the Cube isn't in this device's list. Try again.",
+            ),
+            (
+                Language::Spanish,
+                "El Cube no se guardó. Permission denied Su semilla cifrada ya está en este \
+                 dispositivo, pero el Cube no está en la lista de este dispositivo. \
+                 Inténtalo de nuevo.",
+            ),
+        ] {
+            let mut home = home();
+            home.state = State::NoCube { create_cube: false };
+            let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+            render_in(language, || {
+                let error = local_restore_settings_failure("Permission denied");
+                let _ = home.update(Message::CubeCreated(Err(error)));
+            });
+            assert_eq!(home.error.as_deref(), Some(expected));
+            assert!(!expected.contains("Nothing was written"));
+            assert!(home.showing_local_restore(), "kept for a retry");
+        }
+    }
+
+    /// Writes `cubes` as `chain`'s settings file under `dir`.
+    fn write_cubes(dir: &std::path::Path, chain: ChainId, cubes: Vec<CubeSettings>) {
+        let network_dir = CoincubeDirectory::new(dir.to_path_buf()).network_directory(chain);
+        std::fs::create_dir_all(network_dir.path()).unwrap();
+        std::fs::write(
+            network_dir.path().join(settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings::Settings {
+                cubes,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The fixed phrase's master fingerprint.
+    fn local_restore_fingerprint() -> coincube_core::miniscript::bitcoin::bip32::Fingerprint {
+        let mnemonic =
+            bip39::Mnemonic::parse_in(bip39::Language::English, LOCAL_RESTORE_PHRASE).unwrap();
+        MasterSigner::from_mnemonic(Network::Signet, mnemonic)
+            .unwrap()
+            .fingerprint(&coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new())
+    }
+
+    /// A signed-out Home on `dir`, Developer mode on, showing `chain`'s
+    /// checked list as the probe reads it from disk.
+    fn launcher_on(dir: &std::path::Path, chain: ChainId) -> Home {
+        let mut home = Home::new(
+            CoincubeDirectory::new(dir.to_path_buf()),
+            Some(Network::Bitcoin),
+        )
+        .0;
+        let _ = drain(home.update(Message::View(ViewMessage::ToggleDeveloperMode(true))));
+        for result in drain(home.update(Message::View(ViewMessage::SelectNetwork(chain)))) {
+            let _ = drain(home.update(result));
+        }
+        assert_eq!(home.network, chain);
+        home
+    }
+
+    /// Retargeting the open form to a full network: until that network is
+    /// read, the plan's limit is not checked against an empty count, so
+    /// nothing is written; once read, the full plan refuses (Bugbot, high).
+    #[test]
+    fn a_retargeted_local_restore_checks_the_limit_on_a_known_count() {
+        let dir = tmp_datadir("phrase-retarget-limit");
+        let mut home = launcher_on(&dir, ChainId::Signet);
+        assert!(matches!(home.state, State::NoCube { .. }));
+        let limit = home.cube_limit();
+        write_cubes(
+            &dir,
+            ChainId::Testnet4,
+            (0..limit)
+                .map(|n| CubeSettings::new(format!("Full {n}"), ChainId::Testnet4))
+                .collect(),
+        );
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        type_restore_pin(&mut home, "1357");
+
+        // The header retargets the form; its probe has not answered yet.
+        let probe = home.update(Message::View(ViewMessage::SelectNetwork(ChainId::Testnet4)));
+        assert!(home.showing_local_restore(), "the form follows the header");
+        assert_eq!(
+            home.cube_usage(ChainId::Testnet4).0,
+            None,
+            "not counted yet"
+        );
+        let refused = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(!home.creating_cube, "an unknown count is not read as zero");
+        assert!(home.pending_cube_id.is_none());
+        assert_eq!(
+            home.error.as_deref(),
+            Some(
+                "This device's Cubes on Bitcoin Testnet4 are still being counted. Try again in \
+                 a moment."
+            )
+        );
+
+        // The probes answer: the network is full, so the press is refused.
+        for result in drain(probe).into_iter().chain(drain(refused)) {
+            let _ = drain(home.update(result));
+        }
+        // After the probes, which record the network's node settings.
+        let before = datadir_snapshot(&dir);
+        assert!(home.showing_local_restore());
+        assert_eq!(home.cube_usage(ChainId::Testnet4).0, Some(limit));
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(!home.creating_cube);
+        assert!(home.pending_cube_id.is_none());
+        assert!(
+            home.error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("Cube limit reached."),
+            "{:?}",
+            home.error
+        );
+        assert_eq!(datadir_snapshot(&dir), before, "nothing was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The phrase's seed already on this network: the form names that Cube
+    /// in the kit file restore's words, writes nothing, and opens it. A Cube
+    /// with no fingerprint, or the seed on another network, does not stop
+    /// the restore.
+    #[test]
+    fn a_phrase_already_on_this_device_is_not_restored_twice() {
+        let fingerprint = local_restore_fingerprint();
+        let dir = tmp_datadir("phrase-already-here");
+        let mut family = CubeSettings::new("Family Cube".to_string(), ChainId::Signet);
+        family.master_signer_fingerprint = Some(fingerprint);
+        let unrecorded = CubeSettings::new("Old Cube".to_string(), ChainId::Signet);
+        write_cubes(&dir, ChainId::Signet, vec![unrecorded, family.clone()]);
+        let mut elsewhere = CubeSettings::new("Elsewhere".to_string(), ChainId::Testnet4);
+        elsewhere.master_signer_fingerprint = Some(fingerprint);
+        write_cubes(&dir, ChainId::Testnet4, vec![elsewhere]);
+
+        let mut home = launcher_on(&dir, ChainId::Signet);
+        home.account_tier = AccountTier::Estate;
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        type_restore_pin(&mut home, "2468");
+        let before = datadir_snapshot(&dir);
+        let task = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(drain(task).is_empty(), "no write is started");
+        assert!(!home.creating_cube);
+        assert!(home.pending_cube_id.is_none());
+        assert_eq!(
+            home.restore_existing,
+            Some((family.id.clone(), "Family Cube".to_string()))
+        );
+        assert_eq!(datadir_snapshot(&dir), before, "nothing was written");
+        // `drain` runs its own runtime, so this test is not async.
+        let shown = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(restore_frame::rendered_labels(home.legacy_cube_body()));
+        for label in ["\"Family Cube\" is already on this device.", "Open it"] {
+            assert!(shown.iter().any(|l| l == label), "{:?}", shown);
+        }
+
+        // A changed word is another phrase: the note goes.
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        assert!(home.restore_existing.is_none());
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(home.restore_existing.is_some());
+
+        // Open it: the form closes and zeroes, and the Cube opens once listed.
+        let _ = home.update(Message::View(ViewMessage::OpenCubeAlreadyHere(
+            "another".to_string(),
+        )));
+        assert!(home.showing_local_restore(), "only the Cube it found");
+        let reload = home.update(Message::View(ViewMessage::OpenCubeAlreadyHere(
+            family.id.clone(),
+        )));
+        assert!(!home.local_restore);
+        assert!(home.restore_existing.is_none());
+        assert!(home.recovery_words.iter().all(|word| word.is_empty()));
+        assert_eq!(home.queued_after_installer().0, Some(family.id.as_str()));
+        assert!(!drain(reload).is_empty(), "the list is read again");
+        assert_eq!(datadir_snapshot(&dir), before, "still nothing written");
+
+        // Without a recorded fingerprint there is nothing to match: the
+        // restore goes ahead (its write needs a keystore; only its start is
+        // checked here).
+        write_cubes(
+            &dir,
+            ChainId::Signet,
+            vec![CubeSettings::new("Old Cube".to_string(), ChainId::Signet)],
+        );
+        let mut home = launcher_on(&dir, ChainId::Signet);
+        home.account_tier = AccountTier::Estate;
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        type_restore_pin(&mut home, "2468");
+        let task = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(home.restore_existing.is_none());
+        assert!(home.creating_cube, "the write starts");
+        for message in drain(task) {
+            if let Message::CubeCreated(Ok(cube)) = message {
+                let _ = unlock::device_secret::delete(&cube.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -19283,7 +19687,7 @@ mod tests {
             }));
         }
         assert_eq!(
-            home.recovery_words.to_vec(),
+            recovery_word_list(&home),
             words,
             "every word of a passkey phrase must fit the grid"
         );
@@ -19697,7 +20101,7 @@ mod chain_identity_open_tests {
         home.network = ChainId::Signet;
         home.developer_mode = true;
         home.creation_backup_words = Some(zeroize::Zeroizing::new(vec!["synthetic".into()]));
-        home.recovery_words[0] = "synthetic".into();
+        home.recovery_words[0] = zeroize::Zeroizing::new("synthetic".to_string());
         home.state = State::CreationBackup(CreationBackupStep::Choice);
         home.creating_cube = true;
         home.create_network_menu = true;
@@ -19714,7 +20118,7 @@ mod chain_identity_open_tests {
         assert!(!home.showing_create_journey());
         assert!(!home.create_network_menu);
         assert!(home.creation_backup_words.is_none());
-        assert!(home.recovery_words.iter().all(String::is_empty));
+        assert!(home.recovery_words.iter().all(|word| word.is_empty()));
         assert!(!home.creating_cube);
         std::fs::remove_dir_all(dir).unwrap();
     }

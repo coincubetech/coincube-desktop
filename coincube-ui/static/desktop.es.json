@@ -2189,6 +2189,7 @@
   "Bitcoin and Bitcoin Blake2b only.": "Solo Bitcoin y Bitcoin Blake2b.",
   "Restore from Cube Recovery Kit": "Restaurar desde el Kit de recuperación del Cube",
   "Restore from recovery phrase": "Restaurar desde la frase de recuperación",
+  "Restored Cube": "Cube restaurado",
   "Restores a COINCUBE seed Cube from its 12-word recovery phrase. Passkey Cubes and imported wallets can't be restored here.": "Restaura un Cube de frase semilla de COINCUBE desde su frase de recuperación de 12 palabras. Los Cubes con llave de acceso y las carteras importadas no se pueden restaurar aquí.",
   "Restoring…": "Restaurando…",
   "Result": "Resultado",
