@@ -712,6 +712,30 @@ pub async fn import_psbt(
     Ok(())
 }
 
+/// Whether the wallet's spend analysis can read the signatures of `psbt`: as
+/// a whole, or input by input when its inputs carry different signers.
+///
+/// A device may sign only the inputs it can, and the daemon merges signatures
+/// input by input, so such a PSBT is read at its least signed input, as the
+/// spend list reads it. Inputs that differ in `nSequence` are refused as
+/// before: the spend builder never makes such a PSBT.
+fn signatures_readable(
+    desc: &impl coincube_core::wallet_descriptor::SpendAnalysis,
+    psbt: &Psbt,
+) -> bool {
+    match desc.spend_info(psbt) {
+        Ok(_) => true,
+        Err(coincube_core::descriptors::CoincubeDescError::InconsistentPsbt) => {
+            psbt.unsigned_tx
+                .input
+                .windows(2)
+                .all(|pair| pair[0].sequence == pair[1].sequence)
+                && crate::daemon::model::per_input_spend_info(desc, psbt).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
 /// Parse a base64 PSBT, check it against this wallet's descriptor and store
 /// it (or merge its signatures into the proposal it updates). `txid` pins the
 /// proposal an "Import signatures" must match. Shared by the file import and
@@ -725,8 +749,9 @@ pub async fn import_psbt_str(
     let info = daemon.get_info().await?;
     let descr = info.descriptors.main;
     // A Vault or an imported wallet: both read the PSBT's signatures.
-    coincube_core::wallet_descriptor::SpendAnalysis::spend_info(&descr, &psbt)
-        .map_err(|_| Error::InsanePsbt)?;
+    if !signatures_readable(&descr, &psbt) {
+        return Err(Error::InsanePsbt);
+    }
     if !info.chain_id.is_some_and(|c| c.is_blake2b()) {
         if let Some(vault) = descr.as_vault() {
             coincube_core::spend::validate_bitcoin_vault_sighash(vault.is_taproot(), &psbt)
@@ -1963,6 +1988,59 @@ mod tests {
             "non-SIGHASH_ALL Bitcoin Vault PSBT must be rejected with UnsupportedSighash at import, got {:?}",
             rejected
         );
+    }
+
+    /// A device may sign only the inputs it can, and the daemon merges
+    /// signatures input by input, so the import stores such a PSBT, from a
+    /// paste or a file. A PSBT whose inputs differ in nSequence is still
+    /// refused before anything is stored.
+    #[tokio::test]
+    async fn psbt_import_takes_a_psbt_signed_on_some_inputs_only() {
+        use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture};
+        use coincube_core::{descriptors::CoincubeDescError, miniscript::bitcoin::Sequence};
+
+        let f = two_input_fixture();
+        let mut sparse = f.psbt.clone();
+        sparse.inputs[0] = legacy(&f.psbt, &f.signers[0]).inputs[0].clone();
+        assert!(matches!(
+            f.descriptor.partial_spend_info(&sparse),
+            Err(CoincubeDescError::InconsistentPsbt)
+        ));
+
+        let pasted = import_psbt_str(
+            daemon_for_psbt_import(&f.descriptor, Some(Ok(json!({})))),
+            &sparse.to_string(),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(&pasted, Ok(imported) if imported == &sparse),
+            "a PSBT signed on some inputs is stored, got {:?}",
+            pasted
+        );
+
+        let (from_file, progress) =
+            import_psbt_with_update_result(&sparse, &f.descriptor, "bitcoin", Ok(json!({}))).await;
+        assert!(from_file.is_ok(), "got {:?}", from_file);
+        assert!(progress
+            .iter()
+            .any(|item| matches!(item, Progress::Psbt(imported) if imported == &sparse)));
+
+        for psbt in [&f.psbt, &sparse] {
+            let mut sequences = psbt.clone();
+            sequences.unsigned_tx.input[0].sequence = Sequence::from_height(10);
+            let refused = import_psbt_str(
+                daemon_for_psbt_import(&f.descriptor, None),
+                &sequences.to_string(),
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(Error::InsanePsbt)),
+                "inputs that differ in nSequence are refused, got {:?}",
+                refused
+            );
+        }
     }
 
     /// This test's own scratch directory, and `label` resolved inside it.
