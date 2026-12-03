@@ -121,13 +121,13 @@ pub(crate) enum Ghost {
 }
 
 /// The right face's backup badge, P-Launcher's `.bdg`: "!" for a Cube with
-/// no Recovery Kit and no confirmed recovery phrase
-/// ([`crate::app::settings::backup_needs_attention`]), none otherwise, so a
+/// no known Recovery Kit and no confirmed recovery phrase
+/// ([`crate::app::settings::backup_attention_label`]), none otherwise, so a
 /// badge always asks for attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BackupMark {
     Clear,
-    NoKit,
+    Attention,
 }
 
 /// Which `.cb` phase the timeline describes. Every Cube on a page reads the
@@ -896,8 +896,8 @@ const LOCKED: &str = "M7 11h10v9H7zM9 11V8a3 3 0 0 1 6 0v3";
 const SPARK: &str = "M39.7159 25.248L40.8727 0.570312H26.4219L27.5787 25.2483L4.46555 16.5221L0 30.2656L23.8282 36.7915L8.38717 56.0763L20.0781 64.5703L33.6483 43.9245L47.2179 64.5695L58.9089 56.0755L43.4679 36.7909L67.2937 30.2657L62.8281 16.5221L39.7159 25.248Z";
 const PASSKEY: &str = "M9 5a4 4 0 1 0 0 8a4 4 0 1 0 0-8M12 11.5l7 7m-3-3 2.5-2.5m-.5 5 2.5-2.5";
 const CIRCLE: &str = "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18";
-/// `.bdg.warn`: no Recovery Kit
-/// ([`crate::app::settings::backup_needs_attention`]).
+/// `.bdg.warn`: backup needs attention
+/// ([`crate::app::settings::backup_attention_label`]).
 const ATTENTION: &str = "M12 7.5v5.5M12 16.2v.3";
 
 /// The Spark mark, filled, about 18 units wide and centered in the 24-unit
@@ -1025,7 +1025,7 @@ fn append_rest_lock(svg: &mut String, marks: CubeMarks, light: bool, ink: &str) 
     let warn = if light { "#77450b" } else { "#f3b465" };
     let mark = match marks.backup {
         BackupMark::Clear => None,
-        BackupMark::NoKit => Some((ATTENTION, warn)),
+        BackupMark::Attention => Some((ATTENTION, warn)),
     };
     let row = if mark.is_some() {
         pad + gap + badge
@@ -1589,7 +1589,7 @@ mod tests {
             imported_bitcoin: false,
             spark: false,
             passkey: false,
-            backup: BackupMark::NoKit,
+            backup: BackupMark::Attention,
             ghost: None,
         };
         let top = rest_face_svg(Face::Top, marks, false).unwrap();

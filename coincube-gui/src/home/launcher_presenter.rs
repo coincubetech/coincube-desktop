@@ -185,10 +185,15 @@ pub(super) fn local_wallets(cube: &crate::app::settings::CubeSettings) -> String
 }
 
 /// The resting Cube's mark, by the same rule as the open Cube's sidebar
-/// warning: no Recovery Kit and a recovery phrase never confirmed.
+/// warning: neither a known kit nor a confirmed recovery phrase.
 pub(super) fn backup_mark(cube: &crate::app::settings::CubeSettings) -> BackupMark {
-    if crate::app::settings::backup_needs_attention(cube.recovery_kit_badge(), cube.backed_up) {
-        BackupMark::NoKit
+    if crate::app::settings::backup_attention_label(
+        cube.device_kit_record().presence(),
+        cube.backed_up,
+    )
+    .is_some()
+    {
+        BackupMark::Attention
     } else {
         BackupMark::Clear
     }
@@ -3790,8 +3795,12 @@ mod tests {
         let no_kit = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
         assert_eq!(unlock_prompt(&cube), "PIN prompt");
         assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
-        assert_eq!(launcher_gpu::marks(&cube).backup, BackupMark::NoKit);
+        assert_eq!(launcher_gpu::marks(&cube).backup, BackupMark::Attention);
         assert!(no_kit.contains(lock) && no_kit.contains(attention));
+
+        cube.connect_registered = true;
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::NotChecked);
+        assert_eq!(backup_mark(&cube), BackupMark::Attention);
 
         // A Recovery Kit clears it, whatever the phrase.
         cube.recovery_kit_password_backed_up = true;

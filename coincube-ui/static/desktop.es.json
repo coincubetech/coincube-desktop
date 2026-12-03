@@ -1597,6 +1597,7 @@
   "No Mobile keys. Add one in the COINCUBE mobile app.": "No hay claves de Mobile. Agrega una en la app móvil de COINCUBE.",
   "No Master Seed in kit": "El kit no tiene frase de recuperación maestra",
   "No PSBTs yet": "Aún no hay PSBT",
+  "Recovery Kit not checked": "Kit de recuperación sin comprobar",
   "No Recovery Kit": "Sin Kit de recuperación",
   "No Recovery Kit in Connect": "No hay Kit de recuperación en Connect",
   "An imported Vault has no recovery path.": "Un Vault importado no tiene ruta de recuperación.",

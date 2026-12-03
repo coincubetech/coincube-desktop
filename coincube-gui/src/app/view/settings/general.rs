@@ -617,16 +617,6 @@ pub(crate) fn device_kit_record(cache: &cache::Cache) -> DeviceKitRecord<'_> {
     }
 }
 
-/// The open Cube's kit badge from this device's record alone, the badge the
-/// Recovery Kit row shows before Connect answers. The sidebar's warning
-/// reads it ([`crate::app::settings::backup_needs_attention`]).
-pub(crate) fn device_kit_badge(cache: &cache::Cache) -> KitBadge {
-    let has_vault = cache.has_vault || cache.has_imported_bitcoin;
-    let live = cache.current_descriptor_fingerprint.as_deref();
-    let is_current = |saved: &str| !method_descriptor_drift(true, live, Some(saved));
-    crate::app::settings::kit_badge(device_kit_record(cache).facts(has_vault, is_current))
-}
-
 /// The Recovery Kit row (`#recovery-kit`): the badge and its (i) beside the
 /// label, one line under it, what protects the kit below, and the action for
 /// its state. Also returns whether that action is drawn as the accent button.

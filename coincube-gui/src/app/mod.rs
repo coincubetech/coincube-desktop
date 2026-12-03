@@ -3395,7 +3395,7 @@ impl App {
             switcher_open: self.cache.cube_switcher_open,
             connect_open: self.cache.connect_panel_open,
             lock_confirmation: self.cache.cube_lock_confirmation,
-            backup_attention: false,
+            backup_attention: None,
         })
     }
 

@@ -196,13 +196,15 @@ pub fn kit_badge(facts: KitFacts) -> KitBadge {
     }
 }
 
-/// Whether the Cube asks for attention about its backup: the sidebar's
-/// "No Recovery Kit" and the Launcher's resting-Cube mark. Only a Cube with
-/// no kit whose recovery phrase was never confirmed (`backed_up`, set by
-/// Cube creation) does; any other badge, Not checked included, already
-/// says what it knows on its own.
-pub fn backup_needs_attention(badge: KitBadge, backed_up: bool) -> bool {
-    badge == KitBadge::NoKit && !backed_up
+/// Sidebar label for a local Cube that needs backup attention. The Launcher
+/// uses the same decision for its warning mark. Vault coverage is independent
+/// of whether this device has evidence of a kit containing the seed.
+pub fn backup_attention_label(presence: KitPresence, backed_up: bool) -> Option<&'static str> {
+    match (presence, backed_up) {
+        (KitPresence::Absent, false) => Some("No Recovery Kit"),
+        (KitPresence::Unknown, false) => Some("Recovery Kit not checked"),
+        _ => None,
+    }
 }
 
 /// What this device has recorded about a Cube's kits: `settings.json` for
@@ -561,20 +563,15 @@ mod tests {
     }
 
     #[test]
-    fn only_no_kit_and_no_confirmed_phrase_needs_attention() {
-        assert!(backup_needs_attention(KitBadge::NoKit, false));
-        assert!(!backup_needs_attention(KitBadge::NoKit, true));
-        for badge in [
-            KitBadge::Full,
-            KitBadge::PartialNoVault,
-            KitBadge::PartialVaultNotCovered,
-            KitBadge::PartialVaultChanged,
-            KitBadge::NotChecked,
+    fn a_confirmed_phrase_or_known_kit_clears_backup_attention() {
+        for presence in [
+            KitPresence::Absent,
+            KitPresence::Unknown,
+            KitPresence::Present,
         ] {
-            for backed_up in [false, true] {
-                assert!(!backup_needs_attention(badge, backed_up), "{:?}", badge);
-            }
+            assert_eq!(backup_attention_label(presence, true), None);
         }
+        assert_eq!(backup_attention_label(KitPresence::Present, false), None);
     }
 
     // The rule, one test per case.
