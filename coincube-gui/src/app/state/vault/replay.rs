@@ -67,13 +67,18 @@ pub fn unsafe_legacy_policy_copy(error: &UnifiedFinalizeError) -> Option<&'stati
         .then_some(UNSAFE_LEGACY_POLICY_COPY)
 }
 
+// The last sentence of each is for a signer the remaining inputs cannot do
+// without, as in a 2-of-2: the other signers alone can never complete those
+// inputs, and only a new transaction can.
 pub const CONFLICTING_SIGNATURE_COPY: &str = "This signer returned a different signature for an \
      input it had already signed, so none of its new signatures were added. Ask the other signers \
-     to sign the inputs that still need signatures.";
+     to sign the inputs that still need signatures. If those inputs can't be completed without \
+     this signer, create a new transaction and have every signer sign every input.";
 
 pub const CONFLICTING_IMPORT_COPY: &str = "The imported PSBT has a different signature from a key \
      that already signed one of these inputs, so none of its signatures were added. Ask the other \
-     signers to sign the inputs that still need signatures.";
+     signers to sign the inputs that still need signatures. If those inputs can't be completed \
+     without that key, create a new transaction and have every signer sign every input.";
 
 fn is_conflicting_signature(error: &UnifiedFinalizeError) -> bool {
     matches!(
@@ -89,7 +94,8 @@ fn is_conflicting_signature(error: &UnifiedFinalizeError) -> bool {
 /// signature) signs an input it already signed with a different signature.
 /// The adapter keeps the stored one and refuses the whole result, so a signer
 /// that first signed only some of the inputs cannot add the rest by signing
-/// again; the other signers can.
+/// again; the other signers can, where the policy lets them complete those
+/// inputs without it. Where it does not, the spend has to be created again.
 pub fn signer_merge_refusal_copy(error: &UnifiedFinalizeError) -> Option<&'static str> {
     if is_conflicting_signature(error) {
         Some(CONFLICTING_SIGNATURE_COPY)

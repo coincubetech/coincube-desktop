@@ -2231,7 +2231,8 @@ impl Drop for BorderWalletReconstructionState {
 /// the transaction's inputs only.
 pub const SIGNED_ONLY_SOME_INPUTS: &str = "This signer signed only some of this transaction's \
      inputs, so it doesn't count yet. The inputs it skipped still need signatures from other \
-     signers.";
+     signers. If those inputs can't be completed without this signer, create a new transaction \
+     and have every signer sign every input.";
 
 pub struct SignModal {
     action_scope: u64,
