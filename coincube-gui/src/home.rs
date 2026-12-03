@@ -3260,15 +3260,20 @@ impl Home {
                 Some(*index),
             ),
             bip39::Error::BadWordCount(_) => (localized_copy("Enter all 12 words.").to_string(), None),
-            _ => (
-                localized_copy(
-                    "These 12 words aren't a valid recovery phrase. Check that each word is \
-                     spelled right and in the order you wrote them down.",
-                )
-                .to_string(),
-                None,
-            ),
+            _ => Self::invalid_phrase_error(),
         }
+    }
+
+    /// "These 12 words aren't a valid recovery phrase…", naming no word.
+    fn invalid_phrase_error() -> (String, Option<usize>) {
+        (
+            localized_copy(
+                "These 12 words aren't a valid recovery phrase. Check that each word is \
+                 spelled right and in the order you wrote them down.",
+            )
+            .to_string(),
+            None,
+        )
     }
 
     fn cancel_recovery(&mut self) -> Task<Message> {
@@ -3398,7 +3403,17 @@ impl Home {
             // A seed already on this network is not restored twice: the kit
             // file restore's rule. "Open it" is offered only for a Cube the
             // list shows; one another Connect account owns stays hidden.
-            if let Some(existing) = local_restore_seed_match(&cubes, self.network, &mnemonic) {
+            let found = match local_restore_seed_match(&cubes, self.network, &mnemonic) {
+                Ok(found) => found,
+                // No signer from a phrase that passed its checksum: refuse
+                // as an invalid phrase, writing nothing.
+                Err(()) => {
+                    self.error = None;
+                    self.restore_phrase_error = Some(Box::new(Self::invalid_phrase_error()));
+                    return Task::none();
+                }
+            };
+            if let Some(existing) = found {
                 let listed = !self.cube_hidden_from_account(existing);
                 self.error = None;
                 self.restore_existing = Some(Box::new((
@@ -8833,20 +8848,24 @@ fn local_restore_network_cubes(network_dir: &NetworkDirectory) -> Result<Vec<Cub
 /// (`recovery_kit_file_restore::existing_cube`), on the master seed's
 /// fingerprint alone, since a phrase restore makes a new Cube id. A Cube
 /// with no fingerprint recorded cannot be matched. Never logs the phrase.
+///
+/// `Err` when the phrase derives no signer: then whether its Cube is here
+/// is not known, and the caller refuses rather than skip the check.
 fn local_restore_seed_match<'a>(
     cubes: &'a [CubeSettings],
     network: ChainId,
     mnemonic: &bip39::Mnemonic,
-) -> Option<&'a CubeSettings> {
+) -> Result<Option<&'a CubeSettings>, ()> {
     // A signer whose seed is scrubbed when it drops; only the fingerprint
     // leaves this function.
-    let signer = MasterSigner::from_mnemonic(network.bitcoin_network(), mnemonic.clone()).ok()?;
+    let signer =
+        MasterSigner::from_mnemonic(network.bitcoin_network(), mnemonic.clone()).map_err(|_| ())?;
     let fingerprint =
         signer.fingerprint(&coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new());
     drop(signer);
-    cubes
+    Ok(cubes
         .iter()
-        .find(|cube| cube.master_signer_fingerprint == Some(fingerprint))
+        .find(|cube| cube.master_signer_fingerprint == Some(fingerprint)))
 }
 
 /// `detail` as a sentence of its own, so it reads apart from the copy
@@ -8977,21 +8996,28 @@ fn local_restore_layout<'a>(
                 .on_press_maybe((!creating).then_some(ViewMessage::CancelRecovery)),
         )
         .push(match local.existing {
-            Some((id, _, listed)) => button::primary(None, localized_copy("Open it"))
+            // A Cube the list hides cannot be opened from here: no primary
+            // at all; the already-on-this-device line stays.
+            Some((_, _, false)) => None,
+            Some((id, _, true)) => Some(
+                button::primary(None, localized_copy("Open it"))
+                    .width(Length::Fixed(145.0))
+                    .on_press_maybe(
+                        (!creating).then(|| ViewMessage::OpenCubeAlreadyHere(id.clone())),
+                    ),
+            ),
+            None => Some(
+                button::primary(
+                    None,
+                    if creating {
+                        localized_copy("Restoring…")
+                    } else {
+                        localized_copy("Restore Cube")
+                    },
+                )
                 .width(Length::Fixed(145.0))
-                .on_press_maybe(
-                    (*listed && !creating).then(|| ViewMessage::OpenCubeAlreadyHere(id.clone())),
-                ),
-            None => button::primary(
-                None,
-                if creating {
-                    localized_copy("Restoring…")
-                } else {
-                    localized_copy("Restore Cube")
-                },
-            )
-            .width(Length::Fixed(145.0))
-            .on_press_maybe(can_submit.then_some(ViewMessage::SubmitRecovery)),
+                .on_press_maybe(can_submit.then_some(ViewMessage::SubmitRecovery)),
+            ),
         });
 
     // "{n} of 12" above the grid: how many words are filled in so far.
@@ -16957,8 +16983,10 @@ mod tests {
             "{:?}",
             shown
         );
-        // "Open it" is shown closed, as "Restore Cube" is not offered.
+        // Neither "Open it" nor "Restore Cube": nothing here can be opened
+        // or restored, and no control says otherwise.
         assert!(!shown.iter().any(|l| l == "Restore Cube"), "{:?}", shown);
+        assert!(!shown.iter().any(|l| l == "Open it"), "{:?}", shown);
         let _ = home.update(Message::View(ViewMessage::OpenCubeAlreadyHere(
             theirs.id.clone(),
         )));
