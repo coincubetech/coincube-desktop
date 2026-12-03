@@ -8249,6 +8249,65 @@ mod tests {
             );
             assert!(daemon.broadcast.lock().unwrap().is_empty(), "{:?}", log);
         }
+
+        /// A transfer whose save the daemon refused is saved again from the
+        /// signer's row. No signer signs a second time, the same merged PSBT
+        /// is stored, and that save's reply signs the transfer as the first
+        /// one's would have.
+        #[test]
+        fn a_failed_transfer_save_saved_again_signs_the_transfer() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+            let cache = transfer_cache();
+            settle(
+                &mut home,
+                &daemon,
+                &cache,
+                home_message(HomeMessage::SignVaultTransferTx),
+            );
+            assert!(home.signer_is_open());
+            let stored = daemon.saved.lock().unwrap().clone();
+
+            *daemon.failing_saves.lock().unwrap() = 1;
+            let log = settle(&mut home, &daemon, &cache, sign_with_master_key());
+            assert!(
+                !log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(!home.transfer_signed);
+            assert!(home.signer_is_open());
+            assert_eq!(*daemon.saved.lock().unwrap(), stored, "nothing stored");
+            let merged = home.transfer_spend_tx.as_ref().unwrap().psbt.clone();
+
+            let log = settle(
+                &mut home,
+                &daemon,
+                &cache,
+                Message::View(view::Message::Spend(
+                    view::SpendTxMessage::SaveSignatureAgain,
+                )),
+            );
+            assert!(
+                !log.iter().any(|message| message.contains("Signed(")),
+                "no signer signs again: {:?}",
+                log
+            );
+            assert!(
+                log.iter()
+                    .any(|message| message.contains("TransferSigningComplete")),
+                "{:?}",
+                log
+            );
+            assert!(home.transfer_signed);
+            assert!(!home.signer_is_open());
+            let mut expected = stored;
+            expected.push(merged.clone());
+            assert_eq!(*daemon.saved.lock().unwrap(), expected);
+            assert_eq!(home.transfer_spend_tx.as_ref().unwrap().psbt, merged);
+        }
         /// On Bitcoin Blake2b, replay-protected signatures sign the transfer
         /// and Confirm broadcasts it, as on Bitcoin.
         #[test]

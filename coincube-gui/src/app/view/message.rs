@@ -402,6 +402,9 @@ pub enum SpendTxMessage {
     /// Retry a single signer whose session expired or was rejected.
     /// Carries the per-signer position in `KeychainSignModal::pending`.
     RetryKeychainSigner(usize),
+    /// From a signer row whose signature was merged but not saved: save the
+    /// merged PSBT again. No signer is asked for anything.
+    SaveSignatureAgain,
     /// From the "Keychain signing needs Connect" modal: dismiss it and
     /// route the user to the Connect sign-in flow.
     KeychainConnectSignIn,

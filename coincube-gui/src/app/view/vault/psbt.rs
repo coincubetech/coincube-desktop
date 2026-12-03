@@ -2495,6 +2495,10 @@ pub enum SigningKeyState {
     Available(SigningKeyAction),
     /// Failed keychain session; carries the `pending` index for retry.
     Retry(usize),
+    /// The signature is merged into the PSBT but its save failed, so only
+    /// this window holds it. Offers to save the PSBT again; the signer is
+    /// not asked to sign a second time.
+    NotSaved,
     /// Can't sign right now; carries the reason shown on the row.
     Disabled(String),
     /// Unidentified key while Connect is signed out: carries a reason and a
@@ -2685,6 +2689,22 @@ fn signing_key_row(
         )
         .on_press(Message::Spend(SpendTxMessage::RetryKeychainSigner(*idx)))
         .into(),
+        SigningKeyState::NotSaved => Column::new()
+            .spacing(6)
+            .align_x(Alignment::End)
+            .push(
+                p1_regular(localized_copy("Signed, but not saved.")).style(theme::text::secondary),
+            )
+            .push(
+                button::secondary_action(
+                    row_id("save-again"),
+                    Some(icon::reload_icon()),
+                    coincube_ui::locale::copy("Save again"),
+                    Message::FocusAction,
+                )
+                .on_press(Message::Spend(SpendTxMessage::SaveSignatureAgain)),
+            )
+            .into(),
         // Stacked like `NeedsSignIn`, for the same reason: beside the `Fill`
         // info column the buttons' labels would wrap.
         SigningKeyState::LanFailed {
@@ -3648,6 +3668,28 @@ mod tests {
         assert!(!busy.has_focus(sign));
         assert!(busy.has_focus(close));
 
+        // A signature that was not saved: its row saves the PSBT again.
+        let save_again = action_id(91, &format!("picker.path.primary.key.{fp}.save-again"));
+        for key in [Named::Enter, Named::Space] {
+            assert!(matches!(
+                capture::activate_with_key(
+                    sign_action(
+                        crate::chain::ChainId::Bitcoin,
+                        91,
+                        vec![make_path(SigningKeyState::NotSaved)],
+                        vec![],
+                        None
+                    ),
+                    save_again.clone(),
+                    (1200, 800),
+                    false,
+                    key
+                )
+                .as_slice(),
+                [Message::Spend(SpendTxMessage::SaveSignatureAgain)]
+            ));
+        }
+
         let inactive = || SigningPath {
             title: "Recovery spending option:".into(),
             is_primary: false,
@@ -4463,6 +4505,12 @@ mod tests {
                     "Already signed",
                     SigningKeyKind::Master,
                     SigningKeyState::Signed,
+                ),
+                signing_row(
+                    fg3,
+                    "Signed, save failed",
+                    SigningKeyKind::Hardware,
+                    SigningKeyState::NotSaved,
                 ),
                 signing_row(
                     fg2,
