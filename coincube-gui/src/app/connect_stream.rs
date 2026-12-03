@@ -399,8 +399,12 @@ impl App {
                 log::info!("[CONNECT GRPC] Duress disabled remotely");
                 let datadir = self.datadir.clone();
                 let gen = self.panels.connect.account.session_generation();
+                // Taken as the event arrives: an enrollment that changes
+                // after this, while the reconcile waits for the operation
+                // lock, is newer than the disable it reports.
+                let seen = crate::services::duress::enrollment_revision(datadir.path());
                 Task::perform(
-                    async move { reconcile_duress_disarm(datadir, account_id).await },
+                    async move { reconcile_duress_disarm(datadir, account_id, seen).await },
                     move |res| {
                         Message::View(view::Message::ConnectAccount(
                             view::ConnectAccountMessage::Duress(
@@ -503,6 +507,13 @@ impl App {
                 // the persist on a real read error — the UI still locks
                 // below, and the DuressLockRemote backstop / session-check
                 // re-sync handle durability.
+                //
+                // Only the state-file lock: like a duress-PIN activation, a
+                // remote lock never waits on another duress operation (an
+                // enrollment holds that for seconds), since the lock screen
+                // follows this write. Operations re-read the file at each
+                // step, so they keep `active`.
+                let _file = crate::services::duress::lock_state_file();
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
                     Err(e) => {
@@ -593,6 +604,10 @@ impl App {
                 // failure can't clobber valid state with a default. The
                 // cryptic screen's own server poll re-syncs the cleared
                 // state on the next check.
+                //
+                // Only the state-file lock, as for the remote lock, so a
+                // clear never lands after a newer lock.
+                let _file = crate::services::duress::lock_state_file();
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
                     Err(e) => {
@@ -1527,6 +1542,30 @@ mod remote_duress_tests {
         state.save(&root.0).unwrap();
     }
 
+    /// A remote lock does not wait for another duress operation, such as an
+    /// enrollment arming Cubes for seconds: the lock screen follows its write.
+    #[test]
+    fn a_remote_lock_is_persisted_while_a_duress_operation_runs() {
+        let root = TempRoot::new("remote-lock-during-operation");
+        let app = signed_in_app(&root);
+        let operation =
+            iced::futures::executor::block_on(crate::services::duress::lock_operation());
+        let task = app.handle_connect_duress_activated(None, "remote".into());
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            run(task);
+            let _ = done.send(());
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok(),
+            "the remote lock waited for the duress operation"
+        );
+        assert!(DuressLocalState::load(&root.0).unwrap().active);
+        drop(operation);
+    }
+
     #[test]
     fn a_remote_lock_records_the_account_whose_stream_delivered_it() {
         let before = crate_dir_entries();
@@ -1563,6 +1602,7 @@ mod remote_duress_tests {
             iced::futures::executor::block_on(crate::app::reconcile_duress_disarm(
                 root.dir(),
                 account.to_string(),
+                crate::services::duress::enrollment_revision(&root.0),
             ))
             .unwrap()
         };
@@ -1629,5 +1669,59 @@ mod remote_duress_tests {
         assert!(!state.active);
         assert_eq!(state.locked_by_account_id, None);
         assert_eq!(state.account_id.as_deref(), Some("3"));
+    }
+
+    /// Runs `task` on its own thread; true when it finishes within `wait`.
+    fn finishes_within(
+        task: iced::Task<super::Message>,
+        wait: std::time::Duration,
+    ) -> (bool, std::thread::JoinHandle<()>) {
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            run(task);
+            let _ = done.send(());
+        });
+        (finished.recv_timeout(wait).is_ok(), thread)
+    }
+
+    /// A remote clear does not wait for another duress operation either.
+    #[test]
+    fn a_remote_clear_is_persisted_while_a_duress_operation_runs() {
+        let root = TempRoot::new("remote-clear-during-operation");
+        enrolled_as_3(&root);
+        let app = signed_in_app(&root);
+        persist_remote_lock(&app);
+        let operation =
+            iced::futures::executor::block_on(crate::services::duress::lock_operation());
+        let (finished, _) = finishes_within(
+            app.handle_connect_duress_cleared(),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(finished, "the remote clear waited for the duress operation");
+        assert!(!DuressLocalState::load(&root.0).unwrap().active);
+        drop(operation);
+    }
+
+    /// A clear and then a lock, while an enrollment holds the operation
+    /// lock: they reach the file in that order, so the device stays locked.
+    /// A clear queued behind the operation would land last and unlock it.
+    #[test]
+    fn a_remote_lock_after_a_remote_clear_stays_locked_during_a_duress_operation() {
+        let root = TempRoot::new("remote-clear-then-lock");
+        enrolled_as_3(&root);
+        let app = signed_in_app(&root);
+        persist_remote_lock(&app);
+        let operation =
+            iced::futures::executor::block_on(crate::services::duress::lock_operation());
+        let (finished, clear) = finishes_within(
+            app.handle_connect_duress_cleared(),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(finished, "the remote clear waited for the duress operation");
+        assert!(!DuressLocalState::load(&root.0).unwrap().active);
+        persist_remote_lock(&app);
+        drop(operation);
+        clear.join().unwrap();
+        assert!(DuressLocalState::load(&root.0).unwrap().active);
     }
 }

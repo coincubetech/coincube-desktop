@@ -1846,7 +1846,7 @@ impl KeychainSignModal {
                     {
                         entry.status = PendingSessionStatus::Failed;
                         entry.error = Some(
-                            super::replay::unsafe_legacy_policy_copy(&e)
+                            super::replay::signer_merge_refusal_copy(&e)
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| {
                                     format!("Couldn't merge the returned signatures: {}", e)
@@ -4245,7 +4245,7 @@ pub(crate) mod tests {
                     (
                         signing_wire_psbt(ChainId::BitcoinBlake2b.is_blake2b(), invalid).unwrap(),
                         if case == "conflict" {
-                            "conflicting signature"
+                            crate::app::state::vault::replay::CONFLICTING_SIGNATURE_COPY
                         } else {
                             "cryptographically invalid"
                         },
@@ -4533,7 +4533,12 @@ pub(crate) mod tests {
                 false,
             );
 
-            assert_refused(&modal, &tx, &before, "conflicting signature");
+            assert_refused(
+                &modal,
+                &tx,
+                &before,
+                crate::app::state::vault::replay::CONFLICTING_SIGNATURE_COPY,
+            );
             assert_eq!(unified_records(&tx.psbt), 1);
             assert!(
                 drive(task).await.is_empty(),

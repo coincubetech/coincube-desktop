@@ -361,6 +361,93 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static STATE_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held across a whole multi-step duress operation: enrolling, disarming,
+/// reconciling, registering this device's code, and a seed-file migration
+/// that may disarm. No other operation then sees or overwrites one's
+/// intermediate state; in particular a reconcile finds an enrollment either
+/// before it set [`DuressLocalState::arming`] or after it recorded
+/// `enrolled`, never in between, where the device looks like a crash's
+/// orphan.
+///
+/// Taken before [`lock_state_file`], never while holding it. An operation
+/// that calls another uses that one's unlocked form; none waits on the UI or
+/// the network while holding this.
+pub(crate) async fn lock_operation() -> tokio::sync::MutexGuard<'static, ()> {
+    OPERATION.lock().await
+}
+
+/// Held for one load, change and save of [`DURESS_STATE_FILE`] by any writer
+/// in this process, and never across an `.await`. The writers that must not
+/// wait out an operation take only this: the UI thread, a duress-PIN
+/// activation (which wipes), and every write that raises or lifts the lock
+/// (a remote lock, whose write the lock screen follows, and the remote clear
+/// and all-clear reset). Locks and clears therefore reach the file in the
+/// order they arrive; a clear queued behind an operation could otherwise
+/// land after a newer lock and undo it. Their write is still never lost to
+/// another's, because every operation re-reads the file in each of its own
+/// steps under this lock. A disarm also resets the lock fields but stays
+/// part of its operation.
+pub(crate) fn lock_state_file() -> std::sync::MutexGuard<'static, ()> {
+    STATE_FILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How many times each data directory's duress enrollment has changed in
+/// this process.
+///
+/// In memory and process-wide: every tab runs in this one process, and the
+/// decision it protects is one this process makes between its own server
+/// read and its own reconcile. Keyed by data directory so separate ones, as
+/// in tests, do not make each other's decisions look stale.
+static ENROLLMENT_REVISIONS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Where a data directory's duress enrollment stood at some moment. A
+/// decision drawn from a server answer read after that moment compares it
+/// with the current one, under [`lock_operation`], to tell whether this
+/// device's enrollment changed since, which would make the answer older than
+/// the enrollment it would act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnrollmentRevision(u64);
+
+pub(crate) fn enrollment_revision(root: &Path) -> EnrollmentRevision {
+    let revisions = ENROLLMENT_REVISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    EnrollmentRevision(revisions.get(root).copied().unwrap_or(0))
+}
+
+/// [`enrollment_revision`] of the active data directory, the one a sign-in's
+/// reconcile acts on. `None` when there is none.
+pub(crate) fn active_enrollment_revision() -> Option<EnrollmentRevision> {
+    crate::dir::CoincubeDirectory::active()
+        .ok()
+        .map(|dir| enrollment_revision(dir.path()))
+}
+
+/// Advances `root`'s [`EnrollmentRevision`] when dropped. Held by an
+/// operation that may change the enrollment, inside [`lock_operation`], so it
+/// lands when the operation ends: a revision taken while one was still
+/// running is stale too.
+pub(crate) struct EnrollmentChange(PathBuf);
+
+pub(crate) fn changing_enrollment(root: &Path) -> EnrollmentChange {
+    EnrollmentChange(root.to_path_buf())
+}
+
+impl Drop for EnrollmentChange {
+    fn drop(&mut self) {
+        let mut revisions = ENROLLMENT_REVISIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *revisions.entry(std::mem::take(&mut self.0)).or_insert(0) += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

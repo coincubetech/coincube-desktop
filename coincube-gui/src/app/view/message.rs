@@ -1730,8 +1730,15 @@ pub enum ConnectAccountMessage {
     /// handler can tell a transient failure (retry) from a contract mismatch
     /// (stop retrying — futile) from a rejected session (re-auth). `Ok(active)`
     /// switches to the recovery flow; `Ok(!active)` reveals the dashboard. The
-    /// `u64` is the session generation and the `u8` the attempt count.
-    DuressStateChecked(crate::services::coincube::DuressCheckOutcome, u64, u8),
+    /// `u64` is the session generation, the `u8` the attempt count, and the
+    /// revision this device's duress enrollment had before the read (`None`
+    /// with no data directory), which a reconcile acting on the answer checks.
+    DuressStateChecked(
+        crate::services::coincube::DuressCheckOutcome,
+        u64,
+        u8,
+        Option<crate::services::duress::EnrollmentRevision>,
+    ),
     /// User tapped Retry on the post-login duress verification gate after the
     /// check failed (retries exhausted).
     RetryDuressCheck,
@@ -2377,8 +2384,10 @@ pub enum HomeMessage {
     /// Calls `spark.send_payment(handle)` and transitions the pending transfer
     /// to `PendingDeposit` on success.
     ConfirmSparkSend,
-    /// Broadcast result for the preparation that the user confirmed.
-    SparkTransferFinished {
+    /// Broadcast result of the transfer the user confirmed, from Spark's send
+    /// or the Vault's broadcast. Dropped unless that transfer is still the
+    /// one on Review.
+    TransferFinished {
         generation: u64,
         direction: TransferDirection,
         amount_sat: u64,
@@ -2386,14 +2395,11 @@ pub enum HomeMessage {
     },
     /// A transfer's broadcast step has completed — advance to the Pending
     /// Deposit success screen and mark the destination wallet's pending
-    /// indicator. Fired from:
-    ///   - `spark.send_payment` success
-    ///   - Vault PSBT broadcast success routed here for VaultToSpark
+    /// indicator. Fired from a current `TransferFinished` success.
     TransferBroadcast {
         amount_sat: u64,
         destination_kind: WalletKind,
     },
-    TransferSuccessful,
     BackToHome,
     RefreshSparkBalance,
     /// Bridge has emitted `Event::Synced`. The next (or already
