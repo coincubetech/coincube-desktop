@@ -1651,7 +1651,7 @@ mod tests {
             imported_bitcoin: false,
             spark: false,
             passkey: false,
-            backup: BackupMark::NoKit,
+            backup: BackupMark::Attention,
             ghost: None,
         };
         let text = FaceText {

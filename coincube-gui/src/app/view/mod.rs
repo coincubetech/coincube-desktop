@@ -556,13 +556,10 @@ pub fn dashboard_shell<'a, T: Into<Element<'a, Message>>>(
     )
 }
 
-/// Whether the sidebar shows "No Recovery Kit · Review". One rule decides
-/// it ([`crate::app::settings::backup_needs_attention`]): no Recovery Kit,
-/// and a recovery phrase never confirmed at creation. The badge is this
-/// device's record, the one the kit row shows before Connect answers.
-pub(crate) fn backup_attention(cache: &Cache) -> bool {
-    crate::app::settings::backup_needs_attention(
-        settings::general::device_kit_badge(cache),
+/// Backup attention for the open Cube, including while Connect is signed out.
+pub(crate) fn backup_attention(cache: &Cache) -> Option<&'static str> {
+    crate::app::settings::backup_attention_label(
+        settings::general::device_kit_record(cache).presence(),
         cache.current_cube_backed_up,
     )
 }
@@ -2013,28 +2010,36 @@ mod backup_attention_tests {
         })
     }
 
+    #[test]
+    fn registered_cube_warns_while_signed_out_until_a_kit_is_known() {
+        let mut cube = Cache {
+            connect_registered: true,
+            ..Cache::default()
+        };
+        let page = sidebar(&cube, Language::English);
+        assert!(page.contains("Kit not checked") && page.contains("Review"));
+        assert!(!page.contains("No Recovery Kit"));
+        let page = sidebar(&cube, Language::Spanish);
+        assert!(page.contains("Kit sin comprobar") && page.contains("Revisar"));
+
+        cube.recovery_kit_connect_holds = Some(ConnectKitHolds::Seed);
+        assert!(backup_attention(&cube).is_none());
+    }
+
     /// A Full kit and a phrase never confirmed: nothing to warn about. No
     /// kit and no confirmed phrase: "No Recovery Kit", in both languages.
     #[test]
     fn the_sidebar_warns_only_without_a_kit_or_a_confirmed_phrase() {
         let full = cache(Some(ConnectKitHolds::SeedAndDescriptor), false);
-        assert_eq!(
-            settings::general::device_kit_badge(&full),
-            crate::app::settings::KitBadge::Full
-        );
-        assert!(!backup_attention(&full));
+        assert!(backup_attention(&full).is_none());
         let page = sidebar(&full, Language::English);
         assert!(!page.contains("No Recovery Kit") && !page.contains("Backup not confirmed"));
 
         let confirmed = cache(Some(ConnectKitHolds::Nothing), true);
-        assert!(!backup_attention(&confirmed));
+        assert!(backup_attention(&confirmed).is_none());
 
         let none = cache(Some(ConnectKitHolds::Nothing), false);
-        assert_eq!(
-            settings::general::device_kit_badge(&none),
-            crate::app::settings::KitBadge::NoKit
-        );
-        assert!(backup_attention(&none));
+        assert_eq!(backup_attention(&none), Some("No Recovery Kit"));
         let page = sidebar(&none, Language::English);
         assert!(page.contains("No Recovery Kit") && page.contains("Review"));
         assert!(!page.contains("Backup not confirmed"));

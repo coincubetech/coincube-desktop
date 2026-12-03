@@ -6,7 +6,7 @@ pub mod display;
 pub mod fiat;
 pub mod kit_badge;
 pub use kit_badge::{
-    backup_needs_attention, kit_badge, ConnectKitHolds, DeviceKitRecord, KitAction, KitBadge,
+    backup_attention_label, kit_badge, ConnectKitHolds, DeviceKitRecord, KitAction, KitBadge,
     KitCoverage, KitFacts, KitPresence, KitTone, RecoveryKitFileRecord,
 };
 pub mod preferences;
