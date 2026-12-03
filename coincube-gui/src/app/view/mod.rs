@@ -2017,10 +2017,10 @@ mod backup_attention_tests {
             ..Cache::default()
         };
         let page = sidebar(&cube, Language::English);
-        assert!(page.contains("Recovery Kit not checked") && page.contains("Review"));
+        assert!(page.contains("Kit not checked") && page.contains("Review"));
         assert!(!page.contains("No Recovery Kit"));
         let page = sidebar(&cube, Language::Spanish);
-        assert!(page.contains("Kit de recuperación sin comprobar") && page.contains("Revisar"));
+        assert!(page.contains("Kit sin comprobar") && page.contains("Revisar"));
 
         cube.recovery_kit_connect_holds = Some(ConnectKitHolds::Seed);
         assert!(backup_attention(&cube).is_none());

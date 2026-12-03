@@ -1510,14 +1510,14 @@ mod backup_strip_style_tests {
             ),
             (
                 coincube_ui::locale::Language::English,
-                "Recovery Kit not checked",
-                "Recovery Kit not checked",
+                "Kit not checked",
+                "Kit not checked",
                 "Review",
             ),
             (
                 coincube_ui::locale::Language::Spanish,
-                "Recovery Kit not checked",
-                "Kit de recuperación sin comprobar",
+                "Kit not checked",
+                "Kit sin comprobar",
                 "Revisar",
             ),
         ];

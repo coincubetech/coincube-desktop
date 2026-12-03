@@ -202,7 +202,7 @@ pub fn kit_badge(facts: KitFacts) -> KitBadge {
 pub fn backup_attention_label(presence: KitPresence, backed_up: bool) -> Option<&'static str> {
     match (presence, backed_up) {
         (KitPresence::Absent, false) => Some("No Recovery Kit"),
-        (KitPresence::Unknown, false) => Some("Recovery Kit not checked"),
+        (KitPresence::Unknown, false) => Some("Kit not checked"),
         _ => None,
     }
 }
