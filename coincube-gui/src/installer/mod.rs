@@ -481,6 +481,9 @@ pub enum UserFlow {
     /// read its header.
     RestoreFromRecoveryKitFile {
         kit: KitFileSource,
+        /// The plan's Cube limit, which the kit file step checks against
+        /// this network's Cubes once the kit opens.
+        limit: crate::installer::step::recovery_kit_file_restore::KitFileCubeLimit,
     },
     /// W15 — restore the Wallet Descriptor only, from a running
     /// Cube. Assumes the Cube's seed is already on disk (the user
@@ -1240,11 +1243,12 @@ impl Installer {
                     // Connect. There is no Connect step, so a kit with a
                     // Vault goes to the node choice every local Vault
                     // makes, and a seed-only kit skips straight to Final.
-                    UserFlow::RestoreFromRecoveryKitFile { kit } => vec![
+                    UserFlow::RestoreFromRecoveryKitFile { kit, limit } => vec![
                         RecoveryKitFileRestoreStep::new(
                             kit,
                             chain,
                             context.coincube_directory.network_directory(chain),
+                            limit,
                         )
                         .into(),
                         // As for W13: after the kit is open, before anything
@@ -5477,7 +5481,10 @@ mod kit_file_restore_flow_tests {
         Installer::try_new_for_chain(
             root.clone(),
             chain,
-            UserFlow::RestoreFromRecoveryKitFile { kit },
+            UserFlow::RestoreFromRecoveryKitFile {
+                kit,
+                limit: fixtures::roomy_limit(),
+            },
             false,
             None,
             None,
@@ -5887,6 +5894,7 @@ mod kit_file_restore_flow_tests {
                 chain,
                 UserFlow::RestoreFromRecoveryKitFile {
                     kit: fixtures::kit_source(chain.api_str(), true),
+                    limit: fixtures::roomy_limit(),
                 },
                 false,
                 None,

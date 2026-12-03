@@ -11436,6 +11436,7 @@ mod kit_file_restore_exit_tests {
             fixtures::CHAIN,
             UserFlow::RestoreFromRecoveryKitFile {
                 kit: fixtures::kit_source(fixtures::here(), true),
+                limit: fixtures::roomy_limit(),
             },
             false,
             None,

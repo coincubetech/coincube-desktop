@@ -118,6 +118,49 @@ pub struct OpenedKit {
     /// The Cube already on this device with the kit's id or its master
     /// seed, when there is one.
     existing: Option<ExistingCube>,
+    /// The owner each Cube recorded on this network has, as read with
+    /// `existing`: what the plan's Cube limit is checked against.
+    owners_here: Vec<Option<settings::ConnectOwner>>,
+}
+
+/// The plan's Cube limit as the Launcher knew it when it started the
+/// restore. The step counts this network's Cubes again from disk after the
+/// kit opens, so a Cube another window added since is counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KitFileCubeLimit {
+    /// Cubes the plan allows on this network.
+    pub limit: usize,
+    /// Cubes registered in Connect for this network but not on this device.
+    pub remote: usize,
+    /// The plan, for the refusal's words.
+    pub tier: crate::app::settings::global::AccountTier,
+    /// Whether a Connect account is signed in, and which: Cubes another
+    /// account owns are hidden from the list and not counted, as the
+    /// Launcher counts.
+    pub signed_in: bool,
+    pub user_id: Option<u32>,
+}
+
+impl KitFileCubeLimit {
+    /// The refusal when restoring a new Cube would pass the limit, given
+    /// the owners of the Cubes on this network; `None` while there is room.
+    fn refusal(&self, chain: ChainId, owners: &[Option<settings::ConnectOwner>]) -> Option<String> {
+        let local = owners
+            .iter()
+            .filter(|owner| {
+                !settings::cube_hidden_from_account(owner.as_ref(), self.signed_in, self.user_id)
+            })
+            .count();
+        (local + self.remote >= self.limit).then(|| {
+            crate::home::cube_limit_refusal(
+                crate::home::launcher_network_name(chain),
+                Some(local),
+                self.remote,
+                self.limit,
+                self.tier,
+            )
+        })
+    }
 }
 
 /// A Cube on this device that already is the kit's Cube: it has the kit's
@@ -152,6 +195,9 @@ pub enum Refusal {
     /// This device's record of its Cubes could not be read, so whether the
     /// kit's Cube is already here is not known.
     CubesUnreadable,
+    /// The kit's Cube is new here and the plan's Cube limit for this network
+    /// is reached; the refusal in Create's words.
+    AtLimit(String),
 }
 
 impl Refusal {
@@ -182,6 +228,7 @@ impl Refusal {
                 "Couldn't read the Cubes on this device. Nothing was restored.",
             )
             .to_owned(),
+            Self::AtLimit(why) => why.clone(),
         }
     }
 }
@@ -230,6 +277,9 @@ pub struct RecoveryKitFileRestoreStep {
     /// Where this network's Cubes are recorded, to tell whether the kit's
     /// Cube is already here.
     network_dir: NetworkDirectory,
+    /// The plan's Cube limit, checked after the kit opens and before
+    /// anything is written.
+    limit: KitFileCubeLimit,
     phase: Phase,
     /// The attempt in flight while the phase is `Decrypting`.
     attempt: Option<u64>,
@@ -237,7 +287,12 @@ pub struct RecoveryKitFileRestoreStep {
 }
 
 impl RecoveryKitFileRestoreStep {
-    pub fn new(kit: KitFileSource, chain: ChainId, network_dir: NetworkDirectory) -> Self {
+    pub fn new(
+        kit: KitFileSource,
+        chain: ChainId,
+        network_dir: NetworkDirectory,
+        limit: KitFileCubeLimit,
+    ) -> Self {
         // The Launcher checked the header before starting the restore. Check
         // again: the step must hold on its own.
         let (header, phase) = match kit.header() {
@@ -256,6 +311,7 @@ impl RecoveryKitFileRestoreStep {
             header,
             chain,
             network_dir,
+            limit,
             phase,
             attempt: None,
             password: Zeroizing::new(String::new()),
@@ -299,11 +355,21 @@ impl RecoveryKitFileRestoreStep {
         }
         self.attempt = None;
         self.phase = match result {
+            // Already here comes first: a Cube already on this device adds
+            // nothing, so the limit does not apply to it.
             Ok(OpenedKit {
                 existing: Some(cube),
                 ..
             }) => Phase::Exists(cube),
-            Ok(OpenedKit { seed, wallet, .. }) => Phase::Ready { seed, wallet },
+            Ok(OpenedKit {
+                seed,
+                wallet,
+                owners_here,
+                ..
+            }) => match self.limit.refusal(self.chain, &owners_here) {
+                Some(why) => Phase::Refused(Refusal::AtLimit(why)),
+                None => Phase::Ready { seed, wallet },
+            },
             // A wrong password and a damaged file are one answer by design.
             Err(OpenError::Kit(KitFileError::BadPasswordOrCorrupt | KitFileError::Damaged)) => {
                 Phase::Password { failed: true }
@@ -353,11 +419,13 @@ pub(crate) fn open_kit(
     )
     .ok()
     .map(|master| crate::signer::Signer::new(master).fingerprint());
-    let existing = existing_cube(network_dir, &unpacked.seed.cube.uuid, seed_fingerprint)?;
+    let (existing, owners_here) =
+        existing_cube(network_dir, &unpacked.seed.cube.uuid, seed_fingerprint)?;
     Ok(OpenedKit {
         seed: unpacked.seed,
         wallet: unpacked.wallet,
         existing,
+        owners_here,
     })
 }
 
@@ -376,7 +444,7 @@ fn existing_cube(
     network_dir: &NetworkDirectory,
     cube_id: &str,
     seed_fingerprint: Option<coincube_core::miniscript::bitcoin::bip32::Fingerprint>,
-) -> Result<Option<ExistingCube>, OpenError> {
+) -> Result<(Option<ExistingCube>, Vec<Option<settings::ConnectOwner>>), OpenError> {
     // No settings file is a network with no Cubes. Asking the loader would
     // spend its retry budget on a file that is not there.
     if !network_dir
@@ -384,7 +452,7 @@ fn existing_cube(
         .join(settings::SETTINGS_FILE_NAME)
         .exists()
     {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let cubes = settings::Settings::from_file(network_dir)
         .map_err(|_| OpenError::CubesUnreadable)?
@@ -392,14 +460,19 @@ fn existing_cube(
     let same_seed = |cube: &settings::CubeSettings| {
         seed_fingerprint.is_some() && cube.master_signer_fingerprint == seed_fingerprint
     };
-    Ok(cubes
+    let existing = cubes
         .iter()
         .find(|cube| cube.id == cube_id)
         .or_else(|| cubes.iter().find(|cube| same_seed(cube)))
         .map(|cube| ExistingCube {
             id: cube.id.clone(),
             name: cube.name.clone(),
-        }))
+        });
+    let owners = cubes
+        .iter()
+        .map(|cube| cube.connect_owner.clone())
+        .collect();
+    Ok((existing, owners))
 }
 
 /// The wallet part a file restore brings back. An imported Bitcoin wallet's
@@ -690,8 +763,19 @@ pub(crate) mod tests {
         assert!(step.attempt.is_none());
     }
 
+    /// A limit with room to spare, for tests about something else.
+    pub(crate) fn roomy_limit() -> KitFileCubeLimit {
+        KitFileCubeLimit {
+            limit: 10,
+            remote: 0,
+            tier: crate::app::settings::global::AccountTier::Estate,
+            signed_in: false,
+            user_id: None,
+        }
+    }
+
     fn step_for(kit: KitFileSource, dir: &TempDir) -> RecoveryKitFileRestoreStep {
-        RecoveryKitFileRestoreStep::new(kit, CHAIN, dir.network_dir())
+        RecoveryKitFileRestoreStep::new(kit, CHAIN, dir.network_dir(), roomy_limit())
     }
 
     fn hardware_wallets() -> HardwareWallets {
@@ -888,6 +972,117 @@ pub(crate) mod tests {
         assert!(!step.apply(&mut ctx));
         assert_untouched(&ctx);
         assert_nothing_on_disk(&dir);
+    }
+
+    /// A full plan: a kit whose Cube is new here is refused once it opens,
+    /// in Create's words, and nothing is written; one whose Cube is already
+    /// here still reaches "already on this device". Cubes another Connect
+    /// account owns are not counted, as the Launcher does not count them.
+    #[tokio::test]
+    async fn a_new_cube_past_the_plan_limit_is_refused_after_the_kit_opens() {
+        use crate::app::settings::global::AccountTier;
+        let full = KitFileCubeLimit {
+            limit: 1,
+            remote: 0,
+            tier: AccountTier::Free,
+            signed_in: true,
+            user_id: Some(7),
+        };
+        let mine = |id: &str| {
+            let mut cube =
+                settings::CubeSettings::new_with_raw_id(id.to_string(), id.to_string(), CHAIN);
+            cube.connect_owner = Some(settings::ConnectOwner {
+                user_id: 7,
+                email: "founder@example.com".to_string(),
+            });
+            cube
+        };
+        let theirs = |id: &str| {
+            let mut cube =
+                settings::CubeSettings::new_with_raw_id(id.to_string(), id.to_string(), CHAIN);
+            cube.connect_owner = Some(settings::ConnectOwner {
+                user_id: 99,
+                email: "someone@example.com".to_string(),
+            });
+            cube
+        };
+        async fn with_cubes(dir: &TempDir, cubes: Vec<settings::CubeSettings>) -> Vec<u8> {
+            let network_dir = dir.network_dir();
+            network_dir.init().unwrap();
+            settings::update_settings_file(&network_dir, |mut settings| {
+                settings.cubes.extend(cubes.iter().cloned());
+                Some(settings)
+            })
+            .await
+            .unwrap();
+            std::fs::read(network_dir.path().join(settings::SETTINGS_FILE_NAME)).unwrap()
+        }
+
+        // Full with one of this account's Cubes: the kit's new Cube is refused.
+        let dir = TempDir::new("at-limit");
+        let before = with_cubes(&dir, vec![mine("other-cube")]).await;
+        let mut step = RecoveryKitFileRestoreStep::new(
+            kit_source(here(), true),
+            CHAIN,
+            dir.network_dir(),
+            full.clone(),
+        );
+        open_with(&mut step, password().as_str());
+        let Phase::Refused(Refusal::AtLimit(why)) = &step.phase else {
+            panic!("refused at the limit");
+        };
+        assert!(why.starts_with("Cube limit reached."), "{}", why);
+        assert_eq!(Refusal::AtLimit(why.clone()).message(CHAIN), *why);
+        assert!(step.password.is_empty());
+        let mut ctx = context(&dir);
+        assert!(!step.apply(&mut ctx));
+        assert_untouched(&ctx);
+        let settings_path = dir.network_dir().path().join(settings::SETTINGS_FILE_NAME);
+        assert_eq!(
+            std::fs::read(&settings_path).unwrap(),
+            before,
+            "nothing written"
+        );
+
+        // Full, but the kit's Cube is the one already here.
+        let dir = TempDir::new("at-limit-exists");
+        let _ = with_cubes(&dir, vec![mine(CUBE_UUID)]).await;
+        let mut step = RecoveryKitFileRestoreStep::new(
+            kit_source(here(), true),
+            CHAIN,
+            dir.network_dir(),
+            full.clone(),
+        );
+        open_with(&mut step, password().as_str());
+        assert!(
+            matches!(&step.phase, Phase::Exists(ExistingCube { id, .. }) if id == CUBE_UUID),
+            "already here wins over the limit"
+        );
+
+        // Another account's Cube does not fill this account's plan.
+        let dir = TempDir::new("at-limit-hidden");
+        let _ = with_cubes(&dir, vec![theirs("their-cube")]).await;
+        let mut step = RecoveryKitFileRestoreStep::new(
+            kit_source(here(), true),
+            CHAIN,
+            dir.network_dir(),
+            full.clone(),
+        );
+        open_with(&mut step, password().as_str());
+        assert!(matches!(step.phase, Phase::Ready { .. }));
+
+        // Connect-only Cubes count toward it.
+        let dir = TempDir::new("at-limit-remote");
+        let mut remote_full = full.clone();
+        remote_full.remote = 1;
+        let mut step = RecoveryKitFileRestoreStep::new(
+            kit_source(here(), true),
+            CHAIN,
+            dir.network_dir(),
+            remote_full,
+        );
+        open_with(&mut step, password().as_str());
+        assert!(matches!(step.phase, Phase::Refused(Refusal::AtLimit(_))));
     }
 
     #[tokio::test]
@@ -1187,7 +1382,8 @@ pub(crate) mod tests {
         let kit = imported_kit_source();
         // The header cannot say what kind of wallet the kit holds.
         assert!(kit.header().unwrap().includes_wallet_descriptor);
-        let mut step = RecoveryKitFileRestoreStep::new(kit, ChainId::Bitcoin, network_dir);
+        let mut step =
+            RecoveryKitFileRestoreStep::new(kit, ChainId::Bitcoin, network_dir, roomy_limit());
         open_with(&mut step, password().as_str());
         let Phase::Ready { wallet, .. } = &step.phase else {
             panic!("an imported wallet kit opens to Ready");

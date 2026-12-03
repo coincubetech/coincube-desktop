@@ -17,7 +17,7 @@ use iced::{advanced::widget::Id, widget::Space, Alignment, Length, Task};
 use super::{create_journey_focus, restore_frame, Home, Message, State, ViewMessage};
 use crate::chain::{ChainId, ChainIdExt};
 use crate::installer::{
-    step::recovery_kit_file_restore::{header_refusal, Refusal},
+    step::recovery_kit_file_restore::{header_refusal, KitFileCubeLimit, Refusal},
     KitFileSource, UserFlow,
 };
 use crate::services::recovery::{KitFileError, KitFileHeader, KIT_FILE_EXTENSION};
@@ -59,6 +59,14 @@ pub(super) struct KitFilePick {
 impl Home {
     /// Whether the kit file path can open on the current network. This
     /// build's Bitcoin Blake2b Cubes come back through Connect alone.
+    /// The kit file path opens where it is not closed on this network and
+    /// the plan has a Cube slot left, as Import and the phrase restore. The
+    /// installer's step checks the limit again from disk once the kit opens.
+    pub(super) fn can_start_kit_file_restore(&self) -> bool {
+        self.kit_file_restore_reason().is_none()
+            && !super::launcher_catalog::project(self).at_limit()
+    }
+
     pub(super) fn kit_file_restore_reason(&self) -> Option<&'static str> {
         self.network
             .is_blake2b()
@@ -81,6 +89,7 @@ impl Home {
             KitFileMessage::Show => {
                 if self.creating_cube
                     || self.kit_file_restore_reason().is_some()
+                    || !self.can_start_kit_file_restore()
                     || !matches!(self.state, State::Cubes { .. } | State::NoCube { .. })
                 {
                     return Task::none();
@@ -163,13 +172,25 @@ impl Home {
             return switch;
         }
         let datadir = self.datadir_path.clone();
+        // The plan's limit goes with the kit. The step counts this
+        // network's Cubes from disk once the kit opens, after it has seen
+        // whether the kit's Cube is already here, so a count the Launcher
+        // has not read yet (just switched) or that went stale does not
+        // decide.
+        let limit = KitFileCubeLimit {
+            limit: self.cube_limit(),
+            remote: self.cube_usage(chain).1,
+            tier: self.account_tier,
+            signed_in: self.connect_account.authenticated_client().is_some(),
+            user_id: self.connect_account.user.as_ref().map(|user| user.id),
+        };
         // No Connect client: this restore needs none and is handed none.
         Task::batch([
             switch,
             Task::done(Message::Install(
                 datadir,
                 chain,
-                UserFlow::RestoreFromRecoveryKitFile { kit },
+                UserFlow::RestoreFromRecoveryKitFile { kit, limit },
                 None,
             )),
         ])
@@ -770,6 +791,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The restore carries the plan's limit to the installer's step, which
+    /// counts this network's Cubes again once the kit opens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_kit_file_restore_carries_the_plan_limit() {
+        let mut home = new_home();
+        home.server_cube_limit = Some(5);
+        let mut home = at_file_step(home);
+        let started = chosen(&mut home, Some(Ok(kit(ChainId::Bitcoin, true)))).await;
+        let limits: Vec<_> = started
+            .iter()
+            .filter_map(|message| match message {
+                Message::Install(_, _, UserFlow::RestoreFromRecoveryKitFile { limit, .. }, _) => {
+                    Some(limit.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(limits.len(), 1, "one restore started");
+        assert_eq!(limits[0].limit, 5);
+        assert_eq!(limits[0].remote, 0);
+        assert!(!limits[0].signed_in);
     }
 
     /// Recovery phrase from the kit file step drops the step and its waiting

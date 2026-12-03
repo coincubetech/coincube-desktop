@@ -64,6 +64,8 @@ mod launcher_activity;
 pub(crate) mod launcher_capture;
 mod launcher_catalog;
 mod launcher_chrome;
+/// The network names the Launcher uses, for the kit file restore's limit copy.
+pub(crate) use launcher_chrome::network_name as launcher_network_name;
 pub(crate) mod launcher_coin;
 mod launcher_gpu;
 pub(crate) mod launcher_opening;
@@ -1012,73 +1014,25 @@ impl Home {
     /// for a sync refusal, which may be listed from another network.
     fn cube_limit_summary(&self, chain: ChainId) -> String {
         let (local, remote) = self.cube_usage(chain);
-        let name = launcher_chrome::network_name(chain);
-        let limit = self.cube_limit();
-        let tier = self.account_tier.display_name();
-        let Some(local) = local else {
-            return localized_format!(
-                "{name}: {remote} Cubes registered in Connect, of {limit} on the \
-                 {tier} plan; this device's Cubes there could not be counted.",
-                "{name}: {remote} Cubes registrados en Connect, de {limit} en el plan \
-                 {tier}; no se pudieron contar los Cubes de este dispositivo en esa red."
-            );
-        };
-        let total = local + remote;
-        let mut summary = if total > limit {
-            // Already over (the limit dropped, or the plan changed): say how
-            // many the plan includes rather than an impossible ratio.
-            if total == 1 {
-                localized_format!(
-                    "You have {total} Cube on {name}; {tier} includes {limit}",
-                    "Tienes {total} Cube en {name}; {tier} incluye {limit}"
-                )
-            } else {
-                localized_format!(
-                    "You have {total} Cubes on {name}; {tier} includes {limit}",
-                    "Tienes {total} Cubes en {name}; {tier} incluye {limit}"
-                )
-            }
-        } else {
-            localized_format!(
-                "{name}: {}/{limit} Cubes on the {tier} plan",
-                "{name}: {}/{limit} Cubes en el plan {tier}",
-                total
-            )
-        };
-        if remote > 0 {
-            summary.push_str(&localized_format!(
-                ", {} of them registered in Connect but not on this device",
-                ", {} de ellos registrados en Connect pero no en este dispositivo",
-                remote
-            ));
-        }
-        summary.push('.');
-        summary
+        cube_limit_summary(
+            launcher_chrome::network_name(chain),
+            local,
+            remote,
+            self.cube_limit(),
+            self.account_tier,
+        )
     }
 
     /// The Create Cube refusal at the limit, stored from `update()` in the
     /// window's language.
     fn cube_limit_error(&self) -> String {
-        // Over the limit after a plan change or the 1/3/10 limits: every
-        // existing Cube keeps working (billing v2 decision 8, I8); only new
-        // Cubes are blocked.
-        if self.account_tier == AccountTier::Estate {
-            // The top plan has nothing to upgrade to.
-            return localized_format!(
-                "Cube limit reached. {} Existing Cubes keep working. Delete a \
-                 Cube on this network to create more.",
-                "Alcanzaste el límite de Cubes. {} Los Cubes existentes siguen \
-                 funcionando. Elimina un Cube de esta red para crear más.",
-                self.cube_limit_summary(self.network),
-            );
-        }
-        localized_format!(
-            "Cube limit reached. {} Existing Cubes keep working. Upgrade your \
-             Connect account or delete a Cube on this network to create more.",
-            "Alcanzaste el límite de Cubes. {} Los Cubes existentes siguen \
-             funcionando. Mejora tu plan de Connect o elimina un Cube de esta \
-             red para crear más.",
-            self.cube_limit_summary(self.network),
+        let (local, remote) = self.cube_usage(self.network);
+        cube_limit_refusal(
+            launcher_chrome::network_name(self.network),
+            local,
+            remote,
+            self.cube_limit(),
+            self.account_tier,
         )
     }
 
@@ -6751,18 +6705,26 @@ impl Home {
             ViewMessage::RestoreFromAnyRecoveryKit,
         ));
         let on_kit_file = self.restore_kit_file.is_some() && !importing;
-        nav = nav.push(item(
-            RESTORE_KIT_FILE_ID,
-            localized_copy("Recovery Kit file"),
-            (!on_kit_file)
-                .then(|| {
-                    self.kit_file_restore_reason()
-                        .map(|why| localized_copy(why).to_owned())
-                })
-                .flatten(),
-            on_kit_file,
-            ViewMessage::RestoreKitFile(KitFileMessage::Show),
-        ));
+        nav = nav.push(
+            item(
+                RESTORE_KIT_FILE_ID,
+                localized_copy("Recovery Kit file"),
+                (!on_kit_file)
+                    .then(|| {
+                        self.kit_file_restore_reason()
+                            .map(|why| localized_copy(why).to_owned())
+                    })
+                    .flatten(),
+                on_kit_file,
+                ViewMessage::RestoreKitFile(KitFileMessage::Show),
+            )
+            // A full plan closes it too, as it closes Import, without a line
+            // under it: the Overview says why.
+            .on_press_maybe(
+                (!locked && !on_kit_file && self.can_start_kit_file_restore())
+                    .then_some(ViewMessage::RestoreKitFile(KitFileMessage::Show)),
+            ),
+        );
         // After both Recovery Kit paths, as under Advanced restore on the
         // Overview, where it is the secondary path.
         nav = nav.push(
@@ -6973,7 +6935,9 @@ impl Home {
                             .style(theme::text::warning)
                             .into()
                     }),
-                    why.is_none()
+                    // A full plan closes it too, as it closes Import: the
+                    // Overview's limit line says why.
+                    self.can_start_kit_file_restore()
                         .then_some(ViewMessage::RestoreKitFile(KitFileMessage::Show)),
                 )
             }
@@ -9084,6 +9048,91 @@ fn local_restore_layout<'a>(
         .push(Container::new(count).center_x(Length::Fill))
         .push(Stack::new().push(section_base).push(overlay_layer))
         .into()
+}
+
+/// "Bitcoin mainnet: 7/7 Cubes on the Estate plan, 2 of them not on this
+/// device." for a network named `name` with `local` Cubes on this device
+/// (`None` when they could not be counted) and `remote` registered in
+/// Connect only. Shared by the Launcher and the kit file restore step.
+pub(crate) fn cube_limit_summary(
+    name: &str,
+    local: Option<usize>,
+    remote: usize,
+    limit: usize,
+    tier: AccountTier,
+) -> String {
+    let tier = tier.display_name();
+    let Some(local) = local else {
+        return localized_format!(
+            "{name}: {remote} Cubes registered in Connect, of {limit} on the \
+                 {tier} plan; this device's Cubes there could not be counted.",
+            "{name}: {remote} Cubes registrados en Connect, de {limit} en el plan \
+                 {tier}; no se pudieron contar los Cubes de este dispositivo en esa red."
+        );
+    };
+    let total = local + remote;
+    let mut summary = if total > limit {
+        // Already over (the limit dropped, or the plan changed): say how
+        // many the plan includes rather than an impossible ratio.
+        if total == 1 {
+            localized_format!(
+                "You have {total} Cube on {name}; {tier} includes {limit}",
+                "Tienes {total} Cube en {name}; {tier} incluye {limit}"
+            )
+        } else {
+            localized_format!(
+                "You have {total} Cubes on {name}; {tier} includes {limit}",
+                "Tienes {total} Cubes en {name}; {tier} incluye {limit}"
+            )
+        }
+    } else {
+        localized_format!(
+            "{name}: {}/{limit} Cubes on the {tier} plan",
+            "{name}: {}/{limit} Cubes en el plan {tier}",
+            total
+        )
+    };
+    if remote > 0 {
+        summary.push_str(&localized_format!(
+            ", {} of them registered in Connect but not on this device",
+            ", {} de ellos registrados en Connect pero no en este dispositivo",
+            remote
+        ));
+    }
+    summary.push('.');
+    summary
+}
+
+/// The refusal at the plan's Cube limit, in the window's language: Create's
+/// words, which the phrase restore and the kit file restore use too.
+pub(crate) fn cube_limit_refusal(
+    name: &str,
+    local: Option<usize>,
+    remote: usize,
+    limit: usize,
+    tier: AccountTier,
+) -> String {
+    // Over the limit after a plan change or the 1/3/10 limits: every
+    // existing Cube keeps working (billing v2 decision 8, I8); only new
+    // Cubes are blocked.
+    if tier == AccountTier::Estate {
+        // The top plan has nothing to upgrade to.
+        return localized_format!(
+            "Cube limit reached. {} Existing Cubes keep working. Delete a \
+                 Cube on this network to create more.",
+            "Alcanzaste el límite de Cubes. {} Los Cubes existentes siguen \
+                 funcionando. Elimina un Cube de esta red para crear más.",
+            cube_limit_summary(name, local, remote, limit, tier),
+        );
+    }
+    localized_format!(
+        "Cube limit reached. {} Existing Cubes keep working. Upgrade your \
+             Connect account or delete a Cube on this network to create more.",
+        "Alcanzaste el límite de Cubes. {} Los Cubes existentes siguen \
+             funcionando. Mejora tu plan de Connect o elimina un Cube de esta \
+             red para crear más.",
+        cube_limit_summary(name, local, remote, limit, tier),
+    )
 }
 
 fn has_existing_wallet(data_dir: &CoincubeDirectory, network: impl Into<ChainId>) -> bool {

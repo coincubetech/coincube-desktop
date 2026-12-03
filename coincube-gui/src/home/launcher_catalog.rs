@@ -7648,6 +7648,56 @@ pub(crate) mod tests {
         );
     }
 
+    /// The kit file path closes at a full plan as Import and the phrase
+    /// restore do: its Overview row and path list item cannot be pressed
+    /// and a stale Show opens nothing. Signed out, the plan this window
+    /// last knew (Free unless told otherwise) sets the limit, as for them.
+    #[test]
+    fn the_kit_file_path_closes_at_a_full_plan() {
+        let start = super::super::RESTORE_START_FILE_ID;
+        let nav = super::super::RESTORE_KIT_FILE_ID;
+        let mut home = home_with(&[("a", "Alpha"), ("b", "Beta")]);
+        assert!(!home.connect_account.is_authenticated());
+        home.server_cube_limit = Some(3);
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        assert!(home.can_start_kit_file_restore());
+        for target in [start, nav] {
+            assert!(
+                matches!(
+                    press_in_journey(&home, target).as_slice(),
+                    [ViewMessage::RestoreKitFile(
+                        super::super::KitFileMessage::Show
+                    )]
+                ),
+                "{}",
+                target
+            );
+        }
+
+        home.server_cube_limit = Some(2);
+        assert!(project(&home).at_limit());
+        assert!(!home.can_start_kit_file_restore());
+        assert!(!home.can_start_bitcoin_import());
+        assert!(!home.can_start_phrase_restore());
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+        let _ = home.update(Message::View(ViewMessage::RestoreKitFile(
+            super::super::KitFileMessage::Show,
+        )));
+        assert!(
+            home.restore_kit_file.is_none(),
+            "a stale Show opens nothing"
+        );
+
+        // Signed out with no plan seen, the Free plan's limit applies.
+        let mut home = home_with(&[("a", "Alpha")]);
+        home.server_cube_limit = None;
+        home.account_tier = crate::app::settings::global::AccountTier::Free;
+        let full = home.account_tier.cube_limit() <= 1;
+        assert_eq!(!home.can_start_kit_file_restore(), full);
+        assert_eq!(!home.can_start_bitcoin_import(), full);
+    }
+
     /// The design's Recovery Kit and Recover with phone paths: the Kit
     /// path opens the installer's sign-in and Cube picker; the phone path
     /// lists only Cubes a phone can recover.
