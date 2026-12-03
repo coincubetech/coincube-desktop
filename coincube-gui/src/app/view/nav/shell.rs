@@ -902,7 +902,7 @@ fn backup_attention_style(
     }
 }
 
-/// `.attn`: one line in the sidebar, a warn dot, "No Recovery Kit" in
+/// `.attn`: one row in the sidebar, a warn dot, the backup status in
 /// the ink and "Review" in the muted ink, on the 13px step. The warning
 /// lives in the dot; the row has no box (see [`backup_attention_style`]).
 fn backup_attention<'a>(label: &'static str) -> Element<'a, Message> {
@@ -1499,21 +1499,35 @@ mod backup_strip_style_tests {
             (
                 coincube_ui::locale::Language::English,
                 "No Recovery Kit",
+                "No Recovery Kit",
                 "Review",
             ),
             (
                 coincube_ui::locale::Language::Spanish,
+                "No Recovery Kit",
                 "Sin Kit de recuperación",
                 "Revisar",
             ),
+            (
+                coincube_ui::locale::Language::English,
+                "Recovery Kit not checked",
+                "Recovery Kit not checked",
+                "Review",
+            ),
+            (
+                coincube_ui::locale::Language::Spanish,
+                "Recovery Kit not checked",
+                "Kit de recuperación sin comprobar",
+                "Revisar",
+            ),
         ];
-        for (width, (language, label, review)) in [FULL_WIDTH, COMPACT_WIDTH]
+        for (width, (language, source_label, label, review)) in [FULL_WIDTH, COMPACT_WIDTH]
             .iter()
             .copied()
             .flat_map(|width| cases.iter().copied().map(move |case| (width, case)))
         {
             let texts = coincube_ui::locale::render_in(language, || {
-                let mut element = backup_attention("No Recovery Kit");
+                let mut element = backup_attention(source_label);
                 let mut tree = Tree::new(element.as_widget());
                 let node = element.as_widget_mut().layout(
                     &mut tree,

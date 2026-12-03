@@ -2012,9 +2012,10 @@ mod backup_attention_tests {
 
     #[test]
     fn registered_cube_warns_while_signed_out_until_a_kit_is_known() {
-        let mut cube = cache(None, false);
-        cube.connect_registered = true;
-        cube.current_cube_server_id = None;
+        let mut cube = Cache {
+            connect_registered: true,
+            ..Cache::default()
+        };
         let page = sidebar(&cube, Language::English);
         assert!(page.contains("Recovery Kit not checked") && page.contains("Review"));
         assert!(!page.contains("No Recovery Kit"));
