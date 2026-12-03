@@ -3254,6 +3254,10 @@ impl Home {
         self.pending_bitcoin_import = None;
         self.restore_hub = false;
         self.restore_phone = false;
+        // The kit file step's pick and any file waiting in it go too, as
+        // Import, phone, Create and Overview drop them: a later return to
+        // the hub must not reopen it with the old file attached.
+        self.restore_kit_file = None;
         self.passkey_mode = false;
         self.clear_recovery_words();
         self.create_cube_name = coincube_ui::component::form::Value {
@@ -3344,6 +3348,8 @@ impl Home {
         self.restore_existing = None;
         self.restore_hub = true;
         self.restore_phone = false;
+        // Back on the Overview, never on a kit file step.
+        self.restore_kit_file = None;
         self.state = State::NoCube { create_cube: true };
     }
 

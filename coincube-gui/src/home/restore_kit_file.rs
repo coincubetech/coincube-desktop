@@ -772,6 +772,41 @@ mod tests {
         }
     }
 
+    /// Recovery phrase from the kit file step drops the step and its waiting
+    /// file, so the header's switch to Bitcoin Blake2b (which closes the
+    /// phrase form back to the hub) lands on the Overview, not on the old
+    /// file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_phrase_restore_drops_the_kit_file_step_and_its_file() {
+        let datadir = tempfile::tempdir().unwrap();
+        let mut home = signed_in_home();
+        home.datadir_path = crate::dir::CoincubeDirectory::new(datadir.path().to_path_buf());
+        crate::home::tests::enable_btcb2(&mut home);
+        home.developer_mode = true;
+        home.refresh_displayed_networks();
+        let mut home = at_file_step(home);
+        let started = chosen(&mut home, Some(Ok(kit(ChainId::Testnet4, true)))).await;
+        assert!(installs(&started).is_empty());
+        assert!(
+            home.restore_kit_file.as_ref().unwrap().kit.is_some(),
+            "a kit waits"
+        );
+
+        // The path list's Recovery phrase.
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+        assert!(home.restore_kit_file.is_none());
+
+        // The header switches to Bitcoin Blake2b: the form closes to the hub.
+        let _ = home.update(Message::View(ViewMessage::SelectNetwork(
+            ChainId::BitcoinBlake2b,
+        )));
+        assert_eq!(home.network, ChainId::BitcoinBlake2b);
+        assert!(!home.local_restore);
+        assert!(home.restore_hub);
+        assert!(home.restore_kit_file.is_none(), "the old file is not back");
+    }
+
     /// The file step fits the smallest window, 1024×768, in both themes and
     /// both languages, in each of its states.
     #[tokio::test(flavor = "multi_thread")]
