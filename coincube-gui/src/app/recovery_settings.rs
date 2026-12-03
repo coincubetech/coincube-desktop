@@ -55,6 +55,19 @@ impl App {
         )
     }
 
+    /// Backup › Advanced › Vault descriptor. Reads the loaded Vault and
+    /// touches no Recovery Kit record.
+    pub(super) fn route_vault_descriptor(
+        &mut self,
+        msg: view::VaultDescriptorMessage,
+    ) -> Task<Message> {
+        crate::app::state::settings::vault_descriptor::update(
+            &mut self.panels.global_settings.vault_descriptor,
+            msg,
+            self.wallet.as_deref(),
+        )
+    }
+
     pub(super) fn route_recovery_alerts(
         &mut self,
         msg: view::RecoveryAlertsMessage,

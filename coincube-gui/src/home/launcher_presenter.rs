@@ -184,26 +184,13 @@ pub(super) fn local_wallets(cube: &crate::app::settings::CubeSettings) -> String
     }
 }
 
-/// Matches the Cube's own "Backup not confirmed" warning: `backed_up` is set
-/// once the user confirms the seed phrase backup. The Recovery Kit is a
-/// Connect fact and shows on the Recovery Kit line. A Cube with no recorded master
-/// seed (created before it was tracked, or elsewhere) may hold no seed on
-/// this device at all, so its status is unknown rather than a warning.
+/// The resting Cube's mark, by the same rule as the open Cube's sidebar
+/// warning: no Recovery Kit and a recovery phrase never confirmed.
 pub(super) fn backup_mark(cube: &crate::app::settings::CubeSettings) -> BackupMark {
-    if cube.backed_up {
-        BackupMark::Confirmed
-    } else if cube.master_signer_fingerprint.is_none() {
-        BackupMark::Unknown
+    if crate::app::settings::backup_needs_attention(cube.recovery_kit_badge(), cube.backed_up) {
+        BackupMark::NoKit
     } else {
-        BackupMark::NotConfirmed
-    }
-}
-
-pub(super) fn backup(cube: &crate::app::settings::CubeSettings) -> (&'static str, design::Tone) {
-    match backup_mark(cube) {
-        BackupMark::Confirmed => (CopyText::Confirmed.get(), design::Tone::Good),
-        BackupMark::NotConfirmed => ("Not confirmed", design::Tone::Warn),
-        BackupMark::Unknown => ("Status unknown", design::Tone::Muted),
+        BackupMark::Clear
     }
 }
 
@@ -406,7 +393,6 @@ fn detail_line<'a>(
 }
 
 fn details<'a>(row: &launcher_catalog::LocalRow<'_>, light: bool) -> Element<'a, ViewMessage> {
-    let (backup_text, backup_tone) = backup(row.cube);
     let mut content = Column::new()
         .spacing(14)
         .push(
@@ -446,12 +432,6 @@ fn details<'a>(row: &launcher_catalog::LocalRow<'_>, light: bool) -> Element<'a,
         .push(detail_line(
             localized_copy("Lock"),
             design::body(lock_state(row.open)).into(),
-        ))
-        .push(detail_line(
-            localized_copy("Seed phrase"),
-            design::body(backup_text)
-                .style(text_tone(backup_tone))
-                .into(),
         ))
         .push(detail_line(
             "Vault",
@@ -740,19 +720,12 @@ fn floor_details<'a>(
     light: bool,
 ) -> Element<'a, ViewMessage> {
     use coincube_ui::font;
-    let (backup_text, backup_tone) = backup(row.cube);
     let avatar = cube_mark::cube_mark(row.mark_style, row.mark_seed.as_deref(), 32.0);
     let facts = Column::new()
         .spacing(10)
         .push(face_fact(
             "Lock",
             face_words(lock_state(row.open), 14.0, font::REGULAR, false).into(),
-        ))
-        .push(face_fact(
-            "Seed phrase",
-            face_words(backup_text, 14.0, font::REGULAR, false)
-                .style(text_tone(backup_tone))
-                .into(),
         ))
         // The badge, then a registration refusal's reason. The face has no
         // room for the hint; the List shows it under the Cube's name.
@@ -1436,7 +1409,6 @@ fn face_text<'r>(row: &'r launcher_catalog::LocalRow<'_>) -> launcher_scene::Fac
     launcher_scene::FaceText {
         name: &row.name,
         lock: lock_state(row.open),
-        backup: backup(row.cube).0,
         connect: &row.kit_words,
         wallets: &row.wallets,
         passkey: row.cube.is_passkey_cube(),
@@ -2283,7 +2255,6 @@ fn lone_cube<'a, M: 'a>(
                 details: Some(launcher_scene::FaceText {
                     name: &name,
                     lock: lock_state(false),
-                    backup: backup(&cube).0,
                     connect: "Checking…",
                     wallets: &wallets,
                     passkey: cube.is_passkey_cube(),
@@ -2483,7 +2454,6 @@ fn floor_stage<'a, M: 'a + 'static>(
             details: faces.then_some(launcher_scene::FaceText {
                 name: &name,
                 lock: lock_state(false),
-                backup: context.backup,
                 connect: &context.connect,
                 wallets: &context.wallets,
                 passkey: cube.is_passkey_cube(),
@@ -3282,7 +3252,6 @@ mod tests {
             selected: selected.clone(),
             page: 0,
             selected_slot: 0,
-            backup: "Not confirmed",
             connect: "None — local only".into(),
             wallets: "Spark".into(),
             peers: vec![
@@ -3817,26 +3786,24 @@ mod tests {
         );
         let lock = "M7 11h10v9H7z";
         let attention = "M12 7.5v5.5";
-        let question = "M9.6 9.6a2.4";
-        // No master seed recorded for this Cube: this device cannot tell.
-        let unknown_backup = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
+        // No kit and no confirmed recovery phrase: the one warning.
+        let no_kit = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
         assert_eq!(unlock_prompt(&cube), "PIN prompt");
-        assert_eq!(backup(&cube), ("Status unknown", design::Tone::Muted));
-        assert!(unknown_backup.contains(lock));
-        assert!(unknown_backup.contains(question) && !unknown_backup.contains(attention));
+        assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
+        assert_eq!(launcher_gpu::marks(&cube).backup, BackupMark::NoKit);
+        assert!(no_kit.contains(lock) && no_kit.contains(attention));
 
-        cube.master_signer_fingerprint = Some([1, 2, 3, 4].into());
-        let unconfirmed = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
-        assert_eq!(backup(&cube), ("Not confirmed", design::Tone::Warn));
-        assert!(unconfirmed.contains(attention) && !unconfirmed.contains(question));
-        // A Recovery Kit is not the seed phrase backup the Cube asks for.
+        // A Recovery Kit clears it, whatever the phrase.
         cube.recovery_kit_password_backed_up = true;
-        assert_eq!(launcher_gpu::marks(&cube).backup, BackupMark::NotConfirmed);
+        assert_eq!(launcher_gpu::marks(&cube).backup, BackupMark::Clear);
+        let kit = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), true).unwrap();
+        assert!(!kit.contains(attention));
+        assert!(kit.contains("#202020"), "light ink");
 
+        // So does a phrase confirmed at creation, with no kit.
+        cube.recovery_kit_password_backed_up = false;
         cube.backed_up = true;
-        let recorded_backup = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), true).unwrap();
-        assert!(!recorded_backup.contains(attention) && !recorded_backup.contains(question));
-        assert!(recorded_backup.contains("#202020"), "light ink");
+        assert_eq!(launcher_gpu::marks(&cube).backup, BackupMark::Clear);
 
         cube.passkey_metadata = Some(crate::app::settings::PasskeyMetadata {
             credential_id: "fixture".into(),
@@ -4379,7 +4346,7 @@ mod tests {
             fingerprint: Some("12345678".into()),
         });
         let marks = launcher_gpu::marks(&cube);
-        assert!(marks.vault && marks.backup == BackupMark::Confirmed && !marks.passkey);
+        assert!(marks.vault && marks.backup == BackupMark::Clear && !marks.passkey);
         for light in [false, true] {
             let top = rest_face_svg(Face::Top, marks, light).unwrap();
             assert!(
@@ -4943,7 +4910,14 @@ mod tests {
                 assert!(mounted.contains("Everyday"));
                 assert!(mounted.contains("Travel"));
                 assert!(mounted.contains("Locked"));
-                assert!(mounted.contains("Status unknown"));
+                for gone in [
+                    "Seed phrase",
+                    "Confirmed",
+                    "Not confirmed",
+                    "Status unknown",
+                ] {
+                    assert!(!mounted.contains(gone), "{:?}", gone);
+                }
                 assert!(!mounted.contains("Balance"));
                 assert!(!mounted.contains("Checks passed"));
                 assert!(mounted.has_focus(search_id().into()));
@@ -5199,7 +5173,7 @@ mod tests {
                 assert!(mounted.contains("Not checked"));
                 assert!(mounted.contains("Open the Cube to check"));
                 assert!(mounted.contains("Recovery Kit available"));
-                // The seed phrase status left the rows for the details.
+                // No recovery phrase status anywhere on the Launcher.
                 assert!(!mounted.contains("Status unknown"));
                 assert!(!mounted.contains("Backup: "));
             }
@@ -5295,7 +5269,10 @@ mod tests {
         };
         // Once in its row and once in its details.
         assert_eq!(count("Vault not in kit"), 2);
-        assert!(mounted.contains("Seed phrase"));
+        // The badge stands for the backup; the phrase's own status is gone.
+        for gone in ["Seed phrase", "Confirmed", "Not confirmed"] {
+            assert!(!mounted.contains(gone), "{:?}", gone);
+        }
 
         // Signed in, and Connect refused this Cube: the reason stays in its
         // row and in its details, beside the badge.

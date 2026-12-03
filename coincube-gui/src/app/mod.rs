@@ -10085,24 +10085,6 @@ impl App {
                 }
             }
 
-            // Intercept the mnemonic backup completion so the "not backed up"
-            // warning banners on the Vault home screens disappear
-            // immediately. Route the message directly to the global settings
-            // panel (rather than `current_mut()`) so the backup flow still
-            // transitions to Completed and scrubs `backup_mnemonic` even if
-            // the user navigated away from Settings before the async write
-            // resolved.
-            msg @ Message::View(view::Message::Settings(
-                view::SettingsMessage::BackupMasterSeedUpdated,
-            )) => {
-                self.cache.current_cube_backed_up = true;
-                self.cube_settings.backed_up = true;
-                return self
-                    .panels
-                    .global_settings
-                    .update(self.daemon.clone(), &self.cache, msg);
-            }
-
             // Cube Recovery Kit dispatch. Handled at App level because
             // the handler needs the authenticated CoincubeClient, the
             // Connect numeric cube id, and the live Wallet — none of
@@ -10111,6 +10093,12 @@ impl App {
             // pattern at `state/connect/cube_members.rs:79`.
             Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(msg))) => {
                 return self.route_recovery_kit(msg);
+            }
+
+            // Backup › Advanced › Vault descriptor: the App holds the Vault
+            // whose descriptor is shown.
+            Message::View(view::Message::Settings(view::SettingsMessage::VaultDescriptor(msg))) => {
+                return self.route_vault_descriptor(msg);
             }
 
             // Inline Cube rename on Settings → Display & appearance. Mirrors

@@ -138,7 +138,6 @@ pub(crate) struct LauncherSceneContext {
     pub selected: CubeCatalogKey,
     pub page: usize,
     pub selected_slot: usize,
-    pub backup: &'static str,
     pub connect: String,
     pub wallets: String,
     pub peers: Vec<LauncherScenePeer>,
@@ -730,7 +729,6 @@ impl Home {
             selected: selected.key.clone(),
             page,
             selected_slot,
-            backup: super::launcher_presenter::backup(cube).0,
             connect: selected.kit_words.clone(),
             wallets: selected.wallets.clone(),
             peers,
@@ -1130,8 +1128,6 @@ impl Home {
 /// How the Connect state reads, and how strongly to tint it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tone {
-    Good,
-    Muted,
     Warn,
 }
 
@@ -1926,8 +1922,6 @@ fn tone_style(tone: Tone) -> impl Fn(&theme::Theme) -> iced::widget::text::Style
         let shell = theme.colors.shell;
         iced::widget::text::Style {
             color: Some(match tone {
-                Tone::Good => shell.good,
-                Tone::Muted => shell.muted,
                 Tone::Warn => shell.warn,
             }),
         }
@@ -1938,17 +1932,6 @@ fn muted(theme: &theme::Theme) -> iced::widget::text::Style {
     iced::widget::text::Style {
         color: Some(theme.colors.shell.muted),
     }
-}
-
-/// The Launcher presenter's Seed phrase line, in the List's tones.
-fn backup_caption(cube: &CubeSettings) -> (Tone, &'static str) {
-    let (text, tone) = super::launcher_presenter::backup(cube);
-    let tone = match tone {
-        coincube_ui::theme::design::Tone::Good => Tone::Good,
-        coincube_ui::theme::design::Tone::Warn => Tone::Warn,
-        _ => Tone::Muted,
-    };
-    (tone, text)
 }
 
 fn wallets_cell<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
@@ -2147,7 +2130,6 @@ fn detail_line<'a>(
 }
 
 fn details_panel<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
-    let (backup_tone, backup) = backup_caption(row.cube);
     Container::new(
         Column::new()
             .spacing(16)
@@ -2180,10 +2162,6 @@ fn details_panel<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
                 p2_regular(super::launcher_presenter::lock_state(row.open))
                     .style(muted)
                     .into(),
-            ))
-            .push(detail_line(
-                localized_copy("Seed phrase"),
-                p2_regular(backup).style(tone_style(backup_tone)).into(),
             ))
             .push(detail_line(
                 "Vault",
@@ -3409,16 +3387,6 @@ pub(crate) mod tests {
         let mut home = home_with(&[("a", "Alpha")]);
         assert_eq!(lock_state(project(&home).locals[0].open), "Locked");
         let cube = &mut cubes_mut(&mut home)[0];
-        // No master seed recorded for this Cube: this device cannot tell.
-        assert_eq!(backup_caption(cube), (Tone::Muted, "Status unknown"));
-        cube.master_signer_fingerprint = Some([1, 2, 3, 4].into());
-        // Matches the open Cube's "Backup not confirmed" warning.
-        assert_eq!(backup_caption(cube), (Tone::Warn, "Not confirmed"));
-        // A Recovery Kit is shown on the Recovery Kit line, not here.
-        cube.recovery_kit_password_backed_up = true;
-        assert_eq!(backup_caption(cube), (Tone::Warn, "Not confirmed"));
-        cube.backed_up = true;
-        assert_eq!(backup_caption(cube), (Tone::Good, "Confirmed"));
 
         // Spark comes with every mainnet Cube.
         assert_eq!(wallets(cube), "Spark");
@@ -3492,7 +3460,16 @@ pub(crate) mod tests {
             assert!(tree.has(&open_id(&key("a"))));
             assert!(tree.has(&details_open_id(&key("a"))));
             assert!(tree.contains("Locked"));
-            assert!(tree.contains("Status unknown"));
+            // The details no longer show the recovery phrase's status; the
+            // kit badge says it.
+            for gone in [
+                "Seed phrase",
+                "Confirmed",
+                "Not confirmed",
+                "Status unknown",
+            ] {
+                assert!(!tree.contains(gone), "details show {:?}", gone);
+            }
             // The presenter draws these rows: the network is a coin mark and
             // label in both layouts, the compact List captions its Wallets,
             // which the wide table puts in a column, and the Recovery Kit
@@ -3527,11 +3504,6 @@ pub(crate) mod tests {
                 "Recovery Kit badge outside the row at {:?}",
                 size
             );
-            // The seed phrase status is a detail now, not a row fact.
-            assert!(!tree
-                .text
-                .iter()
-                .any(|(value, bounds)| value.contains("Status unknown") && in_row(bounds)));
 
             let width = size.0 as f32 - 2.0 * GUTTER;
             let bounds = focus_bounds(layout(&project(&home), width), width);

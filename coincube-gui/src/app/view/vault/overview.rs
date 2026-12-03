@@ -244,14 +244,13 @@ pub(crate) fn protection_items(
     recovery.into_iter().chain(psbts).collect()
 }
 
-/// PSBTs waiting for signatures: pending, with the primary path short of
-/// its threshold. The same split PSBT proposals uses for "Not signed" and
-/// "Partially signed" (`view::vault::psbts`), so the two pages agree.
+/// PSBTs waiting for signatures: pending, and not counted as fully signed
+/// ([`crate::daemon::model::SpendTx::counted_ready`]). The same split PSBT
+/// proposals uses for "Ready to broadcast" (`view::vault::psbts`), so the
+/// two pages agree.
 pub(crate) fn waiting_for_signatures(txs: &[crate::daemon::model::SpendTx]) -> usize {
     txs.iter()
-        .filter(|tx| {
-            tx.status == crate::daemon::model::SpendStatus::Pending && tx.path_ready().is_none()
-        })
+        .filter(|tx| tx.status == crate::daemon::model::SpendStatus::Pending && !tx.counted_ready())
         .count()
 }
 
