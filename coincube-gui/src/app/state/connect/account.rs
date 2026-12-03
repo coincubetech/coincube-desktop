@@ -1655,6 +1655,13 @@ pub struct ConnectAccountPanel {
     /// the Tier-1 gate). Each `reload`/`invalidate` bumps this; `CubesLoaded`
     /// applies only when it still matches, so only the newest fetch wins.
     duress_cubes_seq: u64,
+    /// Advances when duress is turned off on this device. A server read of
+    /// the Duress state carries the value it began with, and is dropped if
+    /// this has moved since: begun before the disable, it still says
+    /// `enrolled`, and would put that back after the disable cleared it.
+    /// Not `session_generation`: a pending enrollment or disable result must
+    /// stay valid across it.
+    duress_state_seq: u64,
     /// Server-side duress state (enrolled / active), loaded on entering the
     /// Duress tab so the screen reflects the enabled state instead of the
     /// setup flow once duress is enrolled. `None` until the first fetch.
@@ -1754,6 +1761,7 @@ impl ConnectAccountPanel {
             duress_contacts: DuressContactsState::default(),
             duress_cubes: None,
             duress_cubes_seq: 0,
+            duress_state_seq: 0,
             duress_state: None,
             duress_locally_armed: false,
             renewal_banner_dismissed: false,
@@ -1913,7 +1921,7 @@ impl ConnectAccountPanel {
             .and_then(|dir| crate::services::duress::DuressLocalState::load(dir.path()).ok())
             .map(|st| st.enrolled)
             .unwrap_or(false);
-        load_duress_state(&self.client, self.session_generation)
+        load_duress_state(&self.client, self.session_generation, self.duress_state_seq)
     }
 
     /// Reflect a just-*persisted* duress enrollment in the locally-cached
@@ -2058,7 +2066,11 @@ impl ConnectAccountPanel {
         // Not `reload_duress_state`: it is skipped without the duress
         // entitlement (or before the plan loads), and the sign-in check this
         // stands in for runs for every account.
-        Some(load_duress_state(&self.client, self.session_generation))
+        Some(load_duress_state(
+            &self.client,
+            self.session_generation,
+            self.duress_state_seq,
+        ))
     }
 
     /// Opens the enrollment wizard as it stands while the server enrollment
@@ -6558,7 +6570,7 @@ impl ConnectAccountPanel {
             | DuressMessage::EnrollPreflightDone(_, _)
             | DuressMessage::EnrollResult(_, _)) => self.update_duress_enrollment_requests(message),
             message @ (DuressMessage::CubesLoaded(_, _, _)
-            | DuressMessage::StateLoaded(_, _)
+            | DuressMessage::StateLoaded(_, _, _)
             | DuressMessage::EnrollmentPersisted) => self.update_duress_device_state(message),
             message @ (DuressMessage::DisableStart
             | DuressMessage::DisableMethodProbed(_, _)
@@ -6703,7 +6715,9 @@ impl ConnectAccountPanel {
                     self.duress_cubes = cubes;
                 }
             }
-            DuressMessage::StateLoaded(st, gen) => return self.apply_duress_device_state(st, gen),
+            DuressMessage::StateLoaded(st, gen, seq) => {
+                return self.apply_duress_device_state(st, gen, seq)
+            }
             DuressMessage::EnrollmentPersisted => {
                 // Local persistence succeeded (duress PIN armed on every Cube on
                 // THIS device), so it's now safe to reflect the enabled state.
@@ -7169,8 +7183,13 @@ impl ConnectAccountPanel {
         &mut self,
         st: Option<crate::services::coincube::DuressState>,
         gen: u64,
+        seq: u64,
     ) -> iced::Task<Message> {
-        if gen == self.session_generation {
+        // A read begun before duress was turned off here (`duress_state_seq`)
+        // may still say `enrolled`. Applied after the disable, it would show
+        // the account as enrolled again, and the guard below would then drop
+        // every later, truthful read as a downgrade.
+        if gen == self.session_generation && seq == self.duress_state_seq {
             if let Some(new) = st {
                 // Don't let a stale fetch downgrade a locally-confirmed
                 // enrollment. `reload_duress_state` is fired on opening
@@ -7495,7 +7514,9 @@ impl ConnectAccountPanel {
             Ok(changed) => {
                 if changed {
                     // This device is no longer armed; reflect the
-                    // disabled state in the panel immediately.
+                    // disabled state in the panel immediately. A server
+                    // read still in flight predates this: drop it.
+                    self.duress_state_seq += 1;
                     self.duress_locally_armed = false;
                     if let Some(s) = &mut self.duress_state {
                         s.enrolled = false;
@@ -8958,13 +8979,13 @@ fn append_local_only_rows(mut rows: Vec<DuressCube>, local: &[LocalCubeShape]) -
 /// screen. Best-effort: any error resolves to `None`, which the handler
 /// leaves as the prior value, so a transient failure just shows the last
 /// known state (or the setup flow before the first successful fetch).
-fn load_duress_state(client: &CoincubeClient, generation: u64) -> iced::Task<Message> {
+fn load_duress_state(client: &CoincubeClient, generation: u64, seq: u64) -> iced::Task<Message> {
     let client = client.clone();
     iced::Task::perform(
         async move { client.get_duress_state().await.ok() },
         move |state| {
             Message::View(view::Message::ConnectAccount(
-                ConnectAccountMessage::Duress(DuressMessage::StateLoaded(state, generation)),
+                ConnectAccountMessage::Duress(DuressMessage::StateLoaded(state, generation, seq)),
             ))
         },
     )
@@ -14703,7 +14724,7 @@ mod admitted_session_tests {
             .expect("the same account rotates");
         let reread = outputs(recheck);
         let [Message::View(view::Message::ConnectAccount(ConnectAccountMessage::Duress(
-            DuressMessage::StateLoaded(Some(_), gen),
+            DuressMessage::StateLoaded(Some(_), gen, _),
         )))] = reread.as_slice()
         else {
             panic!("the rotation must re-read Duress state: {:?}", reread);
@@ -14793,6 +14814,53 @@ mod admitted_session_tests {
 
         let repeated = duress(&mut panel, DuressMessage::EnrollResult(Ok(()), generation));
         assert!(repeated.is_empty(), "{:?}", repeated);
+    }
+
+    /// A sibling's sign-in rotates the token and re-reads the Duress state.
+    /// The read is served while the account is still enrolled; the disable
+    /// then completes here; the read arrives last. It must not put
+    /// `enrolled` back: nothing would correct it, since every later read
+    /// that says "not enrolled" is dropped as a downgrade.
+    #[test]
+    fn a_duress_read_begun_before_a_disable_cannot_restore_the_enrollment() {
+        let enrolled = crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        };
+        let mut panel = signed_in_shared_panel(7);
+        panel.duress_state = Some(enrolled.clone());
+        panel.duress_locally_armed = true;
+        let generation = panel.session_generation();
+        let began = panel.duress_state_seq;
+        assert!(panel.rotate_shared_token(7, "rotated-bearer").is_some());
+
+        duress(
+            &mut panel,
+            DuressMessage::DisarmComplete(Ok(true), generation),
+        );
+        assert!(panel.duress_state.as_ref().is_some_and(|s| !s.enrolled));
+        assert_eq!(panel.session_generation(), generation);
+
+        // The read begun before the disable.
+        duress(
+            &mut panel,
+            DuressMessage::StateLoaded(Some(enrolled.clone()), generation, began),
+        );
+        assert!(
+            panel.duress_state.as_ref().is_some_and(|s| !s.enrolled),
+            "a read older than the disable restored the enrollment"
+        );
+
+        // One begun after it still applies: enrolling again elsewhere shows.
+        let after = panel.duress_state_seq;
+        assert_ne!(after, began);
+        duress(
+            &mut panel,
+            DuressMessage::StateLoaded(Some(enrolled), generation, after),
+        );
+        assert!(panel.duress_state.as_ref().is_some_and(|s| s.enrolled));
     }
 
     #[test]

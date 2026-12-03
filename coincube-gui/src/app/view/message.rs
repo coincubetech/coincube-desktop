@@ -1844,8 +1844,10 @@ pub enum DuressMessage {
     ReloadCubes,
     /// Server-side duress state (enrolled / active), loaded on entering the
     /// Duress tab so the screen can show the enabled state instead of the
-    /// setup flow. `None` when the fetch failed. Carries `session_generation`.
-    StateLoaded(Option<crate::services::coincube::DuressState>, u64),
+    /// setup flow. `None` when the fetch failed. Carries `session_generation`
+    /// and the panel's `duress_state_seq` when the read began: a read begun
+    /// before this device's enrollment was turned off is dropped.
+    StateLoaded(Option<crate::services::coincube::DuressState>, u64, u64),
     /// Local persistence of the enrollment succeeded (the duress PIN was armed
     /// on every Cube and `DuressLocalState` written). Emitted by the persist
     /// step's success path so the panel reflects the enabled state only once
@@ -1936,7 +1938,9 @@ impl std::fmt::Debug for DuressMessage {
                 seq
             ),
             ReloadCubes => write!(f, "ReloadCubes"),
-            StateLoaded(s, gen) => write!(f, "StateLoaded({:?}, {})", s, gen),
+            StateLoaded(s, gen, seq) => {
+                write!(f, "StateLoaded({:?}, {}, {})", s, gen, seq)
+            }
             EnrollmentPersisted => write!(f, "EnrollmentPersisted"),
             DisableStart => write!(f, "DisableStart"),
             // Only which method was chosen — never the `CubeSettings` inside
