@@ -636,6 +636,9 @@ pub(crate) fn device_kit_record(cache: &cache::Cache) -> DeviceKitRecord<'_> {
         password_kit: cache.recovery_kit_password_backed_up,
         creation_kit: cache.created_with_recovery_kit,
         passkey_cube: cache.passkey_cube,
+        // Registered when settings.json was last read, or since: this
+        // session knows the Cube's id on Connect.
+        connect_registered: cache.connect_registered || cache.current_cube_server_id.is_some(),
         password_descriptor: cache
             .recovery_kit_last_backed_up_descriptor_fingerprint
             .as_deref(),
@@ -3642,6 +3645,39 @@ mod tests {
     }
 
     #[test]
+    fn settings_is_not_checked_when_the_status_is_unavailable_and_nothing_local_decides() {
+        let calm = DescriptorDrift::default();
+        // Registered, never reconciled, no local sign, and the status load
+        // failed: a seed-only phone copy would look exactly like this.
+        let registered = DeviceKitRecord {
+            connect_registered: true,
+            ..Default::default()
+        };
+        for has_vault in [false, true] {
+            let facts = facts_for(has_vault, Some("live"), None, calm, &registered);
+            assert_eq!(facts.kit, KitPresence::Unknown);
+            assert_eq!(kit_badge(facts), KitBadge::NotChecked);
+            assert_eq!(facts.settings_line(), None);
+            assert_eq!(kit_badge(facts).settings_action(), None);
+            // A Cube that never registered: Connect cannot hold a kit.
+            let facts = facts_for(
+                has_vault,
+                Some("live"),
+                None,
+                calm,
+                &DeviceKitRecord::default(),
+            );
+            assert_eq!(kit_badge(facts), KitBadge::NoKit);
+            assert_eq!(kit_badge(facts).settings_action(), Some(KitAction::Create));
+        }
+        // Once the status loads and finds none, it is No kit with Create.
+        let absent = status(false, false, None, None);
+        let facts = facts_for(true, Some("live"), Some(&absent), calm, &registered);
+        assert_eq!(kit_badge(facts), KitBadge::NoKit);
+        assert_eq!(kit_badge(facts).settings_action(), Some(KitAction::Create));
+    }
+
+    #[test]
     fn a_live_drift_outranks_a_reconciled_true_in_settings() {
         // Connect reported a descriptor, and this device saved one that the
         // live Vault no longer matches.
@@ -3870,11 +3906,14 @@ mod tests {
                 action: "Refresh status",
                 ..Case::default()
             },
+            // The status could not be loaded and nothing here decides: the
+            // card is only reached for a registered Cube, which Connect may
+            // hold a kit for.
             Case {
                 name: "kit-unavailable",
-                badge: KitBadge::NoKit,
-                visible: &["No kit", NO_KIT_VAULT_LINE, "Status unavailable"],
-                hidden: &["Remove…"],
+                badge: KitBadge::NotChecked,
+                visible: &["Not checked", "Status unavailable"],
+                hidden: &["Remove…", "No kit", NO_KIT_VAULT_LINE],
                 action: "Refresh status",
                 primary_enabled: true,
                 ..Case::default()
@@ -4084,6 +4123,7 @@ mod tests {
                     &case.drift,
                     &DeviceKitRecord {
                         file: case.file.as_ref(),
+                        connect_registered: true,
                         ..Default::default()
                     },
                     case.loading,
@@ -4265,11 +4305,24 @@ mod tests {
         cache.recovery_kit_connect_holds = Some(ConnectKitHolds::Seed);
         cache.recovery_kit_file = Some(file_record(Some("file")));
         let record = device_kit_record(&cache);
-        assert!(record.password_kit);
+        assert!(record.password_kit && !record.connect_registered);
         assert_eq!(record.password_descriptor, Some("pw"));
         assert_eq!(record.phone_descriptor, Some("phone"));
         assert_eq!(record.connect, Some(ConnectKitHolds::Seed));
         assert_eq!(record.file, cache.recovery_kit_file.as_ref());
+
+        // Registered when settings.json was last read, or known to Connect
+        // in this session.
+        let mut cache = signed_out_cache();
+        assert!(!device_kit_record(&cache).connect_registered);
+        assert!(signed_out_backup_page(&cache, "kit-mirror-unregistered").contains("No kit"));
+        cache.connect_registered = true;
+        assert!(device_kit_record(&cache).connect_registered);
+        let page = signed_out_backup_page(&cache, "kit-mirror-registered");
+        assert!(page.contains("Not checked") && !page.contains("No kit"));
+        let mut cache = signed_out_cache();
+        cache.current_cube_server_id = Some(7);
+        assert!(device_kit_record(&cache).connect_registered);
     }
 
     #[test]

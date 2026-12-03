@@ -13704,12 +13704,14 @@ mod tests {
         // Still syncing is not a refusal.
         assert_eq!(registration_refusal(&local, true, None), None);
 
-        // Registered: an old refusal no longer applies.
+        // Registered: an old refusal no longer applies. Connect may now hold
+        // a kit this device has no sign of, so "No kit" would be a guess.
         local.remote_synced = true;
         assert_eq!(registration_refusal(&local, true, refused()), None);
+        assert_eq!(local.recovery_kit_badge(), KitBadge::NotChecked);
         assert_eq!(
             recovery_kit_words(local.recovery_kit_badge(), None),
-            "No kit"
+            "Not checked"
         );
 
         // A kit on Connect and no Vault yet. The fixed faces show the badge

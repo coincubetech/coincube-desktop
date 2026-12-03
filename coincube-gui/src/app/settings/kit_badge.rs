@@ -73,7 +73,10 @@ pub enum ConnectKitHolds {
     /// A copy holds the seed and a wallet descriptor.
     SeedAndDescriptor,
     /// This device changed what Connect holds and could not confirm what is
-    /// left: a removal that failed part way, with no status to read.
+    /// left: a removal that failed part way, or a phone seal whose contents
+    /// it cannot name. Also what any value this build does not know reads
+    /// as, so a `settings.json` written by a newer build still loads.
+    #[serde(other)]
     Unknown,
 }
 
@@ -205,6 +208,10 @@ pub struct DeviceKitRecord<'a> {
     pub creation_kit: bool,
     /// The Cube unlocks with a passkey. Its older kits carried no seed.
     pub passkey_cube: bool,
+    /// The Cube is registered with Connect
+    /// ([`CubeSettings::is_connect_registered`]), so Connect can hold a kit
+    /// for it that this device has no sign of.
+    pub connect_registered: bool,
     /// The descriptor digest this device last saved to the password kit.
     pub password_descriptor: Option<&'a str>,
     /// The descriptor digest this device last sealed to the phone.
@@ -235,6 +242,11 @@ impl DeviceKitRecord<'_> {
     /// created held the seed, and so does a password kit, except a passkey
     /// Cube's older one. A phone copy holds the seed or not by its tier,
     /// which is not recorded here, so a phone digest alone is unknown.
+    ///
+    /// With no sign at all, a Cube registered with Connect is unknown too: a
+    /// kit made on another device, or a seed-only phone copy, leaves no
+    /// trace here. A Cube that never registered has no kit, since Connect
+    /// cannot hold one for it.
     fn connect_presence(&self) -> KitPresence {
         match self.connect {
             Some(ConnectKitHolds::Nothing | ConnectKitHolds::DescriptorOnly) => KitPresence::Absent,
@@ -246,7 +258,7 @@ impl DeviceKitRecord<'_> {
                 let password = self.password_kit || self.password_descriptor.is_some();
                 if self.creation_kit || (password && !self.passkey_cube) {
                     KitPresence::Present
-                } else if password || self.phone_descriptor.is_some() {
+                } else if password || self.phone_descriptor.is_some() || self.connect_registered {
                     KitPresence::Unknown
                 } else {
                     KitPresence::Absent
@@ -477,6 +489,7 @@ impl CubeSettings {
                 .as_ref()
                 .is_some_and(|kit| kit.has_seed),
             passkey_cube: self.is_passkey_cube(),
+            connect_registered: self.is_connect_registered(),
             password_descriptor: self
                 .recovery_kit_last_backed_up_descriptor_fingerprint
                 .as_deref(),
@@ -968,6 +981,94 @@ mod tests {
             Holds::from_copies(true, true, true),
             Holds::SeedAndDescriptor
         );
+    }
+
+    #[test]
+    fn a_value_this_build_does_not_know_reads_as_unknown_and_loads() {
+        // A newer build wrote a value this one has no name for.
+        let mut saved = with_vault("aaaaaaaa");
+        saved.recovery_kit_password_backed_up = true;
+        saved.recovery_kit_last_backed_up_descriptor_fingerprint = Some("blob".to_string());
+        saved.recovery_kit_connect_holds = Some(Holds::Seed);
+        let settings = crate::app::settings::Settings {
+            cubes: vec![saved.clone(), cube()],
+            ..Default::default()
+        };
+        let mut file = serde_json::to_value(&settings).unwrap();
+        file["cubes"][0]["recovery_kit_connect_holds"] =
+            serde_json::json!("seed_and_two_descriptors");
+
+        // The whole file still loads, so the network's Cube list does too.
+        let read: crate::app::settings::Settings = serde_json::from_value(file).unwrap();
+        assert_eq!(read.cubes.len(), 2);
+        let unknown = &read.cubes[0];
+        assert_eq!(unknown.recovery_kit_connect_holds, Some(Holds::Unknown));
+        assert_eq!(unknown.recovery_kit_badge(), KitBadge::NotChecked);
+
+        // Writing it back changes that one value and nothing else.
+        let rewritten: crate::app::settings::Settings =
+            serde_json::from_str(&serde_json::to_string(&read).unwrap()).unwrap();
+        let mut expected = serde_json::to_value(&saved).unwrap();
+        expected["recovery_kit_connect_holds"] = serde_json::json!("unknown");
+        assert_eq!(serde_json::to_value(&rewritten.cubes[0]).unwrap(), expected);
+        assert_eq!(
+            serde_json::to_value(&rewritten.cubes[1]).unwrap(),
+            serde_json::to_value(&settings.cubes[1]).unwrap()
+        );
+        // The value's own name still reads as itself.
+        assert_eq!(
+            serde_json::from_str::<Holds>("\"unknown\"").unwrap(),
+            Holds::Unknown
+        );
+    }
+
+    // A Cube with no sign of a kit on this device.
+
+    #[test]
+    fn a_new_unregistered_cube_with_no_kit_reads_no_kit_and_offers_create() {
+        // Never registered: Connect cannot hold a kit for it.
+        for cube in [cube(), with_vault("aaaaaaaa")] {
+            assert!(!cube.is_connect_registered());
+            assert_eq!(cube.recovery_kit_connect_holds, None);
+            assert_eq!(cube.recovery_kit_facts().kit, KitPresence::Absent);
+            let badge = cube.recovery_kit_badge();
+            assert_eq!(badge, KitBadge::NoKit);
+            assert_eq!(badge.settings_action(), Some(KitAction::Create));
+        }
+    }
+
+    #[test]
+    fn a_registered_cube_never_reconciled_with_no_local_sign_is_not_checked() {
+        // A seed-only phone copy, or a kit made on another device, leaves
+        // no flag and no digest here. Connect may hold it.
+        let ways: [fn(&mut CubeSettings); 2] = [
+            |cube| cube.remote_synced = true,
+            |cube| cube.connect_registered = true,
+        ];
+        for registered in ways {
+            for mut cube in [cube(), with_vault("aaaaaaaa")] {
+                registered(&mut cube);
+                assert!(cube.is_connect_registered());
+                assert!(!cube.has_recovery_kit());
+                assert_eq!(cube.recovery_kit_facts().kit, KitPresence::Unknown);
+                let badge = cube.recovery_kit_badge();
+                assert_eq!(badge, KitBadge::NotChecked);
+                assert_eq!(badge.launcher_hint(false), Some("Open the Cube to check"));
+                assert_eq!(badge.settings_action(), None);
+                assert!(!cube.has_any_recovery_kit());
+
+                // Once Connect has answered, its answer stands.
+                cube.recovery_kit_connect_holds = Some(Holds::Nothing);
+                assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
+                cube.recovery_kit_connect_holds = Some(Holds::Seed);
+                assert_ne!(cube.recovery_kit_badge(), KitBadge::NoKit);
+            }
+        }
+        // A kit file is a local sign, registered or not.
+        let mut filed = cube();
+        filed.remote_synced = true;
+        filed.record_recovery_kit_file(1_700_000_000, None);
+        assert_eq!(filed.recovery_kit_badge(), KitBadge::PartialNoVault);
     }
 
     // Cubes backed up by an older build, before Connect has been asked.

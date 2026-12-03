@@ -1402,6 +1402,7 @@ pub async fn load_application(
         recovery_kit_file: config.cube_settings.recovery_kit_file.clone(),
         recovery_kit_connect_holds: config.cube_settings.recovery_kit_connect_holds,
         passkey_cube: config.cube_settings.is_passkey_cube(),
+        connect_registered: config.cube_settings.is_connect_registered(),
         created_with_recovery_kit: config
             .cube_settings
             .creation_recovery_kit

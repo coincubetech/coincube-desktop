@@ -78,6 +78,7 @@ impl App {
         // And what Connect last reported its copies hold.
         self.cache.recovery_kit_connect_holds = cube.recovery_kit_connect_holds;
         self.cube_settings.recovery_kit_connect_holds = cube.recovery_kit_connect_holds;
+        self.cache.connect_registered = cube.is_connect_registered();
     }
 
     fn refresh_fiat_selection(&mut self, setting: Option<&settings::fiat::PriceSetting>) {
@@ -236,8 +237,10 @@ mod tests {
         );
         kitted.recovery_kit_connect_holds = Some(settings::ConnectKitHolds::Seed);
         kitted.record_recovery_kit_file(1_700_000_000, None);
+        assert!(!cache.connect_registered);
+        kitted.connect_registered = true;
         let cache = open(kitted.clone());
-        assert!(cache.created_with_recovery_kit);
+        assert!(cache.created_with_recovery_kit && cache.connect_registered);
         assert_eq!(
             cache.recovery_kit_connect_holds,
             Some(settings::ConnectKitHolds::Seed)
@@ -278,6 +281,7 @@ mod tests {
             selected.record_recovery_kit_file(1_700_000_000, Some("file".into()));
             selected.recovery_kit_connect_holds =
                 Some(settings::ConnectKitHolds::SeedAndDescriptor);
+            selected.connect_registered = true;
             selected.fiat_price = Some(settings::fiat::PriceSetting {
                 currency: Currency::EUR,
                 ..Default::default()
@@ -343,6 +347,7 @@ mod tests {
                     Some(settings::ConnectKitHolds::SeedAndDescriptor)
                 )
             );
+            assert!(app.cache.connect_registered);
             selected.backed_up = false;
             selected.recovery_kit_password_backed_up = false;
             assert!(selected.clear_recovery_kit_file());

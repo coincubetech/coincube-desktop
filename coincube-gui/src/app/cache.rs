@@ -548,6 +548,11 @@ pub struct Cache {
     /// Whether this Cube unlocks with a passkey. A passkey Cube's older kits
     /// held a descriptor and no seed, so the badge trusts their digest less.
     pub passkey_cube: bool,
+    /// Mirrors `CubeSettings::is_connect_registered` as of the last read of
+    /// settings.json. Connect can hold a kit for a registered Cube that this
+    /// device has no sign of, so the badge does not read "No kit" for one
+    /// before Connect has answered.
+    pub connect_registered: bool,
     /// Connect gRPC base URL, populated once `Message::ConnectStreamReady`
     /// fires after login. `None` until then or for local-daemon installs
     /// — the Keychain "Sign via Keychain" button stays disabled while
@@ -689,6 +694,7 @@ impl std::default::Default for Cache {
             recovery_kit_connect_holds: None,
             created_with_recovery_kit: false,
             passkey_cube: false,
+            connect_registered: false,
             connect_grpc_url: None,
             connect_base_url: None,
             connect_served: false,
