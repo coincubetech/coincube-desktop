@@ -74,11 +74,11 @@ jobs:
             platform: macos
             arch: arm64
 
-          # No macOS Intel leg here (removed 2026-09-11): a second macOS
-          # runner (10x Linux price) every night for a shrinking Intel
-          # audience. The x86_64-apple-darwin build still ships with every
-          # tagged release via releases.yml, which is where Intel users get
-          # their builds; nightlies are arm64-only.
+          # macOS Intel: build and smoke-test natively, as in tagged releases.
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: macos
+            arch: x64
 
     steps:
       - name: Checkout
@@ -121,11 +121,13 @@ jobs:
       # separate target dir, and its dep graph (breez-sdk-spark, alloy) is
       # expensive to build from scratch. Cache it alongside the root
       # one, and key on both locks so a change to either invalidates.
+      # Separate targets so ARM and Intel runners never restore each other's
+      # native build outputs or race to save the same cache.
       - name: Cache Cargo
         uses: actions/cache@v5
         with:
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ matrix.target }}-
           path: |
             target
             coincube-spark-bridge/target
@@ -193,7 +195,7 @@ jobs:
           if-no-files-found: error
 
       # --------------------------------------------------
-      # macOS (arm64; the x64 leg ships from releases.yml only)
+      # macOS (Apple Silicon and Intel)
       # --------------------------------------------------
 
       - name: Install macOS dependencies
@@ -211,10 +213,10 @@ jobs:
 
       - name: Build Coincube (macOS ${{ matrix.arch }})
         if: matrix.platform == 'macos'
-        env:
-          PROTOC: /opt/homebrew/bin/protoc
         run: |
           rustup target add ${{ matrix.target }}
+          PROTOC="$(brew --prefix)/bin/protoc"
+          export PROTOC
           cargo build --package coincube-gui --profile minimal --target ${{ matrix.target }} --locked
           cargo build --package coincube-mcp --features adapter --profile minimal --target ${{ matrix.target }} --locked
           # The bridge is deliberately excluded from the root workspace, so the
