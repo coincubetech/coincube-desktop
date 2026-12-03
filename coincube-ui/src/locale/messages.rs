@@ -324,6 +324,12 @@ catalog! {
     VaultKitSaveBody => ("Each kit you update will include your Vault.", "Cada kit que actualices incluirá tu Vault."),
     KitMetaFull => ("Master seed and Vault descriptor · {network} · {date}", "Semilla maestra y descriptor del Vault · {network} · {date}"),
     KitUpdate => ("Update", "Actualizar"),
+    // The seed unlock before a kit is sealed: the mock's pk_* strings, and
+    // the PIN's line mirroring pk_body.
+    KitPkTitle => ("Confirm with your passkey", "Confirma con tu llave de acceso"),
+    KitPkBody => ("Your passkey unlocks this Cube's master seed for the kit.", "Tu llave de acceso desbloquea la semilla maestra de este Cube para el kit."),
+    KitPkWait => ("Waiting for your passkey…", "Esperando tu llave de acceso…"),
+    KitPinBody => ("Your PIN unlocks this Cube's master seed for the kit.", "Tu PIN desbloquea la semilla maestra de este Cube para el kit."),
     // Settings › Backup › Advanced: the recovery phrase and the Vault
     // descriptor (CDSK-36). The wording is the approved design's.
     BackupAdvanced => ("Advanced", "Avanzado"),

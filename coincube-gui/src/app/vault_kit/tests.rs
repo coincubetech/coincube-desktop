@@ -798,7 +798,12 @@ fn every_update_screen_fits_and_reads_in_english_and_spanish() {
         "unlock-pin",
         &free,
         unlock,
-        &["Confirm your Cube PIN", "Cube PIN", "Unlock", "Cancel"],
+        &[
+            "Confirm your Cube PIN",
+            "Your PIN unlocks this Cube's master seed for the kit.",
+            "Unlock",
+            "Cancel",
+        ],
         &["Confirma el PIN de tu Cube", "Desbloquear"],
     ));
     let mut passkey = free.kit();
@@ -809,8 +814,8 @@ fn every_update_screen_fits_and_reads_in_english_and_spanish() {
         "unlock-passkey",
         &free,
         passkey,
-        &["Confirm with Touch ID", "Try again"],
-        &["Confirma con Touch ID", "Reintentar"],
+        &["Confirm with your passkey", "Try again"],
+        &["Confirma con tu llave de acceso", "Reintentar"],
     ));
     let mut packing = free.kit();
     packing.step = VaultKitStep::Kit(KitStep::Packing);
@@ -889,7 +894,13 @@ fn every_update_screen_fits_and_reads_in_english_and_spanish() {
         &["Tu Kit de recuperación está al día", "Listo", "Completo"],
     ));
 
-    for (name, h, kit, english, spanish) in &screens {
+    check_screens(&screens);
+}
+
+/// Each screen shows its strings in English and in Spanish, in both themes,
+/// fits 1024×768, and shows no English on the Spanish screen.
+fn check_screens(screens: &[Screen]) {
+    for (name, h, kit, english, spanish) in screens {
         for light in [false, true] {
             let shown = inspect(kit, h, name, light);
             for text in *english {
@@ -902,6 +913,285 @@ fn every_update_screen_fits_and_reads_in_english_and_spanish() {
             }
             fits(name, &shown);
             shown.assert_spanish(name);
+        }
+    }
+}
+
+fn signer_fingerprint() -> coincube_core::miniscript::bitcoin::bip32::Fingerprint {
+    coincube_core::miniscript::bitcoin::bip32::Fingerprint::from([1, 2, 3, 4])
+}
+
+/// A Cube with a Vault and no kit anywhere: its badge is No kit.
+fn cube_with_no_kit() -> CubeSettings {
+    let mut cube = cube_with_new_vault();
+    cube.recovery_kit_file = None;
+    assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
+    cube
+}
+
+/// Item 1: the old-file note is said only when an older kit file is on
+/// record, not for a Cube whose only kit is on Connect or that had none.
+#[test]
+fn the_old_file_note_needs_an_older_file() {
+    let mut connect_only = cube_with_new_vault();
+    connect_only.recovery_kit_file = None;
+    connect_only.recovery_kit_password_backed_up = true;
+    connect_only.recovery_kit_connect_holds = Some(ConnectKitHolds::Seed);
+    let note = "You can delete your old kit file now. It doesn't include the Vault.";
+    for (cube, shown) in [
+        (cube_with_new_vault(), true),
+        (connect_only, false),
+        (cube_with_no_kit(), false),
+    ] {
+        let h = Harness::free(cube);
+        let mut kit = h.kit();
+        assert_eq!(kit.had_file, shown);
+        kit.flow.sealed = Some(Sealed {
+            kit: packed(&h.cube, None, true),
+            registration: None,
+            connect_unreachable: false,
+        });
+        kit.flow.file = Some(KitFileSaved {
+            at: 1,
+            folder: "Backups".into(),
+        });
+        kit.step = VaultKitStep::Kit(KitStep::File);
+        for light in [false, true] {
+            assert_eq!(inspect(&kit, &h, "old-file", light).contains(note), shown);
+            assert_eq!(
+                render_in(Language::Spanish, || inspect(&kit, &h, "old-file", light))
+                    .contains("Ya puedes eliminar tu archivo del kit anterior."),
+                shown
+            );
+        }
+        kit.step = VaultKitStep::Kit(KitStep::Keep);
+        assert_eq!(
+            inspect(&kit, &h, "old-file-keep", false).contains(note),
+            shown
+        );
+    }
+}
+
+/// Item 2: a Cube with no kit is offered the step with the create
+/// wording, a No kit to Full change, and a skip question true for it.
+#[test]
+fn a_cube_with_no_kit_reads_create_not_update() {
+    let free = Harness::free(cube_with_no_kit());
+    let pro = Harness::pro(cube_with_no_kit());
+    assert!(!free.kit().had_kit);
+    let mut screens: Vec<Screen> = Vec::new();
+    screens.push((
+        "no-kit-intro",
+        &free,
+        free.kit(),
+        &[
+            "New Vault · Recovery Kit",
+            "Create your Recovery Kit",
+            "Brings this Cube back if you lose this device.",
+            "No kit",
+            "Full",
+            "Skip for now",
+            "Choose a password",
+        ],
+        &[
+            "Crea tu Kit de recuperación",
+            "Recupera este Cube si pierdes este dispositivo.",
+            "Sin kit",
+            "Elige una contraseña",
+        ],
+    ));
+    let mut skip = free.kit();
+    skip.step = VaultKitStep::Skip;
+    screens.push((
+        "no-kit-skip",
+        &free,
+        skip,
+        &[
+            "Skip for now",
+            "If you lose this device, you'd need your recovery phrase and Vault descriptor to get this Cube back.",
+            "Skip",
+        ],
+        &["Omitir por ahora", "Si pierdes este dispositivo"],
+    ));
+    let mut save = pro.kit();
+    drop(pro.send(&mut save, VaultKitMessage::Update));
+    assert_eq!(save.step, VaultKitStep::Kit(KitStep::Save));
+    screens.push((
+        "no-kit-save",
+        &pro,
+        save,
+        &[
+            "Save your Recovery Kit",
+            "COINCUBE can't open your kits.",
+            "Set password…",
+            "No kit",
+            "Save one kit to continue.",
+        ],
+        &[
+            "Guarda tu Kit de recuperación",
+            "Definir contraseña…",
+            "Sin kit",
+        ],
+    ));
+    let mut password = free.kit();
+    drop(free.send(&mut password, VaultKitMessage::Update));
+    screens.push((
+        "no-kit-password",
+        &free,
+        password,
+        &["Choose a recovery password", "Create Recovery Kit"],
+        &[
+            "Elige una contraseña de recuperación",
+            "Crear Kit de recuperación",
+        ],
+    ));
+    let mut done = free.kit();
+    done.flow.file = Some(KitFileSaved {
+        at: 1,
+        folder: "x".into(),
+    });
+    done.step = VaultKitStep::Kit(KitStep::Done);
+    screens.push((
+        "no-kit-done",
+        &free,
+        done,
+        &[
+            "Your Recovery Kit is ready",
+            "Master seed and Vault descriptor",
+            "Done",
+            "Full",
+        ],
+        &["Tu Kit de recuperación está listo", "Listo"],
+    ));
+    for (name, h, kit, _, _) in &screens {
+        let shown = inspect(kit, h, name, false);
+        for wrong in [
+            "Update your Recovery Kit",
+            "Your new Vault isn't in your Recovery Kit yet.",
+            "Your kit won't bring back this Vault.",
+            "Skip updating your kit?",
+            "Partial",
+            "Update Recovery Kit",
+        ] {
+            assert!(!shown.contains(wrong), "{}: shows {:?}", name, wrong);
+        }
+    }
+    check_screens(&screens);
+}
+
+/// Item 5: the offer judges the kits against this Vault's own fingerprint.
+/// A Full kit of an earlier Vault reads Full in the Launcher, yet does not
+/// cover the new Vault, so the step is offered; a kit that holds this very
+/// descriptor turns it away.
+#[test]
+fn the_offer_tells_an_old_vault_from_the_new_one() {
+    let mut old_vault = cube_with_new_vault();
+    old_vault.master_signer_fingerprint = Some(signer_fingerprint());
+    old_vault.recovery_kit_file = None;
+    old_vault.recovery_kit_password_backed_up = true;
+    old_vault.recovery_kit_connect_holds = Some(ConnectKitHolds::SeedAndDescriptor);
+    old_vault.recovery_kit_last_backed_up_descriptor_fingerprint =
+        Some("an-earlier-vault".to_string());
+    assert_eq!(
+        old_vault.recovery_kit_badge(),
+        KitBadge::Full,
+        "the badge rule is unchanged"
+    );
+    let offered = VaultKit::for_vault(&old_vault, descriptor_for(&old_vault)).expect("offered");
+    assert!(offered.had_kit);
+
+    let mut covered = old_vault.clone();
+    covered.recovery_kit_last_backed_up_descriptor_fingerprint = Some(offered.fingerprint.clone());
+    assert!(VaultKit::for_vault(&covered, descriptor_for(&covered)).is_none());
+
+    let mut file_covered = cube_with_new_vault();
+    file_covered.master_signer_fingerprint = Some(signer_fingerprint());
+    // Each Cube's descriptor blob names its own id, so its own digest.
+    let own = VaultKit::new(&file_covered, descriptor_for(&file_covered))
+        .unwrap()
+        .fingerprint;
+    file_covered.record_recovery_kit_file(SEED_ONLY_AT, Some(own));
+    assert!(VaultKit::for_vault(&file_covered, descriptor_for(&file_covered)).is_none());
+    let mut old_file = file_covered.clone();
+    old_file.record_recovery_kit_file(SEED_ONLY_AT, Some("an-earlier-vault".to_string()));
+    assert!(VaultKit::for_vault(&old_file, descriptor_for(&old_file)).is_some());
+
+    let mut seed_only = cube_with_new_vault();
+    seed_only.master_signer_fingerprint = Some(signer_fingerprint());
+    assert!(VaultKit::for_vault(&seed_only, descriptor_for(&seed_only)).is_some());
+    // No seed to seal: nothing to offer.
+    assert!(VaultKit::for_vault(
+        &cube_with_new_vault(),
+        descriptor_for(&cube_with_new_vault())
+    )
+    .is_none());
+}
+
+/// Item 6: the PIN's missing-digits line is shown in the reader's language.
+#[test]
+fn the_missing_pin_digits_line_is_localized() {
+    let h = Harness::free(cube_with_new_vault());
+    let mut kit = h.kit();
+    h.reach_unlock(&mut kit);
+    drop(h.rk(&mut kit, RecoveryKitMessage::VerifyPin));
+    assert!(kit.pin_attempt.is_none(), "no attempt with a short PIN");
+    assert!(inspect(&kit, &h, "pin-short", false).contains("Please enter all 4 PIN digits"));
+    let shown = render_in(Language::Spanish, || inspect(&kit, &h, "pin-short", false));
+    assert!(shown.contains("Ingresa los 4 dígitos del PIN"));
+    shown.assert_spanish("pin-short");
+}
+
+/// Item 7: Connect accepting the upsert without the Vault descriptor is a
+/// failure, recorded nowhere; a reply with both parts is a saved copy. The
+/// request carries both parts.
+#[test]
+fn a_connect_reply_without_the_descriptor_is_a_failure() {
+    use httpmock::{Method as MockMethod, MockServer};
+    for keeps_descriptor in [false, true] {
+        let server = MockServer::start();
+        let put = server.mock(|when, then| {
+            when.method(MockMethod::PUT)
+                .path("/api/v1/connect/cubes/42/recovery-kit")
+                .body_contains("encryptedCubeSeed")
+                .body_contains("encryptedWalletDescriptor");
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(serde_json::json!({
+                    "success": true,
+                    "data": {
+                        "id": 5,
+                        "cubeId": 42,
+                        "encryptedCubeSeed": "CIPHER_S",
+                        "encryptedWalletDescriptor": if keeps_descriptor { "CIPHER_D" } else { "" },
+                        "encryptionScheme": "aes-256-gcm",
+                        "createdAt": "2026-12-03T00:00:00Z",
+                        "updatedAt": "2026-12-03T00:01:00Z"
+                    }
+                }));
+        });
+        let mut h = Harness::pro(cube_with_new_vault());
+        h.client = Some(CoincubeClient::for_test(server.base_url()));
+        let before = h.settings_bytes();
+        let mut kit = h.kit();
+        h.reach_unlock(&mut kit);
+        h.sealed(&mut kit, connect_sealed(&h.cube));
+        let replies = drain(h.flow(&mut kit, KitFlowMessage::SaveToConnect));
+        put.assert();
+        let [Message::View(view::Message::VaultKit(reply))] = replies.as_slice() else {
+            panic!("expected one reply, got {:?}", replies);
+        };
+        let recorded = drain(h.send(&mut kit, reply.clone()));
+        if keeps_descriptor {
+            assert_eq!(kit.flow.connect, ConnectCopy::Saved);
+            assert!(is_saved(&recorded));
+            assert_eq!(
+                h.saved().recovery_kit_connect_holds,
+                Some(ConnectKitHolds::SeedAndDescriptor)
+            );
+        } else {
+            assert_eq!(kit.flow.connect, ConnectCopy::Failed);
+            assert!(recorded.is_empty());
+            assert_eq!(h.settings_bytes(), before, "nothing recorded");
         }
     }
 }

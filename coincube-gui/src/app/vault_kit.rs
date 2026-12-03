@@ -164,8 +164,13 @@ pub struct VaultKit {
     descriptor: DescriptorBlob,
     /// Its fingerprint, as Settings and the badge compare it.
     fingerprint: String,
+    /// The Cube had a kit before this step: it reads "Update". Without
+    /// one, the step uses the create wording.
+    had_kit: bool,
     had_password_kit: bool,
     connect_had_kit: bool,
+    /// An older kit file is on record, so the new one replaces it.
+    had_file: bool,
     /// Skip, or Done: the App drops the step.
     closed: bool,
 }
@@ -195,21 +200,35 @@ impl VaultKit {
         if !wallet.supports_inheritance() || wallet.is_imported() {
             return None;
         }
-        if cube.recovery_kit_badge() == KitBadge::Full {
-            return None;
-        }
+        let network = settings::network_to_api_string(cube.network);
+        let descriptor = recovery_kit::descriptor_blob_from_wallet(wallet, &cube.id, &network)?;
+        Self::for_vault(cube, descriptor)
+    }
+
+    /// The step for this Vault's `descriptor`, or `None` when the Cube has
+    /// no seed to seal or a kit already holds this very descriptor.
+    ///
+    /// A kit is judged against this Vault's own fingerprint, not with the
+    /// Launcher's `|_| true`: a kit that holds an earlier Vault's descriptor
+    /// does not cover this one. The badge rule itself is unchanged.
+    fn for_vault(cube: &CubeSettings, descriptor: DescriptorBlob) -> Option<Self> {
         if !cube.is_passkey_cube() && cube.master_signer_fingerprint.is_none() {
             return None;
         }
-        let network = settings::network_to_api_string(cube.network);
-        let descriptor = recovery_kit::descriptor_blob_from_wallet(wallet, &cube.id, &network)?;
-        Self::new(cube, descriptor)
+        let kit = Self::new(cube, descriptor)?;
+        let facts = cube
+            .device_kit_record()
+            .facts(true, |digest| digest == kit.fingerprint);
+        (settings::kit_badge(facts) != KitBadge::Full).then_some(kit)
     }
 
     fn new(cube: &CubeSettings, descriptor: DescriptorBlob) -> Option<Self> {
         let fingerprint =
             recovery_kit::wallet_blob_fingerprint(&RecoveredWalletBlob::Vault(descriptor.clone()))?;
         let record = cube.device_kit_record();
+        // A Cube with no kit at all gets the create wording. A kit this
+        // device cannot judge yet is still a kit.
+        let had_kit = record.presence() != settings::KitPresence::Absent;
         Some(Self {
             step: VaultKitStep::Intro,
             flow: KitFlow::full(),
@@ -223,8 +242,10 @@ impl VaultKit {
             reauth_pending: false,
             descriptor,
             fingerprint,
+            had_kit,
             had_password_kit: record.password_kit || record.creation_kit || record.file.is_some(),
             connect_had_kit: record.password_kit || record.creation_kit,
+            had_file: record.file.is_some(),
             closed: false,
         })
     }
@@ -261,8 +282,10 @@ impl VaultKit {
 
     fn mode(&self) -> KitMode {
         KitMode::Update {
+            had_kit: self.had_kit,
             had_password_kit: self.had_password_kit,
             connect_had_kit: self.connect_had_kit,
+            had_file: self.had_file,
         }
     }
 
@@ -625,11 +648,11 @@ impl VaultKit {
             mode: self.mode(),
         };
         let content = match self.step {
-            VaultKitStep::Intro => self.intro(),
-            VaultKitStep::Skip => self.skip(),
+            VaultKitStep::Intro => self.intro(connect_able),
+            VaultKitStep::Skip => self.skip(connect_able),
             VaultKitStep::Unlock => self.unlock(),
             VaultKitStep::Kit(step) => {
-                kit_step::step_view(step, &kit).unwrap_or_else(|| self.intro())
+                kit_step::step_view(step, &kit).unwrap_or_else(|| self.intro(connect_able))
             }
         };
         // Closing asks the skip question before any copy is saved, and leaves
@@ -659,36 +682,63 @@ impl VaultKit {
         )
     }
 
-    fn intro<'a>(&self) -> Element<'a, view::Message> {
+    /// "Update your Recovery Kit", or for a Cube with no kit yet, the
+    /// creation step's "Create your Recovery Kit".
+    fn intro<'a>(&self, connect_able: bool) -> Element<'a, view::Message> {
+        let (heading, lead) = if self.had_kit {
+            (CopyText::VaultKitTitle, CopyText::VaultKitBody)
+        } else {
+            (CopyText::NewCubeKitTitle, CopyText::NewCubeKitBody)
+        };
         Column::new()
             .spacing(12)
             .push(crumb(self.mode(), None))
-            .push(title(CopyText::VaultKitTitle, None))
-            .push(kit_step::body(CopyText::VaultKitBody.get()))
-            .push(change())
+            .push(title(heading, None))
+            .push(kit_step::body(lead.get()))
+            .push(self.change())
             .push(Space::new().height(12))
-            .push(self.update_footer(CopyText::VaultKitSkip, VaultKitMessage::Skip))
+            .push(self.intro_footer(connect_able, CopyText::VaultKitSkip, VaultKitMessage::Skip))
             .into()
     }
 
-    fn skip<'a>(&self) -> Element<'a, view::Message> {
+    /// The skip question. A Cube with no kit is told what skipping leaves
+    /// it with: no kit for the Cube or the Vault.
+    fn skip<'a>(&self, connect_able: bool) -> Element<'a, view::Message> {
+        let (heading, lead) = if self.had_kit {
+            (CopyText::VaultKitSkipTitle, CopyText::VaultKitSkipBody)
+        } else {
+            (CopyText::VaultKitSkip, CopyText::KitMissingWithVault)
+        };
         Column::new()
             .spacing(12)
             .push(crumb(self.mode(), None))
-            .push(title(CopyText::VaultKitSkipTitle, None))
-            .push(kit_step::body(CopyText::VaultKitSkipBody.get()))
+            .push(title(heading, None))
+            .push(kit_step::body(lead.get()))
             .push(Space::new().height(12))
-            .push(self.update_footer(CopyText::VaultKitSkipConfirm, VaultKitMessage::ConfirmSkip))
+            .push(self.intro_footer(
+                connect_able,
+                CopyText::VaultKitSkipConfirm,
+                VaultKitMessage::ConfirmSkip,
+            ))
             .into()
     }
 
     /// The Intro's and the skip question's footer: the way out on the left,
-    /// "Update Recovery Kit" as the one primary.
-    fn update_footer<'a>(
+    /// the way in as the one primary: "Update Recovery Kit", or the creation
+    /// step's own button for a Cube with no kit.
+    fn intro_footer<'a>(
         &self,
+        connect_able: bool,
         left: CopyText,
         on_left: VaultKitMessage,
     ) -> Element<'a, view::Message> {
+        let start = if self.had_kit {
+            CopyText::VaultKitUpdate
+        } else if connect_able {
+            CopyText::KitStepContinue
+        } else {
+            CopyText::ChooseAPassword
+        };
         footer(
             Some(secondary(
                 KIT_BACK_ID,
@@ -698,10 +748,30 @@ impl VaultKit {
             None,
             Some(primary(
                 KIT_PRIMARY_ID,
-                CopyText::VaultKitUpdate,
+                start,
                 Some(view::Message::VaultKit(VaultKitMessage::Update)),
             )),
         )
+    }
+
+    /// The change the step makes: Partial (a Vault no kit holds), or No
+    /// kit, to Full.
+    fn change<'a>(&self) -> Element<'a, view::Message> {
+        let before = self
+            .mode()
+            .badge_before()
+            .unwrap_or(KitBadge::PartialVaultNotCovered);
+        Row::new()
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(kit_badge::badge(before))
+            .push(
+                icon::arrow_right()
+                    .size(14)
+                    .style(theme::design::text::muted),
+            )
+            .push(kit_badge::badge(KitBadge::Full))
+            .into()
     }
 
     /// The seed unlock: the Cube PIN, or the passkey prompt.
@@ -716,8 +786,8 @@ impl VaultKit {
         if self.passkey {
             let mut column = Column::new().spacing(12).push(kit_step::waiting(
                 crumb(self.mode(), None),
-                CopyText::ConfirmWithTouchId.get(),
-                CopyText::YourRecoveryKitCarriesThisCubeSMasterSeed.get(),
+                CopyText::KitPkTitle.get(),
+                CopyText::KitPkBody.get(),
             ));
             let retry = match &self.pin_error {
                 Some(error) => {
@@ -733,7 +803,7 @@ impl VaultKit {
                 }
                 None => {
                     column = column.push(
-                        design::caption(CopyText::WaitingForTouchId.get())
+                        design::caption(CopyText::KitPkWait.get())
                             .style(theme::design::text::muted),
                     );
                     None
@@ -748,14 +818,10 @@ impl VaultKit {
             .spacing(12)
             .push(crumb(self.mode(), None))
             .push(title(CopyText::ConfirmYourCubePin, None))
-            .push(
-                Column::new()
-                    .spacing(8)
-                    .push(design::label(CopyText::CubePin.get()))
-                    .push(self.pin.face_view().map(|m| {
-                        <view::Message as KitHostMessage>::password(RecoveryKitMessage::PinInput(m))
-                    })),
-            );
+            .push(kit_step::body(CopyText::KitPinBody.get()))
+            .push(self.pin.face_view().map(|m| {
+                <view::Message as KitHostMessage>::password(RecoveryKitMessage::PinInput(m))
+            }));
         if let Some(error) = &self.pin_error {
             column = column.push(toned(coincube_ui::locale::notice(error.clone()), Tone::Bad));
         }
@@ -774,21 +840,6 @@ impl VaultKit {
             ))
             .into()
     }
-}
-
-/// The change the update makes: Partial (a Vault no kit holds) to Full.
-fn change<'a>() -> Element<'a, view::Message> {
-    Row::new()
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .push(kit_badge::badge(KitBadge::PartialVaultNotCovered))
-        .push(
-            icon::arrow_right()
-                .size(14)
-                .style(theme::design::text::muted),
-        )
-        .push(kit_badge::badge(KitBadge::Full))
-        .into()
 }
 
 #[cfg(test)]

@@ -82,19 +82,40 @@ pub enum KitStep {
 pub enum KitMode {
     /// Cube creation: "Create your Recovery Kit".
     Create,
-    /// Vault creation: "Update your Recovery Kit". `had_password_kit` is
-    /// whether the Cube already had a Password Recovery Kit, and
-    /// `connect_had_kit` whether Connect held it: each relabels its button
-    /// "Update".
+    /// Vault creation: the kit after the Cube gained a Vault.
+    /// `had_kit` is whether the Cube had any kit before: with one the step
+    /// reads "Update your Recovery Kit", without one it uses the create
+    /// wording. `had_password_kit` is whether it had a Password Recovery
+    /// Kit, and `connect_had_kit` whether Connect held it: each relabels its
+    /// button "Update". `had_file` is whether an older kit file is on
+    /// record, the only case in which the old-file note is true.
     Update {
+        had_kit: bool,
         had_password_kit: bool,
         connect_had_kit: bool,
+        had_file: bool,
     },
 }
 
 impl KitMode {
+    /// The Vault creation's step, with or without an earlier kit.
     fn update(self) -> bool {
         matches!(self, Self::Update { .. })
+    }
+
+    /// The step updates a kit the Cube already has, so it says "update".
+    fn updates_kit(self) -> bool {
+        matches!(self, Self::Update { had_kit: true, .. })
+    }
+
+    /// The badge the Cube has before this step's kit is saved, when the
+    /// step shows the change: Partial (a Vault no kit holds), or No kit.
+    pub(crate) fn badge_before(self) -> Option<KitBadge> {
+        match self {
+            Self::Create => None,
+            Self::Update { had_kit: true, .. } => Some(KitBadge::PartialVaultNotCovered),
+            Self::Update { had_kit: false, .. } => Some(KitBadge::NoKit),
+        }
     }
 }
 
@@ -854,17 +875,16 @@ fn kit_meta(full: bool, chain: ChainId) -> String {
 }
 
 /// The badge, its (i) and what the kit holds: said once under the title. On
-/// an update whose kit isn't saved yet it shows the change, Partial to Full.
-fn holds<'a, M: 'a>(badge: KitBadge, change: bool, caption: String) -> Element<'a, M> {
+/// the Vault creation's step, before its kit is saved, it shows the change
+/// from `before` (Partial, or No kit) to Full.
+fn holds<'a, M: 'a>(badge: KitBadge, before: Option<KitBadge>, caption: String) -> Element<'a, M> {
     let mut row = Row::new().spacing(8).align_y(Alignment::Center);
-    if change {
-        row = row
-            .push(kit_badge::badge(KitBadge::PartialVaultNotCovered))
-            .push(
-                icon::arrow_right()
-                    .size(14)
-                    .style(theme::design::text::muted),
-            );
+    if let Some(before) = before {
+        row = row.push(kit_badge::badge(before)).push(
+            icon::arrow_right()
+                .size(14)
+                .style(theme::design::text::muted),
+        );
     }
     row.push(kit_badge::badge(badge))
         .push(kit_badge::tip(CopyText::KitBadgeSettingsTip.get()))
@@ -1012,7 +1032,8 @@ pub(crate) fn step_view<'a, M: KitHostMessage>(
 
 /// The update's note once the new file is saved: the old file can go.
 fn old_file_note<'a, M: 'a>(view: &KitView<'a>) -> Option<Element<'a, M>> {
-    (view.update() && view.kit.file_saved())
+    // Only true when an older kit file is on record.
+    (matches!(view.mode, KitMode::Update { had_file: true, .. }) && view.kit.file_saved())
         .then(|| design::caption(CopyText::VaultKitOldFile.get()).into())
 }
 
@@ -1021,12 +1042,14 @@ fn save<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
     let kit = view.kit;
     let sealed = kit.sealed.is_some();
     let any = kit.any_saved();
-    let (had_password_kit, update) = match view.mode {
+    let had_password_kit = matches!(
+        view.mode,
         KitMode::Update {
-            had_password_kit, ..
-        } => (had_password_kit, true),
-        KitMode::Create => (false, false),
-    };
+            had_password_kit: true,
+            ..
+        }
+    );
+    let update = view.mode.updates_kit();
     let (lines, control): (Vec<Element<'a, M>>, Element<'a, M>) = if any {
         let both = kit.connect_saved() && kit.file_saved();
         let saved = if both {
@@ -1089,7 +1112,7 @@ fn save<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
         .push(body(lead.get()))
         .push(holds(
             view.badge(),
-            update && !any,
+            view.mode.badge_before().filter(|_| !any),
             kit_meta(kit.full, view.chain),
         ))
         .push(row(
@@ -1207,7 +1230,7 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
         fields = fields.push(toned(CopyText::PasswordsDonTMatch.get(), Tone::Bad));
     }
 
-    let (heading, tip, detail, submit) = if view.update() {
+    let (heading, tip, detail, submit) = if view.mode.updates_kit() {
         (
             CopyText::VaultKitPwTitle,
             CopyText::VaultKitPwTitleTip,
@@ -1290,7 +1313,7 @@ pub(crate) fn waiting<'a, M: 'a>(
 }
 
 fn packing<'a, M: 'a>(mode: KitMode) -> Element<'a, M> {
-    let heading = if mode.update() {
+    let heading = if mode.updates_kit() {
         CopyText::VaultKitBusyTitle
     } else {
         CopyText::NewCubeKitBusyTitle
@@ -1494,18 +1517,20 @@ fn done<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
     } else {
         CopyText::KitSavedAsFile
     };
-    let (heading, holds_text, finish) = if view.update() {
-        (
-            CopyText::VaultKitDone,
-            CopyText::KitIncludesSeedAndDescriptor,
-            CopyText::Done,
-        )
+    let heading = if view.mode.updates_kit() {
+        CopyText::VaultKitDone
     } else {
-        (
-            CopyText::NewCubeKitReady,
-            CopyText::KitHoldsSeed,
-            CopyText::OpenCube,
-        )
+        CopyText::NewCubeKitReady
+    };
+    let holds_text = if kit.full {
+        CopyText::KitIncludesSeedAndDescriptor
+    } else {
+        CopyText::KitHoldsSeed
+    };
+    let finish = if view.update() {
+        CopyText::Done
+    } else {
+        CopyText::OpenCube
     };
     Column::new()
         .spacing(12)
@@ -1521,7 +1546,7 @@ fn done<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
                 )
                 .push(design::heading(heading.get())),
         )
-        .push(holds(view.badge(), false, holds_text.get().to_string()))
+        .push(holds(view.badge(), None, holds_text.get().to_string()))
         .push(row(CopyText::KitPassword, None, Vec::new(), status(saved)))
         .push(Space::new().height(12))
         .push(footer(
