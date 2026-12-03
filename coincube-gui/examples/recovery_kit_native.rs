@@ -724,7 +724,7 @@ mod native {
             return Ok(());
         };
         let server = client
-            .download_recovery_kit(identity.remote_cube_id, &pw)
+            .download_recovery_kit(identity.remote_cube_id)
             .await
             .map_err(|_| "native_retirement_kit_blocked")?;
         check(
@@ -1455,7 +1455,7 @@ mod native {
             "native_orphan_phase",
         )?;
         let server = client
-            .download_recovery_kit(identity.remote_cube_id, &pw)
+            .download_recovery_kit(identity.remote_cube_id)
             .await
             .map_err(|_| "native_retirement_kit_blocked")?;
         check(

@@ -890,6 +890,10 @@ pub struct App {
     /// chain folder at open; the account it was saved for is what the signer
     /// pipeline is pinned to. Stays `NotSaved` on every other Cube.
     served_session: ServedSession,
+    /// Pending Connect cache token scrub captured before teardown/sign-out clears
+    /// in-memory email/issuer state, so `Tab::invalidate_fork_app` still executes
+    /// the scrub even when `Tab::finish_update` discards `App::update`'s task.
+    pending_connect_token_scrub: Option<connect_stream::ConnectCacheScrubTarget>,
     /// Part of the stream subscription's identity: bumped to restart it
     /// without an id change.
     connect_stream_restart: u64,
@@ -3935,6 +3939,7 @@ impl App {
             connect_stream_config: None,
             connect_renewal: Renewal::default(),
             served_session: ServedSession::default(),
+            pending_connect_token_scrub: None,
             connect_stream_restart: 0,
             in_app_otp_cache_snapshot: None,
             in_app_restore_cache_snapshot: None,
@@ -4236,6 +4241,7 @@ impl App {
                 connect_stream_config: None,
                 connect_renewal: Renewal::default(),
                 served_session: ServedSession::default(),
+                pending_connect_token_scrub: None,
                 connect_stream_restart: 0,
                 in_app_otp_cache_snapshot: None,
                 in_app_restore_cache_snapshot: None,
@@ -7522,9 +7528,33 @@ impl App {
     /// Shared by a Bitcoin Cube's sign-out and both Bitcoin Blake2b
     /// teardowns, so the three cannot drift apart. `connect_auth` is not in
     /// the list: the fork teardowns drop it themselves and a Bitcoin sign-out
-    /// leaves it, as before. The session saved in `connect.json` is not
-    /// touched either.
+    /// leaves it, as before. Persisted tokens in `connect.json` are scrubbed
+    /// asynchronously by callers via `connect_cache_scrub_target` (captured
+    /// before this method clears in-memory email/issuer state).
+    fn record_connect_token_scrub(
+        &mut self,
+        target: Option<connect_stream::ConnectCacheScrubTarget>,
+    ) {
+        if let Some(target) = target {
+            target.bump_epoch();
+            self.pending_connect_token_scrub = Some(target);
+        }
+    }
+
+    pub(crate) fn take_pending_connect_token_scrub(&mut self) -> Task<crate::gui::tab::Message> {
+        self.pending_connect_token_scrub
+            .take()
+            .map(connect_stream::ConnectCacheScrubTarget::into_discard_task)
+            .unwrap_or_else(Task::none)
+    }
+
     fn clear_connect_session_state(&mut self) {
+        crate::services::connect::client::cache::bump_token_scrub_epoch(
+            &self
+                .cache
+                .datadir_path
+                .network_directory(self.cache.chain()),
+        );
         self.connect_renewal = Renewal::default();
         self.connect_stream_config = None;
         self.connect_email = None;
@@ -7678,6 +7708,7 @@ impl App {
             &msg,
             Message::View(view::Message::ConnectAccount(
                 view::ConnectAccountMessage::LogOut
+                    | view::ConnectAccountMessage::SessionRevokedLogOut
             ))
         );
         // The kind recorded at build, not the live backend: a Cube opened
@@ -7696,6 +7727,7 @@ impl App {
             &msg,
             Message::View(view::Message::ConnectAccount(
                 view::ConnectAccountMessage::LogOut
+                    | view::ConnectAccountMessage::SessionRevokedLogOut
             ))
         );
         // The two completions that establish a session in this tab —
@@ -7725,6 +7757,10 @@ impl App {
                     self.panels.connect.account.bitcoin_blake2b_opt_in,
                 )
         );
+        // Capture the Connect cache scrub target before panel/bound teardown
+        // clears in-memory email/issuer state.
+        let scrub_target = self.connect_cache_scrub_target();
+        let gen_before = self.panels.connect.account.session_generation();
         self.capture_connect_auth_snapshots(&msg);
         let auth_revision_before = self.panels.connect.account.accepted_auth_revision();
         let task = self
@@ -7757,6 +7793,22 @@ impl App {
         self.sync_connect_claim_session(session_epoch, explicit_logout);
         self.sync_connect_sidebar();
         self.sync_connect_stream_after_auth(was_authenticated);
+        let panel_session_cleared = self.panels.connect.account.session_generation() != gen_before
+            && self.panels.connect.account.session_email().is_none()
+            && self.panels.connect.account.client.token().is_none();
+        let scrub_cache = if !self.cache.connect_authenticated
+            && (was_authenticated || explicit_logout || panel_session_cleared)
+        {
+            self.record_connect_token_scrub(scrub_target.clone());
+            if explicit_logout || panel_session_cleared {
+                self.clear_connect_session_state();
+            }
+            scrub_target
+                .map(connect_stream::ConnectCacheScrubTarget::into_task)
+                .unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        };
         let save_session = self.save_served_session();
         // Auto-return for the "Switch to Connect" flow. When the user
         // clicked it without an active session, we routed them to the
@@ -7778,12 +7830,19 @@ impl App {
                 task,
                 auth_bootstrap,
                 refresh_recovery_kit,
+                scrub_cache,
                 save_session,
                 nav,
                 switch,
             ]);
         }
-        Task::batch([task, auth_bootstrap, refresh_recovery_kit, save_session])
+        Task::batch([
+            task,
+            auth_bootstrap,
+            refresh_recovery_kit,
+            scrub_cache,
+            save_session,
+        ])
     }
 
     fn route_spark_client_event(
@@ -10166,6 +10225,14 @@ impl App {
 
     pub fn invalidate_fork_session(&mut self) {
         if self.cache.chain().is_blake2b() {
+            // Bump only this chain's scrub epoch so any in-flight
+            // `save_served_session` for this torn-down Cube aborts without
+            // scrubbing persisted tokens on non-sign-out invalidations (such as
+            // feature revocation or sibling sign-in). Genuine sign-out and
+            // session-ended paths record `pending_connect_token_scrub` directly.
+            crate::services::connect::client::cache::bump_token_scrub_epoch(
+                &self.datadir.network_directory(self.cache.chain()),
+            );
             self.revoke_claim();
             if let Some(daemon) = &self.daemon {
                 daemon.invalidate_connect_session();
@@ -13693,10 +13760,27 @@ pub(crate) mod tests {
         assert!(outputs
             .iter()
             .any(|m| matches!(m, Message::ConnectSignedOutBy(SignedOutBy::ComputerRemoved))));
+        assert!(outputs.iter().any(|m| matches!(
+            m,
+            Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::SessionRevokedLogOut
+            ))
+        )));
+        assert!(!outputs.iter().any(|m| matches!(
+            m,
+            Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::LogOut
+            ))
+        )));
         for dir in &folders {
             let account = Account::from_cache(dir, email).unwrap().unwrap();
             assert_eq!(account.device_id, None, "{:?}", dir.path());
-            assert_eq!(account.tokens.access_token, "access");
+            assert!(account.tokens.access_token.is_empty(), "{:?}", dir.path());
+            assert!(account.tokens.refresh_token.is_empty(), "{:?}", dir.path());
+            assert_eq!(account.tokens.expires_at, 0, "{:?}", dir.path());
+            let cache =
+                crate::services::connect::client::cache::ConnectCache::from_file(dir).unwrap();
+            assert!(cache.active_account().is_none(), "{:?}", dir.path());
         }
         // Handling the completion changes nothing further.
         assert_eq!(app.update(Message::ConnectDeviceIdsDiscarded).units(), 0);

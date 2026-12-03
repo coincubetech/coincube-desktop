@@ -127,16 +127,12 @@ impl PhoneSigner {
     }
 
     fn current_binding(&self) -> Result<&SignerBinding, HwiError> {
-        match self.policy.kind() {
-            PhonePolicyKind::Vault(_) => self.paired_phone.exact_signer_for(&self.policy),
-            PhonePolicyKind::Imported { .. } => {
-                let current = pairing_store::load(&self.pairing_dir).map_err(|_| {
-                    HwiError::Device("Could not read the phone pairing; pair it again.".into())
-                })?;
-                current.unique_signer_for(&self.paired_phone, &self.policy)
-            }
-        }
-        .map_err(HwiError::Device)
+        let current = pairing_store::load(&self.pairing_dir).map_err(|_| {
+            HwiError::Device("Could not read the phone pairing; pair it again.".into())
+        })?;
+        current
+            .unique_signer_for(&self.paired_phone, &self.policy)
+            .map_err(HwiError::Device)
     }
 
     /// `descriptor` is the policy's canonical transport descriptor, checksum
@@ -372,7 +368,16 @@ impl HWI for PhoneSigner {
         // here with actionable copy instead of as a half-started signing flow.
         // Only sizes are reported, never payload material.
         transport::preflight_envelope(&envelope)?;
-        let rx = self.correlator.register(session_id.clone()).await;
+        let rx = match self.correlator.register(session_id.clone()).await {
+            Ok(rx) => rx,
+            Err(SignResponse::Error(msg)) => return Err(map_phone_error(msg)),
+            Err(SignResponse::Disconnected) => return Err(HwiError::DeviceDisconnected),
+            Err(SignResponse::Partial(_)) => {
+                return Err(HwiError::Device(
+                    "unexpected closed correlator state".into(),
+                ));
+            }
+        };
         {
             let mut t = self.writer.lock().await;
             if let Err(e) = t.send(&envelope).await {
@@ -449,11 +454,13 @@ impl HWI for PhoneSigner {
                 "Signed transaction differs from the request.".into(),
             ));
         }
-        // A local unpair or replacement while the phone was reviewing this
-        // request withdraws imported signing authority before any merge.
-        if matches!(self.policy.kind(), PhonePolicyKind::Imported { .. }) {
-            self.current_binding()?;
+        // A peer unpair, local unpair, or replacement while the phone was
+        // reviewing this request withdraws signing authority before any merge
+        // (for both Vault and Imported wallets).
+        if self.peer_unpaired() {
+            return Err(HwiError::Device(protocol::phone_unpaired_text()));
         }
+        self.current_binding()?;
         match self.policy.kind() {
             PhonePolicyKind::Vault(_) => {
                 signatures::merge_verified_for(unified, psbt, &signed, &self.descriptor, binding)

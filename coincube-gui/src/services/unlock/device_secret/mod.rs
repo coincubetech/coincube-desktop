@@ -25,6 +25,8 @@
 
 #[cfg(target_os = "macos")]
 mod apple;
+#[cfg(any(target_os = "linux", test))]
+mod secret_service;
 
 /// Opt-in integration secrets use the same device-only data-protection
 /// Keychain implementation as Cube device secrets, under a separate service.
@@ -135,7 +137,7 @@ impl Capability {
 ///
 /// macOS goes through `SecItem` directly ([`apple`]) because `keyring` 3.3
 /// cannot set the two attributes the design requires. Everywhere else keyring's
-/// byte API is used — note `get_secret`/`set_secret`, not
+/// byte API is used (with a Linux MIME adapter) — note `get_secret`/`set_secret`, not
 /// `get_password`/`set_password`: the string form forced a hex round-trip
 /// through a `String` the caller could not scrub.
 mod backend {
@@ -225,9 +227,12 @@ mod backend {
         // writer racing us is out of scope, and the mandatory read-back in
         // `get_or_create` still returns whatever actually landed.
         serialised(|| {
-            entry(service, cube_id)?
-                .set_secret(secret)
-                .map_err(|e| UnlockError::KeystoreUnreachable(super::describe(&e.to_string())))
+            let entry = entry(service, cube_id)?;
+            #[cfg(target_os = "linux")]
+            let result = super::secret_service::store(&entry, secret);
+            #[cfg(not(target_os = "linux"))]
+            let result = entry.set_secret(secret);
+            result.map_err(|e| UnlockError::KeystoreUnreachable(super::describe(&e.to_string())))
         })
     }
 
@@ -258,7 +263,9 @@ mod backend {
 /// to delete is not treated as a probe failure.
 pub fn capability() -> Capability {
     let probe = probe_account();
-    let probe_value = [0x5Au8; 32];
+    // Probe binary data, like the real random device secret. ASCII-only probes
+    // miss providers that reject binary secrets incorrectly labeled as text.
+    let probe_value = binary_probe_value();
 
     let _ = backend::delete(SERVICE, &probe);
     if let Err(e) = backend::add_if_absent(SERVICE, &probe, &probe_value) {
@@ -287,6 +294,17 @@ pub fn capability() -> Capability {
                 .to_string(),
         ),
         (Err(e), _) | (_, Err(e)) => Capability::Unavailable(e.to_string()),
+    }
+}
+
+/// Disposable probe data, never used to encrypt a Cube.
+/// Reject text encodings so every probe exercises the binary byte API.
+fn binary_probe_value() -> [u8; 32] {
+    loop {
+        let bytes = rand::random::<[u8; 32]>();
+        if std::str::from_utf8(&bytes).is_err() {
+            return bytes;
+        }
     }
 }
 
@@ -324,9 +342,9 @@ fn probe_account() -> String {
 fn describe(detail: &str) -> String {
     if cfg!(target_os = "linux") {
         format!(
-            "No system keyring is available on this session ({detail}). Coincube stores \
+            "Coincube couldn't use your system keyring ({detail}). Coincube stores \
              part of your Cube's encryption key in the keyring, so this Cube can't be \
-             created here. Log in to a desktop session with a running Secret Service \
+             created here. Check that your desktop session has a running, unlocked Secret Service \
              (GNOME Keyring or KWallet), or use a hardware security key."
         )
     } else {
@@ -627,12 +645,45 @@ mod tests {
         );
     }
 
+    /// GNOME may normalize the MIME in GetSecret replies, so inspect only bytes
+    /// here. The controlled transport test checks outgoing MIME separately.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_unavailable_copy_names_the_real_remedy() {
+    fn linux_binary_secrets_round_trip_on_create_and_update() {
+        let cube_id = probe_cube_id("binary-round-trip");
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = backend::delete(SERVICE, &self.0);
+            }
+        }
+        let _cleanup = Cleanup(cube_id.clone());
+        let first = binary_probe_value();
+        let mut updated = binary_probe_value();
+        while updated == first {
+            updated = binary_probe_value();
+        }
+        for bytes in [first, updated] {
+            assert!(std::str::from_utf8(&bytes).is_err());
+            backend::add_if_absent(SERVICE, &cube_id, &bytes).unwrap();
+            assert!(
+                backend::load(SERVICE, &cube_id)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice()
+                    == bytes
+            );
+        }
+    }
+
+    #[test]
+    fn linux_keystore_failure_copy_preserves_the_cause() {
         let msg = describe("connection refused");
         assert!(msg.contains("connection refused"));
         if cfg!(target_os = "linux") {
             assert!(msg.contains("Secret Service"));
+            assert!(msg.contains("running, unlocked"));
+            assert!(!msg.contains("No system keyring"));
         }
     }
 
@@ -736,7 +787,7 @@ mod tests {
         let cube_id = probe_cube_id("legacy");
         let _ = delete(&cube_id);
 
-        let legacy = [0x42u8; 32];
+        let legacy = binary_probe_value();
         backend::add_if_absent(LEGACY_SERVICE, &cube_id, &legacy).unwrap();
         assert!(backend::load(SERVICE, &cube_id).unwrap().is_none());
 
@@ -779,9 +830,14 @@ mod tests {
         let cube_id = probe_cube_id("precedence");
         let _ = delete(&cube_id);
 
-        backend::add_if_absent(LEGACY_SERVICE, &cube_id, &[0x01u8; 32]).unwrap();
-        backend::add_if_absent(SERVICE, &cube_id, &[0x02u8; 32]).unwrap();
-        assert_eq!(*load(&cube_id).unwrap(), [0x02u8; 32]);
+        let legacy = binary_probe_value();
+        let mut current = binary_probe_value();
+        while current == legacy {
+            current = binary_probe_value();
+        }
+        backend::add_if_absent(LEGACY_SERVICE, &cube_id, &legacy).unwrap();
+        backend::add_if_absent(SERVICE, &cube_id, &current).unwrap();
+        assert!(*load(&cube_id).unwrap() == current);
 
         delete(&cube_id).unwrap();
     }

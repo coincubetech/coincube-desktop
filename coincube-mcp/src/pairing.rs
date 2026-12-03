@@ -25,11 +25,8 @@ pub fn check_private(path: &Path, directory: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
         // SAFETY: POSIX geteuid has no arguments or memory ownership.
-        if meta.uid() != unsafe { geteuid() } || meta.permissions().mode() & 0o077 != 0 {
+        if meta.uid() != unsafe { libc::geteuid() } || meta.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::other("private path permissions"));
         }
     }

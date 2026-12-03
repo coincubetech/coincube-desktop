@@ -12,6 +12,9 @@
 //! monitoring record itself is stored keyed on CubeID, not VaultID, so there
 //! is no separate vault-scoped surface to address.
 
+use std::collections::HashSet;
+
+use coincube_core::miniscript::bitcoin::bip32::Xpub;
 use coincube_core::miniscript::bitcoin::Network;
 use zeroize::Zeroizing;
 
@@ -78,11 +81,13 @@ impl From<CoincubeError> for OwnerEscrowError {
 /// relevant when an *expired* Vault is rebuilt with a different keyholder set,
 /// which is a fresh enrolment on the rebuilt Vault, not a re-tap on the active
 /// one.
+#[allow(clippy::too_many_arguments)]
 pub async fn enroll_escrow(
     client: &CoincubeClient,
     server_cube_id: u64,
     cube_enc_key: Option<&CubeEncryptionKey>,
     network: Network,
+    trusted_descriptor_xpubs: &HashSet<Xpub>,
     descriptor_json: Vec<u8>,
     seed_json: Option<Zeroizing<Vec<u8>>>,
 ) -> Result<VaultMonitoringStatus, OwnerEscrowError> {
@@ -91,6 +96,7 @@ pub async fn enroll_escrow(
         server_cube_id,
         cube_enc_key,
         network,
+        trusted_descriptor_xpubs,
         descriptor_json,
         seed_json,
         EscrowAdmission {
@@ -109,11 +115,13 @@ pub struct EscrowAdmission<F, A> {
     pub start_upload: A,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn enroll_escrow_cancelable<F, A>(
     client: &CoincubeClient,
     server_cube_id: u64,
     cube_enc_key: Option<&CubeEncryptionKey>,
     network: Network,
+    trusted_descriptor_xpubs: &HashSet<Xpub>,
     descriptor_json: Vec<u8>,
     seed_json: Option<Zeroizing<Vec<u8>>>,
     admission: EscrowAdmission<F, A>,
@@ -125,7 +133,8 @@ where
     if (admission.should_cancel)() {
         return Err(OwnerEscrowError::Cancelled);
     }
-    // 1. Resolve the current keyholders + xpubs, then build the envelope set
+    // 1. Resolve the current keyholders + xpubs, verify every resolved xpub
+    //    against the local Vault descriptor, then build the envelope set
     //    locally (the server never sees plaintext). The `Zeroizing` seed buffer
     //    is owned here so it's wiped when this fn returns; `build_escrow_set`
     //    only borrows the bytes to seal them, so it needs no `Zeroizing` itself.
@@ -133,7 +142,13 @@ where
     if (admission.should_cancel)() {
         return Err(OwnerEscrowError::Cancelled);
     }
-    let keyholders = keyholders_from_vault(&vault, cube_enc_key, server_cube_id, network)?;
+    let keyholders = keyholders_from_vault(
+        &vault,
+        cube_enc_key,
+        server_cube_id,
+        network,
+        trusted_descriptor_xpubs,
+    )?;
     let includes_seed = seed_json.is_some();
     let set = build_escrow_set(
         &keyholders,
@@ -313,6 +328,7 @@ mod tests {
             42,
             None,
             Network::Bitcoin,
+            &HashSet::new(),
             b"descriptor".to_vec(),
             Some(Zeroizing::new(b"synthetic-seed".to_vec())),
             EscrowAdmission {
@@ -387,11 +403,13 @@ mod tests {
         });
 
         let client = CoincubeClient::for_test(server.base_url());
+        let trusted = HashSet::from([xpub]);
         let status = enroll_escrow(
             &client,
             42,
             None,
             Network::Bitcoin,
+            &trusted,
             b"wsh(desc)#ck".to_vec(),
             None,
         )
@@ -402,6 +420,70 @@ mod tests {
         escrow_mock.assert();
         monitoring_mock.assert();
         assert_eq!(status.level, VaultMonitoringLevel::Heartbeat);
+    }
+
+    #[tokio::test]
+    async fn enroll_rejects_server_substituted_keyholder_xpub_before_upload() {
+        let legitimate = test_xpub(b"owner-enroll-legit-heir-seed-vector-000000");
+        let attacker = test_xpub(b"owner-enroll-attacker-seed-vector-00000000");
+        let server = MockServer::start();
+
+        let vault_mock = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/api/v1/connect/cubes/42/vault");
+            then.status(200).json_body(json!({
+                "success": true,
+                "data": {
+                    "id": 9,
+                    "cubeId": 42,
+                    "timelockDays": 365,
+                    "timelockExpiresAt": "2027-06-22T00:00:00Z",
+                    "lastResetAt": "2026-06-22T00:00:00Z",
+                    "status": "active",
+                    "members": [{
+                        "id": 1,
+                        "keyId": 10,
+                        "role": "keyholder",
+                        "key": {
+                            "id": 10,
+                            "name": "Heir",
+                            "xpub": attacker.to_string(),
+                            "derivationPath": "m/48'/0'/0'/2'"
+                        },
+                        "createdAt": "2026-06-22T00:00:00Z"
+                    }],
+                    "createdAt": "2026-06-22T00:00:00Z",
+                    "updatedAt": "2026-06-22T00:00:00Z"
+                }
+            }));
+        });
+        let escrow_put = server.mock(|when, then| {
+            when.method(Method::PUT)
+                .path("/api/v1/connect/cubes/42/vault/escrow");
+            then.status(200)
+                .json_body(json!({ "success": true, "data": {} }));
+        });
+
+        let client = CoincubeClient::for_test(server.base_url());
+        let trusted = HashSet::from([legitimate]);
+        let err = enroll_escrow(
+            &client,
+            42,
+            None,
+            Network::Bitcoin,
+            &trusted,
+            b"wsh(desc)#ck".to_vec(),
+            Some(Zeroizing::new(b"synthetic-seed".to_vec())),
+        )
+        .await
+        .expect_err("substituted xpub must be rejected before sealing/upload");
+
+        vault_mock.assert();
+        escrow_put.assert_hits(0);
+        assert!(matches!(
+            err,
+            OwnerEscrowError::Escrow(EscrowError::UnverifiedKeyholderXpub { key_id: 10 })
+        ));
     }
 
     #[tokio::test]
@@ -571,9 +653,17 @@ mod tests {
         });
         // No escrow PUT mock — it must NOT be called.
         let client = CoincubeClient::for_test(server.base_url());
-        let err = enroll_escrow(&client, 42, None, Network::Bitcoin, b"d".to_vec(), None)
-            .await
-            .expect_err("no keyholders should error");
+        let err = enroll_escrow(
+            &client,
+            42,
+            None,
+            Network::Bitcoin,
+            &HashSet::new(),
+            b"d".to_vec(),
+            None,
+        )
+        .await
+        .expect_err("no keyholders should error");
         vault_mock.assert();
         assert!(matches!(
             err,

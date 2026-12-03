@@ -311,6 +311,14 @@ async fn signer_against_echo_phone() -> (PhoneSigner, tokio::task::JoinHandle<Op
         network: Some(coincube_core::chain::ChainId::Regtest.api_str().into()),
         capabilities: Vec::new(),
     };
+    let pairing_root = std::env::temp_dir().join(format!(
+        "coincube-frame-limits-pairing-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&pairing_root).expect("pairing dir");
+    let pairing_dir = coincube_gui::dir::CoincubeDirectory::new(pairing_root);
+    coincube_gui::phone_signer::pairing_store::upsert(&pairing_dir, paired.clone())
+        .expect("persist test pairing");
     let signer = PhoneSigner::new(
         transport,
         Fingerprint::default(),
@@ -321,7 +329,7 @@ async fn signer_against_echo_phone() -> (PhoneSigner, tokio::task::JoinHandle<Op
             coincube_core::chain::ChainId::Regtest,
         )
         .expect("vault policy"),
-        coincube_gui::dir::CoincubeDirectory::new(std::env::temp_dir()),
+        pairing_dir,
         Some(Arc::new(fresh_transport_key("desktop"))),
     );
     (signer, handle)

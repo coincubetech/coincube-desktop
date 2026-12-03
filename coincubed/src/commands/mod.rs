@@ -384,10 +384,13 @@ impl<'a> TxGetter for DbTxGetter<'a> {
 /// — accepted by the public contract all along — still is.
 fn validate_spend_for_chain(
     chain: coincube_core::chain::ChainId,
+    is_taproot: bool,
     psbt: &Psbt,
     secp: &bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::VerifyOnly>,
 ) -> Result<(), CommandError> {
     if !chain.is_blake2b() {
+        spend::validate_bitcoin_vault_sighash(is_taproot, psbt)
+            .map_err(SpendCreationError::UnsupportedSighash)?;
         return Ok(());
     }
     let unified = coincube_core::psbt_unified::UnifiedPsbt::from_psbt(psbt.clone())
@@ -434,24 +437,64 @@ fn enforce_legacy_signature_policy(
     })
 }
 
-/// Economic and derivation checks for a vault PSBT that `updatespend` is about
-/// to store for the first time. Input amounts come from the wallet's coins:
-/// the public contract still accepts a PSBT whose previous transactions have
-/// not been attached yet, and broadcast repeats full prevout authentication.
+/// Authenticate every input of `psbt` through `non_witness_utxo` against the
+/// unsigned transaction's outpoints, ensuring `witness_utxo` (when present)
+/// agrees exactly and populating `witness_utxo = Some(authenticated)` so
+/// downstream consumers always see an authenticated prevout.
+///
+/// When `coins` is supplied (first insert of a Vault spend), also verifies each
+/// authenticated output's value equals the wallet coin's recorded amount.
+fn authenticate_vault_psbt_inputs(
+    psbt: &mut Psbt,
+    coins: Option<&HashMap<bitcoin::OutPoint, Coin>>,
+) -> Result<(), CommandError> {
+    if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
+        return Err(SpendCreationError::SanityCheckFailure(psbt.clone()).into());
+    }
+    for (psbt_in, txin) in psbt.inputs.iter_mut().zip(psbt.unsigned_tx.input.iter()) {
+        let authenticated = spend::authenticate_previous_output(
+            &txin.previous_output,
+            psbt_in.non_witness_utxo.as_ref(),
+            psbt_in.witness_utxo.as_ref(),
+        )
+        .map_err(|e| SpendCreationError::InputAuthentication(txin.previous_output, e))?;
+        if let Some(coins) = coins {
+            let coin = coins
+                .get(&txin.previous_output)
+                .ok_or(CommandError::UnknownOutpoint(txin.previous_output))?;
+            if authenticated.value != coin.amount {
+                return Err(SpendCreationError::InputAuthentication(
+                    txin.previous_output,
+                    spend::InputAuthError::AmountMismatch {
+                        expected: coin.amount,
+                        actual: authenticated.value,
+                    },
+                )
+                .into());
+            }
+        }
+        psbt_in.witness_utxo = Some(authenticated);
+    }
+    Ok(())
+}
+
+/// Economic, prevout-authentication, and derivation checks for a vault PSBT
+/// that `updatespend` is about to store for the first time.
 fn validate_new_vault_psbt(
     vault: &coincube_core::descriptors::CoincubeDescriptor,
-    psbt: &Psbt,
+    psbt: &mut Psbt,
     coins: &HashMap<bitcoin::OutPoint, Coin>,
     network: bitcoin::Network,
     secp: &bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::VerifyOnly>,
 ) -> Result<(), CommandError> {
-    let tx = &psbt.unsigned_tx;
-    if psbt.inputs.len() != tx.input.len()
-        || psbt.outputs.len() != tx.output.len()
-        || tx.output.is_empty()
+    if psbt.inputs.len() != psbt.unsigned_tx.input.len()
+        || psbt.outputs.len() != psbt.unsigned_tx.output.len()
+        || psbt.unsigned_tx.output.is_empty()
     {
         return Err(SpendCreationError::SanityCheckFailure(psbt.clone()).into());
     }
+    authenticate_vault_psbt_inputs(psbt, Some(coins))?;
+    let tx = &psbt.unsigned_tx;
     let mut value_in: u64 = 0;
     for txin in &tx.input {
         let coin = coins
@@ -499,6 +542,7 @@ fn validate_new_vault_psbt(
 /// stored.
 fn merge_spend_signatures(
     chain: coincube_core::chain::ChainId,
+    is_taproot: bool,
     mut db_psbt: Psbt,
     psbt: &Psbt,
     secp: &bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::VerifyOnly>,
@@ -535,6 +579,8 @@ fn merge_spend_signatures(
     if psbt.unsigned_tx != db_psbt.unsigned_tx {
         return Err(CommandError::SignatureForDifferentTransaction);
     }
+    spend::validate_bitcoin_vault_sighash(is_taproot, psbt)
+        .map_err(SpendCreationError::UnsupportedSighash)?;
     let tx = &psbt.unsigned_tx;
     let db_tx = db_psbt.unsigned_tx.clone();
     for i in 0..db_tx.input.len() {
@@ -562,6 +608,8 @@ fn merge_spend_signatures(
             db_psbtin.tap_key_sig = psbtin.tap_key_sig;
         }
     }
+    spend::validate_bitcoin_vault_sighash(is_taproot, &db_psbt)
+        .map_err(SpendCreationError::UnsupportedSighash)?;
     Ok(db_psbt)
 }
 
@@ -1829,38 +1877,63 @@ impl DaemonControl {
         if let Some(imported) = self.config.main_descriptor.as_imported() {
             return self.update_imported_spend(imported, &mut psbt);
         }
-        // On Bitcoin Blake2b the value verified is the value stored. The
-        // verifier authenticates every prevout through `non_witness_utxo`,
-        // which the public `updatespend` contract never required (a PSBT with
-        // `witness_utxo` and a committing `witness_script` was, and stays,
-        // accepted): backfill it from the wallet first — the same helper
-        // `broadcast_spend` runs — then hold the PSBT to the chain's rules
-        // before the existence check, so the first insert stores only what
-        // every later update and the finaliser accept, and store that
-        // backfilled, verified PSBT rather than the caller's bytes.
-        if self.config.bitcoin_config.chain.is_blake2b() {
-            backfill_previous_transactions(&mut psbt, &mut DbTxGetter::new(&self.db))?;
-        }
-        validate_spend_for_chain(self.config.bitcoin_config.chain, &psbt, &self.secp)?;
-        let mut db_conn = self.db.connection();
-        let tx = &psbt.unsigned_tx;
+        let txid = psbt.unsigned_tx.compute_txid();
+        // Before backfilling from `DbTxGetter`, confirm unknown outpoints on a
+        // brand-new spend so external-coin PSBTs keep reporting
+        // `UnknownOutpoint` rather than `SpendMissingPreviousTransaction`.
+        let existing_db_psbt = {
+            let mut db_conn = self.db.connection();
+            let existing = db_conn.spend_tx(&txid);
+            if existing.is_none() {
+                let outpoints: Vec<bitcoin::OutPoint> = psbt
+                    .unsigned_tx
+                    .input
+                    .iter()
+                    .map(|txin| txin.previous_output)
+                    .collect();
+                let coins = db_conn.coins_by_outpoints(&outpoints);
+                if coins.len() != outpoints.len() {
+                    for op in outpoints {
+                        if !coins.contains_key(&op) {
+                            return Err(CommandError::UnknownOutpoint(op));
+                        }
+                    }
+                }
+            }
+            existing
+        };
 
-        // If the transaction already exists in DB, merge the signatures for each input on a best
-        // effort basis.
-        let txid = tx.compute_txid();
-        if let Some(db_psbt) = db_conn.spend_tx(&txid) {
+        // Backfill missing `non_witness_utxo` entries from the wallet DB on
+        // ALL chains so legitimate external `witness_utxo`-only PSBTs (Sparrow,
+        // Specter, QR, Taproot) remain compatible while every input is still
+        // cryptographically authenticated against its full previous transaction.
+        let is_taproot = self.config.main_descriptor.is_taproot();
+        backfill_previous_transactions(&mut psbt, &mut DbTxGetter::new(&self.db))?;
+        validate_spend_for_chain(
+            self.config.bitcoin_config.chain,
+            is_taproot,
+            &psbt,
+            &self.secp,
+        )?;
+
+        if let Some(mut db_psbt) = existing_db_psbt {
+            backfill_previous_transactions(&mut db_psbt, &mut DbTxGetter::new(&self.db))?;
+            authenticate_vault_psbt_inputs(&mut psbt, None)?;
+            authenticate_vault_psbt_inputs(&mut db_psbt, None)?;
             psbt = merge_spend_signatures(
                 self.config.bitcoin_config.chain,
+                is_taproot,
                 db_psbt,
                 &psbt,
                 &self.secp,
             )?;
+            let mut db_conn = self.db.connection();
+            db_conn.store_spend(&psbt);
         } else {
-            self.validate_first_vault_spend(&mut db_conn, &psbt)?;
+            let mut db_conn = self.db.connection();
+            self.validate_first_vault_spend(&mut db_conn, &mut psbt)?;
+            db_conn.store_spend(&psbt);
         }
-
-        // Finally, insert (or update) the PSBT in database.
-        db_conn.store_spend(&psbt);
 
         Ok(())
     }
@@ -1997,6 +2070,10 @@ impl DaemonControl {
         let capped_prepared_psbt = fee_cap.map(|_| spend_psbt.clone());
         let final_tx = match &self.config.main_descriptor {
             WalletDescriptor::Vault(vault) => {
+                if !self.config.bitcoin_config.chain.is_blake2b() {
+                    spend::validate_bitcoin_vault_sighash(vault.is_taproot(), &spend_psbt)
+                        .map_err(SpendCreationError::UnsupportedSighash)?;
+                }
                 spend::reverify_spend_before_broadcast(vault, &spend_psbt)?;
                 finalize_spend_for_chain(self.config.bitcoin_config.chain, spend_psbt, &self.secp)?
             }
@@ -2995,7 +3072,7 @@ impl DaemonControl {
     fn validate_first_vault_spend(
         &self,
         db: &mut Box<dyn DatabaseConnection>,
-        psbt: &Psbt,
+        psbt: &mut Psbt,
     ) -> Result<(), CommandError> {
         let tx = &psbt.unsigned_tx;
         // If the transaction doesn't exist in DB already, sanity check its inputs.
@@ -7944,7 +8021,16 @@ mod tests {
 
         fn legacy(psbt: &Psbt, signer: &MasterSigner) -> Psbt {
             let secp = secp256k1::Secp256k1::new();
-            signer.sign_psbt(psbt.clone(), &secp).unwrap()
+            let mut legacy_input = psbt.clone();
+            for input in &mut legacy_input.inputs {
+                input.sighash_type = None;
+            }
+            let signed = signer.sign_psbt(legacy_input, &secp).unwrap();
+            let mut out = psbt.clone();
+            for (dst, src) in out.inputs.iter_mut().zip(signed.inputs) {
+                dst.partial_sigs.extend(src.partial_sigs);
+            }
+            out
         }
 
         fn verify_only() -> secp256k1::Secp256k1<secp256k1::VerifyOnly> {
@@ -8638,8 +8724,13 @@ mod tests {
             let mut direct = UnifiedPsbt::from_psbt(stored.clone()).unwrap();
             let delta = UnifiedPsbt::from_psbt(incoming.clone()).unwrap();
             assert!(coincube_core::psbt_unified::merge_signatures(&mut direct, &delta).is_err());
-            let merged =
-                merge_spend_signatures(ChainId::BitcoinBlake2b, stored, &incoming, &verify_only());
+            let merged = merge_spend_signatures(
+                ChainId::BitcoinBlake2b,
+                false,
+                stored,
+                &incoming,
+                &verify_only(),
+            );
             println!("GANDALF daemon conflict accepted: {}", merged.is_ok());
             assert!(
                 merged.is_err(),
@@ -8654,12 +8745,35 @@ mod tests {
             let mut incoming = legacy(&psbt, &signers[1]);
             // A unified record riding along on a Bitcoin spend is not carried:
             // the Bitcoin arm copies partial/Taproot signatures and nothing else,
-            // exactly as before this change.
+            // while refusing non-SIGHASH_ALL requested sighash types (`0x21`).
             incoming = unified(&incoming, &signers[2]);
             assert!(!incoming.inputs[0].proprietary.is_empty());
-            let merged =
-                merge_spend_signatures(ChainId::Bitcoin, stored.clone(), &incoming, &verify_only())
-                    .unwrap();
+            assert!(matches!(
+                merge_spend_signatures(
+                    ChainId::Bitcoin,
+                    false,
+                    stored.clone(),
+                    &incoming,
+                    &verify_only(),
+                ),
+                Err(CommandError::SpendCreation(
+                    SpendCreationError::UnsupportedSighash(
+                        spend::VaultSighashError::UnsupportedRequestedSighash {
+                            input: 0,
+                            sighash: 0x21,
+                        }
+                    )
+                ))
+            ));
+            incoming.inputs[0].sighash_type = None;
+            let merged = merge_spend_signatures(
+                ChainId::Bitcoin,
+                false,
+                stored.clone(),
+                &incoming,
+                &verify_only(),
+            )
+            .unwrap();
             assert_eq!(merged.inputs[0].partial_sigs.len(), 2);
             assert!(merged.inputs[0].proprietary.is_empty());
             assert_eq!(merged.unsigned_tx, stored.unsigned_tx);
@@ -8672,6 +8786,7 @@ mod tests {
             let incoming = unified(&psbt, &signers[1]);
             let merged = merge_spend_signatures(
                 ChainId::BitcoinBlake2b,
+                false,
                 stored.clone(),
                 &incoming,
                 &verify_only(),
@@ -8695,6 +8810,7 @@ mod tests {
             assert!(matches!(
                 merge_spend_signatures(
                     ChainId::BitcoinBlake2b,
+                    false,
                     stored.clone(),
                     &conflicting,
                     &verify_only()
@@ -8706,6 +8822,7 @@ mod tests {
             let incoming_legacy = legacy(&psbt, &signers[2]);
             let merged = merge_spend_signatures(
                 ChainId::BitcoinBlake2b,
+                false,
                 stored,
                 &incoming_legacy,
                 &verify_only(),
@@ -8739,6 +8856,7 @@ mod tests {
 
             let refused = merge_spend_signatures(
                 ChainId::BitcoinBlake2b,
+                false,
                 stored.clone(),
                 &conflicting,
                 &verify_only(),
@@ -8758,6 +8876,7 @@ mod tests {
             // The Bitcoin arm keeps its historical last-write-wins behaviour.
             let merged = merge_spend_signatures(
                 ChainId::Bitcoin,
+                false,
                 stored.clone(),
                 &conflicting,
                 &verify_only(),
@@ -8770,6 +8889,7 @@ mod tests {
             // function above; the store happens only after `?` succeeds.)
             let same_stored = merge_spend_signatures(
                 ChainId::BitcoinBlake2b,
+                false,
                 stored.clone(),
                 &stored,
                 &verify_only(),
@@ -8854,5 +8974,113 @@ mod tests {
                 other => panic!("expected the requested-sighash refusal, got {:?}", other),
             }
         }
+    }
+
+    #[test]
+    fn bitcoin_update_spend_backfills_witness_only_and_rejects_forged_witness_utxo() {
+        let ms = DummyCoincube::new(DummyBitcoind::new(), DummyDatabase::new());
+        let control = &ms.control();
+        let mut db_conn = control.db().lock().unwrap().connection();
+
+        let tx_a = funding_tx(control, &[(0, 100_000, 13, false)]);
+        let op_a = bitcoin::OutPoint {
+            txid: tx_a.compute_txid(),
+            vout: 0,
+        };
+        db_conn.new_txs(std::slice::from_ref(&tx_a));
+        db_conn.new_unspent_coins(&[Coin {
+            outpoint: op_a,
+            is_immature: false,
+            block_info: None,
+            amount: bitcoin::Amount::from_sat(100_000),
+            derivation_index: bip32::ChildNumber::from(13),
+            is_change: false,
+            spend_txid: None,
+            spend_block: None,
+            is_from_self: false,
+        }]);
+        drop(db_conn);
+
+        let dest =
+            bitcoin::Address::from_str("bc1qvklensptw5lk7d470ds60pcpsr0psdpgyvwepv").unwrap();
+        let destinations: HashMap<_, _> = std::iter::once((dest, 90_000)).collect();
+        let full = match control
+            .create_spend(&destinations, &[op_a], 5, None)
+            .unwrap()
+        {
+            CreateSpendResult::Success { psbt, .. } => psbt,
+            other => panic!("expected Success, got {:?}", other),
+        };
+        let txid = full.unsigned_tx.compute_txid();
+
+        // A forged `witness_utxo.value` must be refused on first insert — even
+        // when `non_witness_utxo` was stripped by the attacker.
+        let mut forged = full.clone();
+        forged.inputs[0].non_witness_utxo = None;
+        forged.inputs[0].witness_utxo.as_mut().unwrap().value = bitcoin::Amount::from_sat(91_000);
+        assert!(matches!(
+            control.update_spend(forged),
+            Err(CommandError::SpendCreation(
+                SpendCreationError::InputAuthentication(
+                    op,
+                    spend::InputAuthError::WitnessUtxoConflict
+                )
+            )) if op == op_a
+        ));
+        assert!(control
+            .db()
+            .lock()
+            .unwrap()
+            .connection()
+            .spend_tx(&txid)
+            .is_none());
+
+        // A legitimate `witness_utxo`-only external PSBT (Sparrow, Specter, QR)
+        // backfills `non_witness_utxo` cleanly from DbTxGetter and stores it.
+        let mut witness_only = full.clone();
+        witness_only.inputs[0].non_witness_utxo = None;
+        control.update_spend(witness_only).unwrap();
+        let stored = control
+            .db()
+            .lock()
+            .unwrap()
+            .connection()
+            .spend_tx(&txid)
+            .unwrap();
+        assert_eq!(stored.inputs[0].non_witness_utxo.as_ref(), Some(&tx_a));
+        assert_eq!(
+            stored.inputs[0].witness_utxo.as_ref(),
+            Some(&tx_a.output[0])
+        );
+
+        // A forged `witness_utxo.value` on a subsequent merge must ALSO be refused.
+        let mut forged_merge = full.clone();
+        forged_merge.inputs[0].witness_utxo.as_mut().unwrap().value =
+            bitcoin::Amount::from_sat(91_000);
+        assert!(matches!(
+            control.update_spend(forged_merge),
+            Err(CommandError::SpendCreation(
+                SpendCreationError::InputAuthentication(
+                    op,
+                    spend::InputAuthError::WitnessUtxoConflict
+                )
+            )) if op == op_a
+        ));
+
+        // Non-SIGHASH_ALL requested sighash on a Bitcoin Vault PSBT must be refused.
+        let mut bad_sighash = full.clone();
+        bad_sighash.inputs[0].sighash_type = Some(bitcoin::psbt::PsbtSighashType::from(
+            bitcoin::sighash::EcdsaSighashType::None,
+        ));
+        assert!(matches!(
+            control.update_spend(bad_sighash),
+            Err(CommandError::SpendCreation(
+                SpendCreationError::UnsupportedSighash(
+                    spend::VaultSighashError::UnsupportedRequestedSighash { input: 0, .. }
+                )
+            ))
+        ));
+
+        ms.shutdown();
     }
 }

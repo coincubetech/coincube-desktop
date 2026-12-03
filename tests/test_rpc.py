@@ -8,6 +8,7 @@ from test_framework.serializations import (
     PSBT,
     PSBT_IN_PARTIAL_SIG,
     PSBT_IN_NON_WITNESS_UTXO,
+    PSBT_IN_TAP_SCRIPT_SIG,
 )
 from test_framework.utils import (
     wait_for,
@@ -909,41 +910,83 @@ def test_update_spend(coincubed, bitcoind):
     assert list_res[0]["psbt"] == res["psbt"]
 
     # We can add a signature and update it
-    psbt_sig_a = PSBT.from_base64(res["psbt"])
     dummy_pk_a = bytes.fromhex(
         "0375e00eb72e29da82b89367947f29ef34afb75e8654f6ea368e0acdfd92976b7c"
     )
     dummy_sig_a = bytes.fromhex(
         "304402202b925395cfeaa0171a7a92982bb4891acc4a312cbe7691d8375d36796d5b570a0220378a8ab42832848e15d1aedded5fb360fedbdd6c39226144e527f0f1e19d539801"
     )
-    psbt_sig_a.i[0].map[PSBT_IN_PARTIAL_SIG] = {dummy_pk_a: dummy_sig_a}
-    psbt_sig_a_ser = psbt_sig_a.to_base64()
-    coincubed.rpc.updatespend(psbt_sig_a_ser)
-
-    # We'll get it when querying
-    list_res = coincubed.rpc.listspendtxs()["spend_txs"]
-    assert len(list_res) == 1
-    assert list_res[0]["psbt"] == psbt_sig_a_ser
-
-    # We can add another signature to the empty PSBT and update it again
-    psbt_sig_b = PSBT.from_base64(res["psbt"])
     dummy_pk_b = bytes.fromhex(
         "03a1b26313f430c4b15bb1fdce663207659d8cac749a0e53d70eff01874496feff"
     )
     dummy_sig_b = bytes.fromhex(
         "3044022005aebcd649fb8965f0591710fb3704931c3e8118ee60dd44917479f63ceba6d4022018b212900e5a80e9452366894de37f0d02fb9c89f1e94f34fb6ed7fd71c15c4101"
     )
-    psbt_sig_b.i[0].map[PSBT_IN_PARTIAL_SIG] = {dummy_pk_b: dummy_sig_b}
-    psbt_sig_b_ser = psbt_sig_b.to_base64()
-    coincubed.rpc.updatespend(psbt_sig_b_ser)
 
-    # It will have merged both.
-    list_res = coincubed.rpc.listspendtxs()["spend_txs"]
-    assert len(list_res) == 1
-    psbt_merged = PSBT.from_base64(list_res[0]["psbt"])
-    assert len(psbt_merged.i[0].map[PSBT_IN_PARTIAL_SIG]) == 2
-    assert psbt_merged.i[0].map[PSBT_IN_PARTIAL_SIG][dummy_pk_a] == dummy_sig_a
-    assert psbt_merged.i[0].map[PSBT_IN_PARTIAL_SIG][dummy_pk_b] == dummy_sig_b
+    if USE_TAPROOT:
+        # Legacy ECDSA partial_sigs must be rejected on Taproot Vault spends.
+        psbt_wrong_type = PSBT.from_base64(res["psbt"])
+        psbt_wrong_type.i[0].map[PSBT_IN_PARTIAL_SIG] = {dummy_pk_a: dummy_sig_a}
+        with pytest.raises(RpcError, match="Unsupported Vault sighash"):
+            coincubed.rpc.updatespend(psbt_wrong_type.to_base64())
+
+        # Merge two Taproot script-path signatures (Default 64-byte and All 65-byte).
+        dummy_tap_key_a = dummy_pk_a[1:] + bytes.fromhex("11" * 32)
+        dummy_tap_sig_a = bytes.fromhex("aa" * 64)
+        dummy_tap_key_b = dummy_pk_b[1:] + bytes.fromhex("22" * 32)
+        dummy_tap_sig_b = bytes.fromhex("bb" * 64 + "01")
+
+        psbt_sig_a = PSBT.from_base64(res["psbt"])
+        psbt_sig_a.i[0].map[PSBT_IN_TAP_SCRIPT_SIG] = {
+            dummy_tap_key_a: dummy_tap_sig_a
+        }
+        psbt_sig_a_ser = psbt_sig_a.to_base64()
+        coincubed.rpc.updatespend(psbt_sig_a_ser)
+
+        # We'll get it when querying
+        list_res = coincubed.rpc.listspendtxs()["spend_txs"]
+        assert len(list_res) == 1
+        assert list_res[0]["psbt"] == psbt_sig_a_ser
+
+        # We can add another signature to the empty PSBT and update it again
+        psbt_sig_b = PSBT.from_base64(res["psbt"])
+        psbt_sig_b.i[0].map[PSBT_IN_TAP_SCRIPT_SIG] = {
+            dummy_tap_key_b: dummy_tap_sig_b
+        }
+        psbt_sig_b_ser = psbt_sig_b.to_base64()
+        coincubed.rpc.updatespend(psbt_sig_b_ser)
+
+        # It will have merged both.
+        list_res = coincubed.rpc.listspendtxs()["spend_txs"]
+        assert len(list_res) == 1
+        psbt_merged = PSBT.from_base64(list_res[0]["psbt"])
+        assert len(psbt_merged.i[0].map[PSBT_IN_TAP_SCRIPT_SIG]) == 2
+        assert psbt_merged.i[0].map[PSBT_IN_TAP_SCRIPT_SIG][dummy_tap_key_a] == dummy_tap_sig_a
+        assert psbt_merged.i[0].map[PSBT_IN_TAP_SCRIPT_SIG][dummy_tap_key_b] == dummy_tap_sig_b
+    else:
+        psbt_sig_a = PSBT.from_base64(res["psbt"])
+        psbt_sig_a.i[0].map[PSBT_IN_PARTIAL_SIG] = {dummy_pk_a: dummy_sig_a}
+        psbt_sig_a_ser = psbt_sig_a.to_base64()
+        coincubed.rpc.updatespend(psbt_sig_a_ser)
+
+        # We'll get it when querying
+        list_res = coincubed.rpc.listspendtxs()["spend_txs"]
+        assert len(list_res) == 1
+        assert list_res[0]["psbt"] == psbt_sig_a_ser
+
+        # We can add another signature to the empty PSBT and update it again
+        psbt_sig_b = PSBT.from_base64(res["psbt"])
+        psbt_sig_b.i[0].map[PSBT_IN_PARTIAL_SIG] = {dummy_pk_b: dummy_sig_b}
+        psbt_sig_b_ser = psbt_sig_b.to_base64()
+        coincubed.rpc.updatespend(psbt_sig_b_ser)
+
+        # It will have merged both.
+        list_res = coincubed.rpc.listspendtxs()["spend_txs"]
+        assert len(list_res) == 1
+        psbt_merged = PSBT.from_base64(list_res[0]["psbt"])
+        assert len(psbt_merged.i[0].map[PSBT_IN_PARTIAL_SIG]) == 2
+        assert psbt_merged.i[0].map[PSBT_IN_PARTIAL_SIG][dummy_pk_a] == dummy_sig_a
+        assert psbt_merged.i[0].map[PSBT_IN_PARTIAL_SIG][dummy_pk_b] == dummy_sig_b
 
 
 def test_broadcast_spend(coincubed, bitcoind):

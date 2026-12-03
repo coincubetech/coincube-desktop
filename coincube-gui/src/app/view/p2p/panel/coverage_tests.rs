@@ -659,7 +659,11 @@ fn chat_attachment_placeholders_and_failures_remain_visible_without_downloads() 
         .unwrap(),
         is_own: false,
     }];
-    assert!(inspect(p.chat_view(&t)).contains("fixture.png"));
+    let unloaded = inspect(p.chat_view(&t));
+    assert!(unloaded.contains("fixture.png"), "{:?}", unloaded.text);
+    assert!(unloaded.contains("Load image"), "{:?}", unloaded.text);
+    assert!(unloaded.contains("example.invalid"), "{:?}", unloaded.text);
+    assert!(unloaded.contains("4 B"), "{:?}", unloaded.text);
     p.image_cache.insert(url.into(), ImageCacheEntry::Loading);
     let loading = inspect(p.chat_view(&t));
     assert!(loading.contains("Loading image"), "{:?}", loading.text);
@@ -1460,19 +1464,41 @@ fn attachment_completion_clears_busy_state_and_tracks_successful_and_failed_down
     let cache = enabled_cache();
     p.selected_trade = Some("synthetic-trade".into());
     p.attachment_sending = true;
+    let img_url = "https://blossom.primal.net/own-upload";
+    let img_meta = serde_json::json!({
+        "type": "image_encrypted",
+        "blossom_url": img_url,
+        "nonce": "synthetic",
+        "mime_type": "image/jpeg",
+        "original_size": 3,
+        "encrypted_size": 31,
+        "width": 1,
+        "height": 1,
+        "filename": "own.jpg"
+    })
+    .to_string();
     update(
         &mut p,
         &cache,
         P2PMessage::AttachmentSent(Ok((
             "synthetic-trade".into(),
-            "synthetic attachment metadata".into(),
+            img_meta.clone(),
+            Some(vec![1, 2, 3]),
         ))),
     );
     assert!(!p.attachment_sending);
     assert!(
+        p.image_downloads_in_flight.is_empty(),
+        "own uploaded image must not trigger a remote download"
+    );
+    assert!(matches!(
+        p.image_cache.get(img_url),
+        Some(ImageCacheEntry::Ready(_))
+    ));
+    assert!(
         super::super::mostro::get_trade_messages(&p.cube_name(), "synthetic-trade")
             .iter()
-            .any(|m| m.is_own && m.payload_json.contains("synthetic attachment metadata"))
+            .any(|m| m.is_own && m.payload_json.contains("own.jpg"))
     );
     for error in ["cancelled", "synthetic failure"] {
         p.attachment_sending = true;
@@ -1898,4 +1924,140 @@ fn chat_list_reads_conversations_from_the_state_cache() {
     assert_eq!(entries[0].2, 7);
     assert!(entries[0].1.starts_with("You: "));
     assert!(p.chat_list_entries(&["AdminDm"]).is_empty());
+}
+
+#[test]
+fn image_attachments_never_auto_download_and_respect_inflight_cap() {
+    let mut p = panel();
+    let _session_fixture = seed_chat_session(&p);
+    let cache = enabled_cache();
+    let mut t = trade(TradeStatus::Active, OrderType::Sell);
+    t.counterparty_pubkey = Some("01".repeat(32));
+    p.trades = vec![t.clone()];
+
+    let remote_url = "https://blossom.primal.net/peer-image-1";
+    let image_meta = serde_json::json!({
+        "type": "image_encrypted",
+        "blossom_url": remote_url,
+        "nonce": "synthetic",
+        "mime_type": "image/jpeg",
+        "original_size": 2048,
+        "encrypted_size": 2076,
+        "width": 100,
+        "height": 100,
+        "filename": "proof.jpg"
+    });
+    let payload_json = serde_json::to_string(&Some(mostro_core::message::Payload::TextMessage(
+        image_meta.to_string(),
+    )))
+    .unwrap();
+    super::super::mostro::append_trade_message(
+        &p.cube_name(),
+        "synthetic-trade",
+        super::super::mostro::TradeMessage {
+            timestamp: 100,
+            action: "SendDm".into(),
+            payload_json: payload_json.clone(),
+            is_own: false,
+        },
+    );
+
+    // 1. Selecting a trade with an image DM must not auto-download.
+    update(
+        &mut p,
+        &cache,
+        P2PMessage::SelectTrade("synthetic-trade".into()),
+    );
+    assert!(p.image_downloads_in_flight.is_empty());
+    assert!(p.image_cache.is_empty());
+
+    // 2. Opening chat for a trade must not auto-download.
+    update(
+        &mut p,
+        &cache,
+        P2PMessage::OpenChatForTrade("synthetic-trade".into()),
+    );
+    assert!(p.image_downloads_in_flight.is_empty());
+    assert!(p.image_cache.is_empty());
+
+    // 3. Receiving a live image_encrypted DM must not auto-download and must show the click-to-load card.
+    update(
+        &mut p,
+        &cache,
+        P2PMessage::TradeUpdate {
+            order_id: "synthetic-trade".into(),
+            action: "SendDm".into(),
+            payload_json,
+        },
+    );
+    assert!(p.image_downloads_in_flight.is_empty());
+    assert!(p.image_cache.is_empty());
+    let chat = inspect(p.chat_view(&t));
+    assert!(chat.contains("proof.jpg"), "{:?}", chat.text);
+    assert!(chat.contains("2.0 KB"), "{:?}", chat.text);
+    assert!(chat.contains("blossom.primal.net"), "{:?}", chat.text);
+    assert!(chat.contains("Load image"), "{:?}", chat.text);
+
+    // 4. Explicit LoadImage respects the max-4 concurrent download cap while
+    // tasks remain alive, and switching trades via OpenChatForTrade must NOT
+    // reset the global semaphore cap until an in-flight permit is released.
+    let mut active_tasks = Vec::new();
+    for i in 0..6 {
+        let url = format!("https://blossom.primal.net/img-{i}");
+        let task = State::update(
+            &mut p,
+            None,
+            &cache,
+            Message::View(view::Message::P2P(P2PMessage::LoadImage {
+                blossom_url: url,
+            })),
+        );
+        active_tasks.push(task);
+    }
+    assert_eq!(p.image_downloads_in_flight.len(), 4);
+    assert_eq!(p.image_download_semaphore.available_permits(), 0);
+
+    // Navigate to Trade B via OpenChatForTrade (clears per-trade UI sets).
+    update(
+        &mut p,
+        &cache,
+        P2PMessage::OpenChatForTrade("trade-b".into()),
+    );
+    assert!(p.image_downloads_in_flight.is_empty());
+    assert!(p.image_cache.is_empty());
+    assert_eq!(p.image_download_semaphore.available_permits(), 0);
+
+    // 5th download in Trade B must still be blocked while Trade A's 4 tasks hold permits.
+    let blocked_url = "https://blossom.primal.net/trade-b-img-5".to_string();
+    let _blocked = State::update(
+        &mut p,
+        None,
+        &cache,
+        Message::View(view::Message::P2P(P2PMessage::LoadImage {
+            blossom_url: blocked_url.clone(),
+        })),
+    );
+    assert!(
+        !p.image_downloads_in_flight.contains(&blocked_url),
+        "5th download must stay blocked after OpenChatForTrade while 4 permits are held"
+    );
+    assert!(!p.image_cache.contains_key(&blocked_url));
+
+    // Releasing one in-flight task releases its permit and allows Trade B's download.
+    drop(active_tasks.remove(0));
+    assert_eq!(p.image_download_semaphore.available_permits(), 1);
+    let _allowed = State::update(
+        &mut p,
+        None,
+        &cache,
+        Message::View(view::Message::P2P(P2PMessage::LoadImage {
+            blossom_url: blocked_url.clone(),
+        })),
+    );
+    assert!(p.image_downloads_in_flight.contains(&blocked_url));
+    assert!(matches!(
+        p.image_cache.get(&blocked_url),
+        Some(ImageCacheEntry::Loading)
+    ));
+    assert_eq!(p.image_download_semaphore.available_permits(), 0);
 }

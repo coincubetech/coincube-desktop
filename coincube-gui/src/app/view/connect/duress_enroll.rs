@@ -254,7 +254,7 @@ pub fn disable_ux(state: &DuressDisableState) -> Element<'_, ConnectAccountMessa
         .push(text::h4_bold(localized_copy("Disable Duress Mode")).style(theme::text::primary))
         .push(
             text::p2_regular(localized_copy(
-                "Turns off duress on all your devices. You can re-enable it anytime.",
+                "Turns off duress on all your devices. Setting it up again is on hold for now.",
             ))
             .style(theme::text::secondary),
         )
@@ -286,10 +286,33 @@ pub fn disable_ux(state: &DuressDisableState) -> Element<'_, ConnectAccountMessa
 // Phases 2 & 8 — enrollment wizard
 // =============================================================================
 
+/// CDSK-4: replaces new enrollment and its plan upsell during the duress hold.
+pub fn on_hold_ux<'a>() -> Element<'a, ConnectAccountMessage> {
+    Column::new()
+        .spacing(16)
+        .max_width(640)
+        .push(text::h4_bold(localized_copy("Duress Mode")).style(theme::text::primary))
+        .push(text::p1_regular(localized_copy(
+            "Duress Mode setup is on hold.",
+        )))
+        .push(
+            text::p2_regular(localized_copy(
+                "Your Recovery Kit password stays on this device.",
+            ))
+            .style(theme::text::secondary),
+        )
+        .width(Length::Fill)
+        .into()
+}
+
 /// The multi-step enrollment wizard: duress PIN → all-clear passphrase → duress
 /// recovery-kit password → unlock delay → confirm. Single path — duress is a
 /// paid feature behind the hard, server-verified Recovery-Kit gate.
 pub fn enroll_ux(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
+    // CDSK-4: keep legacy steps unreachable, including from a stale wizard.
+    if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+        return on_hold_ux();
+    }
     let body = match state.step {
         DuressEnrollStep::SetDuressPin => duress_pin_step(state),
         DuressEnrollStep::SetAllClear => all_clear_step(state),
@@ -619,7 +642,7 @@ mod presentation_tests {
     use crate::app::view::shared::landing::capture;
 
     #[test]
-    fn enrollment_steps_fit_compact_connect_in_both_themes() {
+    fn enrollment_hold_hides_every_wizard_step_in_both_themes() {
         let mut state = DuressEnrollState {
             step: DuressEnrollStep::SetDuressPin,
             duress_pin: "1234".to_string(),
@@ -664,21 +687,10 @@ mod presentation_tests {
                     theme,
                     640,
                 );
-                assert!(
-                    inspection.contains(label),
-                    "{} heading is missing",
-                    scenario
-                );
-                assert!(
-                    inspection.contains("(current)"),
-                    "{} has no step cue",
-                    scenario
-                );
-                assert!(
-                    inspection.contains("Cancel"),
-                    "{} cannot be cancelled",
-                    scenario
-                );
+                assert!(inspection.contains("on hold"));
+                assert!(!inspection.contains(label), "{} must be hidden", scenario);
+                assert!(!inspection.contains("Next"));
+                assert!(!inspection.contains("Complete enrollment"));
             }
         }
     }

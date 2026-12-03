@@ -123,8 +123,11 @@ session check, the keyring refresh and the login commit, as a Vault-less
 Bitcoin Cube does. One opened signed in keeps that session in its panel and
 brings the pipeline up from it at open, as a Connect-served Cube does but
 without the pin; once that session ends, its panel signs in through the
-Bitcoin path. As on Bitcoin, signing out does not erase `connect.json`, and a
-sign-in or sign-out in another tab does not sign it out or close it
+Bitcoin path. As on Bitcoin, signing out (or device revocation / session end)
+scrubs the stored bearer tokens in `connect.json` while preserving event
+cursors (and `device_id`, except on revocation) so reopening a Cube does not
+resurrect a signed-out session, while a sign-in or sign-out in another tab
+does not sign it out or close it
 (`App::on_global_auth_change`, as on a Bitcoin tab); a revoked feature still
 closes it. Home's session is not adopted (`can_adopt_shared_connect_session`
 still excludes Bitcoin Blake2b); the Cube runs its own keyring refresh.

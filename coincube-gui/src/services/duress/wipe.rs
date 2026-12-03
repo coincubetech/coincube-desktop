@@ -54,14 +54,27 @@ impl CubeWiper {
 
     /// Runs the wipe. Requires the journal marker to already be set by the
     /// caller (the orchestrator writes it *before* spawning the POST so the
-    /// ordering invariant holds); this method clears the marker only after the
-    /// last target is gone.
+    /// ordering invariant holds); this method clears the marker only after all
+    /// targets are gone.
+    ///
+    /// Best-effort across targets: if one target fails (e.g. a transient file
+    /// lock on Windows), every remaining target is still wiped before returning
+    /// the first error, and the journal marker stays set so launch-time
+    /// recovery retries.
     ///
     /// Idempotent: targets that don't exist are skipped, so re-running after an
     /// interrupted wipe completes cleanly.
     pub fn execute_atomic(&self) -> io::Result<()> {
+        let mut first_err: Option<io::Error> = None;
         for target in &self.targets {
-            obliterate(target)?;
+            if let Err(e) = obliterate(target) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         self.journal.clear()?;
         Ok(())
@@ -90,15 +103,44 @@ fn obliterate(path: &Path) -> io::Result<()> {
     };
 
     if meta.file_type().is_dir() {
-        // Recurse into children first, then remove the now-empty directory.
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            obliterate(&entry.path())?;
+        clear_readonly_best_effort(path);
+        // Recurse into every child even if one fails so a single locked or
+        // unreadable file cannot spare sibling seeds or databases.
+        let mut first_err: Option<io::Error> = None;
+        match std::fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            if let Err(e) = obliterate(&entry.path()) {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         }
         match std::fs::remove_dir(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     } else if meta.file_type().is_symlink() {
         // Never follow a symlink out of the Cube tree; just unlink it.
@@ -108,8 +150,40 @@ fn obliterate(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Clears the read-only attribute (and ensures owner write permission on Unix)
+/// so seed files hardened with `0o400` / Windows `FILE_ATTRIBUTE_READONLY` can
+/// be zero-overwritten and unlinked during a duress wipe.
+fn clear_readonly_best_effort(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    // Never follow a symlink with `set_permissions`.
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        let desired = if meta.is_dir() { 0o700 } else { 0o600 };
+        if mode & desired != desired {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | desired));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
 /// `rename → fsync → zero-overwrite → delete` for a single regular file.
 fn zero_and_remove_file(path: &Path, len: u64) -> io::Result<()> {
+    clear_readonly_best_effort(path);
     // Rename to a sibling `.wiping` name first so a crash leaves an obviously
     // partial artifact rather than a file that still looks like live data.
     let wiping = path.with_extension("wiping");
@@ -119,6 +193,7 @@ fn zero_and_remove_file(path: &Path, len: u64) -> io::Result<()> {
         // operating on the original path.
         Err(_) => path.to_path_buf(),
     };
+    clear_readonly_best_effort(&working);
 
     if len > 0 {
         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&working) {
@@ -244,6 +319,67 @@ mod tests {
         assert!(wiper.complete_if_pending().unwrap());
         assert!(!cube_root.exists());
         assert!(!journal.is_pending());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wipe_clears_readonly_and_removes_protected_seed_files() {
+        let root = temp_dir("readonly");
+        let mnemonics = root.join("bitcoin").join("mnemonics");
+        let seed_file = mnemonics.join("cube-seed.enc");
+        write_file(&seed_file, b"TOP-SECRET-SEED-BYTES");
+        let mut perms = std::fs::metadata(&seed_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&seed_file, perms).unwrap();
+
+        let journal = WipeJournal::new(&root);
+        journal.mark_pending_activation("acct_ro").unwrap();
+        let wiper = CubeWiper::new(vec![mnemonics.clone()], journal.clone());
+        wiper
+            .execute_atomic()
+            .expect("read-only seed file must be wiped");
+
+        assert!(!seed_file.exists(), "read-only seed file must be removed");
+        assert!(!mnemonics.exists(), "mnemonics directory must be removed");
+        assert!(!journal.is_pending(), "journal must clear after full wipe");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wipe_continues_remaining_targets_when_one_fails_and_keeps_journal_pending() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("best-effort");
+        // Make parent dir read-only/non-writable so deleting the child file inside it fails,
+        // while a sibling target further down the list is still reachable and must be wiped.
+        let blocked_parent = root.join("blocked-parent");
+        let blocked_file = blocked_parent.join("locked.db");
+        write_file(&blocked_file, b"BLOCKED");
+        std::fs::set_permissions(&blocked_parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let later_seed = root.join("bitcoin").join("mnemonics").join("seed.enc");
+        write_file(&later_seed, b"LATER-SEED");
+
+        let journal = WipeJournal::new(&root);
+        journal.mark_pending_activation("acct_err").unwrap();
+        let wiper = CubeWiper::new(
+            vec![blocked_file.clone(), root.join("bitcoin").join("mnemonics")],
+            journal.clone(),
+        );
+        let res = wiper.execute_atomic();
+        // Restore permissions before assertions so cleanup always succeeds.
+        let _ = std::fs::set_permissions(&blocked_parent, std::fs::Permissions::from_mode(0o700));
+
+        assert!(res.is_err(), "failing target must still report an error");
+        assert!(
+            !later_seed.exists(),
+            "subsequent target must still be wiped even when an earlier target failed"
+        );
+        assert!(
+            journal.is_pending(),
+            "journal must remain pending for retry when any target failed"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

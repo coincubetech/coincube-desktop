@@ -3936,6 +3936,29 @@ async fn sign_psbt(
     hw: std::sync::Arc<dyn async_hwi::HWI + Send + Sync>,
     mut psbt: Psbt,
 ) -> Result<Psbt, Error> {
+    if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
+        return Err(Error::from(async_hwi::Error::Device(
+            "PSBT input count does not match unsigned transaction.".into(),
+        )));
+    }
+    for (i, (psbt_in, txin)) in psbt
+        .inputs
+        .iter()
+        .zip(psbt.unsigned_tx.input.iter())
+        .enumerate()
+    {
+        coincube_core::spend::authenticate_previous_output(
+            &txin.previous_output,
+            psbt_in.non_witness_utxo.as_ref(),
+            psbt_in.witness_utxo.as_ref(),
+        )
+        .map_err(|e| {
+            Error::from(async_hwi::Error::Device(format!(
+                "Cannot sign PSBT: input {} previous output is not authenticated ({}).",
+                i, e
+            )))
+        })?;
+    }
     // Sign against a copy pruned to the active spending path. Some signers
     // (e.g. the BitBox02) only produce a signature for a single key per Script,
     // so an unpruned PSBT — in which a signer's key appears on more than one
@@ -3958,7 +3981,30 @@ async fn sign_psbt(
             .map_err(Error::Desc)?,
         None => psbt.clone(),
     };
+    let bitcoin_vault_taproot = (!wallet.chain.is_blake2b())
+        .then(|| wallet.main_descriptor.as_vault().map(|v| v.is_taproot()))
+        .flatten();
+    if let Some(is_taproot) = bitcoin_vault_taproot {
+        coincube_core::spend::validate_bitcoin_vault_sighash(is_taproot, &pruned_psbt).map_err(
+            |e| {
+                Error::from(async_hwi::Error::Device(format!(
+                    "Cannot sign PSBT: {}.",
+                    e
+                )))
+            },
+        )?;
+    }
     hw.sign_tx(&mut pruned_psbt).await.map_err(Error::from)?;
+    if let Some(is_taproot) = bitcoin_vault_taproot {
+        coincube_core::spend::validate_bitcoin_vault_sighash(is_taproot, &pruned_psbt).map_err(
+            |e| {
+                Error::from(async_hwi::Error::Device(format!(
+                    "Hardware wallet returned unsupported sighash: {}.",
+                    e
+                )))
+            },
+        )?;
+    }
     for (i, psbt_in) in psbt.inputs.iter_mut().enumerate() {
         if let Some(pruned_psbt_in) = pruned_psbt.inputs.get_mut(i) {
             psbt_in
@@ -8930,6 +8976,188 @@ mod tests {
                 true,
             );
             assert!(modal.refuse_before_dispatch(&clean).is_none());
+        }
+
+        #[test]
+        fn hwi_sign_psbt_rejects_forged_or_unauthenticated_prevout_before_dispatch() {
+            use async_hwi::{AddressScript, DeviceKind, Version, HWI};
+            use coincube_core::miniscript::bitcoin::{
+                bip32::{DerivationPath, Xpub},
+                Amount,
+            };
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            #[derive(Debug)]
+            struct PanicIfCalledHwi {
+                called: Arc<AtomicBool>,
+            }
+            #[async_trait::async_trait]
+            impl HWI for PanicIfCalledHwi {
+                fn device_kind(&self) -> DeviceKind {
+                    DeviceKind::BitBox02
+                }
+                async fn get_version(&self) -> Result<Version, async_hwi::Error> {
+                    Err(async_hwi::Error::UnimplementedMethod)
+                }
+                async fn get_master_fingerprint(&self) -> Result<Fingerprint, async_hwi::Error> {
+                    Ok(Fingerprint::default())
+                }
+                async fn get_extended_pubkey(
+                    &self,
+                    _path: &DerivationPath,
+                ) -> Result<Xpub, async_hwi::Error> {
+                    Err(async_hwi::Error::UnimplementedMethod)
+                }
+                async fn register_wallet(
+                    &self,
+                    _name: &str,
+                    _policy: &str,
+                ) -> Result<Option<[u8; 32]>, async_hwi::Error> {
+                    Ok(None)
+                }
+                async fn is_wallet_registered(
+                    &self,
+                    _name: &str,
+                    _policy: &str,
+                ) -> Result<bool, async_hwi::Error> {
+                    Ok(true)
+                }
+                async fn display_address(
+                    &self,
+                    _script: &AddressScript,
+                ) -> Result<(), async_hwi::Error> {
+                    Ok(())
+                }
+                async fn sign_tx(&self, _psbt: &mut Psbt) -> Result<(), async_hwi::Error> {
+                    self.called.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            }
+
+            let f = fixture();
+            let wallet = Arc::new(Wallet::new(f.descriptor.clone()).with_chain(ChainId::Bitcoin));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            // Missing non_witness_utxo must be refused before hw.sign_tx runs.
+            let mut stripped = f.psbt.clone();
+            stripped.inputs[0].non_witness_utxo = None;
+            let called = Arc::new(AtomicBool::new(false));
+            let hw: Arc<dyn HWI + Send + Sync> = Arc::new(PanicIfCalledHwi {
+                called: called.clone(),
+            });
+            let err = rt
+                .block_on(sign_psbt(wallet.clone(), hw, stripped))
+                .unwrap_err();
+            assert!(
+                !called.load(Ordering::SeqCst),
+                "hw.sign_tx must not be called: {}",
+                err
+            );
+
+            // Forged witness_utxo.value must be refused before hw.sign_tx runs.
+            let mut forged = f.psbt.clone();
+            forged.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(999_999);
+            let called = Arc::new(AtomicBool::new(false));
+            let hw: Arc<dyn HWI + Send + Sync> = Arc::new(PanicIfCalledHwi {
+                called: called.clone(),
+            });
+            let err = rt
+                .block_on(sign_psbt(wallet.clone(), hw, forged))
+                .unwrap_err();
+            assert!(
+                !called.load(Ordering::SeqCst),
+                "hw.sign_tx must not be called: {}",
+                err
+            );
+
+            // Non-SIGHASH_ALL sighash_type must be refused BEFORE hw.sign_tx runs.
+            let mut bad_sighash = f.psbt.clone();
+            bad_sighash.inputs[0].sighash_type = Some(
+                coincube_core::miniscript::bitcoin::psbt::PsbtSighashType::from(
+                    coincube_core::miniscript::bitcoin::sighash::EcdsaSighashType::Single,
+                ),
+            );
+            let called = Arc::new(AtomicBool::new(false));
+            let hw: Arc<dyn HWI + Send + Sync> = Arc::new(PanicIfCalledHwi {
+                called: called.clone(),
+            });
+            let err = rt
+                .block_on(sign_psbt(wallet.clone(), hw, bad_sighash))
+                .unwrap_err();
+            assert!(
+                !called.load(Ordering::SeqCst),
+                "hw.sign_tx must not be called on non-SIGHASH_ALL: {}",
+                err
+            );
+
+            // A rogue hardware wallet returning a non-SIGHASH_ALL partial_sig
+            // must be rejected before merging into the PSBT.
+            #[derive(Debug)]
+            struct RogueSighashHwi;
+            #[async_trait::async_trait]
+            impl HWI for RogueSighashHwi {
+                fn device_kind(&self) -> DeviceKind {
+                    DeviceKind::BitBox02
+                }
+                async fn get_version(&self) -> Result<Version, async_hwi::Error> {
+                    Err(async_hwi::Error::UnimplementedMethod)
+                }
+                async fn get_master_fingerprint(&self) -> Result<Fingerprint, async_hwi::Error> {
+                    Ok(Fingerprint::default())
+                }
+                async fn get_extended_pubkey(
+                    &self,
+                    _path: &DerivationPath,
+                ) -> Result<Xpub, async_hwi::Error> {
+                    Err(async_hwi::Error::UnimplementedMethod)
+                }
+                async fn register_wallet(
+                    &self,
+                    _name: &str,
+                    _policy: &str,
+                ) -> Result<Option<[u8; 32]>, async_hwi::Error> {
+                    Ok(None)
+                }
+                async fn is_wallet_registered(
+                    &self,
+                    _name: &str,
+                    _policy: &str,
+                ) -> Result<bool, async_hwi::Error> {
+                    Ok(true)
+                }
+                async fn display_address(
+                    &self,
+                    _script: &AddressScript,
+                ) -> Result<(), async_hwi::Error> {
+                    Ok(())
+                }
+                async fn sign_tx(&self, psbt: &mut Psbt) -> Result<(), async_hwi::Error> {
+                    let secp = secp256k1::Secp256k1::new();
+                    let sk = secp256k1::SecretKey::from_slice(&[0x33; 32]).unwrap();
+                    let pk =
+                        coincube_core::miniscript::bitcoin::PublicKey::new(sk.public_key(&secp));
+                    let msg = secp256k1::Message::from_digest([0x44; 32]);
+                    let sig = coincube_core::miniscript::bitcoin::ecdsa::Signature {
+                        signature: secp.sign_ecdsa(&msg, &sk),
+                        sighash_type:
+                            coincube_core::miniscript::bitcoin::sighash::EcdsaSighashType::None,
+                    };
+                    psbt.inputs[0].partial_sigs.insert(pk, sig);
+                    Ok(())
+                }
+            }
+            let hw: Arc<dyn HWI + Send + Sync> = Arc::new(RogueSighashHwi);
+            let err = rt
+                .block_on(sign_psbt(wallet, hw, f.psbt.clone()))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported sighash"),
+                "expected rogue sighash rejection, got {}",
+                err
+            );
         }
     }
 }

@@ -2180,6 +2180,236 @@ pub fn decrypt_image_blob(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, String
         .map_err(|e| format!("Decryption failed: {e}"))
 }
 
+const BLOSSOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const BLOSSOM_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_DECODED_IMAGE_DIMENSION: u32 = 4096;
+const MAX_DECODED_IMAGE_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Return a normalized host display string for a Blossom URL, or a fallback
+/// marker when the URL cannot be parsed.
+pub(crate) fn display_blossom_host(raw: &str) -> String {
+    reqwest::Url::parse(raw)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        })
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "invalid host".to_string())
+}
+
+/// Validate a remote Blossom URL before any DNS lookup or network connection.
+///
+/// Requires strict HTTPS on port 443, rejects embedded credentials, whitespace
+/// or control characters, IP literals, single-label hosts, and local/internal
+/// hostnames (after trailing-dot normalization).
+pub(crate) fn validate_blossom_url(raw: &str) -> Result<(reqwest::Url, String), String> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid Blossom URL: contains whitespace or control characters".to_string());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("Invalid Blossom URL: {e}"))?;
+    if url.scheme() != "https" {
+        return Err("Invalid Blossom URL: HTTPS is required".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Invalid Blossom URL: embedded credentials are not allowed".to_string());
+    }
+    if url.port_or_known_default() != Some(443) {
+        return Err("Invalid Blossom URL: only port 443 is allowed".to_string());
+    }
+    let raw_host = url
+        .host_str()
+        .ok_or_else(|| "Invalid Blossom URL: missing host".to_string())?
+        .to_string();
+    let normalized = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.starts_with('.')
+        || normalized.contains("..")
+        || normalized.starts_with('[')
+        || normalized.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err("Invalid Blossom URL: host must be a public domain name".to_string());
+    }
+    if !normalized.contains('.')
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+        || normalized.ends_with(".localdomain")
+        || normalized.ends_with(".home.arpa")
+    {
+        return Err("Invalid Blossom URL: local or internal hosts are not allowed".to_string());
+    }
+    Ok((url, raw_host))
+}
+
+/// Return `true` only when `ip` is a globally routable public address.
+pub(crate) fn is_globally_routable_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            if v4.is_unspecified()
+                || a == 0 // 0.0.0.0/8 "This network"
+                || v4.is_loopback() // 127.0.0.0/8
+                || v4.is_private() // 10/8, 172.16/12, 192.168/16
+                || v4.is_link_local() // 169.254.0.0/16
+                || v4.is_multicast() // 224.0.0.0/4
+                || v4.is_broadcast() // 255.255.255.255
+                || a >= 240 // 240.0.0.0/4 reserved
+                || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+                || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+                || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
+                || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+                || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
+                || (a == 203 && b == 0 && c == 113)
+            // 203.0.113.0/24 TEST-NET-3
+            {
+                return false;
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_globally_routable_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            // Only Global Unicast (2000::/3) is globally routable. This rejects
+            // unspecified (::), loopback (::1), ULA (fc00::/7), link-local (fe80::/10),
+            // site-local (fec0::/10), multicast (ff00::/8), NAT64 (64:ff9b::/96),
+            // discard-only (100::/64), and deprecated IPv4-compatible (::/96).
+            if (segs[0] & 0xe000) != 0x2000 {
+                return false;
+            }
+            // Reject non-public special-purpose allocations inside 2000::/3:
+            // documentation (2001:db8::/32, 3fff::/20), benchmarking (2001:2::/48),
+            // Teredo (2001:0::/32), ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28),
+            // and 6to4 (2002::/16, which can embed private IPv4 addresses).
+            if (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010)
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020)
+                || segs[0] == 0x2002
+                || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000)
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Configure a locked-down Blossom HTTP client builder pinned to pre-validated
+/// socket addresses. Disables environment/system/configured proxies (`.no_proxy()`)
+/// so requests cannot bypass DNS pinning and SSRF public-IP validation via a
+/// proxy, and disables redirects so neither downloads nor Nostr upload auth
+/// headers can be redirected to an unvalidated host.
+fn configure_pinned_blossom_builder(
+    builder: reqwest::ClientBuilder,
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> reqwest::ClientBuilder {
+    builder
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(BLOSSOM_CONNECT_TIMEOUT)
+        .timeout(BLOSSOM_REQUEST_TIMEOUT)
+        .resolve_to_addrs(host, addrs)
+}
+
+fn build_pinned_client_for_addrs(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    configure_pinned_blossom_builder(reqwest::Client::builder(), host, addrs)
+        .build()
+        .map_err(|e| format!("HTTP client build failed: {e}"))
+}
+
+async fn resolve_with_timeout<F, I>(
+    timeout: Duration,
+    lookup: F,
+) -> Result<Vec<std::net::SocketAddr>, String>
+where
+    F: std::future::Future<Output = std::io::Result<I>>,
+    I: IntoIterator<Item = std::net::SocketAddr>,
+{
+    let resolved = tokio::time::timeout(timeout, lookup)
+        .await
+        .map_err(|_| "Timed out resolving Blossom host".to_string())?
+        .map_err(|e| format!("Failed to resolve Blossom host: {e}"))?;
+    Ok(resolved.into_iter().collect())
+}
+
+/// Resolve and pin a Blossom URL's DNS results to validated globally routable
+/// IP addresses, disabling proxies and redirects and applying bounded timeouts.
+async fn build_pinned_blossom_client(
+    raw_url: &str,
+) -> Result<(reqwest::Client, reqwest::Url), String> {
+    let (url, host) = validate_blossom_url(raw_url)?;
+    let addrs = resolve_with_timeout(
+        BLOSSOM_CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host.as_str(), 443)),
+    )
+    .await?;
+    if addrs.is_empty() {
+        return Err("Blossom host resolved to no addresses".to_string());
+    }
+    for addr in &addrs {
+        if !is_globally_routable_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked non-public address for Blossom host: {}",
+                addr.ip()
+            ));
+        }
+    }
+    let client = build_pinned_client_for_addrs(&host, &addrs)?;
+    Ok((client, url))
+}
+
+/// Validate decrypted image bytes before handing them to the renderer.
+/// Requires JPEG or PNG and enforces bounded dimensions and memory allocation
+/// to defend against decompression bombs.
+pub(crate) fn validate_decrypted_image(bytes: &[u8]) -> Result<(), String> {
+    use std::io::Cursor;
+
+    let mut reader = ::image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Invalid image format: {e}"))?;
+    match reader.format() {
+        Some(::image::ImageFormat::Jpeg | ::image::ImageFormat::Png) => {}
+        other => {
+            return Err(format!("Unsupported image format: {other:?}"));
+        }
+    }
+    let mut limits = ::image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODED_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODED_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODED_IMAGE_ALLOC);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("Image validation failed: {e}"))?;
+    Ok(())
+}
+
+/// Sanitize a peer-supplied attachment filename to a safe basename.
+pub(crate) fn sanitize_download_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        "attachment".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Upload an encrypted blob to a Blossom server with Nostr auth.
 async fn upload_to_blossom(encrypted_blob: &[u8], trade_keys: &Keys) -> Result<String, String> {
     use base64::Engine as _;
@@ -2218,18 +2448,23 @@ async fn upload_to_blossom(encrypted_blob: &[u8], trade_keys: &Keys) -> Result<S
     let auth_json = auth_event.as_json();
     let auth_base64 = base64::engine::general_purpose::STANDARD.encode(auth_json.as_bytes());
 
-    let http_client = reqwest::Client::new();
-
     for server in BLOSSOM_SERVERS {
         let url = format!("{}/upload", server);
         tracing::debug!("Uploading to Blossom: {url}");
 
+        let (http_client, validated_url) = match build_pinned_blossom_client(&url).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!("Blossom upload to {server} blocked: {e}");
+                continue;
+            }
+        };
+
         match http_client
-            .put(&url)
+            .put(validated_url)
             .header("Content-Type", "application/octet-stream")
             .header("Authorization", format!("Nostr {auth_base64}"))
             .body(encrypted_blob.to_vec())
-            .timeout(Duration::from_secs(120))
             .send()
             .await
         {
@@ -2250,45 +2485,69 @@ async fn upload_to_blossom(encrypted_blob: &[u8], trade_keys: &Keys) -> Result<S
     Err("All Blossom servers failed".to_string())
 }
 
-/// Download an encrypted blob from a Blossom URL.
-pub async fn download_from_blossom(url: &str) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("Download failed: {e}"))?;
-    let resp = client
+async fn download_from_client(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut resp = client
         .get(url)
         .send()
         .await
         .map_err(|e| format!("Download failed: {e}"))?;
 
+    if resp.status().is_redirection() {
+        return Err(format!(
+            "Download rejected redirect: HTTP {}",
+            resp.status()
+        ));
+    }
     if !resp.status().is_success() {
         return Err(format!("Download failed: HTTP {}", resp.status()));
     }
 
-    // Reject responses that exceed the attachment size limit
+    // Fast-fail when Content-Length already exceeds the attachment size limit.
     if let Some(len) = resp.content_length() {
-        if len > MAX_ATTACHMENT_SIZE {
+        if len > max_bytes as u64 {
             return Err(format!(
-                "File too large: {:.1} MB (max 25 MB)",
-                len as f64 / (1024.0 * 1024.0)
+                "File too large: {:.1} MB (max {:.1} MB)",
+                len as f64 / (1024.0 * 1024.0),
+                max_bytes as f64 / (1024.0 * 1024.0),
             ));
         }
     }
 
-    let bytes = resp
-        .bytes()
+    let initial_cap = resp
+        .content_length()
+        .map(|len| (len as usize).min(max_bytes).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read response: {e}"))?;
-
-    if bytes.len() as u64 > MAX_ATTACHMENT_SIZE {
-        return Err(format!(
-            "File too large: {:.1} MB (max 25 MB)",
-            bytes.len() as f64 / (1024.0 * 1024.0)
-        ));
+        .map_err(|e| format!("Failed to read response: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "File too large: exceeded {:.1} MB limit",
+                max_bytes as f64 / (1024.0 * 1024.0),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
     }
 
-    Ok(bytes.to_vec())
+    Ok(buf)
+}
+
+/// Download an encrypted blob from a Blossom URL with strict SSRF and size guards.
+pub async fn download_from_blossom(url: &str) -> Result<Vec<u8>, String> {
+    let (client, validated_url) = build_pinned_blossom_client(url).await?;
+    download_from_client(
+        &client,
+        validated_url.as_str(),
+        MAX_ATTACHMENT_SIZE as usize,
+    )
+    .await
 }
 
 /// Download, decrypt, and save a file attachment to disk via save dialog.
@@ -2319,16 +2578,19 @@ pub async fn download_and_save_file(
     let blob = download_from_blossom(&blossom_url).await?;
     let decrypted = decrypt_image_blob(&encryption_key, &blob)?;
 
-    // Save dialog
-    let ext = std::path::Path::new(&filename)
+    // Sanitize peer-supplied filename to a safe basename before passing to save dialog.
+    let safe_name = sanitize_download_filename(&filename);
+    let ext = std::path::Path::new(&safe_name)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_string();
-    let dialog = rfd::AsyncFileDialog::new()
+    let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("Save File")
-        .set_file_name(&filename)
-        .add_filter("File", &[&ext]);
+        .set_file_name(&safe_name);
+    if !ext.is_empty() {
+        dialog = dialog.add_filter("File", &[&ext]);
+    }
     let handle = dialog
         .save_file()
         .await
@@ -2348,8 +2610,9 @@ pub struct AttachmentData {
 }
 
 /// Send an encrypted image attachment via P2P chat.
-/// Returns the JSON metadata string on success (for persisting as a TradeMessage).
-pub async fn send_image_attachment(data: AttachmentData) -> Result<String, String> {
+/// Returns `(metadata_json, encoded_jpeg_bytes)` on success so the sender can
+/// persist the message and display its own image locally without a remote fetch.
+pub async fn send_image_attachment(data: AttachmentData) -> Result<(String, Vec<u8>), String> {
     // 0. Check file size before reading
     let file_size = std::fs::metadata(&data.file_path)
         .map_err(|e| format!("Failed to read image: {e}"))?
@@ -2448,7 +2711,7 @@ pub async fn send_image_attachment(data: AttachmentData) -> Result<String, Strin
     };
     send_encrypted_chat(&chat_data, ChatTarget::Peer, None).await?;
 
-    Ok(metadata_json)
+    Ok((metadata_json, jpeg_bytes))
 }
 
 /// Maximum file size for attachments (25 MB, matching mobile).
@@ -2564,7 +2827,8 @@ pub async fn send_file_attachment(data: AttachmentData) -> Result<String, String
 }
 
 /// Send an attachment — routes to image or file pipeline based on extension.
-pub async fn send_attachment(data: AttachmentData) -> Result<String, String> {
+/// Returns `(metadata_json, optional_local_image_bytes)`.
+pub async fn send_attachment(data: AttachmentData) -> Result<(String, Option<Vec<u8>>), String> {
     let is_image = data
         .file_path
         .extension()
@@ -2573,9 +2837,11 @@ pub async fn send_attachment(data: AttachmentData) -> Result<String, String> {
         .unwrap_or(false);
 
     if is_image {
-        send_image_attachment(data).await
+        let (meta, jpeg_bytes) = send_image_attachment(data).await?;
+        Ok((meta, Some(jpeg_bytes)))
     } else {
-        send_file_attachment(data).await
+        let meta = send_file_attachment(data).await?;
+        Ok((meta, None))
     }
 }
 
@@ -2607,6 +2873,9 @@ pub async fn download_and_decrypt_image(
 
     // Decrypt
     let decrypted = decrypt_image_blob(&encryption_key, &blob)?;
+
+    // Validate format and bounded dimensions/allocation before rendering.
+    validate_decrypted_image(&decrypted)?;
 
     Ok((order_id, blossom_url, decrypted))
 }
