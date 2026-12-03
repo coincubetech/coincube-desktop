@@ -8009,6 +8009,95 @@ mod tests {
             }
         }
 
+        /// A Spark → Vault send left by Edit or Back before its result lands:
+        /// it keeps Review, so its success still counts the Vault's incoming
+        /// amount; a failure counts nothing and releases Review.
+        #[test]
+        fn a_spark_to_vault_send_left_mid_send_still_counts_its_incoming_amount() {
+            for (edit, succeeds) in [(true, true), (false, true), (true, false), (false, false)] {
+                let label = if edit { "Edit" } else { "Back" };
+                let leave = || {
+                    if edit {
+                        HomeMessage::PreviousStep
+                    } else {
+                        HomeMessage::LeaveTransfer
+                    }
+                };
+                let mut home = home_with_spark_and_vault();
+                let cache = loaded(&mut home);
+                home.transfer_unit = BitcoinDisplayUnit::Sats;
+                home.spark_balance = Amount::from_sat(200_000);
+                home.transfer_from = Some(WalletKind::Spark);
+                home.transfer_to = Some(WalletKind::Vault);
+                home.transfer_direction = Some(TransferDirection::SparkToVault);
+                home.current_view.step = 1;
+                home.transfer_page = TransferPage::Amount;
+                send(
+                    &mut home,
+                    &cache,
+                    HomeMessage::AmountEdited("100000".into()),
+                );
+                let generation = home.invalidate_transfer_destination();
+                home.current_view.step = 2;
+                send(
+                    &mut home,
+                    &cache,
+                    HomeMessage::SparkPrepareSendReady {
+                        generation,
+                        direction: TransferDirection::SparkToVault,
+                        destination: MAINNET_ADDR.to_string(),
+                        prepare_handle: "prepared".to_string(),
+                        fee_sat: 800,
+                    },
+                );
+                assert!(home.destination_is_ready(), "{}", label);
+                // The send itself never runs: its result is delivered below.
+                let _send = home.update(
+                    None,
+                    &cache,
+                    Message::View(view::Message::Home(HomeMessage::ConfirmSparkSend)),
+                );
+                assert!(home.is_sending, "{}", label);
+
+                send(&mut home, &cache, leave());
+                assert_eq!(home.current_view.step, 2, "{}: still on Review", label);
+                assert!(home.is_sending, "{}: still sending", label);
+                assert_eq!(home.transfer_request_generation, generation, "{}", label);
+
+                send(
+                    &mut home,
+                    &cache,
+                    HomeMessage::TransferFinished {
+                        generation,
+                        direction: TransferDirection::SparkToVault,
+                        amount_sat: 100_000,
+                        result: if succeeds {
+                            Ok(())
+                        } else {
+                            Err(TransferError::BroadcastFailed {
+                                from: WalletKind::Spark,
+                                detail: "refused".into(),
+                            })
+                        },
+                    },
+                );
+                assert!(!home.is_sending, "{}", label);
+                if succeeds {
+                    assert_eq!(home.current_view.step, 3, "{}: Sent", label);
+                    assert_eq!(home.pending_vault_receive_sats, 100_000, "{}", label);
+                } else {
+                    assert_eq!(home.current_view.step, 2, "{}: failed on Review", label);
+                    assert_eq!(home.pending_vault_receive_sats, 0, "{}", label);
+                    send(&mut home, &cache, leave());
+                    assert_eq!(
+                        home.current_view.step,
+                        if edit { 1 } else { 0 },
+                        "{}: leaves after the failure",
+                        label
+                    );
+                }
+            }
+        }
         /// While a Vault → Spark broadcast is out, Review's other actions
         /// and the wallet pickers change nothing: no new PSBT, no second
         /// broadcast, no new pair or attempt. Its success still ends on Sent
