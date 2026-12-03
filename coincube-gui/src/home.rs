@@ -1966,7 +1966,17 @@ impl Home {
         // Not while the kit is being sealed or saved: that result decides
         // what the Cube is written with, and taking the acknowledgement
         // underneath it would race two finalizers.
-        if self.creation_kit_in_flight() || self.creation_backup_hub().any() {
+        //
+        // Never from "Create your Recovery Kit": creation is finished by
+        // saving a kit (design decision, 2 Dec). Only the old backup hub,
+        // which the integration-tests QA runner still drives, offers it.
+        if self.creation_kit_in_flight()
+            || self.creation_backup_hub().any()
+            || matches!(
+                self.state,
+                State::CreationBackup(CreationBackupStep::Kit(_))
+            )
+        {
             // A finished backup is written by Continue; the bypass
             // would record "no backup" over it.
             return Task::none();
@@ -2017,8 +2027,15 @@ impl Home {
 
     fn choose_creation_backup(&mut self) -> Task<Message> {
         // Never while the kit is being sealed or saved: that result decides
-        // what the Cube is written with.
-        if self.creation_kit_in_flight() {
+        // what the Cube is written with. And never from "Create your Recovery
+        // Kit", which has no way to the old hub: "Back up now" is the bypass
+        // screen's.
+        if self.creation_kit_in_flight()
+            || matches!(
+                self.state,
+                State::CreationBackup(CreationBackupStep::Kit(_))
+            )
+        {
             return Task::none();
         }
         if matches!(self.state, State::CreationBackup(_)) {
@@ -4985,15 +5002,19 @@ impl Home {
             return Task::none();
         }
         let backed_up = self.creation_seed_confirmed;
-        // The Connect copy, and the registration the kit was sealed for, belong
-        // to the account that made them.
-        let registered_by = self
-            .creation_kit_evidence
-            .as_ref()
-            .map(|(account_id, _)| *account_id)
-            .or_else(|| self.creation_kit.registration().map(|(account, _)| account));
-        if let Some(account_id) = registered_by {
-            if Some(account_id) != self.connect_account_id() {
+        // A Connect copy belongs to the account that made it. The kit step
+        // keeps that account and records the Cube as its own whoever is
+        // signed in now (`creation_kit_records`), so its records stay true.
+        // A copy with no such record of its account cannot be attributed
+        // and is refused. A registration with no Connect copy never blocks:
+        // the file is the kit, and the Cube is written unregistered.
+        if let Some((account_id, _)) = &self.creation_kit_evidence {
+            let owner_known = self
+                .creation_kit
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.user_id == *account_id);
+            if Some(*account_id) != self.connect_account_id() && !owner_known {
                 self.error = Some(
                     "Sign back in to the Connect account you used to create this Recovery Kit \
                      before continuing. Nothing was written."
@@ -14683,13 +14704,16 @@ mod tests {
     /// The first screen of every creation.
     const KIT_INTRO: CreationBackupStep = CreationBackupStep::Kit(creation_kit::KitStep::Intro);
 
-    /// From "Create your Recovery Kit" to the backup hub, the way the user
-    /// gets there: "I'll do this later", then "Back up now".
+    /// From "Create your Recovery Kit" to the old backup hub. The user has
+    /// no way there any more (the kit step refuses the skip, see
+    /// `the_kit_intro_offers_no_way_past_without_a_kit`); only the
+    /// integration-tests QA runner moves there, the same way. These tests
+    /// keep the hub's own exits, and the gate evidence they write, covered.
     fn go_to_hub(home: &mut Home) {
         assert_eq!(step(home), KIT_INTRO, "creation must open on the kit step");
         let _ = home.update(Message::View(ViewMessage::CreationBackupBypassRequested));
-        let _ = home.update(Message::View(ViewMessage::CreationBackupChoiceRequested));
-        assert_eq!(step(home), CreationBackupStep::Choice);
+        assert_eq!(step(home), KIT_INTRO, "the kit step offers no skip");
+        home.state = State::CreationBackup(CreationBackupStep::Choice);
     }
 
     /// The backup step the flow is currently on. Panics if it left the step —
@@ -15600,7 +15624,10 @@ mod tests {
 
     /// Accept the acknowledgement and let the write run.
     fn acknowledge_and_confirm(home: &mut Home) -> Vec<Message> {
-        // The acknowledgement is now one exit of the shared choice screen.
+        // The acknowledgement is one exit of the old backup hub.
+        if step(home) == KIT_INTRO {
+            go_to_hub(home);
+        }
         if !matches!(
             home.state,
             State::CreationBackup(CreationBackupStep::Bypass { .. })
@@ -16473,8 +16500,9 @@ mod tests {
     }
 
     /// A Kit belongs to its registering account even if the session changes
-    /// before the upload result arrives. Both creation paths must refuse to
-    /// write it under another account, including with a confirmed seed phrase.
+    /// before the upload result arrives or before Open Cube. Both creation
+    /// paths write it as that account's, never another's, including with a
+    /// confirmed seed phrase.
     #[test]
     fn backup_hub_requires_the_kits_registering_account() {
         for passkey in [false, true] {
@@ -16503,57 +16531,36 @@ mod tests {
             home.creation_kit_evidence.as_ref().map(|(id, _)| *id),
             Some(7)
         );
+        // Another account signed in (or none) by Open Cube. The copy is on
+        // Connect under account 7, so the Cube is written as account 7's,
+        // never as the account signed in now (CDSK-33 review item 4).
         home.connect_account.user.as_mut().unwrap().id = 8;
-        let pending_id = home.pending_cube_id;
-
-        for signed_out in [false, true] {
-            if signed_out {
-                home.connect_account.user = None;
-                assert_eq!(home.connect_account_id(), None);
-            }
-            assert!(
-                drain(home.update(Message::View(ViewMessage::CreationBackupContinue))).is_empty()
-            );
-            assert_eq!(
-                step(&home),
-                CreationBackupStep::Kit(creation_kit::KitStep::Done)
-            );
-            assert!(home.error.as_deref().unwrap().contains("Sign back in"));
-            assert!(!home.creating_cube);
-            assert_eq!(home.pending_cube_id, pending_id);
-            assert!(home.creation_kit_evidence.is_some());
-            assert!(home.creation_backup_words.is_some());
-            assert!(cubes_on_disk(&dir).is_empty());
-        }
-
-        // Signing back in to the registering account can finish the
-        // same Cube with both backups and the correct Connect owner.
         if passkey {
-            home.connect_account.step = ConnectFlowStep::Dashboard;
-            home.connect_account.user = Some(User {
-                id: 7,
-                email: "founder@example.com".to_string(),
-                email_verified: Some(true),
-                display_name: None,
-            });
-            let out = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
-            let [Message::CubeCreated(Ok(cube))] = out.as_slice() else {
-                panic!("expected one successful CubeCreated, got {:?}", out);
-            };
-            assert!(cube.remote_synced);
-            assert!(cube.backed_up);
-            assert_eq!(
-                cube.connect_owner.as_ref().map(|owner| owner.user_id),
-                Some(7)
-            );
-            assert_eq!(
-                cube.creation_recovery_kit.as_ref().map(|kit| kit.cube_id),
-                Some(42)
-            );
-            let _ = drain(home.update(Message::CubeCreated(Ok(cube.clone()))));
-        } else {
-            let _ = home.update(Message::View(ViewMessage::CancelCreationBackup));
+            home.connect_account.user = None;
         }
+        let out = drain(home.update(Message::View(ViewMessage::CreationBackupContinue)));
+        let [Message::CubeCreated(result)] = out.as_slice() else {
+            panic!("expected one CubeCreated, got {:?}", out);
+        };
+        // The PIN write can refuse on a machine with no usable keystore; then
+        // nothing may be on disk.
+        match result {
+            Ok(cube) => {
+                assert!(home.error.is_none());
+                assert!(cube.remote_synced);
+                assert!(cube.backed_up);
+                assert_eq!(
+                    cube.connect_owner.as_ref().map(|owner| owner.user_id),
+                    Some(7)
+                );
+                assert_eq!(
+                    cube.creation_recovery_kit.as_ref().map(|kit| kit.cube_id),
+                    Some(42)
+                );
+            }
+            Err(_) => assert!(cubes_on_disk(&dir).is_empty()),
+        }
+        let _ = drain(home.update(Message::CubeCreated(result.clone())));
         assert!(
             home.creation_kit_evidence.is_none(),
             "the registering account is cleared too"
@@ -16984,8 +16991,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A failed upload writes nothing and leaves both exits open — the user can
-    /// retry the Kit or take the acknowledgement.
+    /// A failed upload writes nothing and leaves the Connect retry and the
+    /// file save open. There is no skip (design decision, 2 Dec).
     #[test]
     fn a_failed_kit_upload_writes_no_cube_and_keeps_both_exits() {
         let dir = tmp_datadir("kit-upload-fails");
@@ -17012,28 +17019,13 @@ mod tests {
         // The seed is still staged, so a retry doesn't need a second ceremony.
         assert!(home.creation_backup_words.is_some());
 
-        // Exit 2 is still available: take the acknowledgement instead, from
-        // the step's first screen.
-        let _ = home.update(Message::View(ViewMessage::CreationKitFlow(
-            creation_kit::CreationKitMessage::Back,
-        )));
-        let _ = home.update(Message::View(ViewMessage::CreationKitFlow(
-            creation_kit::CreationKitMessage::Back,
-        )));
-        assert_eq!(step(&home), KIT_INTRO);
-        let _ = drain(home.update(Message::View(ViewMessage::CreationBackupBypassRequested)));
-        let _ = home.update(Message::View(ViewMessage::CreationBackupAcknowledgeBypass(
-            true,
-        )));
-        let out = drain(home.update(Message::View(ViewMessage::CreationBackupBypassConfirmed)));
-        let [Message::CubeCreated(Ok(cube))] = out.as_slice() else {
-            panic!("expected a bypassed Cube, got {:?}", out);
-        };
+        // The file is still there to finish with; no skip is offered.
+        let _ = home.update(Message::View(ViewMessage::CreationBackupBypassRequested));
         assert_eq!(
-            creation_gate::evaluate_for_cube(cube, None),
-            creation_gate::CreationGate::Bypassed
+            step(&home),
+            CreationBackupStep::Kit(creation_kit::KitStep::Keep)
         );
-        assert!(cube.creation_recovery_kit.is_none());
+        assert!(cubes_on_disk(&dir).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -17046,7 +17038,8 @@ mod tests {
         let mut home = signed_in_home_with_datadir(&dir);
         passkey_create_form(&mut home, "Reversible");
         let _ = drain(webview_registration(&mut home, "cred", 13));
-
+        // From the old hub, which only the QA runner reaches now.
+        go_to_hub(&mut home);
         let _ = drain(home.update(Message::View(ViewMessage::CreationBackupBypassRequested)));
         assert!(matches!(
             home.state,

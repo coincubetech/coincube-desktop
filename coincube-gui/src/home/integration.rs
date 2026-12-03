@@ -102,12 +102,16 @@ async fn create_new_testnet4_cube(
         let _ = home.create_cube_pin_confirm.update(message);
     }
     let _ = drain(home.update(Message::View(ViewMessage::CreateCube))).await;
+    // Creation opens on "Create your Recovery Kit" (CDSK-33). This runner
+    // backs the Cube up with its saved phrase instead, so it moves to the
+    // backup hub, whose written-phrase exit the gate still accepts.
     if !matches!(
         home.state,
-        State::CreationBackup(CreationBackupStep::Choice)
+        State::CreationBackup(CreationBackupStep::Kit(super::creation_kit::KitStep::Intro))
     ) {
         return Err("cube_creation_refused");
     }
+    home.state = State::CreationBackup(CreationBackupStep::Choice);
     // Replace only the ephemeral pre-persistence words with the run's
     // already saved random phrase. This makes an interrupted finalize
     // retry use the same identity; no settings or sealed seed is replaced.

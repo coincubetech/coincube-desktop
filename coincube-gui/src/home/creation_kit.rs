@@ -91,24 +91,36 @@ pub enum ConnectCopy {
     Saved,
     /// Connect could not be reached, or did not keep the seed.
     Failed,
-    /// Connect refused: the plan has no free kit slot.
-    NoFreeSlot,
+    /// Connect refused with `RECOVERY_KIT_LIMIT_REACHED`: every kit slot the
+    /// plan has on this network is in use.
+    SlotsFull,
+    /// Connect refused with `PLAN_PRO_REQUIRED`: the plan keeps no kits on
+    /// Connect (its limit is 0).
+    PlanExcludes,
+}
+
+impl ConnectCopy {
+    /// Connect refused this Cube's kit; only the file is left.
+    fn refused(self) -> bool {
+        matches!(self, Self::SlotsFull | Self::PlanExcludes)
+    }
 }
 
 /// Why sealing the kit did not finish. Says nothing about the password.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackFailure {
-    /// Registering the Cube with Connect failed.
-    Connect,
-    /// Sealing failed.
+    /// Sealing failed. A failed Connect registration is not a failure: the
+    /// kit is sealed to the local id and kept as a file.
     Seal,
 }
 
 /// Why the Connect copy was not saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectRefusal {
-    /// 403 `RECOVERY_KIT_LIMIT_REACHED` or `PLAN_PRO_REQUIRED`.
-    NoFreeSlot,
+    /// 403 `RECOVERY_KIT_LIMIT_REACHED`.
+    SlotsFull,
+    /// 403 `PLAN_PRO_REQUIRED`.
+    PlanExcludes,
     /// Anything else: the network, the server, or a kit stored without its
     /// seed part.
     Unreachable,
@@ -120,6 +132,9 @@ pub enum ConnectRefusal {
 pub struct Sealed {
     kit: PackedKit,
     registration: Option<(u32, u64)>,
+    /// The flow offered Connect but registering the Cube failed, so the kit
+    /// was sealed to the local id and only a file can be kept.
+    connect_unreachable: bool,
 }
 
 /// What Connect answered for a saved copy.
@@ -182,6 +197,10 @@ pub struct CreationKit {
     /// Whether the saved Connect copy holds a descriptor part. Never at
     /// creation, but recorded as Connect answered it.
     pub(super) connect_descriptor: bool,
+    /// The account signed in when the seal registered the Cube. A Connect
+    /// copy saved under it is recorded as that account's, even if the
+    /// session changes before Open Cube.
+    pub(super) owner: Option<settings::ConnectOwner>,
     /// Results from an abandoned flow carry an older generation and are
     /// dropped.
     pub(super) generation: u64,
@@ -229,6 +248,9 @@ pub(super) struct CreationKitRecords {
     /// Whether the Connect copy holds the seed and a descriptor.
     pub(super) connect: Option<(bool, bool)>,
     pub(super) registered: bool,
+    /// The owner to record when it is not the account signed in now: the
+    /// account that registered the Cube and holds its Connect copy.
+    pub(super) owner: Option<settings::ConnectOwner>,
 }
 
 impl CreationKitRecords {
@@ -260,6 +282,9 @@ impl CreationKitRecords {
             cube.remote_synced = true;
             cube.connect_registered = true;
         }
+        if let Some(owner) = &self.owner {
+            cube.connect_owner = Some(owner.clone());
+        }
     }
 }
 
@@ -283,16 +308,35 @@ fn plan_kit_limit(tier: AccountTier) -> u32 {
 /// Connect at all.
 fn classify_refusal(error: &CoincubeError) -> ConnectRefusal {
     match error {
-        CoincubeError::Unsuccessful(info)
-            if info.status_code == 403
-                && matches!(
-                    info.code().as_deref(),
-                    Some("RECOVERY_KIT_LIMIT_REACHED") | Some("PLAN_PRO_REQUIRED")
-                ) =>
-        {
-            ConnectRefusal::NoFreeSlot
+        CoincubeError::Unsuccessful(info) if info.status_code == 403 => {
+            match info.code().as_deref() {
+                Some("RECOVERY_KIT_LIMIT_REACHED") => ConnectRefusal::SlotsFull,
+                Some("PLAN_PRO_REQUIRED") => ConnectRefusal::PlanExcludes,
+                _ => ConnectRefusal::Unreachable,
+            }
         }
         _ => ConnectRefusal::Unreachable,
+    }
+}
+
+/// The kit file's name in the reader's language, from
+/// [`kit_file::file_name`], whose sanitising of the Cube name it keeps: only
+/// the words "Recovery Kit" are translated.
+pub(super) fn localized_file_name(cube_name: &str, date: chrono::NaiveDate) -> String {
+    let english = kit_file::file_name(cube_name, date);
+    let suffix = format!(
+        " Recovery Kit {}.{}",
+        date.format("%Y-%m-%d"),
+        recovery::KIT_FILE_EXTENSION
+    );
+    match english.strip_suffix(&suffix) {
+        Some(stem) => format!(
+            "{stem} {} {}.{}",
+            CopyText::KitFileNameLabel.get(),
+            date.format("%Y-%m-%d"),
+            recovery::KIT_FILE_EXTENSION
+        ),
+        None => english,
     }
 }
 
@@ -314,6 +358,10 @@ pub(super) fn write_kit_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
+    // Make the rename itself durable. The file is already whole, so a
+    // failure here is not reported as a failed save.
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     Ok(())
 }
 
@@ -509,6 +557,7 @@ impl Home {
         let created_at = chrono::Utc::now();
         let generation = self.creation_kit.generation;
         self.creation_kit.error = None;
+        self.creation_kit.owner = connect.as_ref().and_then(|_| self.connect_owner());
         self.set_kit_step(KitStep::Packing);
 
         Task::perform(
@@ -516,6 +565,7 @@ impl Home {
                 let cube_uuid = cube_id.to_string();
                 // A kit Connect is to hold is sealed to the Cube's Connect id,
                 // which exists once the Cube is registered.
+                let offered_connect = connect.is_some();
                 let registration = match connect {
                     Some((client, account)) => {
                         let request = RegisterCubeRequest {
@@ -528,25 +578,23 @@ impl Home {
                             mark_style: None,
                         };
                         let id = match client.register_cube(request).await {
-                            Ok(resp) => resp.id,
+                            Ok(resp) => Some(resp.id),
                             // Not idempotent: a retry finds the record an
                             // earlier attempt made.
-                            Err(_) => client
-                                .list_cubes()
-                                .await
-                                .ok()
-                                .and_then(|cubes| {
-                                    cubes
-                                        .into_iter()
-                                        .find(|c| c.uuid == cube_uuid)
-                                        .map(|c| c.id)
-                                })
-                                .ok_or(PackFailure::Connect)?,
+                            Err(_) => client.list_cubes().await.ok().and_then(|cubes| {
+                                cubes
+                                    .into_iter()
+                                    .find(|c| c.uuid == cube_uuid)
+                                    .map(|c| c.id)
+                            }),
                         };
-                        Some((account, id))
+                        // No Connect is needed to make and keep a kit file:
+                        // a failed registration seals to the local id.
+                        id.map(|id| (account, id))
                     }
                     None => None,
                 };
+                let connect_unreachable = offered_connect && registration.is_none();
                 let seed = SeedBlob {
                     version: BLOB_VERSION,
                     cube: SeedBlobCube {
@@ -574,7 +622,11 @@ impl Home {
                 .await
                 .map_err(|_| PackFailure::Seal)?
                 .map_err(|_| PackFailure::Seal)?;
-                Ok::<Sealed, PackFailure>(Sealed { kit, registration })
+                Ok::<Sealed, PackFailure>(Sealed {
+                    kit,
+                    registration,
+                    connect_unreachable,
+                })
             },
             move |result| {
                 Message::View(ViewMessage::CreationKitFlow(CreationKitMessage::Sealed(
@@ -593,8 +645,10 @@ impl Home {
                 let next = if sealed.registration.is_some() {
                     KitStep::Keep
                 } else {
-                    // Signed out mid-flow: only a file can be kept.
+                    // Signed out mid-flow, or Connect unreachable: only a
+                    // file can be kept.
                     self.creation_kit.connect_plan = false;
+                    self.creation_kit.owner = None;
                     KitStep::File
                 };
                 self.creation_kit.sealed = Some(sealed);
@@ -616,7 +670,7 @@ impl Home {
         if self.creation_kit.busy()
             || matches!(
                 self.creation_kit.connect,
-                ConnectCopy::Saved | ConnectCopy::NoFreeSlot
+                ConnectCopy::Saved | ConnectCopy::SlotsFull | ConnectCopy::PlanExcludes
             )
         {
             return Task::none();
@@ -693,8 +747,11 @@ impl Home {
                 self.creation_kit.connect_descriptor = saved.has_descriptor;
                 self.creation_kit_evidence = Some((account, saved.evidence));
             }
-            Err(ConnectRefusal::NoFreeSlot) => {
-                self.creation_kit.connect = ConnectCopy::NoFreeSlot;
+            Err(ConnectRefusal::SlotsFull) => {
+                self.creation_kit.connect = ConnectCopy::SlotsFull;
+            }
+            Err(ConnectRefusal::PlanExcludes) => {
+                self.creation_kit.connect = ConnectCopy::PlanExcludes;
             }
             Err(ConnectRefusal::Unreachable) => {
                 tracing::warn!("saving the Recovery Kit to Connect during creation failed");
@@ -717,7 +774,7 @@ impl Home {
                 return Task::none();
             }
         };
-        let name = kit_file::file_name(
+        let name = localized_file_name(
             self.create_cube_name.value.trim(),
             chrono::Local::now().date_naive(),
         );
@@ -770,14 +827,28 @@ impl Home {
     }
 
     /// What the kit flow writes onto the Cube.
+    ///
+    /// A Connect copy is recorded with the registration and the account that
+    /// made both, whoever is signed in now: those records are true of the
+    /// server. A registration with no Connect copy is recorded only while
+    /// the registering account is still signed in; otherwise the Cube is
+    /// written as unregistered (the file is its kit) and Connect's catch-up
+    /// sync treats it like any Cube made signed out.
     pub(super) fn creation_kit_records(&self) -> CreationKitRecords {
+        let kit = &self.creation_kit;
+        let connect_saved = kit.connect_saved();
+        let same_account = kit
+            .registration()
+            .is_some_and(|(account, _)| self.connect_account_id() == Some(account));
         CreationKitRecords {
-            file_at: self.creation_kit.file.as_ref().map(|file| file.at),
-            connect: self
-                .creation_kit
-                .connect_saved()
-                .then_some((true, self.creation_kit.connect_descriptor)),
-            registered: self.creation_kit.registration().is_some(),
+            file_at: kit.file.as_ref().map(|file| file.at),
+            connect: connect_saved.then_some((true, kit.connect_descriptor)),
+            registered: kit.registration().is_some() && (connect_saved || same_account),
+            owner: if connect_saved {
+                kit.owner.clone()
+            } else {
+                None
+            },
         }
     }
 
@@ -790,7 +861,6 @@ impl Home {
             kit: &self.creation_kit,
             connect_able: self.kit_connect_able(),
             passkey: self.creating_passkey_cube(),
-            can_skip: !self.creation_backup_hub().any(),
             cube_name: self.create_cube_name.value.trim(),
             chain: self.network,
             tier: self.account_tier,
@@ -808,8 +878,6 @@ pub(super) struct CreationKitView<'a> {
     /// Pro or Estate and signed in now, for the Intro's button.
     connect_able: bool,
     passkey: bool,
-    /// "I'll do this later" is offered until a backup exists.
-    can_skip: bool,
     cube_name: &'a str,
     chain: ChainId,
     tier: AccountTier,
@@ -818,6 +886,7 @@ pub(super) struct CreationKitView<'a> {
 }
 
 const KIT_BACK_ID: &str = "tenshu.create:kit-back";
+const KIT_CANCEL_ID: &str = "tenshu.create:kit-cancel";
 const KIT_PRIMARY_ID: &str = "tenshu.create:kit-primary";
 const KIT_PASSWORD_ROW_ID: &str = "tenshu.create:kit-password-row";
 const KIT_CONNECT_ID: &str = "tenshu.create:kit-connect";
@@ -861,9 +930,32 @@ fn toned<'a>(text: impl Into<String>, tone: Tone) -> Element<'a, ViewMessage> {
 }
 
 fn status<'a>(text: CopyText) -> Element<'a, ViewMessage> {
-    design::status_badge(text.get(), Tone::Good)
+    status_line(text.get().to_string())
+}
+
+fn status_line<'a>(text: String) -> Element<'a, ViewMessage> {
+    design::status_badge(text, Tone::Good)
         .icon(icon::check_circle_icon())
         .into()
+}
+
+/// Why the Connect row can't save, when Connect refused: the plan's slots on
+/// this network are all in use, or the plan keeps no kits on Connect. The
+/// slot count is never shown as 0.
+fn refusal_line(connect: ConnectCopy, tier: AccountTier, chain: ChainId) -> Option<String> {
+    let limit = plan_kit_limit(tier);
+    match connect {
+        ConnectCopy::SlotsFull if limit > 0 => Some(
+            CopyText::KitConnectSlotsFull
+                .get()
+                .replace("{limit}", &limit.to_string())
+                .replace("{network}", launcher_chrome::network_name(chain)),
+        ),
+        ConnectCopy::SlotsFull | ConnectCopy::PlanExcludes => {
+            Some(coincube_ui::locale::copy("Your plan doesn't include this").to_string())
+        }
+        _ => None,
+    }
 }
 
 fn date_label(date: chrono::NaiveDate) -> String {
@@ -893,7 +985,7 @@ fn holds<'a>(caption: String) -> Element<'a, ViewMessage> {
 /// The kit card: the file as it will be saved, what it holds, its badge.
 /// A box by fill, drawn once the kit exists.
 fn kit_card<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
-    let name = kit_file::file_name(view.cube_name, chrono::Local::now().date_naive());
+    let name = localized_file_name(view.cube_name, chrono::Local::now().date_naive());
     card::inset(
         Row::new()
             .spacing(12)
@@ -1047,21 +1139,13 @@ fn intro<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
             column = column.push(body(CopyText::NewCubeKitPasskeyFree.get()));
         }
     }
-    let mut left = Row::new()
-        .spacing(16)
-        .align_y(Alignment::Center)
-        .push(secondary(
-            KIT_BACK_ID,
-            CopyText::Back,
-            Some(ViewMessage::CancelCreationBackup),
-        ));
-    if view.can_skip {
-        // The acknowledged way out, as it was offered before this step.
-        left = left.push(
-            button::link(None, coincube_ui::locale::copy("I'll do this later"))
-                .on_press(ViewMessage::CreationBackupBypassRequested),
-        );
-    }
+    // Leaving creation here discards the new Cube, so the button says so,
+    // as the backup hub's did. No way past this step without a kit.
+    let left = secondary(
+        KIT_CANCEL_ID,
+        CopyText::Cancel,
+        Some(ViewMessage::CancelCreationBackup),
+    );
     let start = if view.connect_able {
         CopyText::KitStepContinue
     } else {
@@ -1070,7 +1154,7 @@ fn intro<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
     column
         .push(Space::new().height(12))
         .push(footer(
-            Some(left.into()),
+            Some(left),
             None,
             Some(primary(
                 KIT_PRIMARY_ID,
@@ -1099,7 +1183,9 @@ fn save<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
             .spacing(12)
             .align_y(Alignment::Center)
             .push(status(saved));
-        if !both {
+        // Nothing else to offer once both are kept, or once the file is
+        // kept and Connect refused this Cube.
+        if !both && !(kit.file_saved() && kit.connect.refused()) {
             control = control.push(
                 button::link(None, CopyText::KitSaveAnotherWay.get())
                     .on_press(flow(CreationKitMessage::ChooseWhereToKeep)),
@@ -1129,7 +1215,7 @@ fn save<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
         .spacing(12)
         .push(crumb(None))
         .push(title(CopyText::KitSaveTitle, None))
-        .push(body(CopyText::KitOneIsEnough.get()))
+        .push(body(CopyText::KitCantOpenKits.get()))
         .push(holds(kit_meta(view.chain)))
         .push(row(
             CopyText::KitPassword,
@@ -1270,7 +1356,6 @@ fn password<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
     if let Some(error) = view.kit.error {
         column = column.push(alert(
             match error {
-                PackFailure::Connect => CopyText::KitConnectUnreachable.get(),
                 PackFailure::Seal => CopyText::CouldnTCompleteRecoveryKitAction.get(),
             },
             Tone::Bad,
@@ -1309,6 +1394,10 @@ fn packing<'a>() -> Element<'a, ViewMessage> {
                 .spacing(8)
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
+                .push(coincube_ui::component::design::turning_cube::turning_cube(
+                    48.0,
+                    coincube_ui::component::design::turning_cube::motion_reduced(),
+                ))
                 .push(design::heading(CopyText::NewCubeKitBusyTitle.get()))
                 .push(body(CopyText::KitStepBusyBody.get())),
         )
@@ -1319,7 +1408,7 @@ fn packing<'a>() -> Element<'a, ViewMessage> {
 fn keep<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
     let kit = view.kit;
     let any = kit.any_saved();
-    let connect_open = !matches!(kit.connect, ConnectCopy::NoFreeSlot);
+    let connect_open = !kit.connect.refused();
     // The one primary: Connect while it can be saved, else the file, and
     // nothing once either is kept (Continue takes it).
     let lead_connect = !any && connect_open;
@@ -1331,15 +1420,11 @@ fn keep<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
         ConnectCopy::Failed => {
             connect_lines.push(toned(CopyText::KitConnectUnreachable.get(), Tone::Bad))
         }
-        ConnectCopy::NoFreeSlot => connect_lines.push(
-            design::caption(
-                CopyText::KitConnectSlotsFull
-                    .get()
-                    .replace("{limit}", &plan_kit_limit(view.tier).to_string())
-                    .replace("{network}", launcher_chrome::network_name(view.chain)),
-            )
-            .into(),
-        ),
+        refused if refused.refused() => {
+            if let Some(line) = refusal_line(refused, view.tier, view.chain) {
+                connect_lines.push(design::caption(line).into());
+            }
+        }
         _ => {}
     }
     let connect_control = match kit.connect {
@@ -1350,7 +1435,9 @@ fn keep<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
             lead_connect,
             (!kit.busy()).then(|| flow(CreationKitMessage::SaveToConnect)),
         ),
-        ConnectCopy::NoFreeSlot => secondary(KIT_CONNECT_ID, CopyText::KitOnConnectSave, None),
+        ConnectCopy::SlotsFull | ConnectCopy::PlanExcludes => {
+            secondary(KIT_CONNECT_ID, CopyText::KitOnConnectSave, None)
+        }
         ConnectCopy::Saving | ConnectCopy::NotSaved => action(
             KIT_CONNECT_ID,
             CopyText::KitOnConnectSave,
@@ -1438,19 +1525,22 @@ fn file<'a>(view: &CreationKitView<'a>) -> Element<'a, ViewMessage> {
         ))
         .push(body(CopyText::KitSaveBody.get()))
         .push(kit_card(view));
+    if kit
+        .sealed
+        .as_ref()
+        .is_some_and(|sealed| sealed.connect_unreachable)
+    {
+        // The flow offered Connect but couldn't register the Cube: say the
+        // Connect copy wasn't made. The file needs no Connect.
+        column = column.push(alert(CopyText::KitConnectUnreachable.get(), Tone::Warn));
+    }
     let foot = match &kit.file {
         Some(saved) => {
-            column = column.push(
-                Row::new()
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .push(status(CopyText::KitSaved))
-                    .push(design::caption(
-                        CopyText::KitSavedTo
-                            .get()
-                            .replace("{folder}", &saved.folder),
-                    )),
-            );
+            column = column.push(status_line(
+                CopyText::KitSavedTo
+                    .get()
+                    .replace("{folder}", &saved.folder),
+            ));
             footer(
                 Some(secondary(
                     KIT_AGAIN_ID,
@@ -1608,6 +1698,7 @@ pub(super) mod test_support {
                 Ok(Sealed {
                     kit: packed(Some(42)),
                     registration: Some((account, cube_id)),
+                    connect_unreachable: false,
                 }),
             ),
         );
@@ -1800,6 +1891,7 @@ mod tests {
                 Ok(Sealed {
                     kit: packed(Some(42)),
                     registration: Some((7, 42)),
+                    connect_unreachable: false,
                 }),
             ),
         );
@@ -1972,12 +2064,12 @@ mod tests {
         let mut home = passkey_home(&dir, Some(AccountTier::Pro));
         reach_keep(&mut home);
         let _ = kit(&mut home, CreationKitMessage::SaveToConnect);
-        connect_saved(&mut home, Err(ConnectRefusal::NoFreeSlot));
-        assert_eq!(home.creation_kit.connect, ConnectCopy::NoFreeSlot);
+        connect_saved(&mut home, Err(ConnectRefusal::SlotsFull));
+        assert_eq!(home.creation_kit.connect, ConnectCopy::SlotsFull);
         let _ = kit(&mut home, CreationKitMessage::SaveToConnect);
         assert_eq!(
             home.creation_kit.connect,
-            ConnectCopy::NoFreeSlot,
+            ConnectCopy::SlotsFull,
             "not retried"
         );
         let shown = inspect(&home, "no-free-slot", false);
@@ -1986,6 +2078,9 @@ mod tests {
         let _ = kit(&mut home, CreationKitMessage::SaveFile);
         file_saved(&mut home, Ok(Some("Backups".to_string())));
         let _ = kit(&mut home, CreationKitMessage::Continue);
+        assert_eq!(step(&home), KitStep::Save);
+        // Kept as a file, and Connect refused: nothing else to offer.
+        assert!(!inspect(&home, "saved-slots-full", false).contains("Save it another way…"));
         let _ = kit(&mut home, CreationKitMessage::Continue);
         let cube = open_cube(&mut home);
         assert!(cube.creation_recovery_kit.is_none());
@@ -2003,8 +2098,9 @@ mod tests {
         let _ = kit(&mut home, CreationKitMessage::SaveToConnect);
         connect_saved(&mut home, Err(ConnectRefusal::Unreachable));
         assert_eq!(home.creation_kit.connect, ConnectCopy::Failed);
-        assert!(inspect(&home, "connect-failed", false)
-            .contains("Couldn't reach Connect. Try again, or use another kit."));
+        let shown = inspect(&home, "connect-failed", false);
+        assert!(shown.contains("Couldn't reach Connect."));
+        assert!(!shown.contains("another kit"), "one kit is offered");
         let _ = kit(&mut home, CreationKitMessage::SaveToConnect);
         assert_eq!(home.creation_kit.connect, ConnectCopy::Saving);
 
@@ -2020,11 +2116,11 @@ mod tests {
         };
         assert_eq!(
             refusal(403, "RECOVERY_KIT_LIMIT_REACHED"),
-            ConnectRefusal::NoFreeSlot
+            ConnectRefusal::SlotsFull
         );
         assert_eq!(
             refusal(403, "PLAN_PRO_REQUIRED"),
-            ConnectRefusal::NoFreeSlot
+            ConnectRefusal::PlanExcludes
         );
         assert_eq!(refusal(403, "FORBIDDEN"), ConnectRefusal::Unreachable);
         assert_eq!(
@@ -2135,6 +2231,7 @@ mod tests {
                 Ok(Sealed {
                     kit: packed(Some(42)),
                     registration: Some((7, 42)),
+                    connect_unreachable: false,
                 }),
             ),
         );
@@ -2164,6 +2261,246 @@ mod tests {
             folder_label(Path::new("/Volumes/USB Drive/COINCUBE/kit.cubekit")),
             "USB Drive/COINCUBE"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 2: Connect down while sealing. The kit is sealed to the local
+    /// id, the file is saved, and the Cube opens with the file record and
+    /// no Connect record. "Use another kit" is never shown.
+    #[test]
+    fn a_failed_registration_still_saves_the_file_and_opens() {
+        let dir = tmp_datadir("reg-fails");
+        let mut home = passkey_home(&dir, Some(AccountTier::Pro));
+        let _ = kit(&mut home, CreationKitMessage::Start);
+        let _ = kit(&mut home, CreationKitMessage::SetPassword);
+        type_password(&mut home, STRONG, STRONG, true);
+        // Not drained: it would call a real Connect. Its result when
+        // registration fails is a local seal, injected here.
+        let _ = submit(&mut home);
+        let generation = home.creation_kit.generation;
+        let _ = kit(
+            &mut home,
+            CreationKitMessage::Sealed(
+                generation,
+                Ok(Sealed {
+                    kit: packed(None),
+                    registration: None,
+                    connect_unreachable: true,
+                }),
+            ),
+        );
+        assert_eq!(step(&home), KitStep::File, "on to the file save");
+        let shown = inspect(&home, "reg-fails", false);
+        assert!(shown.contains("Couldn't reach Connect."));
+        assert!(!shown.contains("another kit"));
+        let _ = kit(&mut home, CreationKitMessage::SaveFile);
+        file_saved(&mut home, Ok(Some("Backups".to_string())));
+        let _ = kit(&mut home, CreationKitMessage::Continue);
+        let cube = open_cube(&mut home);
+        assert!(cube.creation_recovery_kit_file.is_some() && cube.recovery_kit_file.is_some());
+        assert!(cube.creation_recovery_kit.is_none());
+        assert!(!cube.recovery_kit_password_backed_up);
+        assert_eq!(cube.recovery_kit_connect_holds, None);
+        assert!(!cube.is_connect_registered());
+        assert_eq!(
+            creation_gate::evaluate_for_cube(&cube, None),
+            creation_gate::CreationGate::Satisfied
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 3: the Intro offers no way to finish without a kit. The skip is
+    /// refused, Continue writes nothing, and Cancel abandons the creation.
+    #[test]
+    fn the_kit_intro_offers_no_way_past_without_a_kit() {
+        let dir = tmp_datadir("no-skip");
+        let mut home = passkey_home(&dir, None);
+        let shown = inspect(&home, "no-skip", false);
+        assert!(!shown.contains("I'll do this later"));
+        assert!(shown.text.iter().any(|(t, _)| t == "Cancel"));
+        assert!(
+            !shown.text.iter().any(|(t, _)| t == "Back"),
+            "it cancels, so it says so"
+        );
+        let _ = home.update(Message::View(ViewMessage::CreationBackupBypassRequested));
+        assert_eq!(step(&home), KitStep::Intro, "no route to the bypass");
+        let _ = home.update(Message::View(ViewMessage::CreationBackupChoiceRequested));
+        assert_eq!(step(&home), KitStep::Intro, "no route to the old hub");
+        assert!(drain(home.update(Message::View(ViewMessage::CreationBackupContinue))).is_empty());
+        assert!(drain(kit(&mut home, CreationKitMessage::OpenCube)).is_empty());
+        let _ = home.update(Message::View(ViewMessage::CancelCreationBackup));
+        assert!(
+            matches!(home.state, State::Cubes { .. }),
+            "{:?}",
+            home.state
+        );
+        assert!(home.creation_backup_words.is_none(), "the seed is scrubbed");
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .path()
+            .join("settings.json")
+            .exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 4: signed out (or switched) after the seal registered the Cube,
+    /// with only the file saved: Open Cube writes the Cube unregistered.
+    #[test]
+    fn signing_out_after_the_seal_does_not_block_a_file_only_cube() {
+        for switched in [false, true] {
+            let dir = tmp_datadir("signed-out-file");
+            let mut home = passkey_home(&dir, Some(AccountTier::Pro));
+            reach_keep(&mut home);
+            if switched {
+                home.connect_account.user.as_mut().unwrap().id = 8;
+            } else {
+                home.connect_account.user = None;
+            }
+            let _ = kit(&mut home, CreationKitMessage::SaveFile);
+            file_saved(&mut home, Ok(Some("Backups".to_string())));
+            let _ = kit(&mut home, CreationKitMessage::Continue);
+            let _ = kit(&mut home, CreationKitMessage::Continue);
+            let cube = open_cube(&mut home);
+            assert!(home.error.is_none());
+            assert!(
+                !cube.is_connect_registered(),
+                "the registration is not recorded"
+            );
+            assert!(cube.creation_recovery_kit.is_none());
+            assert!(cube.creation_recovery_kit_file.is_some());
+            assert_eq!(
+                cube.connect_owner.as_ref().map(|o| o.user_id),
+                switched.then_some(8),
+                "the account signed in now, as for any Cube"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Item 4: a Connect copy saved, then signed out: the Cube is written
+    /// with the Connect records and owned by the account that holds the
+    /// copy, which is what Connect says.
+    #[test]
+    fn a_connect_copy_stays_with_its_account_after_sign_out() {
+        let dir = tmp_datadir("signed-out-connect");
+        let mut home = passkey_home(&dir, Some(AccountTier::Pro));
+        reach_keep(&mut home);
+        let _ = kit(&mut home, CreationKitMessage::SaveToConnect);
+        connect_saved(&mut home, connect_ok());
+        home.connect_account.user = None;
+        let _ = kit(&mut home, CreationKitMessage::Continue);
+        let _ = kit(&mut home, CreationKitMessage::Continue);
+        let cube = open_cube(&mut home);
+        assert_eq!(
+            cube.creation_recovery_kit.as_ref().map(|k| k.cube_id),
+            Some(42)
+        );
+        assert!(cube.is_connect_registered());
+        assert_eq!(cube.recovery_kit_connect_holds, Some(ConnectKitHolds::Seed));
+        assert_eq!(cube.connect_owner.as_ref().map(|o| o.user_id), Some(7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 5: each refusal code has its own line, and the slot count is
+    /// never shown as 0.
+    #[test]
+    fn each_refusal_code_has_its_own_line() {
+        let dir = tmp_datadir("refusals");
+        let mut home = passkey_home(&dir, Some(AccountTier::Pro));
+        reach_keep(&mut home);
+        let _ = kit(&mut home, CreationKitMessage::SaveToConnect);
+        connect_saved(&mut home, Err(ConnectRefusal::PlanExcludes));
+        assert_eq!(home.creation_kit.connect, ConnectCopy::PlanExcludes);
+        let shown = inspect(&home, "plan-excludes", false);
+        assert!(shown.contains("Your plan doesn't include this"));
+        assert!(!shown.contains("slots"));
+        assert_eq!(
+            refusal_line(
+                ConnectCopy::SlotsFull,
+                AccountTier::Estate,
+                ChainId::Bitcoin
+            )
+            .unwrap(),
+            "All 10 of your Connect kit slots on Bitcoin mainnet are in use."
+        );
+        // A stale local tier of Free never renders "All 0".
+        assert_eq!(
+            refusal_line(ConnectCopy::SlotsFull, AccountTier::Free, ChainId::Bitcoin).unwrap(),
+            "Your plan doesn't include this"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 6: the file name follows the language, with `kit_file`'s
+    /// sanitising of the Cube name.
+    #[test]
+    fn the_kit_file_name_is_localized() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        assert_eq!(
+            localized_file_name("Family Cube", date),
+            kit_file::file_name("Family Cube", date)
+        );
+        assert_eq!(
+            render_in(Language::Spanish, || localized_file_name(
+                "Family/Cube",
+                date
+            )),
+            "Family-Cube Kit de recuperación 2026-12-02.cubekit"
+        );
+        let dir = tmp_datadir("es-name");
+        let home = passkey_home(&dir, None);
+        let mut file = home;
+        file.creation_kit.sealed = Some(Sealed {
+            kit: packed(None),
+            registration: None,
+            connect_unreachable: false,
+        });
+        file.state = State::CreationBackup(CreationBackupStep::Kit(KitStep::File));
+        let shown = render_in(Language::Spanish, || inspect(&file, "es-name", false));
+        assert!(shown.contains("Family Cube Kit de recuperación "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 10: a file or Connect result from a creation that was left is
+    /// dropped, even once a new creation is on the same step.
+    #[test]
+    fn results_after_the_step_was_left_are_dropped() {
+        let dir = tmp_datadir("stale-results");
+        let mut home = passkey_home(&dir, Some(AccountTier::Pro));
+        reach_keep(&mut home);
+        let old = home.creation_kit.generation;
+        let _ = kit(&mut home, CreationKitMessage::SaveToConnect);
+        let _ = home.update(Message::View(ViewMessage::CancelCreationBackup));
+        // A new creation on the same Home, back on Keep.
+        home.passkey_mode = true;
+        home.create_cube_name.value = "Family Cube".to_string();
+        let _ = drain(home.passkey_registration_succeeded("cred-2".to_string(), &fake_prf(3)));
+        reach_keep(&mut home);
+        let _ = kit(&mut home, CreationKitMessage::SaveFile);
+        let _ = kit(
+            &mut home,
+            CreationKitMessage::FileSaved(old, Ok(Some("Old".to_string()))),
+        );
+        assert!(
+            home.creation_kit.file.is_none(),
+            "stale file result dropped"
+        );
+        assert!(
+            home.creation_kit.file_busy,
+            "the live save is still pending"
+        );
+        file_saved(&mut home, Ok(None));
+        let _ = kit(&mut home, CreationKitMessage::SaveToConnect);
+        let _ = kit(
+            &mut home,
+            CreationKitMessage::ConnectSaved(old, connect_ok()),
+        );
+        assert_eq!(
+            home.creation_kit.connect,
+            ConnectCopy::Saving,
+            "stale Connect result dropped"
+        );
+        assert!(home.creation_kit_evidence.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2268,10 +2605,27 @@ mod tests {
                 "Un archivo",
             ],
         ));
+        let mut full = clone_flow(&pro, &dir);
+        full.creation_kit.connect = ConnectCopy::SlotsFull;
+        screens.push((
+            "keep-slots-full",
+            full,
+            &["All 3 of your Connect kit slots on Bitcoin mainnet are in use."],
+            &["Tus 3 espacios para kits de Connect en"],
+        ));
+        let mut failed = clone_flow(&pro, &dir);
+        failed.creation_kit.connect = ConnectCopy::Failed;
+        screens.push((
+            "keep-connect-failed",
+            failed,
+            &["Couldn't reach Connect.", "Try again"],
+            &["No se pudo conectar con Connect.", "Reintentar"],
+        ));
         let mut file = clone_flow(&free, &dir);
         file.creation_kit.sealed = Some(Sealed {
             kit: packed(None),
             registration: None,
+            connect_unreachable: false,
         });
         file.creation_kit.file_error = true;
         file.state = State::CreationBackup(CreationBackupStep::Kit(KitStep::File));
@@ -2289,6 +2643,7 @@ mod tests {
         saved.creation_kit.sealed = Some(Sealed {
             kit: packed(None),
             registration: None,
+            connect_unreachable: false,
         });
         saved.creation_kit.file = Some(KitFileSaved {
             at: 1,
