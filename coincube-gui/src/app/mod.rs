@@ -10010,6 +10010,12 @@ impl App {
                 return self.route_recovery_kit(msg);
             }
 
+            // Backup › Advanced › Vault descriptor: the App holds the Vault
+            // whose descriptor is shown.
+            Message::View(view::Message::Settings(view::SettingsMessage::VaultDescriptor(msg))) => {
+                return self.route_vault_descriptor(msg);
+            }
+
             // Inline Cube rename on Settings → Display & appearance. Mirrors
             // the Launcher: write this device's Cube settings first (marked
             // unsynced, so catch-up retries), then update Connect.

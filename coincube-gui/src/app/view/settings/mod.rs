@@ -1,4 +1,5 @@
 pub mod about;
+pub mod advanced;
 pub mod backup;
 pub mod connections;
 pub mod frame;

@@ -540,6 +540,11 @@ pub enum SettingsMessage {
     /// Master seed backup flow (Cube/General Settings).
     BackupMasterSeed(BackupWalletMessage),
     BackupMasterSeedUpdated,
+    /// Open or close Advanced under the Recovery Kit (Settings › Backup).
+    ToggleBackupAdvanced,
+    /// Settings › Backup › Advanced › Vault descriptor. Handled by the App,
+    /// which holds the Vault.
+    VaultDescriptor(VaultDescriptorMessage),
     /// Cube Recovery Kit — Connect-hosted encrypted backup of the seed
     /// and/or wallet descriptor. See `PLAN-cube-recovery-kit-desktop.md`.
     /// Coexists with `BackupMasterSeed` above (the local paper-phrase
@@ -948,6 +953,25 @@ pub enum SparkSideshiftReceiveMessage {
     Reset,
 }
 
+/// Settings › Backup › Advanced › Vault descriptor: an intro, then the
+/// descriptor with Copy and Save. No variant carries the descriptor; it
+/// stays in the panel's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultDescriptorMessage {
+    /// "Show…" on the Vault descriptor row.
+    Start,
+    /// "Show descriptor" on the intro.
+    Show,
+    Copy,
+    /// Choose where to save the descriptor file, then write it.
+    Save,
+    /// The save finished: the folder the file went to, `Ok(None)` when the
+    /// file dialog was dismissed, `Err` when the file could not be written.
+    Saved(Result<Option<String>, ()>),
+    /// Cancel or Done.
+    Close,
+}
+
 #[derive(Clone)]
 pub enum BackupWalletMessage {
     ToggleBackupIntroCheck,
@@ -979,6 +1003,12 @@ pub enum BackupWalletMessage {
     /// Async result of persisting `backed_up = true` to settings.json after
     /// the user successfully completed the verification step.
     BackupSaveResult(Result<(), String>),
+    /// Settings' three-word check: the choice picked for the word asked,
+    /// as its place in the list on screen. Never the word itself, so no
+    /// copy of a seed word rides the message queue.
+    PickWord(u8),
+    /// Settings' three-word check: go back to the words.
+    ShowWordsAgain,
 }
 
 // Manual Debug impl to redact mnemonic words and PIN data from logs.
@@ -1009,6 +1039,9 @@ impl std::fmt::Debug for BackupWalletMessage {
                 .field(&Err::<(), _>(e))
                 .finish(),
             Self::BackupSaveResult(res) => f.debug_tuple("BackupSaveResult").field(res).finish(),
+            // Which choice was picked narrows a seed word to one in four.
+            Self::PickWord(_) => f.debug_tuple("PickWord").field(&"<redacted>").finish(),
+            Self::ShowWordsAgain => write!(f, "ShowWordsAgain"),
         }
     }
 }

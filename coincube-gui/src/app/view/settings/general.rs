@@ -50,6 +50,7 @@ pub fn settings_content_section<'a>(
     backup_state: &'a crate::app::state::settings::general::BackupSeedState,
     backup_pin: &'a crate::pin_input::PinInput,
     backup_mnemonic: Option<&'a [String]>,
+    advanced_open: bool,
     recovery_kit: Option<&'a RecoveryKit>,
     recovery_alerts: Option<&'a RecoveryAlerts>,
     name_input: Option<&'a str>,
@@ -76,6 +77,7 @@ pub fn settings_content_section<'a>(
             backup_state,
             backup_pin,
             backup_mnemonic,
+            advanced_open,
             recovery_kit,
             recovery_alerts,
         ),
@@ -473,9 +475,9 @@ fn data_exports_section<'a>(menu: &'a Menu, cache: &'a cache::Cache) -> Element<
 pub const DATA_BACKUP_ID: &str = "tenshu.settings.data.backup";
 pub const DATA_VAULT_ID: &str = "tenshu.settings.data.vault";
 
-/// Recovery tab: local paper backup + Connect Recovery Kit + Vault Recovery
-/// Alerts. Hosts the local-backup wizard page takeover (unchanged from when it
-/// lived on General).
+/// Backup tab: the Recovery Kit, Advanced under it (the recovery phrase and
+/// the Vault descriptor) and Vault Recovery Alerts. An open recovery phrase
+/// step takes over the page.
 #[allow(clippy::too_many_arguments)]
 fn recovery_section<'a>(
     menu: &'a Menu,
@@ -483,25 +485,22 @@ fn recovery_section<'a>(
     backup_state: &'a crate::app::state::settings::general::BackupSeedState,
     backup_pin: &'a crate::pin_input::PinInput,
     backup_mnemonic: Option<&'a [String]>,
+    advanced_open: bool,
     recovery_kit: Option<&'a RecoveryKit>,
     recovery_alerts: Option<&'a RecoveryAlerts>,
 ) -> Element<'a, Message> {
-    use crate::app::state::settings::general::BackupSeedState;
-
-    // When the local backup flow is active, take over the entire settings page
-    // with the wizard view. This keeps the multi-step PIN → reveal flow focused.
-    if !matches!(backup_state, BackupSeedState::None) {
-        if let Some(wizard) =
-            super::backup::dispatch(backup_state, backup_pin, backup_mnemonic, cache.chain())
-        {
-            return dashboard(menu, cache, Column::new().spacing(20).push(wizard));
-        }
+    // An open recovery phrase step takes over the page, so the flow stays
+    // focused.
+    if let Some(step) =
+        super::advanced::phrase_step(backup_state, backup_pin, backup_mnemonic, cache.chain())
+    {
+        return dashboard(menu, cache, Column::new().spacing(20).push(step));
     }
 
     dashboard(
         menu,
         cache,
-        recovery_overview(cache, recovery_kit, recovery_alerts),
+        recovery_overview(cache, advanced_open, recovery_kit, recovery_alerts),
     )
 }
 
@@ -509,49 +508,13 @@ fn recovery_section<'a>(
 /// the production rows without mounting a second scrolling dashboard.
 fn recovery_overview<'a>(
     cache: &'a cache::Cache,
+    advanced_open: bool,
     recovery_kit: Option<&'a RecoveryKit>,
     recovery_alerts: Option<&'a RecoveryAlerts>,
 ) -> Element<'a, Message> {
-    // The Recovery Kit row comes first, and says whether its action takes
-    // the page's one accent button.
-    let kit = recovery_kit.map(|rk| recovery_kit_row(cache, rk));
-    let kit_accent = kit.as_ref().is_some_and(|(_, accent)| *accent);
-
-    let backed_up = cache.current_cube_backed_up;
-    let seed_start: Message = SettingsMessage::BackupMasterSeed(BackupWalletMessage::Start).into();
-    let seed_row = page::row(localized_copy("Seed phrase"))
-        .accessory(if backed_up {
-            page::status(page::Status::Ok, localized_copy("Confirmed"))
-        } else {
-            page::status(page::Status::Warn, localized_copy("Not confirmed"))
-        })
-        .description(localized_copy("12 words, written down offline."))
-        .control(if backed_up {
-            page::button(
-                SEED_REVEAL_ID,
-                localized_copy("Reveal seed phrase…"),
-                Some(seed_start),
-            )
-        } else if kit_accent {
-            // The Recovery Kit action is the accent one while it shows.
-            page::button(
-                SEED_REVEAL_ID,
-                localized_copy("Confirm seed phrase"),
-                Some(seed_start),
-            )
-        } else {
-            page::primary(
-                SEED_REVEAL_ID,
-                localized_copy("Confirm seed phrase"),
-                Some(seed_start),
-            )
-        });
-
-    let mut methods = Vec::with_capacity(2);
-    if let Some((row, _)) = kit {
-        methods.push(row);
-    }
-    methods.push(seed_row.into());
+    // The Recovery Kit row comes first. Its action is the page's one accent
+    // button when it has one; Advanced under it has none.
+    let kit = recovery_kit.map(|rk| recovery_kit_row(cache, rk).0);
 
     let mut col = Column::new().width(Length::Fill);
     if let Some(notice) = cache.unswept_recovery_notice() {
@@ -561,11 +524,14 @@ fn recovery_overview<'a>(
             None,
         ));
     }
-    col = col.push(page::group(
-        localized_copy("Backup methods"),
-        None,
-        page::rows(methods),
-    ));
+    if let Some(kit) = kit {
+        col = col.push(page::group(
+            localized_copy("Backup methods"),
+            None,
+            page::rows([kit]),
+        ));
+    }
+    col = col.push(super::advanced::section(cache, advanced_open));
 
     let path_row = if cache.has_inheritance_vault() {
         page::row(localized_copy("Recovery path"))
@@ -621,7 +587,6 @@ fn recovery_overview<'a>(
     col.into()
 }
 
-pub const SEED_REVEAL_ID: &str = "tenshu.settings.backup.seed";
 pub const KIT_PRIMARY_ID: &str = "tenshu.settings.backup.kit";
 pub const KIT_REMOVE_ID: &str = "tenshu.settings.backup.kit-remove";
 pub const RECOVERY_TOOLS_ID: &str = "tenshu.settings.backup.recovery-tools";
@@ -2243,59 +2208,95 @@ mod tests {
         use crate::app::state::preferences::BalancePrivacy;
         use crate::app::view::{nav::shell::capture_tests, shared::landing::capture};
         use coincube_ui::locale::{render_in, Language};
-        for confirmed in [false, true] {
+        for (open, has_vault) in [(false, false), (true, false), (true, true)] {
             let mut cache = capture_tests::cache(false, BalancePrivacy::Shown);
-            cache.current_cube_backed_up = confirmed;
-            let view = render_in(Language::Spanish, || recovery_overview(&cache, None, None));
-            capture::inspect(
+            cache.has_vault = has_vault;
+            cache.has_imported_bitcoin = false;
+            let view = render_in(Language::Spanish, || {
+                recovery_overview(&cache, open, None, None)
+            });
+            let inspection = capture::inspect(
                 "backup-es",
                 view,
                 (1440, 900),
                 "dark",
                 coincube_ui::theme::Theme::dark(),
-            )
-            .assert_spanish("Cube › Settings › Backup & protection");
+            );
+            inspection.assert_spanish("Cube › Settings › Backup & protection");
+            assert!(inspection.contains("Avanzado"));
+            if open {
+                for copy in [
+                    "Otras formas de respaldar este Cube.",
+                    "Frase de recuperación",
+                    "12 palabras",
+                    "Descriptor del Vault",
+                    "El mapa público de tu Vault",
+                ] {
+                    assert!(inspection.contains(copy), "missing {:?}", copy);
+                }
+                assert_eq!(inspection.contains("Aún no hay Vault"), !has_vault);
+            }
         }
     }
 
+    /// Advanced is closed until asked for. Open, it holds the intro and the
+    /// two rows; the Vault descriptor row offers Show… only with a Vault.
+    /// No other backup path appears, and neither row has the accent.
     #[test]
-    fn backup_page_has_one_seed_action_in_each_confirmation_state() {
+    fn advanced_holds_the_recovery_phrase_and_the_vault_descriptor() {
         use crate::app::state::preferences::BalancePrivacy;
         use crate::app::view::{nav::shell::capture_tests, shared::landing::capture};
         for (appearance, palette) in capture_tests::themes() {
-            for confirmed in [false, true] {
+            for has_vault in [false, true] {
                 let mut cache = capture_tests::cache(appearance == "light", BalancePrivacy::Shown);
-                cache.current_cube_backed_up = confirmed;
-                let inspection = capture::inspect(
-                    if confirmed {
-                        "seed-overview-confirmed"
-                    } else {
-                        "seed-overview-unconfirmed"
-                    },
-                    recovery_overview(&cache, None, None),
+                cache.has_vault = has_vault;
+                cache.has_imported_bitcoin = false;
+                let closed = capture::inspect(
+                    "advanced-closed",
+                    recovery_overview(&cache, false, None, None),
                     (1024, 768),
                     appearance,
                     palette,
                 );
-                let action = if confirmed {
-                    "Reveal seed phrase…"
-                } else {
-                    "Confirm seed phrase"
-                };
-                assert_eq!(
-                    inspection
-                        .text
-                        .iter()
-                        .filter(|(value, _)| value == action)
-                        .count(),
-                    1
+                assert!(closed.contains("Advanced"));
+                for copy in ["Other ways to back up this Cube.", "Recovery phrase"] {
+                    assert!(!closed.contains(copy), "closed Advanced shows {:?}", copy);
+                }
+                let open = capture::inspect(
+                    "advanced-open",
+                    recovery_overview(&cache, true, None, None),
+                    (1024, 768),
+                    appearance,
+                    palette,
                 );
-                assert!(inspection.contains(if confirmed {
-                    "Confirmed"
-                } else {
-                    "Not confirmed"
-                }));
-                assert!(!inspection.contains("Your seed phrase is confirmed"));
+                for copy in [
+                    "Advanced",
+                    "Other ways to back up this Cube.",
+                    "Recovery phrase",
+                    "12 words",
+                    "Vault descriptor",
+                    "Your Vault's public map",
+                ] {
+                    assert!(open.contains(copy), "missing {:?}", copy);
+                }
+                let shows = open.text.iter().filter(|(v, _)| v == "Show…").count();
+                assert_eq!(shows, if has_vault { 2 } else { 1 });
+                assert_eq!(open.contains("No Vault yet"), !has_vault);
+                for gone in [
+                    "Seed phrase",
+                    "Confirm seed phrase",
+                    "Reveal seed phrase…",
+                    "Local backup",
+                    "Vault backup file",
+                ] {
+                    assert!(!open.contains(gone), "unexpected {:?}", gone);
+                }
+                assert!(
+                    open.text
+                        .iter()
+                        .all(|(_, bounds)| bounds.y + bounds.height <= 768.0),
+                    "Advanced must fit at 1024×768"
+                );
             }
         }
     }
@@ -4222,7 +4223,7 @@ mod tests {
         use crate::app::view::shared::landing::capture;
         capture::inspect(
             scenario,
-            recovery_overview(cache, Some(kit), None),
+            recovery_overview(cache, false, Some(kit), None),
             (1440, 900),
             "dark",
             coincube_ui::theme::Theme::dark(),
@@ -4367,12 +4368,20 @@ mod tests {
     }
 
     #[test]
-    fn the_recovery_kit_row_is_above_the_seed_phrase_row() {
+    fn the_recovery_kit_row_is_above_advanced() {
         let cache = signed_in_cache();
-        let page = backup_page(
-            &cache,
-            &kit_with(Some(status(true, false, None, None))),
+        use crate::app::view::shared::landing::capture;
+        let page = capture::inspect(
             "kit-row-order",
+            recovery_overview(
+                &cache,
+                true,
+                Some(&kit_with(Some(status(true, false, None, None)))),
+                None,
+            ),
+            (1440, 900),
+            "dark",
+            coincube_ui::theme::Theme::dark(),
         );
         let top = |label: &str| {
             page.text
@@ -4381,7 +4390,8 @@ mod tests {
                 .map(|(_, bounds)| bounds.y)
                 .unwrap_or_else(|| panic!("no {:?} label", label))
         };
-        assert!(top("Recovery Kit") < top("Seed phrase"));
+        assert!(top("Recovery Kit") < top("Advanced"));
+        assert!(top("Advanced") < top("Recovery phrase"));
         assert!(top("Backup methods") < top("Recovery Kit"));
         // No "recommended" mark.
         assert!(!page.contains("ecommended"));
@@ -4394,43 +4404,42 @@ mod tests {
             (a.r - b.r).abs() < 0.05 && (a.g - b.g).abs() < 0.05 && (a.b - b.b).abs() < 0.05
         };
         // Every focusable control drawn on the accent fill.
-        let accent_buttons = |cache: &cache::Cache, kit: &RecoveryKit, theme: &theme::Theme| {
-            let pixels = capture::render_pixels(
-                recovery_overview(cache, Some(kit), None),
-                (1100, 900),
-                theme,
-                None,
-            );
-            let accent = theme.colors.shell.accent;
-            pixels
-                .focus
-                .iter()
-                .filter(|(_, bounds)| {
-                    // Inside the left padding, clear of the label.
-                    let x = (bounds.x + 5.0) as u32;
-                    let y = (bounds.y + bounds.height / 2.0) as u32;
-                    near(pixels.at(x, y), accent)
-                })
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>()
-        };
+        let accent_buttons =
+            |cache: &cache::Cache, kit: &RecoveryKit, open: bool, theme: &theme::Theme| {
+                let pixels = capture::render_pixels(
+                    recovery_overview(cache, open, Some(kit), None),
+                    (1100, 900),
+                    theme,
+                    None,
+                );
+                let accent = theme.colors.shell.accent;
+                pixels
+                    .focus
+                    .iter()
+                    .filter(|(_, bounds)| {
+                        // Inside the left padding, clear of the label.
+                        let x = (bounds.x + 5.0) as u32;
+                        let y = (bounds.y + bounds.height / 2.0) as u32;
+                        near(pixels.at(x, y), accent)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>()
+            };
         let kit_id = iced::advanced::widget::Id::new(KIT_PRIMARY_ID);
-        let seed_id = iced::advanced::widget::Id::new(SEED_REVEAL_ID);
         let no_kit = status(false, false, None, None);
         let seed_only = status(true, false, None, None);
         let full = status(true, true, None, None);
         for theme in [theme::Theme::dark(), theme::Theme::light()] {
-            for confirmed in [false, true] {
+            for open in [false, true] {
                 for has_vault in [false, true] {
                     let mut signed_in = signed_in_cache();
-                    signed_in.current_cube_backed_up = confirmed;
                     signed_in.has_vault = has_vault;
                     let mut signed_out = signed_out_cache();
-                    signed_out.current_cube_backed_up = confirmed;
                     signed_out.has_vault = has_vault;
                     let mut checking = RecoveryKit::new();
                     checking.status_loading = true;
-                    // The kit's action is the accent one whenever it shows.
+                    // The kit's action is the accent one whenever it shows;
+                    // Advanced and its rows never take it.
                     let kit_accent = [
                         (kit_with(Some(no_kit.clone())), true),
                         (kit_with(Some(seed_only.clone())), has_vault),
@@ -4439,30 +4448,21 @@ mod tests {
                         (checking, false),
                     ];
                     for (kit, kit_takes_accent) in &kit_accent {
-                        let drawn = accent_buttons(&signed_in, kit, &theme);
+                        let drawn = accent_buttons(&signed_in, kit, open, &theme);
                         let expected = if *kit_takes_accent {
                             vec![kit_id.clone()]
-                        } else if confirmed {
-                            vec![]
                         } else {
-                            vec![seed_id.clone()]
+                            vec![]
                         };
                         assert_eq!(
                             drawn, expected,
-                            "confirmed {}, vault {}, status {:?}",
-                            confirmed, has_vault, kit.status
+                            "open {}, vault {}, status {:?}",
+                            open, has_vault, kit.status
                         );
                     }
                     // Signed out, the kit row offers Sign in, never accent.
-                    let drawn = accent_buttons(&signed_out, &RecoveryKit::new(), &theme);
-                    assert_eq!(
-                        drawn,
-                        if confirmed {
-                            vec![]
-                        } else {
-                            vec![seed_id.clone()]
-                        }
-                    );
+                    let drawn = accent_buttons(&signed_out, &RecoveryKit::new(), open, &theme);
+                    assert!(drawn.is_empty(), "{:?}", drawn);
                 }
             }
         }
