@@ -2476,7 +2476,7 @@ pub(super) fn layout<'a>(projection: &Projection<'_>, width: f32) -> Element<'a,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::app::view::shared::landing::capture;
     use crate::dir::CoincubeDirectory;
@@ -7355,7 +7355,7 @@ mod tests {
     /// Presses `target` in the Create journey with the keyboard, as a user
     /// does: focus, then Enter. A disabled control is not focusable, so it
     /// yields nothing.
-    fn press_in_journey(home: &Home, target: &'static str) -> Vec<ViewMessage> {
+    pub(crate) fn press_in_journey(home: &Home, target: &'static str) -> Vec<ViewMessage> {
         use iced::advanced::widget::operation::focusable;
         let target = Id::new(target);
         let mut mounted = mount_window(home.create_journey_frame(), 1440.0, 900.0);

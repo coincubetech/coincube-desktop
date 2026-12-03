@@ -72,7 +72,9 @@ pub(crate) mod launcher_scene;
 mod remote_catalog;
 pub(crate) mod restore_frame;
 mod restore_hub;
+mod restore_kit_file;
 pub(crate) use launcher_catalog::LauncherSceneContext;
+pub use restore_kit_file::KitFileMessage;
 #[cfg(feature = "integration-tests")]
 pub mod integration;
 
@@ -509,6 +511,9 @@ pub struct Home {
     restore_phone: bool,
     /// The Overview's Advanced restore section is open. Presentation only.
     restore_advanced: bool,
+    /// Import or restore shows its kit file path's file step. It holds a
+    /// picked kit file, still encrypted, and never a password.
+    restore_kit_file: Option<restore_kit_file::KitFilePick>,
     /// Recover with phone's Cube step lists every network's Cubes, not
     /// only the current network's.
     restore_all_networks: bool,
@@ -757,6 +762,7 @@ impl Home {
                 restore_hub: false,
                 restore_phone: false,
                 restore_advanced: false,
+                restore_kit_file: None,
                 restore_all_networks: false,
                 pending_restore_destination: None,
                 open_created_cube: None,
@@ -1159,6 +1165,25 @@ impl Home {
         self.pending_restore_destination = Some(destination);
     }
 
+    /// Opens the Cube with this id through the ordinary unlock path once
+    /// the checked list has its row: a kit file restore found it already on
+    /// this device.
+    pub fn open_cube_when_listed(&mut self, cube_id: String) {
+        self.open_created_cube = Some(cube_id);
+    }
+
+    /// The Cube queued to open once it is listed, and the Import or restore
+    /// path queued to open, for tests of the hand-back from the installer.
+    #[cfg(test)]
+    pub(crate) fn queued_after_installer(
+        &self,
+    ) -> (Option<&str>, Option<crate::installer::RestoreDestination>) {
+        (
+            self.open_created_cube.as_deref(),
+            self.pending_restore_destination,
+        )
+    }
+
     /// Set a top-level error message shown on the home screen.
     /// Used by outer state machines (e.g. `gui::tab`) to surface issues
     /// they detect while handling home-originated messages.
@@ -1542,6 +1567,9 @@ impl Home {
                     RestoreDestination::Overview => ViewMessage::ShowRestoreHub,
                     RestoreDestination::ImportBitcoin => ViewMessage::ShowImportBitcoin,
                     RestoreDestination::Kit => ViewMessage::RestoreFromAnyRecoveryKit,
+                    RestoreDestination::KitFile => {
+                        ViewMessage::RestoreKitFile(KitFileMessage::Show)
+                    }
                     RestoreDestination::Phone => ViewMessage::ShowRestorePhone,
                 };
                 return Task::batch([task, Task::done(Message::View(open))]);
@@ -1722,6 +1750,9 @@ impl Home {
             Message::View(ViewMessage::ToggleRestoreAdvanced) => {
                 self.restore_advanced = !self.restore_advanced;
                 Task::none()
+            }
+            Message::View(ViewMessage::RestoreKitFile(message)) => {
+                self.update_restore_kit_file(message)
             }
             Message::View(ViewMessage::ShowRestorePhone) => self.show_restore_phone(),
             Message::View(ViewMessage::RestoreFromAnyRecoveryKit) => self.restore_from_any_kit(),
@@ -2440,11 +2471,12 @@ impl Home {
         self.catalog.dismiss_popovers();
         self.pending_bitcoin_import = None;
         // Arriving from outside the Overview closes Advanced restore again.
-        if !self.restore_hub || self.restore_phone {
+        if !self.restore_hub || self.restore_phone || self.restore_kit_file.is_some() {
             self.restore_advanced = false;
         }
         self.restore_hub = true;
         self.restore_phone = false;
+        self.restore_kit_file = None;
         self.restore_all_networks = false;
         if let State::Cubes { create_cube, .. } | State::NoCube { create_cube } = &mut self.state {
             *create_cube = true;
@@ -2464,6 +2496,7 @@ impl Home {
         self.pending_bitcoin_import = None;
         self.restore_hub = true;
         self.restore_phone = true;
+        self.restore_kit_file = None;
         if let State::Cubes { create_cube, .. } | State::NoCube { create_cube } = &mut self.state {
             *create_cube = true;
         }
@@ -3095,6 +3128,7 @@ impl Home {
         }
         self.restore_hub = false;
         self.restore_phone = false;
+        self.restore_kit_file = None;
         // A passkey can't hold an imported secret: import sets a PIN.
         self.passkey_mode = false;
         match &mut self.state {
@@ -3440,6 +3474,7 @@ impl Home {
         self.catalog.dismiss_popovers();
         self.restore_hub = false;
         self.restore_phone = false;
+        self.restore_kit_file = None;
         if show {
             self.pending_bitcoin_import = None;
             self.create_network_menu = false;
@@ -6109,7 +6144,11 @@ impl Home {
         // Recover with phone's first step, its Cube, is drawn here; the
         // installer draws the rest of the path.
         let phone = hub && self.restore_phone;
-        let steps: &[&str] = if phone {
+        // The kit file path's first step, its file, is drawn here too.
+        let kit_file = hub && self.restore_kit_file.is_some();
+        let steps: &[&str] = if kit_file {
+            crate::installer::RestorePath::KitFile.step_labels()
+        } else if phone {
             crate::installer::RestorePath::Phone.steps()
         } else if restoring {
             restore_frame::import_steps()
@@ -6167,7 +6206,8 @@ impl Home {
 
         // The Overview has no steps. The backup hub has a footer; the
         // method screens it opens carry their own actions.
-        let rail = (!hub || phone).then(|| restore_frame::step_rail(steps, active_step));
+        let rail =
+            (!hub || phone || kit_file).then(|| restore_frame::step_rail(steps, active_step));
         let on_backup_hub = matches!(
             self.state,
             State::CreationBackup(CreationBackupStep::Choice)
@@ -6192,7 +6232,9 @@ impl Home {
 
     fn create_journey_body(&self, hub: bool, restoring: bool) -> Element<ViewMessage> {
         if hub {
-            if self.restore_phone {
+            if self.restore_kit_file.is_some() {
+                self.restore_kit_file_view()
+            } else if self.restore_phone {
                 self.restore_phone_view()
             } else {
                 self.restore_hub_view()
@@ -6251,6 +6293,8 @@ impl Home {
                 self.creating_cube,
                 self.creation_backup_hub(),
             ))
+        } else if hub && self.restore_kit_file.is_some() {
+            self.restore_kit_file_footer()
         } else {
             (!hub && !backing_up).then(|| {
                 Row::new()
@@ -6513,7 +6557,10 @@ impl Home {
                 RESTORE_OVERVIEW_ID,
                 "Overview",
                 None,
-                self.restore_hub && !importing && !self.restore_phone,
+                self.restore_hub
+                    && !importing
+                    && !self.restore_phone
+                    && self.restore_kit_file.is_none(),
                 ViewMessage::ShowRestoreHub,
             ))
             .push(
@@ -6539,12 +6586,25 @@ impl Home {
             false,
             ViewMessage::RestoreFromAnyRecoveryKit,
         ));
+        let on_kit_file = self.restore_kit_file.is_some() && !importing;
+        nav = nav.push(item(
+            RESTORE_KIT_FILE_ID,
+            localized_copy("Recovery Kit file"),
+            (!on_kit_file)
+                .then(|| {
+                    self.kit_file_restore_reason()
+                        .map(|why| localized_copy(why).to_owned())
+                })
+                .flatten(),
+            on_kit_file,
+            ViewMessage::RestoreKitFile(KitFileMessage::Show),
+        ));
         if feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED {
             nav = nav.push(item(
                 RESTORE_PHONE_ID,
                 "Recover with phone",
                 connect_sub,
-                self.restore_phone && !importing,
+                self.restore_phone && !importing && self.restore_kit_file.is_none(),
                 ViewMessage::ShowRestorePhone,
             ));
         }
@@ -6711,15 +6771,23 @@ impl Home {
                     press,
                 )
             }
-            // Opens with the kit file restore.
-            HubOption::KitFile => Self::restore_hub_path(
-                RESTORE_START_FILE_ID,
-                localized_copy("Restore from a Recovery Kit file"),
-                localized_copy("A .cubekit file and its recovery password."),
-                None,
-                None,
-                None,
-            ),
+            HubOption::KitFile => {
+                let why = self.kit_file_restore_reason();
+                Self::restore_hub_path(
+                    RESTORE_START_FILE_ID,
+                    localized_copy("Restore from a Recovery Kit file"),
+                    localized_copy("A .cubekit file and its recovery password."),
+                    None,
+                    why.map(|why| {
+                        p2_regular(localized_copy(why))
+                            .size(12)
+                            .style(theme::text::warning)
+                            .into()
+                    }),
+                    why.is_none()
+                        .then_some(ViewMessage::RestoreKitFile(KitFileMessage::Show)),
+                )
+            }
             HubOption::ImportBitcoin => {
                 let why = self.bitcoin_import_network_reason().map(|why| {
                     Row::new()
@@ -7321,6 +7389,7 @@ const RESTORE_START_IMPORT_ID: &str = "tenshu.restore:start:import";
 const RESTORE_START_RECOVER_VAULT_ID: &str = "tenshu.restore:start:recover-vault";
 const RESTORE_SIGN_IN_ID: &str = "tenshu.restore:sign-in";
 const RESTORE_KIT_ID: &str = "tenshu.restore:nav:kit";
+const RESTORE_KIT_FILE_ID: &str = "tenshu.restore:nav:kit-file";
 const RESTORE_PHONE_ID: &str = "tenshu.restore:nav:phone";
 const RESTORE_START_KIT_ID: &str = "tenshu.restore:start:kit";
 const RESTORE_START_FILE_ID: &str = "tenshu.restore:start:kit-file";
@@ -8796,6 +8865,8 @@ pub enum ViewMessage {
     ShowRestoreHub,
     /// Opens or closes the Overview's Advanced restore section.
     ToggleRestoreAdvanced,
+    /// Import or restore's kit file path, at its file step.
+    RestoreKitFile(KitFileMessage),
     /// Import or restore's Recover with phone path: the Connect Cubes a
     /// paired phone can recover.
     ShowRestorePhone,
@@ -10215,7 +10286,7 @@ mod tests {
         assert!(!subtitle.contains(&checksum));
     }
 
-    fn home() -> Home {
+    pub(super) fn home() -> Home {
         Home::new(test_datadir(), Some(Network::Bitcoin)).0
     }
 
@@ -10228,6 +10299,7 @@ mod tests {
             (RestoreDestination::Overview, "ShowRestoreHub"),
             (RestoreDestination::ImportBitcoin, "ShowImportBitcoin"),
             (RestoreDestination::Kit, "RestoreFromAnyRecoveryKit"),
+            (RestoreDestination::KitFile, "RestoreKitFile(Show)"),
             (RestoreDestination::Phone, "ShowRestorePhone"),
         ] {
             let mut home = home();
@@ -11818,7 +11890,7 @@ mod tests {
         assert_eq!(listed_names(&state), vec!["theirs", "unowned"]);
     }
 
-    fn signed_in_home() -> Home {
+    pub(super) fn signed_in_home() -> Home {
         let mut home = home();
         home.connect_account.step = ConnectFlowStep::Dashboard;
         home.connect_account.user = Some(User {

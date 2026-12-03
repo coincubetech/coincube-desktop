@@ -589,6 +589,133 @@ pub(crate) fn hub_row_style(
     }
 }
 
+/// The tone of a note's icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteTone {
+    Plain,
+    Warn,
+    Bad,
+}
+
+/// A note (`.note`): a filled box with no outline, and an icon in the
+/// tone's colour. With `titled`, the message's first sentence is the note's
+/// title and the rest its detail, as the design's alerts read.
+pub(crate) fn note<'a, M: 'a>(tone: NoteTone, message: String, titled: bool) -> Element<'a, M> {
+    let glyph = match tone {
+        NoteTone::Plain => coincube_ui::icon::tooltip_icon(),
+        NoteTone::Warn => coincube_ui::icon::exclamation_circle_icon(),
+        NoteTone::Bad => coincube_ui::icon::x_circle_icon(),
+    }
+    .size(16)
+    .style(move |theme: &theme::Theme| iced::widget::text::Style {
+        color: Some(match tone {
+            NoteTone::Plain => theme.colors.shell.muted,
+            NoteTone::Warn => theme.colors.shell.warn,
+            NoteTone::Bad => theme.colors.shell.bad,
+        }),
+    });
+    let text = match message.split_once(". ").filter(|_| titled) {
+        Some((title, detail)) => Column::new()
+            .spacing(2)
+            .push(coincube_ui::component::text::p2_bold(format!("{title}.")))
+            .push(p2_regular(detail.to_owned()).style(theme::text::secondary)),
+        None => Column::new().push(p2_regular(message).style(if titled {
+            theme::text::primary
+        } else {
+            theme::text::secondary
+        })),
+    };
+    Container::new(
+        Row::new()
+            .spacing(10)
+            .align_y(Alignment::Start)
+            .push(glyph)
+            .push(text.width(Length::Fill)),
+    )
+    .padding([11, 13])
+    .width(Length::Fill)
+    // Inside the panel-filled sheet: the page fill sets it apart (R4).
+    .style(theme::card::inset)
+    .into()
+}
+
+/// A Recovery Kit file's card (`.file`): its name, what it holds, and the
+/// way to pick another.
+pub(crate) fn kit_file_card<'a, M: 'a>(
+    name: String,
+    meta: Option<String>,
+    action: Option<Element<'a, M>>,
+) -> Element<'a, M> {
+    let tile = Container::new(
+        coincube_ui::component::text::caption("KIT").font(coincube_ui::font::SEMIBOLD),
+    )
+    .width(Length::Fixed(38.0))
+    .height(Length::Fixed(40.0))
+    .center_x(Length::Fixed(38.0))
+    .center_y(Length::Fixed(40.0))
+    .style(|theme: &theme::Theme| iced::widget::container::Style {
+        background: Some(iced::Background::Color(theme.colors.shell.panel)),
+        text_color: Some(theme.colors.shell.muted),
+        border: iced::Border {
+            radius: 6.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    Container::new(
+        Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(tile)
+            .push(
+                Column::new()
+                    .spacing(3)
+                    .width(Length::Fill)
+                    .push(coincube_ui::component::text::p2_medium(name))
+                    .push(meta.map(|meta| {
+                        coincube_ui::component::text::caption(meta).style(theme::text::secondary)
+                    })),
+            )
+            .push(action),
+    )
+    .padding([12, 14])
+    .width(Length::Fill)
+    .style(theme::card::inset)
+    .into()
+}
+
+/// A Connect network name as the app shows it, or the name itself when
+/// this build does not know the network.
+pub(crate) fn network_label(api: &str) -> String {
+    ChainId::from_api_str(api).map_or_else(|| api.to_owned(), |chain| chain.label().to_owned())
+}
+
+/// What a kit file says it holds, for its card: "Master seed and Vault
+/// descriptor · Bitcoin · Dec 02, 2026". Read from the plain header, so a
+/// claim until the password opens the kit.
+pub(crate) fn kit_file_meta(header: &crate::services::recovery::KitFileHeader) -> String {
+    let network = network_label(&header.network);
+    let date = chrono::DateTime::parse_from_rfc3339(&header.created_at)
+        .map(|made| {
+            let local = made.with_timezone(&chrono::Local);
+            local
+                .format(&coincube_ui::locale::date_pattern("%b %d, %Y", &local))
+                .to_string()
+        })
+        .unwrap_or_default();
+    if header.includes_wallet_descriptor {
+        coincube_ui::localized_format!(
+            "Master seed and Vault descriptor · {network} · {date}",
+            "Semilla maestra y descriptor del Vault · {network} · {date}"
+        )
+    } else {
+        coincube_ui::localized_format!(
+            "Master seed only · {network} · {date}",
+            "Solo la semilla maestra · {network} · {date}"
+        )
+    }
+}
+
 /// A full-width horizontal rule.
 pub(crate) fn full_rule<'a, M: 'a>() -> Element<'a, M> {
     Container::new(Space::new())

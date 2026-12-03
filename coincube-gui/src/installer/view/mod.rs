@@ -1,6 +1,7 @@
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
 pub mod editor;
+pub mod recovery_kit_file;
 
 use async_hwi::utils::extract_keys_and_template;
 use coincube_ui::locale::Text as CopyText;
