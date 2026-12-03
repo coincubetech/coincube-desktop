@@ -459,6 +459,16 @@ fn skipping_writes_nothing_and_the_cube_stays_partial() {
     drop(h.send(&mut kit, VaultKitMessage::ConfirmSkip));
     assert!(kit.closed());
     assert_eq!(h.settings_bytes(), before, "records unchanged");
+
+    // The header's close control: from the Intro it asks the skip question,
+    // and on that question it leaves, writing nothing.
+    let mut kit = h.kit();
+    drop(h.send(&mut kit, VaultKitMessage::Close));
+    assert_eq!(kit.step, VaultKitStep::Skip, "close asks once");
+    assert!(!kit.closed());
+    drop(h.send(&mut kit, VaultKitMessage::Close));
+    assert!(kit.closed(), "close on the skip question leaves");
+    assert_eq!(h.settings_bytes(), before, "records unchanged");
     let saved = h.saved();
     assert_eq!(saved.recovery_kit_badge(), KitBadge::PartialVaultNotCovered);
     assert_eq!(saved.recovery_kit_badge().tone(), settings::KitTone::Warn);
@@ -559,6 +569,14 @@ fn no_free_slot_still_saves_the_file() {
     let saved = h.saved();
     assert_eq!(saved.recovery_kit_badge(), KitBadge::Full);
     assert!(!saved.recovery_kit_password_backed_up);
+
+    // The header's close control leaves from Keep once a copy is saved: the
+    // record is already written, and the step is not Done.
+    assert_eq!(kit.step, VaultKitStep::Kit(KitStep::Keep));
+    let recorded = h.settings_bytes();
+    drop(h.send(&mut kit, VaultKitMessage::Close));
+    assert!(kit.closed(), "close leaves once a copy is saved");
+    assert_eq!(h.settings_bytes(), recorded, "closing writes nothing more");
 }
 
 /// The save dialog cancelled, or the write failed: nothing is recorded, and

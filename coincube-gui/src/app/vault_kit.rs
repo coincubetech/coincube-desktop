@@ -90,6 +90,9 @@ pub enum VaultKitMessage {
     Skip,
     /// "Skip" on the skip question: close the step, writing nothing.
     ConfirmSkip,
+    /// The sheet's close control. It leaves once a copy is saved, asks the
+    /// skip question from the Intro, and confirms the skip on that question.
+    Close,
     /// The shared step's messages.
     Flow(KitFlowMessage),
     /// The password fields, the PIN and the unlock's answer, which share
@@ -281,6 +284,19 @@ impl VaultKit {
             }
             VaultKitMessage::ConfirmSkip if self.step == VaultKitStep::Skip => {
                 self.close();
+                Task::none()
+            }
+            // The header's close control is drawn on steps that do not handle
+            // `Skip` or `OpenCube`, so it has a message of its own.
+            VaultKitMessage::Close => {
+                if self.busy() {
+                    return Task::none();
+                }
+                if self.flow.any_saved() || self.step == VaultKitStep::Skip {
+                    self.close();
+                } else if self.step == VaultKitStep::Intro {
+                    self.step = VaultKitStep::Skip;
+                }
                 Task::none()
             }
             VaultKitMessage::Flow(msg) => self.update_flow(msg, ctx),
@@ -616,14 +632,9 @@ impl VaultKit {
                 kit_step::step_view(step, &kit).unwrap_or_else(|| self.intro())
             }
         };
-        // Closing is Skip before any copy is saved, and Done after.
-        let close = (!self.busy()).then(|| {
-            if self.flow.any_saved() {
-                <view::Message as KitHostMessage>::flow(KitFlowMessage::OpenCube)
-            } else {
-                view::Message::VaultKit(VaultKitMessage::Skip)
-            }
-        });
+        // Closing asks the skip question before any copy is saved, and leaves
+        // after one is.
+        let close = (!self.busy()).then(|| view::Message::VaultKit(VaultKitMessage::Close));
         let close = match self.step {
             VaultKitStep::Kit(KitStep::Done) | VaultKitStep::Intro | VaultKitStep::Skip => close,
             _ if self.flow.any_saved() => close,
