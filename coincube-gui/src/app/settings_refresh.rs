@@ -72,6 +72,9 @@ impl App {
         // Vault-less (seed-only) kit has no fingerprint to carry.
         self.cache.recovery_kit_password_backed_up = cube.recovery_kit_password_backed_up;
         self.cube_settings.recovery_kit_password_backed_up = cube.recovery_kit_password_backed_up;
+        // And the kit file record, which the same badge reads.
+        self.cache.recovery_kit_file = cube.recovery_kit_file.clone();
+        self.cube_settings.recovery_kit_file = cube.recovery_kit_file.clone();
     }
 
     fn refresh_fiat_selection(&mut self, setting: Option<&settings::fiat::PriceSetting>) {
@@ -200,6 +203,7 @@ mod tests {
             selected.recovery_kit_last_backed_up_descriptor_fingerprint = Some("vault".into());
             selected.recovery_kit_last_backed_up_keychain_descriptor_fingerprint =
                 Some("phone".into());
+            selected.record_recovery_kit_file(1_700_000_000, Some("file".into()));
             selected.fiat_price = Some(settings::fiat::PriceSetting {
                 currency: Currency::EUR,
                 ..Default::default()
@@ -249,8 +253,15 @@ mod tests {
                     .as_deref(),
                 Some("phone")
             );
+            assert!(selected.recovery_kit_file.is_some());
+            assert_eq!(app.cache.recovery_kit_file, selected.recovery_kit_file);
+            assert_eq!(
+                app.cube_settings.recovery_kit_file,
+                selected.recovery_kit_file
+            );
             selected.backed_up = false;
             selected.recovery_kit_password_backed_up = false;
+            assert!(selected.clear_recovery_kit_file());
             selected.recovery_kit_last_backed_up_descriptor_fingerprint = None;
             selected.recovery_kit_last_backed_up_keychain_descriptor_fingerprint = None;
             selected.unit_setting.display_unit = settings::unit::BitcoinDisplayUnit::Sats;
@@ -277,6 +288,10 @@ mod tests {
                 .cube_settings
                 .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                 .is_none());
+            assert!(
+                app.cache.recovery_kit_file.is_none()
+                    && app.cube_settings.recovery_kit_file.is_none()
+            );
             assert_eq!(
                 app.cache.bitcoin_unit,
                 settings::unit::BitcoinDisplayUnit::Sats

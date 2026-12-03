@@ -4,6 +4,8 @@ pub mod bitcoin_import;
 pub use bitcoin_import::{BitcoinImport, BitcoinImportStage, ImportedWalletAttachment};
 pub mod display;
 pub mod fiat;
+pub mod kit_badge;
+pub use kit_badge::{kit_badge, KitAction, KitBadge, KitFacts, KitTone, RecoveryKitFileRecord};
 pub mod preferences;
 pub mod system_accessibility;
 pub mod unit;
@@ -998,6 +1000,17 @@ pub struct CubeSettings {
     /// Cubes whose kit was created or removed on another device.
     #[serde(default)]
     pub recovery_kit_password_backed_up: bool,
+    /// The kit file last saved from this device, if any: when, and which
+    /// Vault descriptor it held. Not a secret.
+    ///
+    /// The Connect fields above record kits pushed to Connect. A kit saved
+    /// as a file is recorded here, so a Cube that never registered with
+    /// Connect can still show its Recovery Kit state. Written with
+    /// [`Self::record_recovery_kit_file`], removed with
+    /// [`Self::clear_recovery_kit_file`]. Files written before the field
+    /// existed load as `None`, and `None` writes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_kit_file: Option<RecoveryKitFileRecord>,
     /// Whether the one-time "turn on recovery alerts?" consent prompt has been
     /// answered for this Cube's Vault (PLAN-recovery-alerts-cleanup PR 3). Once
     /// `true` — whether the user accepted or declined — the prompt never fires
@@ -1221,6 +1234,7 @@ impl CubeSettings {
             recovery_kit_last_backed_up_descriptor_fingerprint: None,
             recovery_kit_last_backed_up_keychain_descriptor_fingerprint: None,
             recovery_kit_password_backed_up: false,
+            recovery_kit_file: None,
             recovery_alerts_prompt_answered: false,
             spark_stable_balance: None,
             creation_backup_bypass: None,

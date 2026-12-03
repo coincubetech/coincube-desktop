@@ -4065,6 +4065,7 @@ impl App {
                 .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                 .clone(),
             recovery_kit_password_backed_up: cube_settings.recovery_kit_password_backed_up,
+            recovery_kit_file: cube_settings.recovery_kit_file.clone(),
             ..Default::default()
         };
 
@@ -7046,6 +7047,7 @@ impl App {
                     .recovery_kit_last_backed_up_keychain_descriptor_fingerprint = cube
                     .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                     .clone();
+                self.cache.recovery_kit_file = cube.recovery_kit_file.clone();
                 self.cube_settings = cube.clone();
                 self.panels.global_home.imported_installed = self
                     .cube_settings

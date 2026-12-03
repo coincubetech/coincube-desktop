@@ -532,6 +532,10 @@ pub struct Cache {
     /// Held here so the Recovery-Kit status load can reconcile the persisted
     /// flag against the server without re-reading settings.json on every load.
     pub recovery_kit_password_backed_up: bool,
+    /// Mirrors `CubeSettings::recovery_kit_file`: the kit file last saved
+    /// from this device. The Settings badge reads it beside Connect's status,
+    /// so a kit that exists only as a file still counts.
+    pub recovery_kit_file: Option<crate::app::settings::RecoveryKitFileRecord>,
     /// Connect gRPC base URL, populated once `Message::ConnectStreamReady`
     /// fires after login. `None` until then or for local-daemon installs
     /// — the Keychain "Sign via Keychain" button stays disabled while
@@ -669,6 +673,7 @@ impl std::default::Default for Cache {
             recovery_kit_last_backed_up_descriptor_fingerprint: None,
             recovery_kit_last_backed_up_keychain_descriptor_fingerprint: None,
             recovery_kit_password_backed_up: false,
+            recovery_kit_file: None,
             connect_grpc_url: None,
             connect_base_url: None,
             connect_served: false,
