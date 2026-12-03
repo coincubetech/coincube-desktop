@@ -110,10 +110,6 @@ pub fn warning_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F33B}')
 }
 
-pub fn chip_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F2D6}')
-}
-
 pub fn trash_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F5DE}')
 }
@@ -140,10 +136,6 @@ pub fn up_icon<'a>() -> Text<'a> {
 
 pub fn left_right_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F12B}')
-}
-
-pub fn up_down_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F127}')
 }
 
 pub fn network_icon<'a>() -> Text<'a> {
@@ -192,10 +184,6 @@ pub fn usb_icon<'a>() -> Text<'a> {
 
 pub fn usb_drive_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F6F2}')
-}
-
-pub fn hdd_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F412}')
 }
 
 pub fn enter_box_icon<'a>() -> Text<'a> {
@@ -264,10 +252,6 @@ pub fn square_cross_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F629}')
 }
 
-pub fn building_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F87D}')
-}
-
 pub fn vault_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F53F}')
 }
@@ -285,10 +269,6 @@ pub fn lightning_icon<'a>() -> Text<'a> {
 /// [`lightning_icon`]. Used in the sidebar nav so all rail icons read as outline.
 pub fn lightning_outline_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F46F}')
-}
-
-pub fn droplet_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F30C}')
 }
 
 pub fn eye_icon<'a>() -> Text<'a> {
@@ -334,14 +314,6 @@ pub fn lock_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F47B}')
 }
 
-pub fn file_earmark_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F373}')
-}
-
-pub fn cloud_arrow_down_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F295}')
-}
-
 pub fn check_circle_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F26B}')
 }
@@ -354,10 +326,6 @@ pub fn chain_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F470}')
 }
 
-pub fn invoice_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F86F}')
-}
-
 pub fn star_fill_icon() -> Text<'static> {
     bootstrap_icon('\u{F586}')
 }
@@ -368,14 +336,6 @@ pub fn calendar_icon() -> Text<'static> {
 
 pub fn chat_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F268}')
-}
-
-pub fn usd_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F636}')
-}
-
-pub fn pen_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F4CA}')
 }
 
 pub fn graph_icon<'a>() -> Text<'a> {
@@ -402,28 +362,8 @@ pub fn shield_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F53F}')
 }
 
-pub fn shield_plus_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F53A}')
-}
-
-pub fn cloud_check_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F299}')
-}
-
-pub fn cloud_slash_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F2B8}')
-}
-
 pub fn grid_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F3FA}')
-}
-
-pub fn shuffle_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F544}')
-}
-
-pub fn search_icon<'a>() -> Text<'a> {
-    bootstrap_icon('\u{F52A}')
 }
 
 pub fn display_icon<'a>() -> Text<'a> {

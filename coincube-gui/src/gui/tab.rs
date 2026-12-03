@@ -984,7 +984,6 @@ mod admitted_app_startup_tests {
             pinned_at: Some(1_720_000_000),
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: false,
@@ -1536,9 +1535,7 @@ fn bitcoin_wallet_settings_for_cube(
         .ok()?
         .wallets
         .into_iter()
-        .find(|wallet| {
-            wallet.wallet_id() == attachment.wallet_id && wallet.remote_backend_auth.is_none()
-        })
+        .find(|wallet| wallet.wallet_id() == attachment.wallet_id)
 }
 
 /// A Connect authentication change `GUI::update` broadcasts to every tab.
@@ -1886,7 +1883,7 @@ impl Tab {
         client: Option<crate::services::coincube::CoincubeClient>,
     ) -> Option<Task<Message>> {
         let signer = app::session::unlocked_signer(&cube.id, cube.master_signer_fingerprint?)?;
-        let wallet_settings = wallet_settings.filter(|w| w.remote_backend_auth.is_none())?;
+        let wallet_settings = wallet_settings?;
         let requires_connect =
             !crate::chain::has_managed_local_fork(&datadir, cube.network, Some(&wallet_settings));
         let client = client.filter(|c| c.token().is_some());
@@ -4049,45 +4046,38 @@ impl Tab {
         // it.
         let cube_signer = cube_signer_after_unlock(cube_signer, &cube);
         Continue(if let Some(wallet_settings) = wallet_settings {
-            if let Some(auth) = &wallet_settings.remote_backend_auth {
-                let (mut home, command) = Home::new(datadir.clone(), Some(network));
-                home.set_error(auth.retired_backend_notice());
-                self.state = State::Home(home);
-                command.map(Message::Launch)
+            let (loader, command) = if cube
+                .bitcoin_import
+                .as_ref()
+                .is_some_and(|i| i.active_attachment().is_some())
+            {
+                Loader::new_imported(
+                    datadir.clone(),
+                    config.clone(),
+                    network,
+                    internal_bitcoind.clone(),
+                    backup.clone(),
+                    wallet_settings.clone(),
+                    cube,
+                    cube_signer,
+                    spark,
+                    connect_client,
+                )
             } else {
-                let (loader, command) = if cube
-                    .bitcoin_import
-                    .as_ref()
-                    .is_some_and(|i| i.active_attachment().is_some())
-                {
-                    Loader::new_imported(
-                        datadir.clone(),
-                        config.clone(),
-                        network,
-                        internal_bitcoind.clone(),
-                        backup.clone(),
-                        wallet_settings.clone(),
-                        cube,
-                        cube_signer,
-                        spark,
-                        connect_client,
-                    )
-                } else {
-                    Loader::new(
-                        datadir.clone(),
-                        config.clone(),
-                        network,
-                        internal_bitcoind.clone(),
-                        backup.clone(),
-                        Some(wallet_settings.clone()),
-                        cube,
-                        cube_signer,
-                        spark,
-                    )
-                };
-                self.state = State::Loader(loader);
-                command.map(Message::Load)
-            }
+                Loader::new(
+                    datadir.clone(),
+                    config.clone(),
+                    network,
+                    internal_bitcoind.clone(),
+                    backup.clone(),
+                    Some(wallet_settings.clone()),
+                    cube,
+                    cube_signer,
+                    spark,
+                )
+            };
+            self.state = State::Loader(loader);
+            command.map(Message::Load)
         } else {
             // Settled by the unlock already: without a Vault there is no
             // daemon start to overlap it with.
@@ -5436,10 +5426,7 @@ impl Tab {
             );
             return Task::none();
         }
-        let Some(wallet_settings) = wallet_settings
-            .clone()
-            .filter(|w| w.remote_backend_auth.is_none())
-        else {
+        let Some(wallet_settings) = wallet_settings.clone() else {
             pin_entry.fail_open("Bitcoin Blake2b requires a local Connect-backed Vault".into());
             return Task::none();
         };
@@ -5812,10 +5799,7 @@ impl Tab {
             );
             return Task::none();
         }
-        let Some(wallet_settings) = wallet_settings
-            .clone()
-            .filter(|w| w.remote_backend_auth.is_none())
-        else {
+        let Some(wallet_settings) = wallet_settings.clone() else {
             crate::app::session::close_cube(&cube.id);
             unlock.fail_open("Bitcoin Blake2b requires a local Connect-backed Vault".into());
             return Task::none();
@@ -6584,18 +6568,6 @@ fn reopen_claim_source(
     // restore the Vault the Cube actually points at.
     let wallet_settings =
         vault_settings_for_cube(datadir, source.settings.network, &source.settings);
-    // A legacy Liana Connect source has no local daemon to start, and
-    // handing it to the Loader would try to bring up a daemon for a Vault
-    // that lives on that retired backend: go back to the Launcher instead.
-    if let Some(auth) = wallet_settings
-        .as_ref()
-        .and_then(|w| w.remote_backend_auth.as_ref())
-    {
-        let (mut home, command) =
-            Home::new_for_chain(datadir.clone(), Some(source.settings.network));
-        home.set_error(auth.retired_backend_notice());
-        return Ok((State::Home(home), command.map(Message::Launch)));
-    }
     let (loader, command) = Loader::new(
         datadir.clone(),
         cfg,
@@ -7707,7 +7679,6 @@ mod find_or_create_cube_tests {
             pinned_at: None,
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: false,

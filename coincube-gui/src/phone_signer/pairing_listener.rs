@@ -29,8 +29,6 @@ use super::{pairing_run::PairingRun, pairing_transaction::PairingTransaction};
 use crate::dir::CoincubeDirectory;
 use std::time::Duration;
 
-use prost::Message as _;
-
 use coincube_core::miniscript::bitcoin::bip32::Fingerprint;
 
 use crate::phone_signer::errors::PairingError;
@@ -595,14 +593,6 @@ fn pairing_complete_from(
             "expected PairingComplete envelope".into(),
         )),
     }
-}
-
-// `prost::Message` is used implicitly via the generated proto types'
-// methods (encode/decode/encoded_len). Keep the import to avoid a
-// future refactor accidentally dropping it.
-#[allow(dead_code)]
-fn _force_prost_import(env: &LocalEnvelope) -> usize {
-    env.encoded_len()
 }
 
 /// Longest desktop name sent to the phone, in characters.

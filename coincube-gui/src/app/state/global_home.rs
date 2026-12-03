@@ -1210,15 +1210,6 @@ impl State for GlobalHome {
                     | HomeMessage::SelectTransferWallet(_, kind)) => {
                         self.select_transfer_wallet(cache, selection, kind)
                     }
-                    HomeMessage::SelectAnotherCube => self.select_another_transfer_cube(cache),
-                    HomeMessage::ContinueFromWallets => self.continue_from_transfer_wallets(cache),
-                    HomeMessage::SelectOtherCube(cube_id) => {
-                        self.choose_other_transfer_cube(cache, cube_id)
-                    }
-                    HomeMessage::SelectOtherCubeWallet(kind) => {
-                        self.choose_other_transfer_wallet(cache, kind)
-                    }
-                    HomeMessage::ContinueWithCube => self.continue_to_other_cube_unlock(cache),
                     HomeMessage::PickOtherCubeWallet(cube_id, kind) => {
                         self.pick_other_cube_wallet(cache, cube_id, kind)
                     }
@@ -1238,7 +1229,6 @@ impl State for GlobalHome {
                     HomeMessage::OtherCubeSparkAddress(reply) => {
                         self.on_other_cube_spark_address(cache, reply)
                     }
-                    HomeMessage::ContinueFromUnlock => self.continue_after_other_cube_unlock(),
                     HomeMessage::LeaveTransfer => self.leave_transfer(&daemon, cache),
                     // A wallet page's Transfer is routed by the App, which
                     // switches to the Overview first (`start_transfer_from`).
@@ -3193,16 +3183,6 @@ impl GlobalHome {
         Task::none()
     }
 
-    fn continue_after_other_cube_unlock(&mut self) -> Task<Message> {
-        if self.transfer_page == TransferPage::Unlock
-            && self.other_phase == UnlockPhase::Checks(UNLOCK_CHECKS)
-            && self.other_address.is_some()
-        {
-            self.transfer_page = TransferPage::Amount;
-        }
-        Task::none()
-    }
-
     fn previous_transfer_substep(&mut self) -> Task<Message> {
         let other = self
             .transfer_direction
@@ -3355,78 +3335,6 @@ impl GlobalHome {
         // (e.g.) Spark to Vault as the source could leave
         // a now-too-large amount marked valid.
         self.validate_entered_amount(cache);
-        Task::none()
-    }
-
-    fn select_another_transfer_cube(&mut self, cache: &Cache) -> Task<Message> {
-        if self.current_view.step != 1 || self.transfer_page != TransferPage::Wallets {
-            return Task::none();
-        }
-        let Some(direction) = self
-            .transfer_from
-            .and_then(|from| TransferDirection::to_other_cube(from, cache.chain()))
-        else {
-            return Task::none();
-        };
-        if self.transfer_source_wallet(direction, cache).is_none() {
-            return Task::none();
-        }
-        if !self
-            .transfer_direction
-            .is_some_and(|direction| direction.is_other_cube())
-        {
-            self.transfer_to = None;
-            self.transfer_direction = Some(direction);
-            self.invalidate_transfer_destination();
-            self.validate_entered_amount(cache);
-        }
-        Task::none()
-    }
-
-    fn continue_from_transfer_wallets(&mut self, cache: &Cache) -> Task<Message> {
-        if self.current_view.step != 1 || self.transfer_page != TransferPage::Wallets {
-            return Task::none();
-        }
-        let Some(direction) = self.transfer_direction else {
-            return Task::none();
-        };
-        if direction.is_other_cube() {
-            let Some(source) = self.transfer_source(cache) else {
-                return Task::none();
-            };
-            self.reset_other_cube();
-            self.other_cubes = other_cubes(&cache.datadir_path, &source);
-            let selected = self
-                .other_cubes
-                .iter()
-                .find(|choice| choice.refusal.is_none())
-                .map(|choice| choice.cube_id.clone());
-            self.transfer_page = TransferPage::OtherCube;
-            if let Some(id) = selected {
-                self.select_other_cube(id, cache);
-            }
-        } else {
-            self.transfer_page = TransferPage::Amount;
-        }
-        Task::none()
-    }
-
-    fn choose_other_transfer_cube(&mut self, cache: &Cache, cube_id: String) -> Task<Message> {
-        if self.transfer_page == TransferPage::OtherCube {
-            self.select_other_cube(cube_id, cache);
-        }
-        Task::none()
-    }
-
-    fn choose_other_transfer_wallet(&mut self, cache: &Cache, kind: WalletKind) -> Task<Message> {
-        if self.transfer_page == TransferPage::OtherCube
-            && self.other_cubes.iter().any(|choice| {
-                Some(choice.cube_id.as_str()) == self.other_cube_selected.as_deref()
-                    && choice.can_receive(kind)
-            })
-        {
-            self.select_other_wallet(kind, cache);
-        }
         Task::none()
     }
 
@@ -4066,25 +3974,6 @@ impl GlobalHome {
             }
             _ => Err(ScopeRefusal::IdentityChanged),
         }
-    }
-
-    fn select_other_cube(&mut self, id: String, cache: &Cache) {
-        let Some(choice) = self.other_cubes.iter().find(|choice| choice.cube_id == id) else {
-            return;
-        };
-        let preferred = self
-            .transfer_direction
-            .map_or(WalletKind::Vault, |direction| direction.to_kind());
-        let Some(wallet) = [preferred, WalletKind::Vault, WalletKind::Spark]
-            .iter()
-            .copied()
-            .find(|&wallet| choice.can_receive(wallet))
-        else {
-            return;
-        };
-        self.other_cube_selected = Some(id);
-        self.other_error = None;
-        self.select_other_wallet(wallet, cache);
     }
 
     fn select_other_wallet(&mut self, wallet: WalletKind, cache: &Cache) {
@@ -6349,7 +6238,6 @@ mod tests {
                 pinned_at: Some(1),
                 keys: vec![],
                 hardware_wallets: vec![],
-                remote_backend_auth: None,
                 start_internal_bitcoind: None,
                 pending_rescan: None,
                 keychain_keys_recorded: false,
@@ -6644,13 +6532,16 @@ mod tests {
                     let (mut home, wallet) = home_on_transfer_screen();
                     send(&mut home, &cache, HomeMessage::BackToHome);
                     send(&mut home, &cache, HomeMessage::NextStep);
-                    send(&mut home, &cache, HomeMessage::ContinueFromWallets);
+                    send(
+                        &mut home,
+                        &cache,
+                        HomeMessage::PickOtherCubeWallet("destination".into(), direction.to_kind()),
+                    );
                     assert_eq!(home.transfer_direction, Some(direction));
-                    send(&mut home, &cache, HomeMessage::ContinueWithCube);
                     assert!(home.other_scope.is_some(), "{:?}: a held unlock", direction);
                     home.other_address = Some(checked_other_address());
                     home.other_phase = UnlockPhase::Checks(UNLOCK_CHECKS);
-                    send(&mut home, &cache, HomeMessage::ContinueFromUnlock);
+                    home.transfer_page = TransferPage::Amount;
                     let task = home.update(
                         None,
                         &cache,
@@ -6959,18 +6850,16 @@ mod tests {
                 Some(TransferDirection::SparkToOtherCube)
             );
             assert_eq!(home.transfer_to, None);
-            send(&mut home, &cache, HomeMessage::ContinueFromWallets);
-            assert_eq!(home.other_cube_selected.as_deref(), Some("destination"));
             send(
                 &mut home,
                 &cache,
-                HomeMessage::SelectOtherCubeWallet(wallet),
+                HomeMessage::PickOtherCubeWallet("destination".into(), wallet),
             );
+            assert_eq!(home.other_cube_selected.as_deref(), Some("destination"));
             assert_eq!(
                 home.transfer_direction,
                 TransferDirection::to_other_wallet(WalletKind::Spark, wallet, ChainId::Bitcoin)
             );
-            send(&mut home, &cache, HomeMessage::ContinueWithCube);
             assert_eq!(home.transfer_page, TransferPage::Unlock);
             assert!(home.other_scope.is_some());
 
@@ -6987,7 +6876,7 @@ mod tests {
             };
             home.other_address = Some(artifact);
             home.other_phase = UnlockPhase::Checks(UNLOCK_CHECKS);
-            send(&mut home, &cache, HomeMessage::ContinueFromUnlock);
+            home.transfer_page = TransferPage::Amount;
             home.transfer_unit = BitcoinDisplayUnit::Sats;
             send(
                 &mut home,
@@ -7129,17 +7018,20 @@ mod tests {
                 home.transfer_direction,
                 Some(TransferDirection::VaultToOtherCube)
             );
-            send(&mut home, &cache, HomeMessage::ContinueFromWallets);
+            send(
+                &mut home,
+                &cache,
+                HomeMessage::PickOtherCubeWallet("destination".into(), WalletKind::Spark),
+            );
             assert_eq!(
                 home.transfer_direction,
                 Some(TransferDirection::VaultToOtherSpark)
             );
-            send(&mut home, &cache, HomeMessage::ContinueWithCube);
             assert!(home.other_scope.is_some());
 
             home.other_address = Some(checked_other_address());
             home.other_phase = UnlockPhase::Checks(UNLOCK_CHECKS);
-            send(&mut home, &cache, HomeMessage::ContinueFromUnlock);
+            home.transfer_page = TransferPage::Amount;
             let task = home.update(
                 None,
                 &cache,
@@ -7245,20 +7137,16 @@ mod tests {
             let cache = transfer_cache();
             home.current_view.step = 1;
             home.transfer_page = TransferPage::Wallets;
+            home.transfer_direction = Some(TransferDirection::VaultToOtherCube);
+            home.transfer_to = None;
 
-            send(&mut home, &cache, HomeMessage::SelectAnotherCube);
-            assert_eq!(
-                home.transfer_direction,
-                Some(TransferDirection::VaultToOtherCube)
+            // Missing destination stays on Wallets with nothing unlocked.
+            send(
+                &mut home,
+                &cache,
+                HomeMessage::PickOtherCubeWallet("missing".into(), WalletKind::Vault),
             );
-            assert_eq!(home.transfer_to, None);
-
-            send(&mut home, &cache, HomeMessage::ContinueFromWallets);
-            assert_eq!(home.transfer_page, TransferPage::OtherCube);
-            assert!(home.other_cubes.is_empty());
-            // Nothing listed, nothing to unlock.
-            send(&mut home, &cache, HomeMessage::ContinueWithCube);
-            assert_eq!(home.transfer_page, TransferPage::OtherCube);
+            assert_eq!(home.transfer_page, TransferPage::Wallets);
             assert!(home.other_scope.is_none());
 
             // A finished unlock, then Back from Amount keeps it…

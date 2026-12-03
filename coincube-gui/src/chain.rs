@@ -194,7 +194,7 @@ pub(crate) fn has_managed_local_fork(
     chain: ChainId,
     wallet: Option<&crate::app::settings::WalletSettings>,
 ) -> bool {
-    let Some(wallet) = wallet.filter(|w| w.remote_backend_auth.is_none()) else {
+    let Some(wallet) = wallet else {
         return false;
     };
     let directory = root
@@ -646,7 +646,6 @@ pub(crate) fn managed_local_fixture(
         pinned_at: Some(1_720_000_000),
         keys: vec![],
         hardware_wallets: vec![],
-        remote_backend_auth: None,
         start_internal_bitcoind: Some(true),
         pending_rescan: None,
         keychain_keys_recorded: false,

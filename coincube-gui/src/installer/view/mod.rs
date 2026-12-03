@@ -511,22 +511,11 @@ fn recovery_policy_clause<'a>(
             ))
             .bold(),
         )
-        .push(text(
-            // If max timelock and all keys are from provider, then it's a safety net path.
-            if *sequence == u16::MAX
-                && recovery_keys
-                    .iter()
-                    .all(|fg| keys.get(fg).is_some_and(|k| k.provider_key.is_some()))
-            {
-                localized_copy("(Safety Net path)").to_string()
-            } else {
-                localized_format!(
-                    "(Recovery path #{})",
-                    "(Ruta de recuperación n.º {})",
-                    i + 1
-                )
-            },
-        ))
+        .push(text(localized_format!(
+            "(Recovery path #{})",
+            "(Ruta de recuperación n.º {})",
+            i + 1
+        )))
 }
 
 fn display_policy(
@@ -2186,15 +2175,6 @@ pub fn hw_list_view<'a>(
                     alias.as_ref(),
                     localized_copy("Device firmware version does not support taproot miniscript"),
                 )
-            } else if let Some(accounts) = accounts {
-                hw::supported_hardware_wallet_with_account(
-                    kind,
-                    version.as_ref(),
-                    *fingerprint,
-                    alias.as_ref(),
-                    accounts.get(fingerprint).cloned(),
-                    true,
-                )
             } else {
                 hw::supported_hardware_wallet(kind, version.as_ref(), *fingerprint, alias.as_ref())
             }
@@ -3721,7 +3701,6 @@ mod policy_layout_tests {
                 settings::KeySetting {
                     name: name.to_owned(),
                     master_fingerprint: fingerprint,
-                    provider_key: None,
                     is_border_wallet: false,
                     grid_seed_source: None,
                     replay_protected: None,

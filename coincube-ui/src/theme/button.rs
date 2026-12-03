@@ -199,41 +199,6 @@ fn shell_nav_with_state(theme: &Theme, status: Status, selected: bool) -> Style 
     }
 }
 
-/// Inactive primary-rail item. Square corners, no border, transparent
-/// background with the standard menu text color — hover darkens the
-/// background to the content-area tone to give click feedback.
-pub fn rail(theme: &Theme, status: Status) -> Style {
-    let mut style = button(&theme.colors.buttons.menu, status);
-    style.border.radius = 0.0.into();
-    style.border.width = 0.0;
-    style
-}
-
-/// Active primary-rail item. Same square corners as `rail` but forced
-/// into the pressed state so the active section reads as "selected"
-/// even when not hovered.
-pub fn rail_active(theme: &Theme, _status: Status) -> Style {
-    let mut style = button(&theme.colors.buttons.menu, Status::Pressed);
-    style.border.radius = 0.0.into();
-    style.border.width = 0.0;
-    style
-}
-
-/// Disabled rail item — network-gated features that are greyed out with
-/// a hover popover instead of being hidden. Forces the disabled
-/// styling (muted text + icon) regardless of hover so the item reads as
-/// inert. Used by both the primary and secondary rails.
-pub fn rail_disabled(theme: &Theme, _status: Status) -> Style {
-    let mut style = button(&theme.colors.buttons.menu, Status::Disabled);
-    style.border.radius = 0.0.into();
-    style.border.width = 0.0;
-    // The default disabled alpha (0.2) is nearly invisible on the dark
-    // rail. Lift it so the greyed icon + label stay legible while still
-    // reading clearly as inert next to the full-strength active items.
-    style.text_color.a = 0.55;
-    style
-}
-
 /// The selected tab: [`tab`] held in its pressed state.
 pub fn tab_active(theme: &Theme, _status: Status) -> Style {
     tab(theme, Status::Pressed)

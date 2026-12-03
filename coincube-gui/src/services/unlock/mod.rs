@@ -302,6 +302,7 @@ impl<'a> CubeLocation<'a> {
     /// — the Cube keeps working and keeps its portability — but it is not the
     /// right answer forever, so the door is here for the caller that can
     /// answer the question without blocking on the network.
+    #[cfg(test)]
     pub fn with_kit(mut self, kit: crate::app::state::connect::CubeBackupCompleteness) -> Self {
         // Takes an already-resolved verdict rather than raw halves: deciding
         // "complete for this Cube's shape" needs `has_vault` and `is_passkey`,
@@ -439,6 +440,7 @@ pub fn pin_requirement(loc: &CubeLocation) -> PinRequirement {
 }
 
 /// Whether this Cube's seed file is already at the current wire version.
+#[cfg(test)]
 pub fn seed_file_version(loc: &CubeLocation) -> Option<u8> {
     let path = master_seed_path(loc)?;
     let data = std::fs::read(path).ok()?;

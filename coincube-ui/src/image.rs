@@ -84,35 +84,11 @@ pub fn success_mark_icon<'a>() -> Svg<'a, Theme> {
     Svg::new(h)
 }
 
-const CURRENCY_EXCHANGE_OUTLINE: &[u8] =
-    include_bytes!("../static/icons/currency-exchange-outline.svg");
-
-/// Outline rendering of the Bootstrap `currency-exchange` icon (two coins) for
-/// the Marketplace nav item. Hand-authored because Bootstrap only ships that
-/// icon filled; monochrome so it can be tinted to the nav text color via
-/// [`crate::theme::svg::nav_icon`] and track light/dark mode like the font glyphs.
-pub fn currency_exchange_outline<'a>(size: f32) -> Svg<'a, Theme> {
-    Svg::new(svg::Handle::from_memory(CURRENCY_EXCHANGE_OUTLINE))
-        .width(iced::Length::Fixed(size))
-        .height(iced::Length::Fixed(size))
-        .style(crate::theme::svg::nav_icon)
-}
-
-const WRENCH_OUTLINE: &[u8] = include_bytes!("../static/icons/wrench-outline.svg");
-
-pub fn wrench_outline_icon<'a>(size: f32) -> Svg<'a, Theme> {
-    Svg::new(svg::Handle::from_memory(WRENCH_OUTLINE))
-        .width(iced::Length::Fixed(size))
-        .height(iced::Length::Fixed(size))
-        .style(crate::theme::svg::nav_icon)
-}
-
 // ---------------------------------------------------------------------------
 // USDt + network logos
 // ---------------------------------------------------------------------------
 
 const BTC_LOGO: &[u8] = include_bytes!("../static/logos/btc.svg");
-const LBTC_LOGO: &[u8] = include_bytes!("../static/logos/lbtc.svg");
 const USDT_LOGO: &[u8] = include_bytes!("../static/logos/usdt.svg");
 const USDC_LOGO: &[u8] = include_bytes!("../static/logos/usdc.svg");
 /// USDB's token icon, from https://usdb.flashnet.xyz/icons/icon-usdb-token.svg.
@@ -128,10 +104,6 @@ const SPARK_BADGE: &[u8] = include_bytes!("../static/logos/spark_badge.svg");
 
 pub fn btc_logo<'a>() -> Svg<'a, Theme> {
     Svg::new(svg::Handle::from_memory(BTC_LOGO))
-}
-
-pub fn lbtc_logo<'a>() -> Svg<'a, Theme> {
-    Svg::new(svg::Handle::from_memory(LBTC_LOGO))
 }
 
 pub fn usdt_logo<'a>() -> Svg<'a, Theme> {
@@ -199,7 +171,7 @@ pub fn asset_logo<'a>(asset: &str) -> Svg<'a, Theme> {
     Svg::new(svg::Handle::from_memory(asset_logo_bytes(asset)))
 }
 
-/// The logo file for an asset slug ("btc", "lbtc", "usdt", "usdc", "usdb");
+/// The logo file for an asset slug ("btc", "usdt", "usdc", "usdb");
 /// anything else is bitcoin's.
 fn asset_logo_bytes(asset: &str) -> &'static [u8] {
     match asset {
@@ -264,7 +236,7 @@ pub fn usdt_network_logo<'a, M: 'a>(
 
 /// Composite any asset logo with a network badge at the bottom-right.
 ///
-/// `asset` — slug for the primary logo: "btc", "lbtc", "usdt"
+/// `asset` — slug for the primary logo: "btc", "usdt", "usdc", "usdb"
 /// `network` — slug for the badge: "lightning", "liquid", "bitcoin",
 ///             "ethereum", "tron", "bsc", "solana"
 pub fn asset_network_logo<'a, M: 'a>(

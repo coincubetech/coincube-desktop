@@ -92,9 +92,8 @@ impl ImportedKitMetadata {
             return;
         }
         let mut metadata = metadata.clone();
-        // Match encrypted_signer_metadata: account credentials and local
-        // node/rescan preferences never enter the encrypted wallet payload.
-        metadata.remote_backend_auth = None;
+        // Match encrypted_signer_metadata: local node/rescan preferences
+        // never enter the encrypted wallet payload.
         metadata.start_internal_bitcoind = Some(false);
         metadata.pending_rescan = None;
         self.identity = Some(Box::new(identity));
@@ -176,17 +175,12 @@ mod tests {
                 keys: vec![settings::KeySetting {
                     name: "Synthetic external signer".into(),
                     master_fingerprint: [1, 2, 3, 4].into(),
-                    provider_key: None,
                     is_border_wallet: false,
                     grid_seed_source: None,
                     replay_protected: None,
                     keychain_key_id: Some(42),
                 }],
                 hardware_wallets: Vec::new(),
-                remote_backend_auth: Some(settings::AuthConfig::new(
-                    "synthetic@example.invalid".into(),
-                    "synthetic-account".into(),
-                )),
                 start_internal_bitcoind: Some(true),
                 pending_rescan: Some(settings::PendingRescan::DateUnknown),
                 keychain_keys_recorded: true,
@@ -300,12 +294,6 @@ mod tests {
         let expected = fixture.expected(7, 3);
         assert!(expected.is_some());
         assert_eq!(fixture.fingerprint(&mut cache), expected);
-        assert!(cache
-            .metadata
-            .as_ref()
-            .unwrap()
-            .remote_backend_auth
-            .is_none());
         assert_eq!(
             cache.metadata.as_ref().unwrap().start_internal_bitcoind,
             Some(false)

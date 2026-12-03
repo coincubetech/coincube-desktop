@@ -1026,7 +1026,9 @@ fn append_marketplace_rows<'a>(
         "Marketplace",
         Some(NavIcon::Font(shop_icon())),
         matches!(menu, Menu::Marketplace(_)),
-        Some(Message::Menu(super::primary::marketplace_landing_menu(ctx))),
+        Some(Message::Menu(super::marketplace::marketplace_landing_menu(
+            ctx,
+        ))),
         false,
         None,
     ));

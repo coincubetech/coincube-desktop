@@ -48,7 +48,7 @@ use crate::{
         },
         recovery::{
             restore::{fetch_and_decrypt_wallet_kit, RecoveredKit, RestoreError},
-            score_password, DescriptorBlob, PasswordStrength, RecoveredWalletBlob, SeedBlob,
+            DescriptorBlob, RecoveredWalletBlob, SeedBlob,
         },
     },
     signer::Signer,
@@ -1160,17 +1160,6 @@ impl Step for RecoveryKitRestoreStep {
 // Public re-exports for the view module — `Phase` and
 // `RestoreCubeCandidate` are consumed there when rendering.
 pub use self::Phase as RestorePhase;
-
-/// Strength hint (for the password-entry sub-screen) — forwarded from
-/// the recovery-kit password module so the view module doesn't have to
-/// import two namespaces. Currently unused by the placeholder view but
-/// kept here so a follow-up UI pass can surface the meter without
-/// reaching across crates.
-#[allow(dead_code)]
-pub fn classify_password(password: &str) -> PasswordStrength {
-    let z = Zeroizing::new(password.to_string());
-    score_password(&z, &[]).0
-}
 
 #[cfg(test)]
 mod tests {

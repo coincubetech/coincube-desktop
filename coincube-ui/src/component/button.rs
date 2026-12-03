@@ -20,16 +20,6 @@ pub fn menu_active<'a, T: 'a>(icon: Option<Text<'a>>, t: &'static str) -> Button
         .style(theme::button::menu_pressed)
 }
 
-pub fn menu_small<'a, T: 'a>(icon: Text<'a>) -> Button<'a, T> {
-    Button::new(container(icon.style(theme::text::secondary)).padding(10))
-        .style(theme::button::menu)
-}
-
-pub fn menu_active_small<'a, T: 'a>(icon: Text<'a>) -> Button<'a, T> {
-    Button::new(container(icon.style(theme::text::secondary)).padding(10))
-        .style(theme::button::menu_pressed)
-}
-
 fn content_menu<'a, T: 'a>(icon: Option<Text<'a>>, t: &'static str) -> Container<'a, T> {
     match icon {
         None => container(text(t)).padding(5),
@@ -143,23 +133,6 @@ pub fn transparent_border<'a, T: 'a>(icon: Option<Text<'a>>, t: &'static str) ->
         .style(theme::button::container_border)
 }
 
-/// Transparent bordered button with centered content — for segmented toggles
-/// where the button has a fixed/fill width and the label should sit in the
-/// middle (e.g. the Spark Receive method picker). Same style and alignment as
-/// [`transparent_border`].
-pub fn transparent_border_centered<'a, T: 'a>(
-    icon: Option<Text<'a>>,
-    t: &'static str,
-) -> Button<'a, T> {
-    Button::new(content(
-        icon,
-        text(t)
-            .align_y(iced::Alignment::Center)
-            .align_x(iced::Alignment::Center),
-    ))
-    .style(theme::button::container_border)
-}
-
 pub fn link<'a, T: 'a>(icon: Option<Text<'a>>, t: &'static str) -> Button<'a, T> {
     Button::new(content(icon, text(t)))
         .width(iced::Length::Shrink)
@@ -181,20 +154,6 @@ pub fn primary_loading<'a, T: Clone + 'a>(
         Button::new(content_loading(t)).style(theme::button::primary)
     } else {
         primary(icon, t).on_press_maybe(on_press)
-    }
-}
-
-/// Secondary variant of [`primary_loading`].
-pub fn secondary_loading<'a, T: Clone + 'a>(
-    icon: Option<Text<'a>>,
-    t: &'static str,
-    loading: bool,
-    on_press: Option<T>,
-) -> Button<'a, T> {
-    if loading {
-        Button::new(content_loading(t)).style(theme::button::secondary)
-    } else {
-        secondary(icon, t).on_press_maybe(on_press)
     }
 }
 

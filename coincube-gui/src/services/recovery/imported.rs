@@ -120,7 +120,7 @@ impl ImportedDescriptorBlob {
         if let Some(metadata) = &self.signer_metadata {
             let id = crate::app::settings::WalletId::for_imported(&self.wallet.descriptor, chain)
                 .map_err(|e| e.to_string())?;
-            if metadata.wallet_id() != id || metadata.remote_backend_auth.is_some() {
+            if metadata.wallet_id() != id {
                 return Err(
                     "Imported Recovery Kit signer metadata belongs to another wallet.".into(),
                 );
@@ -174,7 +174,6 @@ pub fn encrypted_signer_metadata(
     if matches.next().is_some() {
         return Err("Duplicate imported wallet signer metadata.".into());
     }
-    metadata.remote_backend_auth = None;
     metadata.start_internal_bitcoind = Some(false);
     metadata.pending_rescan = None;
     Ok(metadata)
@@ -426,7 +425,6 @@ mod tests {
             pinned_at: None,
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: false,
