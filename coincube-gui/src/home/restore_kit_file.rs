@@ -10,7 +10,7 @@ use coincube_ui::localized_format;
 use coincube_ui::{
     component::{button, text::*},
     theme,
-    widget::{action::Action as FocusableAction, Column, Element, Row},
+    widget::{action::Action as FocusableAction, Column, Container, Element, Row},
 };
 use iced::{advanced::widget::Id, widget::Space, Alignment, Length, Task};
 
@@ -260,15 +260,20 @@ impl Home {
                 )
             } else {
                 self.kit_file_switch(header).map(|chain| {
+                    // The primary button with a label made at run time:
+                    // `button::primary_action` takes a static one.
                     FocusableAction::new(
                         Id::new(SWITCH_ID),
-                        iced::widget::text(localized_format!(
-                            "Switch to {}",
-                            "Cambiar a {}",
-                            chain.label()
-                        ))
-                        .font(coincube_ui::font::MEDIUM)
-                        .align_y(Alignment::Center),
+                        Container::new(
+                            iced::widget::text(localized_format!(
+                                "Switch to {}",
+                                "Cambiar a {}",
+                                chain.label()
+                            ))
+                            .font(coincube_ui::font::MEDIUM)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(5),
                         create_journey_focus,
                     )
                     .style(theme::button::primary)
