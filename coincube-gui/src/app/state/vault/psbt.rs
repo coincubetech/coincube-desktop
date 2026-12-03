@@ -729,8 +729,23 @@ impl PsbtState {
     /// Presence-based signature counts are progress hints, not authorization.
     /// Verify the Bitcoin witness using the same finalizer as the daemon and
     /// the interpreter-backed extractor, without mutating the stored PSBT.
+    ///
+    /// The counts are asked first, as a necessary condition and no more:
+    /// every input counted on some spending path
+    /// ([`SpendTx::counted_ready`]). That is all a transaction needs, each
+    /// input satisfied on a path of its own, so a PSBT whose inputs are
+    /// signed along different paths passes, though no one path is counted on
+    /// every input.
+    ///
+    /// Asking them keeps two things true. A local signer's signature is
+    /// counted when it is saved, not when it is merged in memory, and
+    /// Broadcast sends the PSBT the daemon holds: a completing signature
+    /// whose save failed must leave Sign on screen, not Broadcast. (Mobile
+    /// signing recounts on merge, and its picker waits for the save.) And a
+    /// PSBT that is not counted as signed, an unsigned draft above all,
+    /// costs nothing here on each render.
     fn bitcoin_signatures_complete(&self) -> bool {
-        if self.wallet.chain.is_blake2b() || self.tx.path_ready().is_none() {
+        if self.wallet.chain.is_blake2b() || !self.tx.counted_ready() {
             return false;
         }
         let digest = replay::psbt_digest(&self.tx.psbt);
@@ -787,8 +802,8 @@ impl PsbtState {
     /// Single authority for reflecting collected signatures. Recomputes
     /// `tx.sigs` from the authoritative merged `tx.psbt`, refreshes the Sign
     /// picker's per-key "Signed" set from the *counted* signers (so a row can
-    /// never show Signed without being counted), and closes the picker once a
-    /// spending path is satisfied (or it was dismissed and its Keychain
+    /// never show Signed without being counted), and closes the picker once
+    /// the signatures verify (or it was dismissed and its Mobile
     /// sessions drained). Idempotent — safe to call after every signature
     /// merge, decoupled from the persist round-trip.
     fn reconcile_and_maybe_close(&mut self, cache: &Cache) -> Task<Message> {
@@ -5972,6 +5987,182 @@ mod tests {
         tx.psbt = mixed;
         recount_signatures(&wallet, &mut tx).unwrap();
         assert!(tx.mixed_paths_ready && tx.path_ready().is_none());
+    }
+
+    /// A Bitcoin spend whose inputs are signed along different spending
+    /// paths can be broadcast: no one path is counted on every input, yet the
+    /// witness verifies. The counts alone still enable nothing: the same
+    /// spend with signatures that do not verify stays off, and so does one
+    /// with an input no path covers.
+    #[test]
+    fn a_spend_signed_along_different_paths_can_be_broadcast() {
+        use coincube_core::miniscript::bitcoin::Amount;
+        let (t, unsigned, mixed) = signed_along_two_paths();
+        let secp = secp256k1::Secp256k1::new();
+        let wallet = Arc::new(Wallet::new(t.descriptor.clone()).with_chain(ChainId::Bitcoin));
+        let cache = Cache::default();
+        let state_for = |psbt: &Psbt| {
+            let mut tx = SpendTx::new(
+                None,
+                psbt.clone(),
+                Vec::new(),
+                &t.descriptor,
+                &secp,
+                Network::Bitcoin,
+            );
+            tx.status = SpendStatus::Pending;
+            PsbtState::new(wallet.clone(), tx, true)
+        };
+
+        let state = state_for(&mixed);
+        assert!(state.tx.path_ready().is_none());
+        assert!(state.tx.mixed_paths_ready && state.tx.counted_ready());
+        assert!(state.broadcast_ready(&cache));
+        assert_eq!(state.not_ready_reason(&cache), None);
+
+        // The same signatures over another transaction: counted, not valid.
+        let mut tampered = mixed.clone();
+        let paid = tampered.unsigned_tx.output[0].value;
+        tampered.unsigned_tx.output[0].value = paid + Amount::from_sat(1);
+        let state = state_for(&tampered);
+        assert!(state.tx.mixed_paths_ready);
+        assert!(!state.broadcast_ready(&cache));
+        assert!(state.not_ready_reason(&cache).is_some());
+
+        // Input 1 not signed on any path: not counted, not broadcast.
+        let mut half = mixed.clone();
+        half.inputs[1] = unsigned.inputs[1].clone();
+        let state = state_for(&half);
+        assert!(!state.tx.mixed_paths_ready && !state.tx.counted_ready());
+        assert!(!state.broadcast_ready(&cache));
+
+        // One path counted on every input is not "across paths".
+        use crate::app::state::vault::test_support::unified::legacy;
+        let primary = legacy(&legacy(&unsigned, &t.signers[0]), &t.signers[1]);
+        let state = state_for(&primary);
+        assert!(state.tx.path_ready().is_some());
+        assert!(!state.tx.mixed_paths_ready && state.tx.counted_ready());
+        assert!(state.broadcast_ready(&cache));
+    }
+
+    /// The signature that completes a spend across paths is recounted like
+    /// any other: the picker closes, the spend reads as signed across paths
+    /// and Broadcast turns on, without the screen being reopened.
+    #[test]
+    fn the_last_signature_of_a_spend_across_paths_closes_the_picker() {
+        let (t, unsigned, mixed) = signed_along_two_paths();
+        let secp = secp256k1::Secp256k1::new();
+        let wallet = Arc::new(Wallet::new(t.descriptor.clone()).with_chain(ChainId::Bitcoin));
+        // Input 0 holds its two primary signatures; input 1 none yet.
+        let mut started = mixed.clone();
+        started.inputs[1] = unsigned.inputs[1].clone();
+        let mut tx = SpendTx::new(
+            None,
+            started,
+            Vec::new(),
+            &t.descriptor,
+            &secp,
+            Network::Bitcoin,
+        );
+        tx.status = SpendStatus::Pending;
+        let mut state = PsbtState::new(wallet.clone(), tx, true);
+        state.modal = Some(PsbtModal::Sign(SignModal::new(
+            HashSet::new(),
+            wallet,
+            CoincubeDirectory::new(PathBuf::new()),
+            Network::Bitcoin,
+            true,
+            None,
+            None,
+            false,
+        )));
+        let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> =
+            Arc::new(Coincubed::new(Daemon::new(vec![]).run()));
+        let cache = Cache::default();
+        assert!(!state.tx.counted_ready() && !state.broadcast_ready(&cache));
+
+        // Signer 2 signs input 1 only, with its recovery key.
+        let mut recovery = unsigned.clone();
+        recovery.inputs[1] = mixed.inputs[1].clone();
+        let _ = state.update(
+            daemon.clone(),
+            &cache,
+            Message::Signed(t.signers[2].fingerprint(&secp), Ok(recovery)),
+        );
+        let _ = state.update(daemon, &cache, Message::Updated(Ok(())));
+
+        assert!(state.modal.is_none(), "the picker stayed open");
+        assert_eq!(state.tx.psbt, mixed);
+        assert!(state.tx.path_ready().is_none());
+        assert!(state.tx.mixed_paths_ready);
+        assert!(state.broadcast_ready(&cache));
+    }
+
+    /// A completing signature whose save failed is in memory only, and
+    /// Broadcast sends the PSBT the daemon holds. The spend stays uncounted
+    /// and Broadcast off, with the picker still there to sign again; a save
+    /// that then succeeds turns it on.
+    #[test]
+    fn a_completing_signature_that_was_not_saved_does_not_enable_broadcast() {
+        let (t, unsigned, mixed) = signed_along_two_paths();
+        let secp = secp256k1::Secp256k1::new();
+        let wallet = Arc::new(Wallet::new(t.descriptor.clone()).with_chain(ChainId::Bitcoin));
+        let mut started = mixed.clone();
+        started.inputs[1] = unsigned.inputs[1].clone();
+        let mut tx = SpendTx::new(
+            None,
+            started,
+            Vec::new(),
+            &t.descriptor,
+            &secp,
+            Network::Bitcoin,
+        );
+        tx.status = SpendStatus::Pending;
+        let mut state = PsbtState::new(wallet.clone(), tx, true);
+        state.modal = Some(PsbtModal::Sign(SignModal::new(
+            HashSet::new(),
+            wallet,
+            CoincubeDirectory::new(PathBuf::new()),
+            Network::Bitcoin,
+            true,
+            None,
+            None,
+            false,
+        )));
+        let daemon: Arc<dyn crate::daemon::Daemon + Sync + Send> =
+            Arc::new(Coincubed::new(Daemon::new(vec![]).run()));
+        let cache = Cache::default();
+        let fingerprint = t.signers[2].fingerprint(&secp);
+        let mut recovery = unsigned.clone();
+        recovery.inputs[1] = mixed.inputs[1].clone();
+
+        let _ = state.update(
+            daemon.clone(),
+            &cache,
+            Message::Signed(fingerprint, Ok(recovery.clone())),
+        );
+        let failure = Error::Unexpected("synthetic disk failure".into());
+        let _ = state.update(daemon.clone(), &cache, Message::Updated(Err(failure)));
+
+        // The signature is merged in memory and finalizes there.
+        assert_eq!(state.tx.psbt, mixed);
+        assert!(signatures_finalize(&state.wallet, &state.tx.psbt));
+        assert!(!state.tx.counted_ready());
+        assert!(!state.broadcast_ready(&cache));
+        assert!(
+            matches!(state.modal, Some(PsbtModal::Sign(_))),
+            "the picker closed on an unsaved signature"
+        );
+
+        // Signing again saves the merged PSBT.
+        let _ = state.update(
+            daemon.clone(),
+            &cache,
+            Message::Signed(fingerprint, Ok(recovery)),
+        );
+        let _ = state.update(daemon, &cache, Message::Updated(Ok(())));
+        assert!(state.tx.mixed_paths_ready);
+        assert!(state.broadcast_ready(&cache));
     }
 
     /// A save that fails after a sparse signature reports the failure in the

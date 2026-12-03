@@ -664,17 +664,18 @@ pub fn entangled_inputs(
 
 /// Whether the Broadcast action is available. One definition for the state
 /// (broadcast handler) and the view (button), so they cannot disagree: on a
-/// Bitcoin-family Cube it is the path threshold as before; on Bitcoin
-/// Blake2b it is the finaliser's verdict and, for a replayable spend, the
-/// acknowledgement. `entangled` is resolved from the cache at the point of
-/// the check, so an input confirmed on Bitcoin after the tick asks again.
+/// Bitcoin-family Cube it is `witness_finalizes`, the verified finalization
+/// of the PSBT; on Bitcoin Blake2b it is the finaliser's verdict and, for a
+/// replayable spend, the acknowledgement. `entangled` is resolved from the
+/// cache at the point of the check, so an input confirmed on Bitcoin after
+/// the tick asks again.
 pub fn broadcast_ready(
-    path_ready: bool,
+    witness_finalizes: bool,
     review: Option<&ReplayReview>,
     entangled: &[(usize, Entanglement)],
 ) -> bool {
     match review {
-        None => path_ready,
+        None => witness_finalizes,
         Some(review) => review.broadcast_ready(entangled),
     }
 }
