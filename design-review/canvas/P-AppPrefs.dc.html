@@ -714,13 +714,13 @@ class Component extends DCLogic {
     const MODES = {
       samurai: { name: 'Samurai', tagline: 'The Way of the Bitcoin', names: [[SHA, 'Bitcoin', 'BTC', true], [B2N, 'Bitcoin BLAKE2b', 'BTCB2', true]],
         profile: 'Quiet discipline. Elegant simplicity. Tend to what is yours to control.', consensus: '', changed: 'Ideological neutrality restored.',
-        lines: [['Welcome', 'Welcome. Begin when you are ready.'], ['Empty Vault', 'Empty and ready. Fill it with patience.'], ['Payment sent', 'Sent with intention.'], ['Syncing', 'Patience is part of the way.']] },
+        lines: [['Overview', 'Tend to what is yours.'], ['Empty Vault', 'Empty and ready. Fill it with patience.'], ['Payment sent', 'Sent with intention.'], ['Syncing', 'Patience is part of the way.']] },
       suitcoiner: { name: 'Suitcoiner', tagline: 'The Market Has Spoken', names: [[SHA, 'Bitcoin', 'BTC', true], [B2N, 'LukeCoin', 'BTCB2', false]],
         profile: 'Institutions are here. Number go up. Everything is fine.', consensus: 'Consensus by market capitalization.', changed: 'Institutional wisdom activated.',
-        lines: [['Welcome', 'Welcome, institutional-grade HODLer.'], ['Empty Vault', 'Time to stack some sats.'], ['Payment sent', 'The free market thanks you.'], ['Syncing', 'Consulting the market…']] },
+        lines: [['Overview', 'Your Bitcoin empire.'], ['Empty Vault', 'Time to stack some sats.'], ['Payment sent', 'The free market thanks you.'], ['Syncing', 'Consulting the market…']] },
       luke: { name: 'Luke', tagline: 'No Spam Shall Pass', names: [[SHA, 'Spamcoin', 'BTC', false], [B2N, 'Bitcoin', 'XBT', false]],
         profile: 'The rules are sacred. The ledger must remain pure.', consensus: 'Consensus is not a popularity contest.', changed: 'You have rejected the establishment.',
-        lines: [['Welcome', 'Welcome, sovereign individual.'], ['Empty Vault', 'No Spamcoin detected. Excellent.'], ['Payment sent', 'No JPEGs were required.'], ['Syncing', 'Consulting the ancient rules…']] }
+        lines: [['Overview', 'Your sovereign treasury.'], ['Empty Vault', 'No Spamcoin detected. Excellent.'], ['Payment sent', 'No JPEGs were required.'], ['Syncing', 'Consulting the ancient rules…']] }
     };
     const wvKey = MODES[s.wv] ? s.wv : 'samurai';
     const MM = MODES[wvKey];
