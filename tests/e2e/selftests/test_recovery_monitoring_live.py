@@ -855,3 +855,49 @@ def test_malformed_refresh_intent_never_retries_expired_session(runner, pending)
         runner.account("owner")
     assert type(error.value) is Blocked
     assert error.value.code == "RECOVERY_LIVE_AUTH_UNCERTAIN"
+
+
+@pytest.mark.parametrize("case,keychains,expected_id,expect_create", [
+    ("existing_testnet4", [{"id": 11, "network": "testnet4", "noOfKeys": 0}], 11, False),
+    ("unlocked_empty", [{"id": 22, "network": "", "noOfKeys": 0}], 22, False),
+    ("mainnet_only", [{"id": 33, "network": "mainnet", "noOfKeys": 0}], 44, True),
+])
+def test_fixture_heir_keychain_never_calls_retired_network_switch(runner, monkeypatch, case, keychains, expected_id, expect_create):
+    runner.identities = lambda: None
+    root = SimpleNamespace(
+        get_xpub_from_path=lambda path: "tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwbptfnP4r7oK4hP2wV7g5L8k7Q9V9m4f8b2a1c3d5e7f9g1h3j5k7m9n1p3",
+        get_pubkey_from_path=lambda path: b"\x02" + b"\x11" * 32,
+    )
+    runner.protected_roots = lambda: {"owner": root, "heir": root}
+    monkeypatch.setattr(live, "root_fingerprint", lambda r: "aabbccdd")
+    runner.native = lambda op: (
+        {"csv": live.CSV, "receive_address": "tb1qoffline", "cube_encryption_path": "m/7000'/1'/0'", "descriptor": "wsh(offline)"}
+        if op["action"] == "prepare"
+        else {"envelope": {"scheme": "s", "ephemeralPubkey": "e", "nonce": "n", "ciphertext": "c"}}
+    )
+    calls = []
+    def call(method, path, body=None, **kwargs):
+        calls.append((method, path, body, kwargs))
+        assert path != "/keychains/active/network"
+        if method == "POST" and path == "/connect/cubes":
+            return {"data": {"id": 7}}
+        if method == "GET" and path == "/connect/cubes/7":
+            return {"data": {"uuid": runner.run_id, "network": "testnet4", "name": runner.label}}
+        if method == "POST" and path == "/connect/invites":
+            return {"data": {"id": 9}}
+        if method == "GET" and path == "/keychains":
+            return {"data": {"keychains": keychains}}
+        if method == "POST" and path == "/keychains":
+            assert body == {"name": runner.label + " heir testnet4", "network": "testnet4"}
+            assert kwargs.get("role") == "heir" and kwargs.get("status") == 201
+            return {"data": {"id": 44, "network": "testnet4", "noOfKeys": 0}}
+        if method == "POST" and path == "/keys":
+            assert body["keychainId"] == expected_id
+            return {"data": {"id": 55}}
+        return {"data": {}}
+    runner.call = call
+    runner.discovery = lambda: {"role": "keyholder", "monitoringLevel": "full", "recoverable": False}
+    runner.fixture()
+    post_keychains = [c for c in calls if c[0] == "POST" and c[1] == "/keychains"]
+    assert len(post_keychains) == (1 if expect_create else 0)
+    assert not any("/keychains/active" in c[1] for c in calls)

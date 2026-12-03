@@ -461,9 +461,10 @@ class FreshRunner(Runner):
         headers = {"Authorization": "Bearer " + self.account["tokens"]["access_token"]}
         plan = json.loads(http(REST + "/api/v1/connect/plan", headers=headers))
         chains_resp = json.loads(http(REST + "/api/v1/keychains", headers=headers))
-        chain_rows = chains_resp.get("data", {}).get("keychains") if isinstance(chains_resp, dict) else None
+        chains_data = chains_resp.get("data") if isinstance(chains_resp, dict) else None
+        chain_rows = chains_data.get("keychains") if isinstance(chains_data, dict) else None
         testnet4_chains = [r for r in (chain_rows or []) if isinstance(r, dict) and r.get("network") == "testnet4"]
-        if len(testnet4_chains) != 1:
+        if not isinstance(chains_resp, dict) or chains_resp.get("success") is not True or len(testnet4_chains) != 1:
             raise Failed("KEY_RECOVERY_KEYCHAIN", "The verified previous signer and Testnet4 Keychain must remain bound to this account.")
         active = testnet4_chains[0]
         keys = self.keys()
@@ -913,7 +914,8 @@ class FreshRunner(Runner):
         headers = {"Authorization": "Bearer " + self.account["tokens"]["access_token"]}
         plan = json.loads(http(REST + "/api/v1/connect/plan", headers=headers))
         keychain = json.loads(http(REST + "/api/v1/keychains", headers=headers))
-        rows = keychain.get("data", {}).get("keychains") if isinstance(keychain, dict) else None
+        keychain_data = keychain.get("data") if isinstance(keychain, dict) else None
+        rows = keychain_data.get("keychains") if isinstance(keychain_data, dict) else None
         candidates = [r for r in (rows or []) if isinstance(r, dict) and r.get("network") == "testnet4"]
         active = candidates[0] if len(candidates) == 1 else {}
         limit = plan.get("data", {}).get("entitlements", {}).get("personalKeyLimit")
