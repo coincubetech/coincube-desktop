@@ -1730,8 +1730,15 @@ pub enum ConnectAccountMessage {
     /// handler can tell a transient failure (retry) from a contract mismatch
     /// (stop retrying — futile) from a rejected session (re-auth). `Ok(active)`
     /// switches to the recovery flow; `Ok(!active)` reveals the dashboard. The
-    /// `u64` is the session generation and the `u8` the attempt count.
-    DuressStateChecked(crate::services::coincube::DuressCheckOutcome, u64, u8),
+    /// `u64` is the session generation, the `u8` the attempt count, and the
+    /// revision this device's duress enrollment had before the read (`None`
+    /// with no data directory), which a reconcile acting on the answer checks.
+    DuressStateChecked(
+        crate::services::coincube::DuressCheckOutcome,
+        u64,
+        u8,
+        Option<crate::services::duress::EnrollmentRevision>,
+    ),
     /// User tapped Retry on the post-login duress verification gate after the
     /// check failed (retries exhausted).
     RetryDuressCheck,
@@ -1837,8 +1844,10 @@ pub enum DuressMessage {
     ReloadCubes,
     /// Server-side duress state (enrolled / active), loaded on entering the
     /// Duress tab so the screen can show the enabled state instead of the
-    /// setup flow. `None` when the fetch failed. Carries `session_generation`.
-    StateLoaded(Option<crate::services::coincube::DuressState>, u64),
+    /// setup flow. `None` when the fetch failed. Carries `session_generation`
+    /// and the panel's `duress_state_seq` when the read began: a read begun
+    /// before this device's enrollment was turned off is dropped.
+    StateLoaded(Option<crate::services::coincube::DuressState>, u64, u64),
     /// Local persistence of the enrollment succeeded (the duress PIN was armed
     /// on every Cube and `DuressLocalState` written). Emitted by the persist
     /// step's success path so the panel reflects the enabled state only once
@@ -1879,6 +1888,12 @@ pub enum DuressMessage {
     /// enrollment a server "not enrolled" must never touch). Shared by the
     /// explicit-disable, cross-device event, and launch-reconcile paths.
     DisarmComplete(Result<bool, String>, u64),
+    /// Result of the launch check for an account the server still reports
+    /// as enrolled (`reconcile_duress_orphan`). `Ok(true)` = markers an
+    /// unfinished enrollment left on this device were removed. The account
+    /// itself is unchanged, so this is kept apart from
+    /// [`Self::DisarmComplete`], which turns the account's state off.
+    OrphanDisarmComplete(Result<bool, String>, u64),
 }
 
 /// Outcome of a server `disable_duress()` call, classified so the panel can
@@ -1929,7 +1944,9 @@ impl std::fmt::Debug for DuressMessage {
                 seq
             ),
             ReloadCubes => write!(f, "ReloadCubes"),
-            StateLoaded(s, gen) => write!(f, "StateLoaded({:?}, {})", s, gen),
+            StateLoaded(s, gen, seq) => {
+                write!(f, "StateLoaded({:?}, {}, {})", s, gen, seq)
+            }
             EnrollmentPersisted => write!(f, "EnrollmentPersisted"),
             DisableStart => write!(f, "DisableStart"),
             // Only which method was chosen — never the `CubeSettings` inside
@@ -1957,6 +1974,9 @@ impl std::fmt::Debug for DuressMessage {
             DisableStepUpDone(res, gen) => write!(f, "DisableStepUpDone({:?}, {})", res, gen),
             DisableResult(res, gen) => write!(f, "DisableResult({:?}, {})", res, gen),
             DisarmComplete(res, gen) => write!(f, "DisarmComplete({:?}, {})", res, gen),
+            OrphanDisarmComplete(res, gen) => {
+                write!(f, "OrphanDisarmComplete({:?}, {})", res, gen)
+            }
         }
     }
 }
@@ -2377,8 +2397,10 @@ pub enum HomeMessage {
     /// Calls `spark.send_payment(handle)` and transitions the pending transfer
     /// to `PendingDeposit` on success.
     ConfirmSparkSend,
-    /// Broadcast result for the preparation that the user confirmed.
-    SparkTransferFinished {
+    /// Broadcast result of the transfer the user confirmed, from Spark's send
+    /// or the Vault's broadcast. Dropped unless that transfer is still the
+    /// one on Review.
+    TransferFinished {
         generation: u64,
         direction: TransferDirection,
         amount_sat: u64,
@@ -2386,14 +2408,11 @@ pub enum HomeMessage {
     },
     /// A transfer's broadcast step has completed — advance to the Pending
     /// Deposit success screen and mark the destination wallet's pending
-    /// indicator. Fired from:
-    ///   - `spark.send_payment` success
-    ///   - Vault PSBT broadcast success routed here for VaultToSpark
+    /// indicator. Fired from a current `TransferFinished` success.
     TransferBroadcast {
         amount_sat: u64,
         destination_kind: WalletKind,
     },
-    TransferSuccessful,
     BackToHome,
     RefreshSparkBalance,
     /// Bridge has emitted `Event::Synced`. The next (or already

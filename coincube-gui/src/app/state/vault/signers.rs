@@ -367,9 +367,10 @@ pub fn classify_signers(
 ) -> Result<Vec<RequiredSigner>, ClassifyError> {
     // The same chain-keyed analysis `PsbtState` shows in the picker: on
     // Bitcoin Blake2b a collected unified record (proprietary map) counts as
-    // a signature, so a signer who is already done is not asked again; on a
-    // Bitcoin-family chain this is the unchanged analysis of the unchanged
-    // PSBT.
+    // a signature, so a signer who is already done is not asked again. On
+    // every chain a PSBT whose inputs carry different signers reads at its
+    // least signed input, so a signer who signed only some inputs is not
+    // counted and is still required.
     let info = super::replay::spend_info_for_chain(chain, descriptor, psbt)
         .map_err(|e| ClassifyError::PsbtAnalysis(e.to_string()))?;
 
