@@ -40,7 +40,9 @@ use coincube_core::{
 
 use crate::{
     chain::ChainId,
-    daemon::model::{least_signed_spend_info, per_input_spend_info, spend_info_signers},
+    daemon::model::{
+        least_signed_spend_info, mixed_paths_ready, per_input_spend_info, spend_info_signers,
+    },
     services::entangled::Entanglement,
 };
 use coincube_ui::{locale::copy as localized_copy, localized_format};
@@ -345,6 +347,18 @@ pub fn spend_info_for_chain(
     psbt: &Psbt,
 ) -> Result<PartialSpendInfo, CoincubeDescError> {
     least_signed_spend_info(descriptor, &counted_psbt(chain, psbt))
+}
+
+/// [`crate::daemon::model::mixed_paths_ready`] keyed on the chain, counting
+/// what [`spend_info_for_chain`] counts. `whole` is that function's result
+/// for the same PSBT.
+pub fn mixed_paths_ready_for_chain(
+    chain: ChainId,
+    descriptor: &impl coincube_core::wallet_descriptor::SpendAnalysis,
+    psbt: &Psbt,
+    whole: &PartialSpendInfo,
+) -> bool {
+    mixed_paths_ready(descriptor, &counted_psbt(chain, psbt), whole)
 }
 
 /// Whether `fingerprint` signed some of the inputs of `psbt` but not all of

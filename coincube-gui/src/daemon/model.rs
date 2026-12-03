@@ -58,6 +58,11 @@ pub struct SpendTx {
     pub max_vbytes: u64,
     pub status: SpendStatus,
     pub sigs: PartialSpendInfo,
+    /// Every input is counted as signed on some spending path, though no one
+    /// path is counted on all of them ([`mixed_paths_ready`]). `sigs` cannot
+    /// say this: it reads each path at its least signed input. Recount it
+    /// whenever `sigs` is recounted.
+    pub mixed_paths_ready: bool,
     pub updated_at: Option<u32>,
     pub kind: TransactionKind,
 }
@@ -190,6 +195,43 @@ pub fn per_input_spend_info(
     (0..inputs)
         .map(|i| desc.spend_info(&single_input(psbt, i)))
         .collect()
+}
+
+/// Whether a spending path of `info` is counted at its threshold.
+fn a_path_is_counted(info: &PartialSpendInfo) -> bool {
+    std::iter::once(info.primary_path())
+        .chain(info.recovery_paths().values())
+        .any(|path| path.sigs_count >= path.threshold)
+}
+
+/// Whether every input of `psbt` is counted as signed on a spending path
+/// available to it, while no one path is counted on all of them. `whole` is
+/// the PSBT read as a whole ([`least_signed_spend_info`]).
+///
+/// Bitcoin needs each input satisfied on its own, so such a transaction can
+/// be valid: one coin spent by the primary keys, say, and another by a
+/// recovery key after its timelock. At least one input then goes through a
+/// recovery path, since the primary path counted on every input is counted
+/// in `whole`.
+///
+/// Like the analysis it is built on, this counts claimed signatures and does
+/// not verify them: it is the lists' progress hint. The finalizer decides
+/// what can be broadcast.
+pub fn mixed_paths_ready(desc: &impl SpendAnalysis, psbt: &Psbt, whole: &PartialSpendInfo) -> bool {
+    if a_path_is_counted(whole) || psbt.unsigned_tx.input.len() < 2 {
+        return false;
+    }
+    // An input with no signature is counted on no path. Most listed spends
+    // stop here, without the analysis of each input.
+    let unsigned = |input: &coincube_core::miniscript::bitcoin::psbt::Input| {
+        input.partial_sigs.is_empty()
+            && input.tap_script_sigs.is_empty()
+            && input.tap_key_sig.is_none()
+    };
+    if psbt.inputs.len() != psbt.unsigned_tx.input.len() || psbt.inputs.iter().any(unsigned) {
+        return false;
+    }
+    per_input_spend_info(desc, psbt).is_ok_and(|inputs| inputs.iter().all(a_path_is_counted))
 }
 
 /// The keys counted on any spending path of `info`, by fingerprint.
@@ -330,6 +372,7 @@ impl SpendTx {
         }
 
         let sigs = stored_spend_info(desc, &psbt);
+        let mixed_paths_ready = mixed_paths_ready(desc, &psbt, &sigs);
 
         Self {
             labels: HashMap::new(),
@@ -367,8 +410,19 @@ impl SpendTx {
             max_vbytes,
             status,
             sigs,
+            mixed_paths_ready,
             network,
         }
+    }
+
+    /// Whether the signature counts say this spend is fully signed: one
+    /// spending path is counted on every input ([`Self::path_ready`]), or
+    /// every input is counted on some path ([`Self::mixed_paths_ready`]).
+    ///
+    /// A progress hint for lists. Counted signatures are not verified, so
+    /// what can be broadcast is the finalizer's to say.
+    pub fn counted_ready(&self) -> bool {
+        self.mixed_paths_ready || self.path_ready().is_some()
     }
 
     /// Returns the path ready if it exists.
