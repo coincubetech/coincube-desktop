@@ -1086,6 +1086,17 @@ pub struct CubeSettings {
     /// [`crate::services::unlock::creation_gate::CreationRecoveryKit`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_recovery_kit: Option<crate::services::unlock::creation_gate::CreationRecoveryKit>,
+    /// Set when the user finished Cube creation by **saving a Recovery Kit
+    /// file** in the creation flow itself.
+    ///
+    /// Offline evidence for the creation gate, which a Cube made signed out
+    /// has no other kit to offer. Written once and never cleared, unlike
+    /// [`Self::recovery_kit_file`], which the badge reads and which follows
+    /// the last file saved. See
+    /// [`crate::services::unlock::creation_gate::CreationRecoveryKitFile`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_recovery_kit_file:
+        Option<crate::services::unlock::creation_gate::CreationRecoveryKitFile>,
     /// Whether this Cube was created under the mandatory-backup gate.
     ///
     /// `false` — the serde default — for every Cube that predates it. That is
@@ -1260,6 +1271,7 @@ impl CubeSettings {
             spark_stable_balance: None,
             creation_backup_bypass: None,
             creation_recovery_kit: None,
+            creation_recovery_kit_file: None,
             // Set explicitly by the creation flow; `new_*` is also used to
             // reconstruct Cubes in restore paths, which must not be gated.
             creation_backup_required: false,
