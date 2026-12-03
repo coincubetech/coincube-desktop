@@ -323,11 +323,17 @@ impl DuressLocalState {
 
     /// Resets this state to the un-enrolled baseline for a duress *disable*
     /// (disarm, not wipe): zeroizes the encrypted device code (and any queued
-    /// copy of it) in place before dropping it, then clears every duress field —
-    /// `enrolled`/`active` flags, `unlock_at`, the Connect `account_id`, and any
-    /// mirrored pending activation. Cube funds and data are untouched (this
-    /// struct holds none); the caller separately clears the per-Cube duress PIN
-    /// hashes and the durable queue.
+    /// copy of it) in place before dropping it, then clears the enrollment —
+    /// the `enrolled` flag, the Connect `account_id`, any mirrored pending
+    /// activation — and a local lock with it. Cube funds and data are
+    /// untouched (this struct holds none); the caller separately clears the
+    /// per-Cube duress PIN hashes and the durable queue.
+    ///
+    /// A remote lock is kept. It was raised by an account's stream, not by
+    /// this device's enrollment, and only a clear lifts it. A remote lock is
+    /// written without waiting for a duress operation, so one can commit
+    /// while a disarm is clearing Cubes; resetting it here would leave the
+    /// device unlocked on disk under a lock the server still holds.
     pub fn disarm(&mut self) {
         use zeroize::Zeroize;
         if let Some(code) = self.duress_code.as_mut() {
@@ -336,7 +342,21 @@ impl DuressLocalState {
         if let Some(pending) = self.pending_activation.as_mut() {
             pending.duress_code.zeroize();
         }
+        let remote_lock = (self.active && self.remote_lock).then(|| {
+            (
+                self.unlock_at,
+                self.locked_by_account_id.take(),
+                self.locked_by_origin.take(),
+            )
+        });
         *self = DuressLocalState::default();
+        if let Some((unlock_at, account, origin)) = remote_lock {
+            self.active = true;
+            self.remote_lock = true;
+            self.unlock_at = unlock_at;
+            self.locked_by_account_id = account;
+            self.locked_by_origin = origin;
+        }
     }
 }
 
@@ -389,8 +409,9 @@ pub(crate) async fn lock_operation() -> tokio::sync::MutexGuard<'static, ()> {
 /// lock and clear tasks themselves; [`remote_clear_is_current`] keeps a clear
 /// from being written after a lock that arrived later. Their write is still
 /// never lost to another's, because every operation re-reads the file in
-/// each of its own steps under this lock. A disarm also resets the lock
-/// fields but stays part of its operation.
+/// each of its own steps under this lock. A disarm resets a local lock with
+/// the enrollment and leaves a remote one ([`DuressLocalState::disarm`]); it
+/// stays part of its operation.
 pub(crate) fn lock_state_file() -> std::sync::MutexGuard<'static, ()> {
     STATE_FILE
         .lock()
@@ -586,8 +607,11 @@ mod tests {
 
     #[test]
     fn disarm_resets_to_unenrolled_baseline() {
+        // Locked by this device's own duress PIN: the lock goes with the
+        // enrollment that raised it.
         let mut st = sample_state();
         st.active = true;
+        st.record_local_lock();
         st.disarm();
         assert_eq!(st, DuressLocalState::default());
         assert!(!st.enrolled);
@@ -596,6 +620,34 @@ mod tests {
         assert!(st.duress_code.is_none());
         assert!(st.account_id.is_none());
         assert!(st.pending_activation.is_none());
+
+        // A remote lock that is no longer active leaves nothing behind.
+        let mut st = sample_state();
+        assert!(st.remote_lock && !st.active);
+        st.disarm();
+        assert_eq!(st, DuressLocalState::default());
+    }
+
+    /// A remote lock is not this device's enrollment: disarming removes the
+    /// enrollment and leaves the device locked, by the account that locked it.
+    #[test]
+    fn disarm_keeps_an_active_remote_lock() {
+        let mut st = sample_state();
+        st.active = true;
+        let locked = st.clone();
+        st.disarm();
+        assert!(!st.enrolled);
+        assert!(st.duress_code.is_none());
+        assert!(st.account_id.is_none());
+        assert!(st.pending_activation.is_none());
+        assert!(st.active && st.remote_lock);
+        assert_eq!(st.unlock_at, locked.unlock_at);
+        assert_eq!(st.locked_by_account_id, locked.locked_by_account_id);
+        assert_eq!(st.locked_by_origin, locked.locked_by_origin);
+        assert_eq!(st.lock_account(), Some("acct_456"));
+        // Lifting the lock then leaves the baseline.
+        st.clear_lock();
+        assert_eq!(st, DuressLocalState::default());
     }
 
     #[test]

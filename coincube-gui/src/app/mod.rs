@@ -16312,6 +16312,43 @@ mod duress_chain_identity_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A remote lock is written without waiting for a duress operation, so
+    /// one can commit while a disarm is clearing Cubes. The disarm's state
+    /// reset, which comes last, must not take the lock with it: the device
+    /// would relaunch unlocked under a lock the server still holds.
+    #[test]
+    fn a_disarm_leaves_a_remote_lock_written_during_it() {
+        let root = temp_root("disarm-remote-lock");
+        let main = armed_cube(&root, "main", ChainId::Bitcoin, "8765");
+        write_settings(&root, "bitcoin", vec![main.clone()]);
+        enrolled_state(&root);
+        // The lock another account's stream raised, as its task writes it.
+        let mut st = DuressLocalState::load(&root).unwrap();
+        st.active = true;
+        st.record_remote_lock_account(Some("acct-7".to_string()), None);
+        st.save(&root).unwrap();
+
+        block_on(clear_duress_enrollment(CoincubeDirectory::new(
+            root.clone(),
+        )))
+        .expect("the disarm completes");
+
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(!st.enrolled && st.account_id.is_none());
+        assert!(st.duress_code.is_none());
+        assert!(st.active, "the disarm unlocked the device");
+        assert_eq!(st.lock_account(), Some("acct-7"));
+        assert!(!crate::services::unlock::marker::verify(
+            &root,
+            ChainId::Bitcoin,
+            &main.id,
+            main.duress_slot_file.as_deref(),
+            "8765",
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The launch-time reconcilers reach `clear_duress_enrollment` through the
     /// same preflight: they surface the refusal and mutate nothing.
     #[test]
