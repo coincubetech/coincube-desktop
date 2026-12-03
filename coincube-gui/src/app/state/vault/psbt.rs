@@ -1612,6 +1612,13 @@ impl PsbtState {
                 return self.reconcile_and_maybe_close(cache);
             }
             Message::Updated(Ok(_)) => return self.psbt_saved(&daemon, cache, message),
+            // A broadcast the daemon accepted was of a spend it holds, so the
+            // spend is saved; the dialog then reads its own result.
+            Message::SpendBroadcast(txid, Ok(()))
+                if txid == self.tx.psbt.unsigned_tx.compute_txid() =>
+            {
+                return self.psbt_saved(&daemon, cache, message)
+            }
             Message::BroadcastModal(res) => return self.finish_broadcast_modal(cache, res),
             Message::Export(ImportExportMessage::Progress(Progress::Psbt(psbt))) => {
                 return self.merge_imported_psbt(psbt);
@@ -10022,8 +10029,8 @@ mod tests {
 
         /// A spend screen with the Broadcast dialog open and waiting for
         /// Confirm, the wallet whose broadcast record the dialog writes, and
-        /// the cache it was opened with. `broadcastspend` is the only call
-        /// the daemon answers, with each of `answers` in turn.
+        /// the cache it was opened with. The daemon answers `broadcastspend`
+        /// for this spend with each of `answers` in turn, and no other call.
         async fn open_broadcast_dialog(
             answers: Vec<Result<serde_json::Value, crate::daemon::DaemonError>>,
         ) -> (PsbtState, Arc<Wallet>, Cache, Arc<dyn Daemon + Sync + Send>) {
@@ -10031,10 +10038,19 @@ mod tests {
             let wallet = wallet_with_hot_signer(&f);
             let secp = secp256k1::Secp256k1::new();
             let legacy_only = legacy(&legacy(&f.psbt, &f.signers[0]), &f.signers[1]);
+            let call = serde_json::json!({
+                "method": "broadcastspend",
+                "params": [legacy_only.unsigned_tx.compute_txid().to_string()],
+            });
             let daemon: Arc<dyn Daemon + Sync + Send> =
                 Arc::new(crate::daemon::client::Coincubed::new(
-                    MockDaemon::new(answers.into_iter().map(|answer| (None, answer)).collect())
-                        .run(),
+                    MockDaemon::new(
+                        answers
+                            .into_iter()
+                            .map(|answer| (Some(call.clone()), answer))
+                            .collect(),
+                    )
+                    .run(),
                 ));
             let cache = Cache::default();
             let mut state = PsbtState::new(
@@ -10194,9 +10210,11 @@ mod tests {
         async fn the_broadcast_result_marks_the_spend_broadcast() {
             let (mut state, wallet, cache, daemon) =
                 open_broadcast_dialog(vec![Ok(serde_json::json!({}))]).await;
+            state.saved = false;
 
             confirm_and_deliver(&mut state, &cache, &daemon).await;
 
+            assert!(state.saved, "the daemon held the spend it broadcast");
             assert_eq!(state.tx.status, SpendStatus::Broadcast);
             assert!(recorded_as_broadcast(&wallet, &state));
             assert!(
