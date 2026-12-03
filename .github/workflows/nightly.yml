@@ -121,13 +121,13 @@ jobs:
       # separate target dir, and its dep graph (breez-sdk-spark, alloy) is
       # expensive to build from scratch. Cache it alongside the root
       # one, and key on both locks so a change to either invalidates.
-      # Separate targets so ARM and Intel runners never restore each other's
-      # native build outputs or race to save the same cache.
+      # A Nightly-only namespace keeps the release workflow's broad fallback
+      # from restoring these caches. Targets also separate ARM and Intel outputs.
       - name: Cache Cargo
         uses: actions/cache@v5
         with:
-          key: cargo-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-${{ matrix.target }}-
+          key: cargo-nightly-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
+          restore-keys: cargo-nightly-${{ runner.os }}-${{ matrix.target }}-
           path: |
             target
             coincube-spark-bridge/target
