@@ -81,6 +81,10 @@ pub struct ReplayPill<'a> {
     pub entangled: Vec<(usize, Entanglement)>,
     /// [`crate::app::state::vault::psbt::PsbtState::broadcast_ready`].
     pub broadcast_ready: bool,
+    /// A merged local signature is not stored yet
+    /// ([`crate::app::state::vault::psbt::PsbtState::signature_unsaved`]):
+    /// the page offers Sign, as it does while signatures are missing.
+    pub signature_unsaved: bool,
     /// The spend screen is re-checking the inputs against the twin chain
     /// right now; Broadcast waits for the answer.
     pub checking: bool,
@@ -313,7 +317,7 @@ pub fn proposal_sections<'a>(
     // signature counts are progress hints only.
     let signatures_complete = match &replay {
         None => broadcast_ready,
-        Some(pill) => pill.review.signatures_complete(),
+        Some(pill) => pill.review.signatures_complete() && !pill.signature_unsaved,
     };
     let ledger = Column::new()
         .spacing(12)
@@ -2495,9 +2499,10 @@ pub enum SigningKeyState {
     Available(SigningKeyAction),
     /// Failed keychain session; carries the `pending` index for retry.
     Retry(usize),
-    /// The signature is merged into the PSBT but its save failed, so only
-    /// this window holds it. Offers to save the PSBT again; the signer is
-    /// not asked to sign a second time.
+    /// The signature is merged into the PSBT but its save did not finish:
+    /// the PSBT, or the labels of a spend saved for the first time, were not
+    /// stored. Offers to save again; the signer is not asked to sign a
+    /// second time.
     NotSaved,
     /// Can't sign right now; carries the reason shown on the row.
     Disabled(String),
@@ -2693,7 +2698,8 @@ fn signing_key_row(
             .spacing(6)
             .align_x(Alignment::End)
             .push(
-                p1_regular(localized_copy("Signed, but not saved.")).style(theme::text::secondary),
+                p1_regular(localized_copy("Signed, but the save didn't finish."))
+                    .style(theme::text::secondary),
             )
             .push(
                 button::secondary_action(

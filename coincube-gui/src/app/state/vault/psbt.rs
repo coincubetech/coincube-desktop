@@ -528,7 +528,7 @@ impl PsbtState {
         }
         let sign = match &self.replay {
             None => !self.broadcast_ready(cache),
-            Some(review) => !review.signatures_complete(),
+            Some(review) => !review.signatures_complete() || self.signature_unsaved(),
         };
         self.action_id(if sign {
             "overview.sign"
@@ -692,6 +692,9 @@ impl PsbtState {
         if let Some(reason) = self.split_key_refusal(cache) {
             return Some(reason);
         }
+        if self.signature_unsaved() {
+            return Some(localized_copy(UNSAVED_SIGNATURE_COPY).to_string());
+        }
         let Some(review) = self.current_review(cache) else {
             return (!self.bitcoin_signatures_complete()).then(||
                 localized_copy("This transaction needs valid signatures for every input before it can be broadcast.").to_string()
@@ -763,6 +766,10 @@ impl PsbtState {
     /// unified finalizer's verdict and, for a replayable spend, the
     /// acknowledgement. On either chain a recorded split-key split also needs
     /// a fresh re-qualification of its key.
+    ///
+    /// Not while a merged local signature is unsaved
+    /// ([`Self::signature_unsaved`]): the daemon broadcasts its own copy,
+    /// which lacks that signature.
     pub fn broadcast_ready(&self, cache: &Cache) -> bool {
         replay::broadcast_ready(
             self.bitcoin_signatures_complete(),
@@ -770,6 +777,19 @@ impl PsbtState {
             &self.entangled_inputs(cache),
         ) && !self.entangled_check.in_flight()
             && self.split_key_refusal(cache).is_none()
+            && !self.signature_unsaved()
+    }
+
+    /// A local signature merged into the PSBT is not known to be stored: its
+    /// save is out, or failed. Until it is stored the page offers Sign in
+    /// place of Broadcast, which leads to the row that saves it again.
+    pub fn signature_unsaved(&self) -> bool {
+        let mut saves = self
+            .signature_saves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        saves.read_outcomes();
+        !saves.unsaved.is_empty()
     }
 
     pub fn with_recipient_identities(mut self, identities: Option<RecipientIdentities>) -> Self {
@@ -1631,6 +1651,7 @@ impl PsbtState {
                 review,
                 entangled: self.entangled_inputs(cache),
                 broadcast_ready: self.broadcast_ready(cache),
+                signature_unsaved: self.signature_unsaved(),
                 checking: self.entangled_check.in_flight(),
                 split_checking: self.split_key_checking(cache),
                 unresolved: self.unresolved_inputs(),
@@ -2283,6 +2304,11 @@ impl Drop for BorderWalletReconstructionState {
         self.phrase_prefilled = false;
     }
 }
+
+/// Why a spend whose signatures are complete in this window cannot be
+/// broadcast while one of them is not stored.
+pub const UNSAVED_SIGNATURE_COPY: &str = "A signature on this transaction isn't saved yet. \
+     Choose Sign to save it before broadcasting.";
 
 /// Shown in the picker when a signer's result carries signatures for some of
 /// the transaction's inputs only.
@@ -3609,8 +3635,8 @@ impl SignModal {
     }
 
     /// Save the merged PSBT, with every signature collected so far, and
-    /// answer with `Message::Updated`. Each save notes which unsaved
-    /// signatures it carries, so its outcome can be applied to their rows.
+    /// answer with `Message::Updated`. Each save notes the last merge its
+    /// PSBT holds, so its outcome can be applied to the rows it carried.
     fn save_merged_psbt(
         &mut self,
         daemon: Arc<dyn Daemon + Sync + Send>,
@@ -6628,12 +6654,24 @@ mod tests {
                 for reply in drive(earlier).await {
                     let _ = state.update(daemon.clone(), &cache, reply);
                 }
-                // One save is still out: the picker is open.
+                // One save is still out: the picker is open. If it is the
+                // older one, it does not carry the second signature, whose
+                // row already offers to save again.
                 assert!(
                     matches!(state.modal, Some(PsbtModal::Sign(_))),
                     "{:?}",
                     case
                 );
+                if failing_save_answers_first {
+                    assert!(
+                        matches!(
+                            picker_row(&state, fingerprints[1]),
+                            SigningKeyState::NotSaved
+                        ),
+                        "{:?}",
+                        case
+                    );
+                }
                 for reply in drive(later).await {
                     let _ = state.update(daemon.clone(), &cache, reply);
                 }
@@ -6727,6 +6765,84 @@ mod tests {
             settle(&mut state, &daemon, save_again()).await;
             assert!(state.modal.is_none(), "{:?}: the picker stayed open", chain);
             assert_eq!(state.tx.sigs.primary_path().sigs_count, 2, "{:?}", chain);
+        }
+    }
+
+    /// Both signatures are merged before either save is answered. The first
+    /// save is stored, the second fails, and the picker is closed. The path
+    /// is complete in this window only, so the spend is not ready to
+    /// broadcast: it says why and the page offers Sign, which leads to the
+    /// row that saves the signature again. Once that is stored, it is ready.
+    #[tokio::test]
+    async fn a_spend_with_an_unsaved_signature_is_not_ready_to_broadcast() {
+        use view::vault::psbt::SigningKeyState;
+        let f = crate::app::state::vault::test_support::unified::fixture();
+        for (chain, sign, fingerprints, first, both) in save_cases(&f) {
+            let (mut state, daemon) = open_picker_saving_to(
+                &f,
+                chain,
+                true,
+                vec![
+                    (save_of(&first), true),
+                    (save_of(&both), false),
+                    (save_of(&both), true),
+                ],
+            );
+            // The fixture has no coins, which reads as a spend that can no
+            // longer be sent; the page's actions are for a pending one.
+            state.tx.status = SpendStatus::Pending;
+            let cache = Cache::default();
+            let signed = |signer: usize| {
+                Message::Signed(fingerprints[signer], Ok(sign(&f.psbt, &f.signers[signer])))
+            };
+            let first_save = state.update(daemon.clone(), &cache, signed(0));
+            let second_save = state.update(daemon.clone(), &cache, signed(1));
+            for save in [first_save, second_save] {
+                for reply in drive(save).await {
+                    let _ = state.update(daemon.clone(), &cache, reply);
+                }
+            }
+            let close = Message::View(view::Message::Spend(view::SpendTxMessage::Cancel));
+            let _ = state.update(daemon.clone(), &cache, close);
+            assert!(state.modal.is_none(), "{:?}", chain);
+
+            assert!(!state.broadcast_ready(&cache), "{:?}", chain);
+            assert_eq!(
+                state.not_ready_reason(&cache).as_deref(),
+                Some(UNSAVED_SIGNATURE_COPY),
+                "{:?}",
+                chain
+            );
+            assert!(
+                state.overview_focus_id(&cache) == state.action_id("overview.sign"),
+                "{:?}: the page offers Sign",
+                chain
+            );
+            if let Some(pill) = state.replay_presentation(&cache) {
+                assert!(
+                    pill.signature_unsaved && !pill.broadcast_ready,
+                    "{:?}",
+                    chain
+                );
+            }
+
+            open_picker(&mut state, &daemon);
+            assert!(
+                matches!(
+                    picker_row(&state, fingerprints[1]),
+                    SigningKeyState::NotSaved
+                ),
+                "{:?}",
+                chain
+            );
+            settle(&mut state, &daemon, save_again()).await;
+            assert!(state.modal.is_none(), "{:?}: the picker stayed open", chain);
+            assert!(state.broadcast_ready(&cache), "{:?}", chain);
+            assert!(
+                state.overview_focus_id(&cache) == state.action_id("overview.broadcast"),
+                "{:?}: the page offers Broadcast",
+                chain
+            );
         }
     }
 
