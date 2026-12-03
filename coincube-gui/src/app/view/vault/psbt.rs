@@ -275,6 +275,7 @@ pub fn proposal_sections<'a>(
     bitcoin_unit: BitcoinDisplayUnit,
     replay: Option<ReplayPill<'a>>,
     broadcast_ready: bool,
+    signature_unsaved: bool,
     recipient_identities: &'a [(usize, crate::services::branta::LookupResult)],
     mode: BodyMode,
 ) -> Column<'a, Message> {
@@ -313,7 +314,7 @@ pub fn proposal_sections<'a>(
     // signature counts are progress hints only.
     let signatures_complete = match &replay {
         None => broadcast_ready,
-        Some(pill) => pill.review.signatures_complete(),
+        Some(pill) => pill.review.signatures_complete() && !signature_unsaved,
     };
     let ledger = Column::new()
         .spacing(12)
@@ -337,6 +338,7 @@ pub fn proposal_sections<'a>(
             desc_info,
             key_aliases,
             signatures_complete,
+            signature_unsaved,
         ))
         .push_maybe(replay.as_ref().map(|pill| {
             Container::new(replay_status_view(pill))
@@ -412,6 +414,7 @@ pub fn psbt_view<'a>(
     bitcoin_unit: BitcoinDisplayUnit,
     replay: Option<ReplayPill<'a>>,
     broadcast_ready: bool,
+    signature_unsaved: bool,
     recipient_identities: &'a [(usize, crate::services::branta::LookupResult)],
     back_to_activity: bool,
     delete: DeleteState,
@@ -442,6 +445,7 @@ pub fn psbt_view<'a>(
                 bitcoin_unit,
                 replay,
                 broadcast_ready,
+                signature_unsaved,
                 recipient_identities,
                 BodyMode::Detail,
             ))
@@ -1154,6 +1158,7 @@ fn signatures_card<'a>(
     desc_info: &'a CoincubePolicy,
     key_aliases: &'a HashMap<Fingerprint, String>,
     signatures_complete: bool,
+    signature_unsaved: bool,
 ) -> Element<'a, Message> {
     use coincube_ui::component::design::text as tt;
     use coincube_ui::theme::design::{text as tone_text, Tone};
@@ -1174,6 +1179,10 @@ fn signatures_card<'a>(
         localized_copy("Enough keys have signed.").to_string()
     } else if tx.status == SpendStatus::Deprecated {
         localized_copy("No longer collecting signatures.").to_string()
+    } else if signature_unsaved {
+        // A key that signed is not waiting: its signature is. Sign opens the
+        // picker, where its row saves it again.
+        localized_copy("A signature isn't saved yet. Choose Sign to save it.").to_string()
     } else if signed == 0 {
         localized_format!(
             "Any {} of these {} keys can sign.",
@@ -2533,6 +2542,11 @@ pub enum SigningKeyState {
     Available(SigningKeyAction),
     /// Failed keychain session; carries the `pending` index for retry.
     Retry(usize),
+    /// The signature is merged into the PSBT but its save did not finish:
+    /// the PSBT, or the labels of a spend saved for the first time, were not
+    /// stored. Offers to save again; the signer is not asked to sign a
+    /// second time.
+    NotSaved,
     /// Can't sign right now; carries the reason shown on the row.
     Disabled(String),
     /// Unidentified key while Connect is signed out: carries a reason and a
@@ -2723,6 +2737,23 @@ fn signing_key_row(
         )
         .on_press(Message::Spend(SpendTxMessage::RetryKeychainSigner(*idx)))
         .into(),
+        SigningKeyState::NotSaved => Column::new()
+            .spacing(6)
+            .align_x(Alignment::End)
+            .push(
+                p1_regular(localized_copy("Signed, but the save didn't finish."))
+                    .style(theme::text::secondary),
+            )
+            .push(
+                button::secondary_action(
+                    row_id("save-again"),
+                    Some(icon::reload_icon()),
+                    coincube_ui::locale::copy("Save again"),
+                    Message::FocusAction,
+                )
+                .on_press(Message::Spend(SpendTxMessage::SaveSignatureAgain)),
+            )
+            .into(),
         // Stacked like `NeedsSignIn`, for the same reason: beside the `Fill`
         // info column the buttons' labels would wrap.
         SigningKeyState::LanFailed {
@@ -3731,6 +3762,28 @@ mod tests {
         assert!(!busy.has_focus(sign));
         assert!(busy.has_focus(close));
 
+        // A signature that was not saved: its row saves the PSBT again.
+        let save_again = action_id(91, &format!("picker.path.primary.key.{fp}.save-again"));
+        for key in [Named::Enter, Named::Space] {
+            assert!(matches!(
+                capture::activate_with_key(
+                    sign_action(
+                        crate::chain::ChainId::Bitcoin,
+                        91,
+                        vec![make_path(SigningKeyState::NotSaved)],
+                        vec![],
+                        None
+                    ),
+                    save_again.clone(),
+                    (1200, 800),
+                    false,
+                    key
+                )
+                .as_slice(),
+                [Message::Spend(SpendTxMessage::SaveSignatureAgain)]
+            ));
+        }
+
         let inactive = || SigningPath {
             title: "Recovery spending option:".into(),
             is_primary: false,
@@ -3976,6 +4029,7 @@ mod tests {
                         unit,
                         None,
                         false,
+                        false,
                         &[],
                         mode,
                     );
@@ -4043,6 +4097,7 @@ mod tests {
                 BitcoinDisplayUnit::Sats,
                 None,
                 false,
+                false,
                 &[],
                 false,
                 DeleteState::Idle,
@@ -4061,6 +4116,7 @@ mod tests {
                 false,
                 BitcoinDisplayUnit::Sats,
                 None,
+                false,
                 false,
                 &[],
                 BodyMode::Detail,
@@ -4185,6 +4241,7 @@ mod tests {
                 currently_signing,
                 BitcoinDisplayUnit::Sats,
                 None,
+                false,
                 false,
                 &[],
                 BodyMode::Review {
@@ -4546,6 +4603,12 @@ mod tests {
                     "Already signed",
                     SigningKeyKind::Master,
                     SigningKeyState::Signed,
+                ),
+                signing_row(
+                    fg3,
+                    "Signed, save failed",
+                    SigningKeyKind::Hardware,
+                    SigningKeyState::NotSaved,
                 ),
                 signing_row(
                     fg2,

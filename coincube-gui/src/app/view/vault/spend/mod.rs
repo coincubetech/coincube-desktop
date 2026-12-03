@@ -61,6 +61,7 @@ pub fn spend_view<'a>(
     identities: &'a [(usize, crate::services::branta::LookupResult)],
     replay: Option<psbt::ReplayPill<'a>>,
     broadcast_ready: bool,
+    signature_unsaved: bool,
     mcp_review: bool,
     delete: psbt::DeleteState,
 ) -> Element<'a, Message> {
@@ -95,6 +96,7 @@ pub fn spend_view<'a>(
                 bitcoin_unit,
                 replay,
                 broadcast_ready,
+                signature_unsaved,
                 identities,
                 psbt::BodyMode::Review {
                     allow_signing: !mcp_review,
