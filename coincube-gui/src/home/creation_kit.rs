@@ -359,7 +359,13 @@ pub(super) fn write_kit_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     // Make the rename itself durable. The file is already whole, so a
-    // failure here is not reported as a failed save.
+    // failure here is not reported as a failed save. What remains open if
+    // it fails: on a filesystem that does not make a rename durable by
+    // itself, a power loss before the directory entry reaches disk can
+    // leave the folder without the new kit (or with the file it replaced).
+    // That is not surfaced: the bytes are synced, the save dialog's file is
+    // readable now, and there is nothing the user could do about it but save
+    // again, which the same window would cover.
     #[cfg(unix)]
     let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     Ok(())
