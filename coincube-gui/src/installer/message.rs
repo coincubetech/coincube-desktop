@@ -54,6 +54,9 @@ pub enum Message {
     LeaveRestore(super::RestoreDestination),
     /// A Recovery Kit or phone restore's Done: open the restored Cube.
     OpenRestoredCube,
+    /// A kit file's Cube is already on this device: back to the Launcher,
+    /// which opens the Cube with this id. Nothing was restored.
+    OpenExistingCube(String),
     Install,
     Close,
     Reload,
@@ -123,6 +126,8 @@ pub enum Message {
     RestorePinSetup(RestorePinSetupMsg),
     /// Cube Recovery Kit restore step (W13 / W14 / W15).
     RecoveryKitRestore(RecoveryKitRestoreMsg),
+    /// Restore from a Recovery Kit file.
+    RecoveryKitFileRestore(RecoveryKitFileRestoreMsg),
     /// Heir inheritance-recovery decrypt step (ECIES pivot, COIN-377 PR 3).
     InheritanceRestore(InheritanceRestoreMsg),
     OwnerKeychainRestore(OwnerKeychainRestoreMsg),
@@ -254,6 +259,47 @@ impl std::fmt::Debug for CoincubeConnectMsg {
 /// completes. `EmailEdited` stays as plain `String`: the email is
 /// already surfaced elsewhere in the UI (header caption) and isn't
 /// a credential.
+/// Messages for `RecoveryKitFileRestoreStep`. The password travels in
+/// `Zeroizing`, and `Debug` prints neither it nor anything the kit held.
+#[derive(Clone)]
+pub enum RecoveryKitFileRestoreMsg {
+    PasswordEdited(zeroize::Zeroizing<String>),
+    SubmitPassword,
+    /// The kit opened, or why it did not. `attempt` names the attempt this
+    /// answers: the step drops any other.
+    Opened {
+        attempt: u64,
+        result: Result<
+            super::step::recovery_kit_file_restore::OpenedKit,
+            super::step::recovery_kit_file_restore::OpenError,
+        >,
+    },
+}
+
+impl std::fmt::Debug for RecoveryKitFileRestoreMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PasswordEdited(_) => f
+                .debug_tuple("PasswordEdited")
+                .field(&"<redacted>")
+                .finish(),
+            Self::SubmitPassword => write!(f, "SubmitPassword"),
+            Self::Opened {
+                attempt,
+                result: Ok(_),
+            } => write!(f, "Opened({attempt}, Ok(<redacted>))"),
+            Self::Opened {
+                attempt,
+                result: Err(e),
+            } => f
+                .debug_tuple("Opened")
+                .field(attempt)
+                .field(&Err::<(), _>(e))
+                .finish(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum RecoveryKitRestoreMsg {
     EmailEdited(String),

@@ -4932,6 +4932,10 @@ impl Tab {
         if let Some(destination) = i.take_restore_exit() {
             home.open_restore_destination(destination);
         }
+        // A kit file whose Cube is already here: open that Cube.
+        if let Some(cube_id) = i.take_restore_open_cube() {
+            home.open_cube_when_listed(cube_id);
+        }
         self.state = State::Home(home);
         command.map(Message::Launch)
     }
@@ -11273,5 +11277,85 @@ mod duress_clear_check_tests {
             .unwrap();
         drop(tab.update(Message::Duress(DuressMsg::StateChecked(Some(false)))));
         assert_cleared(&tab, &root);
+    }
+}
+
+/// What a kit file restore hands back to the Launcher when it leaves the
+/// installer before anything is written.
+#[cfg(test)]
+mod kit_file_restore_exit_tests {
+    use super::*;
+    use crate::installer::step::recovery_kit_file_restore::tests as fixtures;
+    use crate::installer::{RestoreDestination, UserFlow};
+
+    fn installer_tab(root: &CoincubeDirectory) -> Tab {
+        let (installer, startup) = Installer::try_new_for_chain(
+            root.clone(),
+            fixtures::CHAIN,
+            UserFlow::RestoreFromRecoveryKitFile {
+                kit: fixtures::kit_source(fixtures::here(), true),
+            },
+            false,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        drop(startup);
+        Tab::new(1, State::Installer(Box::new(installer)))
+    }
+
+    fn root() -> CoincubeDirectory {
+        CoincubeDirectory::new(
+            std::env::temp_dir().join(format!("kit-file-exit-{}", uuid::Uuid::new_v4())),
+        )
+    }
+
+    #[tokio::test]
+    async fn open_it_returns_to_the_launcher_with_the_cube_to_open() {
+        let root = root();
+        let mut tab = installer_tab(&root);
+        drop(
+            tab.update(Message::Install(installer::Message::OpenExistingCube(
+                fixtures::CUBE_UUID.to_string(),
+            ))),
+        );
+        // The installer answers with its own leave.
+        assert!(matches!(tab.state, State::Installer(_)));
+        drop(tab.update(Message::Install(installer::Message::BackToApp(
+            fixtures::CHAIN.bitcoin_network(),
+        ))));
+        let State::Home(home) = &tab.state else {
+            panic!("back at the Launcher");
+        };
+        assert_eq!(
+            home.queued_after_installer(),
+            (Some(fixtures::CUBE_UUID), None)
+        );
+        assert!(!root.path().exists(), "nothing was restored");
+    }
+
+    #[tokio::test]
+    async fn choose_another_file_returns_to_the_file_step() {
+        let root = root();
+        let mut tab = installer_tab(&root);
+        drop(
+            tab.update(Message::Install(installer::Message::LeaveRestore(
+                RestoreDestination::KitFile,
+            ))),
+        );
+        drop(tab.update(Message::Install(installer::Message::BackToApp(
+            fixtures::CHAIN.bitcoin_network(),
+        ))));
+        let State::Home(home) = &tab.state else {
+            panic!("back at the Launcher");
+        };
+        assert_eq!(
+            home.queued_after_installer(),
+            (None, Some(RestoreDestination::KitFile))
+        );
+        assert!(!root.path().exists());
     }
 }
