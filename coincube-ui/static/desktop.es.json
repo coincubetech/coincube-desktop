@@ -2175,6 +2175,7 @@
   "This kit brings back the Cube only. If it had a Vault, add its descriptor file now or restore the Vault later.": "Este kit solo recupera el Cube. Si tenía un Vault, agrega ahora el archivo de su descriptor o restaura el Vault después.",
   "Recovery Kit file": "Archivo del Kit de recuperación",
   "Not yet on Bitcoin Blake2b in this build.": "Aún no disponible en Bitcoin Blake2b en esta versión.",
+  "Bitcoin and Bitcoin Blake2b only.": "Solo Bitcoin y Bitcoin Blake2b.",
   "Restore from Cube Recovery Kit": "Restaurar desde el Kit de recuperación del Cube",
   "Result": "Resultado",
   "Resume": "Reanudar",
