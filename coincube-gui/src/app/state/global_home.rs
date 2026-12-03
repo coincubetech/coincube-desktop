@@ -3203,11 +3203,11 @@ impl GlobalHome {
     }
 
     fn previous_transfer_step(&mut self, cache: &Cache) -> Task<Message> {
-        if self.is_sending
-            && self
-                .transfer_direction
-                .is_some_and(|direction| direction.is_other_cube())
-        {
+        // A send or PSBT build in flight keeps Review, as the view does: its
+        // result is matched to this attempt, and one landing after the step
+        // back would be dropped as stale with what it records (a Vault →
+        // Spark deposit to claim, the Vault's incoming amount).
+        if self.is_sending {
             return Task::none();
         }
         // Any prepared/signed artifact from the confirm screen
@@ -3218,14 +3218,6 @@ impl GlobalHome {
         // a stale "Confirm & Broadcast" button and broadcast
         // the previous PSBT against a changed amount.
         self.invalidate_transfer_destination();
-        // Mirror `BackToHome`'s reset: if we left the confirm
-        // screen with a stuck `is_sending` (e.g. an error path
-        // that didn't clear it), leaving it set would disable
-        // all confirm buttons on re-entry. The Previous button
-        // is also view-level gated on `!is_sending` so a
-        // successful in-flight broadcast can't race this
-        // handler into advancing the step machine.
-        self.is_sending = false;
         self.current_view.previous();
         // Back on Amount, Max shows the whole balance again.
         if let Some(source) = self.transfer_max.filter(|_| self.sends_max()) {
@@ -3436,6 +3428,10 @@ impl GlobalHome {
         daemon: &Option<Arc<dyn Daemon + Sync + Send>>,
         cache: &Cache,
     ) -> Task<Message> {
+        // Kept on Review while sending, as Edit is (`previous_transfer_step`).
+        if self.is_sending {
+            return Task::none();
+        }
         let origin = self.transfer_origin;
         let reset = self.update(
             daemon.clone(),
@@ -7842,9 +7838,10 @@ mod tests {
         }
 
         /// The Vault broadcast's result belongs to the transfer that was
-        /// confirmed. Arriving after the user went back to Amount, or back
-        /// to a new Review, it neither advances the step, ends the new
-        /// attempt's sending state nor marks a pending deposit.
+        /// confirmed. Arriving once that attempt was replaced, on Amount or
+        /// on a new Review, it neither advances the step, ends the new
+        /// attempt's sending state nor marks a pending deposit. No screen
+        /// leaves Review while it sends, so the test replaces it directly.
         #[test]
         fn a_late_vault_broadcast_result_never_advances_a_new_attempt() {
             use crate::app::state::vault::test_support::unified::{fixture, legacy};
@@ -7889,9 +7886,9 @@ mod tests {
                         })
                     },
                 };
-                // The user is back on Amount (the state handler is not
-                // gated on sending; only the view is).
-                send(&mut home, &cache, HomeMessage::PreviousStep);
+                home.invalidate_transfer_destination();
+                home.is_sending = false;
+                home.current_view.previous();
                 assert_eq!(home.current_view.step, 1);
                 let produced = settle(&mut home, &daemon, &cache, home_message(late()));
                 assert!(produced.is_empty(), "{:?}", produced);
@@ -7915,6 +7912,91 @@ mod tests {
                 assert_eq!(home.current_view.step, 2);
                 assert!(home.is_sending, "the new attempt is still sending");
                 assert!(home.pending_spark_incoming.is_none());
+            }
+        }
+
+        /// A Vault → Spark broadcast confirmed and then left by Edit or Back
+        /// before its result lands. Neither leaves Review while the broadcast
+        /// is out, so its success still ends on Sent and marks the Spark
+        /// deposit pending, the record the auto-claim works from. Dropped as
+        /// stale instead, the deposit could only be claimed by hand. A failed
+        /// broadcast releases Review, and Edit or Back then leave it.
+        #[test]
+        fn a_vault_to_spark_broadcast_left_mid_send_still_registers_its_deposit() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            for (edit, succeeds) in [(true, true), (false, true), (true, false), (false, false)] {
+                let label = if edit { "Edit" } else { "Back" };
+                let leave = || {
+                    if edit {
+                        HomeMessage::PreviousStep
+                    } else {
+                        HomeMessage::LeaveTransfer
+                    }
+                };
+                let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+                let cache = transfer_cache();
+                settle(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::SignVaultTransferTx),
+                );
+                settle(&mut home, &daemon, &cache, sign_with_master_key());
+                assert!(home.transfer_signed, "{}", label);
+                let finished = step(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::ConfirmTransfer),
+                );
+                assert!(home.is_sending, "{}", label);
+                let generation = home.transfer_request_generation;
+
+                send(&mut home, &cache, leave());
+                assert_eq!(home.current_view.step, 2, "{}: still on Review", label);
+                assert!(home.is_sending, "{}: still sending", label);
+                assert_eq!(home.transfer_request_generation, generation, "{}", label);
+
+                for message in finished {
+                    let message = match message {
+                        Message::View(view::Message::Home(HomeMessage::TransferFinished {
+                            generation,
+                            direction,
+                            amount_sat,
+                            result: Ok(()),
+                        })) if !succeeds => home_message(HomeMessage::TransferFinished {
+                            generation,
+                            direction,
+                            amount_sat,
+                            result: Err(TransferError::BroadcastFailed {
+                                from: WalletKind::Vault,
+                                detail: "refused".into(),
+                            }),
+                        }),
+                        message => message,
+                    };
+                    settle(&mut home, &daemon, &cache, message);
+                }
+                assert!(!home.is_sending, "{}", label);
+                if succeeds {
+                    assert_eq!(home.current_view.step, 3, "{}: Sent", label);
+                    let pending = home
+                        .pending_spark_incoming
+                        .unwrap_or_else(|| panic!("{}: no pending Spark deposit", label));
+                    assert_eq!(pending.amount, Amount::from_sat(100_000), "{}", label);
+                    assert_eq!(pending.stage, TransferStage::PendingDeposit, "{}", label);
+                } else {
+                    assert_eq!(home.current_view.step, 2, "{}: failed on Review", label);
+                    assert!(home.pending_spark_incoming.is_none(), "{}", label);
+                    send(&mut home, &cache, leave());
+                    assert_eq!(
+                        home.current_view.step,
+                        if edit { 1 } else { 0 },
+                        "{}: leaves after the failure",
+                        label
+                    );
+                }
             }
         }
 
