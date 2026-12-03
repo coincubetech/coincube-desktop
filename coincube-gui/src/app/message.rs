@@ -255,6 +255,10 @@ pub enum Message {
     PaymentsExtension(Result<(Vec<Payment>, u64), Error>),
     LabelsUpdated(Result<HashMap<String, Option<String>>, Error>),
     BroadcastModal(Result<HashSet<Txid>, Error>),
+    /// The result of the Vault Broadcast dialog's `broadcast_spend_tx` call
+    /// for that transaction. Its own message, so that a save's `Updated`
+    /// can never be read as a broadcast.
+    SpendBroadcast(Txid, Result<(), Error>),
     RbfModal(Box<HistoryTransaction>, bool, Result<HashSet<Txid>, Error>),
     Export(ImportExportMessage),
     /// Forwarded from the [`coincube-spark-bridge`] subprocess via
