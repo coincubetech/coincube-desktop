@@ -33,7 +33,6 @@ pub enum VoiceLine {
     Profile,
     Consensus,
     ModeChanged,
-    Welcome,
     Overview,
     CreateCube,
     CreateVault,
@@ -86,18 +85,6 @@ impl VoiceLine {
             (ModeChanged, Luke) => (
                 "You have rejected the establishment.",
                 "Has rechazado al poder establecido.",
-            ),
-            (Welcome, Samurai) => (
-                "Welcome. Begin when you are ready.",
-                "Te damos la bienvenida. Empieza cuando quieras.",
-            ),
-            (Welcome, Suitcoiner) => (
-                "Welcome, institutional-grade HODLer.",
-                "Te damos la bienvenida, HODLer de categoría institucional.",
-            ),
-            (Welcome, Luke) => (
-                "Welcome, sovereign individual.",
-                "Te damos la bienvenida, individuo soberano.",
             ),
             (Overview, Samurai) => ("Tend to what is yours.", "Cuida lo que es tuyo."),
             (Overview, Suitcoiner) => ("Your Bitcoin empire.", "Tu imperio de Bitcoin."),
@@ -227,7 +214,6 @@ mod tests {
             Profile,
             Consensus,
             ModeChanged,
-            Welcome,
             Overview,
             CreateCube,
             CreateVault,

@@ -1688,6 +1688,56 @@ pub(super) fn empty_create_id() -> Id {
     Id::new("tenshu.launcher.empty:create")
 }
 
+/// The diameter of the Create Cube placeholder's plus, in logical pixels.
+const CREATE_PLUS_SIZE: f32 = 44.0;
+/// The gap between the placeholder's words and its plus.
+const CREATE_PLUS_GAP: f32 = 16.0;
+/// The placeholder's padding on each side of its slot.
+const CREATE_SLOT_PADDING: f32 = 4.0;
+
+/// The placeholder's words with the plus beside them.
+///
+/// The placeholder is one floor slot wide, and a slot narrows with the
+/// window (232px at full scale, down to 0.6 of that). A `Row` lays out its
+/// children in order, each given the width left over, so words wider than
+/// the slot (a welcome voice line used to sit here) took all of it and
+/// squeezed the plus to a sliver. The words are capped to leave the gap and
+/// the plus their room, so the plus keeps its 44px at every slot width.
+/// `inner` is the slot's width less its padding.
+fn create_prompt<'a>(
+    words: Column<'a, ViewMessage>,
+    at_limit: bool,
+    inner: f32,
+) -> Row<'a, ViewMessage> {
+    let beside = (inner - CREATE_PLUS_GAP - CREATE_PLUS_SIZE).max(0.0);
+    Row::new()
+        .spacing(CREATE_PLUS_GAP)
+        .align_y(Alignment::Center)
+        .push(words.max_width(beside))
+        .push(
+            Container::new(icon::plus_icon().size(28))
+                .center_x(Length::Fixed(CREATE_PLUS_SIZE))
+                .center_y(Length::Fixed(CREATE_PLUS_SIZE))
+                .style(move |theme: &theme::Theme| container::Style {
+                    background: Some(iced::Background::Color(if at_limit {
+                        theme.colors.shell.line
+                    } else {
+                        theme.colors.shell.accent
+                    })),
+                    text_color: Some(if at_limit {
+                        theme.colors.shell.muted
+                    } else {
+                        theme::design::ON_ACCENT
+                    }),
+                    border: iced::Border {
+                        radius: (CREATE_PLUS_SIZE / 2.0).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        )
+}
+
 /// A real stage with a clickable wireframe placeholder, separate from the
 /// Connect restore ghosts and from the user's Cube inventory.
 fn empty_floor<'a>(home: &'a Home, width: f32, available: f32) -> Element<'a, ViewMessage> {
@@ -1703,6 +1753,8 @@ fn empty_floor<'a>(home: &'a Home, width: f32, available: f32) -> Element<'a, Vi
     // plus and the words stay put (Robert, 2026-11-03).
     let now = std::time::Instant::now();
     let lift = home.catalog.lift(&key, now);
+    // Just the title (Robert, 2026-12-03). At the limit the plus is greyed
+    // and does nothing, so one line says why.
     let words = Column::new()
         .push(face_words(
             localized_copy("Create Cube"),
@@ -1710,23 +1762,14 @@ fn empty_floor<'a>(home: &'a Home, width: f32, available: f32) -> Element<'a, Vi
             coincube_ui::font::SEMIBOLD,
             false,
         ))
-        .push(face_words(
-            if at_limit {
-                localized_copy("Cube limit reached")
-            } else {
-                localized_copy("Click to get started")
-            },
-            14.0,
-            coincube_ui::font::REGULAR,
-            true,
-        ));
-    let welcome = if at_limit {
-        None
-    } else {
-        coincube_ui::worldview_copy::VoiceLine::Welcome.get()
-    };
-    let words = words
-        .push_maybe(welcome.map(|line| face_words(line, 14.0, coincube_ui::font::REGULAR, true)));
+        .push_maybe(at_limit.then(|| {
+            face_words(
+                localized_copy("Cube limit reached"),
+                14.0,
+                coincube_ui::font::REGULAR,
+                true,
+            )
+        }));
     // The plus sits beside the words, below the Cube, so nothing covers
     // the wireframe (Robert, 2026-11-03).
     let content = Column::new()
@@ -1734,38 +1777,15 @@ fn empty_floor<'a>(home: &'a Home, width: f32, available: f32) -> Element<'a, Vi
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .push(Space::new().height(Length::Fill))
-        .push(
-            Row::new()
-                .spacing(16)
-                .align_y(Alignment::Center)
-                .push(words)
-                .push(
-                    Container::new(icon::plus_icon().size(28))
-                        .center_x(Length::Fixed(44.0))
-                        .center_y(Length::Fixed(44.0))
-                        .style(move |theme: &theme::Theme| container::Style {
-                            background: Some(iced::Background::Color(if at_limit {
-                                theme.colors.shell.line
-                            } else {
-                                theme.colors.shell.accent
-                            })),
-                            text_color: Some(if at_limit {
-                                theme.colors.shell.muted
-                            } else {
-                                theme::design::ON_ACCENT
-                            }),
-                            border: iced::Border {
-                                radius: 22.0.into(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }),
-                ),
-        );
+        .push(create_prompt(
+            words,
+            at_limit,
+            layout.slot() - 2.0 * CREATE_SLOT_PADDING,
+        ));
     let create = Action::new(empty_create_id(), content, focus)
         .width(Length::Fixed(layout.slot()))
         .height(Length::Fixed(layout.slot_height()))
-        .padding([0.0, 4.0])
+        .padding([0.0, CREATE_SLOT_PADDING])
         .style(floor_style())
         .on_press_maybe((!at_limit).then_some(ViewMessage::ShowCreateCube(true)));
     // At the limit nothing opens, so nothing floats to invite a click.
@@ -5351,5 +5371,83 @@ mod tests {
         assert_eq!((scene.local_total, scene.remote_total), (3, 2));
         assert_eq!(scene.query, "hidden");
         assert!(scene.selected.is_none());
+    }
+
+    /// The Create Cube plus keeps its 44px, 16px from the words, at every
+    /// slot width the floor uses (0.6 to 1.0 of 232px, less 4px of padding a
+    /// side), with and without the limit line, in English and Spanish. Words
+    /// wider than the slot used to take all of it and squeeze the plus to a
+    /// sliver.
+    #[test]
+    fn create_plus_keeps_its_size_in_a_narrow_slot() {
+        for bytes in font::load() {
+            iced::advanced::graphics::text::font_system()
+                .write()
+                .unwrap()
+                .load_font(bytes);
+        }
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            font::REGULAR,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        // (title, limit line), copied from `desktop.es.json` so the test
+        // needs no locale.
+        let copies = [
+            ("Create Cube", "Cube limit reached"),
+            ("Crear Cube", "Se alcanzó el límite de Cubes"),
+        ];
+        for scale in [0.6_f32, 0.7, 0.8, 0.9, 1.0] {
+            let slot = launcher_scene::SLOT * scale;
+            let inner = slot - 2.0 * CREATE_SLOT_PADDING;
+            for (title, limit) in copies {
+                for at_limit in [false, true] {
+                    let words = Column::new()
+                        .push(face_words(title, 20.0, font::SEMIBOLD, false))
+                        .push_maybe(at_limit.then(|| face_words(limit, 14.0, font::REGULAR, true)));
+                    let mut element: Element<'_, ViewMessage> =
+                        create_prompt(words, at_limit, inner).into();
+                    let mut tree = Tree::new(element.as_widget());
+                    let node = element.as_widget_mut().layout(
+                        &mut tree,
+                        &renderer,
+                        &widget_layout::Limits::new(Size::ZERO, Size::new(inner, 1000.0)),
+                    );
+                    let case = format!("{title:?} (limit: {at_limit}) at {slot}px");
+                    let prompt = node.bounds();
+                    let [words, plus] = node.children() else {
+                        panic!("{}: the prompt is the words and the plus", case);
+                    };
+                    let (words, plus) = (words.bounds(), plus.bounds());
+                    assert_eq!(
+                        (plus.width, plus.height),
+                        (CREATE_PLUS_SIZE, CREATE_PLUS_SIZE),
+                        "{}: plus size",
+                        case
+                    );
+                    assert!(prompt.width <= inner + 0.5, "{}: prompt {:?}", case, prompt);
+                    assert!(
+                        plus.x + plus.width <= inner + 0.5,
+                        "{}: plus {:?}",
+                        case,
+                        plus
+                    );
+                    assert!(
+                        (plus.x - (words.x + words.width) - CREATE_PLUS_GAP).abs() < 0.5,
+                        "{}: words {:?} and plus {:?} are not 16px apart",
+                        case,
+                        words,
+                        plus
+                    );
+                    assert!(
+                        prompt.height <= launcher_scene::SLOT_HEIGHT * scale,
+                        "{}: prompt {:?} overflows the slot",
+                        case,
+                        prompt
+                    );
+                }
+            }
+        }
     }
 }
