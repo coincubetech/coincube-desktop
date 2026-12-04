@@ -112,6 +112,7 @@ fn notice_value(english: &str) -> Cow<'_, str> {
     // Interpolate only the original value. A diagnostic is never translated
     // by pattern unless the surrounding app-authored template matches.
     const TEMPLATES: &[(&str, &str, &str)] = &[
+        ("Wait ", " seconds before trying again.", "Espera {value} segundos antes de volver a intentarlo."),
         ("Too many incorrect PINs. Try again in ", "s.", "Demasiados intentos con un PIN incorrecto. Inténtalo de nuevo en {value} s."),
         ("Too many incorrect PINs. Try again in ", " minute(s).", "Demasiados intentos con un PIN incorrecto. Inténtalo de nuevo en {value} min."),
         ("Password must be at least ", " characters.", "La contraseña debe tener al menos {value} caracteres."),

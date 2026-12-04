@@ -84,7 +84,7 @@ impl std::fmt::Debug for EscrowPin {
 }
 
 use coincube_core::miniscript::bitcoin::Amount;
-use coincube_core::miniscript::bitcoin::{bip32::Fingerprint, Address, OutPoint};
+use coincube_core::miniscript::bitcoin::{bip32::Fingerprint, Address};
 use coincube_core::spend::SpendCreationError;
 
 // Type alias for complex transfer PSBT result
@@ -197,7 +197,6 @@ pub enum Message {
     SplitFirst,
     /// Dismiss the "pick a date to rescan from" prompt for this session.
     HideRescanPrompt,
-    SelectPayment(OutPoint),
     Label(Vec<String>, LabelMessage),
     NextReceiveAddress,
     ToggleShowPreviousAddresses,
@@ -281,6 +280,8 @@ pub enum Message {
     /// checks the originating App/Cube before invoking the same local wipe
     /// orchestrator used by ordinary PIN unlock; no seed travels in this event.
     DuressActivateLocal(crate::services::unlock::throttle::VerifiedSeedExportDuress),
+    /// Vault creation's "Update your Recovery Kit" step (CDSK-34).
+    VaultKit(crate::app::vault_kit::VaultKitMessage),
     ToggleTheme,
     DismissReceivedCelebration,
     /// The received receipt's View in Activity: dismiss it, then open Activity.
@@ -402,6 +403,9 @@ pub enum SpendTxMessage {
     /// Retry a single signer whose session expired or was rejected.
     /// Carries the per-signer position in `KeychainSignModal::pending`.
     RetryKeychainSigner(usize),
+    /// From a signer row whose signature was merged but not saved: save the
+    /// merged PSBT again. No signer is asked for anything.
+    SaveSignatureAgain,
     /// From the "Keychain signing needs Connect" modal: dismiss it and
     /// route the user to the Connect sign-in flow.
     KeychainConnectSignIn,
@@ -432,7 +436,6 @@ pub enum SpendTxMessage {
     SelectCubeKey(Fingerprint),
     SelectBorderWallet(Fingerprint),
     BorderWalletRecon(BorderWalletReconMessage),
-    EditPsbt,
     PsbtEdited(String),
     Next,
 }
@@ -903,9 +906,6 @@ pub enum FiatMessage {
 /// Messages for the Spark "receive from another network" bridge.
 #[derive(Debug, Clone)]
 pub enum SparkSideshiftReceiveMessage {
-    /// User picked what to deposit, by [`crate::services::sideshift::DepositOption::key`].
-    /// Changing chain clears the refund address — it belonged to the old one.
-    SelectDeposit(String),
     /// Refund address edited. Validated live against the *origin* chain.
     RefundAddressEdited(String),
     /// Create the shift. Refused unless the refund address validates.
@@ -1110,7 +1110,11 @@ pub enum RecoveryKitMessage {
     LoadStatus,
     /// Async result of `LoadStatus`. `Ok(None)` means the backend
     /// returned 404 (no kit on this cube yet).
-    StatusLoaded(Result<Option<crate::services::coincube::RecoveryKitStatus>, String>),
+    /// The generation identifies requests started before a successful phone seal.
+    StatusLoaded(
+        Result<Option<crate::services::coincube::RecoveryKitStatus>, String>,
+        u64,
+    ),
     /// User clicked the card CTA — enter the wizard in the given
     /// mode. Kicks off PIN entry for mnemonic cubes or jumps
     /// straight to password entry for passkey cubes.
@@ -1167,7 +1171,7 @@ pub enum RecoveryKitMessage {
     /// persist the keychain drift slot (per-method drift, PR 3); the hex is
     /// redacted from `Debug` (a stable cross-session identifier). The error
     /// string is display-safe.
-    PhoneSealResult(Result<Option<String>, String>),
+    PhoneSealResult(Result<PhoneSealOutcome, String>),
     /// User toggled the "I've written this down" gate on the password
     /// screen. Submit is inert until this is true.
     AcknowledgeToggled(bool),
@@ -1244,6 +1248,28 @@ pub struct RecoveryKitUploadOutcome {
     pub descriptor_fingerprint: Option<String>,
 }
 
+/// Contents accepted by the phone upload. A missing fingerprint does not
+/// imply the envelope lacked a descriptor.
+#[derive(Clone)]
+pub struct PhoneSealOutcome {
+    pub has_seed: bool,
+    pub has_descriptor: bool,
+    pub descriptor_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for PhoneSealOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhoneSealOutcome")
+            .field("has_seed", &self.has_seed)
+            .field("has_descriptor", &self.has_descriptor)
+            .field(
+                "descriptor_fingerprint",
+                &self.descriptor_fingerprint.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for RecoveryKitUploadOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecoveryKitUploadOutcome")
@@ -1267,7 +1293,11 @@ impl std::fmt::Debug for RecoveryKitMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LoadStatus => write!(f, "LoadStatus"),
-            Self::StatusLoaded(r) => f.debug_tuple("StatusLoaded").field(r).finish(),
+            Self::StatusLoaded(r, generation) => f
+                .debug_tuple("StatusLoaded")
+                .field(r)
+                .field(generation)
+                .finish(),
             Self::Start(m) => f.debug_tuple("Start").field(m).finish(),
             Self::Cancel => write!(f, "Cancel"),
             Self::PinInput(_) => f.debug_tuple("PinInput").field(&"<redacted>").finish(),
@@ -1297,9 +1327,9 @@ impl std::fmt::Debug for RecoveryKitMessage {
             Self::ProvisionResult(r) => f.debug_tuple("ProvisionResult").field(r).finish(),
             // Redact the descriptor fingerprint hex (a stable cross-session
             // identifier), preserving Ok/Err and presence for diagnostics.
-            Self::PhoneSealResult(Ok(fp)) => f
+            Self::PhoneSealResult(Ok(outcome)) => f
                 .debug_tuple("PhoneSealResult")
-                .field(&Ok::<_, ()>(fp.as_ref().map(|_| "<redacted>")))
+                .field(&Ok::<_, ()>(outcome))
                 .finish(),
             Self::PhoneSealResult(Err(e)) => f
                 .debug_tuple("PhoneSealResult")
@@ -2161,10 +2191,6 @@ pub enum ConnectCubeMessage {
         generation: u64,
         error: String,
     },
-    LightningAddressLoaded {
-        generation: u64,
-        address: Option<crate::services::coincube::LightningAddress>,
-    },
     /// Flip the claimed-address card into the in-place edit form.
     BeginEditLightningAddress,
     /// Drop edit mode, clear the input, abort any pending availability check.
@@ -2315,15 +2341,6 @@ pub enum HomeMessage {
     SelectWalletInPicker(WalletKind),
     /// Choose a source or destination directly from the Transfer form.
     SelectTransferWallet(PickerSide, WalletKind),
-    /// The To list's "Another Cube…" row (Spark or Vault source).
-    SelectAnotherCube,
-    /// Wallets page → Amount, or → Other Cube for "Another Cube…".
-    ContinueFromWallets,
-    /// Other Cube page: choose a row of the local catalog by Cube id.
-    SelectOtherCube(String),
-    SelectOtherCubeWallet(WalletKind),
-    /// Other Cube page → Unlock.
-    ContinueWithCube,
     /// The To menu's row for a wallet in another local Cube: selects it and
     /// starts that Cube's in-place unlock.
     PickOtherCubeWallet(String, WalletKind),
@@ -2339,8 +2356,6 @@ pub enum HomeMessage {
     OtherCubeBackendBound(crate::app::transfer_destination_loader::BackendReply),
     OtherCubeAddress(crate::app::transfer_destination_loader::AddressReply),
     OtherCubeSparkAddress(crate::app::transfer_destination_loader::SparkAddressReply),
-    /// Unlock page → Amount, once every check passed.
-    ContinueFromUnlock,
     /// Amount page: send the source wallet's whole balance, fees included.
     TransferMax,
     /// Done page: close the dialog and open Activity.
@@ -2794,7 +2809,11 @@ mod recovery_kit_upload_outcome_debug_tests {
     fn phone_seal_result_ok_debug_does_not_leak_fingerprint() {
         // The keychain drift fingerprint (PR 3) is the same class of stable
         // cross-session identifier as the upload outcome's — redact its hex.
-        let msg = RecoveryKitMessage::PhoneSealResult(Ok(Some(CANARY_FP.to_string())));
+        let msg = RecoveryKitMessage::PhoneSealResult(Ok(super::PhoneSealOutcome {
+            has_seed: true,
+            has_descriptor: true,
+            descriptor_fingerprint: Some(CANARY_FP.to_string()),
+        }));
         let rendered = format!("{:?}", msg);
         assert!(
             !rendered.contains(CANARY_FP),

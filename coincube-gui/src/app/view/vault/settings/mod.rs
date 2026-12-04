@@ -4,7 +4,7 @@ use coincube_ui::localized_format;
 mod capture;
 pub mod general;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::str::FromStr;
 
 use iced::widget::{pick_list, Column};
@@ -34,7 +34,6 @@ use crate::{
     app::{
         cache::Cache,
         menu::{CubeSettingsOption, CubeSubMenu, Menu, VaultSubMenu},
-        settings::ProviderKey,
         view::vault::hw,
     },
     hw::HardwareWallet,
@@ -1335,7 +1334,6 @@ fn quorum_sentence(
 fn policy_rows<'a>(
     policy: CoincubePolicy,
     keys_aliases: &'a [(Fingerprint, form::Value<String>)],
-    provider_keys: &'a HashMap<Fingerprint, ProviderKey>,
 ) -> Vec<Element<'a, Message>> {
     use crate::app::view::settings::page;
     let (primary_threshold, primary_keys) = policy.primary_path().thresh_origins();
@@ -1356,7 +1354,7 @@ fn policy_rows<'a>(
         let (threshold, recovery_keys) = recovery_path.thresh_origins();
         let mut recovery_keys: Vec<Fingerprint> = recovery_keys.into_keys().collect();
         recovery_keys.sort();
-        let label = recovery_path_label(i, several, *sequence, &recovery_keys, provider_keys);
+        let label = recovery_path_label(i, several);
         let detail = localized_format!(
             "After {} blocks (~{}) without spending. {}",
             "Tras {} bloques (~{}) sin movimientos. {}",
@@ -1383,20 +1381,9 @@ fn policy_rows<'a>(
 }
 
 /// A recovery path's row label, shared by the policy and signer rows so
-/// they name a path the same way. A maximum timelock held only by provider
-/// keys is the Safety Net.
-fn recovery_path_label(
-    index: usize,
-    several: bool,
-    sequence: u16,
-    keys: &[Fingerprint],
-    provider_keys: &HashMap<Fingerprint, ProviderKey>,
-) -> String {
-    if crate::services::coincube::vault_reconcile::is_safety_net_path(sequence, keys, |fg| {
-        provider_keys.contains_key(fg)
-    }) {
-        localized_copy("Safety Net path").to_string()
-    } else if several {
+/// they name a path the same way.
+fn recovery_path_label(index: usize, several: bool) -> String {
+    if several {
         localized_format!(
             "Recovery path #{}",
             "Ruta de recuperación n.º {}",
@@ -1408,11 +1395,7 @@ fn recovery_path_label(
 }
 
 /// Which spending paths a signer belongs to, named as the policy rows are.
-fn signer_paths(
-    policy: &CoincubePolicy,
-    fingerprint: &Fingerprint,
-    provider_keys: &HashMap<Fingerprint, ProviderKey>,
-) -> String {
+fn signer_paths(policy: &CoincubePolicy, fingerprint: &Fingerprint) -> String {
     let mut paths = Vec::new();
     if policy
         .primary_path()
@@ -1424,18 +1407,10 @@ fn signer_paths(
     }
     let recovery_paths = policy.recovery_paths();
     let several = recovery_paths.len() > 1;
-    for (i, (sequence, path)) in recovery_paths.iter().enumerate() {
+    for (i, (_, path)) in recovery_paths.iter().enumerate() {
         let keys = path.thresh_origins().1;
         if keys.contains_key(fingerprint) {
-            let mut keys: Vec<Fingerprint> = keys.into_keys().collect();
-            keys.sort();
-            paths.push(recovery_path_label(
-                i,
-                several,
-                *sequence,
-                &keys,
-                provider_keys,
-            ));
+            paths.push(recovery_path_label(i, several));
         }
     }
     paths.join(", ")
@@ -1446,7 +1421,6 @@ fn wallet_signer_row<'a>(
     name: &'a form::Value<String>,
     policy: &Option<CoincubePolicy>,
     keys_aliases: &[(Fingerprint, form::Value<String>)],
-    provider_keys: &HashMap<Fingerprint, ProviderKey>,
     save: &Option<Message>,
 ) -> Element<'a, Message> {
     use crate::app::view::settings::page;
@@ -1454,13 +1428,10 @@ fn wallet_signer_row<'a>(
     let fg = *fingerprint;
     let mut detail = fg.to_string();
     if let Some(policy) = policy {
-        let paths = signer_paths(policy, &fg, provider_keys);
+        let paths = signer_paths(policy, &fg);
         if !paths.is_empty() {
             detail = format!("{} · {}", detail, paths);
         }
-    }
-    if provider_keys.contains_key(&fg) {
-        detail = localized_format!("{} · Provider key", "{} · clave del proveedor", detail);
     }
     let field = design_ui::text_field(
         iced::advanced::widget::Id::from(format!("tenshu.settings.vault.signer.{}", fg)),
@@ -1592,7 +1563,6 @@ pub fn wallet_settings<'a>(
     vault_id: Fingerprint,
     wallet_alias: &'a form::Value<String>,
     keys_aliases: &'a [(Fingerprint, form::Value<String>)],
-    provider_keys: &'a HashMap<Fingerprint, ProviderKey>,
     processing: bool,
     updated: bool,
     name_status: Option<(crate::app::view::settings::page::Status, &'static str)>,
@@ -1645,7 +1615,7 @@ pub fn wallet_settings<'a>(
     // A Vault's inheritance policy, or an imported wallet's single path.
     let policy = descriptor.policy().ok();
     if let Some(policy) = &policy {
-        identity.extend(policy_rows(policy.clone(), keys_aliases, provider_keys));
+        identity.extend(policy_rows(policy.clone(), keys_aliases));
     }
 
     let mut content = Column::new().width(Length::Fill);
@@ -1659,14 +1629,7 @@ pub fn wallet_settings<'a>(
     ));
 
     let signer_rows = keys_aliases.iter().map(|(fingerprint, name)| {
-        wallet_signer_row(
-            fingerprint,
-            name,
-            &policy,
-            keys_aliases,
-            provider_keys,
-            &save,
-        )
+        wallet_signer_row(fingerprint, name, &policy, keys_aliases, &save)
     });
     content = content
         .push(page::group(

@@ -438,7 +438,6 @@ async fn finish(directory: &NetworkDirectory, journal: &mut Journal) -> Result<W
                 pinned_at: journal.wallet.wallet_id.timestamp,
                 keys: Vec::new(),
                 hardware_wallets: Vec::new(),
-                remote_backend_auth: None,
                 start_internal_bitcoind: Some(false),
                 pending_rescan: None,
                 keychain_keys_recorded: false,
@@ -1194,7 +1193,6 @@ mod recovery_pair_tests {
             keys: vec![KeySetting {
                 name: "Synthetic external device".into(),
                 master_fingerprint: master.fingerprint(&secp),
-                provider_key: None,
                 is_border_wallet: false,
                 grid_seed_source: None,
                 replay_protected: Some(true),
@@ -1205,7 +1203,6 @@ mod recovery_pair_tests {
                 fingerprint: master.fingerprint(&secp),
                 token: hex::encode([17; 32]),
             }],
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: true,

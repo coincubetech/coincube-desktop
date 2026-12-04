@@ -814,14 +814,6 @@ impl CoincubePolicy {
         self.compile_multipath_descriptor_fallible()
             .expect("This is always checked when creating a CoincubePolicy.")
     }
-
-    #[deprecated]
-    /// Deprecated in favor of [`compile_multipath_descriptor()`]
-    pub fn into_multipath_descriptor(
-        self,
-    ) -> descriptor::Descriptor<descriptor::DescriptorPublicKey> {
-        self.compile_multipath_descriptor()
-    }
 }
 
 /// Partial spend information for a specific spending path within a descriptor.

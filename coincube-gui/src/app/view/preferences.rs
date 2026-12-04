@@ -230,8 +230,8 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
     let line = |voice: VoiceLine| voice.for_mode(selected).unwrap_or_default().to_owned();
     let examples: [(String, String); 4] = [
         (
-            coincube_ui::localized_format!("Welcome", "Bienvenida"),
-            line(VoiceLine::Welcome),
+            localized_copy("Overview").to_owned(),
+            line(VoiceLine::Overview),
         ),
         (
             coincube_ui::localized_format!("Empty Vault", "Vault vacío"),
@@ -1970,7 +1970,7 @@ mod tests {
                 vec![
                     "Network names in Samurai",
                     "Tend to what is yours to control.",
-                    "Welcome. Begin when you are ready.",
+                    "Tend to what is yours.",
                     "Empty and ready. Fill it with patience.",
                     "Sent with intention.",
                     "Patience is part of the way.",
@@ -1983,7 +1983,7 @@ mod tests {
                 vec![
                     "Network names in Suitcoiner",
                     "LukeCoin (BTCB2)",
-                    "Welcome, institutional-grade HODLer.",
+                    "Your Bitcoin empire.",
                     "Time to stack some sats.",
                     "The free market thanks you.",
                 ],

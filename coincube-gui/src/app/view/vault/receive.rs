@@ -7,9 +7,8 @@ use iced::{
     widget::{
         button as iced_button, container,
         qr_code::{self, QRCode},
-        scrollable,
         text::Wrapping,
-        Button, Space,
+        Space,
     },
     Alignment, Length, Padding,
 };
@@ -22,7 +21,7 @@ use coincube_core::miniscript::bitcoin::{
 
 use coincube_ui::{
     component::{
-        button, card, form,
+        form,
         text::{self, *},
     },
     font, icon, theme,
@@ -44,73 +43,6 @@ use crate::{
 };
 
 use super::super::message::Message;
-
-/// Compact address card with label, copy, verify and QR controls.
-///
-/// The Receive route renders its own redesigned presenter below. This card
-/// keeps its layout for the Transfer confirmation in `global_home`, its only
-/// other caller.
-pub fn address_card<'a>(
-    row_index: usize,
-    address: &'a bitcoin::Address,
-    labels: &'a HashMap<String, String>,
-    labels_editing: &'a HashMap<String, form::Value<String>>,
-) -> Container<'a, Message> {
-    let addr = address.to_string();
-    card::simple(
-        Column::new()
-            .push(if let Some(label) = labels_editing.get(&addr) {
-                label::label_editing(vec![addr.clone()], label, text::P1_SIZE)
-            } else {
-                label::label_editable(vec![addr.clone()], labels.get(&addr), text::P1_SIZE)
-            })
-            .push(
-                Row::new()
-                    .push(
-                        Container::new(
-                            scrollable(
-                                Column::new()
-                                    .push(Space::new().height(Length::Fixed(10.0)))
-                                    .push(
-                                        p2_regular(address.to_string())
-                                            .small()
-                                            .style(theme::text::secondary),
-                                    )
-                                    // Space between the address and the scrollbar
-                                    .push(Space::new().height(Length::Fixed(10.0))),
-                            )
-                            .direction(
-                                scrollable::Direction::Horizontal(
-                                    scrollable::Scrollbar::new().width(2).scroller_width(2),
-                                ),
-                            ),
-                        )
-                        .width(Length::Fill),
-                    )
-                    .push(
-                        Button::new(icon::clipboard_icon().style(theme::text::secondary))
-                            .on_press(Message::VaultReceive(VaultReceiveMessage::Copy(
-                                addr.clone(),
-                            )))
-                            .style(theme::button::transparent_border),
-                    )
-                    .align_y(Alignment::Center),
-            )
-            .push(
-                Row::new()
-                    .push(
-                        button::secondary(None, localized_copy("Verify on hardware device"))
-                            .on_press(Message::Select(row_index)),
-                    )
-                    .push(Space::new().width(Length::Fill))
-                    .push(
-                        button::secondary(None, localized_copy("Show QR Code"))
-                            .on_press(Message::ShowQrCode(row_index)),
-                    ),
-            )
-            .spacing(10),
-    )
-}
 
 const ID_PREFIX: &str = "tenshu.vault.receive";
 /// Characters kept at each end of a collapsed previous address.

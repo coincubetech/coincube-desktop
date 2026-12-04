@@ -685,24 +685,6 @@ impl KeychainSignModal {
         Task::none()
     }
 
-    /// Construct a fresh `GrpcSessionClient`. The shared `Arc<RwLock>` of
-    /// tokens flows through `AuthInterceptor`, so every call picks up
-    /// the latest access_token without re-plumbing on refresh. Held as
-    /// a method for future refactor convenience even though every
-    /// current call site inlines the same shape (we keep the closures
-    /// `Send + 'static` by not capturing `&self`).
-    #[allow(dead_code)]
-    async fn make_session_client(&self) -> Result<GrpcSessionClient, OpError> {
-        let channel = crate::services::connect::grpc::create_channel(&self.grpc_url)
-            .await
-            .map_err(|e| OpError::new(format!("gRPC channel: {}", e)))?;
-        let access_token = self.tokens.read().await.access_token.clone();
-        Ok(GrpcSessionClient::new(
-            channel,
-            AuthInterceptor::with_device_id(&access_token, self.desktop_device_id.clone()),
-        ))
-    }
-
     /// Kick off the fetch+classify task. Yields
     /// `KeychainSignMessage::Classified` with the joined signer list.
     pub fn launch(&self) -> Task<Message> {
@@ -902,7 +884,7 @@ impl KeychainSignModal {
         if targets.is_empty() {
             return Task::none();
         }
-        let roles = key_roles(descriptor, |fg| self.wallet.provider_keys.contains_key(fg));
+        let roles = key_roles(descriptor);
         let vault = classified.vault.clone();
         let client = self.coincube_client.clone();
         let tokens = self.tokens.clone();

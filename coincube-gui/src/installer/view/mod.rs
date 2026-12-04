@@ -512,22 +512,11 @@ fn recovery_policy_clause<'a>(
             ))
             .bold(),
         )
-        .push(text(
-            // If max timelock and all keys are from provider, then it's a safety net path.
-            if *sequence == u16::MAX
-                && recovery_keys
-                    .iter()
-                    .all(|fg| keys.get(fg).is_some_and(|k| k.provider_key.is_some()))
-            {
-                localized_copy("(Safety Net path)").to_string()
-            } else {
-                localized_format!(
-                    "(Recovery path #{})",
-                    "(Ruta de recuperación n.º {})",
-                    i + 1
-                )
-            },
-        ))
+        .push(text(localized_format!(
+            "(Recovery path #{})",
+            "(Ruta de recuperación n.º {})",
+            i + 1
+        )))
 }
 
 fn display_policy(
@@ -2187,15 +2176,6 @@ pub fn hw_list_view<'a>(
                     alias.as_ref(),
                     localized_copy("Device firmware version does not support taproot miniscript"),
                 )
-            } else if let Some(accounts) = accounts {
-                hw::supported_hardware_wallet_with_account(
-                    kind,
-                    version.as_ref(),
-                    *fingerprint,
-                    alias.as_ref(),
-                    accounts.get(fingerprint).cloned(),
-                    true,
-                )
             } else {
                 hw::supported_hardware_wallet(kind, version.as_ref(), *fingerprint, alias.as_ref())
             }
@@ -2814,12 +2794,7 @@ fn restore_cube_failed_row<'a>(
                 ),
         )
         .push(
-            p2_regular(localized_format!(
-                "Connect replied: {}",
-                "Respuesta de Connect: {}",
-                error
-            ))
-            .style(theme::text::secondary),
+            p2_regular(coincube_ui::locale::notice(error.to_owned())).style(theme::text::secondary),
         );
     card::outlined(
         Row::new()
@@ -3804,7 +3779,6 @@ mod policy_layout_tests {
                 settings::KeySetting {
                     name: name.to_owned(),
                     master_fingerprint: fingerprint,
-                    provider_key: None,
                     is_border_wallet: false,
                     grid_seed_source: None,
                     replay_protected: None,
@@ -4821,21 +4795,22 @@ mod node_management_chain_tests {
             (
                 Language::English,
                 "Couldn't check Recovery Kit",
-                "Connect replied: HTTP 503",
+                "The request timed out.",
                 "Retry",
                 "Checking…",
             ),
             (
                 Language::Spanish,
                 "No se pudo comprobar el Kit de recuperación",
-                "Respuesta de Connect: HTTP 503",
+                "Se agotó el tiempo de espera de la solicitud.",
                 "Reintentar",
                 "Comprobando…",
             ),
         ] {
             for retrying in [false, true] {
                 render_in(language, || {
-                    let mut element = restore_cube_failed_row(42, &candidate, "HTTP 503", retrying);
+                    let mut element =
+                        restore_cube_failed_row(42, &candidate, "The request timed out.", retrying);
                     let mut tree = Tree::new(element.as_widget());
                     let node = element.as_widget_mut().layout(
                         &mut tree,

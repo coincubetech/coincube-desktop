@@ -465,7 +465,6 @@ a.tbx-chip{color:var(--ink)}
 .btn.off,.addbtn.off{opacity:.45;pointer-events:none}
 .empty .addbtn{width:48px;height:48px;border-radius:50%;margin-top:12px;display:grid;place-items:center;background:var(--accent);color:var(--on-accent);text-decoration:none}
 .empty .addbtn svg{width:22px;height:22px}
-.empty .voice{font-style:italic}
 .lsearch{display:flex;align-items:center;gap:8px;margin:0 0 12px}
 .lsearch input{width:320px;height:34px;box-sizing:border-box;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit;font-size:13px}
 .lsec{display:flex;align-items:center;gap:8px;margin:4px 0 6px;font-size:13px;font-weight:600}
@@ -619,8 +618,7 @@ a.tbx-chip{color:var(--ink)}
       <div class="empty">
         <svg class="ghost" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="2 2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"></path><path d="M4 7.5l8 4.5 8-4.5M12 12v9"></path></svg>
         <h2>Create Cube</h2>
-        <p>{{ emptyLine }}</p>
-        <p class="voice">Welcome. Begin when you are ready.</p>
+        <sc-if value="{{ planFull }}" hint-placeholder-val="{{ false }}"><p>Cube limit reached</p></sc-if>
         <a class="addbtn {{ createOff }}" href="P-Create.dc.html" aria-label="Create Cube"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></a>
       </div>
     </sc-if>
@@ -1781,7 +1779,7 @@ class Component extends DCLogic {
       b2bOn: B2B, devOn: DEV,
       planTier: tier, planLimit: String(limit), planFull, planCap, planNote, planRows, planUpgrade: planFull && !estate,
       planMenu: !!st.planMenu, planExpanded: String(!!st.planMenu), togglePlan: () => this.setState({ planMenu: !st.planMenu, srcMenu: false, networkMenu: false }),
-      createOff: planFull ? 'off' : '', emptyLine: planFull ? 'Cube limit reached' : 'Click to get started',
+      createOff: planFull ? 'off' : '',
       nLocalText: String(nLocal),
       themeClass: this.props.forceTheme ? (this.props.forceTheme === 'light' ? 'light' : '') : ((THEME === 'light' || (THEME !== 'dark' && theme === 'light')) ? 'light' : ''),
       motionClass: this.props.reducedMotion ? 'reduced' : '',

@@ -132,6 +132,9 @@ pub struct Loader {
     step: Step,
     quote_provider: QuoteProvider,
     current_quote: Quote,
+    /// This Loader opens a Vault that Create Vault has just made: the App
+    /// offers "Update your Recovery Kit" over it once it opens (CDSK-34).
+    pub(crate) offer_vault_kit_update: bool,
 }
 
 /// A loaded Vault ([`Message::WalletsLoaded`]) waiting for the Spark load.
@@ -424,9 +427,7 @@ impl Loader {
                         || cube_signer.is_some()
                         || !matches!(spark.outcome(), Some(None))
                         || backup.is_some()
-                        || wallet_settings
-                            .as_ref()
-                            .is_none_or(|w| w.remote_backend_auth.is_some())) =>
+                        || wallet_settings.is_none()) =>
             {
                 Some(Error::Unexpected(
                     "Bitcoin Blake2b requires an authenticated Connect Vault session".into(),
@@ -497,6 +498,7 @@ impl Loader {
                 cube_encryption_key,
                 quote_provider,
                 current_quote,
+                offer_vault_kit_update: false,
             },
             task,
         )
@@ -1955,7 +1957,7 @@ async fn start_fork_daemon(
     {
         return Err(Error::ChainUnavailable(reason));
     }
-    if !chain.is_blake2b() || settings.remote_backend_auth.is_some() {
+    if !chain.is_blake2b() {
         return Err(Error::Unexpected(
             "Authenticated Connect fork Vault required".into(),
         ));
@@ -2119,9 +2121,7 @@ fn validate_imported_open(
     let wallet_settings = wallet_settings.ok_or_else(|| {
         Error::Unexpected("The imported wallet's local registration is missing".into())
     })?;
-    if wallet_settings.wallet_id() != attachment.wallet_id
-        || wallet_settings.remote_backend_auth.is_some()
-    {
+    if wallet_settings.wallet_id() != attachment.wallet_id {
         return Err(Error::Unexpected(
             "The imported wallet registration does not match this Cube".into(),
         ));
@@ -2583,7 +2583,6 @@ mod tests {
             pinned_at: None,
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: false,
@@ -3209,7 +3208,6 @@ mod chain_identity_tests {
             pinned_at: Some(1_720_000_000),
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(true),
             pending_rescan: None,
             keychain_keys_recorded: false,
@@ -3945,7 +3943,6 @@ mod bootstrap_backend_selection_tests {
     use super::chain_identity_tests::TESTNET_DESC;
     use super::tests::MAINNET_DESC;
     use super::*;
-    use crate::app::settings::AuthConfig;
     use crate::chain::ChainId;
     use std::path::PathBuf;
 
@@ -3967,22 +3964,9 @@ mod bootstrap_backend_selection_tests {
             pinned_at: Some(1_720_000_000),
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(true),
             pending_rescan: None,
             keychain_keys_recorded: false,
-        }
-    }
-
-    /// A Vault held on the remote backend: the fork route is for a local Vault
-    /// under an authenticated Connect *session*, never for a remote-backend one.
-    fn remote_backend_wallet() -> WalletSettings {
-        WalletSettings {
-            remote_backend_auth: Some(AuthConfig::new(
-                "someone@example.com".to_string(),
-                "wallet-uuid".to_string(),
-            )),
-            ..wallet()
         }
     }
 
@@ -4452,11 +4436,6 @@ mod bootstrap_backend_selection_tests {
                 ..ACCEPTED
             },
             Arm {
-                name: "a remote-backend Vault",
-                vault: || Some(remote_backend_wallet()),
-                ..ACCEPTED
-            },
-            Arm {
                 name: "a managed-node handle",
                 with_node: true,
                 ..ACCEPTED
@@ -4587,24 +4566,6 @@ mod bootstrap_backend_selection_tests {
         )
         .await
         .expect_err("an unauthenticated session cannot start the fork daemon");
-        assert!(
-            matches!(&err, Error::Unexpected(m) if m.as_str() == FORK_VAULT_REQUIRED),
-            "got {}",
-            err
-        );
-        assert_eq!(tree(root.path()), before);
-
-        // A remote-backend Vault.
-        let root = temp_root("start-remote");
-        let before = tree(root.path());
-        let err = start_connect_daemon(
-            root.clone(),
-            ChainId::BitcoinBlake2b,
-            remote_backend_wallet(),
-            authenticated_client(),
-        )
-        .await
-        .expect_err("a remote-backend Vault cannot start the fork daemon");
         assert!(
             matches!(&err, Error::Unexpected(m) if m.as_str() == FORK_VAULT_REQUIRED),
             "got {}",

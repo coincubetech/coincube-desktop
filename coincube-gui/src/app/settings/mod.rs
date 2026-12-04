@@ -6,7 +6,7 @@ pub mod display;
 pub mod fiat;
 pub mod kit_badge;
 pub use kit_badge::{
-    backup_needs_attention, kit_badge, ConnectKitHolds, DeviceKitRecord, KitAction, KitBadge,
+    backup_attention_label, kit_badge, ConnectKitHolds, DeviceKitRecord, KitAction, KitBadge,
     KitCoverage, KitFacts, KitPresence, KitTone, RecoveryKitFileRecord,
 };
 pub mod preferences;
@@ -915,13 +915,9 @@ pub struct CubeSettings {
     /// Fingerprint of this Cube's master seed MasterSigner.
     /// Cube-owned wallets (Vault, Spark) derive from this seed.
     /// Imported Bitcoin wallets retain their original external signers.
-    /// The serde aliases keep existing settings.json files readable without
-    /// migration: alpha builds wrote this field under the Liquid wallet's
-    /// names, and the Liquid wallet's removal does not change that.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        alias = "liquid_wallet_signer_fingerprint",
         alias = "breez_wallet_signer_fingerprint"
     )]
     pub master_signer_fingerprint: Option<Fingerprint>,
@@ -1530,41 +1526,6 @@ pub fn network_to_api_string<C: Into<ChainId>>(chain: C) -> String {
     network_to_api_str(chain).to_string()
 }
 
-/// Liana Connect account a legacy remote-backend Vault was registered under.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct AuthConfig {
-    pub email: String,
-    pub wallet_id: String,
-    // legacy field, refresh_token is now stored in the connect cache file
-    // Keep it in case, user want to open the wallet with a previous Coincube-GUI version.
-    // Field cannot be ignored as the settings file is override during settings update.
-    // TODO: remove later after multiple versions.
-    pub refresh_token: Option<String>,
-}
-
-impl AuthConfig {
-    pub fn new(email: String, wallet_id: String) -> Self {
-        Self {
-            email,
-            wallet_id,
-            refresh_token: None,
-        }
-    }
-
-    /// Why a legacy Liana Connect Vault cannot be opened here, and where its
-    /// wallet still lives. Shown wherever such a Cube is opened or deleted.
-    pub fn retired_backend_notice(&self) -> String {
-        format!(
-            "This Cube's Vault was set up on Liana Connect, which COINCUBE no longer \
-             supports. The wallet itself still exists on Liana Connect: open it in the \
-             Liana desktop app and sign in as {} to reach your funds. Deleting this Cube \
-             removes only the copy on this computer — before you do, make sure you can \
-             open the wallet in Liana or have its recovery phrase and descriptor backed up.",
-            self.email
-        )
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WalletSettings {
     pub name: String,
@@ -1575,11 +1536,6 @@ pub struct WalletSettings {
     pub keys: Vec<KeySetting>,
     #[serde(default)]
     pub hardware_wallets: Vec<HardwareWalletConfig>,
-    /// Set on Vaults created on the retired Liana Connect remote backend
-    /// (lianalite). COINCUBE no longer talks to that backend: such a Vault
-    /// cannot be opened here and is only offered for local deletion, with a
-    /// pointer to the Liana app where the wallet still lives.
-    pub remote_backend_auth: Option<AuthConfig>,
     /// Start internal bitcoind executable.
     /// if None, the app must refer to the gui.toml start_internal_bitcoind field.
     pub start_internal_bitcoind: Option<bool>,
@@ -1657,18 +1613,6 @@ impl WalletSettings {
         let mut map = HashMap::new();
         for key in self.keys.iter().filter(|k| !k.name.is_empty()) {
             map.insert(key.master_fingerprint, key.name.clone());
-        }
-        map
-    }
-
-    pub fn provider_keys(&self) -> HashMap<Fingerprint, ProviderKey> {
-        let mut map = HashMap::new();
-        for (fingerprint, provider_key) in self
-            .keys
-            .iter()
-            .filter_map(|k| k.provider_key.as_ref().map(|pk| (k.master_fingerprint, pk)))
-        {
-            map.insert(fingerprint, provider_key.clone());
         }
         map
     }
@@ -1832,29 +1776,10 @@ impl std::fmt::Display for WalletId {
     }
 }
 
-/// A key provider recorded by Vaults built with the retired Liana provider
-/// token service. Kept so those settings files still load and their keys keep
-/// their labels; nothing creates new ones.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
-pub struct Provider {
-    pub uuid: String,
-    pub name: String,
-}
-
-/// A provider (Safety Net / Cosigner) key from the retired Liana provider
-/// token service. Kept for existing Vaults only; see [`Provider`].
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
-pub struct ProviderKey {
-    pub uuid: String,
-    pub token: String,
-    pub provider: Provider,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct KeySetting {
     pub name: String,
     pub master_fingerprint: Fingerprint,
-    pub provider_key: Option<ProviderKey>,
     /// Whether this key is a Border Wallet key (derived transiently from grid pattern).
     #[serde(default)]
     pub is_border_wallet: bool,
@@ -1918,17 +1843,6 @@ pub enum GridSeedSource {
 
 impl KeySetting {
     pub fn to_backup(&self) -> Key {
-        if let Some(provider_key) = &self.provider_key {
-            if let Ok(metadata) = serde_json::to_value(provider_key) {
-                return Key {
-                    key: self.master_fingerprint,
-                    alias: Some(self.name.clone()),
-                    role: None,
-                    key_type: Some(KeyType::ThirdParty),
-                    proprietary: metadata,
-                };
-            }
-        }
         let proprietary = if self.is_border_wallet {
             // `grid_seed_source` is omitted when unrecorded, so a restore reads
             // back `None` rather than inventing `Independent`.
@@ -1959,39 +1873,31 @@ impl KeySetting {
         key_type: Option<KeyType>,
         metadata: serde_json::Value,
     ) -> Option<Self> {
-        if let Some(KeyType::ThirdParty) = key_type {
-            let provider_key = serde_json::from_value(metadata).ok();
-            Some(Self {
-                name,
-                master_fingerprint: fg,
-                provider_key,
-                is_border_wallet: false,
-                grid_seed_source: None,
-                replay_protected: None,
-                keychain_key_id: None,
-            })
-        } else {
-            let is_border_wallet = metadata
+        let is_third_party = matches!(key_type, Some(KeyType::ThirdParty));
+        let is_border_wallet = !is_third_party
+            && metadata
                 .get("is_border_wallet")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let grid_seed_source = metadata
+        let grid_seed_source = if is_third_party {
+            None
+        } else {
+            metadata
                 .get("grid_seed_source")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
-            Some(Self {
-                name,
-                master_fingerprint: fg,
-                provider_key: None,
-                is_border_wallet,
-                grid_seed_source,
-                // A user's replay mark is a statement about a device on this
-                // machine, not part of the Vault's backup; a restore starts
-                // unmarked.
-                replay_protected: None,
-                // Not part of the backup; the restored Vault is unrecorded.
-                keychain_key_id: None,
-            })
-        }
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+        };
+        Some(Self {
+            name,
+            master_fingerprint: fg,
+            is_border_wallet,
+            grid_seed_source,
+            // A user's replay mark is a statement about a device on this
+            // machine, not part of the Vault's backup; a restore starts
+            // unmarked.
+            replay_protected: None,
+            // Not part of the backup; the restored Vault is unrecorded.
+            keychain_key_id: None,
+        })
     }
 
     pub fn to_form(&self) -> form::Value<String> {
@@ -5647,28 +5553,6 @@ mod test {
     }
 
     #[test]
-    fn test_cube_settings_alias_backward_compat() {
-        use super::CubeSettings;
-
-        let json = r#"{
-            "id": "00000000-0000-0000-0000-000000000001",
-            "name": "My Cube",
-            "network": "bitcoin",
-            "backed_up": false,
-            "mfa_done": false,
-            "created_at": 0,
-            "liquid_wallet_signer_fingerprint": "aabbccdd"
-        }"#;
-
-        let cube: CubeSettings = serde_json::from_str(json).expect("alias must deserialise");
-        assert_eq!(
-            cube.master_signer_fingerprint.map(|f| f.to_string()),
-            Some("aabbccdd".to_string()),
-            "serde alias should map old field name to master_signer_fingerprint"
-        );
-    }
-
-    #[test]
     fn connect_state_classifies_three_tiers() {
         use super::{CubeConnectState, CubeSettings};
         use coincube_core::miniscript::bitcoin::Network;
@@ -7141,88 +7025,5 @@ mod pending_spark_shift_tests {
         let json = serde_json::to_string(&cube).unwrap();
         let back: CubeSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.pending_spark_shift, Some(PendingSparkShift::sample()));
-    }
-}
-
-#[cfg(test)]
-mod alpha_settings_compat_tests {
-    //! Liquid removal, master invariant I4: a `settings.json` written by an
-    //! alpha build — Liquid grant, a persisted Liquid → Vault transfer, the
-    //! signer fingerprint under its Liquid-era name, and a live USDt-on-Liquid
-    //! Spark conversion — still loads. The retired keys are ignored, never
-    //! refused.
-
-    use super::*;
-
-    const ALPHA_SETTINGS: &str = r#"{
-        "cubes": [{
-            "id": "00000000-0000-0000-0000-0000000000a1",
-            "name": "Alpha Cube",
-            "network": "bitcoin",
-            "created_at": 1760000000,
-            "backed_up": true,
-            "mfa_done": false,
-            "liquid_wallet_signer_fingerprint": "aabbccdd",
-            "liquid_granted": true,
-            "pending_liquid_to_vault_transfer": {
-                "swap_id": "synthetic-peg-out",
-                "amount_sat": 50000
-            },
-            "pending_spark_shift": {
-                "shift": {
-                    "id": "d97d3994cd95e54364b6",
-                    "depositAddress": "VJL6BYGXdepositaddressVDVL",
-                    "depositCoin": "USDT",
-                    "depositNetwork": "liquid",
-                    "settleAddress": "bc1qvrl2849aggm6qry9ea7xqp2kk39j8vaa8r3cwg",
-                    "settleCoin": "BTC",
-                    "settleNetwork": "bitcoin",
-                    "depositMin": "10",
-                    "depositMax": "20000",
-                    "status": "waiting"
-                },
-                "deposit_option": "usdt:liquid",
-                "refund_address": "VJL6BYGXrefundaddressVDVL"
-            }
-        }]
-    }"#;
-
-    #[test]
-    fn an_alpha_settings_file_with_liquid_keys_still_loads() {
-        let root = std::env::temp_dir().join(format!("alpha-settings-{}", uuid::Uuid::new_v4()));
-        let directory = NetworkDirectory::new(root.join("bitcoin"));
-        std::fs::create_dir_all(directory.path()).unwrap();
-        std::fs::write(directory.path().join(SETTINGS_FILE_NAME), ALPHA_SETTINGS).unwrap();
-
-        let settings = Settings::from_file(&directory).expect("an alpha settings file loads");
-        assert_eq!(settings.cubes.len(), 1);
-        let cube = &settings.cubes[0];
-        assert_eq!(cube.name, "Alpha Cube");
-        // The Liquid-era alias still names the Cube master signer.
-        assert_eq!(
-            cube.master_signer_fingerprint.map(|f| f.to_string()),
-            Some("aabbccdd".to_string())
-        );
-        // The USDt-on-Liquid conversion into Spark is still offered and resumes.
-        let shift = cube
-            .pending_spark_shift
-            .as_ref()
-            .expect("the live Spark conversion survives");
-        assert_eq!(shift.deposit_option, "usdt:liquid");
-        assert_eq!(shift.shift.deposit_network.as_deref(), Some("liquid"));
-        assert!(crate::services::sideshift::deposit_option_by_key(&shift.deposit_option).is_some());
-
-        // Writing the Cube back is a plain serialization of what was read: the
-        // retired Liquid keys are simply not part of it.
-        let written = serde_json::to_value(cube).unwrap();
-        assert!(written.get("liquid_granted").is_none());
-        assert!(written.get("pending_liquid_to_vault_transfer").is_none());
-        let reread: CubeSettings = serde_json::from_value(written).unwrap();
-        assert_eq!(
-            reread.master_signer_fingerprint,
-            cube.master_signer_fingerprint
-        );
-        assert_eq!(reread.pending_spark_shift, cube.pending_spark_shift);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

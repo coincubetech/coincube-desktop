@@ -186,18 +186,6 @@ impl NodeRpc {
         Ok(info)
     }
 
-    pub async fn knows_transaction(&self, txid: Txid) -> Result<bool, String> {
-        match self
-            .call(true, "gettransaction", json!([txid.to_string(), true]))
-            .await
-        {
-            Ok(tx) if tx["txid"].as_str() == Some(txid.to_string().as_str()) => Ok(true),
-            Ok(_) => Err("Invalid wallet transaction response".into()),
-            Err(e) if e.code == Some(-5) => Ok(false),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
     pub async fn transaction_at(
         &self,
         txid: Txid,
@@ -1777,7 +1765,7 @@ mod tests {
             .await;
         let client = rpc(&server).await;
         assert!(client
-            .knows_transaction(genesis().txdata[0].compute_txid())
+            .transaction_at(genesis().txdata[0].compute_txid(), None)
             .await
             .is_err());
         failed.assert_async().await;
@@ -1797,10 +1785,10 @@ mod tests {
                 .await;
             let result = rpc(&server)
                 .await
-                .knows_transaction(genesis().txdata[0].compute_txid())
+                .transaction_at(genesis().txdata[0].compute_txid(), None)
                 .await;
             if id == "history" {
-                assert!(!result.unwrap());
+                assert!(result.unwrap().is_none());
             } else {
                 assert!(result.is_err());
             }

@@ -1225,27 +1225,13 @@ fn overview(visibility: AmountVisibility) -> Element<'static, Msg> {
         .push(wallet_card(
             icon::spark_icon(),
             "Spark · Daily spending",
-            known("$20.74", "25,053"),
-            vec![asset(
-                coin(),
-                "BTC",
-                holding("25,053", "SATS", Some("20.74 USD")),
-                "spark",
-                visibility,
-            )],
-            None,
-            visibility,
-        ))
-        .push(wallet_card(
-            icon::droplet_icon(),
-            "Liquid · Travel",
-            known("$20.95", "25,307"),
+            known("$41.70", "50,360"),
             vec![
                 asset(
-                    svg(image::lbtc_logo()),
-                    "L-BTC",
-                    holding("12,784", "SATS", Some("10.58 USD")),
-                    "lbtc",
+                    coin(),
+                    "BTC",
+                    holding("25,053", "SATS", Some("20.74 USD")),
+                    "spark",
                     visibility,
                 ),
                 asset(
@@ -1253,6 +1239,13 @@ fn overview(visibility: AmountVisibility) -> Element<'static, Msg> {
                     "USDt",
                     holding("10.37", "USDt", None),
                     "usdt",
+                    visibility,
+                ),
+                asset(
+                    svg(image::asset_logo("usdb")),
+                    "USDB",
+                    holding("10.59", "USDB", None),
+                    "usdb",
                     visibility,
                 ),
             ],
@@ -1526,8 +1519,8 @@ fn assert_window_gallery(name: &str, theme: &Theme, width: u32, height: u32) {
         "Total Balance",
         "$41.70",
         "Spark · Daily spending",
-        "L-BTC",
         "USDt",
+        "USDB",
         "Recovery path",
     ] {
         assert!(

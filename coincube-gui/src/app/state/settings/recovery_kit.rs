@@ -28,8 +28,8 @@ use crate::app::settings::{self, update_settings_file};
 use crate::app::view;
 use crate::app::view::settings::general::backup_overview;
 use crate::app::view::{
-    PhoneKeyOutcome, RecoveryKitMessage, RecoveryKitMode, RecoveryKitUploadOutcome,
-    RecoveryProtectionMode, RemoveFailure,
+    PhoneKeyOutcome, PhoneSealOutcome, RecoveryKitMessage, RecoveryKitMode,
+    RecoveryKitUploadOutcome, RecoveryProtectionMode, RemoveFailure,
 };
 use crate::app::wallet::Wallet;
 use crate::chain::ChainId;
@@ -453,6 +453,8 @@ pub struct RecoveryKit {
     /// True while a `LoadStatus` round-trip is in flight. Card can
     /// show a skeleton while this is set.
     pub status_loading: bool,
+    /// Incremented when a seal invalidates answers from earlier requests.
+    status_generation: u64,
     /// A failed refresh leaves the last response visible for context, but it
     /// must not be presented as current or used to start a mutation.
     pub status_stale: bool,
@@ -484,6 +486,7 @@ impl RecoveryKit {
         Self {
             status: None,
             status_loading: false,
+            status_generation: 0,
             status_stale: false,
             flow: RecoveryKitState::None,
             pin: PinInput::new(),
@@ -558,7 +561,12 @@ pub fn update_with_imported(
     match msg {
         RecoveryKitMessage::LoadStatus => load_status(rk, client, server_cube_id),
 
-        RecoveryKitMessage::StatusLoaded(res) => apply_kit_status(rk, res, cache, local_cube_id),
+        RecoveryKitMessage::StatusLoaded(res, generation) => {
+            if generation != rk.status_generation {
+                return Task::none();
+            }
+            apply_kit_status(rk, res, cache, local_cube_id)
+        }
 
         RecoveryKitMessage::Start(mode) => start_recovery_kit(
             rk,
@@ -1069,7 +1077,7 @@ fn retry_phone_detection(
 
 fn apply_phone_seal_result(
     rk: &mut RecoveryKit,
-    res: Result<Option<String>, String>,
+    res: Result<PhoneSealOutcome, String>,
     cache: &Cache,
     local_cube_id: &str,
     client: Option<CoincubeClient>,
@@ -1085,8 +1093,13 @@ fn apply_phone_seal_result(
         return Task::none();
     }
     match res {
-        Ok(descriptor_fingerprint) => {
+        Ok(outcome) => {
             rk.reset_flow();
+            // The cached answer predates the seal. Until Connect answers again,
+            // Settings and the Launcher both use the newly persisted record.
+            rk.status = None;
+            rk.status_generation = rk.status_generation.wrapping_add(1);
+            rk.status_loading = false;
             // Persist the keychain drift slot from the descriptor that was
             // actually sealed (per-method drift, PR 3). Mirror
             // `next_fingerprint_to_persist`'s rule: only a seal that
@@ -1098,7 +1111,7 @@ fn apply_phone_seal_result(
             // below would say so too, but it can fail, and the record must
             // not go on saying Connect holds nothing.
             let persist = update_cube_settings(cache, local_cube_id, move |cube| {
-                apply_phone_sealed(cube, descriptor_fingerprint)
+                apply_phone_sealed(cube, outcome)
             });
             let reload = load_status(rk, client, server_cube_id);
             let toast = Task::done(Message::View(view::Message::ShowToast(
@@ -1107,7 +1120,7 @@ fn apply_phone_seal_result(
                  COINCUBE Mobile."
                     .to_string(),
             )));
-            Task::batch([toast, persist, reload])
+            Task::batch([toast, persist.chain(reload)])
         }
         Err(e) => {
             rk.flow = RecoveryKitState::Error { message: e.clone() };
@@ -1345,6 +1358,7 @@ fn load_status(
         return Task::none();
     }
     rk.status_loading = true;
+    let generation = rk.status_generation;
     Task::perform(
         async move {
             match client.get_recovery_kit_status(cube_id).await {
@@ -1355,9 +1369,9 @@ fn load_status(
                 Err(e) => Err(e.to_string()),
             }
         },
-        |res| {
+        move |res| {
             Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
-                RecoveryKitMessage::StatusLoaded(res),
+                RecoveryKitMessage::StatusLoaded(res, generation),
             )))
         },
     )
@@ -1378,17 +1392,54 @@ fn verify_pin(rk: &mut RecoveryKit, cache: &Cache, local_cube_id: &str) -> Task<
         };
         return Task::none();
     }
-    let pin = rk.pin.value();
+    let unlock = match seed_unlock(cache, local_cube_id, rk.pin.value()) {
+        Ok(unlock) => unlock,
+        Err(error) => {
+            rk.flow = RecoveryKitState::PinEntry {
+                mode,
+                error: Some(error),
+            };
+            return Task::none();
+        }
+    };
+    let attempt = crate::app::cache::AppGeneration::next();
+    rk.pin_attempt = Some(attempt);
+    Task::perform(unlock, move |outcome| {
+        seed_unlock_message(outcome, |result| {
+            Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                RecoveryKitMessage::PinVerifiedAttempt(attempt, result),
+            )))
+        })
+    })
+}
 
+/// What a PIN seed unlock ([`seed_unlock`]) answered.
+pub(crate) enum SeedUnlock {
+    /// The PIN opened the seed file.
+    Words(Zeroizing<Vec<String>>),
+    /// The duress PIN: handled by the App's local duress path.
+    Duress(crate::services::unlock::throttle::VerifiedSeedExportDuress),
+    /// A wrong PIN, a lockout, or a failure, as the line to show.
+    Failed(String),
+}
+
+/// Unlock this Cube's master seed with `pin`, for a Recovery Kit.
+///
+/// The one PIN unlock every Recovery Kit flow uses (Settings › Backup and the
+/// Vault creation's kit update): the seed file is opened under the shared
+/// per-Cube unlock throttle, so guesses accumulate against the same counter
+/// as every other route to the seed. `Err` is a line to show before any
+/// attempt is made (the Cube's settings could not be read).
+pub(crate) fn seed_unlock(
+    cache: &Cache,
+    local_cube_id: &str,
+    pin: Zeroizing<String>,
+) -> Result<impl std::future::Future<Output = SeedUnlock>, String> {
     // Reach into the on-disk settings for this cube to get the
     // fingerprint + PIN hash. Matches `handle_backup_message`.
     let network_dir = cache.datadir_path.network_directory(cache.chain());
     let Ok(s) = settings::Settings::from_file(&network_dir) else {
-        rk.flow = RecoveryKitState::PinEntry {
-            mode,
-            error: Some("Failed to read settings file".to_string()),
-        };
-        return Task::none();
+        return Err("Failed to read settings file".to_string());
     };
     let Some(cube) = s
         .cubes
@@ -1396,18 +1447,10 @@ fn verify_pin(rk: &mut RecoveryKit, cache: &Cache, local_cube_id: &str) -> Task<
         .find(|c| c.id == local_cube_id && c.network == cache.chain())
         .cloned()
     else {
-        rk.flow = RecoveryKitState::PinEntry {
-            mode,
-            error: Some("Cube not found in settings".to_string()),
-        };
-        return Task::none();
+        return Err("Cube not found in settings".to_string());
     };
     let Some(fingerprint) = cube.master_signer_fingerprint else {
-        rk.flow = RecoveryKitState::PinEntry {
-            mode,
-            error: Some("This Cube has no master signer.".to_string()),
-        };
-        return Task::none();
+        return Err("This Cube has no master signer.".to_string());
     };
     let datadir = cache.datadir_path.path().to_path_buf();
     let network = cache.chain();
@@ -1417,78 +1460,78 @@ fn verify_pin(rk: &mut RecoveryKit, cache: &Cache, local_cube_id: &str) -> Task<
     // second route to the same permanent secret, so guesses accumulate against
     // the shared per-Cube unlock counter rather than starting fresh here.
     let throttle_root = datadir.clone();
-    let attempt = crate::app::cache::AppGeneration::next();
-    rk.pin_attempt = Some(attempt);
     let app_generation = cache.app_generation;
-    Task::perform(
-        async move {
-            // Wrap the decrypted mnemonic in `Zeroizing` at the
-            // async boundary — before the value enters the message
-            // queue — so every in-flight copy of the subsequent
-            // `PinVerified` message gets wiped on drop, not just
-            // the final one stashed in state. `load_mnemonic_words`
-            // returns a plain `Vec<String>` because the local
-            // paper-backup flow doesn't need Zeroizing wrapping
-            // (its final consumer is a `Zeroizing<Vec<String>>`
-            // state field); here we promote at the earliest
-            // reachable point.
-            tokio::task::spawn_blocking(move || {
-                // `load_mnemonic_words` is the PIN check: the PIN the unlock
-                // authenticated when a session can answer, the seed file's GCM
-                // tag when it cannot. The cheap `verify_pin` hash that used to
-                // gate this is gone (I1).
-                crate::services::unlock::throttle::classify_seed_export_cube(
-                    &throttle_root,
-                    &cube,
-                    app_generation,
-                    &pin,
-                    || {
-                        super::general::load_mnemonic_words(
-                            &datadir,
-                            network,
-                            fingerprint,
-                            &pin,
-                            &cube_id,
-                        )
-                    },
-                )
-            })
-            .await
-            .map_err(|e| format!("PIN verification task failed: {}", e))?
-        },
-        move |res| {
-            let outcome = match res {
-                Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Words(words)) => {
-                    RecoveryKitMessage::PinVerifiedAttempt(attempt, Ok(words))
-                }
-                Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Duress(proof)) => {
-                    return Message::View(view::Message::DuressActivateLocal(proof));
-                }
-                Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Wrong(penalty)) => {
-                    RecoveryKitMessage::PinVerifiedAttempt(
-                        attempt,
-                        Err(if penalty.is_zero() {
-                            "Incorrect PIN. Please try again.".into()
-                        } else {
-                            crate::services::unlock::throttle::lockout_message(penalty)
-                        }),
+    Ok(async move {
+        // Wrap the decrypted mnemonic in `Zeroizing` at the
+        // async boundary — before the value enters the message
+        // queue — so every in-flight copy of the subsequent
+        // `PinVerified` message gets wiped on drop, not just
+        // the final one stashed in state. `load_mnemonic_words`
+        // returns a plain `Vec<String>` because the local
+        // paper-backup flow doesn't need Zeroizing wrapping
+        // (its final consumer is a `Zeroizing<Vec<String>>`
+        // state field); here we promote at the earliest
+        // reachable point.
+        let res = tokio::task::spawn_blocking(move || {
+            // `load_mnemonic_words` is the PIN check: the PIN the unlock
+            // authenticated when a session can answer, the seed file's GCM
+            // tag when it cannot. The cheap `verify_pin` hash that used to
+            // gate this is gone (I1).
+            crate::services::unlock::throttle::classify_seed_export_cube(
+                &throttle_root,
+                &cube,
+                app_generation,
+                &pin,
+                || {
+                    super::general::load_mnemonic_words(
+                        &datadir,
+                        network,
+                        fingerprint,
+                        &pin,
+                        &cube_id,
                     )
-                }
-                Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Locked(remaining)) => {
-                    RecoveryKitMessage::PinVerifiedAttempt(
-                        attempt,
-                        Err(crate::services::unlock::throttle::lockout_message(
-                            remaining,
-                        )),
-                    )
-                }
-                Err(error) => RecoveryKitMessage::PinVerifiedAttempt(attempt, Err(error)),
-            };
-            Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
-                outcome,
-            )))
-        },
-    )
+                },
+            )
+        })
+        .await
+        .map_err(|e| format!("PIN verification task failed: {}", e))
+        .and_then(|res| res);
+        match res {
+            Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Words(words)) => {
+                SeedUnlock::Words(words)
+            }
+            Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Duress(proof)) => {
+                SeedUnlock::Duress(proof)
+            }
+            Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Wrong(penalty)) => {
+                SeedUnlock::Failed(if penalty.is_zero() {
+                    "Incorrect PIN. Please try again.".into()
+                } else {
+                    crate::services::unlock::throttle::lockout_message(penalty)
+                })
+            }
+            Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Locked(remaining)) => {
+                SeedUnlock::Failed(crate::services::unlock::throttle::lockout_message(
+                    remaining,
+                ))
+            }
+            Err(error) => SeedUnlock::Failed(error),
+        }
+    })
+}
+
+/// The message a [`SeedUnlock`] becomes: the words or the line go to the
+/// flow that asked through `to_flow`, and the duress PIN always goes to the
+/// App's local duress path.
+pub(crate) fn seed_unlock_message(
+    outcome: SeedUnlock,
+    to_flow: impl FnOnce(Result<Zeroizing<Vec<String>>, String>) -> Message,
+) -> Message {
+    match outcome {
+        SeedUnlock::Words(words) => to_flow(Ok(words)),
+        SeedUnlock::Duress(proof) => Message::View(view::Message::DuressActivateLocal(proof)),
+        SeedUnlock::Failed(error) => to_flow(Err(error)),
+    }
 }
 
 fn submit_password(
@@ -1498,10 +1541,8 @@ fn submit_password(
     // `cache.cube_id`. Both come from `self.cube_settings.id` today,
     // but they refresh on different cadences — routing everything in
     // this module through the same `local_cube_id` parameter keeps
-    // `verify_pin`, `submit_password`, and the UploadResult
-    // `persist_descriptor_fingerprint` call all pointing at the same
-    // cube even if a mid-session settings reload ever desynchronizes
-    // the two sources.
+    // PIN verification, password submission, and the upload settings write
+    // pointed at the same Cube across a mid-session settings reload.
     local_cube_id: &str,
     client: Option<CoincubeClient>,
     server_cube_id: Option<u64>,
@@ -1950,11 +1991,8 @@ fn start_phone_seal(
 /// fails closed inside `build_owner_self_envelope_set` with copy that names
 /// the way out. `network` is the Cube's, checked against the resolved xpub.
 ///
-/// On success returns the SHA-256 fingerprint of the descriptor blob that was
-/// sealed — the same helper the password path uses — so the handler can persist
-/// the keychain drift slot (per-method drift, PR 3). `None` when no descriptor
-/// was sealed (vaultless Cube) or the fingerprint couldn't be computed; the
-/// handler treats `None` as "leave the drift slot untouched".
+/// The result records the uploaded halves and the descriptor fingerprint,
+/// when available, for the keychain drift slot.
 #[cfg(test)]
 async fn seal_phone(
     client: CoincubeClient,
@@ -1964,7 +2002,7 @@ async fn seal_phone(
     descriptor_blob: Option<DescriptorBlob>,
     mnemonic: Option<Zeroizing<Vec<String>>>,
     cube_meta: SeedBlobCube,
-) -> Result<Option<String>, String> {
+) -> Result<PhoneSealOutcome, String> {
     seal_phone_wallet(
         client,
         cube_id,
@@ -1999,7 +2037,7 @@ async fn resolve_wallet_blob(
     }
 }
 
-fn wallet_blob_fingerprint(blob: &RecoveredWalletBlob) -> Option<String> {
+pub(crate) fn wallet_blob_fingerprint(blob: &RecoveredWalletBlob) -> Option<String> {
     match blob {
         RecoveredWalletBlob::Vault(blob) => descriptor_blob_fingerprint(blob),
         RecoveredWalletBlob::Imported(blob) => recovery::imported_descriptor_blob_fingerprint(blob),
@@ -2025,7 +2063,7 @@ async fn seal_phone_wallet(
     imported: Option<ImportedBackupSource>,
     mnemonic: Option<Zeroizing<Vec<String>>>,
     cube_meta: SeedBlobCube,
-) -> Result<Option<String>, String> {
+) -> Result<PhoneSealOutcome, String> {
     let network = network.into();
     let descriptor_blob =
         resolve_wallet_blob(descriptor_blob, imported, &cube_meta.uuid, network).await?;
@@ -2068,7 +2106,11 @@ async fn seal_phone_wallet(
     )
     .await
     .map_err(|e| e.to_string())?;
-    Ok(descriptor_fingerprint)
+    Ok(PhoneSealOutcome {
+        has_seed: include_seed,
+        has_descriptor: descriptor_blob.is_some(),
+        descriptor_fingerprint,
+    })
 }
 
 /// Detect the owner's phone-registered `owner-self` recovery recipient (PR 1).
@@ -2129,9 +2171,8 @@ fn start_guard(client: Option<&CoincubeClient>, server_cube_id: Option<u64>) -> 
 /// After a successful upload, what fingerprint (if any) should be
 /// written to the local drift cache? `None` means "leave the existing
 /// cache untouched" — the key distinction from "clear it", which the
-/// Remove path handles explicitly via `persist_descriptor_fingerprint(
-/// ..., None)`. Seed-only uploads don't compute a descriptor
-/// fingerprint, so they must not overwrite the previously-stored one
+/// Remove path handles when clearing the removed method’s slot. Seed-only
+/// uploads compute no descriptor fingerprint, so they must keep the old one
 /// — otherwise the still-on-server descriptor would become invisible
 /// to drift detection.
 fn next_fingerprint_to_persist(outcome: &RecoveryKitUploadOutcome) -> Option<String> {
@@ -2277,9 +2318,8 @@ fn include_halves(
 /// Treat a `CoincubeError::NotFound` from `delete_recovery_kit` as
 /// success — the server state we wanted (no kit) is already what the
 /// server reports, so DELETE is idempotent from the caller's
-/// perspective. This lets the `RemoveResult(Ok)` branch run
-/// `persist_descriptor_fingerprint(None)` + `load_status(...)` just
-/// as it would on a first-time-successful delete, instead of hitting
+/// perspective. The `RemoveResult(Ok)` branch runs the same local cleanup
+/// and status reload as on a first-time-successful delete, instead of hitting
 /// the Error screen and leaving a stale local fingerprint cache
 /// behind. Other errors (auth, 429, 5xx) propagate as `Err(String)`
 /// so the user can retry.
@@ -2650,7 +2690,7 @@ fn apply_descriptor_fingerprint(
 /// Recovery-Kit bookkeeping write goes through here so a single write carries
 /// all the fields one outcome touches (presence flag *and* drift slot), rather
 /// than racing two settings updates against each other.
-fn update_cube_settings(
+pub(crate) fn update_cube_settings(
     cache: &Cache,
     local_cube_id: &str,
     mutate: impl FnOnce(&mut settings::CubeSettings) + Send + 'static,
@@ -2705,7 +2745,7 @@ fn persist_password_kit_uploaded(
 /// Pure half of [`persist_password_kit_uploaded`]. `now_holds` is whether the
 /// password kit holds the seed and a wallet descriptor after this upload, as
 /// Connect answered it.
-fn apply_password_kit_uploaded(
+pub(crate) fn apply_password_kit_uploaded(
     cube: &mut settings::CubeSettings,
     fingerprint: Option<String>,
     (seed, descriptor): (bool, bool),
@@ -2766,55 +2806,39 @@ fn holds_after_password_removal(
 /// Record a successful phone seal: the keychain drift slot when a descriptor
 /// was sealed, and what Connect now holds. Pure half of the write
 /// [`apply_phone_seal_result`] makes.
-fn apply_phone_sealed(cube: &mut settings::CubeSettings, descriptor_fingerprint: Option<String>) {
-    cube.recovery_kit_connect_holds = Some(holds_after_phone_seal(
-        cube,
-        descriptor_fingerprint.is_some(),
-    ));
-    if descriptor_fingerprint.is_some() {
+fn apply_phone_sealed(cube: &mut settings::CubeSettings, outcome: PhoneSealOutcome) {
+    use settings::ConnectKitHolds as Holds;
+    let previous = cube.recovery_kit_connect_holds;
+    let has_password_evidence = cube.recovery_kit_password_backed_up
+        || cube
+            .recovery_kit_last_backed_up_descriptor_fingerprint
+            .is_some()
+        || cube.creation_recovery_kit.is_some();
+    // A full phone copy settles the aggregate by itself. For a partial
+    // replacement, the previous aggregate may include the old phone copy.
+    let holds = match (outcome.has_seed, outcome.has_descriptor) {
+        (true, true) => Holds::SeedAndDescriptor,
+        (seed, _) => {
+            let phone_only = if seed {
+                Holds::Seed
+            } else {
+                Holds::DescriptorOnly
+            };
+            match previous {
+                Some(Holds::Nothing | Holds::DescriptorOnly) => phone_only,
+                None if !has_password_evidence => phone_only,
+                Some(Holds::Seed) if seed => Holds::Seed,
+                _ => Holds::Unknown,
+            }
+        }
+    };
+    cube.recovery_kit_connect_holds = Some(holds);
+    if outcome.descriptor_fingerprint.is_some() {
         apply_descriptor_fingerprint(
             cube,
             DescriptorFingerprintSlot::Keychain,
-            descriptor_fingerprint,
+            outcome.descriptor_fingerprint,
         );
-    }
-}
-
-/// What Connect holds after a phone seal that did or did not carry a
-/// descriptor, given what the Cube's record said before it.
-///
-/// The seal reports the descriptor it sealed and nothing about the seed,
-/// which the phone key's tier decides. An empty seal is refused, so a seal
-/// with no descriptor carried the seed. A seal with a descriptor may or may
-/// not have the seed beside it: that is unknown until the status loads.
-///
-/// A seed-only seal is "the seed" when the record knows the password kit
-/// adds no descriptor beside a seed of its own. When the record credits
-/// Connect with the seed and a descriptor, or says nothing yet while this
-/// device has signs of a password kit, which copy holds what is unknown.
-fn holds_after_phone_seal(
-    cube: &settings::CubeSettings,
-    sealed_descriptor: bool,
-) -> settings::ConnectKitHolds {
-    use settings::ConnectKitHolds as Holds;
-    if sealed_descriptor {
-        return Holds::Unknown;
-    }
-    match cube.recovery_kit_connect_holds {
-        Some(Holds::Nothing | Holds::DescriptorOnly | Holds::Seed) => Holds::Seed,
-        Some(Holds::SeedAndDescriptor | Holds::Unknown) => Holds::Unknown,
-        None => {
-            let password_kit = cube.recovery_kit_password_backed_up
-                || cube
-                    .recovery_kit_last_backed_up_descriptor_fingerprint
-                    .is_some()
-                || cube.creation_recovery_kit.is_some();
-            if password_kit {
-                Holds::Unknown
-            } else {
-                Holds::Seed
-            }
-        }
     }
 }
 
@@ -2909,7 +2933,7 @@ mod tests {
         kit.status_loading = true;
         let _ = update(
             &mut kit,
-            RecoveryKitMessage::StatusLoaded(Err("offline".into())),
+            RecoveryKitMessage::StatusLoaded(Err("offline".into()), 0),
             &Cache::default(),
             "fixture-cube",
             SeedSource::Mnemonic,
@@ -2931,7 +2955,7 @@ mod tests {
         let cache = Cache::default();
         let _ = update(
             &mut kit,
-            RecoveryKitMessage::StatusLoaded(Err("offline".into())),
+            RecoveryKitMessage::StatusLoaded(Err("offline".into()), 0),
             &cache,
             "fixture-cube",
             SeedSource::Mnemonic,
@@ -3956,10 +3980,17 @@ mod tests {
 
     #[test]
     fn a_phone_seal_records_what_it_is_known_to_have_stored() {
-        let sealed = |before: Option<Holds>, descriptor: bool| {
+        let sealed = |before: Option<Holds>, seed: bool, descriptor: bool| {
             let mut cube = settings::CubeSettings::new("C".to_string(), Network::Bitcoin);
             cube.recovery_kit_connect_holds = before;
-            apply_phone_sealed(&mut cube, descriptor.then(|| "kc-fp".to_string()));
+            apply_phone_sealed(
+                &mut cube,
+                PhoneSealOutcome {
+                    has_seed: seed,
+                    has_descriptor: descriptor,
+                    descriptor_fingerprint: descriptor.then(|| "kc-fp".to_string()),
+                },
+            );
             assert_eq!(
                 cube.recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                     .as_deref(),
@@ -3976,34 +4007,61 @@ mod tests {
             Some(Holds::DescriptorOnly),
             Some(Holds::Seed),
         ] {
-            assert_eq!(sealed(before, false), Some(Holds::Seed), "{:?}", before);
+            assert_eq!(
+                sealed(before, true, false),
+                Some(Holds::Seed),
+                "{:?}",
+                before
+            );
         }
         // Which copy held the seed and descriptor is not recorded, so after
         // a seed-only seal that is unknown, as an unconfirmed removal stays.
         for before in [Some(Holds::SeedAndDescriptor), Some(Holds::Unknown)] {
-            assert_eq!(sealed(before, false), Some(Holds::Unknown), "{:?}", before);
+            assert_eq!(
+                sealed(before, true, false),
+                Some(Holds::Unknown),
+                "{:?}",
+                before
+            );
         }
-        // A sealed descriptor has the seed beside it or not by the phone
-        // key's tier, which the seal does not report: unknown, never
-        // "nothing" and never a guess.
         for before in [
             None,
             Some(Holds::Nothing),
             Some(Holds::Seed),
+            Some(Holds::Unknown),
             Some(Holds::SeedAndDescriptor),
         ] {
-            assert_eq!(sealed(before, true), Some(Holds::Unknown), "{:?}", before);
+            assert_eq!(sealed(before, true, true), Some(Holds::SeedAndDescriptor));
         }
+        assert_eq!(
+            sealed(Some(Holds::Nothing), false, true),
+            Some(Holds::DescriptorOnly)
+        );
+        assert_eq!(sealed(Some(Holds::Seed), false, true), Some(Holds::Unknown));
 
         // Never reconciled, with signs of a password kit this device cannot
         // weigh against the seal: unknown.
         let mut flagged = settings::CubeSettings::new("C".to_string(), Network::Bitcoin);
         flagged.recovery_kit_password_backed_up = true;
-        apply_phone_sealed(&mut flagged, None);
+        apply_phone_sealed(
+            &mut flagged,
+            PhoneSealOutcome {
+                has_seed: true,
+                has_descriptor: false,
+                descriptor_fingerprint: None,
+            },
+        );
         assert_eq!(flagged.recovery_kit_connect_holds, Some(Holds::Unknown));
         // A seal must not drop a slot it did not write.
         let mut slotted = cube_with_both_slots();
-        apply_phone_sealed(&mut slotted, None);
+        apply_phone_sealed(
+            &mut slotted,
+            PhoneSealOutcome {
+                has_seed: true,
+                has_descriptor: false,
+                descriptor_fingerprint: None,
+            },
+        );
         assert_eq!(
             slotted
                 .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
@@ -4101,7 +4159,7 @@ mod tests {
         let mut rk = RecoveryKit::new();
         saved.send(
             &mut rk,
-            RecoveryKitMessage::StatusLoaded(Ok(Some(status_complete()))),
+            RecoveryKitMessage::StatusLoaded(Ok(Some(status_complete())), 0),
         );
         let after = saved.saved();
         assert_eq!(
@@ -4121,7 +4179,7 @@ mod tests {
         let saved = SavedCube::new(cube);
         assert!(saved.saved().has_any_recovery_kit());
         let mut rk = RecoveryKit::new();
-        saved.send(&mut rk, RecoveryKitMessage::StatusLoaded(Ok(None)));
+        saved.send(&mut rk, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
         let after = saved.saved();
         assert!(!after.recovery_kit_password_backed_up);
         assert_eq!(after.recovery_kit_connect_holds, Some(Holds::Nothing));
@@ -4235,11 +4293,32 @@ mod tests {
             rk.flow = RecoveryKitState::PhoneSealing {
                 mode: RecoveryKitMode::Create,
             };
+            rk.status = Some(status_both_modes());
+            rk.status_loading = true;
+            let before_seal = rk.status_generation;
             saved.send(
                 &mut rk,
-                RecoveryKitMessage::PhoneSealResult(Ok(sealed.map(str::to_string))),
+                RecoveryKitMessage::PhoneSealResult(Ok(PhoneSealOutcome {
+                    has_seed: true,
+                    has_descriptor: sealed.is_some(),
+                    descriptor_fingerprint: sealed.map(str::to_string),
+                })),
             );
             assert!(!rk.status_loading, "no reload went out");
+            saved.send(
+                &mut rk,
+                RecoveryKitMessage::StatusLoaded(Ok(None), before_seal),
+            );
+            assert!(rk.status.is_none(), "a late pre-seal 404 is obsolete");
+            let after_seal = rk.status_generation;
+            saved.send(
+                &mut rk,
+                RecoveryKitMessage::StatusLoaded(Err("offline".into()), after_seal),
+            );
+            assert!(
+                rk.status.is_none(),
+                "Settings falls back to the device record"
+            );
             saved.saved()
         };
         // A Cube with no Vault seals its seed alone, and leaves no digest.
@@ -4265,8 +4344,11 @@ mod tests {
                 .as_deref(),
             Some("kc-fp")
         );
-        assert_eq!(after.recovery_kit_connect_holds, Some(Holds::Unknown));
-        assert_eq!(after.recovery_kit_badge(), KitBadge::NotChecked);
+        assert_eq!(
+            after.recovery_kit_connect_holds,
+            Some(Holds::SeedAndDescriptor)
+        );
+        assert_eq!(after.recovery_kit_badge(), KitBadge::Full);
     }
 
     #[test]
@@ -4725,7 +4807,7 @@ mod tests {
                 .json_body(json!({ "success": true, "data": {} }));
         });
 
-        let fingerprint = seal_phone(
+        let outcome = seal_phone(
             CoincubeClient::for_test(server.base_url()),
             42,
             None,
@@ -4737,7 +4819,9 @@ mod tests {
         .await
         .expect("a vaultless Full-Cube recipient should accept a seed-only seal");
 
-        assert_eq!(fingerprint, None);
+        assert!(outcome.has_seed);
+        assert!(!outcome.has_descriptor);
+        assert_eq!(outcome.descriptor_fingerprint, None);
         recipients.assert();
         upload.assert();
     }

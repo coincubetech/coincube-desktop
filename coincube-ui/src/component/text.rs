@@ -49,15 +49,6 @@ pub fn h4_bold<'a>(
         .size(H4_SIZE)
 }
 
-pub fn h4_regular<'a>(
-    content: impl iced::widget::text::IntoFragment<'a>,
-) -> iced::widget::Text<'a, Theme> {
-    iced::widget::text(content)
-        .shaping(Shaping::Advanced)
-        .font(font::REGULAR)
-        .size(H4_SIZE)
-}
-
 pub fn h5_medium<'a>(
     content: impl iced::widget::text::IntoFragment<'a>,
 ) -> iced::widget::Text<'a, Theme> {

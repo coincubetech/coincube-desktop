@@ -1,51 +1,17 @@
 //! Cube navigation. [`shell`] paints the single text sidebar and top bar on
-//! every live Cube screen. The older rail modules still provide route/item
-//! inventories while screen families migrate; their rail renderers are not
-//! mounted by the current dashboard or P2P panels.
+//! every live Cube screen.
 
 pub mod items;
-pub mod primary;
-pub mod secondary;
 pub mod shell;
 pub mod split;
 
-pub mod cube;
 pub mod marketplace;
-pub mod spark;
 pub mod tertiary;
 pub mod vault;
 
 pub use items::SubItem;
 
-use crate::app::{menu::Menu, view::Message};
-use coincube_ui::widget::Element;
-
-/// Width of the primary + secondary rails. The tertiary rail is an
-/// overlay on the content area, so the sidebar column itself is always
-/// this width. Used for the wordmark / identity / toggle bands and for
-/// the toast offset.
-pub const SIDEBAR_BASE_WIDTH: f32 = primary::RAIL_WIDTH + secondary::RAIL_WIDTH;
-
-/// Height of the logo header band that caps both rails. Tall enough for the
-/// stacked Tenshu lockup (mark ~2× the label + the "Tenshu" label).
-const WORDMARK_BAND_HEIGHT: f32 = 60.0;
-/// Fixed height for the identity block (avatar + cube name + LN
-/// address). Fixed so the tertiary overlay's top offset is deterministic.
-const IDENTITY_BLOCK_HEIGHT: f32 = 130.0;
-
-/// Vertical distance from the top of the sidebar column to the top of
-/// the rails row (primary + secondary). The tertiary overlay uses this
-/// to position itself so its items align horizontally with the rails.
-pub const TERTIARY_TOP_OFFSET: f32 = WORDMARK_BAND_HEIGHT + IDENTITY_BLOCK_HEIGHT;
-
-/// Tertiary rail for the current route, to be overlaid on the left
-/// edge of the content area by `dashboard_with_info`. Returns `None`
-/// when the active route has no third level.
-pub fn tertiary_rail<'a>(menu: &Menu, ctx: &NavContext<'a>) -> Option<Element<'a, Message>> {
-    tertiary::rail(menu, ctx)
-}
-
-/// Ambient data both rails need while rendering.
+/// Ambient data navigation views need while rendering.
 pub struct NavContext<'a> {
     pub has_vault: bool,
     pub has_imported_bitcoin: bool,
@@ -181,6 +147,7 @@ mod mark_tests {
 #[cfg(test)]
 mod shell_tests {
     use super::*;
+    use crate::app::{menu::Menu, view::Message};
     use coincube_ui::theme;
     use iced::advanced::{
         layout,

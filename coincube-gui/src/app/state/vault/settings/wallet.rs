@@ -159,7 +159,6 @@ impl State for WalletSettingsState {
             self.wallet.id_fingerprint(),
             &self.wallet_alias,
             &self.keys_aliases,
-            &self.wallet.provider_keys,
             self.processing,
             self.updated,
             self.name_status(),
@@ -801,7 +800,6 @@ pub async fn update_aliases(
                 .map(|(master_fingerprint, name)| settings::KeySetting {
                     master_fingerprint: *master_fingerprint,
                     name: name.clone(),
-                    provider_key: wallet.provider_keys.get(master_fingerprint).cloned(),
                     is_border_wallet: wallet
                         .border_wallet_fingerprints
                         .contains(master_fingerprint),
@@ -1131,7 +1129,6 @@ mod chain_tests {
                     pinned_at: wallet.pinned_at,
                     keys: vec![],
                     hardware_wallets: vec![],
-                    remote_backend_auth: None,
                     start_internal_bitcoind: None,
                     pending_rescan: None,
                     keychain_keys_recorded: false,
@@ -1193,7 +1190,6 @@ mod chain_tests {
                 pinned_at: wallet.pinned_at,
                 keys: vec![],
                 hardware_wallets: vec![],
-                remote_backend_auth: None,
                 start_internal_bitcoind: None,
                 pending_rescan: None,
                 keychain_keys_recorded: true,
@@ -1695,7 +1691,6 @@ mod chain_tests {
                     pinned_at: wallet.pinned_at,
                     keys: vec![],
                     hardware_wallets: vec![],
-                    remote_backend_auth: None,
                     start_internal_bitcoind: None,
                     pending_rescan: None,
                     keychain_keys_recorded: false,

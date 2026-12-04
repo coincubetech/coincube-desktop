@@ -537,18 +537,15 @@ mod native {
         check(bytes.len() < 4_000_000, "native_retirement_size")?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| "native_retirement_schema")?;
-        if path != "/approvals" {
-            check(
-                value.get("success").and_then(|v| v.as_bool()) == Some(true),
-                "native_retirement_success",
-            )?;
-        }
+        check(
+            value.get("success").and_then(|v| v.as_bool()) == Some(true),
+            "native_retirement_success",
+        )?;
         Ok(Some(value))
     }
     fn no_references(
         cube: &serde_json::Value,
         keys: &serde_json::Value,
-        approvals: &serde_json::Value,
         identity: &Identity,
     ) -> Result<()> {
         check(
@@ -600,13 +597,6 @@ mod native {
                     .get("keys")
                     .is_none_or(|v| v.as_array().is_some_and(|rows| rows.is_empty())),
             "native_retirement_keys",
-        )?;
-        check(
-            approvals
-                .get("approvals")
-                .and_then(|v| v.as_array())
-                .is_some_and(|v| v.is_empty()),
-            "native_retirement_approval",
         )
     }
     async fn remote_guard(
@@ -625,10 +615,7 @@ mod native {
         let keys = raw(http, jwt, &format!("{base}/keys"), false)
             .await?
             .ok_or("native_retirement_schema")?;
-        let approvals = raw(http, jwt, "/approvals", false)
-            .await?
-            .ok_or("native_retirement_schema")?;
-        no_references(&cube, &keys, &approvals, identity)?;
+        no_references(&cube, &keys, identity)?;
         check(
             raw(http, jwt, &format!("{base}/vault"), true)
                 .await?
@@ -661,10 +648,7 @@ mod native {
         let fresh_keys = raw(http, jwt, &format!("{base}/keys"), false)
             .await?
             .ok_or("native_retirement_schema")?;
-        let fresh_approvals = raw(http, jwt, "/approvals", false)
-            .await?
-            .ok_or("native_retirement_schema")?;
-        no_references(&fresh, &fresh_keys, &fresh_approvals, identity)?;
+        no_references(&fresh, &fresh_keys, identity)?;
         check(
             client
                 .get_user()
@@ -812,16 +796,6 @@ mod native {
                 )?;
             }
         }
-        let approvals = raw(&http, jwt, "/approvals", false)
-            .await?
-            .ok_or("native_admission_pending")?;
-        check(
-            approvals
-                .get("approvals")
-                .and_then(|v| v.as_array())
-                .is_some_and(|v| v.is_empty()),
-            "native_admission_pending",
-        )?;
         let channel = grpc::create_channel("https://grpc.coincube.io:443")
             .await
             .map_err(|_| "native_admission_pending")?;
@@ -2868,8 +2842,7 @@ mod native {
             let (_, identity, _) = fixture();
             let cube = inventory(&identity);
             let keys = serde_json::json!({"success":true,"data":[]});
-            let approvals = serde_json::json!({"approvals":[]});
-            assert!(no_references(&cube, &keys, &approvals, &identity).is_ok());
+            assert!(no_references(&cube, &keys, &identity).is_ok());
             for field in [
                 "members",
                 "pendingInvites",
@@ -2884,12 +2857,12 @@ mod native {
             ] {
                 let mut bad = cube.clone();
                 bad["data"].as_object_mut().unwrap().remove(field);
-                assert!(no_references(&bad, &keys, &approvals, &identity).is_err());
+                assert!(no_references(&bad, &keys, &identity).is_err());
             }
             for field in ["members", "pendingInvites", "keys"] {
                 let mut bad = cube.clone();
                 bad["data"][field] = serde_json::json!([{"id":99}]);
-                assert!(no_references(&bad, &keys, &approvals, &identity).is_err());
+                assert!(no_references(&bad, &keys, &identity).is_err());
             }
             for success in [
                 serde_json::Value::Null,
@@ -2898,19 +2871,11 @@ mod native {
             ] {
                 let mut bad = cube.clone();
                 bad["success"] = success.clone();
-                assert!(no_references(&bad, &keys, &approvals, &identity).is_err());
+                assert!(no_references(&bad, &keys, &identity).is_err());
                 let mut bad_keys = keys.clone();
                 bad_keys["success"] = success;
-                assert!(no_references(&cube, &bad_keys, &approvals, &identity).is_err());
+                assert!(no_references(&cube, &bad_keys, &identity).is_err());
             }
-            assert!(no_references(&cube, &keys, &serde_json::json!({}), &identity).is_err());
-            assert!(no_references(
-                &cube,
-                &keys,
-                &serde_json::json!({"approvals":[{"id":1}]}),
-                &identity
-            )
-            .is_err());
         }
         #[test]
         fn absence_requires_durable_delete_intent_not_only_pending_action() {

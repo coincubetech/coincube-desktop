@@ -48,7 +48,7 @@ use crate::{
         },
         recovery::{
             restore::{fetch_and_decrypt_wallet_kit, RecoveredKit, RestoreError},
-            score_password, DescriptorBlob, PasswordStrength, RecoveredWalletBlob, SeedBlob,
+            DescriptorBlob, RecoveredWalletBlob, SeedBlob,
         },
     },
     signer::Signer,
@@ -155,7 +155,22 @@ fn probe_from_result(res: Result<RecoveryKitStatus, CoincubeError>) -> KitStatus
         Ok(s) => KitStatusProbe::Loaded(s),
         Err(CoincubeError::NotFound) => KitStatusProbe::Loaded(empty_kit_status()),
         Err(e) => KitStatusProbe::Failed {
-            error: e.to_string(),
+            // Only app-authored copy keys or a numeric status reach the row.
+            // The UI resolves the key in the window's language.
+            error: match e {
+                CoincubeError::Unsuccessful(info) => format!("HTTP {}", info.status_code),
+                CoincubeError::RateLimited { retry_after } => {
+                    format!(
+                        "Wait {} seconds before trying again.",
+                        retry_after.as_secs()
+                    )
+                }
+                CoincubeError::Network(err) if err.is_timeout() => "The request timed out.".into(),
+                CoincubeError::Network(err) if !err.is_decode() => {
+                    "Can't reach COINCUBE | Connect".into()
+                }
+                _ => "Unexpected response from COINCUBE | Connect".into(),
+            },
         },
     }
 }
@@ -191,7 +206,6 @@ pub enum CubeLoadError {
     /// Every Cube's Recovery Kit status check failed.
     AllStatusChecksFailed {
         cube_count: usize,
-        first_cube_name: String,
         first_error: String,
     },
 }
@@ -206,31 +220,20 @@ impl CubeLoadError {
                 e
             ),
             Self::AllStatusChecksFailed {
-                cube_count: 1,
-                first_cube_name,
-                first_error,
-            } => coincube_ui::localized_format!(
-                "Couldn't load Recovery Kit status for \"{}\": {}",
-                "No se pudo cargar el estado del Kit de recuperación de \"{}\": {}",
-                first_cube_name,
-                first_error
-            ),
-            Self::AllStatusChecksFailed {
                 cube_count,
                 first_error,
-                ..
             } => coincube_ui::localized_format!(
                 "Couldn't load Recovery Kit status for any of your {} Cubes: {}",
                 "No se pudo cargar el estado del Kit de recuperación de ninguno de tus {} Cubes: {}",
                 cube_count,
-                first_error
+                coincube_ui::locale::notice(first_error.clone())
             ),
         }
     }
 }
 
 /// Probe each Cube in order (sequentially). One failure does not abort
-/// the list; only when *every* probe failed is an error returned, with
+/// the list; a lone failed row can be retried. When multiple probes all fail, return
 /// the Cube count and the first error.
 async fn probe_cubes<F, Fut>(
     cubes: Vec<CubeResponse>,
@@ -251,7 +254,7 @@ where
             status,
         });
     }
-    if !out.is_empty()
+    if out.len() > 1
         && out
             .iter()
             .all(|c| matches!(c.status, KitStatusProbe::Failed { .. }))
@@ -262,7 +265,6 @@ where
         };
         return Err(CubeLoadError::AllStatusChecksFailed {
             cube_count: out.len(),
-            first_cube_name: out[0].name.clone(),
             first_error,
         });
     }
@@ -558,8 +560,7 @@ impl RecoveryKitRestoreStep {
         let Phase::CubePicker { cubes, .. } = &mut self.phase else {
             return;
         };
-        // Drop replies for a Cube that isn't awaiting a retry (user left
-        // the picker, or the row changed). The selection is untouched.
+        // Drop replies for a Cube that isn't awaiting a retry.
         if let Some(c) = cubes
             .iter_mut()
             .find(|c| c.id == id && matches!(c.status, KitStatusProbe::Retrying { .. }))
@@ -568,6 +569,10 @@ impl RecoveryKitRestoreStep {
                 Ok(s) => KitStatusProbe::Loaded(s),
                 Err(error) => KitStatusProbe::Failed { error },
             };
+            if cubes.len() == 1 {
+                let phase = phase_after_cubes_loaded(self.scope, std::mem::take(cubes));
+                self.set_phase(phase);
+            }
         }
     }
 
@@ -1080,8 +1085,7 @@ fn has_required_half(scope: RestoreScope, c: &RestoreCubeCandidate) -> bool {
 ///   handles the empty-list and mixed-kit cases cleanly, and the
 ///   picker's per-row availability label narrates scope mismatches)
 fn phase_after_cubes_loaded(scope: RestoreScope, cubes: Vec<RestoreCubeCandidate>) -> Phase {
-    // A lone failed probe can't reach here (all-failed is an error), but
-    // never turn it into a missing-half message if it does.
+    // A lone failed probe stays in the picker with its row retry.
     if cubes.len() == 1 && cubes[0].status.loaded().is_some() {
         // Can't `into_iter().next().unwrap()` inside the `if` guard
         // without moving; handle with `match` on length-1 form.
@@ -1393,17 +1397,6 @@ impl Step for RecoveryKitRestoreStep {
 // `RestoreCubeCandidate` are consumed there when rendering.
 pub use self::Phase as RestorePhase;
 
-/// Strength hint (for the password-entry sub-screen) — forwarded from
-/// the recovery-kit password module so the view module doesn't have to
-/// import two namespaces. Currently unused by the placeholder view but
-/// kept here so a follow-up UI pass can surface the meter without
-/// reaching across crates.
-#[allow(dead_code)]
-pub fn classify_password(password: &str) -> PasswordStrength {
-    let z = Zeroizing::new(password.to_string());
-    score_password(&z, &[]).0
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1482,7 +1475,11 @@ pub(crate) mod tests {
     }
 
     fn http_503() -> CoincubeError {
-        CoincubeError::Api("HTTP 503".to_string())
+        crate::services::http::NotSuccessResponseInfo {
+            status_code: 503,
+            text: String::new(),
+        }
+        .into()
     }
 
     fn three_cubes() -> Vec<CubeResponse> {
@@ -1549,7 +1546,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn all_cube_status_failures_report_count_and_first_error() {
         let err = probe_cubes(three_cubes(), |id| async move {
-            Err(CoincubeError::Api(format!("boom {id}")))
+            Err(if id == 1 {
+                http_503()
+            } else {
+                CoincubeError::Api("unexpected".into())
+            })
         })
         .await
         .expect_err("all failed");
@@ -1558,14 +1559,12 @@ pub(crate) mod tests {
             err,
             CubeLoadError::AllStatusChecksFailed {
                 cube_count: 3,
-                first_cube_name: "Daily".into(),
-                first_error: "API error: boom 1".into(),
+                first_error: "HTTP 503".into(),
             }
         );
         let english = err.message();
         assert!(english.contains("any of your 3 Cubes"), "{}", english);
-        assert!(english.contains("boom 1"), "{}", english);
-        assert!(!english.contains("boom 2"), "{}", english);
+        assert!(english.contains("HTTP 503"), "{}", english);
 
         // From the error phase, Retry goes back to the start of sign-in.
         let mut step = picker_step(Vec::new(), None);
@@ -1600,56 +1599,74 @@ pub(crate) mod tests {
     #[test]
     fn all_failed_message_follows_the_window_language() {
         use coincube_ui::locale::{render_in, Language};
-        let many = CubeLoadError::AllStatusChecksFailed {
+        let err = CubeLoadError::AllStatusChecksFailed {
             cube_count: 3,
-            first_cube_name: "Daily".into(),
-            first_error: "HTTP 503".into(),
-        };
-        let one = CubeLoadError::AllStatusChecksFailed {
-            cube_count: 1,
-            first_cube_name: "Only".into(),
-            first_error: "HTTP 503".into(),
+            first_error: "The request timed out.".into(),
         };
         let mut hws = HardwareWallets::new(
             crate::dir::CoincubeDirectory::new("/synthetic/recovery-language".into()),
             Network::Bitcoin,
         );
-        for (err, expected) in [
-            (
-                many,
-                "No se pudo cargar el estado del Kit de recuperación de ninguno de tus 3 Cubes: HTTP 503",
-            ),
-            (
-                one,
-                "No se pudo cargar el estado del Kit de recuperación de \"Only\": HTTP 503",
-            ),
-        ] {
-            let mut step = picker_step(Vec::new(), None);
-            step.phase = Phase::LoadingCubes;
-            render_in(Language::Spanish, || {
-                let _ = step.update(
-                    &mut hws,
-                    Message::RecoveryKitRestore(RecoveryKitRestoreMsg::CubesLoaded(Err(err))),
-                );
-            });
-            assert!(
-                matches!(&step.phase, Phase::Error { message } if message == expected),
-                "{:?}",
-                step.phase
+        let expected = "No se pudo cargar el estado del Kit de recuperación de ninguno de tus 3 Cubes: Se agotó el tiempo de espera de la solicitud.";
+        let mut step = picker_step(Vec::new(), None);
+        step.phase = Phase::LoadingCubes;
+        render_in(Language::Spanish, || {
+            let _ = step.update(
+                &mut hws,
+                Message::RecoveryKitRestore(RecoveryKitRestoreMsg::CubesLoaded(Err(err))),
             );
-        }
+        });
+        assert!(
+            matches!(&step.phase, Phase::Error { message } if message == expected),
+            "{:?}",
+            step.phase
+        );
     }
 
     #[tokio::test]
-    async fn single_cube_status_failure_is_the_error_phase() {
-        let err = probe_cubes(vec![cube_response(1, "Only")], |_| async {
+    async fn single_cube_status_failure_can_retry_in_the_picker() {
+        let cubes = probe_cubes(vec![cube_response(1, "Only")], |_| async {
             Err(http_503())
         })
         .await
-        .expect_err("single failure");
-        let message = err.message();
-        assert!(message.contains("\"Only\""), "{}", message);
-        assert!(message.contains("HTTP 503"), "{}", message);
+        .expect("single failed row");
+        let server = httpmock::MockServer::start();
+        let status = server.mock(|when, then| {
+            when.method(httpmock::Method::GET).path(status_path(1));
+            then.status(200).json_body(kit_status_body());
+        });
+        let mut step = mock_step(&server);
+        step.set_phase(phase_after_cubes_loaded(RestoreScope::Full, cubes));
+        assert!(matches!(
+            &step.phase,
+            Phase::CubePicker { selected: None, .. }
+        ));
+        let task = step.retry_cube_status(1);
+        apply_task(&mut step, task).await;
+        status.assert_hits(1);
+        assert!(matches!(
+            &step.phase,
+            Phase::CubePicker {
+                selected: Some(1),
+                ..
+            }
+        ));
+        let _ = step.confirm_cube();
+        assert!(matches!(&step.phase, Phase::PasswordEntry { .. }));
+    }
+
+    #[test]
+    fn lone_cube_retry_explains_a_missing_kit() {
+        let mut cube = candidate("Only", false);
+        cube.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        let mut step = picker_step(vec![cube], None);
+        let _ = step.retry_cube_status(1);
+        step.cube_status_retried(step.picker_load, 1, Ok(empty_kit_status()));
+        assert!(
+            matches!(&step.phase, Phase::Error { message } if message.contains("Only") && message.contains("Master Seed Phrase"))
+        );
     }
 
     #[test]
@@ -2002,12 +2019,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rate_limit_keeps_the_retry_delay_in_the_window_language() {
+        use coincube_ui::locale::{notice, render_in, Language};
+        let detail = retry_probe(Err(CoincubeError::RateLimited {
+            retry_after: std::time::Duration::from_secs(75),
+        }))
+        .unwrap_err();
+        assert_eq!(detail, "Wait 75 seconds before trying again.");
+        assert_eq!(
+            render_in(Language::Spanish, || notice(detail)),
+            "Espera 75 segundos antes de volver a intentarlo."
+        );
+    }
+
+    #[test]
     fn retry_not_found_maps_to_no_kit() {
         let res = retry_probe(Err(CoincubeError::NotFound)).expect("loaded");
         assert!(!res.has_recovery_kit);
         assert_eq!(
             retry_probe(Err(http_503())).err(),
-            Some("API error: HTTP 503".to_string())
+            Some("HTTP 503".to_string())
         );
     }
 
@@ -2290,14 +2321,13 @@ pub(crate) mod tests {
         );
         assert!(has_required_half(RestoreScope::Full, &cubes[1]));
         assert!(
-            matches!(&cubes[2].status, KitStatusProbe::Failed { error } if error == "You don't have access to this Cube"),
+            matches!(&cubes[2].status, KitStatusProbe::Failed { error } if error == "HTTP 403"),
             "{:?}",
             cubes[2].status
         );
     }
 
-    /// The row shows the server's own message, or the bare status, never
-    /// the raw response body or the request URL.
+    /// Even a long structured server message cannot expand the row or leak details.
     #[tokio::test]
     async fn mock_client_row_error_never_shows_raw_body_or_url() {
         use httpmock::{Method, MockServer};
@@ -2321,7 +2351,7 @@ pub(crate) mod tests {
             when.method(Method::GET).path(status_path(3));
             then.status(500).json_body(serde_json::json!({
                 "success": false,
-                "error": {"code": "INTERNAL", "message": "Recovery Kit service unavailable"},
+                "error": {"code": "INTERNAL", "message": "Recovery Kit service unavailable\n".repeat(200)},
             }));
         });
         let mut step = mock_step(&server);
@@ -2335,7 +2365,7 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(errors, ["HTTP 502", "Recovery Kit service unavailable"]);
+        assert_eq!(errors, ["HTTP 502", "HTTP 500"]);
         for error in errors {
             for leaked in ["hunter2", "Bearer", "eyJ", "http://", "recovery-kit/status"] {
                 assert!(!error.contains(leaked), "{} leaked into {}", leaked, error);

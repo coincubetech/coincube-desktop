@@ -984,7 +984,6 @@ mod admitted_app_startup_tests {
             pinned_at: Some(1_720_000_000),
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: false,
@@ -1536,9 +1535,7 @@ fn bitcoin_wallet_settings_for_cube(
         .ok()?
         .wallets
         .into_iter()
-        .find(|wallet| {
-            wallet.wallet_id() == attachment.wallet_id && wallet.remote_backend_auth.is_none()
-        })
+        .find(|wallet| wallet.wallet_id() == attachment.wallet_id)
 }
 
 /// A Connect authentication change `GUI::update` broadcasts to every tab.
@@ -1886,7 +1883,7 @@ impl Tab {
         client: Option<crate::services::coincube::CoincubeClient>,
     ) -> Option<Task<Message>> {
         let signer = app::session::unlocked_signer(&cube.id, cube.master_signer_fingerprint?)?;
-        let wallet_settings = wallet_settings.filter(|w| w.remote_backend_auth.is_none())?;
+        let wallet_settings = wallet_settings?;
         let requires_connect =
             !crate::chain::has_managed_local_fork(&datadir, cube.network, Some(&wallet_settings));
         let client = client.filter(|c| c.token().is_some());
@@ -2184,8 +2181,8 @@ impl Tab {
         // App::stop would also stop unrelated globally managed Tor.
         let (mut home, startup) = Home::new_for_chain(datadir, Some(cube.network));
         let adopted = match change {
-            AuthChange::SignIn { user_id, token } if !capability_revoked && !originated => {
-                home.adopt_connect_session(*user_id, token)
+            AuthChange::SignIn { token, .. } if !capability_revoked && !originated => {
+                home.adopt_connect_session(token)
             }
             _ => Task::none(),
         };
@@ -2204,9 +2201,9 @@ impl Tab {
         originated: bool,
     ) -> Task<Message> {
         match change {
-            AuthChange::SignIn { user_id, token } if !originated => home
-                .adopt_connect_session(*user_id, token)
-                .map(Message::Launch),
+            AuthChange::SignIn { token, .. } if !originated => {
+                home.adopt_connect_session(token).map(Message::Launch)
+            }
             AuthChange::LogOut if !originated => {
                 home.on_global_connect_logout().map(Message::Launch)
             }
@@ -3866,6 +3863,7 @@ impl Tab {
         // is registered for the account; the Connect-tab sign-in
         // flow handles that registration.)
         let connect_auth = saved_connect_session(&datadir, cache.chain());
+        let offer_vault_kit_update = loader.offer_vault_kit_update;
 
         let admitted_app = App::new(
             cache,
@@ -3881,7 +3879,7 @@ impl Tab {
         );
         // App::new consumes only its exact target. Never leave a
         // staged operation globally armed after an error.
-        let (app, command) = match admitted_app {
+        let (mut app, command) = match admitted_app {
             Ok(app) => app,
             Err(error) => {
                 let error = match error {
@@ -3891,6 +3889,9 @@ impl Tab {
                 return Break(Task::done(Message::Load(loader::Message::App(Err(error)))));
             }
         };
+        if offer_vault_kit_update {
+            app.open_vault_kit_update();
+        }
         self.state = State::App(app);
         Continue(command.map(Message::Run))
     }
@@ -4049,45 +4050,38 @@ impl Tab {
         // it.
         let cube_signer = cube_signer_after_unlock(cube_signer, &cube);
         Continue(if let Some(wallet_settings) = wallet_settings {
-            if let Some(auth) = &wallet_settings.remote_backend_auth {
-                let (mut home, command) = Home::new(datadir.clone(), Some(network));
-                home.set_error(auth.retired_backend_notice());
-                self.state = State::Home(home);
-                command.map(Message::Launch)
+            let (loader, command) = if cube
+                .bitcoin_import
+                .as_ref()
+                .is_some_and(|i| i.active_attachment().is_some())
+            {
+                Loader::new_imported(
+                    datadir.clone(),
+                    config.clone(),
+                    network,
+                    internal_bitcoind.clone(),
+                    backup.clone(),
+                    wallet_settings.clone(),
+                    cube,
+                    cube_signer,
+                    spark,
+                    connect_client,
+                )
             } else {
-                let (loader, command) = if cube
-                    .bitcoin_import
-                    .as_ref()
-                    .is_some_and(|i| i.active_attachment().is_some())
-                {
-                    Loader::new_imported(
-                        datadir.clone(),
-                        config.clone(),
-                        network,
-                        internal_bitcoind.clone(),
-                        backup.clone(),
-                        wallet_settings.clone(),
-                        cube,
-                        cube_signer,
-                        spark,
-                        connect_client,
-                    )
-                } else {
-                    Loader::new(
-                        datadir.clone(),
-                        config.clone(),
-                        network,
-                        internal_bitcoind.clone(),
-                        backup.clone(),
-                        Some(wallet_settings.clone()),
-                        cube,
-                        cube_signer,
-                        spark,
-                    )
-                };
-                self.state = State::Loader(loader);
-                command.map(Message::Load)
-            }
+                Loader::new(
+                    datadir.clone(),
+                    config.clone(),
+                    network,
+                    internal_bitcoind.clone(),
+                    backup.clone(),
+                    Some(wallet_settings.clone()),
+                    cube,
+                    cube_signer,
+                    spark,
+                )
+            };
+            self.state = State::Loader(loader);
+            command.map(Message::Load)
         } else {
             // Settled by the unlock already: without a Vault there is no
             // daemon start to overlap it with.
@@ -4632,7 +4626,7 @@ impl Tab {
             .bitcoin_import
             .as_ref()
             .is_some_and(|i| i.active_attachment().is_some());
-        let (loader, command) = if imported {
+        let (mut loader, command) = if imported {
             Loader::new_imported(
                 i.datadir.clone(),
                 cfg,
@@ -4667,6 +4661,9 @@ impl Tab {
                 restored_spark_backend.or_else(|| i.spark_backend.clone()),
             )
         };
+        // A Vault Create Vault has just made opens with "Update your
+        // Recovery Kit" over it. Restores, claims and imports don't.
+        loader.offer_vault_kit_update = !imported && i.creates_vault();
         self.state = State::Loader(loader);
         command.map(Message::Load)
     }
@@ -5440,10 +5437,7 @@ impl Tab {
             );
             return Task::none();
         }
-        let Some(wallet_settings) = wallet_settings
-            .clone()
-            .filter(|w| w.remote_backend_auth.is_none())
-        else {
+        let Some(wallet_settings) = wallet_settings.clone() else {
             pin_entry.fail_open("Bitcoin Blake2b requires a local Connect-backed Vault".into());
             return Task::none();
         };
@@ -5816,10 +5810,7 @@ impl Tab {
             );
             return Task::none();
         }
-        let Some(wallet_settings) = wallet_settings
-            .clone()
-            .filter(|w| w.remote_backend_auth.is_none())
-        else {
+        let Some(wallet_settings) = wallet_settings.clone() else {
             crate::app::session::close_cube(&cube.id);
             unlock.fail_open("Bitcoin Blake2b requires a local Connect-backed Vault".into());
             return Task::none();
@@ -6588,18 +6579,6 @@ fn reopen_claim_source(
     // restore the Vault the Cube actually points at.
     let wallet_settings =
         vault_settings_for_cube(datadir, source.settings.network, &source.settings);
-    // A legacy Liana Connect source has no local daemon to start, and
-    // handing it to the Loader would try to bring up a daemon for a Vault
-    // that lives on that retired backend: go back to the Launcher instead.
-    if let Some(auth) = wallet_settings
-        .as_ref()
-        .and_then(|w| w.remote_backend_auth.as_ref())
-    {
-        let (mut home, command) =
-            Home::new_for_chain(datadir.clone(), Some(source.settings.network));
-        home.set_error(auth.retired_backend_notice());
-        return Ok((State::Home(home), command.map(Message::Launch)));
-    }
     let (loader, command) = Loader::new(
         datadir.clone(),
         cfg,
@@ -7710,7 +7689,6 @@ mod find_or_create_cube_tests {
             pinned_at: None,
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: false,
@@ -11615,74 +11593,30 @@ mod launcher_sibling_sign_in_tests {
     }
 
     #[test]
-    fn a_same_account_sibling_sign_in_keeps_the_home_session() {
-        let root = temp_root("same");
-        let mut tab = enrolling_home_tab(&root, 7);
-        let generation = home(&mut tab).connect_account.session_generation();
-        let epoch = home(&mut tab).connect_account.auth_epoch();
+    fn a_sibling_sign_in_resets_the_home_session() {
+        for user_id in [7, 8] {
+            let root = temp_root("reset");
+            let mut tab = enrolling_home_tab(&root, 7);
+            let generation = home(&mut tab).connect_account.session_generation();
+            let epoch = home(&mut tab).connect_account.auth_epoch();
 
-        sign_in(&mut tab, 7, "rotated-bearer");
+            sign_in(&mut tab, user_id, "new-bearer");
 
-        let account = &home(&mut tab).connect_account;
-        assert_eq!(account.session_generation(), generation);
-        assert!(account.auth_epoch() > epoch);
-        assert!(matches!(account.step, ConnectFlowStep::Dashboard));
-        assert_eq!(account.user.as_ref().map(|user| user.id), Some(7));
-        assert!(account.duress_enroll.as_ref().is_some_and(|w| w.submitting));
-        assert_eq!(
-            account
-                .authenticated_client()
-                .and_then(|client| client.token().map(str::to_owned)),
-            Some("rotated-bearer".into())
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn another_account_signing_in_resets_the_home_session() {
-        let root = temp_root("other");
-        let mut tab = enrolling_home_tab(&root, 7);
-        let generation = home(&mut tab).connect_account.session_generation();
-
-        sign_in(&mut tab, 8, "other-bearer");
-
-        let home = home(&mut tab);
-        let account = &home.connect_account;
-        assert_ne!(account.session_generation(), generation);
-        assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
-        assert!(account.user.is_none());
-        assert!(account.duress_enroll.is_none());
-        assert!(enroll_result(home, generation).is_empty());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// The server accepts the enrollment, then a sibling signs in to the same
-    /// account before Home writes the duress PIN: it is written, once.
-    #[test]
-    fn an_enrollment_finished_across_a_same_account_sign_in_is_armed_once() {
-        let root = temp_root("armed");
-        write_one_cube(&root);
-        let mut tab = enrolling_home_tab(&root, 7);
-        let generation = home(&mut tab).connect_account.session_generation();
-
-        let mut payloads = enroll_result(home(&mut tab), generation);
-        assert_eq!(payloads.len(), 1);
-        sign_in(&mut tab, 7, "rotated-bearer");
-        assert!(enroll_result(home(&mut tab), generation).is_empty());
-
-        let persisted = drain(
-            home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
-        );
-        assert!(persisted.iter().any(|message| matches!(
-            message,
-            home::Message::View(home::ViewMessage::ConnectAccount(
-                ConnectAccountMessage::Duress(DuressMessage::EnrollmentPersisted)
-            ))
-        )));
-        let state = DuressLocalState::load(&root).unwrap();
-        assert!(state.enrolled);
-        assert_eq!(state.account_id.as_deref(), Some("7"));
-        let _ = std::fs::remove_dir_all(root);
+            let home = home(&mut tab);
+            let account = &home.connect_account;
+            assert_ne!(account.session_generation(), generation, "{}", user_id);
+            assert!(account.auth_epoch() > epoch, "{}", user_id);
+            assert!(
+                matches!(account.step, ConnectFlowStep::CheckingSession),
+                "{}",
+                user_id
+            );
+            assert!(account.user.is_none(), "{}", user_id);
+            assert!(account.duress_enroll.is_none(), "{}", user_id);
+            assert_eq!(account.client.token(), Some("new-bearer"), "{}", user_id);
+            assert!(enroll_result(home, generation).is_empty(), "{}", user_id);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// A sibling logs out, then signs back in to the same account: Home is
@@ -11696,7 +11630,7 @@ mod launcher_sibling_sign_in_tests {
         drop(tab.invalidate_fork_session(AuthChange::LogOut, false));
         let logged_out = home(&mut tab).connect_account.session_generation();
         assert!(home(&mut tab).connect_account.duress_enroll.is_none());
-        sign_in(&mut tab, 7, "rotated-bearer");
+        sign_in(&mut tab, 7, "new-bearer");
 
         let home = home(&mut tab);
         let account = &home.connect_account;
@@ -11708,80 +11642,137 @@ mod launcher_sibling_sign_in_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// The same order with another account signing in: nothing is written.
+    /// The server accepts the enrollment, then a sibling signs in, to this
+    /// account or another, before Home writes the duress PIN: the sign-in
+    /// replaced the session, so nothing is written.
     #[test]
-    fn an_enrollment_finished_across_another_accounts_sign_in_is_not_armed() {
-        let root = temp_root("refused");
-        write_one_cube(&root);
-        let mut tab = enrolling_home_tab(&root, 7);
-        let generation = home(&mut tab).connect_account.session_generation();
+    fn an_enrollment_finished_across_a_sibling_sign_in_is_not_armed() {
+        for user_id in [7, 8] {
+            let root = temp_root("refused");
+            write_one_cube(&root);
+            let mut tab = enrolling_home_tab(&root, 7);
+            let generation = home(&mut tab).connect_account.session_generation();
 
-        let mut payloads = enroll_result(home(&mut tab), generation);
-        assert_eq!(payloads.len(), 1);
-        sign_in(&mut tab, 8, "other-bearer");
+            let mut payloads = enroll_result(home(&mut tab), generation);
+            assert_eq!(payloads.len(), 1);
+            sign_in(&mut tab, user_id, "new-bearer");
 
-        let persisted = drain(
-            home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
-        );
-        assert!(persisted.is_empty());
-        assert_eq!(
-            DuressLocalState::load(&root).unwrap(),
-            DuressLocalState::default()
-        );
-        let _ = std::fs::remove_dir_all(root);
+            let persisted = drain(
+                home(&mut tab).update(home::Message::PersistDuressEnrollment(payloads.remove(0))),
+            );
+            assert!(persisted.is_empty(), "{}", user_id);
+            assert_eq!(
+                DuressLocalState::load(&root).unwrap(),
+                DuressLocalState::default(),
+                "{}",
+                user_id
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
-    /// The sibling's sign-in finds the account in active duress: Home moves to
-    /// recovery, and an enrollment the server accepted is still armed, once.
+    /// COIN-701. A Connect request Home sent with its own bearer is answered
+    /// 401 only after a sibling signed in to the same account and saved its
+    /// new session. The refusal belongs to the replaced session: Home keeps
+    /// the sibling's bearer and is not signed out, and the account's saved
+    /// session in `connect.json` survives the scrub a sign-out would run.
     #[test]
-    fn a_same_account_sign_in_into_active_duress_routes_home_to_recovery_and_arms_once() {
-        let server = httpmock::MockServer::start();
-        let reread = server.mock(|when, then| {
-            when.method(httpmock::Method::GET)
-                .path("/api/v1/connect/duress")
-                .header("authorization", "Bearer rotated-bearer");
-            then.status(200).json_body(serde_json::json!({
-                "success": true,
-                "data": {"active": true, "enrolled": true, "thisDeviceRegistered": true}
-            }));
-        });
-        let root = temp_root("recovery");
-        write_one_cube(&root);
-        let mut tab = enrolling_home_tab(&root, 7);
-        let mut client = crate::services::coincube::CoincubeClient::for_test(server.base_url());
-        client.set_token("first-bearer");
-        home(&mut tab).connect_account.client = client;
-        let generation = home(&mut tab).connect_account.session_generation();
+    fn a_late_session_end_from_before_a_same_account_sign_in_keeps_the_new_session() {
+        use crate::app::view::{
+            DeleteAccountMessage, DeletionFailure, YourNameFailure, YourNameMessage,
+        };
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{update_connect_cache, CacheAccountAction, ConnectCache},
+        };
 
-        let rechecked = drain(tab.invalidate_fork_session(
-            AuthChange::SignIn {
-                user_id: 7,
-                token: zeroize::Zeroizing::new("rotated-bearer".into()),
-            },
-            false,
-        ));
-        reread.assert();
-        assert_eq!(rechecked.len(), 1);
-        for message in rechecked {
-            let Message::Launch(message) = message else {
-                panic!("the Duress re-read belongs to the launcher");
+        for request in ["deletion status", "deletion request", "your name"] {
+            let root = temp_root("late-401");
+            let btc_dir = CoincubeDirectory::new(root.clone()).network_directory(ChainId::Bitcoin);
+            std::fs::create_dir_all(btc_dir.path()).unwrap();
+            let sibling_session = AccessTokenResponse {
+                access_token: "sibling-bearer".into(),
+                refresh_token: "sibling-refresh".into(),
+                expires_at: chrono::Utc::now().timestamp() + 3600,
             };
-            assert!(drain(home(&mut tab).update(message)).is_empty());
-        }
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(update_connect_cache(
+                    &btc_dir,
+                    &sibling_session,
+                    "fixture@example.invalid",
+                    CacheAccountAction::NewLogin,
+                ))
+                .unwrap();
+            let mut tab = enrolling_home_tab(&root, 7);
 
-        let account = &home(&mut tab).connect_account;
-        assert!(matches!(
-            account.step,
-            ConnectFlowStep::DuressRecovery { .. }
-        ));
-        assert_eq!(account.session_generation(), generation);
-        let mut payloads = enroll_result(home(&mut tab), generation);
-        assert_eq!(payloads.len(), 1);
-        assert!(enroll_result(home(&mut tab), generation).is_empty());
-        drop(drain(home(&mut tab).update(
-            home::Message::PersistDuressEnrollment(payloads.remove(0)),
-        )));
-        assert!(DuressLocalState::load(&root).unwrap().enrolled);
-        let _ = std::fs::remove_dir_all(root);
+            let account = &mut home(&mut tab).connect_account;
+            let refused = match request {
+                "deletion status" => {
+                    let seq = account.delete_account.open();
+                    ConnectAccountMessage::DeleteAccount(DeleteAccountMessage::StatusLoaded(
+                        Err(DeletionFailure::SessionEnded),
+                        seq,
+                    ))
+                }
+                "deletion request" => {
+                    let seq = account.delete_account.open();
+                    assert!(account
+                        .delete_account
+                        .status_loaded(Ok(None), seq)
+                        .is_none());
+                    account.delete_account.review(true);
+                    let seq = account.delete_account.begin_request().unwrap();
+                    ConnectAccountMessage::DeleteAccount(DeleteAccountMessage::Requested(
+                        Err(DeletionFailure::SessionEnded),
+                        seq,
+                    ))
+                }
+                _ => {
+                    let seq = account.your_name.begin_load();
+                    account.your_name.loaded(Ok(Some("Alice".into())), seq);
+                    account.your_name.edit("Bob".into());
+                    let (_, seq) = account.your_name.begin_save().unwrap();
+                    ConnectAccountMessage::YourName(YourNameMessage::Saved(
+                        Err(YourNameFailure::SessionEnded),
+                        seq,
+                    ))
+                }
+            };
+
+            sign_in(&mut tab, 7, "sibling-bearer");
+            drop(drain(home(&mut tab).update(home::Message::View(
+                home::ViewMessage::ConnectAccount(refused),
+            ))));
+
+            let account = &home(&mut tab).connect_account;
+            assert!(
+                !matches!(account.step, ConnectFlowStep::Login { .. }),
+                "{}: Home was signed out",
+                request
+            );
+            assert!(account.signed_out_by.is_none(), "{}", request);
+            assert_eq!(
+                account.client.token(),
+                Some("sibling-bearer"),
+                "{}: the sibling's session was dropped",
+                request
+            );
+            let saved = ConnectCache::from_file(&btc_dir).unwrap();
+            let entry = saved
+                .accounts
+                .iter()
+                .find(|a| a.email == "fixture@example.invalid")
+                .unwrap();
+            assert_eq!(
+                entry.tokens.access_token, "sibling-bearer",
+                "{}: the sibling's saved session was scrubbed",
+                request
+            );
+            assert_eq!(entry.tokens.refresh_token, "sibling-refresh", "{}", request);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }

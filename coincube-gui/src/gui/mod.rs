@@ -7154,9 +7154,10 @@ mod fork_auth_dispatch_tests {
     }
 
     /// A login accepted in one launcher reaches a sibling launcher signed in
-    /// with a Duress enrollment in flight. Only another account resets it.
+    /// with a Duress enrollment in flight. It resets that launcher's session,
+    /// for the same account as for another.
     #[test]
-    fn accepted_home_login_keeps_a_same_account_sibling_launcher_session() {
+    fn accepted_home_login_resets_a_sibling_launcher_session() {
         use crate::app::state::connect::account::ConnectFlowStep;
         // GUI updates reach teardown paths that close the process-global session.
         let _guard = crate::app::session::test_guard();
@@ -7256,17 +7257,11 @@ mod fork_auth_dispatch_tests {
                         unreachable!()
                     };
                     let account = &sibling.connect_account;
-                    if signed_in_user == 7 {
-                        assert_eq!(account.session_generation(), generation);
-                        assert!(matches!(account.step, ConnectFlowStep::Dashboard));
-                        assert!(account.duress_enroll.as_ref().is_some_and(|w| w.submitting));
-                        assert_eq!(account.client.token(), Some("new-session"));
-                    } else {
-                        assert_ne!(account.session_generation(), generation);
-                        assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
-                        assert!(account.user.is_none());
-                        assert!(account.duress_enroll.is_none());
-                    }
+                    assert_ne!(account.session_generation(), generation);
+                    assert!(matches!(account.step, ConnectFlowStep::CheckingSession));
+                    assert!(account.user.is_none());
+                    assert!(account.duress_enroll.is_none());
+                    assert_eq!(account.client.token(), Some("new-session"));
                     drop(gui);
                     std::fs::remove_dir_all(root_path).unwrap();
                 }
@@ -8575,119 +8570,6 @@ mod single_open_lifecycle_tests {
         app::session::close();
         drop(gui);
         std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn legacy_liana_connect_cube_returns_to_the_launcher_with_its_notice() {
-        let result = std::thread::Builder::new()
-            .name("remote-login-admission".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let _enter = runtime.enter();
-                let _guard = app::session::test_guard();
-                let path = std::env::temp_dir()
-                    .join(format!("remote-login-admission-{}", uuid::Uuid::new_v4()));
-                let (source, wallet) = app::shell_tests::bitcoin_app(&path);
-                let source_id = source.cube_settings().id.clone();
-                let root = source.datadir().clone();
-                let target =
-                    app::settings::CubeSettings::new("Remote Cube".into(), ChainId::Bitcoin)
-                        .with_vault(app::settings::VaultIdentity::new(
-                            wallet.id(),
-                            wallet.main_descriptor.as_vault(),
-                        ));
-                let remote_settings = app::settings::WalletSettings {
-                    name: "Remote Vault".into(),
-                    alias: None,
-                    descriptor_checksum: wallet.descriptor_checksum.clone(),
-                    pinned_at: wallet.pinned_at,
-                    keys: Vec::new(),
-                    hardware_wallets: Vec::new(),
-                    remote_backend_auth: Some(app::settings::AuthConfig::new(
-                        "test@example.invalid".into(),
-                        "remote-wallet".into(),
-                    )),
-                    start_internal_bitcoind: None,
-                    pending_rescan: None,
-                    keychain_keys_recorded: false,
-                };
-                let directory = root.network_directory(ChainId::Bitcoin);
-                directory.init().unwrap();
-                std::fs::write(
-                    directory.path().join(app::settings::SETTINGS_FILE_NAME),
-                    serde_json::to_vec(&app::settings::Settings {
-                        cubes: vec![target.clone()],
-                        wallets: vec![remote_settings.clone()],
-                        ..Default::default()
-                    })
-                    .unwrap(),
-                )
-                .unwrap();
-                let (home, startup) = home::Home::new_for_chain(root.clone(), None);
-                drop(startup);
-                let mut gui = GUI::reviewer_app_home_gui(source, home);
-                let pane_id = gui.focus.unwrap();
-                app::session::open(source_id, zeroize::Zeroizing::new("2468".into()));
-                drop(gui.update(Message::Pane(
-                    pane_id,
-                    pane::Message::tab(
-                        2,
-                        tab::Message::Launch(home::Message::Run(
-                            root.clone(),
-                            app::Config::new(false),
-                            ChainId::Bitcoin,
-                            target.clone(),
-                        )),
-                    ),
-                )));
-                assert!(!app::session::is_open());
-                assert!(matches!(
-                    gui.panes.get(pane_id).unwrap().tabs[0].state,
-                    tab::State::PinEntry(_)
-                ));
-                // The public unlock callback is synthetic; the real Tab
-                // completion refuses the retired backend from the saved
-                // wallet type and says where the wallet still lives.
-                drop(gui.update(Message::Pane(
-                    pane_id,
-                    pane::Message::tab(
-                        2,
-                        tab::Message::WalletsLoadedAfterUnlock {
-                            connect_client: None,
-                            migration_error: None,
-                            enc_key_error: None,
-                            cube_signer: Err(app::cube_signer::CubeSignerError::Signer(
-                                "fixture".into(),
-                            )),
-                            spark: app::breez_spark::SparkStartup::none(),
-                            config: app::Config::new(false),
-                            datadir: root.clone(),
-                            network: bitcoin::Network::Bitcoin,
-                            cube: target,
-                            wallet_settings: Some(remote_settings),
-                            internal_bitcoind: None,
-                            backup: None,
-                        },
-                    ),
-                )));
-                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
-                    panic!("a legacy Liana Connect Cube must return to the Launcher");
-                };
-                let notice = home.error().expect("the retired backend is explained");
-                assert!(notice.contains("Liana Connect"));
-                assert!(notice.contains("test@example.invalid"));
-                drop(gui);
-                std::fs::remove_dir_all(path).ok();
-            })
-            .unwrap()
-            .join();
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
     }
 
     #[test]

@@ -808,6 +808,13 @@ impl Installer {
         Task::none()
     }
 
+    /// Whether this installer creates a Vault inside an open Cube: Create
+    /// Vault, not a restore, claim or proposal. Its first open offers
+    /// "Update your Recovery Kit" (CDSK-34).
+    pub(crate) fn creates_vault(&self) -> bool {
+        self.create_vault
+    }
+
     /// The path list row that left a restore, taken once by the Launcher.
     pub fn take_restore_exit(&mut self) -> Option<RestoreDestination> {
         self.restore_exit.take()
@@ -2258,7 +2265,6 @@ async fn install_local_wallet_with_seed_mode(
         descriptor_checksum: wallet_id.descriptor_checksum.clone(),
         keys: ctx.keys.values().cloned().collect(),
         hardware_wallets,
-        remote_backend_auth: None,
         start_internal_bitcoind: Some(ctx.internal_bitcoind.is_some()),
         // A Recovery-Kit restore lands its descriptors in a watchonly wallet
         // that has never seen them; `App` turns this into an actual rescan once

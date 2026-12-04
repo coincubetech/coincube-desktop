@@ -36,6 +36,7 @@ mod transfer_destination;
 // the Overview Transfer's "Another Cube…" route (Vault to Vault).
 mod transfer_destination_loader;
 mod unswept_notice;
+pub(crate) mod vault_kit;
 pub mod view;
 pub mod wallet;
 pub mod wallets;
@@ -848,6 +849,9 @@ pub struct App {
     /// this Cube; cleared on accept/decline. The durable "answered" record lives
     /// in `CubeSettings::recovery_alerts_prompt_answered`.
     show_recovery_alerts_prompt: bool,
+    /// Vault creation's "Update your Recovery Kit" step, holding the window
+    /// over the new Vault until it is skipped or done (CDSK-34).
+    vault_kit: Option<Box<vault_kit::VaultKit>>,
     /// Set once the session's Stable Balance reconcile has been kicked off
     /// (on the first Spark `Synced`), so later sync ticks don't repeat it.
     /// See [`reconcile_stable_balance`] for what the reconcile decides.
@@ -3395,7 +3399,7 @@ impl App {
             switcher_open: self.cache.cube_switcher_open,
             connect_open: self.cache.connect_panel_open,
             lock_confirmation: self.cache.cube_lock_confirmation,
-            backup_attention: false,
+            backup_attention: None,
         })
     }
 
@@ -3971,6 +3975,7 @@ impl App {
             vault_arrivals_armed: false,
             vault_coins_seen: HashSet::new(),
             show_recovery_alerts_prompt: false,
+            vault_kit: None,
             spark_stable_balance_reconciled: false,
             spark_nickname_in_flight: None,
             spark_nickname_queued: None,
@@ -4281,6 +4286,7 @@ impl App {
                 vault_arrivals_armed: false,
                 vault_coins_seen: HashSet::new(),
                 show_recovery_alerts_prompt: false,
+                vault_kit: None,
                 spark_stable_balance_reconciled: false,
                 spark_nickname_in_flight: None,
                 spark_nickname_queued: None,
@@ -4840,9 +4846,7 @@ impl App {
         ) else {
             return Task::none();
         };
-        let roles = crate::services::coincube::vault_reconcile::key_roles(descriptor, |fg| {
-            wallet.provider_keys.contains_key(fg)
-        });
+        let roles = crate::services::coincube::vault_reconcile::key_roles(descriptor);
         let network = wallet.chain.api_str().to_owned();
         self.panels.connect.cube.key_roles_seal_started = true;
         Task::perform(
@@ -10095,6 +10099,11 @@ impl App {
                 return self.route_recovery_kit(msg);
             }
 
+            // Vault creation's "Update your Recovery Kit" (CDSK-34).
+            Message::View(view::Message::VaultKit(msg)) => {
+                return self.route_vault_kit(msg);
+            }
+
             // Backup › Advanced › Vault descriptor: the App holds the Vault
             // whose descriptor is shown.
             Message::View(view::Message::Settings(view::SettingsMessage::VaultDescriptor(msg))) => {
@@ -10685,6 +10694,9 @@ impl App {
     }
 
     fn active_panel_view(&self) -> Element<'_, view::Message> {
+        if let Some(view) = self.vault_kit_view() {
+            return view;
+        }
         let journey = self
             .panels
             .imported_bitcoin
@@ -14687,7 +14699,6 @@ pub(crate) mod tests {
             pinned_at: None,
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: None,
             pending_rescan: pending,
             keychain_keys_recorded: false,
@@ -18463,7 +18474,6 @@ pub(crate) mod shell_tests {
                 pinned_at: None,
                 keys: Vec::new(),
                 hardware_wallets: Vec::new(),
-                remote_backend_auth: None,
                 start_internal_bitcoind: None,
                 pending_rescan: Some(PendingRescan::DateUnknown),
                 keychain_keys_recorded: false,
@@ -18539,7 +18549,6 @@ pub(crate) mod shell_tests {
                     pinned_at: None,
                     keys: Vec::new(),
                     hardware_wallets: Vec::new(),
-                    remote_backend_auth: None,
                     start_internal_bitcoind: None,
                     pending_rescan: Some(PendingRescan::DateUnknown),
                     keychain_keys_recorded: false,
@@ -18652,7 +18661,6 @@ pub(crate) mod shell_tests {
                 pinned_at: None,
                 keys: Vec::new(),
                 hardware_wallets: Vec::new(),
-                remote_backend_auth: None,
                 start_internal_bitcoind: None,
                 pending_rescan: Some(PendingRescan::DateUnknown),
                 keychain_keys_recorded: false,
@@ -22575,9 +22583,10 @@ mod recovery_settings_routing_tests {
             app.panels.global_settings.recovery_kit.status_loading = true;
             app.panels.global_settings.recovery_kit.status_stale = true;
             drop(app.update(Message::View(view::Message::Settings(
-                view::SettingsMessage::RecoveryKit(view::RecoveryKitMessage::StatusLoaded(Ok(
-                    None,
-                ))),
+                view::SettingsMessage::RecoveryKit(view::RecoveryKitMessage::StatusLoaded(
+                    Ok(None),
+                    0,
+                )),
             ))));
             let card = &app.panels.global_settings.recovery_kit;
             assert!(!card.status_loading);

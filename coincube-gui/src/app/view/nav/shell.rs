@@ -85,7 +85,7 @@ pub struct ShellState {
     /// The Connect control's panel is open.
     pub connect_open: bool,
     pub lock_confirmation: bool,
-    pub backup_attention: bool,
+    pub backup_attention: Option<&'static str>,
 }
 
 pub(crate) fn network_label(network: ChainId) -> &'static str {
@@ -902,10 +902,10 @@ fn backup_attention_style(
     }
 }
 
-/// `.attn`: one line in the sidebar, a warn dot, "No Recovery Kit" in
+/// `.attn`: one row in the sidebar, a warn dot, the backup status in
 /// the ink and "Review" in the muted ink, on the 13px step. The warning
 /// lives in the dot; the row has no box (see [`backup_attention_style`]).
-fn backup_attention<'a>() -> Element<'a, Message> {
+fn backup_attention<'a>(label: &'static str) -> Element<'a, Message> {
     let dot = container(Space::new())
         .width(BACKUP_ATTENTION_DOT)
         .height(BACKUP_ATTENTION_DOT)
@@ -922,7 +922,7 @@ fn backup_attention<'a>() -> Element<'a, Message> {
         // The label takes the room that is left and wraps there only when it
         // must, so a long translation ("Sin Kit de recuperación") never
         // pushes "Review" out of the row at the compact sidebar width.
-        text(localized_copy("No Recovery Kit"))
+        text(localized_copy(label))
             .size(BACKUP_ATTENTION_SIZE)
             .font(font::MEDIUM)
             .width(Length::Fill)
@@ -1026,7 +1026,9 @@ fn append_marketplace_rows<'a>(
         "Marketplace",
         Some(NavIcon::Font(shop_icon())),
         matches!(menu, Menu::Marketplace(_)),
-        Some(Message::Menu(super::primary::marketplace_landing_menu(ctx))),
+        Some(Message::Menu(super::marketplace::marketplace_landing_menu(
+            ctx,
+        ))),
         false,
         None,
     ));
@@ -1121,7 +1123,7 @@ pub fn sidebar<'a>(menu: &Menu, ctx: &NavContext<'a>, state: ShellState) -> Elem
     sidebar = sidebar
         .push(top)
         .push(scrollable(middle).id(MIDDLE_SCROLL_ID).height(Length::Fill))
-        .push_maybe(state.backup_attention.then(backup_attention))
+        .push_maybe(state.backup_attention.map(backup_attention))
         .push(foot);
     // `.side { border-right: 1px solid var(--rule) }`: the rail's one edge,
     // painted over the rail's fill as a CSS border is.
@@ -1420,7 +1422,7 @@ mod backup_strip_style_tests {
             ("light", theme::Theme::light()),
         ] {
             let rail = theme.colors.shell.rail;
-            let view: Element<'_, Message> = container(backup_attention())
+            let view: Element<'_, Message> = container(backup_attention("No Recovery Kit"))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(|t: &theme::Theme| container::Style {
@@ -1499,21 +1501,35 @@ mod backup_strip_style_tests {
             (
                 coincube_ui::locale::Language::English,
                 "No Recovery Kit",
+                "No Recovery Kit",
                 "Review",
             ),
             (
                 coincube_ui::locale::Language::Spanish,
+                "No Recovery Kit",
                 "Sin Kit de recuperación",
                 "Revisar",
             ),
+            (
+                coincube_ui::locale::Language::English,
+                "Kit not checked",
+                "Kit not checked",
+                "Review",
+            ),
+            (
+                coincube_ui::locale::Language::Spanish,
+                "Kit not checked",
+                "Kit sin comprobar",
+                "Revisar",
+            ),
         ];
-        for (width, (language, label, review)) in [FULL_WIDTH, COMPACT_WIDTH]
+        for (width, (language, source_label, label, review)) in [FULL_WIDTH, COMPACT_WIDTH]
             .iter()
             .copied()
             .flat_map(|width| cases.iter().copied().map(move |case| (width, case)))
         {
             let texts = coincube_ui::locale::render_in(language, || {
-                let mut element = backup_attention();
+                let mut element = backup_attention(source_label);
                 let mut tree = Tree::new(element.as_widget());
                 let node = element.as_widget_mut().layout(
                     &mut tree,

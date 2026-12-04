@@ -6,8 +6,6 @@ use crate::{
 use bitcoin::Amount;
 use iced::{widget::button, Alignment, Length};
 
-use chrono::{DateTime, Local, Utc};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionDirection {
     Incoming,
@@ -15,19 +13,10 @@ pub enum TransactionDirection {
     SelfTransfer,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum TransactionBadge {
-    Unconfirmed,
-    Batch,
-    Recovery,
-}
-
 pub struct TransactionListItem<'a, T> {
     direction: TransactionDirection,
     label: Option<String>,
-    timestamp: Option<DateTime<Utc>>,
     time_ago: Option<String>,
-    badges: Vec<TransactionBadge>,
     amount: &'a Amount,
     bitcoin_unit: BitcoinDisplayUnit,
     fiat_amount: Option<String>,
@@ -48,9 +37,7 @@ impl<'a, T> TransactionListItem<'a, T> {
         Self {
             direction,
             label: None,
-            timestamp: None,
             time_ago: None,
-            badges: Vec::new(),
             amount,
             bitcoin_unit,
             fiat_amount: None,
@@ -66,23 +53,8 @@ impl<'a, T> TransactionListItem<'a, T> {
         self
     }
 
-    pub fn with_timestamp(mut self, timestamp: DateTime<Utc>) -> Self {
-        self.timestamp = Some(timestamp);
-        self
-    }
-
     pub fn with_time_ago(mut self, time_ago: String) -> Self {
         self.time_ago = Some(time_ago);
-        self
-    }
-
-    pub fn with_badge(mut self, badge: TransactionBadge) -> Self {
-        self.badges.push(badge);
-        self
-    }
-
-    pub fn with_badges(mut self, badges: Vec<TransactionBadge>) -> Self {
-        self.badges = badges;
         self
     }
 
@@ -118,52 +90,18 @@ impl<'a, T> TransactionListItem<'a, T> {
     where
         T: Clone + 'static,
     {
-        self.build_view(Some(on_press))
-    }
-
-    pub fn view_readonly(self) -> Container<'static, T>
-    where
-        T: Clone + 'static,
-    {
-        self.build_view(None)
-    }
-
-    fn build_view(self, on_press: Option<T>) -> Container<'static, T>
-    where
-        T: Clone + 'static,
-    {
         let mut info_column = Column::new().spacing(5);
 
         if let Some(label) = self.label {
             info_column = info_column.push(text::p1_regular(label));
         }
 
-        // An unconfirmed payment has no timestamp, so surface its badge here —
-        // left-justified in the slot where the date normally sits — rather than
-        // over on the right next to the amount, which reads as more intuitive.
-        // The self-transfer pill joins it there, leaving the amount slot free
-        // to show what was actually moved.
-        let has_unconfirmed = self.badges.contains(&TransactionBadge::Unconfirmed);
         let is_self_transfer = self.direction == TransactionDirection::SelfTransfer;
 
         let mut status_row = Row::new().spacing(8).align_y(Alignment::Center);
         let mut has_status = false;
-        if let Some(timestamp) = self.timestamp {
-            status_row = status_row.push(
-                text::p2_regular({
-                    let local = timestamp.with_timezone(&Local);
-                    local
-                        .format(&crate::locale::date_pattern("%b. %d, %Y - %T", &local))
-                        .to_string()
-                })
-                .style(theme::text::secondary),
-            );
-            has_status = true;
-        } else if let Some(time_ago) = self.time_ago {
+        if let Some(time_ago) = self.time_ago {
             status_row = status_row.push(text::p2_regular(time_ago).style(theme::text::secondary));
-            has_status = true;
-        } else if has_unconfirmed {
-            status_row = status_row.push(badge::unconfirmed());
             has_status = true;
         }
         if let Some(status) = self.custom_status {
@@ -185,22 +123,6 @@ impl<'a, T> TransactionListItem<'a, T> {
             info_column,
         );
 
-        let mut content_row = Row::new()
-            .align_y(Alignment::Center)
-            .spacing(20)
-            .push(left_side);
-
-        for badge_type in self.badges {
-            let badge_elem = match badge_type {
-                // Rendered left-justified in the info column above (where the
-                // date would be), not on the right by the amount.
-                TransactionBadge::Unconfirmed => continue,
-                TransactionBadge::Batch => badge::batch(),
-                TransactionBadge::Recovery => badge::recovery(),
-            };
-            content_row = content_row.push(badge_elem);
-        }
-
         let amount_column = transaction_amount(
             self.direction,
             self.bitcoin_unit,
@@ -209,18 +131,18 @@ impl<'a, T> TransactionListItem<'a, T> {
             self.fiat_amount,
         );
 
-        content_row = content_row.push(amount_column);
+        let content_row = Row::new()
+            .align_y(Alignment::Center)
+            .spacing(20)
+            .push(left_side)
+            .push(amount_column);
 
-        if let Some(on_press) = on_press {
-            Container::new(
-                button(content_row.padding(10))
-                    .on_press(on_press)
-                    .style(theme::button::transparent_border),
-            )
-            .style(theme::card::simple)
-        } else {
-            Container::new(content_row.padding(10)).style(theme::card::simple)
-        }
+        Container::new(
+            button(content_row.padding(10))
+                .on_press(on_press)
+                .style(theme::button::transparent_border),
+        )
+        .style(theme::card::simple)
     }
 }
 

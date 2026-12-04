@@ -268,29 +268,13 @@ pub async fn reconcile_cube_vault_members(
     .attached
 }
 
-/// Whether a recovery path is the Safety Net: the maximum timelock, held only
-/// by provider keys. Shared by the Vault settings view (which names the path)
-/// and the sealed key role (which tells a phone its key sits there), so the
-/// two cannot drift. The installer's own view (`installer/view/mod.rs`) has an
-/// older copy of the test over its in-progress key list; it is not a source
-/// for a role.
-pub(crate) fn is_safety_net_path(
-    sequence: u16,
-    keys: &[Fingerprint],
-    is_provider_key: impl Fn(&Fingerprint) -> bool,
-) -> bool {
-    sequence == u16::MAX && keys.iter().all(is_provider_key)
-}
-
 /// Each descriptor signer's role: Primary by membership of the primary path;
-/// otherwise Safety Net or Recovery by the path it sits in
-/// ([`is_safety_net_path`]).
+/// otherwise Recovery.
 ///
 /// A key sits in one path as Vaults are built today. If one is ever in two,
 /// the first wins (primary, then recovery paths by timelock) and it is logged.
 pub(crate) fn key_roles(
     descriptor: &CoincubeDescriptor,
-    is_provider_key: impl Fn(&Fingerprint) -> bool,
 ) -> std::collections::HashMap<Fingerprint, KeyRole> {
     let policy = descriptor.policy();
     let mut roles = std::collections::HashMap::new();
@@ -311,16 +295,11 @@ pub(crate) fn key_roles(
         place(fingerprint, KeyRole::Primary);
     }
     // `recovery_paths` is ordered by timelock.
-    for (sequence, path) in policy.recovery_paths().iter() {
+    for path in policy.recovery_paths().values() {
         let mut keys: Vec<Fingerprint> = path.thresh_origins().1.into_keys().collect();
         keys.sort();
-        let role = if is_safety_net_path(*sequence, &keys, &is_provider_key) {
-            KeyRole::SafetyNet
-        } else {
-            KeyRole::Recovery
-        };
         for fingerprint in keys {
-            place(fingerprint, role);
+            place(fingerprint, KeyRole::Recovery);
         }
     }
     roles
@@ -817,10 +796,7 @@ mod key_role_tests {
     }
 
     fn roles() -> HashMap<Fingerprint, KeyRole> {
-        key_roles(
-            &CoincubeDescriptor::from_str(RECOVERY_DESC).unwrap(),
-            |_| false,
-        )
+        key_roles(&CoincubeDescriptor::from_str(RECOVERY_DESC).unwrap())
     }
 
     /// A phone: its transport secret (which only the phone holds) and key.
@@ -897,42 +873,6 @@ mod key_role_tests {
         assert_eq!(roles.get(&fp(PRIMARY)), Some(&KeyRole::Primary));
         assert_eq!(roles.get(&fp(RECOVERY)), Some(&KeyRole::Recovery));
         assert_eq!(roles.len(), 2);
-    }
-
-    /// The Safety Net rule the Vault settings view names a path by: the
-    /// maximum timelock, held only by provider keys.
-    #[test]
-    fn safety_net_is_the_maximum_timelock_held_only_by_provider_keys() {
-        let a = fp("aaaaaaaa");
-        let b = fp("bbbbbbbb");
-        let only_a = |f: &Fingerprint| *f == a;
-        assert!(is_safety_net_path(u16::MAX, &[a], only_a));
-        assert!(
-            !is_safety_net_path(u16::MAX, &[a, b], only_a),
-            "a non-provider key"
-        );
-        assert!(
-            !is_safety_net_path(u16::MAX - 1, &[a], only_a),
-            "not the maximum"
-        );
-        assert!(!is_safety_net_path(10, &[a], only_a));
-        assert!(!is_safety_net_path(u16::MAX, &[b], only_a));
-
-        // A descriptor whose recovery path is that path gives its key the
-        // Safety Net role; the same path held by an ordinary key is Recovery.
-        let desc = CoincubeDescriptor::from_str(
-            &RECOVERY_DESC
-                .split('#')
-                .next()
-                .unwrap()
-                .replace("older(10)", "older(65535)"),
-        )
-        .unwrap();
-        let as_provider = key_roles(&desc, |f| *f == fp(RECOVERY));
-        assert_eq!(as_provider.get(&fp(RECOVERY)), Some(&KeyRole::SafetyNet));
-        assert_eq!(as_provider.get(&fp(PRIMARY)), Some(&KeyRole::Primary));
-        let ordinary = key_roles(&desc, |_| false);
-        assert_eq!(ordinary.get(&fp(RECOVERY)), Some(&KeyRole::Recovery));
     }
 
     #[test]
