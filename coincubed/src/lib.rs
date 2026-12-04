@@ -1199,6 +1199,10 @@ pub struct DaemonControl {
     // hold one call there while another runs.
     #[cfg(test)]
     after_spend_read: Option<sync::Arc<dyn Fn() + Send + Sync>>,
+    // Called by a save or a deletion just before it asks for
+    // `spend_store_lock`, so a test knows that call has got that far.
+    #[cfg(test)]
+    before_spend_store_lock: Option<sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DaemonControl {
@@ -1229,6 +1233,8 @@ impl DaemonControl {
             spend_store_lock: Default::default(),
             #[cfg(test)]
             after_spend_read: None,
+            #[cfg(test)]
+            before_spend_store_lock: None,
         }
     }
 

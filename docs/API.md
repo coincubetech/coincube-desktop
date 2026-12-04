@@ -306,8 +306,9 @@ Store the PSBT of a Spend transaction in database, updating it if it already exi
 Will merge the partial signatures for all inputs if a PSBT for a transaction with the same txid
 exists in DB.
 
-Calls are applied one at a time by a daemon, `delspendtx` included: of two overlapping calls for
-the same transaction, the second merges into what the first stored.
+A daemon applies `updatespend` and `delspendtx` calls one at a time. Of two overlapping
+`updatespend` calls for the same transaction, the second merges into what the first stored. A
+`delspendtx` that overlaps an `updatespend` runs after it and removes the stored transaction.
 
 #### Request
 
