@@ -348,6 +348,28 @@ pub fn pack(
     pack_with_params(seed, wallet, password, cube_id, created_at, PACK_PARAMS)
 }
 
+fn validate_wallet_for_pack(
+    wallet: &RecoveredWalletBlob,
+    seed: &SeedBlob,
+) -> Result<(), KitFileError> {
+    let (version, expected) = match wallet {
+        RecoveredWalletBlob::Vault(blob) => (blob.version, BLOB_VERSION),
+        RecoveredWalletBlob::Imported(blob) => (blob.version, IMPORTED_BLOB_VERSION),
+    };
+    if version != expected {
+        return Err(KitFileError::Write(format!(
+            "wallet descriptor blob version {version} is not the version this client writes"
+        )));
+    }
+    let cube = wallet_cube(wallet);
+    if cube.0 != seed.cube.uuid || cube.1 != seed.cube.network {
+        return Err(KitFileError::Write(
+            "the wallet descriptor belongs to another Cube or network".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn pack_with_params(
     seed: &SeedBlob,
     wallet: Option<&RecoveredWalletBlob>,
@@ -375,21 +397,7 @@ fn pack_with_params(
         )));
     }
     if let Some(wallet) = wallet {
-        let (version, expected) = match wallet {
-            RecoveredWalletBlob::Vault(blob) => (blob.version, BLOB_VERSION),
-            RecoveredWalletBlob::Imported(blob) => (blob.version, IMPORTED_BLOB_VERSION),
-        };
-        if version != expected {
-            return Err(KitFileError::Write(format!(
-                "wallet descriptor blob version {version} is not the version this client writes"
-            )));
-        }
-        let cube = wallet_cube(wallet);
-        if cube.0 != seed.cube.uuid || cube.1 != seed.cube.network {
-            return Err(KitFileError::Write(
-                "the wallet descriptor belongs to another Cube or network".to_string(),
-            ));
-        }
+        validate_wallet_for_pack(wallet, seed)?;
     }
 
     // The serialized seed blob is a second copy of the phrase, so it is wiped
