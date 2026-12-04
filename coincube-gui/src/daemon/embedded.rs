@@ -552,12 +552,18 @@ impl Daemon for EmbeddedDaemon {
     }
 
     async fn start_rescan(&self, t: u32) -> Result<(), DaemonError> {
-        self.command(|daemon| {
-            daemon
+        let mut handle = self.handle.clone().lock_owned().await;
+        // The poller can hold the backend lock during its initial scan. Keep
+        // the command serialized with shutdown without blocking the UI thread.
+        tokio::task::spawn_blocking(move || match handle.as_mut() {
+            Some(DaemonHandle::Controller { control, .. }) => control
                 .start_rescan(t)
-                .map_err(|e| DaemonError::Unexpected(e.to_string()))
+                .map_err(|e| DaemonError::Unexpected(e.to_string())),
+            Some(_) => Err(DaemonError::ClientNotSupported),
+            None => Err(DaemonError::DaemonStopped),
         })
         .await
+        .map_err(|e| DaemonError::Unexpected(format!("Rescan worker failed: {e}")))?
     }
 
     async fn replay_wallet_records(&self) -> Result<(), DaemonError> {
