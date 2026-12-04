@@ -314,6 +314,10 @@ pub fn lock_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F47B}')
 }
 
+pub fn file_earmark_icon<'a>() -> Text<'a> {
+    bootstrap_icon('\u{F373}')
+}
+
 pub fn check_circle_icon<'a>() -> Text<'a> {
     bootstrap_icon('\u{F26B}')
 }

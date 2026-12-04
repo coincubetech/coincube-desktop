@@ -1,6 +1,7 @@
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
 pub mod editor;
+pub mod recovery_kit_file;
 
 use async_hwi::utils::extract_keys_and_template;
 use coincube_ui::locale::Text as CopyText;
@@ -2755,15 +2756,89 @@ fn restore_cube_availability(
     (available, availability)
 }
 
+/// A Cube whose Recovery Kit check failed: a container (not a pressable
+/// row) with its own Retry, so Retry never sits inside a button.
+fn restore_cube_failed_row<'a>(
+    ui_instance: u64,
+    c: &crate::installer::step::recovery_kit_restore::RestoreCubeCandidate,
+    error: &str,
+    retrying: bool,
+) -> Element<'a, Message> {
+    use crate::installer::message::RecoveryKitRestoreMsg;
+    let id = c.id;
+    let retry = button::secondary_action(
+        format!("tenshu.installer.restore.{ui_instance}.cube.{id}.retry"),
+        None,
+        if retrying {
+            coincube_ui::locale::copy("Checking…")
+        } else {
+            coincube_ui::locale::copy("Retry")
+        },
+        Message::FocusAction,
+    )
+    .on_press_maybe((!retrying).then_some(Message::RecoveryKitRestore(
+        RecoveryKitRestoreMsg::RetryCubeStatus(id),
+    )));
+    let text_col = Column::new()
+        .spacing(4)
+        .width(Length::Fill)
+        .push(p2_regular(format!("○  {}", c.name)).style(theme::text::primary))
+        .push(
+            Row::new()
+                .spacing(6)
+                .align_y(iced::Alignment::Center)
+                .push(icon::warning_icon().size(13).style(theme::text::warning))
+                .push(
+                    p2_regular(localized_copy("Couldn't check Recovery Kit"))
+                        .style(theme::text::warning),
+                ),
+        )
+        .push(
+            p2_regular(coincube_ui::locale::notice(error.to_owned())).style(theme::text::secondary),
+        );
+    card::outlined(
+        Row::new()
+            .spacing(16)
+            .align_y(iced::Alignment::Center)
+            .push(text_col)
+            .push(retry.width(Length::Shrink)),
+    )
+    .padding([10, 18])
+    .width(Length::Fill)
+    // Outlined like the other rows, tinted with the warn colour.
+    .style(|t: &theme::Theme| {
+        let mut style = theme::card::outlined(t);
+        style.background = Some(
+            iced::Color {
+                a: 0.07,
+                ..t.colors.shell.warn
+            }
+            .into(),
+        );
+        style
+    })
+    .into()
+}
+
 fn restore_cube_choice<'a>(
     ui_instance: u64,
     scope: crate::installer::step::RestoreScope,
     c: &crate::installer::step::recovery_kit_restore::RestoreCubeCandidate,
     selected: &Option<u64>,
-) -> Action<'a, Message> {
+) -> Element<'a, Message> {
     use crate::installer::message::RecoveryKitRestoreMsg;
-    let (available, availability) = restore_cube_availability(scope, &c.status);
+    use crate::installer::step::recovery_kit_restore::KitStatusProbe;
     let id = c.id;
+    let status = match &c.status {
+        KitStatusProbe::Loaded(s) => s,
+        KitStatusProbe::Failed { error } => {
+            return restore_cube_failed_row(ui_instance, c, error, false);
+        }
+        KitStatusProbe::Retrying { last_error } => {
+            return restore_cube_failed_row(ui_instance, c, last_error, true);
+        }
+    };
+    let (available, availability) = restore_cube_availability(scope, status);
     let chosen = *selected == Some(id);
     let row_text = Column::new()
         .spacing(4)
@@ -2805,6 +2880,7 @@ fn restore_cube_choice<'a>(
     .on_press_maybe(available.then_some(Message::RecoveryKitRestore(
         RecoveryKitRestoreMsg::SelectCube(id),
     )))
+    .into()
 }
 
 fn restore_cube_picker<'a>(
@@ -3210,10 +3286,12 @@ mod tests {
             uuid: format!("cube-{id}"),
             name: name.to_string(),
             network: "bitcoin".to_string(),
-            status: recovery_status(
-                has_recovery_kit,
-                has_encrypted_seed,
-                has_encrypted_wallet_descriptor,
+            status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
+                recovery_status(
+                    has_recovery_kit,
+                    has_encrypted_seed,
+                    has_encrypted_wallet_descriptor,
+                ),
             ),
         }
     }
@@ -4300,15 +4378,17 @@ mod node_management_chain_tests {
             uuid: "cube-7".into(),
             name: "Everyday".into(),
             network: "mainnet".into(),
-            status: crate::services::coincube::RecoveryKitStatus {
-                has_recovery_kit: true,
-                has_encrypted_seed: true,
-                has_encrypted_wallet_descriptor: true,
-                encryption_scheme: "aes-256-gcm".into(),
-                created_at: None,
-                updated_at: None,
-                owner_self: None,
-            },
+            status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
+                crate::services::coincube::RecoveryKitStatus {
+                    has_recovery_kit: true,
+                    has_encrypted_seed: true,
+                    has_encrypted_wallet_descriptor: true,
+                    encryption_scheme: "aes-256-gcm".into(),
+                    created_at: None,
+                    updated_at: None,
+                    owner_self: None,
+                },
+            ),
         }
     }
 
@@ -4527,15 +4607,17 @@ mod node_management_chain_tests {
             uuid: "cube-7".into(),
             name: "Everyday".into(),
             network: "mainnet".into(),
-            status: crate::services::coincube::RecoveryKitStatus {
-                has_recovery_kit: true,
-                has_encrypted_seed: true,
-                has_encrypted_wallet_descriptor: true,
-                encryption_scheme: "aes-256-gcm".into(),
-                created_at: None,
-                updated_at: None,
-                owner_self: None,
-            },
+            status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
+                crate::services::coincube::RecoveryKitStatus {
+                    has_recovery_kit: true,
+                    has_encrypted_seed: true,
+                    has_encrypted_wallet_descriptor: true,
+                    encryption_scheme: "aes-256-gcm".into(),
+                    created_at: None,
+                    updated_at: None,
+                    owner_self: None,
+                },
+            ),
         };
         let email = form::Value {
             value: "user@example.com".into(),
@@ -4602,7 +4684,11 @@ mod node_management_chain_tests {
         }
 
         let mut unavailable = candidate;
-        unavailable.status.has_encrypted_seed = false;
+        if let crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(s) =
+            &mut unavailable.status
+        {
+            s.has_encrypted_seed = false;
+        }
         let phase = RestorePhase::CubePicker {
             cubes: vec![unavailable],
             selected: None,
@@ -4648,6 +4734,169 @@ mod node_management_chain_tests {
         assert!(
             messages.is_empty(),
             "Next must not confirm without a selection"
+        );
+    }
+
+    #[test]
+    fn recovery_failed_row_retry_is_the_only_action_and_disables_while_checking() {
+        use crate::installer::message::RecoveryKitRestoreMsg;
+        use crate::installer::step::recovery_kit_restore::KitStatusProbe;
+
+        let mut candidate = restore_candidate();
+        candidate.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        for key in [keyboard::key::Named::Enter, keyboard::key::Named::Space] {
+            let messages = activate_node_action(
+                restore_cube_choice(42, RestoreScope::Full, &candidate, &None),
+                "tenshu.installer.restore.42.cube.7.retry",
+                keyboard::Key::Named(key),
+                true,
+            );
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::RecoveryKitRestore(
+                    RecoveryKitRestoreMsg::RetryCubeStatus(7)
+                )]
+            ));
+        }
+        // A stale selection on the failed row does not make it pressable.
+        let messages = activate_node_action(
+            restore_cube_choice(42, RestoreScope::Full, &candidate, &Some(7)),
+            "tenshu.installer.restore.42.cube.7",
+            keyboard::Key::Named(keyboard::key::Named::Enter),
+            false,
+        );
+        assert!(messages.is_empty());
+
+        candidate.status = KitStatusProbe::Retrying {
+            last_error: "HTTP 503".into(),
+        };
+        let messages = activate_node_action(
+            restore_cube_choice(42, RestoreScope::Full, &candidate, &None),
+            "tenshu.installer.restore.42.cube.7.retry",
+            keyboard::Key::Named(keyboard::key::Named::Enter),
+            false,
+        );
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn recovery_failed_row_explains_the_error_in_both_languages() {
+        use coincube_ui::locale::{render_in, Language};
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let candidate = restore_candidate();
+        for (language, reason, detail, retry, checking) in [
+            (
+                Language::English,
+                "Couldn't check Recovery Kit",
+                "The request timed out.",
+                "Retry",
+                "Checking…",
+            ),
+            (
+                Language::Spanish,
+                "No se pudo comprobar el Kit de recuperación",
+                "Se agotó el tiempo de espera de la solicitud.",
+                "Reintentar",
+                "Comprobando…",
+            ),
+        ] {
+            for retrying in [false, true] {
+                render_in(language, || {
+                    let mut element =
+                        restore_cube_failed_row(42, &candidate, "The request timed out.", retrying);
+                    let mut tree = Tree::new(element.as_widget());
+                    let node = element.as_widget_mut().layout(
+                        &mut tree,
+                        &renderer,
+                        &layout::Limits::new(Size::ZERO, Size::new(600.0, 400.0)),
+                    );
+                    let mut labels = Labels::default();
+                    element.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &mut labels,
+                    );
+                    for expected in [reason, detail, if retrying { checking } else { retry }] {
+                        assert!(
+                            labels.0.iter().any(|label| label == expected),
+                            "missing {} in {:?}",
+                            expected,
+                            labels.0
+                        );
+                    }
+                    assert!(!labels.0.iter().any(|label| label == "No Recovery Kit"));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn failed_recovery_row_offers_retry_and_cannot_be_selected() {
+        use crate::installer::{
+            message::RecoveryKitRestoreMsg,
+            step::recovery_kit_restore::{KitStatusProbe, RestoreCubeCandidate},
+        };
+
+        let email = restore_email();
+        let otp = form::Value::default();
+        let picker = |status: KitStatusProbe| RestorePhase::CubePicker {
+            cubes: vec![RestoreCubeCandidate {
+                id: 7,
+                uuid: "cube-7".into(),
+                name: "Family Vault".into(),
+                network: "mainnet".into(),
+                status,
+            }],
+            selected: None,
+        };
+        let press = |phase: &RestorePhase, target: &str| {
+            activate_node_action(
+                recovery_kit_restore(
+                    (1, 8),
+                    42,
+                    RestoreScope::Full,
+                    "mainnet",
+                    phase,
+                    &email,
+                    &otp,
+                    "",
+                    false,
+                    None,
+                ),
+                target,
+                keyboard::Key::Named(keyboard::key::Named::Enter),
+                false,
+            )
+        };
+
+        let failed = picker(KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        });
+        assert!(matches!(
+            press(&failed, "tenshu.installer.restore.42.cube.7.retry").as_slice(),
+            [Message::RecoveryKitRestore(
+                RecoveryKitRestoreMsg::RetryCubeStatus(7)
+            )]
+        ));
+        assert!(
+            press(&failed, "tenshu.installer.restore.42.cube.7").is_empty(),
+            "a failed row is not a selectable Cube"
+        );
+
+        let retrying = picker(KitStatusProbe::Retrying {
+            last_error: "HTTP 503".into(),
+        });
+        assert!(
+            press(&retrying, "tenshu.installer.restore.42.cube.7.retry").is_empty(),
+            "Retry is disabled while the check is in flight"
         );
     }
 

@@ -36,6 +36,7 @@ mod transfer_destination;
 // the Overview Transfer's "Another Cube…" route (Vault to Vault).
 mod transfer_destination_loader;
 mod unswept_notice;
+pub(crate) mod vault_kit;
 pub mod view;
 pub mod wallet;
 pub mod wallets;
@@ -848,6 +849,9 @@ pub struct App {
     /// this Cube; cleared on accept/decline. The durable "answered" record lives
     /// in `CubeSettings::recovery_alerts_prompt_answered`.
     show_recovery_alerts_prompt: bool,
+    /// Vault creation's "Update your Recovery Kit" step, holding the window
+    /// over the new Vault until it is skipped or done (CDSK-34).
+    vault_kit: Option<Box<vault_kit::VaultKit>>,
     /// Set once the session's Stable Balance reconcile has been kicked off
     /// (on the first Spark `Synced`), so later sync ticks don't repeat it.
     /// See [`reconcile_stable_balance`] for what the reconcile decides.
@@ -3395,7 +3399,7 @@ impl App {
             switcher_open: self.cache.cube_switcher_open,
             connect_open: self.cache.connect_panel_open,
             lock_confirmation: self.cache.cube_lock_confirmation,
-            backup_attention: false,
+            backup_attention: None,
         })
     }
 
@@ -3971,6 +3975,7 @@ impl App {
             vault_arrivals_armed: false,
             vault_coins_seen: HashSet::new(),
             show_recovery_alerts_prompt: false,
+            vault_kit: None,
             spark_stable_balance_reconciled: false,
             spark_nickname_in_flight: None,
             spark_nickname_queued: None,
@@ -4149,6 +4154,14 @@ impl App {
                 .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                 .clone(),
             recovery_kit_password_backed_up: cube_settings.recovery_kit_password_backed_up,
+            recovery_kit_file: cube_settings.recovery_kit_file.clone(),
+            recovery_kit_connect_holds: cube_settings.recovery_kit_connect_holds,
+            passkey_cube: cube_settings.is_passkey_cube(),
+            connect_registered: cube_settings.is_connect_registered(),
+            created_with_recovery_kit: cube_settings
+                .creation_recovery_kit
+                .as_ref()
+                .is_some_and(|kit| kit.has_seed),
             ..Default::default()
         };
 
@@ -4273,6 +4286,7 @@ impl App {
                 vault_arrivals_armed: false,
                 vault_coins_seen: HashSet::new(),
                 show_recovery_alerts_prompt: false,
+                vault_kit: None,
                 spark_stable_balance_reconciled: false,
                 spark_nickname_in_flight: None,
                 spark_nickname_queued: None,
@@ -7128,6 +7142,9 @@ impl App {
                     .recovery_kit_last_backed_up_keychain_descriptor_fingerprint = cube
                     .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                     .clone();
+                self.cache.recovery_kit_file = cube.recovery_kit_file.clone();
+                self.cache.recovery_kit_connect_holds = cube.recovery_kit_connect_holds;
+                self.cache.connect_registered = cube.is_connect_registered();
                 self.cube_settings = cube.clone();
                 self.panels.global_home.imported_installed = self
                     .cube_settings
@@ -10072,24 +10089,6 @@ impl App {
                 }
             }
 
-            // Intercept the mnemonic backup completion so the "not backed up"
-            // warning banners on the Vault home screens disappear
-            // immediately. Route the message directly to the global settings
-            // panel (rather than `current_mut()`) so the backup flow still
-            // transitions to Completed and scrubs `backup_mnemonic` even if
-            // the user navigated away from Settings before the async write
-            // resolved.
-            msg @ Message::View(view::Message::Settings(
-                view::SettingsMessage::BackupMasterSeedUpdated,
-            )) => {
-                self.cache.current_cube_backed_up = true;
-                self.cube_settings.backed_up = true;
-                return self
-                    .panels
-                    .global_settings
-                    .update(self.daemon.clone(), &self.cache, msg);
-            }
-
             // Cube Recovery Kit dispatch. Handled at App level because
             // the handler needs the authenticated CoincubeClient, the
             // Connect numeric cube id, and the live Wallet — none of
@@ -10098,6 +10097,17 @@ impl App {
             // pattern at `state/connect/cube_members.rs:79`.
             Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(msg))) => {
                 return self.route_recovery_kit(msg);
+            }
+
+            // Vault creation's "Update your Recovery Kit" (CDSK-34).
+            Message::View(view::Message::VaultKit(msg)) => {
+                return self.route_vault_kit(msg);
+            }
+
+            // Backup › Advanced › Vault descriptor: the App holds the Vault
+            // whose descriptor is shown.
+            Message::View(view::Message::Settings(view::SettingsMessage::VaultDescriptor(msg))) => {
+                return self.route_vault_descriptor(msg);
             }
 
             // Inline Cube rename on Settings → Display & appearance. Mirrors
@@ -10684,6 +10694,9 @@ impl App {
     }
 
     fn active_panel_view(&self) -> Element<'_, view::Message> {
+        if let Some(view) = self.vault_kit_view() {
+            return view;
+        }
         let journey = self
             .panels
             .imported_bitcoin
@@ -22570,9 +22583,10 @@ mod recovery_settings_routing_tests {
             app.panels.global_settings.recovery_kit.status_loading = true;
             app.panels.global_settings.recovery_kit.status_stale = true;
             drop(app.update(Message::View(view::Message::Settings(
-                view::SettingsMessage::RecoveryKit(view::RecoveryKitMessage::StatusLoaded(Ok(
-                    None,
-                ))),
+                view::SettingsMessage::RecoveryKit(view::RecoveryKitMessage::StatusLoaded(
+                    Ok(None),
+                    0,
+                )),
             ))));
             let card = &app.panels.global_settings.recovery_kit;
             assert!(!card.status_loading);

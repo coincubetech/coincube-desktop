@@ -3863,6 +3863,7 @@ impl Tab {
         // is registered for the account; the Connect-tab sign-in
         // flow handles that registration.)
         let connect_auth = saved_connect_session(&datadir, cache.chain());
+        let offer_vault_kit_update = loader.offer_vault_kit_update;
 
         let admitted_app = App::new(
             cache,
@@ -3878,7 +3879,7 @@ impl Tab {
         );
         // App::new consumes only its exact target. Never leave a
         // staged operation globally armed after an error.
-        let (app, command) = match admitted_app {
+        let (mut app, command) = match admitted_app {
             Ok(app) => app,
             Err(error) => {
                 let error = match error {
@@ -3888,6 +3889,9 @@ impl Tab {
                 return Break(Task::done(Message::Load(loader::Message::App(Err(error)))));
             }
         };
+        if offer_vault_kit_update {
+            app.open_vault_kit_update();
+        }
         self.state = State::App(app);
         Continue(command.map(Message::Run))
     }
@@ -4622,7 +4626,7 @@ impl Tab {
             .bitcoin_import
             .as_ref()
             .is_some_and(|i| i.active_attachment().is_some());
-        let (loader, command) = if imported {
+        let (mut loader, command) = if imported {
             Loader::new_imported(
                 i.datadir.clone(),
                 cfg,
@@ -4657,6 +4661,9 @@ impl Tab {
                 restored_spark_backend.or_else(|| i.spark_backend.clone()),
             )
         };
+        // A Vault Create Vault has just made opens with "Update your
+        // Recovery Kit" over it. Restores, claims and imports don't.
+        loader.offer_vault_kit_update = !imported && i.creates_vault();
         self.state = State::Loader(loader);
         command.map(Message::Load)
     }
@@ -4964,6 +4971,10 @@ impl Tab {
         let (mut home, command) = Home::new(i.destination_path(), Some(network));
         if let Some(destination) = i.take_restore_exit() {
             home.open_restore_destination(destination);
+        }
+        // A kit file whose Cube is already here: open that Cube.
+        if let Some(cube_id) = i.take_restore_open_cube() {
+            home.open_cube_when_listed(cube_id);
         }
         self.state = State::Home(home);
         command.map(Message::Launch)
@@ -7379,7 +7390,6 @@ mod migration_warning_tests {
             },
             page: 0,
             selected_slot: 0,
-            backup: "Status unknown",
             connect: String::new(),
             wallets: "Not yet known".into(),
             peers: Vec::new(),
@@ -10201,7 +10211,6 @@ mod opening_tests {
             },
             page: 0,
             selected_slot: 0,
-            backup: "Status unknown",
             connect: String::new(),
             wallets: "Not yet known".into(),
             peers: Vec::new(),
@@ -11388,6 +11397,86 @@ mod duress_clear_check_tests {
             .unwrap();
         drop(tab.update(Message::Duress(DuressMsg::StateChecked(Some(false)))));
         assert_cleared(&tab, &root);
+    }
+}
+
+/// What a kit file restore hands back to the Launcher when it leaves the
+/// installer before anything is written.
+#[cfg(test)]
+mod kit_file_restore_exit_tests {
+    use super::*;
+    use crate::installer::step::recovery_kit_file_restore::tests as fixtures;
+    use crate::installer::{RestoreDestination, UserFlow};
+
+    fn installer_tab(root: &CoincubeDirectory) -> Tab {
+        let (installer, startup) = Installer::try_new_for_chain(
+            root.clone(),
+            fixtures::CHAIN,
+            UserFlow::RestoreFromRecoveryKitFile {
+                kit: fixtures::kit_source(fixtures::here(), true),
+            },
+            false,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        drop(startup);
+        Tab::new(1, State::Installer(Box::new(installer)))
+    }
+
+    fn root() -> CoincubeDirectory {
+        CoincubeDirectory::new(
+            std::env::temp_dir().join(format!("kit-file-exit-{}", uuid::Uuid::new_v4())),
+        )
+    }
+
+    #[tokio::test]
+    async fn open_it_returns_to_the_launcher_with_the_cube_to_open() {
+        let root = root();
+        let mut tab = installer_tab(&root);
+        drop(
+            tab.update(Message::Install(installer::Message::OpenExistingCube(
+                fixtures::CUBE_UUID.to_string(),
+            ))),
+        );
+        // The installer answers with its own leave.
+        assert!(matches!(tab.state, State::Installer(_)));
+        drop(tab.update(Message::Install(installer::Message::BackToApp(
+            fixtures::CHAIN.bitcoin_network(),
+        ))));
+        let State::Home(home) = &tab.state else {
+            panic!("back at the Launcher");
+        };
+        assert_eq!(
+            home.queued_after_installer(),
+            (Some(fixtures::CUBE_UUID), None)
+        );
+        assert!(!root.path().exists(), "nothing was restored");
+    }
+
+    #[tokio::test]
+    async fn choose_another_file_returns_to_the_file_step() {
+        let root = root();
+        let mut tab = installer_tab(&root);
+        drop(
+            tab.update(Message::Install(installer::Message::LeaveRestore(
+                RestoreDestination::KitFile,
+            ))),
+        );
+        drop(tab.update(Message::Install(installer::Message::BackToApp(
+            fixtures::CHAIN.bitcoin_network(),
+        ))));
+        let State::Home(home) = &tab.state else {
+            panic!("back at the Launcher");
+        };
+        assert_eq!(
+            home.queued_after_installer(),
+            (None, Some(RestoreDestination::KitFile))
+        );
+        assert!(!root.path().exists());
     }
 }
 
