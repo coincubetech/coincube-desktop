@@ -1320,12 +1320,19 @@ fn is_daemon_unreachable(e: &Error) -> bool {
 fn duress_enroll_network_dirs(
     root: &std::path::Path,
 ) -> Result<Vec<crate::dir::NetworkDirectory>, String> {
+    duress_enroll_network_dirs_with(root, |p| std::fs::metadata(p))
+}
+
+fn duress_enroll_network_dirs_with(
+    root: &std::path::Path,
+    mut metadata_fn: impl FnMut(&std::path::Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Vec<crate::dir::NetworkDirectory>, String> {
     let describe =
         |e: std::io::Error| format!("Couldn't read your data directory to find your Cubes ({e}).");
     let mut dirs = Vec::new();
     for entry in std::fs::read_dir(root).map_err(describe)? {
         let p = entry.map_err(describe)?.path();
-        let entry_meta = match std::fs::metadata(&p) {
+        let entry_meta = match metadata_fn(&p) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(describe(e)),
@@ -1333,7 +1340,7 @@ fn duress_enroll_network_dirs(
         if !entry_meta.is_dir() {
             continue;
         }
-        match std::fs::metadata(p.join(crate::app::settings::SETTINGS_FILE_NAME)) {
+        match metadata_fn(&p.join(crate::app::settings::SETTINGS_FILE_NAME)) {
             Ok(meta) if meta.is_file() => dirs.push(crate::dir::NetworkDirectory::new(p)),
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1836,18 +1843,19 @@ pub(crate) fn local_duress_arm_status(root: &std::path::Path) -> LocalDuressArmS
     let Ok(st) = crate::services::duress::DuressLocalState::load(root) else {
         return LocalDuressArmStatus::Unknown;
     };
-    if st.arming && !st.enrolled {
+    // Any in-flight or interrupted arming/disarming transition leaves marker
+    // state indeterminate — never claim confirmed Armed or Unarmed.
+    if st.arming {
         return LocalDuressArmStatus::Unknown;
     }
     if !st.is_locally_armed() {
         return LocalDuressArmStatus::Unarmed;
     }
     if st.armed_cube_ids.is_empty() {
-        // Legacy state file written before `armed_cube_ids` existed: preserve
-        // armed status across upgrades without falsely downgrading.
-        return LocalDuressArmStatus::Armed {
-            has_unarmed_cubes: false,
-        };
+        // Legacy state file written before `armed_cube_ids` existed: we cannot
+        // verify which local Cubes are actually armed without Cube IDs, so
+        // report `Unknown` rather than claiming full coverage on every Cube.
+        return LocalDuressArmStatus::Unknown;
     }
     let Ok(network_dirs) = duress_enroll_network_dirs(root) else {
         return LocalDuressArmStatus::Unknown;
@@ -2040,7 +2048,48 @@ pub(crate) async fn persist_duress_enrollment_in_session(
     //    hashes, roll those back too — otherwise Cubes stay armed (and would
     //    wipe on the duress PIN) while the matching enrollment state is missing.
     let armed_cube_ids: Vec<String> = armed_cubes.iter().map(|m| m.cube_id.clone()).collect();
-    if let Err(e) = persist_duress_local_state(&root, &duress_code, account_id, armed_cube_ids) {
+    if let Err(e) =
+        persist_duress_local_state(&root, &duress_code, account_id, armed_cube_ids.clone())
+    {
+        // Guard against `write_bytes_atomic` failing AFTER `std::fs::rename`
+        // already published the new state (e.g. parent-directory `sync_all`
+        // failed): blindly rolling back Cube markers when `duress-state.json`
+        // already records `enrolled = true, locally_armed = Some(true)` would
+        // leave the UI claiming armed Cubes while every slot holds a decoy.
+        let already_published = {
+            let _file = crate::services::duress::lock_state_file();
+            matches!(
+                crate::services::duress::DuressLocalState::load(&root),
+                Ok(st)
+                    if st.enrolled
+                        && !st.arming
+                        && st.locally_armed == Some(true)
+                        && st.armed_cube_ids == armed_cube_ids
+            )
+        };
+        if already_published {
+            if crate::services::duress::sync_path_and_parent(
+                &crate::services::duress::DuressLocalState::path(&root),
+            )
+            .is_ok()
+            {
+                crate::services::duress::enrollment_changed(&root);
+                return Ok(true);
+            }
+            // State was published on disk but syncing failed: leave markers
+            // intact and mark `arming = true` (best-effort) so status reports
+            // `Unknown` rather than falsely claiming armed Cubes with decoys.
+            {
+                let _file = crate::services::duress::lock_state_file();
+                if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&root) {
+                    st.arming = true;
+                    let _ = st.save(&root);
+                }
+            }
+            return Err(format!(
+                "Duress PIN was written, but confirming state durability on disk failed ({e})."
+            ));
+        }
         let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
         let still_armed = rollback_duress_markers(&armed_cubes);
         return Err(describe_rollback(e, still_armed, lost));
@@ -15989,25 +16038,8 @@ mod duress_chain_identity_tests {
         .unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn unreadable_network_dir_returns_err_and_unknown_arm_status() {
-        use std::os::unix::fs::PermissionsExt;
-
-        // Root bypasses POSIX DAC permission checks (chmod 0o000 would still
-        // succeed); skip cleanly if running as UID 0.
-        // SAFETY: POSIX geteuid has no arguments or memory ownership.
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-
-        struct RestorePerms(PathBuf);
-        impl Drop for RestorePerms {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-
         let root = temp_root("unreadable-network-dir");
         let cube = CubeSettings::new_with_raw_id(
             "armed-cube-1".to_string(),
@@ -16032,20 +16064,56 @@ mod duress_chain_identity_tests {
         );
 
         let bitcoin_dir = root.join("bitcoin");
-        let _restore = RestorePerms(bitcoin_dir.clone());
-        std::fs::set_permissions(&bitcoin_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let bitcoin_settings = bitcoin_dir.join(SETTINGS_FILE_NAME);
 
+        // Deterministic injection: `PermissionDenied` on `settings.json`
+        // metadata must surface `Err` rather than silently skipping `bitcoin/`.
+        let injected = duress_enroll_network_dirs_with(&root, |p| {
+            if p == bitcoin_settings {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected metadata permission denied",
+                ))
+            } else {
+                std::fs::metadata(p)
+            }
+        });
         assert!(
-            duress_enroll_network_dirs(&root).is_err(),
-            "duress_enroll_network_dirs must surface metadata PermissionDenied instead of skipping the directory"
-        );
-        assert_eq!(
-            local_duress_arm_status(&root),
-            LocalDuressArmStatus::Unknown,
-            "inaccessible network dir holding an armed Cube must resolve to Unknown, never Unarmed"
+            injected.is_err(),
+            "duress_enroll_network_dirs_with must surface metadata PermissionDenied"
         );
 
-        drop(_restore);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestorePerms(PathBuf);
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+
+            let _restore = RestorePerms(bitcoin_dir.clone());
+            std::fs::set_permissions(&bitcoin_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Guard against root / Linux `CAP_DAC_OVERRIDE` where chmod 0o000
+            // still permits `metadata()`.
+            if std::fs::metadata(&bitcoin_settings).is_err() {
+                assert!(
+                    duress_enroll_network_dirs(&root).is_err(),
+                    "duress_enroll_network_dirs must surface metadata PermissionDenied instead of skipping the directory"
+                );
+                assert_eq!(
+                    local_duress_arm_status(&root),
+                    LocalDuressArmStatus::Unknown,
+                    "inaccessible network dir holding an armed Cube must resolve to Unknown, never Unarmed"
+                );
+            }
+            drop(_restore);
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

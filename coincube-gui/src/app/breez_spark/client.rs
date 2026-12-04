@@ -39,7 +39,7 @@
 //! `Command` ensures the OS reaps it even if the graceful path fails.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -294,10 +294,84 @@ struct SparkClientInner {
     /// [`Event`] frame received from the bridge.
     event_tx: broadcast::Sender<Event>,
     child: Mutex<Option<Child>>,
+    /// Normalized Coincube data-directory root that owns this Spark bridge's
+    /// storage directory (`<root>/spark/...`), used for cross-process tracking
+    /// in `<root>/.runtime-subprocesses.json`.
+    datadir_root: Option<PathBuf>,
+    /// OS PID recorded in `<root>/.runtime-subprocesses.json` (0 when none or
+    /// already removed after confirmed exit).
+    tracked_pid: std::sync::atomic::AtomicU32,
+    /// True once the child process was confirmed exited/reaped.
+    reaped: std::sync::atomic::AtomicBool,
     /// True once `shutdown()` was called, the client was dropped, or
     /// the reader task detected that the bridge subprocess exited —
     /// further requests short-circuit with [`SparkClientError::BridgeUnavailable`].
     closed: ClosedFlag,
+}
+
+type LiveSparkClientList = Vec<(PathBuf, std::sync::Weak<SparkClientInner>)>;
+
+static LIVE_SPARK_CLIENTS: std::sync::OnceLock<std::sync::Mutex<LiveSparkClientList>> =
+    std::sync::OnceLock::new();
+
+fn live_spark_clients() -> &'static std::sync::Mutex<LiveSparkClientList> {
+    LIVE_SPARK_CLIENTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Derives the owning Coincube data-directory root from a Spark storage dir
+/// (`<root>/spark/<fp>` -> `<root>`, falling back to `storage_dir.parent()`).
+pub(crate) fn datadir_root_from_spark_storage_dir(storage_dir: &Path) -> Option<PathBuf> {
+    for ancestor in storage_dir.ancestors() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("spark") {
+            if let Some(parent) = ancestor.parent() {
+                if !parent.as_os_str().is_empty() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    storage_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+fn register_live_spark_client(root: &Path, inner: &Arc<SparkClientInner>) {
+    let key = crate::chain::normalized_path(root);
+    let mut clients = live_spark_clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    clients.retain(|(_, weak)| weak.strong_count() > 0);
+    clients.push((key, Arc::downgrade(inner)));
+}
+
+/// Shuts down EVERY live `SparkClient` in this process whose storage belongs
+/// to `root` (including sibling tabs/panes, not only the activating tab).
+/// Returns `true` only when every matching bridge process exited/reaped cleanly.
+pub(crate) async fn shutdown_all_spark_clients_for(
+    root: &Path,
+    rpc_timeout: Duration,
+    wait_timeout: Duration,
+) -> bool {
+    let key = crate::chain::normalized_path(root);
+    let matching: Vec<SparkClient> = {
+        let mut clients = live_spark_clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clients.retain(|(_, weak)| weak.strong_count() > 0);
+        clients
+            .iter()
+            .filter(|(entry_root, _)| entry_root == &key)
+            .filter_map(|(_, weak)| weak.upgrade().map(|inner| SparkClient { inner }))
+            .collect()
+    };
+    let mut all_stopped = true;
+    for client in matching {
+        if !client.shutdown_fast(rpc_timeout, wait_timeout).await {
+            all_stopped = false;
+        }
+    }
+    all_stopped
 }
 
 impl std::fmt::Debug for SparkClient {
@@ -401,6 +475,18 @@ impl SparkClient {
         );
         spawn_stderr_task(stderr);
 
+        let datadir_root = datadir_root_from_spark_storage_dir(&config.storage_dir);
+        let child_pid = child.id().unwrap_or(0);
+        if let (Some(root), pid) = (datadir_root.as_deref(), child_pid) {
+            if pid != 0 {
+                crate::services::duress::subprocesses::record_tracked_subprocess(
+                    root,
+                    pid,
+                    crate::services::duress::subprocesses::TrackedSubprocessKind::SparkBridge,
+                );
+            }
+        }
+
         let inner = Arc::new(SparkClientInner {
             next_id: AtomicU64::new(1),
             request_tx,
@@ -409,8 +495,14 @@ impl SparkClient {
             awaiting_late,
             event_tx,
             child: Mutex::new(Some(child)),
+            datadir_root: datadir_root.clone(),
+            tracked_pid: std::sync::atomic::AtomicU32::new(child_pid),
+            reaped: std::sync::atomic::AtomicBool::new(false),
             closed,
         });
+        if let Some(root) = datadir_root.as_deref() {
+            register_live_spark_client(root, &inner);
+        }
         let client = Self { inner };
 
         // Perform the init handshake. If this fails, drop the client so
@@ -1149,6 +1241,9 @@ impl SparkClient {
                 awaiting_late: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 event_tx,
                 child: Mutex::new(None),
+                datadir_root: None,
+                tracked_pid: std::sync::atomic::AtomicU32::new(0),
+                reaped: std::sync::atomic::AtomicBool::new(true),
                 closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }),
         };
@@ -1327,7 +1422,12 @@ impl SparkClient {
     /// `Method::Shutdown` up to `rpc_timeout`, waits up to `wait_timeout` for
     /// exit, then kills and reaps the child up to `wait_timeout` so it releases
     /// open `<root>/spark` file handles without ever hanging indefinitely.
-    pub async fn shutdown_fast(&self, rpc_timeout: Duration, wait_timeout: Duration) {
+    ///
+    /// Returns `true` only when no child remains or the child was confirmed
+    /// exited/reaped. Returns `false` if waiting and killing both failed or
+    /// timed out (keeping the child's PID tracked in
+    /// `<root>/.runtime-subprocesses.json` for later reaping).
+    pub async fn shutdown_fast(&self, rpc_timeout: Duration, wait_timeout: Duration) -> bool {
         let first = !self.inner.closed.swap(true, Ordering::SeqCst);
         if first {
             let shutdown_result =
@@ -1340,19 +1440,47 @@ impl SparkClient {
         }
 
         let mut guard = self.inner.child.lock().await;
-        if let Some(mut child) = guard.take() {
-            match tokio::time::timeout(wait_timeout, child.wait()).await {
-                Ok(Ok(status)) => debug!("Spark bridge exited with status {}", status),
-                Ok(Err(e)) => warn!("failed to wait() for Spark bridge: {}", e),
-                Err(_) => {
-                    warn!(
-                        "Spark bridge did not exit within {:?}, killing",
-                        wait_timeout
-                    );
-                    let _ = tokio::time::timeout(wait_timeout, child.kill()).await;
-                }
+        let Some(mut child) = guard.take() else {
+            return self.inner.reaped.load(Ordering::SeqCst)
+                || self.inner.tracked_pid.load(Ordering::SeqCst) == 0;
+        };
+
+        let reaped = match tokio::time::timeout(wait_timeout, child.wait()).await {
+            Ok(Ok(status)) => {
+                debug!("Spark bridge exited with status {}", status);
+                true
             }
+            Ok(Err(e)) => {
+                warn!("failed to wait() for Spark bridge: {}; killing", e);
+                matches!(
+                    tokio::time::timeout(wait_timeout, child.kill()).await,
+                    Ok(Ok(()))
+                )
+            }
+            Err(_) => {
+                warn!(
+                    "Spark bridge did not exit within {:?}, killing",
+                    wait_timeout
+                );
+                matches!(
+                    tokio::time::timeout(wait_timeout, child.kill()).await,
+                    Ok(Ok(()))
+                )
+            }
+        };
+
+        if reaped {
+            self.inner.reaped.store(true, Ordering::SeqCst);
+            let pid = self.inner.tracked_pid.swap(0, Ordering::SeqCst);
+            if let (Some(root), true) = (self.inner.datadir_root.as_deref(), pid != 0) {
+                crate::services::duress::subprocesses::remove_tracked_subprocess(root, pid);
+            }
+        } else {
+            // Keep the child handle (and its tracked PID on disk) so a retry or
+            // cross-process recovery can still kill and reap it.
+            *guard = Some(child);
         }
+        reaped
     }
 
     /// Send a request and await its response.
@@ -1772,13 +1900,28 @@ impl Drop for SparkClientInner {
         // blocking indefinitely if the child is wedged.
         if let Some(mut child) = self.child.get_mut().take() {
             let _ = child.start_kill();
+            let mut confirmed_exited = false;
             let deadline = std::time::Instant::now() + Duration::from_millis(250);
             while std::time::Instant::now() < deadline {
                 match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
+                    Ok(Some(_)) => {
+                        confirmed_exited = true;
+                        break;
+                    }
+                    Err(_) => break,
                     Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
+            if confirmed_exited {
+                self.reaped.store(true, Ordering::SeqCst);
+                let pid = self.tracked_pid.swap(0, Ordering::SeqCst);
+                if let (Some(root), true) = (self.datadir_root.as_deref(), pid != 0) {
+                    crate::services::duress::subprocesses::remove_tracked_subprocess(root, pid);
+                }
+            }
+            // If Drop timed out before confirming exit, deliberately leave the
+            // PID in `<root>/.runtime-subprocesses.json` so cross-process
+            // duress recovery can verify and reap it.
         }
     }
 }
@@ -3610,5 +3753,85 @@ mod p0_contract_tests {
             client.take_late_swap_outcome(42).await,
             Some(Err(SparkClientError::Protocol(_)))
         ));
+    }
+
+    #[test]
+    fn datadir_root_from_spark_storage_dir_extracts_root() {
+        let storage = Path::new("/tmp/coincube-root/spark/deadbeef");
+        assert_eq!(
+            datadir_root_from_spark_storage_dir(storage),
+            Some(PathBuf::from("/tmp/coincube-root"))
+        );
+        let fallback = Path::new("/tmp/custom-root/wallet-data");
+        assert_eq!(
+            datadir_root_from_spark_storage_dir(fallback),
+            Some(PathBuf::from("/tmp/custom-root"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_fast_kills_reaps_child_returns_true_and_clears_tracker() {
+        let root = std::env::temp_dir().join(format!(
+            "coincube-spark-shutdown-fast-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id().expect("child pid");
+        crate::services::duress::subprocesses::record_tracked_subprocess(
+            &root,
+            pid,
+            crate::services::duress::subprocesses::TrackedSubprocessKind::SparkBridge,
+        );
+
+        let (request_tx, _request_rx) = mpsc::unbounded_channel();
+        let (event_tx, _) = broadcast::channel(4);
+        let inner = Arc::new(SparkClientInner {
+            next_id: AtomicU64::new(1),
+            request_tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            late_outcomes: Arc::new(Mutex::new(HashMap::new())),
+            awaiting_late: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            event_tx,
+            child: Mutex::new(Some(child)),
+            datadir_root: Some(root.clone()),
+            tracked_pid: std::sync::atomic::AtomicU32::new(pid),
+            reaped: std::sync::atomic::AtomicBool::new(false),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        register_live_spark_client(&root, &inner);
+        let client = SparkClient { inner };
+
+        // `shutdown_all_spark_clients_for` finds the registered client for
+        // `root`, kills & reaps it after the short wait timeout, clears the
+        // tracker entry, and returns `true`.
+        assert!(
+            shutdown_all_spark_clients_for(
+                &root,
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            )
+            .await
+        );
+        assert!(
+            !crate::services::duress::subprocesses::tracker_path(&root).exists(),
+            "tracker file must be pruned after confirmed reap"
+        );
+        // Subsequent call on an already-reaped client still returns `true`.
+        assert!(
+            client
+                .shutdown_fast(Duration::from_millis(10), Duration::from_millis(10))
+                .await
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

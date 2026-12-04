@@ -87,6 +87,9 @@ pub struct TorPorts {
 pub struct Tor {
     ports: TorPorts,
     process: Arc<Mutex<std::process::Child>>,
+    /// Coincube data-directory root where this Tor child's PID was recorded in
+    /// `<root>/.runtime-subprocesses.json`, removed only after confirmed reap.
+    tracked_root: Arc<Mutex<Option<PathBuf>>>,
 }
 
 /// Errors starting the managed Tor daemon. All are handled fail-safe by
@@ -183,9 +186,16 @@ impl Tor {
         let child = command
             .spawn()
             .map_err(|e| StartTorError::Io(e.to_string()))?;
+        let child_pid = child.id();
+        crate::services::duress::subprocesses::record_tracked_subprocess(
+            coincube_datadir.path(),
+            child_pid,
+            crate::services::duress::subprocesses::TrackedSubprocessKind::ManagedTor,
+        );
         let tor = Tor {
             ports,
             process: Arc::new(Mutex::new(child)),
+            tracked_root: Arc::new(Mutex::new(Some(coincube_datadir.path().to_path_buf()))),
         };
 
         match tor.wait_for_bootstrap(&log_path) {
@@ -235,9 +245,20 @@ impl Tor {
     /// Stop the managed Tor daemon. Idempotent — safe to call from every clone;
     /// the first kill wins and later calls no-op.
     pub fn stop(&self) {
+        let mut reaped_pid = None;
         if let Ok(mut child) = self.process.lock() {
+            let pid = child.id();
             let _ = child.kill();
-            let _ = child.wait();
+            if child.wait().is_ok() {
+                reaped_pid = Some(pid);
+            }
+        }
+        if let Some(pid) = reaped_pid {
+            if let Ok(mut root_guard) = self.tracked_root.lock() {
+                if let Some(root) = root_guard.take() {
+                    crate::services::duress::subprocesses::remove_tracked_subprocess(&root, pid);
+                }
+            }
         }
         info!("stopped managed tor");
     }
@@ -425,6 +446,19 @@ fn register_managed_tor(tor: Tor) {
 }
 
 fn register_managed_tor_for(root: &CoincubeDirectory, tor: Tor) {
+    if let Ok(mut tracked) = tor.tracked_root.lock() {
+        if tracked.is_none() {
+            if let Ok(child) = tor.process.lock() {
+                let pid = child.id();
+                crate::services::duress::subprocesses::record_tracked_subprocess(
+                    root.path(),
+                    pid,
+                    crate::services::duress::subprocesses::TrackedSubprocessKind::ManagedTor,
+                );
+                *tracked = Some(root.path().to_path_buf());
+            }
+        }
+    }
     if let Ok(mut owner) = registered_root().lock() {
         register_managed_tor(tor);
         *owner = Some(root.path().to_path_buf());
@@ -862,6 +896,13 @@ pub async fn ensure_tor_installed_if_wanted(coincube_datadir: &CoincubeDirectory
 /// subdirectories. Every family is searched whether or not its node is set up
 /// for inbound Tor today: a key left behind is a fingerprint of the device.
 pub fn duress_identifying_targets(coincube_datadir_root: &Path) -> Vec<PathBuf> {
+    duress_identifying_targets_with(coincube_datadir_root, read_dir_paths_with_retry)
+}
+
+fn duress_identifying_targets_with(
+    coincube_datadir_root: &Path,
+    mut list_dir: impl FnMut(&Path) -> io::Result<Vec<PathBuf>>,
+) -> Vec<PathBuf> {
     // Derive paths through the same helpers the rest of the module uses, so the
     // wipe stays in lock-step with where Tor state and the onion keys actually
     // live — hardcoding the layout here would silently miss the fingerprint if
@@ -876,7 +917,7 @@ pub fn duress_identifying_targets(coincube_datadir_root: &Path) -> Vec<PathBuf> 
     }
 
     const ONION_KEY_FILES: &[&str] = &["onion_v3_private_key", "onion_private_key"];
-    for dir in managed_node_key_directories(&coincube_datadir) {
+    for dir in managed_node_key_directories_with(&coincube_datadir, &mut list_dir) {
         for name in ONION_KEY_FILES {
             let key = dir.join(name);
             let wiping = crate::services::duress::wipe::wiping_companion_path(&key);
@@ -930,13 +971,16 @@ fn read_dir_paths_with_retry(dir: &Path) -> io::Result<Vec<PathBuf>> {
     }
 }
 
-fn managed_node_key_directories(coincube_datadir: &CoincubeDirectory) -> Vec<PathBuf> {
+fn managed_node_key_directories_with(
+    coincube_datadir: &CoincubeDirectory,
+    list_dir: &mut impl FnMut(&Path) -> io::Result<Vec<PathBuf>>,
+) -> Vec<PathBuf> {
     // Each node's onion-service key(s), in its datadir root and per-network dirs.
     let mut search_dirs = Vec::new();
     for family in crate::node::bitcoind::NodeChainFamily::ALL {
         let datadir =
             crate::node::bitcoind::internal_bitcoind_datadir_for(coincube_datadir, family);
-        match read_dir_paths_with_retry(&datadir) {
+        match list_dir(&datadir) {
             Ok(entries) => {
                 for path in entries {
                     if is_dir_or_unknown(&path) {
@@ -984,6 +1028,7 @@ mod tests {
                 socks: 9050,
             },
             process: process.clone(),
+            tracked_root: Arc::new(Mutex::new(None)),
         });
         register_managed_tor_for(&root, fixture.0.clone());
         let config = coincubed::config::BitcoindConfig {
@@ -1040,6 +1085,7 @@ mod tests {
                 socks: 9050,
             },
             process: process.clone(),
+            tracked_root: Arc::new(Mutex::new(None)),
         });
         register_managed_tor_for(&root, fixture.0.clone());
         drop(lifecycle);
@@ -1112,6 +1158,7 @@ mod tests {
         let cleanup = DisposableManagedChild(Tor {
             ports,
             process: process.clone(),
+            tracked_root: Arc::new(Mutex::new(None)),
         });
         register_managed_tor(cleanup.0.clone());
         let alive = || process.lock().unwrap().try_wait().unwrap().is_none();
@@ -1163,6 +1210,7 @@ mod tests {
                         socks: 9050,
                     },
                     process,
+                    tracked_root: Arc::new(Mutex::new(None)),
                 });
                 register_managed_tor(cleanup.0.clone());
                 assert!(managed_tor_ports().is_some());
@@ -1683,6 +1731,7 @@ mod tests {
                     Tor {
                         ports,
                         process: process.clone(),
+                        tracked_root: Arc::new(Mutex::new(None)),
                     },
                 );
                 process
@@ -1773,11 +1822,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(bare.path());
     }
 
-    #[cfg(unix)]
     #[test]
     fn duress_identifying_targets_falls_back_to_known_network_dirs_when_datadir_unreadable() {
-        use std::os::unix::fs::PermissionsExt;
-
         let datadir = temp_datadir("tor-unreadable-bitcoind-datadir");
         let bitcoind_datadir = crate::node::bitcoind::internal_bitcoind_datadir_for(
             &datadir,
@@ -1788,34 +1834,45 @@ mod tests {
         let signet_key = signet_dir.join("onion_v3_private_key");
         std::fs::write(&signet_key, b"ONION-KEY").unwrap();
 
-        // Execute-only (`0o111`) causes `read_dir` on `bitcoind/datadir` to
-        // fail with PermissionDenied while `stat` on `signet/onion_v3_private_key`
-        // succeeds: fallback must still discover the signet onion key.
-        std::fs::set_permissions(&bitcoind_datadir, std::fs::Permissions::from_mode(0o111))
-            .unwrap();
-        let targets_exec_only = duress_identifying_targets(datadir.path());
-
-        // Fully inaccessible (`0o000`) causes both `read_dir` and `exists` to
-        // fail: fail-closed must include all known network subdirs' onion keys.
-        std::fs::set_permissions(&bitcoind_datadir, std::fs::Permissions::from_mode(0o000))
-            .unwrap();
-        let targets_no_access = duress_identifying_targets(datadir.path());
-
-        // Restore permissions before assertions/cleanup.
-        std::fs::set_permissions(&bitcoind_datadir, std::fs::Permissions::from_mode(0o700))
-            .unwrap();
-
+        // Deterministic injection: `PermissionDenied` from `read_dir` must
+        // fall back to probing all known Bitcoin Core / Knots network subdirs
+        // regardless of OS or elevated Linux `CAP_DAC_OVERRIDE` capabilities.
+        let targets_injected = duress_identifying_targets_with(datadir.path(), |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected read_dir failure",
+            ))
+        });
         assert!(
-            targets_exec_only.contains(&signet_key),
-            "fallback must include signet onion key when read_dir fails on datadir"
+            targets_injected.contains(&signet_key),
+            "injected PermissionDenied fallback must still discover signet onion key"
         );
-        for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
-            let expected = bitcoind_datadir.join(net).join("onion_v3_private_key");
-            assert!(
-                targets_no_access.contains(&expected),
-                "fail-closed fallback must include {} when datadir is unreadable",
-                expected.display()
-            );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Real filesystem permission test when the host enforces DAC.
+            std::fs::set_permissions(&bitcoind_datadir, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let dac_enforced = std::fs::read_dir(&bitcoind_datadir).is_err();
+            let targets_no_access = if dac_enforced {
+                Some(duress_identifying_targets(datadir.path()))
+            } else {
+                None
+            };
+            std::fs::set_permissions(&bitcoind_datadir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+
+            if let Some(targets_no_access) = targets_no_access {
+                for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
+                    let expected = bitcoind_datadir.join(net).join("onion_v3_private_key");
+                    assert!(
+                        targets_no_access.contains(&expected),
+                        "fail-closed fallback must include {} when datadir is unreadable",
+                        expected.display()
+                    );
+                }
+            }
         }
 
         let _ = std::fs::remove_dir_all(datadir.path());

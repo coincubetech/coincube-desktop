@@ -101,24 +101,36 @@ impl DeviceKey {
         Ok(base64::engine::general_purpose::STANDARD.encode(blob))
     }
 
-    /// Reverses [`encrypt`](Self::encrypt).
-    pub fn decrypt(&self, envelope_b64: &str) -> Result<String, String> {
-        let blob = base64::engine::general_purpose::STANDARD
-            .decode(envelope_b64)
-            .map_err(|e| format!("duress decrypt b64: {e}"))?;
+    /// Reverses [`encrypt`](Self::encrypt), returning a zeroizing plaintext buffer.
+    pub fn decrypt(&self, envelope_b64: &str) -> io::Result<Zeroizing<String>> {
+        let blob = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(envelope_b64)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("duress decrypt b64: {e}"),
+                    )
+                })?,
+        );
         if blob.len() < NONCE_LEN + 16 {
-            return Err("duress envelope too short".to_string());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duress envelope too short",
+            ));
         }
         let cipher = ChaCha20Poly1305::new((&self.key).into());
         let nonce = Nonce::from_slice(&blob[..NONCE_LEN]);
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(nonce, &blob[NONCE_LEN..])
-                .map_err(|e| format!("duress decrypt: {e}"))?,
-        );
-        std::str::from_utf8(&plaintext)
-            .map(str::to_owned)
-            .map_err(|e| format!("duress decrypt utf8: {e}"))
+        let plaintext = Zeroizing::new(cipher.decrypt(nonce, &blob[NONCE_LEN..]).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("duress decrypt: {e}"))
+        })?);
+        let text = std::str::from_utf8(&plaintext).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duress decrypt utf8: {e}"),
+            )
+        })?;
+        Ok(Zeroizing::new(text.to_owned()))
     }
 }
 
@@ -164,10 +176,8 @@ pub fn open_json(coincube_dir: &Path, bytes: &[u8]) -> io::Result<Vec<u8>> {
             "encrypted duress file but duress.key is absent",
         )
     })?;
-    let plain = key
-        .decrypt(text.trim())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok(plain.into_bytes())
+    let plain = key.decrypt(text.trim())?;
+    Ok(plain.as_bytes().to_vec())
 }
 
 fn write_key(path: &Path, key: &[u8; KEY_LEN]) -> io::Result<()> {
@@ -183,7 +193,7 @@ mod tests {
         let k = DeviceKey::from_bytes([7u8; KEY_LEN]);
         let ct = k.encrypt("deadbeefcafebabe").unwrap();
         assert_ne!(ct, "deadbeefcafebabe", "ciphertext must not be plaintext");
-        assert_eq!(k.decrypt(&ct).unwrap(), "deadbeefcafebabe");
+        assert_eq!(k.decrypt(&ct).unwrap().as_str(), "deadbeefcafebabe");
     }
 
     #[test]
@@ -213,7 +223,7 @@ mod tests {
         let ct = k1.encrypt("x").unwrap();
         // Reload must read the same key and decrypt prior ciphertext.
         let k2 = DeviceKey::load_or_create(&dir).unwrap();
-        assert_eq!(k2.decrypt(&ct).unwrap(), "x");
+        assert_eq!(k2.decrypt(&ct).unwrap().as_str(), "x");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -238,7 +248,7 @@ mod tests {
         let loaded = DeviceKey::load(&dir)
             .unwrap()
             .expect("present after create");
-        assert_eq!(loaded.decrypt(&ct).unwrap(), "y");
+        assert_eq!(loaded.decrypt(&ct).unwrap().as_str(), "y");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -447,6 +447,35 @@ async fn sync_refreshed_token_in_caches(
     }
 }
 
+/// Extracts a positive JWT `exp` claim (Unix seconds) from `token`, falling
+/// back to `now_secs + 3600` when `token` is not a JWT with a positive `exp`
+/// so cached entries never write `expires_at: 0` (the scrub sentinel).
+fn jwt_exp_or_fallback(token: &str, now_secs: i64) -> i64 {
+    use base64::Engine;
+    let mut parts = token.split('.');
+    let (_header, payload, sig) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(h), Some(p), Some(s), None) if !h.is_empty() && !p.is_empty() && !s.is_empty() => {
+            (h, p, s)
+        }
+        _ => return now_secs.saturating_add(3600),
+    };
+    let _ = sig;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload));
+    let Ok(bytes) = decoded else {
+        return now_secs.saturating_add(3600);
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return now_secs.saturating_add(3600);
+    };
+    claims
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .filter(|&exp| exp > 0)
+        .unwrap_or_else(|| now_secs.saturating_add(3600))
+}
+
 async fn persist_refreshed_cache_entry(
     network_dir: &NetworkDirectory,
     account: &Account,
@@ -459,7 +488,7 @@ async fn persist_refreshed_cache_entry(
     };
     let updated = AccessTokenResponse {
         access_token: login.token.clone(),
-        expires_at: 0,
+        expires_at: jwt_exp_or_fallback(&login.token, chrono::Utc::now().timestamp()),
         refresh_token: next_refresh,
     };
     if let Err(e) = persist_refreshed_tokens(
@@ -1696,5 +1725,25 @@ pub(crate) mod tests {
             .expect("other account present");
         assert_eq!(other.tokens.access_token, "other-access");
         assert_eq!(other.tokens.refresh_token, "other-refresh");
+    }
+
+    #[test]
+    fn jwt_exp_or_fallback_decodes_jwt_exp_and_avoids_zero_sentinel() {
+        use base64::Engine;
+        let now = 1_700_000_000;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"sub":"7","exp":1700009999}"#);
+        let jwt = format!("{header}.{payload}.sig");
+        assert_eq!(jwt_exp_or_fallback(&jwt, now), 1_700_009_999);
+
+        // Non-JWT opaque token falls back to `now + 3600` (never `0`).
+        assert_eq!(jwt_exp_or_fallback("opaque-token", now), now + 3600);
+
+        // JWT with non-positive `exp` also falls back to `now + 3600`.
+        let zero_payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"7","exp":0}"#);
+        let zero_jwt = format!("{header}.{zero_payload}.sig");
+        assert_eq!(jwt_exp_or_fallback(&zero_jwt, now), now + 3600);
     }
 }

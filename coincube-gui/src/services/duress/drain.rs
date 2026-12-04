@@ -61,7 +61,7 @@ impl DuressDrainer {
         let entries = self.queue.entries()?;
         for entry in entries {
             let plaintext = match self.cipher.decrypt(&entry.duress_code) {
-                Ok(p) => zeroize::Zeroizing::new(p),
+                Ok(p) => p,
                 Err(_) => {
                     // Undecryptable — abandon it.
                     self.queue.dequeue(&entry.account_id)?;

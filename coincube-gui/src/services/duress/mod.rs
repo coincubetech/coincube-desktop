@@ -25,6 +25,7 @@ pub mod enroll;
 pub mod journal;
 pub mod orchestrator;
 pub mod queue;
+pub mod subprocesses;
 pub mod wipe;
 
 use chrono::{DateTime, Utc};
@@ -434,6 +435,24 @@ pub(crate) fn open_private_file(path: &Path) -> io::Result<std::fs::File> {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
+}
+
+/// Syncs `path` itself and, on Unix, its containing parent directory so both
+/// file contents and the directory entry are durable on disk. Used both after
+/// atomic rename and when re-confirming durability of an already-visible state
+/// file after a prior failed directory `sync_all`.
+pub(crate) fn sync_path_and_parent(path: &Path) -> io::Result<()> {
+    std::fs::File::open(path)?.sync_all()?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Writes `bytes` to `path` atomically: sibling `*.tmp` created with `0o600`
