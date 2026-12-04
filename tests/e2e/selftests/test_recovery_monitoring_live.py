@@ -889,7 +889,8 @@ def test_fixture_heir_keychain_never_calls_retired_network_switch(runner, monkey
             return {"data": {"keychains": keychains}}
         if method == "POST" and path == "/keychains":
             assert body == {"name": runner.label + " heir testnet4", "network": "testnet4"}
-            assert kwargs.get("role") == "heir" and kwargs.get("status") == 201
+            assert kwargs.get("role") == "heir"
+    assert kwargs.get("status") == 201
             return {"data": {"id": 44, "network": "testnet4", "noOfKeys": 0}}
         if method == "POST" and path == "/keys":
             assert body["keychainId"] == expected_id

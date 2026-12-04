@@ -430,18 +430,7 @@ mod tests {
         let mut chars = command.chars().peekable();
         while let Some(c) = chars.next() {
             if POWERSHELL_SINGLE_QUOTES.contains(&c) {
-                while let Some(c) = chars.next() {
-                    if POWERSHELL_SINGLE_QUOTES.contains(&c) {
-                        match chars.peek() {
-                            Some(next) if POWERSHELL_SINGLE_QUOTES.contains(next) => {
-                                word.push(chars.next().unwrap());
-                                continue;
-                            }
-                            _ => break,
-                        }
-                    }
-                    word.push(c);
-                }
+                read_powershell_quoted_word(&mut chars, &mut word);
             } else if c == ' ' {
                 words.push(std::mem::take(&mut word));
             } else {
@@ -450,6 +439,24 @@ mod tests {
         }
         words.push(word);
         words
+    }
+
+    fn read_powershell_quoted_word(
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+        word: &mut String,
+    ) {
+        while let Some(c) = chars.next() {
+            if POWERSHELL_SINGLE_QUOTES.contains(&c) {
+                match chars.peek() {
+                    Some(next) if POWERSHELL_SINGLE_QUOTES.contains(next) => {
+                        word.push(chars.next().unwrap());
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            word.push(c);
+        }
     }
 
     /// Paths with every quote character either shell treats specially, a
