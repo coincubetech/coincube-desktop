@@ -257,30 +257,6 @@ pub fn validate_all_clear(passphrase: &str, duress_pin: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Validates the account-level duress CRK decryption password (Approach C,
-/// Tier 1 only): minimum length and distinctness from the duress PIN and
-/// all-clear passphrase.
-pub fn validate_duress_crk_password(
-    password: &str,
-    duress_pin: &str,
-    all_clear: &str,
-) -> Result<(), String> {
-    if password.chars().count() < MIN_ALL_CLEAR_LEN {
-        return Err(format!(
-            "Your duress recovery password must be at least {} characters.",
-            MIN_ALL_CLEAR_LEN
-        ));
-    }
-    if too_similar(password, duress_pin) || too_similar(password, all_clear) {
-        return Err(
-            "Your duress recovery password must be clearly different from your other \
-             credentials."
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
 /// A coarse entropy estimate (bits) for the entropy meter. Deliberately
 /// simple — `len * log2(charset)` over the character classes present. Not a
 /// substitute for a real strength estimator, but enough to drive a 0..1 meter.
@@ -407,27 +383,6 @@ mod tests {
         assert!(validate_all_clear("1234", "1234").is_err());
         // Held to the same distance rule as the PIN, not just inequality.
         assert!(validate_all_clear("correct horse batter", "correct horse battery").is_err());
-    }
-
-    #[test]
-    fn crk_password_distinct_from_everything() {
-        assert!(
-            validate_duress_crk_password("a-very-long-password", "5678", "all clear phrase")
-                .is_ok()
-        );
-        assert!(validate_duress_crk_password(
-            "all clear phrase here",
-            "5678",
-            "all clear phrase here"
-        )
-        .is_err());
-        // And to the distance rule, not only equality.
-        assert!(validate_duress_crk_password(
-            "all clear phrase her",
-            "5678",
-            "all clear phrase here"
-        )
-        .is_err());
     }
 
     #[test]

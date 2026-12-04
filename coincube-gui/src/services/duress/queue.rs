@@ -9,10 +9,10 @@
 //! It lives at `duress-queue.json` in the data-directory root and is **never**
 //! touched by [`CubeWiper`](super::wipe::CubeWiper).
 //!
-//! Phase 4 adds the background drain loop (exponential backoff, online-state
-//! triggers) on top of the primitives here.
+//! Phase 4 adds the background drain loop (exponential backoff on launch and
+//! after activation) on top of the primitives here.
 
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -103,22 +103,7 @@ impl DuressQueue {
         // so saving "nothing pending" on a fresh install does not plant
         // `duress.key`.
         let bytes = super::cipher::seal_json(dir, &json, !items.is_empty())?;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = self.path.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, self.path.as_path())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(self.path.as_path(), std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
+        super::write_bytes_atomic(self.path.as_path(), &bytes)
     }
 }
 

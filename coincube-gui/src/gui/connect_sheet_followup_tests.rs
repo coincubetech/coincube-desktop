@@ -106,7 +106,6 @@ fn set_synthetic_duress_dialogs(gui: &mut GUI, pane_id: pane_grid::Pane, submitt
         duress_pin: "test-pin".into(),
         duress_pin_confirm: "test-pin".into(),
         all_clear: "test-all-clear".into(),
-        crk_password: "test-crk-password".into(),
         delay: crate::services::duress::enroll::DuressDelay::default(),
         memorized: false,
         submitting,

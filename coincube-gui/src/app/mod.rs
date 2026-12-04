@@ -1757,6 +1757,7 @@ fn persist_duress_local_state(
     root: &std::path::Path,
     duress_code: &str,
     account_id: Option<String>,
+    armed_cube_ids: Vec<String>,
 ) -> Result<(), String> {
     // load() already maps a missing file to Ok(default); a real parse/IO
     // error must NOT be papered over with a default that save() then writes
@@ -1765,6 +1766,8 @@ fn persist_duress_local_state(
     let mut st = crate::services::duress::DuressLocalState::load(root)
         .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
     st.enrolled = true;
+    st.locally_armed = Some(true);
+    st.armed_cube_ids = armed_cube_ids;
     // Enrollment is now fully recorded, so the orphan breadcrumb has done
     // its job. Cleared in the same write that sets `enrolled`, so the two
     // can never disagree.
@@ -1779,6 +1782,50 @@ fn persist_duress_local_state(
         st.duress_code = Some(key.encrypt(duress_code)?);
     }
     st.save(root).map_err(|e| e.to_string())
+}
+
+/// Computes `(locally_armed, has_unarmed_cubes)` for this data directory.
+///
+/// - `locally_armed` is `true` only when this device actually wrote local Cube
+///   duress PIN slots (never on a second desktop that merely registered a
+///   Connect device code) AND, when `armed_cube_ids` is tracked, at least one
+///   of those armed Cubes still exists locally.
+/// - `has_unarmed_cubes` is `true` when this device has armed Cubes AND at
+///   least one local Cube was created after enrollment (its slot is a decoy,
+///   not armed with the duress PIN).
+pub(crate) fn local_duress_arm_status(root: &std::path::Path) -> (bool, bool) {
+    let Ok(st) = crate::services::duress::DuressLocalState::load(root) else {
+        return (false, false);
+    };
+    if !st.is_locally_armed() {
+        return (false, false);
+    }
+    if st.armed_cube_ids.is_empty() {
+        // Legacy state file written before `armed_cube_ids` existed: preserve
+        // armed status across upgrades without falsely downgrading.
+        return (true, false);
+    }
+    let Ok(network_dirs) = duress_enroll_network_dirs(root) else {
+        return (false, false);
+    };
+    let mut armed_present = false;
+    let mut unarmed_present = false;
+    for network_dir in &network_dirs {
+        let Ok(settings) = crate::app::settings::Settings::from_file(network_dir) else {
+            return (false, false);
+        };
+        for cube in &settings.cubes {
+            if st.armed_cube_ids.iter().any(|id| id == &cube.id) {
+                armed_present = true;
+            } else {
+                unarmed_present = true;
+            }
+        }
+    }
+    if !armed_present {
+        return (false, false);
+    }
+    (true, unarmed_present)
 }
 
 /// Persists a duress enrollment on this device: arms the duress PIN on every
@@ -1877,7 +1924,7 @@ pub(crate) async fn persist_duress_enrollment_in_session(
         }
         let mut st = crate::services::duress::DuressLocalState::load(&root)
             .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
-        let was_enrolled = st.enrolled;
+        let was_enrolled = st.is_locally_armed();
         st.arming = true;
         st.save(&root).map_err(|e| e.to_string())?;
         Ok(Some(was_enrolled))
@@ -1946,7 +1993,8 @@ pub(crate) async fn persist_duress_enrollment_in_session(
     //    encryption are fail-loud. If this fails AFTER step 1 armed the PIN
     //    hashes, roll those back too — otherwise Cubes stay armed (and would
     //    wipe on the duress PIN) while the matching enrollment state is missing.
-    if let Err(e) = persist_duress_local_state(&root, &duress_code, account_id) {
+    let armed_cube_ids: Vec<String> = armed_cubes.iter().map(|m| m.cube_id.clone()).collect();
+    if let Err(e) = persist_duress_local_state(&root, &duress_code, account_id, armed_cube_ids) {
         let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
         let still_armed = rollback_duress_markers(&armed_cubes);
         return Err(describe_rollback(e, still_armed, lost));

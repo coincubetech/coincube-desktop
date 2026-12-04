@@ -848,12 +848,13 @@ pub async fn ensure_tor_installed_if_wanted(coincube_datadir: &CoincubeDirectory
 // -------------------------------------------------------------------------
 
 /// Identifying material the duress wipe must obliterate: the managed Tor data
-/// directory (Tor state) and each managed node's onion-service private key(s).
-/// These live under the node roots (`<root>/bitcoind`, and
-/// `<root>/bitcoind-blake2b` for a Bitcoin Blake2b node), which the wipe
-/// otherwise preserves (the blockchain is expensive to re-sync and not
-/// sensitive) — so they must be listed explicitly. Returns only paths that
-/// currently exist.
+/// directory (Tor state) and each managed node's onion-service private key(s)
+/// (plus any interrupted `.wiping` companions). These live under the node roots
+/// (`<root>/bitcoind`, and `<root>/bitcoind-blake2b` for a Bitcoin Blake2b
+/// node), which the wipe otherwise preserves (the blockchain is expensive to
+/// re-sync and not sensitive) — so they must be listed explicitly. Uses
+/// fail-safe existence/metadata checks matching `gui::tab::duress_wipe_targets`
+/// so transient filesystem errors fail toward wiping rather than sparing a key.
 ///
 /// A node stores its ephemeral onion key as `onion_v3_private_key` (or the
 /// legacy `onion_private_key`) in its network data dir, so we look in each
@@ -870,7 +871,7 @@ pub fn duress_identifying_targets(coincube_datadir_root: &Path) -> Vec<PathBuf> 
 
     // The whole managed Tor data directory (state + control cookie).
     let tor_data = internal_tor_datadir(&coincube_datadir);
-    if tor_data.exists() {
+    if exists_or_target_on_doubt(&tor_data) {
         targets.push(tor_data);
     }
 
@@ -878,13 +879,55 @@ pub fn duress_identifying_targets(coincube_datadir_root: &Path) -> Vec<PathBuf> 
     for dir in managed_node_key_directories(&coincube_datadir) {
         for name in ONION_KEY_FILES {
             let key = dir.join(name);
-            if key.exists() {
+            if exists_or_target_on_doubt(&key) && !targets.contains(&key) {
                 targets.push(key);
+            }
+            let wiping = dir.join(name).with_extension("wiping");
+            if exists_or_target_on_doubt(&wiping) && !targets.contains(&wiping) {
+                targets.push(wiping);
             }
         }
     }
 
     targets
+}
+
+fn exists_or_target_on_doubt(p: &Path) -> bool {
+    let mut attempt = 0u32;
+    loop {
+        match std::fs::exists(p) {
+            Ok(present) => return present,
+            Err(_) if attempt < 5 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(20 * u64::from(attempt)));
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+fn is_dir_or_unknown(p: &Path) -> bool {
+    std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(true)
+}
+
+fn read_dir_paths_with_retry(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut attempt = 0u32;
+    loop {
+        let scan = std::fs::read_dir(dir).and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|e| e.path()))
+                .collect::<io::Result<Vec<_>>>()
+        });
+        match scan {
+            Ok(paths) => return Ok(paths),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+            Err(_) if attempt < 5 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(20 * u64::from(attempt)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn managed_node_key_directories(coincube_datadir: &CoincubeDirectory) -> Vec<PathBuf> {
@@ -893,10 +936,9 @@ fn managed_node_key_directories(coincube_datadir: &CoincubeDirectory) -> Vec<Pat
     for family in crate::node::bitcoind::NodeChainFamily::ALL {
         let datadir =
             crate::node::bitcoind::internal_bitcoind_datadir_for(coincube_datadir, family);
-        if let Ok(entries) = std::fs::read_dir(&datadir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
+        if let Ok(entries) = read_dir_paths_with_retry(&datadir) {
+            for path in entries {
+                if is_dir_or_unknown(&path) {
                     search_dirs.push(path);
                 }
             }
@@ -1394,6 +1436,37 @@ mod tests {
                 !targets.iter().any(|t| block.starts_with(t)),
                 "{} must be preserved",
                 block.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn duress_targets_interrupted_onion_key_wiping_companions() {
+        use crate::node::bitcoind::{internal_bitcoind_datadir_for, NodeChainFamily};
+
+        let root = temp_datadir("duress-onion-wiping");
+        let root = root.path();
+        let coincube_datadir = CoincubeDirectory::new(root.to_path_buf());
+
+        let mut companions = Vec::new();
+        for family in NodeChainFamily::ALL {
+            let datadir = internal_bitcoind_datadir_for(&coincube_datadir, family);
+            std::fs::create_dir_all(datadir.join("signet")).unwrap();
+            let v3_wiping = datadir.join("onion_v3_private_key.wiping");
+            let legacy_wiping = datadir.join("signet").join("onion_private_key.wiping");
+            std::fs::write(&v3_wiping, b"partial").unwrap();
+            std::fs::write(&legacy_wiping, b"partial").unwrap();
+            companions.extend([v3_wiping, legacy_wiping]);
+        }
+
+        let targets = duress_identifying_targets(root);
+        for companion in &companions {
+            assert!(
+                targets.contains(companion),
+                "interrupted onion key companion {} must be targeted even when original is absent",
+                companion.display()
             );
         }
 

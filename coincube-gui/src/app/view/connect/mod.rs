@@ -1592,14 +1592,12 @@ fn checking_duress_ux<'a>(status: DuressGateStatus) -> Element<'a, ConnectAccoun
     col.width(Length::Fill).into()
 }
 
-/// Duress enrollment eligibility gate (Phase 2, Task 2.1).
+/// Duress mode dashboard, status, and Recovery-Kit eligibility surface.
 ///
-/// Inside the Connect dashboard the user is already signed in, so the tiers
-/// reduce to Tier 1 (Connect + CRK) and Tier 2 (Connect, no CRK). The sovereign
-/// Tier 3 flow lives behind a separate entry (Phase 8). The interactive
-/// multi-step wizard (`duress_enroll.rs`) builds on the credential rules in
-/// `services::duress::enroll`; this surface explains eligibility and the
-/// credentials the user will set, and surfaces the Tier 2 BIG warning.
+/// Duress is a paid (Pro/Estate) feature gated behind a complete, server-verified
+/// Recovery Kit for every Vault Cube, with new enrollment currently held under
+/// `ENROLLMENT_ON_HOLD`. Existing enrollments continue to render armed/disarmed
+/// device status, recovery, and disable controls.
 fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
     // CDSK-4: new setup and its upsell are on hold for every plan. Existing
     // enrollment still exposes PIN status, recovery, and disable controls.
@@ -2289,6 +2287,19 @@ fn append_locally_armed_duress<'a>(
     mut col: Column<'a, ConnectAccountMessage>,
     duress_active: bool,
 ) -> Column<'a, ConnectAccountMessage> {
+    let armed_copy = if state.duress_has_unarmed_cubes {
+        localized_copy(
+            "Your duress PIN is armed on Cubes that existed when you enabled Duress Mode, \
+             but Cubes created afterward are not armed. Entering your duress PIN on an \
+             armed Cube triggers a duress wipe and locks your account.",
+        )
+    } else {
+        localized_copy(
+            "Your duress PIN is armed on every Cube on this device. Entering it \
+             at any Cube's unlock screen triggers a duress wipe and locks your \
+             account.",
+        )
+    };
     col = col.push(
         Column::new()
             .push(
@@ -2296,13 +2307,9 @@ fn append_locally_armed_duress<'a>(
             )
             .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
             .push(
-                text::p2_regular(localized_copy(
-                    "Your duress PIN is armed on every Cube on this device. Entering it \
-                         at any Cube's unlock screen triggers a duress wipe and locks your \
-                         account.",
-                ))
-                .width(Length::Fill)
-                .style(theme::text::secondary),
+                text::p2_regular(armed_copy)
+                    .width(Length::Fill)
+                    .style(theme::text::secondary),
             )
             .spacing(2)
             .width(Length::Fill),
@@ -2416,11 +2423,6 @@ fn append_duress_setup<'a>(
                     ))
                     .width(Length::Fill)
                     .style(theme::text::secondary),
-                )
-                .push(
-                    text::p2_regular(localized_copy("• A duress recovery-kit password — covers all your Cubes."))
-                        .width(Length::Fill)
-                        .style(theme::text::secondary),
                 )
                 .push(
                     text::p2_regular(localized_format!("• An unlock delay: {}.", "• Un retraso de desbloqueo: {}.", delays))
@@ -5966,6 +5968,58 @@ mod renewal_banner_tests {
             assert!(inspection.contains("Setting it up again is on hold"));
             assert!(!inspection.contains("Set up Duress Mode"));
         }
+    }
+
+    #[test]
+    fn second_desktop_and_unarmed_new_cubes_render_honest_arming_copy() {
+        use crate::app::view::shared::landing::capture;
+
+        // Second desktop: account is enrolled and this device registered a
+        // Connect code (`this_device_registered: true`), but no local Cube
+        // slots were armed (`duress_locally_armed: false`).
+        let mut second = dashboard_panel();
+        second.plan.as_mut().unwrap().entitlements.duress = true;
+        second.duress_locally_armed = false;
+        second.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+        let second_view = capture::inspect_wide_content(
+            "duress-second-desktop",
+            duress_ux(&second),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(second_view.contains("set up on another device"));
+        assert!(second_view.contains("not armed on this one"));
+        assert!(!second_view.contains("armed on every Cube on this device"));
+
+        // First desktop after creating a new Cube post-enrollment: must NOT
+        // claim "armed on every Cube on this device".
+        let mut partial = dashboard_panel();
+        partial.plan.as_mut().unwrap().entitlements.duress = true;
+        partial.duress_locally_armed = true;
+        partial.duress_has_unarmed_cubes = true;
+        partial.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+        let partial_view = capture::inspect_wide_content(
+            "duress-partial-cubes",
+            duress_ux(&partial),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(partial_view.contains("Cubes created afterward are not armed"));
+        assert!(!partial_view.contains("armed on every Cube on this device"));
     }
 
     #[test]

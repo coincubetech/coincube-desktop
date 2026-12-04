@@ -1875,7 +1875,6 @@ pub enum DuressMessage {
     DuressPinChanged(String),
     DuressPinConfirmChanged(String),
     AllClearChanged(String),
-    CrkPasswordChanged(String),
     DelaySelected(crate::services::duress::enroll::DuressDelay),
     MemorizedToggled(bool),
     SubmitEnrollment,
@@ -1974,7 +1973,6 @@ impl std::fmt::Debug for DuressMessage {
             DuressPinChanged(_) => write!(f, "DuressPinChanged(<redacted>)"),
             DuressPinConfirmChanged(_) => write!(f, "DuressPinConfirmChanged(<redacted>)"),
             AllClearChanged(_) => write!(f, "AllClearChanged(<redacted>)"),
-            CrkPasswordChanged(_) => write!(f, "CrkPasswordChanged(<redacted>)"),
             DisablePinChanged(_) => write!(f, "DisablePinChanged(<redacted>)"),
             // Non-sensitive — `ClearResult`/`EnrollResult` carry only an error
             // string (no secret), so they format normally.
@@ -2839,7 +2837,6 @@ mod duress_message_debug_tests {
             DuressMessage::DuressPinChanged(CANARY.to_string()),
             DuressMessage::DuressPinConfirmChanged(CANARY.to_string()),
             DuressMessage::AllClearChanged(CANARY.to_string()),
-            DuressMessage::CrkPasswordChanged(CANARY.to_string()),
             DuressMessage::DisablePinChanged(CANARY.to_string()),
         ];
         for msg in &sensitive {

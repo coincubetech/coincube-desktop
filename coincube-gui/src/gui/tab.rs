@@ -133,13 +133,23 @@ impl State {
 ///
 /// Per network directory:
 /// - `data/` — wallet databases (BDK, plus Spark per-Cube working data under
-///   `data/<wallet_id>/`, and any legacy Liquid `breez/` working data),
+///   `data/<wallet_id>/`),
 /// - `mnemonics/` — the master seed phrases (the crown jewels),
 /// - `imported-local-keys/` — encrypted independent imported roots, public
 ///   account inventory and operation tombstones,
 /// - `settings.json` — Cube metadata. (The PIN and duress-PIN hashes that used
 ///   to live here are gone; the duress *marker* now lives in `mnemonics/`, so
 ///   it is wiped by that entry.)
+/// - Legacy root-level per-network daemon files (`coincubed.sqlite3`,
+///   `coincubed.sqlite3-wal`, `coincubed.sqlite3-shm`, `daemon.toml`).
+///
+/// At the data-directory root:
+/// - `spark/` — Spark SDK working dirs,
+/// - `breez/` — legacy Liquid working data,
+/// - `logs/` — application logs,
+/// - local-signer identity/pairing JSON files and `.tmp` companions,
+/// - managed node `debug.log` files (preserving blockchain `blocks/` and
+///   `chainstate/`) and Tor identifying material.
 ///
 /// `connect.json` (the cached Connect auth the cryptic screen needs to check
 /// duress state) is deliberately NOT listed, so it survives — as do the
@@ -157,14 +167,22 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     // Standalone per-network files. Each gets its `.wiping` companion checked
     // too so a crash after `zero_and_remove_file` renames `foo` -> `foo.wiping`
     // is still cleaned up on launch-time recovery even when `foo` is gone.
-    const CUBE_MATERIAL_FILES: &[&str] = &["settings.json", "connect_transport_key"];
-    // Root-level Cube / local-signer sensitive material (Spark SDK working dirs,
-    // desktop local-signer TLS keypairs, paired-phone bindings, and in-flight
-    // pairing transactions). These live directly under `<root>`, outside
-    // per-network dirs, so they must be named explicitly while leaving
-    // `duress-*.json`, `duress.key`, `duress-wipe.journal`, `connect.json`, and
-    // `bitcoind/` blockchain data intact.
-    const ROOT_SENSITIVE_DIRS: &[&str] = &["spark"];
+    const CUBE_MATERIAL_FILES: &[&str] = &[
+        "settings.json",
+        "connect_transport_key",
+        "coincubed.sqlite3",
+        "coincubed.sqlite3-wal",
+        "coincubed.sqlite3-shm",
+        "daemon.toml",
+    ];
+    // Root-level Cube / local-signer / log sensitive material (Spark SDK
+    // working dirs, legacy Liquid `breez/` working dirs, app `logs/`, desktop
+    // local-signer TLS keypairs, paired-phone bindings, and in-flight pairing
+    // transactions). These live directly under `<root>`, outside per-network
+    // dirs, so they must be named explicitly while leaving `duress-*.json`,
+    // `duress.key`, `duress-wipe.journal`, `connect.json`, and `bitcoind/`
+    // blockchain data intact.
+    const ROOT_SENSITIVE_DIRS: &[&str] = &["spark", "breez", "logs"];
     const ROOT_SENSITIVE_FILES: &[&str] = &[
         "phone-signer-identity_v2.json",
         "phone-signer-identity_v2.json.tmp",
@@ -178,7 +196,7 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 
     fn push_file_and_wiping(targets: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
         let wiping = path.with_extension("wiping");
-        if exists_or_target_on_doubt(&path) {
+        if exists_or_target_on_doubt(&path) && !targets.contains(&path) {
             targets.push(path);
         }
         // `zero_and_remove_file` renames standalone files to `with_extension("wiping")`
@@ -229,6 +247,41 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     for name in ROOT_SENSITIVE_FILES {
         push_file_and_wiping(&mut targets, root.join(name));
+    }
+    // Managed node debug logs (`debug.log` and `.wiping` companions) across
+    // every chain family (`bitcoind`, `bitcoind-blake2b`), at the family root,
+    // one-level `<net>` / `datadir` subdirectories, and `datadir/<net>`.
+    // Blockchain data (`blocks/`, `chainstate/`) is preserved.
+    let coincube_datadir = CoincubeDirectory::new(root.to_path_buf());
+    for family in crate::node::bitcoind::NodeChainFamily::ALL {
+        let family_root =
+            crate::node::bitcoind::internal_bitcoind_directory_for(&coincube_datadir, family);
+        let family_datadir =
+            crate::node::bitcoind::internal_bitcoind_datadir_for(&coincube_datadir, family);
+        let mut log_dirs = Vec::new();
+        for base in [&family_root, &family_datadir] {
+            match read_dir_paths_with_retry(base) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if is_dir_or_unknown(&entry) && !log_dirs.contains(&entry) {
+                            log_dirs.push(entry);
+                        }
+                    }
+                    if !log_dirs.contains(base) {
+                        log_dirs.push(base.clone());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    if !log_dirs.contains(base) {
+                        log_dirs.push(base.clone());
+                    }
+                }
+            }
+        }
+        for dir in log_dirs {
+            push_file_and_wiping(&mut targets, dir.join("debug.log"));
+        }
     }
     // Identifying material from inbound-over-Tor: the managed Tor data directory
     // and bitcoind's onion-service key(s). These live under `<root>/bitcoind`,
@@ -289,6 +342,41 @@ fn exists_or_target_on_doubt(p: &std::path::Path) -> bool {
     }
 }
 
+/// Ensures `duress-state.json` records `active = true` before an interrupted
+/// wipe clears `duress-wipe.journal`, so a crash mid-wipe can never silently
+/// unlock the device on the subsequent launch.
+fn persist_pending_wipe_lock(
+    root: &std::path::Path,
+    journal: &crate::services::duress::journal::WipeJournal,
+) -> bool {
+    let journal_account = journal.pending_account_id();
+    let _file = crate::services::duress::lock_state_file();
+    let mut st = match crate::services::duress::DuressLocalState::load(root) {
+        Ok(st) => st,
+        Err(e) => {
+            error!(
+                "duress: reading duress state during pending-wipe recovery failed; \
+                 saving active lock anyway: {e}"
+            );
+            crate::services::duress::DuressLocalState::default()
+        }
+    };
+    if st.active {
+        return true;
+    }
+    st.active = true;
+    st.record_local_lock(journal_account.as_deref());
+    st.last_activation_attempt
+        .get_or_insert_with(chrono::Utc::now);
+    match st.save(root) {
+        Ok(()) => true,
+        Err(e) => {
+            error!("duress: failed to persist active lock during pending-wipe recovery: {e}");
+            false
+        }
+    }
+}
+
 /// Completes an interrupted duress wipe on launch. No-op when the journal
 /// marker is absent (wipe already finished cleanly).
 fn complete_pending_wipe(
@@ -299,9 +387,25 @@ fn complete_pending_wipe(
     if !journal.is_pending() {
         return;
     }
+    let journal_account = journal.pending_account_id();
+    // Persist `active = true` BEFORE completing the wipe and clearing the
+    // journal so a crash mid-wipe can never silently unlock on next launch.
+    let mut lock_persisted = persist_pending_wipe_lock(root, journal);
     let wiper = CubeWiper::new(duress_wipe_targets(root), journal.clone());
     if let Err(e) = wiper.complete_if_pending() {
         error!("duress: failed to complete interrupted wipe on launch: {e}");
+    }
+    if !lock_persisted {
+        lock_persisted = persist_pending_wipe_lock(root, journal);
+        if !lock_persisted {
+            // Re-arm the journal marker so the next launch stays locked and
+            // retries persisting `active = true`.
+            if let Err(e) =
+                journal.mark_pending_activation(journal_account.as_deref().unwrap_or(""))
+            {
+                error!("duress: failed to re-mark wipe journal after state-save failure: {e}");
+            }
+        }
     }
 }
 
@@ -399,10 +503,12 @@ fn duress_state_check_task_at(
     api_base_url: String,
 ) -> Task<Message> {
     use crate::app::view::duress::active_screen::Message as DuressMsg;
-    use crate::services::duress::clear_check::duress_still_active;
+    use crate::services::duress::clear_check::duress_still_active_persisting_keyring;
     let keyring = keyring_session_for_duress_check(datadir.path());
     Task::perform(
-        async move { duress_still_active(&datadir, network, keyring, &api_base_url).await },
+        async move {
+            duress_still_active_persisting_keyring(&datadir, network, keyring, &api_base_url).await
+        },
         |active: Option<bool>| Message::Duress(DuressMsg::StateChecked(active)),
     )
 }
@@ -424,6 +530,7 @@ fn keyring_session_for_duress_check(
     Some(crate::services::duress::clear_check::KeyringSession {
         user_id: saved.user_id(),
         access_token: saved.access_token().to_string(),
+        refresh_token: saved.refresh_token().to_string(),
     })
 }
 
@@ -2735,10 +2842,18 @@ impl Tab {
     ) -> Task<Message> {
         let datadir = CoincubeDirectory::new(root.clone());
         let network = chain.bitcoin_network();
-        // Drop the current App, any in-flight seed reveal, and any different
-        // Cube session before the local wipe. A restored Cube can have no
-        // process session; verified marker evidence is sufficient.
-        self.stop();
+        let spark_backend = match &self.state {
+            State::App(app) => app.spark_backend(),
+            State::Installer(installer) => installer.spark_backend.clone(),
+            State::Loader(loader) => loader.spark.outcome().flatten(),
+            _ => None,
+        };
+        // Stop embedded daemons in the background (tracked by `daemon::stopping`)
+        // so a wedged daemon never freezes the UI before switching to the cryptic
+        // duress screen; the activation task below performs a bounded wait for
+        // running daemons, Tor, and the Spark bridge to release file handles
+        // before `CubeWiper` runs.
+        self.stop_in_background();
         self.state = State::DuressActive(
             crate::app::view::duress::active_screen::DuressActiveScreen::with_context(
                 datadir.clone(),
@@ -2750,6 +2865,29 @@ impl Tab {
         crate::app::session::close();
         Task::perform(
             async move {
+                // Bounded shutdown of subprocesses / daemons holding Cube files
+                // before `CubeWiper` runs. Never blocks indefinitely if a
+                // subprocess is wedged — the wipe always proceeds.
+                if let Some(spark) = spark_backend {
+                    spark
+                        .shutdown_fast(
+                            std::time::Duration::from_millis(500),
+                            std::time::Duration::from_millis(500),
+                        )
+                        .await;
+                }
+                let tor_dir = datadir.clone();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        crate::node::tor::stop_managed_tor_for(&tor_dir);
+                    }),
+                )
+                .await;
+                let _ = tokio::task::spawn_blocking(|| {
+                    crate::daemon::stopping::wait_for_all(std::time::Duration::from_secs(3));
+                })
+                .await;
                 run_local_duress_activation(&root, account_id).await;
                 let queue_pending = crate::services::duress::queue::DuressQueue::new(&root)
                     .is_empty()
@@ -7195,6 +7333,8 @@ mod duress_wipe_target_tests {
             targets.contains(&root.join("spark")),
             "root-level Spark SDK storage must be wiped"
         );
+        // Add root-level breez/ and logs/, legacy per-network daemon files,
+        // and managed node debug.log files (tested below in dedicated test too).
         assert!(
             targets.contains(&root.join("phone-signer-identity_v2.json")),
             "desktop local-signer TLS keypair v2 must be wiped"
@@ -7323,6 +7463,146 @@ mod duress_wipe_target_tests {
                 path.display()
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wipes_breez_logs_legacy_daemon_files_and_managed_node_debug_logs() {
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-wipe-layer0-targets-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let net = root.join("bitcoin");
+        touch(&root.join("breez").join("liquid.db"));
+        touch(&root.join("logs").join("coincube.log"));
+        touch(&net.join("coincubed.sqlite3"));
+        touch(&net.join("coincubed.sqlite3-wal"));
+        touch(&net.join("coincubed.sqlite3-shm"));
+        touch(&net.join("daemon.toml"));
+        // Managed node logs: family root, direct <net>, datadir, and datadir/<net>,
+        // plus `.wiping` companion when original is absent.
+        touch(&root.join("bitcoind").join("debug.log"));
+        touch(&root.join("bitcoind").join("signet").join("debug.log"));
+        touch(&root.join("bitcoind").join("datadir").join("debug.log"));
+        touch(
+            &root
+                .join("bitcoind")
+                .join("datadir")
+                .join("testnet4")
+                .join("debug.log"),
+        );
+        touch(&root.join("bitcoind-blake2b").join("debug.log"));
+        touch(
+            &root
+                .join("bitcoind-blake2b")
+                .join("testnet4")
+                .join("debug.log"),
+        );
+        touch(
+            &root
+                .join("bitcoind-blake2b")
+                .join("datadir")
+                .join("debug.wiping"),
+        );
+        // Legacy `.wiping` companions when originals are already gone.
+        let testnet = root.join("testnet4");
+        touch(&testnet.join("coincubed.wiping"));
+        touch(&testnet.join("daemon.wiping"));
+        // Blockchain data must still be preserved.
+        touch(
+            &root
+                .join("bitcoind")
+                .join("datadir")
+                .join("blocks")
+                .join("blk0.dat"),
+        );
+
+        let targets = duress_wipe_targets(&root);
+        let expected = [
+            root.join("breez"),
+            root.join("logs"),
+            net.join("coincubed.sqlite3"),
+            net.join("coincubed.sqlite3-wal"),
+            net.join("coincubed.sqlite3-shm"),
+            net.join("daemon.toml"),
+            testnet.join("coincubed.wiping"),
+            testnet.join("daemon.wiping"),
+            root.join("bitcoind").join("debug.log"),
+            root.join("bitcoind").join("signet").join("debug.log"),
+            root.join("bitcoind").join("datadir").join("debug.log"),
+            root.join("bitcoind")
+                .join("datadir")
+                .join("testnet4")
+                .join("debug.log"),
+            root.join("bitcoind-blake2b").join("debug.log"),
+            root.join("bitcoind-blake2b")
+                .join("testnet4")
+                .join("debug.log"),
+            root.join("bitcoind-blake2b")
+                .join("datadir")
+                .join("debug.wiping"),
+        ];
+        for path in &expected {
+            assert!(
+                targets.contains(path),
+                "expected wipe target {} to be included",
+                path.display()
+            );
+        }
+        assert!(
+            !targets.iter().any(|t| t.ends_with("blk0.dat")),
+            "blockchain data must remain untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_pending_wipe_persists_active_lock_when_crash_left_active_false() {
+        use crate::services::duress::{journal::WipeJournal, DuressLocalState};
+
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-crash-mid-wipe-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Simulate crash mid-wipe: `duress-wipe.journal` is present and Cube
+        // files remain on disk, but `duress-state.json` still has `active == false`.
+        let initial = DuressLocalState {
+            enrolled: true,
+            active: false,
+            account_id: Some("acct_crash".to_string()),
+            locally_armed: Some(true),
+            ..Default::default()
+        };
+        initial.save(&root).unwrap();
+        let leftover = root.join("bitcoin").join("mnemonics").join("seed.enc");
+        touch(&leftover);
+        let journal = WipeJournal::new(&root);
+        journal.mark_pending_activation("acct_crash").unwrap();
+
+        super::complete_pending_wipe(&root, &journal);
+
+        assert!(!leftover.exists(), "leftover Cube seed must be wiped");
+        assert!(
+            !journal.is_pending(),
+            "journal must be cleared after wipe completes"
+        );
+        let recovered = DuressLocalState::load(&root).unwrap();
+        assert!(
+            recovered.active,
+            "complete_pending_wipe must persist active = true so next launch stays locked"
+        );
+        assert_eq!(recovered.lock_account(), Some("acct_crash"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

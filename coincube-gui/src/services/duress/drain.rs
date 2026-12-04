@@ -1,10 +1,10 @@
 //! Background retry-queue drain loop (Phase 4).
 //!
-//! On app launch and on a network-state-change-to-online, the drainer walks the
-//! durable [`DuressQueue`](super::queue::DuressQueue) and tries to land each
-//! pending activation `POST`. The queue was committed before the wipe, so this
-//! is what guarantees an offline-at-activation device eventually signals
-//! Connect — possibly days later, on the next online launch.
+//! On app launch and immediately after local duress activation, the drainer
+//! walks the durable [`DuressQueue`](super::queue::DuressQueue) and tries to
+//! land each pending activation `POST`. The queue was committed before the
+//! wipe, so this is what guarantees an offline-at-activation device eventually
+//! signals Connect — possibly days later, on the next online launch.
 //!
 //! Backoff between whole-queue passes: 5s → 30s → 5m → 30m → 1h, then 1h
 //! forever. Per-entry outcomes:
@@ -61,7 +61,7 @@ impl DuressDrainer {
         let entries = self.queue.entries()?;
         for entry in entries {
             let plaintext = match self.cipher.decrypt(&entry.duress_code) {
-                Ok(p) => p,
+                Ok(p) => zeroize::Zeroizing::new(p),
                 Err(_) => {
                     // Undecryptable — abandon it.
                     self.queue.dequeue(&entry.account_id)?;
@@ -91,7 +91,7 @@ impl DuressDrainer {
     }
 
     /// Runs passes with exponential backoff until the queue drains. The caller
-    /// spawns this on launch / online-transition; it exits once empty.
+    /// spawns this on launch and on local activation; it exits once empty.
     pub async fn run_until_empty(&self) {
         let mut pass = 0u32;
         loop {

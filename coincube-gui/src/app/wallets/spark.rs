@@ -199,4 +199,14 @@ impl SparkBackend {
     pub async fn shutdown(&self) -> Result<(), SparkClientError> {
         self.client.shutdown().await
     }
+
+    /// Bounded shutdown for duress activation so the bridge releases its
+    /// storage handles before wiping without blocking indefinitely.
+    pub async fn shutdown_fast(
+        &self,
+        rpc_timeout: std::time::Duration,
+        wait_timeout: std::time::Duration,
+    ) {
+        self.client.shutdown_fast(rpc_timeout, wait_timeout).await
+    }
 }

@@ -49,6 +49,11 @@ impl StoredSession {
         &self.login.token
     }
 
+    /// The session's refresh token.
+    pub(crate) fn refresh_token(&self) -> &str {
+        &self.login.refresh_token
+    }
+
     /// The email of the account the session was issued to.
     pub(crate) fn email(&self) -> &str {
         &self.login.user.email
@@ -61,6 +66,22 @@ impl StoredSession {
 pub(crate) fn load_session_from_keyring() -> Option<StoredSession> {
     let bytes = read_connect_secret(CONNECT_KEYRING_USER)?;
     serde_json::from_slice::<StoredSession>(&bytes).ok()
+}
+
+/// Best-effort persistence of a refreshed Connect session back into the OS
+/// keyring (used by the duress locked screen so rotated refresh tokens survive
+/// across checks during multi-day lockouts).
+pub(crate) fn save_refreshed_session_to_keyring(login: &LoginResponse) {
+    let session = StoredSession {
+        login: login.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&session) else {
+        return;
+    };
+    let bytes = zeroize::Zeroizing::new(bytes);
+    if let Err(e) = write_connect_secret(CONNECT_KEYRING_USER, &bytes) {
+        log::warn!("duress: failed to persist refreshed keyring session: {e}");
+    }
 }
 
 /// A stored session waiting to be checked (see `ConnectAccountPanel::unverified`).
@@ -1240,7 +1261,6 @@ impl TwoFactorSettings {
 pub enum DuressEnrollStep {
     SetDuressPin,
     SetAllClear,
-    SetCrkPassword,
     PickDelay,
     Confirm,
 }
@@ -1253,7 +1273,6 @@ pub struct DuressEnrollState {
     /// Re-entry of `duress_pin` so a memorized typo is caught at enrollment.
     pub duress_pin_confirm: String,
     pub all_clear: String,
-    pub crk_password: String,
     pub delay: crate::services::duress::enroll::DuressDelay,
     pub memorized: bool,
     pub submitting: bool,
@@ -1265,9 +1284,9 @@ pub struct DuressEnrollState {
     pub pending_code: Option<String>,
 }
 
-// Hand-written so the duress PIN, all-clear passphrase, recovery-kit password
-// and generated duress code cannot reach a log file through a `{:?}` on any
-// enclosing struct. The derived impl printed all five in the clear.
+// Hand-written so the duress PIN, all-clear passphrase and generated duress
+// code cannot reach a log file through a `{:?}` on any enclosing struct. The
+// derived impl printed all four in the clear.
 impl std::fmt::Debug for DuressEnrollState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DuressEnrollState")
@@ -1275,7 +1294,6 @@ impl std::fmt::Debug for DuressEnrollState {
             .field("duress_pin", &"<redacted>")
             .field("duress_pin_confirm", &"<redacted>")
             .field("all_clear", &"<redacted>")
-            .field("crk_password", &"<redacted>")
             .field("delay", &self.delay)
             .field("memorized", &self.memorized)
             .field("submitting", &self.submitting)
@@ -1308,7 +1326,6 @@ impl DuressEnrollState {
         self.duress_pin.zeroize();
         self.duress_pin_confirm.zeroize();
         self.all_clear.zeroize();
-        self.crk_password.zeroize();
         if let Some(code) = self.pending_code.as_mut() {
             code.zeroize();
         }
@@ -1680,13 +1697,17 @@ pub struct ConnectAccountPanel {
     /// Duress tab so the screen reflects the enabled state instead of the
     /// setup flow once duress is enrolled. `None` until the first fetch.
     pub duress_state: Option<crate::services::coincube::DuressState>,
-    /// Whether THIS device has actually armed the duress PIN on its Cubes
-    /// (mirrors `DuressLocalState.enrolled`). Distinct from the server's
-    /// account-level `enrolled`: only this can honestly say "armed on this
-    /// device", since the account can be enrolled elsewhere or after a failed
-    /// local persist. Refreshed on entering the Duress tab and set on a
-    /// successful local persist (`EnrollmentPersisted`).
+    /// Whether THIS device has actually armed the duress PIN on at least one
+    /// local Cube (from `DuressLocalState::is_locally_armed` + local Cube
+    /// verification). Distinct from the server's account-level `enrolled` and
+    /// from second-desktop device-code registration: only this can honestly say
+    /// "armed on this device". Refreshed on entering the Duress tab and set on
+    /// a successful local persist (`EnrollmentPersisted`).
     pub duress_locally_armed: bool,
+    /// True when this device has locally armed Cubes AND at least one Cube was
+    /// created after enrollment (so its duress slot is a decoy rather than an
+    /// armed duress PIN). Prevents falsely claiming "armed on every Cube".
+    pub duress_has_unarmed_cubes: bool,
     /// Whether the user dismissed the pre-expiry renewal banner this
     /// session (D1). Not persisted — re-shows on next launch while the
     /// plan is still within its renewal window.
@@ -1778,6 +1799,7 @@ impl ConnectAccountPanel {
             duress_state_seq: 0,
             duress_state: None,
             duress_locally_armed: false,
+            duress_has_unarmed_cubes: false,
             renewal_banner_dismissed: false,
             campaign_redeem: CampaignRedeemState::default(),
             register_campaign_code: String::new(),
@@ -1925,16 +1947,16 @@ impl ConnectAccountPanel {
             return iced::Task::none();
         }
         // Refresh the authoritative LOCAL arm signal (whether THIS device wrote
-        // Cube duress hashes) from `DuressLocalState`. Server `enrolled` is
-        // account-wide and can be true on a device that never armed, so the
-        // "armed on this device" view keys off this, not the server. A read
-        // failure resolves to `false` — the safe direction (never falsely
+        // Cube duress markers, distinct from second-desktop code registration)
+        // from `DuressLocalState` and current local Cubes. A read failure
+        // resolves to `(false, false)` — the safe direction (never falsely
         // claim "armed here").
-        self.duress_locally_armed = crate::dir::CoincubeDirectory::active()
+        let (locally_armed, has_unarmed_cubes) = crate::dir::CoincubeDirectory::active()
             .ok()
-            .and_then(|dir| crate::services::duress::DuressLocalState::load(dir.path()).ok())
-            .map(|st| st.enrolled)
-            .unwrap_or(false);
+            .map(|dir| crate::app::local_duress_arm_status(dir.path()))
+            .unwrap_or((false, false));
+        self.duress_locally_armed = locally_armed;
+        self.duress_has_unarmed_cubes = has_unarmed_cubes;
         load_duress_state(&self.client, self.session_generation, self.duress_state_seq)
     }
 
@@ -5634,7 +5656,6 @@ impl ConnectAccountPanel {
             duress_pin: String::new(),
             duress_pin_confirm: String::new(),
             all_clear: String::new(),
-            crk_password: String::new(),
             delay: crate::services::duress::enroll::DuressDelay::default(),
             memorized: false,
             submitting: false,
@@ -6154,6 +6175,7 @@ impl ConnectAccountPanel {
         self.duress_cubes = None;
         self.duress_state = None;
         self.duress_locally_armed = false;
+        self.duress_has_unarmed_cubes = false;
         // Scrub any in-flight enrollment wizard secrets (PINs, passphrases,
         // generated code) and the recovery all-clear passphrase before
         // dropping them, so they don't survive the session reset.
@@ -6540,7 +6562,6 @@ impl ConnectAccountPanel {
             | DuressMessage::DuressPinChanged(_)
             | DuressMessage::DuressPinConfirmChanged(_)
             | DuressMessage::AllClearChanged(_)
-            | DuressMessage::CrkPasswordChanged(_)
             | DuressMessage::DelaySelected(_)
             | DuressMessage::MemorizedToggled(_)
             | DuressMessage::EnrollBack
@@ -6620,7 +6641,6 @@ impl ConnectAccountPanel {
             message @ (DuressMessage::DuressPinChanged(_)
             | DuressMessage::DuressPinConfirmChanged(_)
             | DuressMessage::AllClearChanged(_)
-            | DuressMessage::CrkPasswordChanged(_)
             | DuressMessage::DelaySelected(_)
             | DuressMessage::MemorizedToggled(_)
             | DuressMessage::EnrollBack
@@ -6643,9 +6663,6 @@ impl ConnectAccountPanel {
             }
             DuressMessage::AllClearChanged(v) => {
                 e.all_clear = v;
-            }
-            DuressMessage::CrkPasswordChanged(v) => {
-                e.crk_password = v;
             }
             DuressMessage::DelaySelected(d) => {
                 e.delay = d;
@@ -6706,6 +6723,7 @@ impl ConnectAccountPanel {
                 // `duress_locally_armed` drives the "armed on this device" view;
                 // `mark_duress_enrolled` mirrors the account-level server state.
                 self.duress_locally_armed = true;
+                self.duress_has_unarmed_cubes = false;
                 self.mark_duress_enrolled();
             }
 
@@ -7117,8 +7135,8 @@ impl ConnectAccountPanel {
                 let account_id = self.user.as_ref().map(|u| u.id.to_string());
                 // Clone the forwarded secrets into the Zeroizing payload,
                 // then scrub the wizard via the shared helper — this path
-                // must not drop the leftover fields (all_clear, CRK
-                // password) unzeroized.
+                // must not drop leftover secret fields (`all_clear`)
+                // unzeroized.
                 let payload = self.duress_enroll.as_ref().map(|e| {
                     crate::app::message::DuressEnrollmentPayload {
                         duress_pin: zeroize::Zeroizing::new(e.duress_pin.clone()),
@@ -7514,6 +7532,7 @@ impl ConnectAccountPanel {
                 if changed {
                     // This device is no longer armed.
                     self.duress_locally_armed = false;
+                    self.duress_has_unarmed_cubes = false;
                 }
                 if changed && !orphan_only {
                     // Duress is off for the account: reflect that in the
@@ -9325,7 +9344,11 @@ async fn hold_device_duress_code(
     // is already held, so a re-fire after a failed registration — or a
     // stale `this_device_registered` from the server — re-registers the
     // SAME code instead of churning it. Otherwise mint a fresh one.
-    let (enc, code_hash) = match st.duress_code.as_ref().and_then(|e| key.decrypt(e).ok()) {
+    let (enc, code_hash) = match st
+        .duress_code
+        .as_ref()
+        .and_then(|e| key.decrypt(e).ok().map(zeroize::Zeroizing::new))
+    {
         Some(existing) => match enroll::hash_duress_secret(&existing) {
             Ok(h) => (st.duress_code.clone().unwrap(), h),
             Err(e) => {
@@ -9334,7 +9357,7 @@ async fn hold_device_duress_code(
             }
         },
         None => {
-            let code = enroll::generate_duress_code();
+            let code = zeroize::Zeroizing::new(enroll::generate_duress_code());
             let enc = match key.encrypt(&code) {
                 Ok(enc) => enc,
                 Err(e) => {
@@ -9378,6 +9401,16 @@ async fn hold_device_duress_code(
     // waiting for this operation, would then be skipped as older.
     let newly_enrolled = !st.enrolled || st.account_id.as_deref() != Some(account_id.as_str());
     st.enrolled = true;
+    if newly_enrolled {
+        // Registering a Connect device code on a second desktop (or for a
+        // different account) never writes any local Cube duress PIN slot.
+        // Mark `locally_armed = Some(false)` explicitly so the UI never
+        // falsely claims the duress PIN is armed on this device. When
+        // re-registering the SAME already-enrolled account, preserve the
+        // existing local-arming state.
+        st.locally_armed = Some(false);
+        st.armed_cube_ids.clear();
+    }
     st.account_id = Some(account_id);
     st.duress_code = Some(enc);
     if let Err(e) = st.save(root) {
@@ -9446,13 +9479,11 @@ fn device_fingerprint() -> Result<String, String> {
 }
 
 /// The single ordered enrollment sequence: duress PIN → all-clear passphrase →
-/// account-level duress recovery-kit password → unlock delay → confirm. Duress
-/// is paid + behind the hard Recovery-Kit gate, so there is no tier branching
-/// and no self-attestation step.
-const ENROLL_STEPS: [DuressEnrollStep; 5] = [
+/// unlock delay → confirm. Duress is paid + behind the hard Recovery-Kit gate,
+/// so there is no tier branching and no self-attestation step.
+const ENROLL_STEPS: [DuressEnrollStep; 4] = [
     DuressEnrollStep::SetDuressPin,
     DuressEnrollStep::SetAllClear,
-    DuressEnrollStep::SetCrkPassword,
     DuressEnrollStep::PickDelay,
     DuressEnrollStep::Confirm,
 ];
@@ -9490,9 +9521,6 @@ fn validate_enroll_step(e: &DuressEnrollState) -> Result<(), String> {
             )
         }
         DuressEnrollStep::SetAllClear => enroll::validate_all_clear(&e.all_clear, &e.duress_pin),
-        DuressEnrollStep::SetCrkPassword => {
-            enroll::validate_duress_crk_password(&e.crk_password, &e.duress_pin, &e.all_clear)
-        }
         DuressEnrollStep::PickDelay => Ok(()),
         DuressEnrollStep::Confirm => {
             if e.memorized {
@@ -9609,6 +9637,89 @@ mod device_duress_code_tests {
             Some("8")
         );
     }
+
+    /// A second desktop registering its per-device Connect code must NOT mark
+    /// the device as locally armed, while re-registering an already locally
+    /// armed first desktop must preserve its armed status.
+    #[test]
+    fn second_desktop_registration_does_not_claim_locally_armed() {
+        let root = TempRoot::new("device-code-not-armed");
+        block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("a code is held");
+        let st = DuressLocalState::load(&root.0).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.locally_armed, Some(false));
+        assert!(!st.is_locally_armed());
+        assert_eq!(crate::app::local_duress_arm_status(&root.0), (false, false));
+
+        // Simulate a first desktop that genuinely armed Cube A, then
+        // re-registers its Connect device code for the same account.
+        let mut armed = st;
+        armed.locally_armed = Some(true);
+        armed.armed_cube_ids = vec!["cube-a".to_string()];
+        armed.save(&root.0).unwrap();
+
+        let net_dir = root.0.join("bitcoin");
+        std::fs::create_dir_all(&net_dir).unwrap();
+        let cube_a = crate::app::settings::CubeSettings::new_with_id(
+            uuid::Uuid::nil(),
+            "Cube A".to_string(),
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        );
+        let mut cube_a = cube_a;
+        cube_a.id = "cube-a".to_string();
+        let settings = crate::app::settings::Settings {
+            cubes: vec![cube_a.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+
+        block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("re-registered");
+        let after = DuressLocalState::load(&root.0).unwrap();
+        assert_eq!(after.locally_armed, Some(true));
+        assert_eq!(after.armed_cube_ids, vec!["cube-a".to_string()]);
+        assert_eq!(crate::app::local_duress_arm_status(&root.0), (true, false));
+
+        // Adding a new Cube B after enrollment reports partial arming.
+        let mut cube_b = crate::app::settings::CubeSettings::new_with_id(
+            uuid::Uuid::nil(),
+            "Cube B".to_string(),
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        );
+        cube_b.id = "cube-b".to_string();
+        let settings_both = crate::app::settings::Settings {
+            cubes: vec![cube_a, cube_b.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings_both).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(crate::app::local_duress_arm_status(&root.0), (true, true));
+
+        // If Cube A is deleted leaving only unarmed Cube B, the device is no
+        // longer locally armed at all.
+        let settings_only_b = crate::app::settings::Settings {
+            cubes: vec![cube_b],
+            ..Default::default()
+        };
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings_only_b).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(crate::app::local_duress_arm_status(&root.0), (false, false));
+
+        // Switching to a different account clears local arming.
+        block_on(hold_device_duress_code(&root.0, "9".to_string())).expect("other account");
+        let switched = DuressLocalState::load(&root.0).unwrap();
+        assert_eq!(switched.locally_armed, Some(false));
+        assert!(switched.armed_cube_ids.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -9647,7 +9758,6 @@ mod duress_enroll_tests {
             duress_pin: String::new(),
             duress_pin_confirm: String::new(),
             all_clear: String::new(),
-            crk_password: String::new(),
             delay: crate::services::duress::enroll::DuressDelay::default(),
             memorized: false,
             submitting: false,
@@ -9661,14 +9771,12 @@ mod duress_enroll_tests {
         let mut s = state(DuressEnrollStep::Confirm);
         s.duress_pin = "8765".to_string();
         s.all_clear = "correct horse battery".to_string();
-        s.crk_password = "a-long-crk-password".to_string();
         s.pending_code = Some("deadbeefcafebabe".to_string());
 
         s.zeroize_secrets();
 
         assert!(s.duress_pin.is_empty());
         assert!(s.all_clear.is_empty());
-        assert!(s.crk_password.is_empty());
         assert!(s.pending_code.as_deref().unwrap_or("").is_empty());
     }
 
@@ -9681,7 +9789,6 @@ mod duress_enroll_tests {
             [
                 DuressEnrollStep::SetDuressPin,
                 DuressEnrollStep::SetAllClear,
-                DuressEnrollStep::SetCrkPassword,
                 DuressEnrollStep::PickDelay,
                 DuressEnrollStep::Confirm,
             ]
@@ -9693,7 +9800,6 @@ mod duress_enroll_tests {
         let order = [
             DuressEnrollStep::SetDuressPin,
             DuressEnrollStep::SetAllClear,
-            DuressEnrollStep::SetCrkPassword,
             DuressEnrollStep::PickDelay,
             DuressEnrollStep::Confirm,
         ];

@@ -252,38 +252,22 @@ impl DuressOrchestrator {
             .filter(|_| self.local_state.duress_code.is_some());
         self.enqueue_connect_activation(account_id.as_ref());
 
-        // 4. Wipe (anchor) — runs IN PARALLEL with the POST above; starts
-        //    immediately and is never gated on any network condition. Retry so a
-        //    transient lock/IO error doesn't leave Cube seeds or PIN material on
-        //    disk.
-        let mut wiped = false;
-        let mut last_err = None;
-        for attempt in 1..=WIPE_RETRIES {
-            match self.wipe.execute_atomic() {
-                Ok(()) => {
-                    wiped = true;
-                    break;
-                }
-                Err(e) => {
-                    log::error!("duress: wipe attempt {attempt}/{WIPE_RETRIES} failed: {e}");
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        // 5. Persist active state (the file survives the wipe, so on relaunch we
-        //    route straight to the cryptic screen). Logged-not-fatal: the journal
-        //    already guards an interrupted wipe.
+        // 4. Persist active state BEFORE wiping (the file survives the wipe, so
+        //    even a crash or power-pull mid-wipe leaves the device locked into
+        //    the cryptic screen on relaunch). Logged-not-fatal: the journal
+        //    also guards an interrupted wipe and `complete_pending_wipe` re-arms
+        //    `active = true` on launch.
         //
         //    Only the state-file lock, so another writer's load and save
         //    cannot straddle this one: a wipe never waits on another duress
         //    operation.
         //
         //    The state is read again here, under that lock. `local_state` was
-        //    read before the wipe, and an enrollment, a disarm or a device
-        //    registration may have saved since; writing the older copy back
-        //    would undo theirs. If the read fails, the copy in hand is saved
-        //    instead: the device must come back locked whatever else is lost.
+        //    read before activation started, and an enrollment, a disarm or a
+        //    device registration may have saved since; writing the older copy
+        //    back would undo theirs. If the read fails, the copy in hand is
+        //    saved instead: the device must come back locked whatever else is
+        //    lost.
         //
         //    What was read again may name another enrolling account, or
         //    none, and so may a later save. The server-side lock is on the
@@ -303,6 +287,25 @@ impl DuressOrchestrator {
             self.local_state.last_activation_attempt = Some(Utc::now());
             if let Err(e) = self.local_state.save(&self.data_dir) {
                 log::error!("duress: failed to persist active state: {e}");
+            }
+        }
+
+        // 5. Wipe (anchor) — runs IN PARALLEL with the POST above; starts
+        //    immediately and is never gated on any network condition. Retry so a
+        //    transient lock/IO error doesn't leave Cube seeds or PIN material on
+        //    disk.
+        let mut wiped = false;
+        let mut last_err = None;
+        for attempt in 1..=WIPE_RETRIES {
+            match self.wipe.execute_atomic() {
+                Ok(()) => {
+                    wiped = true;
+                    break;
+                }
+                Err(e) => {
+                    log::error!("duress: wipe attempt {attempt}/{WIPE_RETRIES} failed: {e}");
+                    last_err = Some(e);
+                }
             }
         }
 
@@ -704,6 +707,33 @@ mod tests {
         );
         // The trigger was never spawned/called.
         assert!(h.calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn activate_persists_active_lock_even_when_wipe_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut h = build(Behavior::Ok);
+        let blocked_dir = h.dir.join("blocked");
+        let blocked_file = blocked_dir.join("locked.db");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        std::fs::write(&blocked_file, b"LOCKED").unwrap();
+        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        h.orch.wipe = CubeWiper::new(vec![blocked_file], h.orch.journal.clone());
+
+        let res = h.orch.activate(Some("acct_fail".to_string())).await;
+        let _ = std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o700));
+        assert!(res.is_err(), "blocked wipe target returns an error");
+
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(
+            state.active,
+            "active = true must be persisted before/despite a failed wipe"
+        );
+        assert_eq!(state.lock_account(), Some("acct_fail"));
+        assert!(h.orch.journal.is_pending(), "journal remains pending");
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 

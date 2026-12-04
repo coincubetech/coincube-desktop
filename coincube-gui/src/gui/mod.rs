@@ -1380,7 +1380,7 @@ impl GUI {
         }
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
-            pane.close_tabs_matching(|tab| other_id != pane_id || tab.id != tab_id);
+            pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
             if other_id != pane_id && pane.tabs.is_empty() {
                 empty_panes.push(other_id);
             }

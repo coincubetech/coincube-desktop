@@ -1318,32 +1318,41 @@ impl SparkClient {
     /// Gracefully shut down the bridge subprocess. After this returns
     /// the client is no longer usable.
     pub async fn shutdown(&self) -> Result<(), SparkClientError> {
-        if self.inner.closed.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
+        self.shutdown_fast(Duration::from_secs(5), Duration::from_secs(2))
+            .await;
+        Ok(())
+    }
 
-        // Best-effort: send Shutdown and wait up to 5s for the child
-        // to exit, otherwise kill it.
-        let shutdown_result =
-            tokio::time::timeout(Duration::from_secs(5), self.request(Method::Shutdown)).await;
-        match shutdown_result {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => warn!("Spark bridge shutdown RPC failed: {}", e),
-            Err(_) => warn!("Spark bridge shutdown RPC timed out"),
+    /// Bounded shutdown used by duress activation and graceful close: sends
+    /// `Method::Shutdown` up to `rpc_timeout`, waits up to `wait_timeout` for
+    /// exit, then kills and reaps the child up to `wait_timeout` so it releases
+    /// open `<root>/spark` file handles without ever hanging indefinitely.
+    pub async fn shutdown_fast(&self, rpc_timeout: Duration, wait_timeout: Duration) {
+        let first = !self.inner.closed.swap(true, Ordering::SeqCst);
+        if first {
+            let shutdown_result =
+                tokio::time::timeout(rpc_timeout, self.request(Method::Shutdown)).await;
+            match shutdown_result {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!("Spark bridge shutdown RPC failed: {}", e),
+                Err(_) => warn!("Spark bridge shutdown RPC timed out"),
+            }
         }
 
         let mut guard = self.inner.child.lock().await;
         if let Some(mut child) = guard.take() {
-            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            match tokio::time::timeout(wait_timeout, child.wait()).await {
                 Ok(Ok(status)) => debug!("Spark bridge exited with status {}", status),
                 Ok(Err(e)) => warn!("failed to wait() for Spark bridge: {}", e),
                 Err(_) => {
-                    warn!("Spark bridge did not exit within 2s, killing");
-                    let _ = child.kill().await;
+                    warn!(
+                        "Spark bridge did not exit within {:?}, killing",
+                        wait_timeout
+                    );
+                    let _ = tokio::time::timeout(wait_timeout, child.kill()).await;
                 }
             }
         }
-        Ok(())
     }
 
     /// Send a request and await its response.
@@ -1751,13 +1760,26 @@ fn check_token_payment(
 // reference is released.
 impl Drop for SparkClientInner {
     fn drop(&mut self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            let _ = self.request_tx.send(Request {
+                id: u64::MAX,
+                method: Method::Shutdown,
+            });
         }
-        let _ = self.request_tx.send(Request {
-            id: u64::MAX,
-            method: Method::Shutdown,
-        });
+        // If `shutdown()` / `shutdown_fast()` was not awaited before drop,
+        // terminate and boundedly reap the bridge process here so it releases
+        // `<root>/spark` file handles before a duress wipe starts, without
+        // blocking indefinitely if the child is wedged.
+        if let Some(mut child) = self.child.get_mut().take() {
+            let _ = child.start_kill();
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
     }
 }
 
