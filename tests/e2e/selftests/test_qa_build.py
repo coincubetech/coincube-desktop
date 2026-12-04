@@ -301,7 +301,7 @@ def test_capacity_gate_blocks_before_creating_a_cube_or_entering_pin(config, tmp
     runner.account_user_id = 1
     runner.keys = lambda: [{"network": "testnet4", "name": "prior key"}]
     replies = [{"success": True, "data": {"entitlements": {"personalKeyLimit": 1}}},
-               {"success": True, "data": {"userId": 1, "network": "testnet4", "noOfKeys": 1, "keyLimit": 1}}]
+               {"success": True, "data": {"keychains": [{"userId": 1, "network": "testnet4", "noOfKeys": 1, "keyLimit": 1}]}}]
     monkeypatch.setattr("harness.provisioning.http", lambda *a, **k: json.dumps(replies.pop(0)).encode())
     try:
         with pytest.raises(Blocked) as caught:
