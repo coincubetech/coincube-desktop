@@ -3419,11 +3419,18 @@ impl Home {
                 )));
                 return Task::none();
             }
-            let counted = cubes
+            let listed: Vec<&CubeSettings> = cubes
                 .iter()
                 .filter(|cube| !self.cube_hidden_from_account(cube))
-                .count();
+                .collect();
+            let counted = listed.len();
             self.local_restore_count = Some((self.network, counted));
+            // The Connect-only list was read earlier: a Cube another window
+            // has since restored here is on disk now and still in it. The
+            // Launcher prunes such a Cube when it next reads the list; prune
+            // it now, so the disk count and the Connect count do not both
+            // hold it and a plan with room is not refused.
+            self.prune_remote_cubes_on_device(&listed);
             let (_, remote) = self.cube_usage(self.network);
             if counted + remote >= self.cube_limit() {
                 self.error = Some(self.cube_limit_error());
@@ -4174,13 +4181,20 @@ impl Home {
         }
     }
 
+    /// Drops from `remote_cubes` every Cube in `on_device`: a Cube Connect
+    /// lists that is now on this device is not Connect-only any more, and
+    /// counting it in both places would count it twice against the limit.
+    fn prune_remote_cubes_on_device(&mut self, on_device: &[&CubeSettings]) {
+        let local_ids: std::collections::HashSet<&str> =
+            on_device.iter().map(|c| c.id.as_str()).collect();
+        self.remote_cubes
+            .retain(|rc| !local_ids.contains(rc.uuid.as_str()));
+    }
+
     fn reconcile_checked_catalog(&mut self, state: &State) {
         // Prune remote cubes that now exist locally
         if let State::Cubes { cubes, .. } = state {
-            let local_ids: std::collections::HashSet<&str> =
-                cubes.iter().map(|c| c.id.as_str()).collect();
-            self.remote_cubes
-                .retain(|rc| !local_ids.contains(rc.uuid.as_str()));
+            self.prune_remote_cubes_on_device(&cubes.iter().collect::<Vec<_>>());
         }
         // The list this replaces keeps showing as another
         // network's, so the floor does not lose those Cubes while
@@ -17298,6 +17312,74 @@ mod tests {
             "{:?}",
             home.error
         );
+        assert_eq!(datadir_snapshot(&dir), before, "nothing was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Connect Cube another window restored after the Launcher read its
+    /// Connect list is on disk now and still in that list. Submit counts it
+    /// once, so a plan with room is not refused; a Cube still only on
+    /// Connect keeps counting (Bugbot, medium).
+    #[test]
+    fn a_local_restore_counts_a_connect_cube_now_on_disk_once() {
+        let dir = tmp_datadir("phrase-remote-now-local");
+        let mut home = launcher_on(&dir, ChainId::Signet);
+        assert!(matches!(home.state, State::NoCube { .. }));
+        home.server_cube_limit = Some(2);
+        // Read before the other window wrote it: Connect-only then.
+        home.remote_cubes = vec![remote_cube(
+            "restored-elsewhere",
+            "Elsewhere",
+            Network::Signet,
+        )];
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        type_restore_pin(&mut home, "1357");
+        assert_eq!(home.cube_usage(ChainId::Signet), (Some(0), 1));
+
+        // The other window restores it here.
+        write_cubes(
+            &dir,
+            ChainId::Signet,
+            vec![CubeSettings::new_with_raw_id(
+                "restored-elsewhere".to_string(),
+                "Elsewhere".to_string(),
+                ChainId::Signet,
+            )],
+        );
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(home.error.is_none(), "{:?}", home.error);
+        assert!(home.creating_cube, "one Cube of two: there is room");
+        assert_eq!(home.cube_usage(ChainId::Signet), (Some(1), 0));
+        assert!(home.remote_cubes.is_empty(), "it is not Connect-only now");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A Cube still only on Connect counts with the one on disk.
+        let dir = tmp_datadir("phrase-remote-still-remote");
+        let mut home = launcher_on(&dir, ChainId::Signet);
+        home.server_cube_limit = Some(2);
+        home.remote_cubes = vec![remote_cube("connect-only", "Remote", Network::Signet)];
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        type_restore_pin(&mut home, "1357");
+        write_cubes(
+            &dir,
+            ChainId::Signet,
+            vec![CubeSettings::new("Here".to_string(), ChainId::Signet)],
+        );
+        let before = datadir_snapshot(&dir);
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(!home.creating_cube);
+        assert!(
+            home.error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("Cube limit reached."),
+            "{:?}",
+            home.error
+        );
+        assert_eq!(home.remote_cubes.len(), 1);
         assert_eq!(datadir_snapshot(&dir), before, "nothing was written");
         let _ = std::fs::remove_dir_all(&dir);
     }
