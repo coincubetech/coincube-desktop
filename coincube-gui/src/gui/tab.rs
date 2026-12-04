@@ -8355,6 +8355,26 @@ mod duress_wipe_target_tests {
         let signet_log = signet_dir.join("debug.log");
         touch(&signet_log);
 
+        // Normal-path check: when `bitcoind/datadir` enumerates cleanly,
+        // existing `signet/debug.log` is targeted while absent managed-node
+        // debug logs for other networks are NOT spuriously added.
+        let normal = super::duress_wipe_targets(&root);
+        assert!(
+            normal.targets.contains(&signet_log),
+            "normal enumeration must include existing signet debug.log"
+        );
+        for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
+            if *net == "signet" {
+                continue;
+            }
+            let absent = bitcoind_datadir.join(net).join("debug.log");
+            assert!(
+                !normal.targets.contains(&absent),
+                "normal enumeration must not add absent managed-node debug log {}",
+                absent.display()
+            );
+        }
+
         // Deterministic injection: `PermissionDenied` from `read_dir` on
         // `bitcoind/datadir` must fall back to probing all known Bitcoin Core /
         // Knots network subdirs regardless of OS or `CAP_DAC_OVERRIDE`.
@@ -8770,9 +8790,10 @@ mod duress_wipe_target_tests {
             "persist_activation_intent must return false when both markers fail"
         );
 
-        // Hold a daemon stop while giving a long 5s daemon_timeout: with
+        // Hold a daemon stop while giving a long 60s daemon_timeout: with
         // `skip_shutdown_waits = true`, wiping must start immediately without
-        // waiting out the 5s timeout.
+        // waiting out the 60s timeout (generous 15s upper bound tolerates
+        // parallel test load on busy CI runners).
         let (release, released) = mpsc::channel::<()>();
         let (started, daemon_started) = mpsc::channel::<()>();
         let (finished, daemon_finished) = mpsc::channel::<()>();
@@ -8796,8 +8817,8 @@ mod duress_wipe_target_tests {
             Some("acct_full_disk".to_string()),
             None,
             true,
-            Duration::from_secs(5),
-            Duration::from_secs(5),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
         ));
         let elapsed = start.elapsed();
 
@@ -8807,8 +8828,8 @@ mod duress_wipe_target_tests {
             .expect("daemon finished");
 
         assert!(
-            elapsed < Duration::from_secs(2),
-            "skip_shutdown_waits must not wait out 5s shutdown timeouts (took {:?})",
+            elapsed < Duration::from_secs(15),
+            "skip_shutdown_waits must not wait out 60s shutdown timeouts (took {:?})",
             elapsed
         );
         assert!(

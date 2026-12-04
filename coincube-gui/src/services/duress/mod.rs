@@ -442,6 +442,15 @@ pub(crate) fn open_private_file(path: &Path) -> io::Result<std::fs::File> {
 /// atomic rename and when re-confirming durability of an already-visible state
 /// file after a prior failed directory `sync_all`.
 pub(crate) fn sync_path_and_parent(path: &Path) -> io::Result<()> {
+    // On Windows, `FlushFileBuffers` (`File::sync_all`) requires a handle
+    // opened with write access (`GENERIC_WRITE`); `File::open` is read-only
+    // and fails with `ERROR_ACCESS_DENIED`.
+    #[cfg(windows)]
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    #[cfg(not(windows))]
     std::fs::File::open(path)?.sync_all()?;
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
