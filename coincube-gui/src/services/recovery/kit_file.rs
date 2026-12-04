@@ -1347,15 +1347,23 @@ mod tests {
         // Not in the file. (A kit sealed to a local id does carry that id:
         // see `a_kit_sealed_to_a_local_id_is_for_a_file_alone`.)
         let text = String::from_utf8(file).unwrap();
-        for secret in [
+        for (index, secret) in [
             "abandon",
             "MapleOrbit",
             "sortedmulti",
             "xpubA",
             "Family",
             CUBE_UUID,
-        ] {
-            assert!(!text.contains(secret), "{} is in the kit file", secret);
+        ]
+        .iter()
+        .enumerate()
+        {
+            // Names the fixture's index, never the secret itself.
+            assert!(
+                !text.contains(secret),
+                "secret #{} is in the kit file",
+                index
+            );
         }
 
         // Not in debug output: no ciphertext, no Cube id.

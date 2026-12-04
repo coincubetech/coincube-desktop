@@ -17,7 +17,7 @@ use iced::{advanced::widget::Id, widget::Space, Alignment, Length, Task};
 use super::{create_journey_focus, restore_frame, Home, Message, State, ViewMessage};
 use crate::chain::{ChainId, ChainIdExt};
 use crate::installer::{
-    step::recovery_kit_file_restore::{header_refusal, Refusal},
+    step::recovery_kit_file_restore::{header_refusal, KitFileCubeLimit, Refusal},
     KitFileSource, UserFlow,
 };
 use crate::services::recovery::{KitFileError, KitFileHeader, KIT_FILE_EXTENSION};
@@ -59,6 +59,34 @@ pub(super) struct KitFilePick {
 impl Home {
     /// Whether the kit file path can open on the current network. This
     /// build's Bitcoin Blake2b Cubes come back through Connect alone.
+    /// The kit file path opens where it is not closed on this network and
+    /// the plan has a Cube slot left, as Import and the phrase restore. The
+    /// installer's step checks the limit again from disk once the kit opens.
+    ///
+    /// The path cannot know which kit will be picked: a kit for a Cube
+    /// Connect already lists adds no Cube. So only Cubes on this device can
+    /// close it; a plan full only once Connect-only Cubes are counted leaves
+    /// it open, and the step decides on the kit it opens. An unknown count
+    /// leaves it open too: the step counts from disk.
+    pub(super) fn can_start_kit_file_restore(&self) -> bool {
+        self.kit_file_restore_reason().is_none()
+            && !self
+                .cube_usage(self.network)
+                .0
+                .is_some_and(|local| local >= self.cube_limit())
+    }
+
+    /// The ids of the Cubes Connect lists on `chain` that are not on this
+    /// device, as the Launcher holds them.
+    fn connect_only_ids(&self, chain: ChainId) -> Vec<String> {
+        let network = crate::app::settings::network_to_api_str(chain);
+        self.remote_cubes
+            .iter()
+            .filter(|cube| cube.network == network)
+            .map(|cube| cube.uuid.clone())
+            .collect()
+    }
+
     pub(super) fn kit_file_restore_reason(&self) -> Option<&'static str> {
         self.network
             .is_blake2b()
@@ -81,6 +109,7 @@ impl Home {
             KitFileMessage::Show => {
                 if self.creating_cube
                     || self.kit_file_restore_reason().is_some()
+                    || !self.can_start_kit_file_restore()
                     || !matches!(self.state, State::Cubes { .. } | State::NoCube { .. })
                 {
                     return Task::none();
@@ -163,13 +192,25 @@ impl Home {
             return switch;
         }
         let datadir = self.datadir_path.clone();
+        // The plan's limit goes with the kit. The step counts this
+        // network's Cubes from disk once the kit opens, after it has seen
+        // whether the kit's Cube is already here, so a count the Launcher
+        // has not read yet (just switched) or that went stale does not
+        // decide.
+        let limit = KitFileCubeLimit {
+            limit: self.cube_limit(),
+            remote_ids: self.connect_only_ids(chain),
+            tier: self.account_tier,
+            signed_in: self.connect_account.authenticated_client().is_some(),
+            user_id: self.connect_account.user.as_ref().map(|user| user.id),
+        };
         // No Connect client: this restore needs none and is handed none.
         Task::batch([
             switch,
             Task::done(Message::Install(
                 datadir,
                 chain,
-                UserFlow::RestoreFromRecoveryKitFile { kit },
+                UserFlow::RestoreFromRecoveryKitFile { kit, limit },
                 None,
             )),
         ])
@@ -770,6 +811,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The restore carries the plan's limit to the installer's step, which
+    /// counts this network's Cubes again once the kit opens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_kit_file_restore_carries_the_plan_limit() {
+        let mut home = new_home();
+        home.server_cube_limit = Some(5);
+        let mut home = at_file_step(home);
+        let started = chosen(&mut home, Some(Ok(kit(ChainId::Bitcoin, true)))).await;
+        let limits: Vec<_> = started
+            .iter()
+            .filter_map(|message| match message {
+                Message::Install(_, _, UserFlow::RestoreFromRecoveryKitFile { limit, .. }, _) => {
+                    Some(limit.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(limits.len(), 1, "one restore started");
+        assert_eq!(limits[0].limit, 5);
+        assert!(limits[0].remote_ids.is_empty());
+        assert!(!limits[0].signed_in);
+    }
+
+    /// Recovery phrase from the kit file step drops the step and its waiting
+    /// file, so the header's switch to Bitcoin Blake2b (which closes the
+    /// phrase form back to the hub) lands on the Overview, not on the old
+    /// file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_phrase_restore_drops_the_kit_file_step_and_its_file() {
+        let datadir = tempfile::tempdir().unwrap();
+        let mut home = signed_in_home();
+        home.datadir_path = crate::dir::CoincubeDirectory::new(datadir.path().to_path_buf());
+        crate::home::tests::enable_btcb2(&mut home);
+        home.developer_mode = true;
+        home.refresh_displayed_networks();
+        let mut home = at_file_step(home);
+        let started = chosen(&mut home, Some(Ok(kit(ChainId::Testnet4, true)))).await;
+        assert!(installs(&started).is_empty());
+        assert!(
+            home.restore_kit_file.as_ref().unwrap().kit.is_some(),
+            "a kit waits"
+        );
+
+        // The path list's Recovery phrase.
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+        assert!(home.restore_kit_file.is_none());
+
+        // The header switches to Bitcoin Blake2b: the form closes to the hub.
+        let _ = home.update(Message::View(ViewMessage::SelectNetwork(
+            ChainId::BitcoinBlake2b,
+        )));
+        assert_eq!(home.network, ChainId::BitcoinBlake2b);
+        assert!(!home.local_restore);
+        assert!(home.restore_hub);
+        assert!(home.restore_kit_file.is_none(), "the old file is not back");
     }
 
     /// The file step fits the smallest window, 1024×768, in both themes and
