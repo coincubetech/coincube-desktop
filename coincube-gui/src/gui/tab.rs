@@ -92,11 +92,11 @@ impl State {
         // Fail CLOSED: if duress-state.json can't be read (parse/IO error, not a
         // missing file — load() maps that to Ok(default)), assume the device may
         // be locked rather than skipping the lock and opening the normal flow.
-        let active = match crate::services::duress::DuressLocalState::load(&root) {
-            Ok(st) => st.active,
+        let (active, wipe_pending) = match crate::services::duress::DuressLocalState::load(&root) {
+            Ok(st) => (st.active, st.wipe_pending),
             Err(e) => {
                 error!("duress: reading duress state failed at launch; locking to be safe: {e}");
-                true
+                (true, false)
             }
         };
         let journal = crate::services::duress::journal::WipeJournal::new(&root);
@@ -104,7 +104,7 @@ impl State {
         // session (the durable queue survives restarts). Started here so an
         // offline-at-activation device eventually signals Connect.
         let drain = duress_drain_task(&root);
-        if active || journal.is_pending() {
+        if active || wipe_pending || journal.is_pending() {
             complete_pending_wipe(&root, &journal);
             let queue_pending = crate::services::duress::queue::DuressQueue::new(&root)
                 .is_empty()
@@ -355,14 +355,71 @@ fn exists_or_target_on_doubt(p: &std::path::Path) -> bool {
     }
 }
 
-/// Ensures `duress-state.json` records `active = true` before an interrupted
-/// wipe clears `duress-wipe.journal`, so a crash mid-wipe can never silently
-/// unlock the device on the subsequent launch.
+/// In-flight managed Tor stop calls spawned by local duress activation, keyed
+/// by normalized data-directory root. Inserted before spawning and removed on
+/// drop (even on panic) so a server clear can never retire
+/// `duress-wipe.journal` / `wipe_pending` while Tor is still shutting down for
+/// that datadir.
+static IN_FLIGHT_TOR_STOPS: std::sync::OnceLock<std::sync::Mutex<Vec<std::path::PathBuf>>> =
+    std::sync::OnceLock::new();
+
+fn in_flight_tor_stops() -> &'static std::sync::Mutex<Vec<std::path::PathBuf>> {
+    IN_FLIGHT_TOR_STOPS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+struct InFlightTorStopGuard(std::path::PathBuf);
+
+impl InFlightTorStopGuard {
+    fn enter(root: &std::path::Path) -> Self {
+        let key = crate::chain::normalized_path(root);
+        in_flight_tor_stops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.clone());
+        Self(key)
+    }
+}
+
+impl Drop for InFlightTorStopGuard {
+    fn drop(&mut self) {
+        let mut active = in_flight_tor_stops()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = active.iter().position(|p| p == &self.0) {
+            active.swap_remove(pos);
+        }
+    }
+}
+
+/// True while any embedded daemon under `root` (or with an unknown directory)
+/// or any duress-triggered managed Tor stop for `root` is still running in the
+/// background in this process.
+fn any_duress_subprocess_stopping(root: &std::path::Path) -> bool {
+    if crate::daemon::stopping::any_stopping_under(root) {
+        return true;
+    }
+    let root_key = crate::chain::normalized_path(root);
+    in_flight_tor_stops()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| p == &root_key)
+}
+
+/// Ensures `duress-state.json` records `active = true` and `wipe_pending = true`
+/// before an interrupted wipe clears `duress-wipe.journal` (or before shutdown
+/// waits begin), so a crash mid-wipe or a failed journal write can never
+/// silently unlock or skip the wipe on the subsequent launch.
 fn persist_pending_wipe_lock(
     root: &std::path::Path,
     journal: &crate::services::duress::journal::WipeJournal,
+    fallback_account_id: Option<&str>,
 ) -> bool {
-    let journal_account = journal.pending_account_id();
+    let lock_account = journal.pending_account_id().or_else(|| {
+        fallback_account_id
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
     let _file = crate::services::duress::lock_state_file();
     let mut st = match crate::services::duress::DuressLocalState::load(root) {
         Ok(st) => st,
@@ -381,11 +438,12 @@ fn persist_pending_wipe_lock(
             return false;
         }
     };
-    if st.active {
+    if st.active && st.wipe_pending {
         return true;
     }
     st.active = true;
-    st.record_local_lock(journal_account.as_deref());
+    st.wipe_pending = true;
+    st.record_local_lock(lock_account.as_deref());
     st.last_activation_attempt
         .get_or_insert_with(chrono::Utc::now);
     match st.save(root) {
@@ -397,46 +455,93 @@ fn persist_pending_wipe_lock(
     }
 }
 
-/// Completes an interrupted duress wipe on launch. No-op when the journal
-/// marker is absent (wipe already finished cleanly).
+/// Clears `DuressLocalState::wipe_pending` after a wipe pass finishes cleanly
+/// with no stopping daemon/Tor subprocesses remaining. Leaves `active` intact
+/// and never overwrites an unreadable `duress-state.json`.
+fn clear_state_wipe_pending(root: &std::path::Path) {
+    let _file = crate::services::duress::lock_state_file();
+    match crate::services::duress::DuressLocalState::load(root) {
+        Ok(mut st) => {
+            if st.wipe_pending {
+                st.wipe_pending = false;
+                if let Err(e) = st.save(root) {
+                    error!("duress: failed to clear wipe_pending after recovery wipe: {e}");
+                }
+            }
+        }
+        Err(e) => {
+            error!(
+                "duress: reading duress state failed while clearing wipe_pending; \
+                 leaving file untouched: {e}"
+            );
+        }
+    }
+}
+
+/// Completes an interrupted duress wipe on launch or before a server-side
+/// clear. Runs whenever either `duress-wipe.journal` is present OR
+/// `DuressLocalState::wipe_pending` is set (handling the case where creating
+/// `duress-wipe.journal` failed before shutdown waits).
 fn complete_pending_wipe(
     root: &std::path::Path,
     journal: &crate::services::duress::journal::WipeJournal,
 ) {
     use crate::services::duress::wipe::CubeWiper;
-    if !journal.is_pending() {
+    let journal_pending = journal.is_pending();
+    let state_wipe_pending = {
+        let _file = crate::services::duress::lock_state_file();
+        matches!(
+            crate::services::duress::DuressLocalState::load(root),
+            Ok(st) if st.wipe_pending
+        )
+    };
+    if !journal_pending && !state_wipe_pending {
         return;
     }
-    // Persist `active = true` BEFORE wiping. Never clear `duress-wipe.journal`
-    // unless `active = true` is already durably saved (eliminating any
-    // clear-then-rearm crash window where neither the journal nor `active` is
-    // on disk).
-    let lock_persisted = persist_pending_wipe_lock(root, journal);
+    // Persist `active = true` + `wipe_pending = true` BEFORE wiping. Never
+    // clear `duress-wipe.journal` or `wipe_pending` unless `active = true` is
+    // already durably saved AND no embedded daemon or managed Tor stop is still
+    // running in this process (a late daemon write could otherwise recreate
+    // wiped Cube files with no recovery marker left on disk).
+    let lock_persisted = persist_pending_wipe_lock(root, journal, None);
+    let subprocesses_stopped_before = !any_duress_subprocess_stopping(root);
     let wiper = CubeWiper::new(duress_wipe_targets(root), journal.clone());
-    let wipe_ok = match wiper.complete_if_pending_with_policy(lock_persisted) {
-        Ok(_) => true,
+    let wipe_ok = match wiper.execute_with_journal_policy(false) {
+        Ok(()) => true,
         Err(e) => {
             error!("duress: failed to complete interrupted wipe on launch: {e}");
             false
         }
     };
-    if !lock_persisted && wipe_ok && persist_pending_wipe_lock(root, journal) {
-        if let Err(e) = journal.clear() {
-            error!("duress: failed to clear wipe journal after deferred lock save: {e}");
+    let subprocesses_stopped = subprocesses_stopped_before && !any_duress_subprocess_stopping(root);
+    let finalized_lock = if lock_persisted {
+        true
+    } else if wipe_ok && subprocesses_stopped {
+        persist_pending_wipe_lock(root, journal, None)
+    } else {
+        false
+    };
+    if wipe_ok && subprocesses_stopped && finalized_lock {
+        if journal.is_pending() {
+            if let Err(e) = journal.clear() {
+                error!("duress: failed to clear wipe journal after recovery wipe: {e}");
+            }
         }
+        clear_state_wipe_pending(root);
     }
 }
 
-/// Durably records local duress activation intent (`duress-wipe.journal` and
-/// best-effort `active = true` under the state-file lock) BEFORE awaiting
-/// Spark/Tor/embedded-daemon shutdown waits so a kill or crash during shutdown
-/// always resumes and completes the wipe on next launch.
+/// Durably records local duress activation intent (`duress-wipe.journal` AND
+/// `DuressLocalState { active: true, wipe_pending: true }` under the
+/// state-file lock) BEFORE awaiting Spark/Tor/embedded-daemon shutdown waits
+/// so a kill or crash during shutdown — even if creating `duress-wipe.journal`
+/// fails — always resumes and completes the wipe on next launch.
 fn persist_activation_intent(root: &std::path::Path, account_id: Option<&str>) {
     let journal = crate::services::duress::journal::WipeJournal::new(root);
     if let Err(e) = journal.mark_pending_activation(account_id.unwrap_or("")) {
         error!("duress: failed to persist wipe journal before shutdown waits: {e}");
     }
-    let _ = persist_pending_wipe_lock(root, &journal);
+    let _ = persist_pending_wipe_lock(root, &journal, account_id);
 }
 
 /// Builds the Phase 4 activation-queue drainer, or `None` when there's nothing
@@ -2925,10 +3030,12 @@ impl Tab {
                         .await;
                 }
                 let tor_dir = datadir.clone();
+                let tor_guard = InFlightTorStopGuard::enter(&root);
                 let tor_stopped = matches!(
                     tokio::time::timeout(
                         std::time::Duration::from_secs(2),
                         tokio::task::spawn_blocking(move || {
+                            let _guard = tor_guard;
                             crate::node::tor::stop_managed_tor_for(&tor_dir);
                         }),
                     )
@@ -2942,7 +3049,8 @@ impl Tab {
                     .await,
                     Ok(true)
                 );
-                let keep_journal = !tor_stopped || !daemons_stopped;
+                let keep_journal =
+                    !tor_stopped || !daemons_stopped || any_duress_subprocess_stopping(&root);
                 if keep_journal {
                     warn!(
                         "duress: subprocess/daemon shutdown wait expired before wipe \
@@ -4180,15 +4288,20 @@ impl Tab {
         screen: &mut crate::app::view::duress::active_screen::DuressActiveScreen,
         root: &std::path::Path,
     ) -> bool {
-        // A server clear must NEVER drop us into the normal
-        // app with un-wiped Cube data. If the activation
-        // wipe failed all its retries (or was interrupted),
-        // the journal is still pending — finish it first,
-        // and if it STILL can't complete, stay locked (the
-        // launch-time reconcile retries on next start).
-        // This is the same invariant `State::new` enforces.
+        // A server clear must NEVER drop us into the normal app with un-wiped
+        // Cube data or while a stopping daemon/Tor subprocess could still
+        // flush Cube files after the wipe pass. Check both durable wipe
+        // markers (`duress-wipe.journal` AND `DuressLocalState::wipe_pending`)
+        // — and fail closed if `duress-state.json` is unreadable (it could
+        // hold `wipe_pending = true`). This is the same invariant `State::new`
+        // enforces.
         let journal = crate::services::duress::journal::WipeJournal::new(root);
-        if journal.is_pending() {
+        let state_before = {
+            let _file = crate::services::duress::lock_state_file();
+            crate::services::duress::DuressLocalState::load(root)
+        };
+        let needs_wipe = journal.is_pending() || matches!(&state_before, Ok(st) if st.wipe_pending);
+        if needs_wipe {
             complete_pending_wipe(root, &journal);
             if journal.is_pending() {
                 screen.checking = false;
@@ -4196,18 +4309,31 @@ impl Tab {
                 return false;
             }
         }
-        // Skip the write on a real read error rather than
-        // clobbering valid state with a default; the next
-        // poll re-clears once the file is readable again.
+        // Fail closed on a real read error (or if `wipe_pending` remained set
+        // after `complete_pending_wipe`, e.g. because a daemon/Tor stop was
+        // still in progress): never clobber an unreadable `duress-state.json`
+        // and never drop into Home until wipe completion is confirmed.
         let _file = crate::services::duress::lock_state_file();
         match crate::services::duress::DuressLocalState::load(root) {
             Ok(mut st) => {
+                if st.wipe_pending {
+                    screen.checking = false;
+                    screen.error = Some("Duress mode is active. Try again later.".to_string());
+                    return false;
+                }
                 st.clear_lock();
                 if let Err(e) = st.save(root) {
                     error!("duress: failed to clear local state: {e}");
                 }
             }
-            Err(e) => error!("duress: reading duress state failed; not overwriting: {e}"),
+            Err(e) => {
+                error!(
+                    "duress: reading duress state failed during clear; staying locked and not overwriting: {e}"
+                );
+                screen.checking = false;
+                screen.error = Some("Duress mode is active. Try again later.".to_string());
+                return false;
+            }
         }
         true
     }
@@ -7730,7 +7856,229 @@ mod duress_wipe_target_tests {
             st.active,
             "activation intent must durably persist active = true before shutdown waits"
         );
+        assert!(
+            st.wipe_pending,
+            "activation intent must durably persist wipe_pending = true before shutdown waits"
+        );
         assert_eq!(st.lock_account(), Some("acct_intent"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_local_duress_state_defers_clear_while_daemon_stopping_then_wipes_late_write() {
+        use crate::services::duress::{journal::WipeJournal, DuressLocalState};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-clear-while-stopping-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let initial_seed = root.join("bitcoin").join("mnemonics").join("seed.enc");
+        touch(&initial_seed);
+        DuressLocalState {
+            enrolled: true,
+            active: false,
+            account_id: Some("acct_slow".to_string()),
+            locally_armed: Some(true),
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        let (release, released) = mpsc::channel::<()>();
+        let (started, daemon_started) = mpsc::channel::<()>();
+        let (finished, daemon_finished) = mpsc::channel::<()>();
+        let late_write_path = root.join("bitcoin").join("data").join("late-write.sqlite3");
+        let late_write_clone = late_write_path.clone();
+
+        // Hold an embedded daemon stop in `daemon::stopping` past the timeout.
+        crate::daemon::stopping::run_in_background(Some(root.join("bitcoin")), move || {
+            let _ = started.send(());
+            let _ = released.recv();
+            if let Some(parent) = late_write_clone.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&late_write_clone, b"LATE-DAEMON-FLUSH");
+            let _ = finished.send(());
+        });
+        daemon_started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background daemon stop started");
+
+        // Run local duress activation with `keep_journal = true` (the timeout path).
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(super::run_local_duress_activation(
+            &root,
+            Some("acct_slow".to_string()),
+            true,
+        ));
+        assert!(
+            !initial_seed.exists(),
+            "quiescent targets must be wiped immediately"
+        );
+        let journal = WipeJournal::new(&root);
+        assert!(journal.is_pending(), "journal stays pending on timeout");
+
+        // Server clear while the daemon is STILL stopping must refuse to clear
+        // the journal or unlock the device.
+        let mut screen = crate::app::view::duress::active_screen::DuressActiveScreen::with_context(
+            crate::dir::CoincubeDirectory::new(root.clone()),
+            None,
+        );
+        assert!(
+            !super::Tab::clear_local_duress_state(&mut screen, &root),
+            "clear_local_duress_state must refuse while a daemon is still stopping"
+        );
+        assert!(screen.error.is_some());
+        assert!(
+            journal.is_pending(),
+            "duress-wipe.journal must remain pending while daemon is stopping"
+        );
+        let st_mid = DuressLocalState::load(&root).unwrap();
+        assert!(st_mid.active, "active lock must stay true");
+        assert!(st_mid.wipe_pending, "wipe_pending must stay true");
+
+        // Allow the stopping daemon to perform its late write and exit.
+        release.send(()).unwrap();
+        daemon_finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background daemon stop finished");
+        assert!(
+            crate::daemon::stopping::wait_for_all(Duration::from_secs(5)),
+            "all background daemon stops must finish before retry"
+        );
+        assert!(
+            late_write_path.exists(),
+            "precondition: late daemon write recreated a wipe target after initial pass"
+        );
+
+        // Once the stopping daemon exits, the next server clear wipes the late
+        // write, clears the journal & wipe_pending, clears the lock, and returns true.
+        assert!(
+            super::Tab::clear_local_duress_state(&mut screen, &root),
+            "clear_local_duress_state must succeed once stopping daemons finish"
+        );
+        assert!(
+            !late_write_path.exists(),
+            "late-written Cube file must be obliterated before unlocking"
+        );
+        assert!(
+            !journal.is_pending(),
+            "duress-wipe.journal must be cleared after final wipe"
+        );
+        let st_final = DuressLocalState::load(&root).unwrap();
+        assert!(!st_final.active, "local lock must be cleared");
+        assert!(!st_final.wipe_pending, "wipe_pending must be cleared");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wipe_pending_recovers_wipe_when_journal_creation_failed_before_exit() {
+        use crate::services::duress::{
+            journal::{WipeJournal, WIPE_JOURNAL_FILE},
+            DuressLocalState,
+        };
+
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-wipe-pending-no-journal-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let seed = root.join("bitcoin").join("mnemonics").join("seed.enc");
+        let wallet_db = root.join("bitcoin").join("data").join("wallet.sqlite3");
+        touch(&seed);
+        touch(&wallet_db);
+        DuressLocalState {
+            enrolled: true,
+            active: false,
+            account_id: Some("acct_no_journal".to_string()),
+            locally_armed: Some(true),
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        // Block creating `duress-wipe.journal` by placing a non-empty directory
+        // at that path so `WipeJournal::mark_pending_activation` fails on rename.
+        let blocker_dir = root.join(WIPE_JOURNAL_FILE);
+        std::fs::create_dir_all(&blocker_dir).unwrap();
+        touch(&blocker_dir.join("occupant"));
+
+        super::persist_activation_intent(&root, Some("acct_no_journal"));
+
+        // Remove the blocker directory before relaunch so no journal exists on disk.
+        std::fs::remove_dir_all(&blocker_dir).unwrap();
+        let journal = WipeJournal::new(&root);
+        assert!(
+            !journal.is_pending(),
+            "precondition: duress-wipe.journal is absent on relaunch"
+        );
+
+        let before_relaunch = DuressLocalState::load(&root).unwrap();
+        assert!(before_relaunch.active, "active = true was persisted");
+        assert!(
+            before_relaunch.wipe_pending,
+            "wipe_pending = true was persisted as secondary recovery marker"
+        );
+        assert_eq!(before_relaunch.lock_account(), Some("acct_no_journal"));
+
+        // Part A: launch-time recovery (`complete_pending_wipe`) wipes Cube files
+        // even though `duress-wipe.journal` does not exist.
+        assert!(crate::daemon::stopping::wait_for_all(
+            std::time::Duration::from_secs(5)
+        ));
+        super::complete_pending_wipe(&root, &journal);
+        assert!(!seed.exists(), "seed must be wiped via wipe_pending marker");
+        assert!(
+            !wallet_db.exists(),
+            "wallet db must be wiped via wipe_pending marker"
+        );
+        let after_relaunch = DuressLocalState::load(&root).unwrap();
+        assert!(
+            after_relaunch.active,
+            "active lock must stay true after launch-time wipe recovery"
+        );
+        assert!(
+            !after_relaunch.wipe_pending,
+            "wipe_pending must clear once wipe finishes cleanly"
+        );
+
+        // Part B: `clear_local_duress_state` also executes the wipe if
+        // `wipe_pending = true` with no journal before clearing the lock.
+        let leftover = root.join("bitcoin").join("mnemonics").join("leftover.enc");
+        touch(&leftover);
+        let mut pending_again = after_relaunch;
+        pending_again.wipe_pending = true;
+        pending_again.save(&root).unwrap();
+        assert!(!journal.is_pending());
+
+        let mut screen = crate::app::view::duress::active_screen::DuressActiveScreen::with_context(
+            crate::dir::CoincubeDirectory::new(root.clone()),
+            None,
+        );
+        assert!(super::Tab::clear_local_duress_state(&mut screen, &root));
+        assert!(
+            !leftover.exists(),
+            "clear_local_duress_state must wipe leftover files when wipe_pending is set without a journal"
+        );
+        let final_state = DuressLocalState::load(&root).unwrap();
+        assert!(!final_state.active);
+        assert!(!final_state.wipe_pending);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -189,6 +189,15 @@ pub struct DuressLocalState {
     /// removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub armed_cube_ids: Vec<String>,
+    /// Secondary durable marker that a local duress wipe has been initiated
+    /// and has not yet completed cleanly (or a stopping daemon/Tor subprocess
+    /// may still flush Cube files). Mirrors `duress-wipe.journal` inside
+    /// `duress-state.json` so that even if creating `duress-wipe.journal`
+    /// fails before shutdown waits, launch-time recovery and
+    /// `clear_local_duress_state` still execute the wipe. Never set on remote
+    /// locks.
+    #[serde(default)]
+    pub wipe_pending: bool,
 }
 
 /// The Connect host and chain folder a remote lock's account belongs to
@@ -248,6 +257,7 @@ impl DuressLocalState {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let sensitive = self.enrolled
             || self.active
+            || self.wipe_pending
             || self.arming
             || self.migration_disarm_notice
             || self.locally_armed.is_some()
@@ -353,6 +363,7 @@ impl DuressLocalState {
     /// who raised it.
     pub fn clear_lock(&mut self) {
         self.active = false;
+        self.wipe_pending = false;
         self.unlock_at = None;
         self.locked_by_account_id = None;
         self.locked_by_origin = None;
@@ -613,6 +624,7 @@ mod tests {
             migration_disarm_notice: false,
             locally_armed: Some(true),
             armed_cube_ids: vec!["cube_1".to_string()],
+            wipe_pending: false,
         }
     }
 

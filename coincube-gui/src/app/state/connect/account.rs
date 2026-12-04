@@ -9812,7 +9812,12 @@ mod device_duress_code_tests {
         let chain = crate::chain::ChainId::Bitcoin;
         let cube_id = "cube-switch-a";
         let slot = "slot-switch-a.enc";
-        let duress_pin = "999999";
+        let pin_bytes = *uuid::Uuid::new_v4().as_bytes();
+        let duress_pin = format!(
+            "{:06}",
+            u32::from_le_bytes([pin_bytes[0], pin_bytes[1], pin_bytes[2], pin_bytes[3]])
+                % 1_000_000
+        );
 
         let net_dir = root.0.join("bitcoin");
         std::fs::create_dir_all(&net_dir).unwrap();
@@ -9834,7 +9839,7 @@ mod device_duress_code_tests {
         .unwrap();
 
         // Arm the Cube's duress slot for account "7".
-        crate::services::unlock::marker::write(&root.0, chain, cube_id, slot, duress_pin, None)
+        crate::services::unlock::marker::write(&root.0, chain, cube_id, slot, &duress_pin, None)
             .expect("write armed duress marker");
         assert!(
             crate::services::unlock::marker::verify(
@@ -9842,7 +9847,7 @@ mod device_duress_code_tests {
                 chain,
                 cube_id,
                 Some(slot),
-                duress_pin,
+                &duress_pin,
                 None
             ),
             "precondition: old duress PIN verifies before account switch"
@@ -9866,7 +9871,7 @@ mod device_duress_code_tests {
                 chain,
                 cube_id,
                 Some(slot),
-                duress_pin,
+                &duress_pin,
                 None
             ),
             "replaced account's duress marker must be overwritten with a decoy"

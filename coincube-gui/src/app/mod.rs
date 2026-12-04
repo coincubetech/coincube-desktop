@@ -1325,8 +1325,19 @@ fn duress_enroll_network_dirs(
     let mut dirs = Vec::new();
     for entry in std::fs::read_dir(root).map_err(describe)? {
         let p = entry.map_err(describe)?.path();
-        if p.is_dir() && p.join(crate::app::settings::SETTINGS_FILE_NAME).is_file() {
-            dirs.push(crate::dir::NetworkDirectory::new(p));
+        let entry_meta = match std::fs::metadata(&p) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(describe(e)),
+        };
+        if !entry_meta.is_dir() {
+            continue;
+        }
+        match std::fs::metadata(p.join(crate::app::settings::SETTINGS_FILE_NAME)) {
+            Ok(meta) if meta.is_file() => dirs.push(crate::dir::NetworkDirectory::new(p)),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(describe(e)),
         }
     }
     Ok(dirs)
@@ -15976,6 +15987,66 @@ mod duress_chain_identity_tests {
             serde_json::to_vec_pretty(&settings).unwrap(),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_network_dir_returns_err_and_unknown_arm_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses POSIX DAC permission checks (chmod 0o000 would still
+        // succeed); skip cleanly if running as UID 0.
+        // SAFETY: POSIX geteuid has no arguments or memory ownership.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let root = temp_root("unreadable-network-dir");
+        let cube = CubeSettings::new_with_raw_id(
+            "armed-cube-1".to_string(),
+            "Armed Cube".to_string(),
+            ChainId::Bitcoin,
+        );
+        write_settings(&root, "bitcoin", vec![cube]);
+        DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["armed-cube-1".to_string()],
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        let bitcoin_dir = root.join("bitcoin");
+        let _restore = RestorePerms(bitcoin_dir.clone());
+        std::fs::set_permissions(&bitcoin_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(
+            duress_enroll_network_dirs(&root).is_err(),
+            "duress_enroll_network_dirs must surface metadata PermissionDenied instead of skipping the directory"
+        );
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unknown,
+            "inaccessible network dir holding an armed Cube must resolve to Unknown, never Unarmed"
+        );
+
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A Cube record on `chain`, armed exactly as enrollment arms one: a real

@@ -301,6 +301,7 @@ impl DuressOrchestrator {
                 ),
             }
             self.local_state.active = true;
+            self.local_state.wipe_pending = true;
             self.local_state.record_local_lock(sent_to.as_deref());
             self.local_state.last_activation_attempt = Some(Utc::now());
             match self.local_state.save(&self.data_dir) {
@@ -315,9 +316,9 @@ impl DuressOrchestrator {
         // 5. Wipe (anchor) — runs IN PARALLEL with the POST above; starts
         //    immediately and is never gated on any network condition. Retry so a
         //    transient lock/IO error doesn't leave Cube seeds or PIN material on
-        //    disk. Keep `duress-wipe.journal` pending if the caller requested
-        //    retention (e.g. a sibling daemon was still stopping) OR if saving
-        //    `active = true` failed.
+        //    disk. Keep `duress-wipe.journal` and `wipe_pending` pending if the
+        //    caller requested retention (e.g. a sibling daemon was still
+        //    stopping) OR if saving `active = true` failed.
         let clear_journal = !keep_journal && state_saved;
         let mut wiped = false;
         let mut last_err = None;
@@ -330,6 +331,26 @@ impl DuressOrchestrator {
                 Err(e) => {
                     log::error!("duress: wipe attempt {attempt}/{WIPE_RETRIES} failed: {e}");
                     last_err = Some(e);
+                }
+            }
+        }
+        if wiped && clear_journal {
+            let _file = super::lock_state_file();
+            match DuressLocalState::load(&self.data_dir) {
+                Ok(mut current) => {
+                    if current.wipe_pending {
+                        current.wipe_pending = false;
+                        if let Err(e) = current.save(&self.data_dir) {
+                            log::error!("duress: failed to clear wipe_pending after wipe: {e}");
+                        } else {
+                            self.local_state = current;
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::error!(
+                        "duress: re-reading duress state to clear wipe_pending failed: {e}"
+                    );
                 }
             }
         }
@@ -665,7 +686,12 @@ mod tests {
         // the wipe is not gated on the network.
         h.orch.activate(Some("acct_3".to_string())).await.unwrap();
         assert!(!h.dir.join("bitcoin").join("data").exists());
-        assert!(DuressLocalState::load(&h.dir).unwrap().active);
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active);
+        assert!(
+            !state.wipe_pending,
+            "clean wipe must clear wipe_pending in DuressLocalState"
+        );
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 
@@ -724,7 +750,12 @@ mod tests {
         let mut h = build(Behavior::Ok);
         h.orch.activate(None).await.unwrap();
         assert!(!h.dir.join("bitcoin").join("data").exists());
-        assert!(DuressLocalState::load(&h.dir).unwrap().active);
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active);
+        assert!(
+            !state.wipe_pending,
+            "clean wipe must clear wipe_pending in DuressLocalState"
+        );
         assert_eq!(h.rx.recv().await, Some(DuressEvent::Activated));
         assert!(
             h.orch_queue_empty(),
@@ -776,6 +807,10 @@ mod tests {
         );
         let state = DuressLocalState::load(&h.dir).unwrap();
         assert!(state.active, "active = true must be persisted");
+        assert!(
+            state.wipe_pending,
+            "wipe_pending must stay true when keep_journal = true"
+        );
         assert!(
             h.orch.journal.is_pending(),
             "journal must stay pending when keep_journal = true (e.g. slow-stopping sibling daemon)"
