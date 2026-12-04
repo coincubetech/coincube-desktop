@@ -1701,26 +1701,7 @@ fn legacy_and_failure<'a>(
             ));
         }
         #[cfg(feature = "mcp-proposals")]
-        if active {
-            legacy = match settings
-                .proposals
-                .as_ref()
-                .and_then(|store| store.pending().ok())
-                .flatten()
-            {
-                Some(proposal) => legacy.push(proposal_card(
-                    iced::advanced::widget::Id::from("tenshu.ai-access.temporary.proposal"),
-                    proposal.topology.recovery.quorum.threshold,
-                    proposal.topology.recovery.quorum.key_count,
-                    proposal.topology.recovery.relative_delay_blocks,
-                    false,
-                    message(Message::ReviewProposal),
-                )),
-                None => legacy.push(muted(localized_copy(
-                    "Waiting for a proposal from your client.",
-                ))),
-            };
-        }
+        let legacy = append_legacy_proposal(settings, legacy, active);
         body = body.push(page::note(Tone::Muted, legacy, None));
     }
     if settings.failed {
@@ -1734,6 +1715,36 @@ fn legacy_and_failure<'a>(
         ));
     }
     body
+}
+
+#[cfg(all(any(unix, windows), feature = "mcp-proposals"))]
+fn append_legacy_proposal<'a>(
+    settings: &Settings,
+    legacy: Column<'a, view::Message, theme::Theme>,
+    active: bool,
+) -> Column<'a, view::Message, theme::Theme> {
+    if active {
+        match settings
+            .proposals
+            .as_ref()
+            .and_then(|store| store.pending().ok())
+            .flatten()
+        {
+            Some(proposal) => legacy.push(proposal_card(
+                iced::advanced::widget::Id::from("tenshu.ai-access.temporary.proposal"),
+                proposal.topology.recovery.quorum.threshold,
+                proposal.topology.recovery.quorum.key_count,
+                proposal.topology.recovery.relative_delay_blocks,
+                false,
+                message(Message::ReviewProposal),
+            )),
+            None => legacy.push(muted(localized_copy(
+                "Waiting for a proposal from your client.",
+            ))),
+        }
+    } else {
+        legacy
+    }
 }
 
 /// The empty-Cube page: the same rhythm as AI access, offering the two

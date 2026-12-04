@@ -1481,35 +1481,39 @@ async fn migrate_seed_files_on_unlock_now(
     // Acceptable only because duress is feature-gated and unreleased.
     // Revisit before it ships.
     if outcome.duress_was_cleared() {
-        log::warn!(
-            "migration: duress enrolment on cube {cube_id} was cleared — its marker could not \
-             be carried across the upgrade. Re-enroll to arm it again."
-        );
-        let _file = crate::services::duress::lock_state_file();
-        if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&root) {
-            // Only here, inside the enrolled check: the slot is rewritten
-            // whenever its wire version is stale, so `duress_was_cleared` is
-            // true for most Cubes and says nothing on its own about whether
-            // there was an enrolment to lose. This branch is where one
-            // demonstrably was.
-            if st.enrolled || st.arming {
-                st.disarm();
-                // Saved with the disarm, so the warning survives a Cancel
-                // that drops the unlock before it can show one.
-                st.migration_disarm_notice = true;
-                match st.save(&root) {
-                    Ok(()) => crate::services::duress::enrollment_changed(&root),
-                    Err(e) => error!(
-                        "migration: could not record that duress is off on cube {cube_id}: {e}"
-                    ),
-                }
-            }
-        }
+        record_migration_disarm(&root, &cube_id);
     }
     Ok(Ok(UnlockMigration {
         outcome,
         slot_file: new_slot.or(recorded_slot),
     }))
+}
+
+fn record_migration_disarm(root: &std::path::Path, cube_id: &str) {
+    log::warn!(
+        "migration: duress enrolment on cube {cube_id} was cleared — its marker could not \
+         be carried across the upgrade. Re-enroll to arm it again."
+    );
+    let _file = crate::services::duress::lock_state_file();
+    if let Ok(mut st) = crate::services::duress::DuressLocalState::load(root) {
+        // Only here, inside the enrolled check: the slot is rewritten
+        // whenever its wire version is stale, so `duress_was_cleared` is
+        // true for most Cubes and says nothing on its own about whether
+        // there was an enrolment to lose. This branch is where one
+        // demonstrably was.
+        if st.enrolled || st.arming {
+            st.disarm();
+            // Saved with the disarm, so the warning survives a Cancel
+            // that drops the unlock before it can show one.
+            st.migration_disarm_notice = true;
+            match st.save(root) {
+                Ok(()) => crate::services::duress::enrollment_changed(root),
+                Err(e) => {
+                    error!("migration: could not record that duress is off on cube {cube_id}: {e}")
+                }
+            }
+        }
+    }
 }
 
 /// Resolve either local Bitcoin wallet attached to this exact Cube. Imported

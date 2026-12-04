@@ -568,9 +568,7 @@ impl Settings {
             match wire::ipc::Server::start(reader, grant) {
                 Ok(server) => {
                     let locator = store.location.locator(&client.id);
-                    if !server.grant.active()
-                        || wire::pairing::publish(&locator, &server.socket).is_err()
-                    {
+                    if !Self::publish_paired_server(&server, &locator) {
                         self.pairing_error = Some("Could not publish a paired client connection. No access was advertised.");
                         continue;
                     }
@@ -590,6 +588,10 @@ impl Settings {
             }
         }
     }
+    fn publish_paired_server(server: &wire::ipc::Server, locator: &std::path::Path) -> bool {
+        server.grant.active() && wire::pairing::publish(locator, &server.socket).is_ok()
+    }
+
     fn restore_pairing_context(
         &mut self,
         root: &std::path::Path,
@@ -850,48 +852,8 @@ impl Settings {
         {
             return;
         }
-        let scope = match self.read_scope(&wallet, &daemon, supported) {
-            Some(Some(scope)) => scope,
-            Some(None) => return,
-            None => match (&wallet, &daemon) {
-                #[cfg(feature = "mcp-transactions")]
-                (Some(wallet), Some(daemon))
-                    if supported
-                        && self.transactions_allowed
-                        && !self.spark_allowed
-                        && self.wallet_allowed
-                        && !self.capabilities.iter().any(|v| *v)
-                        && transactions::supported_chain(wallet.chain)
-                        && wallet.main_descriptor.as_vault().is_some()
-                        && daemon.backend().is_embedded()
-                        && self
-                            .pairing_location
-                            .as_ref()
-                            .is_some_and(|v| v.chain_matches(wallet.chain)) =>
-                {
-                    pairings::Scope::TransactionPreparation {
-                        wallet: wallet.id().to_string(),
-                        descriptor: pairings::descriptor_identity(wallet),
-                        opaque: uuid::Uuid::new_v4().to_string(),
-                    }
-                }
-                #[cfg(feature = "mcp-proposals")]
-                (None, None)
-                    if supported
-                        && (self.proposals_allowed || self.creation_allowed)
-                        && self
-                            .pairing_location
-                            .as_ref()
-                            .is_some_and(|v| v.transaction_supported()) =>
-                {
-                    if self.creation_allowed {
-                        pairings::Scope::WalletCreation
-                    } else {
-                        pairings::Scope::Proposal
-                    }
-                }
-                _ => return,
-            },
+        let Some(scope) = self.selected_pairing_scope(&wallet, &daemon, supported) else {
+            return;
         };
         if self.pairing_store.is_none() {
             let Some(location) = &self.pairing_location else {
@@ -922,6 +884,56 @@ impl Settings {
         });
         self.finish_pairing(result);
     }
+    fn selected_pairing_scope(
+        &self,
+        wallet: &Option<Arc<Wallet>>,
+        daemon: &Option<Arc<dyn Daemon + Send + Sync>>,
+        supported: bool,
+    ) -> Option<pairings::Scope> {
+        match self.read_scope(wallet, daemon, supported) {
+            Some(scope) => scope,
+            None => match (wallet, daemon) {
+                #[cfg(feature = "mcp-transactions")]
+                (Some(wallet), Some(daemon))
+                    if supported
+                        && self.transactions_allowed
+                        && !self.spark_allowed
+                        && self.wallet_allowed
+                        && !self.capabilities.iter().any(|v| *v)
+                        && transactions::supported_chain(wallet.chain)
+                        && wallet.main_descriptor.as_vault().is_some()
+                        && daemon.backend().is_embedded()
+                        && self
+                            .pairing_location
+                            .as_ref()
+                            .is_some_and(|v| v.chain_matches(wallet.chain)) =>
+                {
+                    Some(pairings::Scope::TransactionPreparation {
+                        wallet: wallet.id().to_string(),
+                        descriptor: pairings::descriptor_identity(wallet),
+                        opaque: uuid::Uuid::new_v4().to_string(),
+                    })
+                }
+                #[cfg(feature = "mcp-proposals")]
+                (None, None)
+                    if supported
+                        && (self.proposals_allowed || self.creation_allowed)
+                        && self
+                            .pairing_location
+                            .as_ref()
+                            .is_some_and(|v| v.transaction_supported()) =>
+                {
+                    if self.creation_allowed {
+                        Some(pairings::Scope::WalletCreation)
+                    } else {
+                        Some(pairings::Scope::Proposal)
+                    }
+                }
+                _ => None,
+            },
+        }
+    }
+
     /// Whether the form's read selection can be stored exactly as shown,
     /// given whether this Cube's Vault can be paired. The Pair action is
     /// offered by the same rule [`Self::read_scope`] stores with, so it is
@@ -1031,6 +1043,24 @@ impl Settings {
             }
         }
     }
+    fn toggle_client_management(&mut self, id: String) {
+        self.clear_setup_feedback();
+        self.managing = if self.managing.as_deref() == Some(id.as_str()) {
+            None
+        } else {
+            Some(id)
+        };
+    }
+
+    fn set_spark_selection(&mut self, value: bool) {
+        self.revoke_legacy();
+        self.spark_allowed = value;
+        // Spark is read-only, so choosing it leaves only read access.
+        if value {
+            self.clear_other_scopes();
+        }
+    }
+
     /// Apply a trusted UI action, returning private client JSON only for CopyConfig.
     /// Selection edits revoke old credentials; approval requires an unlocked Vault
     /// on the embedded backend and captures its current session generation.
@@ -1044,12 +1074,7 @@ impl Settings {
     ) -> Option<String> {
         match message {
             Message::ManageClient(id) => {
-                self.clear_setup_feedback();
-                self.managing = if self.managing.as_deref() == Some(id.as_str()) {
-                    None
-                } else {
-                    Some(id)
-                };
+                self.toggle_client_management(id);
                 return None;
             }
             Message::TogglePairing => {
@@ -1070,14 +1095,7 @@ impl Settings {
                 self.revoke_legacy();
                 self.wallet_allowed = value;
             }
-            Message::Spark(value) => {
-                self.revoke_legacy();
-                self.spark_allowed = value;
-                // Spark is read-only, so choosing it leaves only read access.
-                if value {
-                    self.clear_other_scopes();
-                }
-            }
+            Message::Spark(value) => self.set_spark_selection(value),
             Message::ChooseRead => {
                 self.revoke_legacy();
                 self.read_chosen = true;

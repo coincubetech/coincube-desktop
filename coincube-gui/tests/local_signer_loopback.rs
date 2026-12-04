@@ -306,6 +306,28 @@ enum FakeResponse {
 /// responds per [`FakeResponse`]. Caller owns the listener so the
 /// port is already bound when the desktop side dials — no
 /// `tokio::time::sleep`-based synchronisation race.
+async fn assert_no_present_session(tls: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    let mut first_byte = [0u8; 1];
+    match tls.read(&mut first_byte).await {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        Ok(n) => panic!(
+            "revoked cached signer emitted {n} plaintext byte(s), starting with {:02x}",
+            first_byte[0]
+        ),
+        Err(error) => panic!(
+            "expected transport close before PresentSession, got {error:?}",
+            error = error
+        ),
+    }
+}
+
 async fn fake_phone(
     listener: TcpListener,
     cert: CertificateDer<'static>,
@@ -335,25 +357,7 @@ async fn fake_phone(
         if matches!(&response, FakeResponse::ShutdownWriteThenNoPresentSession) {
             tls.shutdown().await?;
         }
-        let mut first_byte = [0u8; 1];
-        match tls.read(&mut first_byte).await {
-            Ok(0) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                ) => {}
-            Ok(n) => panic!(
-                "revoked cached signer emitted {n} plaintext byte(s), starting with {:02x}",
-                first_byte[0]
-            ),
-            Err(error) => panic!(
-                "expected transport close before PresentSession, got {error:?}",
-                error = error
-            ),
-        }
+        assert_no_present_session(&mut tls).await;
         return Ok(());
     }
     tls.read_exact(&mut len_buf).await?;
