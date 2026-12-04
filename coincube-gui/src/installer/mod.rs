@@ -2261,7 +2261,6 @@ async fn install_local_wallet_with_seed_mode(
         descriptor_checksum: wallet_id.descriptor_checksum.clone(),
         keys: ctx.keys.values().cloned().collect(),
         hardware_wallets,
-        remote_backend_auth: None,
         start_internal_bitcoind: Some(ctx.internal_bitcoind.is_some()),
         // A Recovery-Kit restore lands its descriptors in a watchonly wallet
         // that has never seen them; `App` turns this into an actual rescan once

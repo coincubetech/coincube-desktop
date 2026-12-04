@@ -8,7 +8,6 @@
 //!   toggle between), and no "Refundable Transactions" section (Spark
 //!   has no boltz-style swap refunds).
 
-use coincube_core::miniscript::bitcoin::Amount;
 use coincube_spark_protocol::PaymentSummary;
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::locale::Text as CopyText;
@@ -416,10 +415,6 @@ fn detail_back_button() -> Element<'static, Message> {
         .on_press(Message::Close)
         .into()
 }
-
-// `Amount` is kept in scope for future use (e.g. the detail pane).
-#[allow(dead_code)]
-fn _keep_amount_in_scope(_: Amount) {}
 
 #[cfg(test)]
 mod tests {

@@ -5,8 +5,8 @@ authors = ["Antoine Poinsot <darosior@protonmail.com>", "Coincube Team"]
 edition = "2018"
 repository = "https://github.com/coincubetech/coincube"
 license-file = "LICENCE"
-keywords = ["bitcoin", "wallet", "miniscript", "inheritance", "recovery", "liquid"]
-description = "COINCUBE core development kit - Bitcoin wallet with Vault and Liquid spending"
+keywords = ["bitcoin", "wallet", "miniscript", "inheritance", "recovery"]
+description = "COINCUBE core development kit - Bitcoin Vault wallet library"
 
 [dependencies]
 # For managing transactions (it re-exports the bitcoin crate)

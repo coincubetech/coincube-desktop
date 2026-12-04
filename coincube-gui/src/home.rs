@@ -695,8 +695,6 @@ pub struct Home {
     /// device: a descriptor key records no source device, so there is nothing
     /// to target on. The copy self-selects instead.
     advisory_notice: Option<&'static crate::hw_advisory::Advisory>,
-    #[allow(dead_code)]
-    welcome_quote: coincube_ui::component::quote_display::Quote,
 }
 
 impl Home {
@@ -846,7 +844,6 @@ impl Home {
                 delete_remote_cube_modal: None,
                 recovery_method_modal: None,
                 advisory_notice: pending_advisory_notice(&datadir_path),
-                welcome_quote: coincube_ui::component::quote_display::random_quote("first-launch"),
             },
             // Kick a Connect session check alongside the datadir probe
             // so the sidebar reflects authenticated state immediately
@@ -878,13 +875,11 @@ impl Home {
     /// A sibling tab has just accepted a Connect login or token refresh.
     /// Reuse that accepted bearer instead of starting another keyring refresh:
     /// concurrent refreshes can rotate the token while a Cube is opening.
-    /// A sign-in to the account already signed in here keeps its session and
-    /// re-reads its Duress state (`ConnectAccountPanel::rotate_shared_token`).
-    pub(crate) fn adopt_connect_session(&mut self, user_id: u32, token: &str) -> Task<Message> {
-        if let Some(recheck) = self.connect_account.rotate_shared_token(user_id, token) {
-            self.connect_account.invalidate_auth();
-            return map_connect_task(recheck);
-        }
+    /// The session is replaced even when the sibling signed in to the account
+    /// already signed in here: a request sent with the old bearer may still
+    /// be refused, and that refusal must land as stale, not sign the new
+    /// session out and scrub it from `connect.json`.
+    pub(crate) fn adopt_connect_session(&mut self, token: &str) -> Task<Message> {
         let mut client = self.connect_account.client.clone();
         client.set_token(token);
         self.adopt_connect_client(client)
@@ -8217,9 +8212,7 @@ fn wallet_internal_bitcoind(
     wallet: &WalletSettings,
     config_path: &std::path::Path,
 ) -> Option<bool> {
-    if wallet.remote_backend_auth.is_some() {
-        Some(false)
-    } else if wallet.start_internal_bitcoind.is_some() {
+    if wallet.start_internal_bitcoind.is_some() {
         wallet.start_internal_bitcoind
     } else if let Ok(cfg) = app::Config::from_file(config_path) {
         Some(cfg.start_internal_bitcoind)
@@ -10264,20 +10257,11 @@ impl DeleteCubeModal {
 
         // Determine what's being deleted
         let has_vault = self.wallet_settings.is_some();
-        let legacy_backend = self
-            .wallet_settings
-            .as_ref()
-            .and_then(|w| w.remote_backend_auth.as_ref());
 
         let help_text_1 = if has_vault {
             format!(
-                "Are you sure you want to delete the Cube \"{}\" and {}?",
+                "Are you sure you want to delete the Cube \"{}\" and all its associated data (including Vault)?",
                 display_name,
-                if legacy_backend.is_some() {
-                    "its associated Vault configuration"
-                } else {
-                    "all its associated data (including Vault)"
-                }
             )
         } else {
             format!(
@@ -10307,12 +10291,6 @@ impl DeleteCubeModal {
             ))
             .push(Row::new().push(text(help_text_1)))
             .push(help_text_2.map(|t| Row::new().push(p1_regular(t).style(theme::text::secondary))))
-            // A legacy Liana Connect Vault still lives on that backend; say so
-            // before the user removes the only copy COINCUBE can show them.
-            .push(legacy_backend.map(|auth| {
-                Row::new()
-                    .push(p1_regular(auth.retired_backend_notice()).style(theme::text::warning))
-            }))
             .push(Row::new())
             .push(Row::new().push(text(help_text_3)));
 
@@ -14807,7 +14785,6 @@ mod tests {
             pinned_at: Some(1_720_000_000),
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: false,
@@ -14884,7 +14861,6 @@ mod tests {
             pinned_at: Some(1_720_000_000),
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: false,
@@ -14937,64 +14913,6 @@ mod tests {
         )));
         assert!(!modal.stop_refused);
         assert!(!wallet_dir.exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A Vault on the retired Liana Connect backend is delete-only. Delete
-    /// never contacts that backend, so nothing about it can block removing the
-    /// Cube, and the modal says where the wallet still lives. No runtime is
-    /// entered: an old check blocked on one.
-    #[test]
-    fn a_legacy_remote_backend_does_not_block_deleting_the_cube() {
-        let started = std::time::Instant::now();
-        let root =
-            std::env::temp_dir().join(format!("delete-legacy-backend-{}", uuid::Uuid::new_v4()));
-        let datadir = CoincubeDirectory::new(root.clone());
-        let wallet = WalletSettings {
-            name: "Coincube-kt6ht0kt".to_string(),
-            alias: None,
-            descriptor_checksum: "kt6ht0kt".to_string(),
-            pinned_at: Some(1_720_000_000),
-            keys: Vec::new(),
-            hardware_wallets: Vec::new(),
-            remote_backend_auth: Some(crate::app::settings::AuthConfig::new(
-                "alex@example.test".into(),
-                "legacy-wallet".into(),
-            )),
-            start_internal_bitcoind: Some(false),
-            pending_rescan: None,
-            keychain_keys_recorded: false,
-        };
-        let cube = cube("local-a", "Local A", Network::Bitcoin);
-        let modal = DeleteCubeModal::new(
-            cube,
-            datadir.network_directory(Network::Bitcoin),
-            root.clone(),
-            Some(wallet),
-            Some(false),
-            false,
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "opening Delete must not wait on the legacy backend"
-        );
-        assert!(
-            modal.warning.is_none(),
-            "an unreachable legacy backend must not disable Delete"
-        );
-        assert!(
-            modal
-                .wallet_settings
-                .as_ref()
-                .and_then(|wallet| wallet.remote_backend_auth.as_ref())
-                .is_some(),
-            "the legacy backend is still recorded; Delete no longer asks it"
-        );
-        let _ = modal.view();
-        // The confirm button is enabled exactly when the PIN is ready, there
-        // is no warning, and no daemon stop is in progress.
-        assert!(!modal.cube.has_pin(&root));
-        assert!(!modal.waiting_for_stop);
         let _ = std::fs::remove_dir_all(&root);
     }
 

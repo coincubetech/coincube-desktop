@@ -84,7 +84,7 @@ impl std::fmt::Debug for EscrowPin {
 }
 
 use coincube_core::miniscript::bitcoin::Amount;
-use coincube_core::miniscript::bitcoin::{bip32::Fingerprint, Address, OutPoint};
+use coincube_core::miniscript::bitcoin::{bip32::Fingerprint, Address};
 use coincube_core::spend::SpendCreationError;
 
 // Type alias for complex transfer PSBT result
@@ -197,7 +197,6 @@ pub enum Message {
     SplitFirst,
     /// Dismiss the "pick a date to rescan from" prompt for this session.
     HideRescanPrompt,
-    SelectPayment(OutPoint),
     Label(Vec<String>, LabelMessage),
     NextReceiveAddress,
     ToggleShowPreviousAddresses,
@@ -404,6 +403,9 @@ pub enum SpendTxMessage {
     /// Retry a single signer whose session expired or was rejected.
     /// Carries the per-signer position in `KeychainSignModal::pending`.
     RetryKeychainSigner(usize),
+    /// From a signer row whose signature was merged but not saved: save the
+    /// merged PSBT again. No signer is asked for anything.
+    SaveSignatureAgain,
     /// From the "Keychain signing needs Connect" modal: dismiss it and
     /// route the user to the Connect sign-in flow.
     KeychainConnectSignIn,
@@ -434,7 +436,6 @@ pub enum SpendTxMessage {
     SelectCubeKey(Fingerprint),
     SelectBorderWallet(Fingerprint),
     BorderWalletRecon(BorderWalletReconMessage),
-    EditPsbt,
     PsbtEdited(String),
     Next,
 }
@@ -905,9 +906,6 @@ pub enum FiatMessage {
 /// Messages for the Spark "receive from another network" bridge.
 #[derive(Debug, Clone)]
 pub enum SparkSideshiftReceiveMessage {
-    /// User picked what to deposit, by [`crate::services::sideshift::DepositOption::key`].
-    /// Changing chain clears the refund address — it belonged to the old one.
-    SelectDeposit(String),
     /// Refund address edited. Validated live against the *origin* chain.
     RefundAddressEdited(String),
     /// Create the shift. Refused unless the refund address validates.
@@ -2193,10 +2191,6 @@ pub enum ConnectCubeMessage {
         generation: u64,
         error: String,
     },
-    LightningAddressLoaded {
-        generation: u64,
-        address: Option<crate::services::coincube::LightningAddress>,
-    },
     /// Flip the claimed-address card into the in-place edit form.
     BeginEditLightningAddress,
     /// Drop edit mode, clear the input, abort any pending availability check.
@@ -2347,15 +2341,6 @@ pub enum HomeMessage {
     SelectWalletInPicker(WalletKind),
     /// Choose a source or destination directly from the Transfer form.
     SelectTransferWallet(PickerSide, WalletKind),
-    /// The To list's "Another Cube…" row (Spark or Vault source).
-    SelectAnotherCube,
-    /// Wallets page → Amount, or → Other Cube for "Another Cube…".
-    ContinueFromWallets,
-    /// Other Cube page: choose a row of the local catalog by Cube id.
-    SelectOtherCube(String),
-    SelectOtherCubeWallet(WalletKind),
-    /// Other Cube page → Unlock.
-    ContinueWithCube,
     /// The To menu's row for a wallet in another local Cube: selects it and
     /// starts that Cube's in-place unlock.
     PickOtherCubeWallet(String, WalletKind),
@@ -2371,8 +2356,6 @@ pub enum HomeMessage {
     OtherCubeBackendBound(crate::app::transfer_destination_loader::BackendReply),
     OtherCubeAddress(crate::app::transfer_destination_loader::AddressReply),
     OtherCubeSparkAddress(crate::app::transfer_destination_loader::SparkAddressReply),
-    /// Unlock page → Amount, once every check passed.
-    ContinueFromUnlock,
     /// Amount page: send the source wallet's whole balance, fees included.
     TransferMax,
     /// Done page: close the dialog and open Activity.

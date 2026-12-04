@@ -4846,9 +4846,7 @@ impl App {
         ) else {
             return Task::none();
         };
-        let roles = crate::services::coincube::vault_reconcile::key_roles(descriptor, |fg| {
-            wallet.provider_keys.contains_key(fg)
-        });
+        let roles = crate::services::coincube::vault_reconcile::key_roles(descriptor);
         let network = wallet.chain.api_str().to_owned();
         self.panels.connect.cube.key_roles_seal_started = true;
         Task::perform(
@@ -14701,7 +14699,6 @@ pub(crate) mod tests {
             pinned_at: None,
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: None,
             pending_rescan: pending,
             keychain_keys_recorded: false,
@@ -18477,7 +18474,6 @@ pub(crate) mod shell_tests {
                 pinned_at: None,
                 keys: Vec::new(),
                 hardware_wallets: Vec::new(),
-                remote_backend_auth: None,
                 start_internal_bitcoind: None,
                 pending_rescan: Some(PendingRescan::DateUnknown),
                 keychain_keys_recorded: false,
@@ -18553,7 +18549,6 @@ pub(crate) mod shell_tests {
                     pinned_at: None,
                     keys: Vec::new(),
                     hardware_wallets: Vec::new(),
-                    remote_backend_auth: None,
                     start_internal_bitcoind: None,
                     pending_rescan: Some(PendingRescan::DateUnknown),
                     keychain_keys_recorded: false,
@@ -18666,7 +18661,6 @@ pub(crate) mod shell_tests {
                 pinned_at: None,
                 keys: Vec::new(),
                 hardware_wallets: Vec::new(),
-                remote_backend_auth: None,
                 start_internal_bitcoind: None,
                 pending_rescan: Some(PendingRescan::DateUnknown),
                 keychain_keys_recorded: false,

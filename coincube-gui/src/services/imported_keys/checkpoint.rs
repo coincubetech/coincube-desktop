@@ -266,7 +266,6 @@ impl LocalKeyRepository<'_> {
         if wallets.next().is_some() {
             return Err(PublicationError::PublicState);
         }
-        metadata.remote_backend_auth = None;
         metadata.start_internal_bitcoind = Some(false);
         metadata.pending_rescan = None;
         let data = self

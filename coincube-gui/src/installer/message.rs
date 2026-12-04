@@ -1,9 +1,6 @@
 use coincube_core::{
     descriptors::CoincubeDescriptor,
-    miniscript::bitcoin::{
-        bip32::{ChildNumber, Fingerprint},
-        Network,
-    },
+    miniscript::bitcoin::{bip32::Fingerprint, Network},
 };
 use std::collections::HashMap;
 
@@ -84,7 +81,6 @@ pub enum Message {
     ImportBackup,
     WalletFromBackup((HashMap<Fingerprint, settings::KeySetting>, Backup)),
     WalletAliasEdited(String),
-    SelectAccount(Fingerprint, ChildNumber),
     OpenUrl(String),
     SelectKeySource(SelectKeySourceMessage),
     EditKeyAlias(EditKeyAliasMessage),
@@ -146,12 +142,6 @@ impl Close for Message {
 impl From<ImportExportMessage> for Message {
     fn from(value: ImportExportMessage) -> Self {
         Message::ImportExport(value)
-    }
-}
-
-impl From<(Fingerprint, ChildNumber)> for Message {
-    fn from(value: (Fingerprint, ChildNumber)) -> Self {
-        Self::SelectAccount(value.0, value.1)
     }
 }
 
