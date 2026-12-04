@@ -134,7 +134,7 @@ fn spend_inputs_amount(psbt: &Psbt, coins_map: &HashMap<OutPoint, Coin>) -> Opti
 }
 
 fn verify_known_spend_input(
-    input: &bitcoin::psbt::Input,
+    input: &coincube_core::miniscript::bitcoin::psbt::Input,
     previous_output: &OutPoint,
     amount: Amount,
 ) -> Option<()> {
