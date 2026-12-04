@@ -11958,7 +11958,7 @@ mod tests {
         assert!(home.can_start_phrase_restore());
     }
 
-    async fn assert_advanced_restore_rows(home: &mut Home, name: &str) {
+    async fn assert_advanced_restore_rows(home: &mut Home, name: &str, shown: &[String]) {
         use coincube_ui::locale::{render_in, Language};
 
         // Advanced restore always holds the recovery phrase, then
@@ -12090,7 +12090,7 @@ mod tests {
                     shown
                 ),
             }
-            assert_advanced_restore_rows(&mut home, name).await;
+            assert_advanced_restore_rows(&mut home, name, &shown).await;
 
             let view = render_in(Language::Spanish, || home.restore_hub_view());
             let shown = restore_frame::rendered_labels(view).await;
