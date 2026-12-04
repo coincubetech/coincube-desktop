@@ -424,25 +424,37 @@ pub fn classify_signers(
     let remaining = threshold.saturating_sub(path_spend_info.sigs_count);
 
     // Deterministically pick the `remaining` still-unsigned
-    // fingerprints to address. `classify_signers` only runs from the
-    // Keychain flow, so the user has already chosen to sign via
-    // Keychain: when the path needs fewer signatures than there are
-    // unsigned keys, prefer keeping Keychain signers in the kept set.
-    // A blind fingerprint sort could otherwise truncate the only
-    // Keychain signer away and make the modal falsely claim "no
-    // Keychain signers required". Fingerprint-ascending is the
-    // tiebreak within each class — cheap (32-bit) and intuitive in
-    // the UI ("smallest" first); `truncate` caps the set.
+    // fingerprints to address. A signer who signed only some inputs is
+    // not counted, so it is still "unsigned" here, yet it most likely
+    // skipped the other inputs because it cannot sign them, and on
+    // Bitcoin Blake2b a second request returns a fresh signature for
+    // the inputs it did sign, which the merge refuses as conflicting.
+    // Signers who signed no input therefore come first, and a partial
+    // signer is asked only when there are not enough of them.
+    // `signed_some_input` counts signatures on every spending path, not
+    // only the one classified here, on purpose: a device asked again
+    // signs with all its keys, and on Bitcoin Blake2b its fresh signature
+    // conflicts with the one already stored.
+    //
+    // Within each group, `classify_signers` only runs from the Mobile
+    // flow, so the user has already chosen to sign via Mobile: when the
+    // path needs fewer signatures than there are unsigned keys, prefer
+    // keeping Mobile signers in the kept set. A blind fingerprint sort
+    // could otherwise truncate the only Mobile signer away and make the
+    // modal falsely claim "no Mobile signers required".
+    // Fingerprint-ascending is the tiebreak — cheap (32-bit) and
+    // intuitive in the UI ("smallest" first); `truncate` caps the set.
+    let signed_some_input = super::replay::signed_some_input(chain, descriptor, psbt);
     let mut unsigned: Vec<Fingerprint> = origins
         .into_keys()
         .filter(|fg| !already_signed.contains_key(fg))
         .collect();
-    unsigned.sort_by(|a, b| {
-        let a_kc = keychain_index.contains_key(a);
-        let b_kc = keychain_index.contains_key(b);
-        // `bool` orders false < true, so compare reversed to put
-        // Keychain signers (true) first.
-        b_kc.cmp(&a_kc).then_with(|| a.cmp(b))
+    unsigned.sort_by_key(|fg| {
+        (
+            signed_some_input.contains(fg),
+            !keychain_index.contains_key(fg),
+            *fg,
+        )
     });
     unsigned.truncate(remaining);
 
@@ -914,6 +926,88 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bitcoin.len(), 2, "the record is invisible on Bitcoin");
+    }
+
+    /// A signer may sign only some inputs. Here input 0 carries A and B and
+    /// input 1 carries B alone, so the path needs one more signature and A is
+    /// not counted. A probably skipped input 1 because it cannot sign it, and
+    /// on Bitcoin Blake2b asking A again returns a different signature for
+    /// input 0, which the merge refuses. C, who signed nothing, is asked
+    /// instead, whether A, C, both or neither are Mobile signers.
+    #[test]
+    fn classify_asks_a_signer_who_signed_no_input_before_a_partial_one() {
+        use crate::app::state::vault::test_support::unified::{legacy, two_input_fixture, unified};
+        use crate::chain::ChainId;
+        let f = two_input_fixture();
+        let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+        let [a, b, c] = [0, 1, 2].map(|i| f.signers[i].fingerprint(&secp));
+        let mobile = |fingerprints: &[Fingerprint]| -> KeychainSignerIndex {
+            fingerprints
+                .iter()
+                .map(|fingerprint| {
+                    (
+                        *fingerprint,
+                        KeychainSignerInfo {
+                            key_id: 1,
+                            owner_user_id: 100,
+                            name: "phone".to_string(),
+                            owner_email: None,
+                            owner_display_name: None,
+                            contact_id: None,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let asked = |chain: ChainId, psbt: &Psbt, index: &KeychainSignerIndex| {
+            classify_signers(
+                chain,
+                psbt,
+                &f.descriptor,
+                index,
+                &HashMap::new(),
+                &ReplayCapabilities::default(),
+            )
+            .unwrap()
+            .iter()
+            .map(RequiredSigner::fingerprint)
+            .collect::<Vec<_>>()
+        };
+        for chain in [ChainId::Bitcoin, ChainId::BitcoinBlake2b] {
+            let sign = |psbt: &Psbt, signer: usize| {
+                if chain.is_blake2b() {
+                    unified(psbt, &f.signers[signer])
+                } else {
+                    legacy(psbt, &f.signers[signer])
+                }
+            };
+            let on_input = |psbt: &Psbt, input: usize, signer: usize| {
+                let mut out = psbt.clone();
+                out.inputs[input] = sign(psbt, signer).inputs[input].clone();
+                out
+            };
+
+            let a_then_b = sign(&on_input(&f.psbt, 0, 0), 1);
+            for index in [mobile(&[a]), mobile(&[c]), mobile(&[a, c]), mobile(&[])] {
+                assert_eq!(asked(chain, &a_then_b, &index), vec![c], "{chain:?}");
+            }
+
+            // A on input 0 and C on input 1: each input needs one more
+            // signature, and B, who signed neither, completes both.
+            let crossed = on_input(&on_input(&f.psbt, 0, 0), 1, 2);
+            for index in [mobile(&[a]), mobile(&[c]), mobile(&[a, c]), mobile(&[])] {
+                assert_eq!(asked(chain, &crossed, &index), vec![b], "{chain:?}");
+            }
+
+            // A and B on input 0 only: input 1 needs two signatures and C
+            // alone signed nothing, so one partial signer is asked with C.
+            let first_only = on_input(&on_input(&f.psbt, 0, 0), 0, 1);
+            for index in [mobile(&[a]), mobile(&[c]), mobile(&[a, c]), mobile(&[])] {
+                let asked = asked(chain, &first_only, &index);
+                assert_eq!(asked.len(), 2, "{:?}", chain);
+                assert!(asked.contains(&c), "{:?}: {:?}", chain, asked);
+            }
+        }
     }
 
     #[test]
