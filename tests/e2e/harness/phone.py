@@ -222,9 +222,10 @@ class Phone:
 
     @property
     def v3(self):
-        # Reviewed Mobile 470cd9f2 (QA51). A build number is UI dispatch,
-        # never evidence of account, network, process or signing readiness.
-        return self.build == 51
+        # Reviewed V3 Mobile builds 51 (470cd9f2) and 52 (0f540c34).
+        # A build number selects UI navigation; source, account, process and
+        # signing readiness still require their independent strict checks.
+        return self.build in (51, 52)
 
     def public_home(self, labels):
         if not self.v3:
