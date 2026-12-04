@@ -301,11 +301,6 @@ enum FakeResponse {
     Network(Box<FakeResponse>, String),
 }
 
-/// Run a fake phone server on the supplied `listener` that presents
-/// `(cert, key)` to clients pinned to `desktop_cert_pin`, then
-/// responds per [`FakeResponse`]. Caller owns the listener so the
-/// port is already bound when the desktop side dials — no
-/// `tokio::time::sleep`-based synchronisation race.
 async fn assert_no_present_session(tls: &mut (impl tokio::io::AsyncRead + Unpin)) {
     let mut first_byte = [0u8; 1];
     match tls.read(&mut first_byte).await {
@@ -328,6 +323,11 @@ async fn assert_no_present_session(tls: &mut (impl tokio::io::AsyncRead + Unpin)
     }
 }
 
+/// Run a fake phone server on the supplied `listener` that presents
+/// `(cert, key)` to clients pinned to `desktop_cert_pin`, then
+/// responds per [`FakeResponse`]. Caller owns the listener so the
+/// port is already bound when the desktop side dials — no
+/// `tokio::time::sleep`-based synchronisation race.
 async fn fake_phone(
     listener: TcpListener,
     cert: CertificateDer<'static>,
