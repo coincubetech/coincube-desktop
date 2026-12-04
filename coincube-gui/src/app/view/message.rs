@@ -1112,7 +1112,11 @@ pub enum RecoveryKitMessage {
     LoadStatus,
     /// Async result of `LoadStatus`. `Ok(None)` means the backend
     /// returned 404 (no kit on this cube yet).
-    StatusLoaded(Result<Option<crate::services::coincube::RecoveryKitStatus>, String>),
+    /// The generation identifies requests started before a successful phone seal.
+    StatusLoaded(
+        Result<Option<crate::services::coincube::RecoveryKitStatus>, String>,
+        u64,
+    ),
     /// User clicked the card CTA — enter the wizard in the given
     /// mode. Kicks off PIN entry for mnemonic cubes or jumps
     /// straight to password entry for passkey cubes.
@@ -1169,7 +1173,7 @@ pub enum RecoveryKitMessage {
     /// persist the keychain drift slot (per-method drift, PR 3); the hex is
     /// redacted from `Debug` (a stable cross-session identifier). The error
     /// string is display-safe.
-    PhoneSealResult(Result<Option<String>, String>),
+    PhoneSealResult(Result<PhoneSealOutcome, String>),
     /// User toggled the "I've written this down" gate on the password
     /// screen. Submit is inert until this is true.
     AcknowledgeToggled(bool),
@@ -1246,6 +1250,28 @@ pub struct RecoveryKitUploadOutcome {
     pub descriptor_fingerprint: Option<String>,
 }
 
+/// Contents accepted by the phone upload. A missing fingerprint does not
+/// imply the envelope lacked a descriptor.
+#[derive(Clone)]
+pub struct PhoneSealOutcome {
+    pub has_seed: bool,
+    pub has_descriptor: bool,
+    pub descriptor_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for PhoneSealOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhoneSealOutcome")
+            .field("has_seed", &self.has_seed)
+            .field("has_descriptor", &self.has_descriptor)
+            .field(
+                "descriptor_fingerprint",
+                &self.descriptor_fingerprint.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for RecoveryKitUploadOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecoveryKitUploadOutcome")
@@ -1269,7 +1295,11 @@ impl std::fmt::Debug for RecoveryKitMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LoadStatus => write!(f, "LoadStatus"),
-            Self::StatusLoaded(r) => f.debug_tuple("StatusLoaded").field(r).finish(),
+            Self::StatusLoaded(r, generation) => f
+                .debug_tuple("StatusLoaded")
+                .field(r)
+                .field(generation)
+                .finish(),
             Self::Start(m) => f.debug_tuple("Start").field(m).finish(),
             Self::Cancel => write!(f, "Cancel"),
             Self::PinInput(_) => f.debug_tuple("PinInput").field(&"<redacted>").finish(),
@@ -1299,9 +1329,9 @@ impl std::fmt::Debug for RecoveryKitMessage {
             Self::ProvisionResult(r) => f.debug_tuple("ProvisionResult").field(r).finish(),
             // Redact the descriptor fingerprint hex (a stable cross-session
             // identifier), preserving Ok/Err and presence for diagnostics.
-            Self::PhoneSealResult(Ok(fp)) => f
+            Self::PhoneSealResult(Ok(outcome)) => f
                 .debug_tuple("PhoneSealResult")
-                .field(&Ok::<_, ()>(fp.as_ref().map(|_| "<redacted>")))
+                .field(&Ok::<_, ()>(outcome))
                 .finish(),
             Self::PhoneSealResult(Err(e)) => f
                 .debug_tuple("PhoneSealResult")
@@ -2796,7 +2826,11 @@ mod recovery_kit_upload_outcome_debug_tests {
     fn phone_seal_result_ok_debug_does_not_leak_fingerprint() {
         // The keychain drift fingerprint (PR 3) is the same class of stable
         // cross-session identifier as the upload outcome's — redact its hex.
-        let msg = RecoveryKitMessage::PhoneSealResult(Ok(Some(CANARY_FP.to_string())));
+        let msg = RecoveryKitMessage::PhoneSealResult(Ok(super::PhoneSealOutcome {
+            has_seed: true,
+            has_descriptor: true,
+            descriptor_fingerprint: Some(CANARY_FP.to_string()),
+        }));
         let rendered = format!("{:?}", msg);
         assert!(
             !rendered.contains(CANARY_FP),
