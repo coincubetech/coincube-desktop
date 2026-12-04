@@ -304,6 +304,32 @@ catalog! {
     KitSavedAsFile => ("Saved as a file", "Guardado como archivo"),
     KitSavedBothWays => ("Saved to Connect and as a file", "Guardado en Connect y como archivo"),
     KitHoldsSeed => ("Master seed", "Semilla maestra"),
+    // Vault creation › Update your Recovery Kit (CDSK-34). The approved
+    // mock's strings, each under its mock key.
+    VaultKitCrumb => ("New Vault · Recovery Kit", "Nuevo Vault · Kit de recuperación"),
+    VaultKitTitle => ("Update your Recovery Kit", "Actualiza tu Kit de recuperación"),
+    VaultKitBody => ("Your new Vault isn't in your Recovery Kit yet.", "Tu nuevo Vault aún no está en tu Kit de recuperación."),
+    VaultKitUpdate => ("Update Recovery Kit", "Actualizar Kit de recuperación"),
+    VaultKitSkip => ("Skip for now", "Omitir por ahora"),
+    VaultKitSkipTitle => ("Skip updating your kit?", "¿Omitir la actualización del kit?"),
+    VaultKitSkipBody => ("Your kit won't bring back this Vault. You can update it later in Settings › Backup.", "Tu kit no recuperará este Vault. Puedes actualizarlo después en Ajustes › Copia de seguridad."),
+    VaultKitSkipConfirm => ("Skip", "Omitir"),
+    VaultKitPwTitle => ("Enter a recovery password", "Ingresa una contraseña de recuperación"),
+    VaultKitPwTitleTip => ("A new password doesn't change kit files you saved before. They still open with the old one.", "Una contraseña nueva no cambia los archivos del kit que guardaste antes. Se siguen abriendo con la anterior."),
+    VaultKitPwDetail => ("Use your current recovery password or a new one.", "Usa tu contraseña de recuperación actual o una nueva."),
+    VaultKitBusyTitle => ("Updating your Recovery Kit…", "Actualizando tu Kit de recuperación…"),
+    VaultKitNeed => ("Update at least one kit to continue.", "Actualiza al menos un kit para continuar."),
+    VaultKitOldFile => ("You can delete your old kit file now. It doesn't include the Vault.", "Ya puedes eliminar tu archivo del kit anterior. No incluye el Vault."),
+    VaultKitDone => ("Your Recovery Kit is up to date", "Tu Kit de recuperación está al día"),
+    VaultKitSaveBody => ("Each kit you update will include your Vault.", "Cada kit que actualices incluirá tu Vault."),
+    KitMetaFull => ("Master seed and Vault descriptor · {network} · {date}", "Semilla maestra y descriptor del Vault · {network} · {date}"),
+    KitUpdate => ("Update", "Actualizar"),
+    // The seed unlock before a kit is sealed: the mock's pk_* strings, and
+    // the PIN's line mirroring pk_body.
+    KitPkTitle => ("Confirm with your passkey", "Confirma con tu llave de acceso"),
+    KitPkBody => ("Your passkey unlocks this Cube's master seed for the kit.", "Tu llave de acceso desbloquea la semilla maestra de este Cube para el kit."),
+    KitPkWait => ("Waiting for your passkey…", "Esperando tu llave de acceso…"),
+    KitPinBody => ("Your PIN unlocks this Cube's master seed for the kit.", "Tu PIN desbloquea la semilla maestra de este Cube para el kit."),
     // Settings › Backup › Advanced: the recovery phrase and the Vault
     // descriptor (CDSK-36). The wording is the approved design's.
     BackupAdvanced => ("Advanced", "Avanzado"),

@@ -132,6 +132,9 @@ pub struct Loader {
     step: Step,
     quote_provider: QuoteProvider,
     current_quote: Quote,
+    /// This Loader opens a Vault that Create Vault has just made: the App
+    /// offers "Update your Recovery Kit" over it once it opens (CDSK-34).
+    pub(crate) offer_vault_kit_update: bool,
 }
 
 /// A loaded Vault ([`Message::WalletsLoaded`]) waiting for the Spark load.
@@ -497,6 +500,7 @@ impl Loader {
                 cube_encryption_key,
                 quote_provider,
                 current_quote,
+                offer_vault_kit_update: false,
             },
             task,
         )

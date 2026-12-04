@@ -36,6 +36,7 @@ mod transfer_destination;
 // the Overview Transfer's "Another Cube…" route (Vault to Vault).
 mod transfer_destination_loader;
 mod unswept_notice;
+pub(crate) mod vault_kit;
 pub mod view;
 pub mod wallet;
 pub mod wallets;
@@ -848,6 +849,9 @@ pub struct App {
     /// this Cube; cleared on accept/decline. The durable "answered" record lives
     /// in `CubeSettings::recovery_alerts_prompt_answered`.
     show_recovery_alerts_prompt: bool,
+    /// Vault creation's "Update your Recovery Kit" step, holding the window
+    /// over the new Vault until it is skipped or done (CDSK-34).
+    vault_kit: Option<Box<vault_kit::VaultKit>>,
     /// Set once the session's Stable Balance reconcile has been kicked off
     /// (on the first Spark `Synced`), so later sync ticks don't repeat it.
     /// See [`reconcile_stable_balance`] for what the reconcile decides.
@@ -3971,6 +3975,7 @@ impl App {
             vault_arrivals_armed: false,
             vault_coins_seen: HashSet::new(),
             show_recovery_alerts_prompt: false,
+            vault_kit: None,
             spark_stable_balance_reconciled: false,
             spark_nickname_in_flight: None,
             spark_nickname_queued: None,
@@ -4281,6 +4286,7 @@ impl App {
                 vault_arrivals_armed: false,
                 vault_coins_seen: HashSet::new(),
                 show_recovery_alerts_prompt: false,
+                vault_kit: None,
                 spark_stable_balance_reconciled: false,
                 spark_nickname_in_flight: None,
                 spark_nickname_queued: None,
@@ -10095,6 +10101,11 @@ impl App {
                 return self.route_recovery_kit(msg);
             }
 
+            // Vault creation's "Update your Recovery Kit" (CDSK-34).
+            Message::View(view::Message::VaultKit(msg)) => {
+                return self.route_vault_kit(msg);
+            }
+
             // Backup › Advanced › Vault descriptor: the App holds the Vault
             // whose descriptor is shown.
             Message::View(view::Message::Settings(view::SettingsMessage::VaultDescriptor(msg))) => {
@@ -10685,6 +10696,9 @@ impl App {
     }
 
     fn active_panel_view(&self) -> Element<'_, view::Message> {
+        if let Some(view) = self.vault_kit_view() {
+            return view;
+        }
         let journey = self
             .panels
             .imported_bitcoin
