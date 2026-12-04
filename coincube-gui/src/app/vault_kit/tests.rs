@@ -2,7 +2,7 @@ use coincube_core::miniscript::bitcoin::Network;
 use coincube_ui::locale::{render_in, Language};
 
 use super::*;
-use crate::app::settings::{ConnectKitHolds, VaultIdentity, WalletId};
+use crate::app::settings::{VaultIdentity, WalletId};
 use crate::app::view::shared::landing::capture;
 use crate::home::kit_step::{ConnectCopy, ConnectCopySaved, ConnectRefusal, KitFileSaved};
 use crate::services::recovery::{
@@ -1194,4 +1194,118 @@ fn a_connect_reply_without_the_descriptor_is_a_failure() {
             assert_eq!(h.settings_bytes(), before, "nothing recorded");
         }
     }
+}
+
+/// A Connect copy known to hold only a descriptor is not a kit: the Cube
+/// reads "No kit", so no button says "Update", whatever the password kit's
+/// presence flag says.
+#[test]
+fn a_descriptor_only_connect_copy_is_not_a_kit_to_update() {
+    let mut cube = cube_with_no_kit();
+    cube.recovery_kit_password_backed_up = true;
+    cube.recovery_kit_connect_holds = Some(ConnectKitHolds::DescriptorOnly);
+    assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
+    let h = Harness::pro(cube);
+    let mut kit = h.kit();
+    assert!(!kit.had_kit && !kit.unchecked);
+    assert!(!kit.connect_had_kit && !kit.had_password_kit);
+    let intro = inspect(&kit, &h, "descriptor-only-intro", false);
+    assert!(intro.contains("Create your Recovery Kit"));
+    assert!(intro.contains("No kit"));
+    drop(h.send(&mut kit, VaultKitMessage::Update));
+    assert_eq!(kit.step, VaultKitStep::Kit(KitStep::Save));
+    let save = inspect(&kit, &h, "descriptor-only-save", false);
+    assert!(save.contains("Set password…"));
+    h.reach_unlock(&mut kit);
+    h.sealed(&mut kit, connect_sealed(&h.cube));
+    assert_eq!(kit.step, VaultKitStep::Kit(KitStep::Keep));
+    let keep = inspect(&kit, &h, "descriptor-only-keep", false);
+    for (name, shown) in [("intro", &intro), ("save", &save), ("keep", &keep)] {
+        assert!(!shown.contains("Update"), "{}: says Update", name);
+    }
+}
+
+/// A kit this device has not checked yet starts from "Not checked", as
+/// Settings shows it, not from Partial, and the Intro does not say what that
+/// kit holds.
+#[test]
+fn an_unchecked_kit_starts_from_not_checked() {
+    let mut cube = cube_with_no_kit();
+    cube.recovery_kit_password_backed_up = true;
+    cube.recovery_kit_connect_holds = Some(ConnectKitHolds::Unknown);
+    assert_eq!(cube.recovery_kit_badge(), KitBadge::NotChecked);
+    let h = Harness::pro(cube);
+    let mut kit = h.kit();
+    assert!(kit.had_kit && kit.unchecked);
+    let intro = inspect(&kit, &h, "unchecked-intro", false);
+    assert!(intro.contains("Update your Recovery Kit"));
+    assert!(intro.contains("Each kit you update will include your Vault."));
+    assert!(intro.contains("Not checked"));
+    assert!(intro.contains("Full"));
+    assert!(!intro.contains("Partial"));
+    assert!(!intro.contains("Your new Vault isn't in your Recovery Kit yet."));
+    drop(h.send(&mut kit, VaultKitMessage::Update));
+    assert_eq!(kit.step, VaultKitStep::Kit(KitStep::Save));
+    let save = inspect(&kit, &h, "unchecked-save", false);
+    assert!(save.contains("Not checked"));
+    assert!(!save.contains("Partial"));
+
+    // A kit this device can judge is unchanged: Partial, with its own line.
+    let h = Harness::pro(cube_with_new_vault());
+    let kit = h.kit();
+    assert!(kit.had_kit && !kit.unchecked);
+    let intro = inspect(&kit, &h, "checked-intro", false);
+    assert!(intro.contains("Partial"));
+    assert!(intro.contains("Your new Vault isn't in your Recovery Kit yet."));
+    assert!(!intro.contains("Not checked"));
+}
+
+/// The header's close control does nothing mid-step while no copy is saved,
+/// and nothing while a PIN attempt, a passkey prompt or the seal is in
+/// flight: the step stays where it is and writes nothing.
+#[test]
+fn close_does_nothing_mid_step_or_while_busy() {
+    let h = Harness::pro(cube_with_new_vault());
+    let before = h.settings_bytes();
+
+    // Mid-step, nothing saved: Save, the password, the unlock.
+    let mut kit = h.kit();
+    drop(h.send(&mut kit, VaultKitMessage::Update));
+    assert_eq!(kit.step, VaultKitStep::Kit(KitStep::Save));
+    drop(h.send(&mut kit, VaultKitMessage::Close));
+    assert_eq!(kit.step, VaultKitStep::Kit(KitStep::Save));
+    assert!(!kit.closed());
+    h.reach_unlock(&mut kit);
+    drop(h.send(&mut kit, VaultKitMessage::Close));
+    assert_eq!(kit.step, VaultKitStep::Unlock);
+    assert!(!kit.closed());
+
+    // A PIN attempt in flight.
+    kit.pin_attempt = Some(AppGeneration::next());
+    assert!(kit.busy());
+    drop(h.send(&mut kit, VaultKitMessage::Close));
+    assert_eq!(kit.step, VaultKitStep::Unlock);
+    assert!(!kit.closed() && kit.pin_attempt.is_some());
+
+    // The seal in flight.
+    drop(h.unlocked(&mut kit));
+    assert_eq!(kit.step, VaultKitStep::Kit(KitStep::Packing));
+    assert!(kit.busy());
+    drop(h.send(&mut kit, VaultKitMessage::Close));
+    assert_eq!(kit.step, VaultKitStep::Kit(KitStep::Packing));
+    assert!(!kit.closed());
+
+    // Busy on the Intro and on the skip question, where Close otherwise
+    // acts: a passkey prompt that is still up.
+    for step in [VaultKitStep::Intro, VaultKitStep::Skip] {
+        let mut kit = h.kit();
+        kit.step = step;
+        kit.reauth_pending = true;
+        drop(h.send(&mut kit, VaultKitMessage::Close));
+        assert_eq!(kit.step, step);
+        assert!(!kit.closed());
+        // Leave no prompt for the drop to cancel.
+        kit.reauth_pending = false;
+    }
+    assert_eq!(h.settings_bytes(), before, "records unchanged");
 }
