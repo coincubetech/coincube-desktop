@@ -562,7 +562,7 @@ pub struct Home {
     /// `None` until the network the header retargeted the form to has been
     /// read. The form replaces the checked list, so without this the count
     /// there would read as empty and a full plan could be exceeded.
-    local_restore_count: Option<(ChainId, usize)>,
+    local_restore_ids: Option<(ChainId, Vec<String>)>,
     /// The Cube on this device made from the phrase the local restore was
     /// given, found on submit (its id, its name). Nothing is written while
     /// it is set; the form offers to open that Cube instead. Boxed: the
@@ -802,7 +802,7 @@ impl Home {
                 recovery_active_index: None,
                 local_restore: false,
                 restore_phrase_error: None,
-                local_restore_count: None,
+                local_restore_ids: None,
                 restore_existing: None,
                 creation_backup_words: None,
                 creation_backup_cubes: Vec::new(),
@@ -966,29 +966,38 @@ impl Home {
     /// show that as unknown rather than as 0 — a 0 would misstate a network
     /// that may hold Cubes on disk.
     pub(super) fn cube_usage(&self, chain: ChainId) -> (Option<usize>, usize) {
-        let local = match &self.state {
-            // The local restore form stands in for the list: its own count,
-            // unknown until the network it restores onto has been read.
-            _ if chain == self.network && self.showing_local_restore() => self
-                .local_restore_count
-                .filter(|(counted, _)| *counted == chain)
-                .map(|(_, count)| count),
-            State::Cubes { cubes, source, .. } if *source == chain => Some(cubes.len()),
-            State::NoCube { .. } if chain == self.network => Some(0),
-            _ if self.network_catalog_unread.contains(&chain) => None,
-            _ => self
-                .network_catalog
-                .iter()
-                .find(|(c, _)| *c == chain)
-                .map(|(_, cubes)| cubes.len()),
+        let restoring = chain == self.network && self.showing_local_restore();
+        let restore_ids = self
+            .local_restore_ids
+            .as_ref()
+            .filter(|(source, _)| *source == chain && restoring)
+            .map(|(_, ids)| ids);
+        let local = if restoring {
+            restore_ids.map(Vec::len)
+        } else {
+            self.checked_local_cubes(chain).map(<[_]>::len)
         };
         let network_str = settings::network_to_api_str(chain);
         let remote = self
             .remote_cubes
             .iter()
             .filter(|rc| rc.network == network_str)
+            .filter(|rc| !restore_ids.is_some_and(|ids| ids.contains(&rc.uuid)))
             .count();
         (local, remote)
+    }
+
+    fn checked_local_cubes(&self, chain: ChainId) -> Option<&[CubeSettings]> {
+        match &self.state {
+            State::Cubes { cubes, source, .. } if *source == chain => Some(cubes),
+            State::NoCube { .. } if chain == self.network => Some(&[]),
+            _ if self.network_catalog_unread.contains(&chain) => None,
+            _ => self
+                .network_catalog
+                .iter()
+                .find(|(source, _)| *source == chain)
+                .map(|(_, cubes)| cubes.as_slice()),
+        }
     }
 
     /// Total cube count (local + remote) for the current network.
@@ -1438,7 +1447,7 @@ impl Home {
             self.pending_cube_id = None;
             self.ghost_import = None;
             self.local_restore = false;
-            self.local_restore_count = None;
+            self.local_restore_ids = None;
             self.restore_phrase_error = None;
             self.restore_existing = None;
             self.network = ChainId::Bitcoin;
@@ -1814,7 +1823,7 @@ impl Home {
                 self.catalog.motion = None;
                 self.error = None;
                 self.local_restore = false;
-                self.local_restore_count = None;
+                self.local_restore_ids = None;
                 self.restore_phrase_error = None;
                 self.restore_existing = None;
                 self.update(Message::StartRecovery)
@@ -3200,7 +3209,12 @@ impl Home {
             self.error = Some(self.cube_limit_error());
             return Task::none();
         }
-        self.local_restore_count = local.map(|local| (self.network, local));
+        self.local_restore_ids = self.checked_local_cubes(self.network).map(|cubes| {
+            (
+                self.network,
+                cubes.iter().map(|cube| cube.id.clone()).collect(),
+            )
+        });
         self.catalog.dismiss_popovers();
         self.catalog.selected = None;
         self.catalog.motion = None;
@@ -3286,7 +3300,7 @@ impl Home {
         self.pending_bitcoin_import = None;
         self.ghost_import = None;
         self.local_restore = false;
-        self.local_restore_count = None;
+        self.local_restore_ids = None;
         self.restore_phrase_error = None;
         self.restore_existing = None;
         self.error = None;
@@ -3303,7 +3317,7 @@ impl Home {
         self.create_cube_pin = pin_input::PinInput::new();
         self.create_cube_pin_confirm = pin_input::PinInput::new();
         self.local_restore = false;
-        self.local_restore_count = None;
+        self.local_restore_ids = None;
         self.restore_phrase_error = None;
         self.restore_existing = None;
         self.restore_hub = true;
@@ -3419,18 +3433,15 @@ impl Home {
                 )));
                 return Task::none();
             }
-            let listed: Vec<&CubeSettings> = cubes
+            // Keep the Connect recovery rows intact. Another window can delete
+            // its local copy after this read, making that row useful again.
+            let listed: Vec<_> = cubes
                 .iter()
                 .filter(|cube| !self.cube_hidden_from_account(cube))
+                .map(|cube| cube.id.clone())
                 .collect();
             let counted = listed.len();
-            self.local_restore_count = Some((self.network, counted));
-            // The Connect-only list was read earlier: a Cube another window
-            // has since restored here is on disk now and still in it. The
-            // Launcher prunes such a Cube when it next reads the list; prune
-            // it now, so the disk count and the Connect count do not both
-            // hold it and a plan with room is not refused.
-            self.prune_remote_cubes_on_device(&listed);
+            self.local_restore_ids = Some((self.network, listed));
             let (_, remote) = self.cube_usage(self.network);
             if counted + remote >= self.cube_limit() {
                 self.error = Some(self.cube_limit_error());
@@ -3902,7 +3913,7 @@ impl Home {
         self.pending_cube_id = None;
         self.ghost_import = None;
         self.local_restore = false;
-        self.local_restore_count = None;
+        self.local_restore_ids = None;
         self.restore_phrase_error = None;
         self.restore_existing = None;
         let ghost_claim = self.ghost_claim.take();
@@ -4116,9 +4127,12 @@ impl Home {
                 self.catalog.pending_select = None;
                 self.create_network_selection_pending = false;
                 self.hide_foreign_cubes(&mut state);
-                self.local_restore_count = match &state {
-                    State::Cubes { cubes, .. } => Some((for_chain, cubes.len())),
-                    State::NoCube { .. } => Some((for_chain, 0)),
+                self.local_restore_ids = match &state {
+                    State::Cubes { cubes, .. } => Some((
+                        for_chain,
+                        cubes.iter().map(|cube| cube.id.clone()).collect(),
+                    )),
+                    State::NoCube { .. } => Some((for_chain, Vec::new())),
                     _ => None,
                 };
                 Task::none()
@@ -4181,20 +4195,13 @@ impl Home {
         }
     }
 
-    /// Drops from `remote_cubes` every Cube in `on_device`: a Cube Connect
-    /// lists that is now on this device is not Connect-only any more, and
-    /// counting it in both places would count it twice against the limit.
-    fn prune_remote_cubes_on_device(&mut self, on_device: &[&CubeSettings]) {
-        let local_ids: std::collections::HashSet<&str> =
-            on_device.iter().map(|c| c.id.as_str()).collect();
-        self.remote_cubes
-            .retain(|rc| !local_ids.contains(rc.uuid.as_str()));
-    }
-
     fn reconcile_checked_catalog(&mut self, state: &State) {
         // Prune remote cubes that now exist locally
         if let State::Cubes { cubes, .. } = state {
-            self.prune_remote_cubes_on_device(&cubes.iter().collect::<Vec<_>>());
+            let local_ids: std::collections::HashSet<&str> =
+                cubes.iter().map(|cube| cube.id.as_str()).collect();
+            self.remote_cubes
+                .retain(|rc| !local_ids.contains(rc.uuid.as_str()));
         }
         // The list this replaces keeps showing as another
         // network's, so the floor does not lose those Cubes while
@@ -5022,7 +5029,7 @@ impl Home {
         self.network = network;
         // Unknown until the probe below reads this network, and a Cube
         // found on the old one is not on this one.
-        self.local_restore_count = None;
+        self.local_restore_ids = None;
         self.restore_existing = None;
         if network.is_blake2b() && self.showing_local_restore() {
             // Seed Cubes don't restore on Bitcoin Blake2b: close the form at
@@ -16890,7 +16897,7 @@ mod tests {
         home.account_tier = AccountTier::Estate;
         assert!(home.cube_hidden_from_account(&theirs));
         home.state = State::NoCube { create_cube: false };
-        home.local_restore_count = None;
+        home.local_restore_ids = None;
         let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
         assert!(home.showing_local_restore());
         type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
@@ -17352,7 +17359,14 @@ mod tests {
         assert!(home.error.is_none(), "{:?}", home.error);
         assert!(home.creating_cube, "one Cube of two: there is room");
         assert_eq!(home.cube_usage(ChainId::Signet), (Some(1), 0));
-        assert!(home.remote_cubes.is_empty(), "it is not Connect-only now");
+        assert_eq!(home.remote_cubes[0].uuid, "restored-elsewhere");
+
+        // The other window deletes its copy before the next catalog fetch.
+        write_cubes(&dir, ChainId::Signet, vec![]);
+        home.creating_cube = false;
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert_eq!(home.cube_usage(ChainId::Signet), (Some(0), 1));
+        assert_eq!(home.remote_cubes[0].uuid, "restored-elsewhere");
         let _ = std::fs::remove_dir_all(&dir);
 
         // A Cube still only on Connect counts with the one on disk.
