@@ -89,8 +89,12 @@ pub enum KitMode {
     /// Kit, and `connect_had_kit` whether Connect held it: each relabels its
     /// button "Update". `had_file` is whether an older kit file is on
     /// record, the only case in which the old-file note is true.
+    /// `unchecked` is a kit this device cannot judge until Connect's status
+    /// loads: the step still says "update", but shows Not checked, not
+    /// Partial, as the badge it starts from.
     Update {
         had_kit: bool,
+        unchecked: bool,
         had_password_kit: bool,
         connect_had_kit: bool,
         had_file: bool,
@@ -109,10 +113,14 @@ impl KitMode {
     }
 
     /// The badge the Cube has before this step's kit is saved, when the
-    /// step shows the change: Partial (a Vault no kit holds), or No kit.
+    /// step shows the change: Partial (a Vault no kit holds), No kit, or
+    /// Not checked, as Settings would show it.
     pub(crate) fn badge_before(self) -> Option<KitBadge> {
         match self {
             Self::Create => None,
+            Self::Update {
+                unchecked: true, ..
+            } => Some(KitBadge::NotChecked),
             Self::Update { had_kit: true, .. } => Some(KitBadge::PartialVaultNotCovered),
             Self::Update { had_kit: false, .. } => Some(KitBadge::NoKit),
         }

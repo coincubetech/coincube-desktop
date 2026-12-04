@@ -52,7 +52,7 @@ use zeroize::Zeroizing;
 
 use crate::app::cache::{AppGeneration, Cache};
 use crate::app::message::Message;
-use crate::app::settings::{self, global::AccountTier, CubeSettings, KitBadge};
+use crate::app::settings::{self, global::AccountTier, ConnectKitHolds, CubeSettings, KitBadge};
 use crate::app::state::settings::recovery_kit;
 use crate::app::view::{self, shared::kit_badge, RecoveryKitMessage};
 use crate::app::wallet::Wallet;
@@ -167,6 +167,10 @@ pub struct VaultKit {
     /// The Cube had a kit before this step: it reads "Update". Without
     /// one, the step uses the create wording.
     had_kit: bool,
+    /// The badge rule reads Not checked for this Vault: the device cannot
+    /// judge the kit until Connect's status loads. The step starts from
+    /// that badge, and the Intro does not say what the kit holds.
+    unchecked: bool,
     had_password_kit: bool,
     connect_had_kit: bool,
     /// An older kit file is on record, so the new one replaces it.
@@ -228,7 +232,20 @@ impl VaultKit {
         let record = cube.device_kit_record();
         // A Cube with no kit at all gets the create wording. A kit this
         // device cannot judge yet is still a kit.
-        let had_kit = record.presence() != settings::KitPresence::Absent;
+        let presence = record.presence();
+        let had_kit = presence != settings::KitPresence::Absent;
+        // Connect's copy is a kit to update only if it may hold the seed. A
+        // copy known to hold a descriptor alone, or nothing, is not one:
+        // the Cube reads "No kit", and its buttons must not say "Update".
+        // Not checked exactly when Settings says so for this Vault: the
+        // kit's presence, or whether it holds this descriptor, is unknown.
+        let unchecked = settings::kit_badge(record.facts(true, |digest| digest == fingerprint))
+            == KitBadge::NotChecked;
+        let connect_had_kit = (record.password_kit || record.creation_kit)
+            && !matches!(
+                record.connect,
+                Some(ConnectKitHolds::Nothing | ConnectKitHolds::DescriptorOnly)
+            );
         Some(Self {
             step: VaultKitStep::Intro,
             flow: KitFlow::full(),
@@ -243,8 +260,9 @@ impl VaultKit {
             descriptor,
             fingerprint,
             had_kit,
-            had_password_kit: record.password_kit || record.creation_kit || record.file.is_some(),
-            connect_had_kit: record.password_kit || record.creation_kit,
+            unchecked,
+            had_password_kit: connect_had_kit || record.file.is_some(),
+            connect_had_kit,
             had_file: record.file.is_some(),
             closed: false,
         })
@@ -283,6 +301,7 @@ impl VaultKit {
     fn mode(&self) -> KitMode {
         KitMode::Update {
             had_kit: self.had_kit,
+            unchecked: self.unchecked,
             had_password_kit: self.had_password_kit,
             connect_had_kit: self.connect_had_kit,
             had_file: self.had_file,
@@ -685,7 +704,10 @@ impl VaultKit {
     /// "Update your Recovery Kit", or for a Cube with no kit yet, the
     /// creation step's "Create your Recovery Kit".
     fn intro<'a>(&self, connect_able: bool) -> Element<'a, view::Message> {
-        let (heading, lead) = if self.had_kit {
+        let (heading, lead) = if self.unchecked {
+            // Whether that kit lacks this Vault is not known yet.
+            (CopyText::VaultKitTitle, CopyText::VaultKitSaveBody)
+        } else if self.had_kit {
             (CopyText::VaultKitTitle, CopyText::VaultKitBody)
         } else {
             (CopyText::NewCubeKitTitle, CopyText::NewCubeKitBody)
