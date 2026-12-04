@@ -167,9 +167,9 @@ pub struct VaultKit {
     /// The Cube had a kit before this step: it reads "Update". Without
     /// one, the step uses the create wording.
     had_kit: bool,
-    /// The kit is one this device cannot judge until Connect's status
-    /// loads: the badge it starts from is Not checked, and the Intro does
-    /// not say what that kit holds.
+    /// The badge rule reads Not checked for this Vault: the device cannot
+    /// judge the kit until Connect's status loads. The step starts from
+    /// that badge, and the Intro does not say what the kit holds.
     unchecked: bool,
     had_password_kit: bool,
     connect_had_kit: bool,
@@ -237,6 +237,10 @@ impl VaultKit {
         // Connect's copy is a kit to update only if it may hold the seed. A
         // copy known to hold a descriptor alone, or nothing, is not one:
         // the Cube reads "No kit", and its buttons must not say "Update".
+        // Not checked exactly when Settings says so for this Vault: the
+        // kit's presence, or whether it holds this descriptor, is unknown.
+        let unchecked = settings::kit_badge(record.facts(true, |digest| digest == fingerprint))
+            == KitBadge::NotChecked;
         let connect_had_kit = (record.password_kit || record.creation_kit)
             && !matches!(
                 record.connect,
@@ -256,7 +260,7 @@ impl VaultKit {
             descriptor,
             fingerprint,
             had_kit,
-            unchecked: presence == settings::KitPresence::Unknown,
+            unchecked,
             had_password_kit: connect_had_kit || record.file.is_some(),
             connect_had_kit,
             had_file: record.file.is_some(),

@@ -1250,6 +1250,18 @@ fn an_unchecked_kit_starts_from_not_checked() {
     assert!(save.contains("Not checked"));
     assert!(!save.contains("Partial"));
 
+    // A kit file is on record, but what Connect holds is unknown: Settings
+    // says Not checked for this too, and so does the step.
+    let mut cube = cube_with_new_vault();
+    cube.recovery_kit_connect_holds = Some(ConnectKitHolds::Unknown);
+    assert_eq!(cube.recovery_kit_badge(), KitBadge::NotChecked);
+    let h = Harness::pro(cube);
+    let kit = h.kit();
+    assert!(kit.had_kit && kit.unchecked);
+    let intro = inspect(&kit, &h, "unchecked-file-intro", false);
+    assert!(intro.contains("Not checked"));
+    assert!(!intro.contains("Partial"));
+
     // A kit this device can judge is unchanged: Partial, with its own line.
     let h = Harness::pro(cube_with_new_vault());
     let kit = h.kit();
@@ -1308,4 +1320,25 @@ fn close_does_nothing_mid_step_or_while_busy() {
         kit.reauth_pending = false;
     }
     assert_eq!(h.settings_bytes(), before, "records unchanged");
+
+    // A copy is saved and another save is in flight: Close would leave
+    // once a copy is saved, but not while the Connect save is undecided.
+    let mut kit = h.kit();
+    h.reach_unlock(&mut kit);
+    h.sealed(&mut kit, connect_sealed(&h.cube));
+    drop(h.flow(&mut kit, KitFlowMessage::SaveFile));
+    assert!(is_saved(
+        &h.file_saved(&mut kit, Ok(Some("Backups".into())))
+    ));
+    drop(h.flow(&mut kit, KitFlowMessage::SaveToConnect));
+    assert_eq!(kit.flow.connect, ConnectCopy::Saving);
+    assert!(kit.flow.any_saved() && kit.busy());
+    drop(h.send(&mut kit, VaultKitMessage::Close));
+    assert!(!kit.closed(), "close waits for the save in flight");
+    assert_eq!(kit.step, VaultKitStep::Kit(KitStep::Keep));
+    // Once Connect answers, it leaves.
+    drop(h.connect_saved(&mut kit, Err(ConnectRefusal::Unreachable)));
+    assert!(!kit.busy());
+    drop(h.send(&mut kit, VaultKitMessage::Close));
+    assert!(kit.closed());
 }
