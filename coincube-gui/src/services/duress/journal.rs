@@ -10,7 +10,7 @@
 //! survives a partial wipe.
 
 use chrono::Utc;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Filename of the wipe-pending marker, relative to the data-directory root.
@@ -29,22 +29,28 @@ impl WipeJournal {
         }
     }
 
-    /// Writes the wipe-pending marker. Fast, synchronous, durable (`fsync`).
-    /// Records the activating account id and a timestamp for diagnostics; the
-    /// mere existence of the file is what drives wipe-completion on relaunch.
+    /// Writes the wipe-pending marker atomically with `0o600` permissions on
+    /// Unix (`fsync` + `rename`). Records the activating account id and a
+    /// timestamp for diagnostics; the mere existence of the file is what drives
+    /// wipe-completion on relaunch.
     pub fn mark_pending_activation(&self, account_id: &str) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut f = std::fs::File::create(&self.path)?;
-        writeln!(f, "{}\t{}", account_id, Utc::now().to_rfc3339())?;
-        f.sync_all()?;
-        Ok(())
+        let line = format!("{}\t{}\n", account_id, Utc::now().to_rfc3339());
+        super::write_bytes_atomic(&self.path, line.as_bytes())
     }
 
     /// True when a wipe is pending (marker present).
     pub fn is_pending(&self) -> bool {
         self.path.exists()
+    }
+
+    /// Reads the activating account id recorded in the journal, if present and
+    /// non-empty. Used by launch-time pending-wipe recovery so a crash before
+    /// `duress-state.json` was saved still records which account locked the
+    /// device.
+    pub fn pending_account_id(&self) -> Option<String> {
+        let contents = std::fs::read_to_string(&self.path).ok()?;
+        let acct = contents.lines().next()?.split('\t').next()?.trim();
+        (!acct.is_empty()).then(|| acct.to_string())
     }
 
     /// Removes the marker — called only after the wipe has fully completed.

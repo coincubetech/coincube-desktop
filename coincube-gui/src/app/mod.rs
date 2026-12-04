@@ -1320,13 +1320,31 @@ fn is_daemon_unreachable(e: &Error) -> bool {
 fn duress_enroll_network_dirs(
     root: &std::path::Path,
 ) -> Result<Vec<crate::dir::NetworkDirectory>, String> {
+    duress_enroll_network_dirs_with(root, |p| std::fs::metadata(p))
+}
+
+fn duress_enroll_network_dirs_with(
+    root: &std::path::Path,
+    mut metadata_fn: impl FnMut(&std::path::Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Vec<crate::dir::NetworkDirectory>, String> {
     let describe =
         |e: std::io::Error| format!("Couldn't read your data directory to find your Cubes ({e}).");
     let mut dirs = Vec::new();
     for entry in std::fs::read_dir(root).map_err(describe)? {
         let p = entry.map_err(describe)?.path();
-        if p.is_dir() && p.join(crate::app::settings::SETTINGS_FILE_NAME).is_file() {
-            dirs.push(crate::dir::NetworkDirectory::new(p));
+        let entry_meta = match metadata_fn(&p) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(describe(e)),
+        };
+        if !entry_meta.is_dir() {
+            continue;
+        }
+        match metadata_fn(&p.join(crate::app::settings::SETTINGS_FILE_NAME)) {
+            Ok(meta) if meta.is_file() => dirs.push(crate::dir::NetworkDirectory::new(p)),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(describe(e)),
         }
     }
     Ok(dirs)
@@ -1757,6 +1775,7 @@ fn persist_duress_local_state(
     root: &std::path::Path,
     duress_code: &str,
     account_id: Option<String>,
+    armed_cube_ids: Vec<String>,
 ) -> Result<(), String> {
     // load() already maps a missing file to Ok(default); a real parse/IO
     // error must NOT be papered over with a default that save() then writes
@@ -1765,6 +1784,8 @@ fn persist_duress_local_state(
     let mut st = crate::services::duress::DuressLocalState::load(root)
         .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
     st.enrolled = true;
+    st.locally_armed = Some(true);
+    st.armed_cube_ids = armed_cube_ids;
     // Enrollment is now fully recorded, so the orphan breadcrumb has done
     // its job. Cleared in the same write that sets `enrolled`, so the two
     // can never disagree.
@@ -1779,6 +1800,86 @@ fn persist_duress_local_state(
         st.duress_code = Some(key.encrypt(duress_code)?);
     }
     st.save(root).map_err(|e| e.to_string())
+}
+
+/// Local duress PIN arming state on this device, distinct from account-level
+/// Connect enrollment (`DuressState::enrolled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalDuressArmStatus {
+    /// Local duress PIN slots are confirmed armed on at least one existing
+    /// Cube on this device. `has_unarmed_cubes` is `true` when at least one
+    /// local Cube was created after enrollment (its slot is still a decoy).
+    Armed { has_unarmed_cubes: bool },
+    /// Confirmed not armed on this device (never enrolled locally, only
+    /// registered as a second desktop, or all armed Cubes have been removed).
+    #[default]
+    Unarmed,
+    /// Local duress state or Cube settings could not be read (or an
+    /// interrupted enrollment left `arming = true` without finishing); the UI
+    /// must surface uncertainty rather than claiming the duress PIN is
+    /// unarmed.
+    Unknown,
+}
+
+impl LocalDuressArmStatus {
+    pub fn is_armed(self) -> bool {
+        matches!(self, Self::Armed { .. })
+    }
+}
+
+/// Computes the local duress PIN arming status for this data directory.
+///
+/// - [`LocalDuressArmStatus::Armed`] is returned only when this device
+///   actually wrote local Cube duress PIN slots (never on a second desktop
+///   that merely registered a Connect device code) AND, when `armed_cube_ids`
+///   is tracked, at least one of those armed Cubes still exists locally.
+///   `has_unarmed_cubes` is `true` when at least one local Cube was created
+///   after enrollment (its slot is a decoy, not armed with the duress PIN).
+/// - [`LocalDuressArmStatus::Unknown`] is returned whenever local duress state
+///   or Cube settings cannot be read, or when an interrupted enrollment left
+///   `arming = true`, so callers never falsely tell the user that entering the
+///   duress PIN will not trigger a wipe.
+pub(crate) fn local_duress_arm_status(root: &std::path::Path) -> LocalDuressArmStatus {
+    let Ok(st) = crate::services::duress::DuressLocalState::load(root) else {
+        return LocalDuressArmStatus::Unknown;
+    };
+    // Any in-flight or interrupted arming/disarming transition leaves marker
+    // state indeterminate — never claim confirmed Armed or Unarmed.
+    if st.arming {
+        return LocalDuressArmStatus::Unknown;
+    }
+    if !st.is_locally_armed() {
+        return LocalDuressArmStatus::Unarmed;
+    }
+    if st.armed_cube_ids.is_empty() {
+        // Legacy state file written before `armed_cube_ids` existed: we cannot
+        // verify which local Cubes are actually armed without Cube IDs, so
+        // report `Unknown` rather than claiming full coverage on every Cube.
+        return LocalDuressArmStatus::Unknown;
+    }
+    let Ok(network_dirs) = duress_enroll_network_dirs(root) else {
+        return LocalDuressArmStatus::Unknown;
+    };
+    let mut armed_present = false;
+    let mut unarmed_present = false;
+    for network_dir in &network_dirs {
+        let Ok(settings) = crate::app::settings::Settings::from_file(network_dir) else {
+            return LocalDuressArmStatus::Unknown;
+        };
+        for cube in &settings.cubes {
+            if st.armed_cube_ids.iter().any(|id| id == &cube.id) {
+                armed_present = true;
+            } else {
+                unarmed_present = true;
+            }
+        }
+    }
+    if !armed_present {
+        return LocalDuressArmStatus::Unarmed;
+    }
+    LocalDuressArmStatus::Armed {
+        has_unarmed_cubes: unarmed_present,
+    }
 }
 
 /// Persists a duress enrollment on this device: arms the duress PIN on every
@@ -1877,7 +1978,7 @@ pub(crate) async fn persist_duress_enrollment_in_session(
         }
         let mut st = crate::services::duress::DuressLocalState::load(&root)
             .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
-        let was_enrolled = st.enrolled;
+        let was_enrolled = st.is_locally_armed();
         st.arming = true;
         st.save(&root).map_err(|e| e.to_string())?;
         Ok(Some(was_enrolled))
@@ -1946,7 +2047,49 @@ pub(crate) async fn persist_duress_enrollment_in_session(
     //    encryption are fail-loud. If this fails AFTER step 1 armed the PIN
     //    hashes, roll those back too — otherwise Cubes stay armed (and would
     //    wipe on the duress PIN) while the matching enrollment state is missing.
-    if let Err(e) = persist_duress_local_state(&root, &duress_code, account_id) {
+    let armed_cube_ids: Vec<String> = armed_cubes.iter().map(|m| m.cube_id.clone()).collect();
+    if let Err(e) =
+        persist_duress_local_state(&root, &duress_code, account_id, armed_cube_ids.clone())
+    {
+        // Guard against `write_bytes_atomic` failing AFTER `std::fs::rename`
+        // already published the new state (e.g. parent-directory `sync_all`
+        // failed): blindly rolling back Cube markers when `duress-state.json`
+        // already records `enrolled = true, locally_armed = Some(true)` would
+        // leave the UI claiming armed Cubes while every slot holds a decoy.
+        let already_published = {
+            let _file = crate::services::duress::lock_state_file();
+            matches!(
+                crate::services::duress::DuressLocalState::load(&root),
+                Ok(st)
+                    if st.enrolled
+                        && !st.arming
+                        && st.locally_armed == Some(true)
+                        && st.armed_cube_ids == armed_cube_ids
+            )
+        };
+        if already_published {
+            if crate::services::duress::sync_path_and_parent(
+                &crate::services::duress::DuressLocalState::path(&root),
+            )
+            .is_ok()
+            {
+                crate::services::duress::enrollment_changed(&root);
+                return Ok(true);
+            }
+            // State was published on disk but syncing failed: leave markers
+            // intact and mark `arming = true` (best-effort) so status reports
+            // `Unknown` rather than falsely claiming armed Cubes with decoys.
+            {
+                let _file = crate::services::duress::lock_state_file();
+                if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&root) {
+                    st.arming = true;
+                    let _ = st.save(&root);
+                }
+            }
+            return Err(format!(
+                "Duress PIN was written, but confirming state durability on disk failed ({e})."
+            ));
+        }
         let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
         let still_armed = rollback_duress_markers(&armed_cubes);
         return Err(describe_rollback(e, still_armed, lost));
@@ -2154,18 +2297,23 @@ pub(crate) async fn clear_duress_enrollment(datadir: CoincubeDirectory) -> Resul
     clear_duress_enrollment_locked(&datadir)
 }
 
-/// [`clear_duress_enrollment`] for a caller already holding the duress
-/// operation lock.
-fn clear_duress_enrollment_locked(datadir: &CoincubeDirectory) -> Result<(), String> {
-    let root = datadir.path().to_path_buf();
-
+/// Overwrites the duress PIN slot on every local Cube with a decoy while the
+/// caller holds the duress operation lock. Runs the whole-operation
+/// [`duress_cube_inventory`] preflight first so a dormant-chain Cube or
+/// unreadable settings file refuses cleanly before any Cube is modified.
+///
+/// Leaves `DuressLocalState` untouched so callers can either disarm the whole
+/// device ([`clear_duress_enrollment_locked`]) or transition a previously
+/// armed device onto another enrolled Connect account without leaving the
+/// replaced account's armed markers live on disk.
+pub(crate) fn clear_local_cube_duress_markers_locked(root: &std::path::Path) -> Result<(), String> {
     // 0. Whole-operation preflight (`duress_cube_inventory`): every directory
     //    must be a chain this build knows, every record must name the chain of
     //    the folder it sits in, and every chain must be one this build can
     //    run. Refused *before* step 1 so a device with a dormant-chain Cube is
     //    left exactly as it was — no decoy written into that Cube's folder, no
     //    local state reset — rather than half-disarmed.
-    let inventory = duress_cube_inventory(&root)?;
+    let inventory = duress_cube_inventory(root)?;
 
     // 1. Clear the duress PIN hash on every Cube on every network — ALWAYS,
     //    whatever DuressLocalState records. Setting it to None is idempotent;
@@ -2195,7 +2343,7 @@ fn clear_duress_enrollment_locked(datadir: &CoincubeDirectory) -> Result<(), Str
             // equal to the record's own — so the decoy lands in the folder the
             // Cube was actually found in.
             crate::services::unlock::marker::write_decoy(
-                &root,
+                root,
                 entry.chain,
                 &cube.id,
                 slot,
@@ -2217,6 +2365,16 @@ fn clear_duress_enrollment_locked(datadir: &CoincubeDirectory) -> Result<(), Str
         // populated only on Cubes where duress happens to be armed.
         let _ = network_dir;
     }
+
+    Ok(())
+}
+
+/// [`clear_duress_enrollment`] for a caller already holding the duress
+/// operation lock.
+fn clear_duress_enrollment_locked(datadir: &CoincubeDirectory) -> Result<(), String> {
+    let root = datadir.path().to_path_buf();
+
+    clear_local_cube_duress_markers_locked(&root)?;
 
     // 2. Reset DuressLocalState to the un-enrolled baseline (zeroizes the
     //    encrypted device code). `load` maps a missing file to default, so a
@@ -15878,6 +16036,85 @@ mod duress_chain_identity_tests {
             serde_json::to_vec_pretty(&settings).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn unreadable_network_dir_returns_err_and_unknown_arm_status() {
+        let root = temp_root("unreadable-network-dir");
+        let cube = CubeSettings::new_with_raw_id(
+            "armed-cube-1".to_string(),
+            "Armed Cube".to_string(),
+            ChainId::Bitcoin,
+        );
+        write_settings(&root, "bitcoin", vec![cube]);
+        DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["armed-cube-1".to_string()],
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        let bitcoin_dir = root.join("bitcoin");
+        let bitcoin_settings = bitcoin_dir.join(SETTINGS_FILE_NAME);
+
+        // Deterministic injection: `PermissionDenied` on `settings.json`
+        // metadata must surface `Err` rather than silently skipping `bitcoin/`.
+        let injected = duress_enroll_network_dirs_with(&root, |p| {
+            if p == bitcoin_settings {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected metadata permission denied",
+                ))
+            } else {
+                std::fs::metadata(p)
+            }
+        });
+        assert!(
+            injected.is_err(),
+            "duress_enroll_network_dirs_with must surface metadata PermissionDenied"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestorePerms(PathBuf);
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+
+            let _restore = RestorePerms(bitcoin_dir.clone());
+            std::fs::set_permissions(&bitcoin_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Guard against root / Linux `CAP_DAC_OVERRIDE` where chmod 0o000
+            // still permits `metadata()`.
+            if std::fs::metadata(&bitcoin_settings).is_err() {
+                assert!(
+                    duress_enroll_network_dirs(&root).is_err(),
+                    "duress_enroll_network_dirs must surface metadata PermissionDenied instead of skipping the directory"
+                );
+                assert_eq!(
+                    local_duress_arm_status(&root),
+                    LocalDuressArmStatus::Unknown,
+                    "inaccessible network dir holding an armed Cube must resolve to Unknown, never Unarmed"
+                );
+            }
+            drop(_restore);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A Cube record on `chain`, armed exactly as enrollment arms one: a real

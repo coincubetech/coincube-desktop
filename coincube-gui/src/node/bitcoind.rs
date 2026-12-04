@@ -1287,6 +1287,11 @@ pub fn internal_bitcoind_debug_log_path(
     debug_log_path
 }
 
+/// Known per-network subdirectories under a managed Bitcoin Core / Knots
+/// datadir (mainnet lives directly at the datadir root). Used as a fail-closed
+/// fallback during duress target discovery if `read_dir` fails on the datadir.
+pub const MANAGED_NODE_NETWORK_DIRS: &[&str] = &["testnet3", "testnet4", "signet", "regtest"];
+
 #[allow(unreachable_patterns)]
 pub fn bitcoind_network_dir(network: &Network) -> Option<String> {
     let dir = match network {
@@ -2245,7 +2250,34 @@ impl ManagedNodeLifecycle {
     pub fn has_owners(&self) -> bool {
         self.try_has_owners().unwrap_or(true)
     }
+}
 
+/// Checks whether any managed-node family (`bitcoind`, `bitcoind-blake2b`)
+/// under `root` currently has live owners without creating directories or lock
+/// files when `bitcoind/locks` is absent.
+///
+/// Reconciles stale owner files before checking when `bitcoind/locks` exists.
+/// Returns `Ok(true)` if any live owner remains, `Ok(false)` if none, or `Err`
+/// on unexpected I/O failure (callers should fail closed).
+pub(crate) fn managed_node_has_live_owners(root: &CoincubeDirectory) -> std::io::Result<bool> {
+    for family in NodeChainFamily::ALL {
+        let bitcoind_dir = root.bitcoind_directory_for(family);
+        let locks = bitcoind_dir.path().join(LOCK_DIRECTORY_NAME);
+        match std::fs::metadata(&locks) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+        let lifecycle = ManagedNodeLifecycle::acquire_directory(bitcoind_dir)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if lifecycle.try_has_owners()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl ManagedNodeLifecycle {
     pub fn try_has_foreign_owners(&self) -> std::io::Result<bool> {
         let locks = self.directory.path().join(LOCK_DIRECTORY_NAME);
         let networks = match std::fs::read_dir(locks) {

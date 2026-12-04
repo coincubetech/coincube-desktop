@@ -12,9 +12,14 @@
 //! recoverable across reboots without any Cube being unlocked.
 
 use base64::Engine;
-use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
-use std::io::{self, Write};
+use chacha20poly1305::{
+    aead::{Aead, AeadCore, OsRng},
+    ChaCha20Poly1305, KeyInit, Nonce,
+};
+use std::convert::TryInto;
+use std::io;
 use std::path::{Path, PathBuf};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Filename of the device key, relative to the data-directory root.
 pub const DEVICE_KEY_FILE: &str = "duress.key";
@@ -23,7 +28,7 @@ const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
 /// A persisted 32-byte device key used to encrypt duress secrets at rest.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct DeviceKey {
     key: [u8; KEY_LEN],
 }
@@ -43,22 +48,24 @@ impl DeviceKey {
     pub fn load(coincube_dir: &Path) -> io::Result<Option<Self>> {
         let path = Self::path(coincube_dir);
         match std::fs::read(&path) {
-            Ok(bytes) if bytes.len() == KEY_LEN => {
-                let mut key = [0u8; KEY_LEN];
-                key.copy_from_slice(&bytes);
+            Ok(bytes) => {
+                let bytes = Zeroizing::new(bytes);
+                let key: [u8; KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "duress.key has unexpected length",
+                    )
+                })?;
                 Ok(Some(Self { key }))
             }
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "duress.key has unexpected length",
-            )),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
     /// Loads the device key, generating and persisting a fresh CSPRNG key on
-    /// first use. The key file is created with `0o600` permissions on Unix.
+    /// first use. The key file is created with `0o600` permissions atomically
+    /// at creation time on Unix.
     ///
     /// Only the enrollment / device-registration paths may create a key — see
     /// [`load`](Self::load) for why activation and drain must not.
@@ -66,9 +73,10 @@ impl DeviceKey {
         if let Some(existing) = Self::load(coincube_dir)? {
             return Ok(existing);
         }
-        let key: [u8; KEY_LEN] = rand::random();
+        let generated = Zeroizing::new(ChaCha20Poly1305::generate_key(&mut OsRng));
+        let key: Zeroizing<[u8; KEY_LEN]> = Zeroizing::new((*generated).into());
         write_key(&Self::path(coincube_dir), &key)?;
-        Ok(Self { key })
+        Ok(Self { key: *key })
     }
 
     /// Constructs a key from raw bytes (test helper / explicit injection).
@@ -83,31 +91,46 @@ impl DeviceKey {
     /// Encrypts a plaintext secret, returning `base64(nonce || ciphertext+tag)`.
     pub fn encrypt(&self, plaintext: &str) -> Result<String, String> {
         let cipher = ChaCha20Poly1305::new((&self.key).into());
-        let nonce_bytes: [u8; NONCE_LEN] = rand::random();
-        let nonce = Nonce::from(nonce_bytes);
+        let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
         let ciphertext = cipher
             .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|e| format!("duress encrypt: {e}"))?;
         let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(nonce.as_slice());
         blob.extend_from_slice(&ciphertext);
         Ok(base64::engine::general_purpose::STANDARD.encode(blob))
     }
 
-    /// Reverses [`encrypt`](Self::encrypt).
-    pub fn decrypt(&self, envelope_b64: &str) -> Result<String, String> {
-        let blob = base64::engine::general_purpose::STANDARD
-            .decode(envelope_b64)
-            .map_err(|e| format!("duress decrypt b64: {e}"))?;
+    /// Reverses [`encrypt`](Self::encrypt), returning a zeroizing plaintext buffer.
+    pub fn decrypt(&self, envelope_b64: &str) -> io::Result<Zeroizing<String>> {
+        let blob = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(envelope_b64)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("duress decrypt b64: {e}"),
+                    )
+                })?,
+        );
         if blob.len() < NONCE_LEN + 16 {
-            return Err("duress envelope too short".to_string());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duress envelope too short",
+            ));
         }
         let cipher = ChaCha20Poly1305::new((&self.key).into());
         let nonce = Nonce::from_slice(&blob[..NONCE_LEN]);
-        let plaintext = cipher
-            .decrypt(nonce, &blob[NONCE_LEN..])
-            .map_err(|e| format!("duress decrypt: {e}"))?;
-        String::from_utf8(plaintext).map_err(|e| format!("duress decrypt utf8: {e}"))
+        let plaintext = Zeroizing::new(cipher.decrypt(nonce, &blob[NONCE_LEN..]).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("duress decrypt: {e}"))
+        })?);
+        let text = std::str::from_utf8(&plaintext).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duress decrypt utf8: {e}"),
+            )
+        })?;
+        Ok(Zeroizing::new(text.to_owned()))
     }
 }
 
@@ -153,25 +176,12 @@ pub fn open_json(coincube_dir: &Path, bytes: &[u8]) -> io::Result<Vec<u8>> {
             "encrypted duress file but duress.key is absent",
         )
     })?;
-    let plain = key
-        .decrypt(text.trim())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok(plain.into_bytes())
+    let plain = key.decrypt(text.trim())?;
+    Ok(plain.as_bytes().to_vec())
 }
 
 fn write_key(path: &Path, key: &[u8; KEY_LEN]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(key)?;
-    f.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    super::write_bytes_atomic(path, key)
 }
 
 #[cfg(test)]
@@ -183,7 +193,7 @@ mod tests {
         let k = DeviceKey::from_bytes([7u8; KEY_LEN]);
         let ct = k.encrypt("deadbeefcafebabe").unwrap();
         assert_ne!(ct, "deadbeefcafebabe", "ciphertext must not be plaintext");
-        assert_eq!(k.decrypt(&ct).unwrap(), "deadbeefcafebabe");
+        assert_eq!(k.decrypt(&ct).unwrap().as_str(), "deadbeefcafebabe");
     }
 
     #[test]
@@ -213,7 +223,7 @@ mod tests {
         let ct = k1.encrypt("x").unwrap();
         // Reload must read the same key and decrypt prior ciphertext.
         let k2 = DeviceKey::load_or_create(&dir).unwrap();
-        assert_eq!(k2.decrypt(&ct).unwrap(), "x");
+        assert_eq!(k2.decrypt(&ct).unwrap().as_str(), "x");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -238,7 +248,65 @@ mod tests {
         let loaded = DeviceKey::load(&dir)
             .unwrap()
             .expect("present after create");
-        assert_eq!(loaded.decrypt(&ct).unwrap(), "y");
+        assert_eq!(loaded.decrypt(&ct).unwrap().as_str(), "y");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_key_zeroizes_key_bytes() {
+        let mut k = DeviceKey::from_bytes([0xAB; KEY_LEN]);
+        k.zeroize();
+        assert_eq!(k.key, [0u8; KEY_LEN]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sensitive_duress_files_are_created_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-duress-perms-{}-{:p}",
+            std::process::id(),
+            &0u8
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let _key = DeviceKey::load_or_create(&dir).unwrap();
+        let _fp = super::super::device_fingerprint(&dir).unwrap();
+        let state = super::super::DuressLocalState {
+            enrolled: true,
+            ..Default::default()
+        };
+        state.save(&dir).unwrap();
+        let q = super::super::queue::DuressQueue::new(&dir);
+        q.enqueue(super::super::PendingActivation {
+            account_id: "acct_1".to_string(),
+            duress_code: "enc:abc".to_string(),
+            enqueued_at: chrono::Utc::now(),
+            attempts: 0,
+        })
+        .unwrap();
+        let j = super::super::journal::WipeJournal::new(&dir);
+        j.mark_pending_activation("acct_1").unwrap();
+
+        for name in [
+            DEVICE_KEY_FILE,
+            super::super::DURESS_STATE_FILE,
+            super::super::DURESS_QUEUE_FILE,
+            super::super::journal::WIPE_JOURNAL_FILE,
+            super::super::DEVICE_FINGERPRINT_FILE,
+        ] {
+            let mode = std::fs::metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "{name} must be created with 0o600 permissions, got {mode:o}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

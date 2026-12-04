@@ -25,6 +25,7 @@ pub mod enroll;
 pub mod journal;
 pub mod orchestrator;
 pub mod queue;
+pub mod subprocesses;
 pub mod wipe;
 
 use chrono::{DateTime, Utc};
@@ -72,21 +73,13 @@ pub fn device_fingerprint(coincube_dir: &Path) -> io::Result<String> {
     }
 }
 
-/// Mints a fresh fingerprint and persists it atomically (temp file + `fsync` +
-/// `rename`), so a crash mid-write can never leave a truncated id at the final
-/// path — a reader sees either the old file or the complete new one.
+/// Mints a fresh fingerprint and persists it atomically (temp file created with
+/// `0o600` on Unix + `fsync` + `rename`), so a crash mid-write can never leave
+/// a truncated id at the final path — a reader sees either the old file or the
+/// complete new one.
 fn create_fingerprint(path: &Path) -> io::Result<String> {
     let fp = uuid::Uuid::new_v4().to_string();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(fp.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
+    write_bytes_atomic(path, fp.as_bytes())?;
     Ok(fp)
 }
 
@@ -178,6 +171,34 @@ pub struct DuressLocalState {
     /// between still leaves the next one to say so.
     #[serde(default)]
     pub migration_disarm_notice: bool,
+    /// Whether this device actually armed local Cube duress PIN slots, as
+    /// distinct from [`Self::enrolled`] (which is also set when a second
+    /// desktop registers a Connect device code without ever receiving the
+    /// duress PIN).
+    ///
+    /// `None` only on state files written before this field existed — treated
+    /// by [`Self::is_locally_armed`] as falling back to `self.enrolled` so an
+    /// existing first-desktop enrollment preserves its armed status across
+    /// upgrades, while every new write sets `Some(true)` on local enrollment
+    /// or `Some(false)` on second-device registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locally_armed: Option<bool>,
+    /// Cube IDs whose duress PIN slots were armed on this device during local
+    /// enrollment. Empty on pre-existing state files and on second desktops.
+    /// Used to avoid falsely claiming "armed on every Cube on this device"
+    /// after new Cubes are created post-enrollment or all armed Cubes are
+    /// removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub armed_cube_ids: Vec<String>,
+    /// Secondary durable marker that a local duress wipe has been initiated
+    /// and has not yet completed cleanly (or a stopping daemon/Tor subprocess
+    /// may still flush Cube files). Mirrors `duress-wipe.journal` inside
+    /// `duress-state.json` so that even if creating `duress-wipe.journal`
+    /// fails before shutdown waits, launch-time recovery and
+    /// `clear_local_duress_state` still execute the wipe. Never set on remote
+    /// locks.
+    #[serde(default)]
+    pub wipe_pending: bool,
 }
 
 /// The Connect host and chain folder a remote lock's account belongs to
@@ -237,8 +258,11 @@ impl DuressLocalState {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let sensitive = self.enrolled
             || self.active
+            || self.wipe_pending
             || self.arming
             || self.migration_disarm_notice
+            || self.locally_armed.is_some()
+            || !self.armed_cube_ids.is_empty()
             || self.duress_code.is_some()
             || self.account_id.is_some()
             || self.locked_by_account_id.is_some()
@@ -249,6 +273,18 @@ impl DuressLocalState {
             || self.last_activation_attempt.is_some();
         let bytes = cipher::seal_json(coincube_dir, &json, sensitive)?;
         write_bytes_atomic(&Self::path(coincube_dir), &bytes)
+    }
+
+    /// Whether this device has actually armed local Cube duress PIN slots.
+    ///
+    /// Distinct from [`Self::enrolled`]: a second desktop registering its
+    /// Connect device code sets `enrolled = true` with
+    /// `locally_armed = Some(false)`, so it can participate in remote
+    /// reconcile without falsely claiming that the duress PIN is armed here.
+    /// Legacy state files written before `locally_armed` existed carry `None`
+    /// and fall back to `self.enrolled`.
+    pub fn is_locally_armed(&self) -> bool {
+        self.enrolled && self.locally_armed.unwrap_or(true)
     }
 
     /// Marks the lock as raised remotely and records the account whose
@@ -328,6 +364,7 @@ impl DuressLocalState {
     /// who raised it.
     pub fn clear_lock(&mut self) {
         self.active = false;
+        self.wipe_pending = false;
         self.unlock_at = None;
         self.locked_by_account_id = None;
         self.locked_by_origin = None;
@@ -373,23 +410,83 @@ impl DuressLocalState {
     }
 }
 
-/// Writes `bytes` to `path` atomically: sibling `*.tmp`, `fsync`, then
-/// `rename`. The file mode is owner-only on Unix.
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Creates a fresh file with `0o600` permissions atomically at creation time
+/// on Unix (`OpenOptionsExt::mode(0o600)`), eliminating the post-create
+/// `chmod` window where sensitive duress files could briefly be readable by
+/// other local users.
+pub(crate) fn open_private_file(path: &Path) -> io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Remove any stale pre-existing file first so `mode(0o600)` always applies
+    // to a freshly created inode.
+    let _ = std::fs::remove_file(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Syncs `path` itself and, on Unix, its containing parent directory so both
+/// file contents and the directory entry are durable on disk. Used both after
+/// atomic rename and when re-confirming durability of an already-visible state
+/// file after a prior failed directory `sync_all`.
+pub(crate) fn sync_path_and_parent(path: &Path) -> io::Result<()> {
+    // On Windows, `FlushFileBuffers` (`File::sync_all`) requires a handle
+    // opened with write access (`GENERIC_WRITE`); `File::open` is read-only
+    // and fails with `ERROR_ACCESS_DENIED`.
+    #[cfg(windows)]
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    #[cfg(not(windows))]
+    std::fs::File::open(path)?.sync_all()?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `path` atomically: sibling `*.tmp` created with `0o600`
+/// permissions on Unix, `fsync` of the file, atomic `rename`, then `fsync` of
+/// the parent directory on Unix so the directory entry survives sudden power
+/// loss.
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = open_private_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -553,6 +650,9 @@ mod tests {
             }),
             arming: false,
             migration_disarm_notice: false,
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["cube_1".to_string()],
+            wipe_pending: false,
         }
     }
 
@@ -747,5 +847,38 @@ mod tests {
         // No stray temp file left behind.
         assert!(!dir.join("duress-state.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_locally_armed_separates_device_registration_from_local_slot_arming() {
+        // Default / unenrolled is never armed.
+        assert!(!DuressLocalState::default().is_locally_armed());
+        // Legacy state written before `locally_armed` existed (`None`):
+        // preserves armed status when `enrolled == true`.
+        let legacy = DuressLocalState {
+            enrolled: true,
+            ..Default::default()
+        };
+        assert!(legacy.is_locally_armed());
+        // Second desktop registered a Connect device code without arming slots.
+        let second_desktop = DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(false),
+            ..Default::default()
+        };
+        assert!(!second_desktop.is_locally_armed());
+        // First desktop that actually armed local Cube slots.
+        let mut first_desktop = DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["cube-1".to_string()],
+            ..Default::default()
+        };
+        assert!(first_desktop.is_locally_armed());
+        // Disarm clears both `locally_armed` and `armed_cube_ids`.
+        first_desktop.disarm();
+        assert!(!first_desktop.is_locally_armed());
+        assert_eq!(first_desktop.locally_armed, None);
+        assert!(first_desktop.armed_cube_ids.is_empty());
     }
 }

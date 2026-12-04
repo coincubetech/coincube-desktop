@@ -305,9 +305,9 @@ pub fn on_hold_ux<'a>() -> Element<'a, ConnectAccountMessage> {
         .into()
 }
 
-/// The multi-step enrollment wizard: duress PIN → all-clear passphrase → duress
-/// recovery-kit password → unlock delay → confirm. Single path — duress is a
-/// paid feature behind the hard, server-verified Recovery-Kit gate.
+/// The multi-step enrollment wizard: duress PIN → all-clear passphrase →
+/// unlock delay → confirm. Single path — duress is a paid feature behind the
+/// hard, server-verified Recovery-Kit gate.
 pub fn enroll_ux(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
     // CDSK-4: keep legacy steps unreachable, including from a stale wizard.
     if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
@@ -316,7 +316,6 @@ pub fn enroll_ux(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage
     let body = match state.step {
         DuressEnrollStep::SetDuressPin => duress_pin_step(state),
         DuressEnrollStep::SetAllClear => all_clear_step(state),
-        DuressEnrollStep::SetCrkPassword => crk_password_step(state),
         DuressEnrollStep::PickDelay => delay_step(state),
         DuressEnrollStep::Confirm => confirm_step(state),
     };
@@ -381,14 +380,13 @@ pub fn enroll_ux(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage
     col.width(Length::Fill).into()
 }
 
-/// Keep the five steps visible without exposing any entered credential. The
+/// Keep the four steps visible without exposing any entered credential. The
 /// current step is named in text as well as color for keyboard and low-vision
 /// users. A compact row fits within the Connect panel at its 1024px minimum.
 fn enrollment_progress(step: DuressEnrollStep) -> Element<'static, ConnectAccountMessage> {
     let steps = [
         (DuressEnrollStep::SetDuressPin, "PIN"),
         (DuressEnrollStep::SetAllClear, "All-clear"),
-        (DuressEnrollStep::SetCrkPassword, "Kit password"),
         (DuressEnrollStep::PickDelay, "Delay"),
         (DuressEnrollStep::Confirm, "Confirm"),
     ];
@@ -416,8 +414,6 @@ fn enrollment_step_ready(state: &DuressEnrollState) -> bool {
             state.duress_pin.len() == 4 && state.duress_pin == state.duress_pin_confirm
         }
         DuressEnrollStep::SetAllClear => state.all_clear.chars().count() >= MIN_ALL_CLEAR_LEN,
-        // The state handler performs the full password and collision checks.
-        DuressEnrollStep::SetCrkPassword => state.crk_password.chars().count() >= MIN_ALL_CLEAR_LEN,
         DuressEnrollStep::PickDelay => true,
         DuressEnrollStep::Confirm => false,
     }
@@ -512,40 +508,6 @@ fn all_clear_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessag
     )
 }
 
-fn crk_password_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
-    card(
-        Column::new()
-            .push(
-                text::p1_bold(localized_copy("Set your duress recovery-kit password"))
-                    .style(theme::text::primary),
-            )
-            .push(
-                text::p2_regular(localized_copy(
-                    "This password applies to all your Cubes. If you ever enter it on a recovery \
-                 screen, the entire account enters duress.",
-                ))
-                .style(theme::text::secondary),
-            )
-            .push(
-                text::p2_regular(localized_copy("Duress recovery-kit password"))
-                    .style(theme::text::secondary),
-            )
-            .push(
-                TextInput::new(
-                    localized_copy("Duress recovery-kit password"),
-                    &state.crk_password,
-                )
-                .on_input(|v| msg(DuressMessage::CrkPasswordChanged(v)))
-                .secure(true)
-                .padding(15),
-            )
-            .push(
-                text::caption(format!("At least {MIN_ALL_CLEAR_LEN} characters."))
-                    .style(theme::text::secondary),
-            ),
-    )
-}
-
 fn delay_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
     let mut chips = Row::new().spacing(8);
     for d in DuressDelay::ALL {
@@ -598,18 +560,13 @@ fn selected_delay_style(
 }
 
 fn confirm_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
-    // The single enrollment path always collects all three credentials: a
-    // duress PIN, an all-clear passphrase, and the account-level duress
-    // recovery-kit password.
+    // The single enrollment path collects the duress PIN and the all-clear
+    // passphrase.
     let creds = Column::new()
         .spacing(4)
         .push(text::p2_regular(localized_copy("• Duress PIN")).style(theme::text::secondary))
         .push(
             text::p2_regular(localized_copy("• All-clear passphrase"))
-                .style(theme::text::secondary),
-        )
-        .push(
-            text::p2_regular(localized_copy("• Duress recovery-kit password"))
                 .style(theme::text::secondary),
         );
 
@@ -648,7 +605,6 @@ mod presentation_tests {
             duress_pin: "1234".to_string(),
             duress_pin_confirm: "1234".to_string(),
             all_clear: "synthetic all clear phrase".to_string(),
-            crk_password: "synthetic kit password".to_string(),
             delay: DuressDelay::default(),
             memorized: true,
             submitting: false,
@@ -665,11 +621,6 @@ mod presentation_tests {
                     DuressEnrollStep::SetAllClear,
                     "Set your all-clear passphrase",
                     "all-clear",
-                ),
-                (
-                    DuressEnrollStep::SetCrkPassword,
-                    "Set your duress recovery-kit password",
-                    "kit-password",
                 ),
                 (DuressEnrollStep::PickDelay, "Pick an unlock delay", "delay"),
                 (

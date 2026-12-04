@@ -65,6 +65,18 @@ impl CubeWiper {
     /// Idempotent: targets that don't exist are skipped, so re-running after an
     /// interrupted wipe completes cleanly.
     pub fn execute_atomic(&self) -> io::Result<()> {
+        self.execute_with_journal_policy(true)
+    }
+
+    /// Runs the wipe with explicit control over whether `duress-wipe.journal`
+    /// is cleared once all targets are obliterated.
+    ///
+    /// Pass `clear_journal = false` when the caller cannot guarantee that
+    /// durable lock state (`active = true`) is saved or that all sibling
+    /// daemons have finished stopping — the journal stays on disk without any
+    /// clear-then-rearm crash window so the next launch completes any
+    /// remaining cleanup and keeps the device fail-closed.
+    pub fn execute_with_journal_policy(&self, clear_journal: bool) -> io::Result<()> {
         let mut first_err: Option<io::Error> = None;
         for target in &self.targets {
             if let Err(e) = obliterate(target) {
@@ -76,7 +88,9 @@ impl CubeWiper {
         if let Some(err) = first_err {
             return Err(err);
         }
-        self.journal.clear()?;
+        if clear_journal {
+            self.journal.clear()?;
+        }
         Ok(())
     }
 
@@ -84,10 +98,16 @@ impl CubeWiper {
     /// when `journal.is_pending()`. Same operation as [`execute_atomic`] —
     /// every target is re-enumerated and removed.
     pub fn complete_if_pending(&self) -> io::Result<bool> {
+        self.complete_if_pending_with_policy(true)
+    }
+
+    /// Completes an interrupted wipe, clearing `duress-wipe.journal` only when
+    /// `clear_journal` is `true` and every target was obliterated cleanly.
+    pub fn complete_if_pending_with_policy(&self, clear_journal: bool) -> io::Result<bool> {
         if !self.journal.is_pending() {
             return Ok(false);
         }
-        self.execute_atomic()?;
+        self.execute_with_journal_policy(clear_journal)?;
         Ok(true)
     }
 }
@@ -181,17 +201,44 @@ fn clear_readonly_best_effort(path: &Path) {
     }
 }
 
+/// Companion path used when renaming a file before zero-overwriting and
+/// unlinking it.
+///
+/// Appends `.wiping` to the full filename (e.g. `coincubed.sqlite3` →
+/// `coincubed.sqlite3.wiping`, `coincubed.sqlite3-wal` →
+/// `coincubed.sqlite3-wal.wiping`, `coincubed.sqlite3-shm` →
+/// `coincubed.sqlite3-shm.wiping`) rather than replacing the extension with
+/// `Path::with_extension("wiping")`, so sibling files sharing a stem never
+/// collide on the same companion path.
+///
+/// If `path` already ends with `.wiping` (for example when launch-time recovery
+/// targets a leftover companion directly), returns `path` unchanged so wiping a
+/// companion never appends `.wiping.wiping`.
+pub fn wiping_companion_path(path: &Path) -> PathBuf {
+    if path.extension().is_some_and(|ext| ext == "wiping") {
+        return path.to_path_buf();
+    }
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".wiping");
+    PathBuf::from(os)
+}
+
 /// `rename → fsync → zero-overwrite → delete` for a single regular file.
 fn zero_and_remove_file(path: &Path, len: u64) -> io::Result<()> {
     clear_readonly_best_effort(path);
     // Rename to a sibling `.wiping` name first so a crash leaves an obviously
     // partial artifact rather than a file that still looks like live data.
-    let wiping = path.with_extension("wiping");
-    let working = match std::fs::rename(path, &wiping) {
-        Ok(()) => wiping,
-        // If the rename target collides or the FS refuses, fall back to
-        // operating on the original path.
-        Err(_) => path.to_path_buf(),
+    // Skip renaming if `path` is already a `.wiping` companion.
+    let wiping = wiping_companion_path(path);
+    let working = if wiping == path {
+        path.to_path_buf()
+    } else {
+        match std::fs::rename(path, &wiping) {
+            Ok(()) => wiping,
+            // If the rename target collides or the FS refuses, fall back to
+            // operating on the original path.
+            Err(_) => path.to_path_buf(),
+        }
     };
     clear_readonly_best_effort(&working);
 
@@ -379,6 +426,74 @@ mod tests {
         assert!(
             journal.is_pending(),
             "journal must remain pending for retry when any target failed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wiping_companion_path_appends_wiping_and_never_collides_or_doubles() {
+        let dir = Path::new("/tmp/net");
+        let db = wiping_companion_path(&dir.join("coincubed.sqlite3"));
+        let wal = wiping_companion_path(&dir.join("coincubed.sqlite3-wal"));
+        let shm = wiping_companion_path(&dir.join("coincubed.sqlite3-shm"));
+
+        assert_eq!(db, dir.join("coincubed.sqlite3.wiping"));
+        assert_eq!(wal, dir.join("coincubed.sqlite3-wal.wiping"));
+        assert_eq!(shm, dir.join("coincubed.sqlite3-shm.wiping"));
+        assert_ne!(db, wal);
+        assert_ne!(db, shm);
+        assert_ne!(wal, shm);
+
+        // Already a `.wiping` companion → returned unchanged (never `.wiping.wiping`).
+        assert_eq!(wiping_companion_path(&db), db);
+        assert_eq!(wiping_companion_path(&wal), wal);
+        assert_eq!(wiping_companion_path(&shm), shm);
+    }
+
+    #[test]
+    fn wiping_an_existing_companion_does_not_create_double_wiping_extension() {
+        let root = temp_dir("companion-direct");
+        let companion = root.join("coincubed.sqlite3.wiping");
+        let doubled = root.join("coincubed.sqlite3.wiping.wiping");
+        write_file(&companion, b"LEFTOVER-DB-BYTES");
+
+        let journal = WipeJournal::new(&root);
+        journal.mark_pending_activation("acct_1").unwrap();
+        let wiper = CubeWiper::new(vec![companion.clone()], journal.clone());
+        wiper.execute_atomic().unwrap();
+
+        assert!(!companion.exists(), "companion file must be removed");
+        assert!(
+            !doubled.exists(),
+            "wiping a companion directly must never create .wiping.wiping"
+        );
+        assert!(!journal.is_pending());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_with_journal_policy_false_wipes_targets_without_clearing_journal() {
+        let root = temp_dir("keep-journal-policy");
+        let secret = root.join("mnemonics").join("seed.enc");
+        write_file(&secret, b"SENSITIVE-SEED");
+
+        let journal = WipeJournal::new(&root);
+        let journal_path = root.join(crate::services::duress::journal::WIPE_JOURNAL_FILE);
+        journal.mark_pending_activation("acct_keep").unwrap();
+        let journal_bytes_before = std::fs::read(&journal_path).unwrap();
+
+        let wiper = CubeWiper::new(vec![secret.clone()], journal.clone());
+        wiper.execute_with_journal_policy(false).unwrap();
+
+        assert!(!secret.exists(), "target must still be obliterated");
+        assert!(
+            journal.is_pending(),
+            "journal must stay pending when clear_journal = false"
+        );
+        assert_eq!(
+            std::fs::read(&journal_path).unwrap(),
+            journal_bytes_before,
+            "journal file must never have been cleared or rewritten"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

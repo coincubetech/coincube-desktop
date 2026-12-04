@@ -49,6 +49,11 @@ impl StoredSession {
         &self.login.token
     }
 
+    /// The session's refresh token.
+    pub(crate) fn refresh_token(&self) -> &str {
+        &self.login.refresh_token
+    }
+
     /// The email of the account the session was issued to.
     pub(crate) fn email(&self) -> &str {
         &self.login.user.email
@@ -61,6 +66,29 @@ impl StoredSession {
 pub(crate) fn load_session_from_keyring() -> Option<StoredSession> {
     let bytes = read_connect_secret(CONNECT_KEYRING_USER)?;
     serde_json::from_slice::<StoredSession>(&bytes).ok()
+}
+
+/// Best-effort persistence of a refreshed Connect session back into the OS
+/// keyring (used by the duress locked screen so rotated refresh tokens survive
+/// across checks during multi-day lockouts). Never overwrites an existing
+/// non-empty refresh token for the same user with a blank one.
+pub(crate) fn save_refreshed_session_to_keyring(login: &LoginResponse) {
+    let mut login = login.clone();
+    if login.refresh_token.trim().is_empty() {
+        if let Some(existing) = load_session_from_keyring() {
+            if existing.user_id() == login.user.id && !existing.refresh_token().trim().is_empty() {
+                login.refresh_token = existing.refresh_token().to_string();
+            }
+        }
+    }
+    let session = StoredSession { login };
+    let Ok(bytes) = serde_json::to_vec(&session) else {
+        return;
+    };
+    let bytes = zeroize::Zeroizing::new(bytes);
+    if let Err(e) = write_connect_secret(CONNECT_KEYRING_USER, &bytes) {
+        log::warn!("duress: failed to persist refreshed keyring session: {e}");
+    }
 }
 
 /// A stored session waiting to be checked (see `ConnectAccountPanel::unverified`).
@@ -1240,7 +1268,6 @@ impl TwoFactorSettings {
 pub enum DuressEnrollStep {
     SetDuressPin,
     SetAllClear,
-    SetCrkPassword,
     PickDelay,
     Confirm,
 }
@@ -1253,7 +1280,6 @@ pub struct DuressEnrollState {
     /// Re-entry of `duress_pin` so a memorized typo is caught at enrollment.
     pub duress_pin_confirm: String,
     pub all_clear: String,
-    pub crk_password: String,
     pub delay: crate::services::duress::enroll::DuressDelay,
     pub memorized: bool,
     pub submitting: bool,
@@ -1265,9 +1291,9 @@ pub struct DuressEnrollState {
     pub pending_code: Option<String>,
 }
 
-// Hand-written so the duress PIN, all-clear passphrase, recovery-kit password
-// and generated duress code cannot reach a log file through a `{:?}` on any
-// enclosing struct. The derived impl printed all five in the clear.
+// Hand-written so the duress PIN, all-clear passphrase and generated duress
+// code cannot reach a log file through a `{:?}` on any enclosing struct. The
+// derived impl printed all four in the clear.
 impl std::fmt::Debug for DuressEnrollState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DuressEnrollState")
@@ -1275,7 +1301,6 @@ impl std::fmt::Debug for DuressEnrollState {
             .field("duress_pin", &"<redacted>")
             .field("duress_pin_confirm", &"<redacted>")
             .field("all_clear", &"<redacted>")
-            .field("crk_password", &"<redacted>")
             .field("delay", &self.delay)
             .field("memorized", &self.memorized)
             .field("submitting", &self.submitting)
@@ -1308,7 +1333,6 @@ impl DuressEnrollState {
         self.duress_pin.zeroize();
         self.duress_pin_confirm.zeroize();
         self.all_clear.zeroize();
-        self.crk_password.zeroize();
         if let Some(code) = self.pending_code.as_mut() {
             code.zeroize();
         }
@@ -1680,13 +1704,15 @@ pub struct ConnectAccountPanel {
     /// Duress tab so the screen reflects the enabled state instead of the
     /// setup flow once duress is enrolled. `None` until the first fetch.
     pub duress_state: Option<crate::services::coincube::DuressState>,
-    /// Whether THIS device has actually armed the duress PIN on its Cubes
-    /// (mirrors `DuressLocalState.enrolled`). Distinct from the server's
-    /// account-level `enrolled`: only this can honestly say "armed on this
-    /// device", since the account can be enrolled elsewhere or after a failed
-    /// local persist. Refreshed on entering the Duress tab and set on a
-    /// successful local persist (`EnrollmentPersisted`).
-    pub duress_locally_armed: bool,
+    /// Authoritative local duress PIN arming status on THIS device (from
+    /// `DuressLocalState` + local Cube verification), distinguishing confirmed
+    /// armed (all Cubes vs partial), confirmed unarmed, and unreadable/unknown.
+    /// Distinct from the server's account-level `enrolled` and from
+    /// second-desktop device-code registration: only `Armed` can honestly say
+    /// "armed on this device", and `Unknown` never falsely claims "will not
+    /// trigger a wipe". Refreshed on entering the Duress tab and updated on
+    /// local persist (`EnrollmentPersisted`) or disarm.
+    pub duress_arm_status: crate::app::LocalDuressArmStatus,
     /// Whether the user dismissed the pre-expiry renewal banner this
     /// session (D1). Not persisted — re-shows on next launch while the
     /// plan is still within its renewal window.
@@ -1777,7 +1803,7 @@ impl ConnectAccountPanel {
             duress_cubes_seq: 0,
             duress_state_seq: 0,
             duress_state: None,
-            duress_locally_armed: false,
+            duress_arm_status: crate::app::LocalDuressArmStatus::Unarmed,
             renewal_banner_dismissed: false,
             campaign_redeem: CampaignRedeemState::default(),
             register_campaign_code: String::new(),
@@ -1809,7 +1835,7 @@ impl ConnectAccountPanel {
     /// (PLAN-duress-vault-gate PR 3 / master decision 6): a Vault created
     /// after enrollment needs its Wallet Descriptor added to the kit.
     pub fn is_duress_enrolled(&self) -> bool {
-        self.duress_locally_armed
+        self.duress_arm_status.is_armed()
             || self
                 .duress_state
                 .as_ref()
@@ -1925,16 +1951,14 @@ impl ConnectAccountPanel {
             return iced::Task::none();
         }
         // Refresh the authoritative LOCAL arm signal (whether THIS device wrote
-        // Cube duress hashes) from `DuressLocalState`. Server `enrolled` is
-        // account-wide and can be true on a device that never armed, so the
-        // "armed on this device" view keys off this, not the server. A read
-        // failure resolves to `false` — the safe direction (never falsely
-        // claim "armed here").
-        self.duress_locally_armed = crate::dir::CoincubeDirectory::active()
+        // Cube duress markers, distinct from second-desktop code registration)
+        // from `DuressLocalState` and current local Cubes. A read failure
+        // resolves to `Unknown` rather than `Unarmed` so the UI never falsely
+        // claims entering the duress PIN will not trigger a wipe.
+        self.duress_arm_status = crate::dir::CoincubeDirectory::active()
             .ok()
-            .and_then(|dir| crate::services::duress::DuressLocalState::load(dir.path()).ok())
-            .map(|st| st.enrolled)
-            .unwrap_or(false);
+            .map(|dir| crate::app::local_duress_arm_status(dir.path()))
+            .unwrap_or(crate::app::LocalDuressArmStatus::Unknown);
         load_duress_state(&self.client, self.session_generation, self.duress_state_seq)
     }
 
@@ -5634,7 +5658,6 @@ impl ConnectAccountPanel {
             duress_pin: String::new(),
             duress_pin_confirm: String::new(),
             all_clear: String::new(),
-            crk_password: String::new(),
             delay: crate::services::duress::enroll::DuressDelay::default(),
             memorized: false,
             submitting: false,
@@ -6153,7 +6176,7 @@ impl ConnectAccountPanel {
         self.duress_contacts.clear();
         self.duress_cubes = None;
         self.duress_state = None;
-        self.duress_locally_armed = false;
+        self.duress_arm_status = crate::app::LocalDuressArmStatus::Unarmed;
         // Scrub any in-flight enrollment wizard secrets (PINs, passphrases,
         // generated code) and the recovery all-clear passphrase before
         // dropping them, so they don't survive the session reset.
@@ -6540,7 +6563,6 @@ impl ConnectAccountPanel {
             | DuressMessage::DuressPinChanged(_)
             | DuressMessage::DuressPinConfirmChanged(_)
             | DuressMessage::AllClearChanged(_)
-            | DuressMessage::CrkPasswordChanged(_)
             | DuressMessage::DelaySelected(_)
             | DuressMessage::MemorizedToggled(_)
             | DuressMessage::EnrollBack
@@ -6620,7 +6642,6 @@ impl ConnectAccountPanel {
             message @ (DuressMessage::DuressPinChanged(_)
             | DuressMessage::DuressPinConfirmChanged(_)
             | DuressMessage::AllClearChanged(_)
-            | DuressMessage::CrkPasswordChanged(_)
             | DuressMessage::DelaySelected(_)
             | DuressMessage::MemorizedToggled(_)
             | DuressMessage::EnrollBack
@@ -6643,9 +6664,6 @@ impl ConnectAccountPanel {
             }
             DuressMessage::AllClearChanged(v) => {
                 e.all_clear = v;
-            }
-            DuressMessage::CrkPasswordChanged(v) => {
-                e.crk_password = v;
             }
             DuressMessage::DelaySelected(d) => {
                 e.delay = d;
@@ -6703,9 +6721,11 @@ impl ConnectAccountPanel {
             DuressMessage::EnrollmentPersisted => {
                 // Local persistence succeeded (duress PIN armed on every Cube on
                 // THIS device), so it's now safe to reflect the enabled state.
-                // `duress_locally_armed` drives the "armed on this device" view;
+                // `duress_arm_status` drives the "armed on this device" view;
                 // `mark_duress_enrolled` mirrors the account-level server state.
-                self.duress_locally_armed = true;
+                self.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+                    has_unarmed_cubes: false,
+                };
                 self.mark_duress_enrolled();
             }
 
@@ -7117,8 +7137,8 @@ impl ConnectAccountPanel {
                 let account_id = self.user.as_ref().map(|u| u.id.to_string());
                 // Clone the forwarded secrets into the Zeroizing payload,
                 // then scrub the wizard via the shared helper — this path
-                // must not drop the leftover fields (all_clear, CRK
-                // password) unzeroized.
+                // must not drop leftover secret fields (`all_clear`)
+                // unzeroized.
                 let payload = self.duress_enroll.as_ref().map(|e| {
                     crate::app::message::DuressEnrollmentPayload {
                         duress_pin: zeroize::Zeroizing::new(e.duress_pin.clone()),
@@ -7513,7 +7533,7 @@ impl ConnectAccountPanel {
             Ok(changed) => {
                 if changed {
                     // This device is no longer armed.
-                    self.duress_locally_armed = false;
+                    self.duress_arm_status = crate::app::LocalDuressArmStatus::Unarmed;
                 }
                 if changed && !orphan_only {
                     // Duress is off for the account: reflect that in the
@@ -9334,7 +9354,7 @@ async fn hold_device_duress_code(
             }
         },
         None => {
-            let code = enroll::generate_duress_code();
+            let code = zeroize::Zeroizing::new(enroll::generate_duress_code());
             let enc = match key.encrypt(&code) {
                 Ok(enc) => enc,
                 Err(e) => {
@@ -9352,6 +9372,46 @@ async fn hold_device_duress_code(
             (enc, hash)
         }
     };
+    // If this device holds armed (or mid-arming) local Cube duress markers for
+    // a DIFFERENT account, record the `arming = true` transition breadcrumb
+    // (clearing `armed_cube_ids`) BEFORE overwriting any Cube slot with a
+    // decoy. If clearing markers fails midway (e.g. Cube 1 decoyed, Cube 2
+    // fails), `arming = true` stays persisted so `local_duress_arm_status`
+    // reports `Unknown` instead of stale `Armed`, and a subsequent sign-in
+    // retries disarming before recording `arming = false, locally_armed = false`.
+    let switching_from_armed_account = st.account_id.as_deref() != Some(account_id.as_str())
+        && (st.is_locally_armed() || st.arming);
+    if switching_from_armed_account {
+        {
+            let _file = crate::services::duress::lock_state_file();
+            let mut current = match DuressLocalState::load(root) {
+                Ok(current) => current,
+                Err(e) => {
+                    log::warn!(
+                        "[CONNECT] device duress register: reading state before marker \
+                         transition failed; not overwriting: {e}"
+                    );
+                    return None;
+                }
+            };
+            current.arming = true;
+            current.armed_cube_ids.clear();
+            if let Err(e) = current.save(root) {
+                log::warn!(
+                    "[CONNECT] device duress register: failed to persist pre-disarm \
+                     transition breadcrumb; aborting before touching Cube markers: {e}"
+                );
+                return None;
+            }
+        }
+        if let Err(e) = crate::app::clear_local_cube_duress_markers_locked(root) {
+            log::warn!(
+                "[CONNECT] device duress register: failed to clear replaced account's \
+                 local Cube duress markers; leaving transition breadcrumb (arming=true): {e}"
+            );
+            return None;
+        }
+    }
     // Persist the code locally BEFORE registering with the server, so
     // the server never marks this device registered while this install
     // lacks the matching code — which would block both activation's
@@ -9378,6 +9438,18 @@ async fn hold_device_duress_code(
     // waiting for this operation, would then be skipped as older.
     let newly_enrolled = !st.enrolled || st.account_id.as_deref() != Some(account_id.as_str());
     st.enrolled = true;
+    if newly_enrolled {
+        // Registering a Connect device code on a second desktop (or for a
+        // different account) never writes any local Cube duress PIN slot.
+        // Any armed markers from a replaced account were already overwritten
+        // with decoys above. Mark `locally_armed = Some(false)` explicitly so
+        // the UI never falsely claims the duress PIN is armed on this device.
+        // When re-registering the SAME already-enrolled account, preserve the
+        // existing local-arming state.
+        st.arming = false;
+        st.locally_armed = Some(false);
+        st.armed_cube_ids.clear();
+    }
     st.account_id = Some(account_id);
     st.duress_code = Some(enc);
     if let Err(e) = st.save(root) {
@@ -9446,13 +9518,11 @@ fn device_fingerprint() -> Result<String, String> {
 }
 
 /// The single ordered enrollment sequence: duress PIN → all-clear passphrase →
-/// account-level duress recovery-kit password → unlock delay → confirm. Duress
-/// is paid + behind the hard Recovery-Kit gate, so there is no tier branching
-/// and no self-attestation step.
-const ENROLL_STEPS: [DuressEnrollStep; 5] = [
+/// unlock delay → confirm. Duress is paid + behind the hard Recovery-Kit gate,
+/// so there is no tier branching and no self-attestation step.
+const ENROLL_STEPS: [DuressEnrollStep; 4] = [
     DuressEnrollStep::SetDuressPin,
     DuressEnrollStep::SetAllClear,
-    DuressEnrollStep::SetCrkPassword,
     DuressEnrollStep::PickDelay,
     DuressEnrollStep::Confirm,
 ];
@@ -9490,9 +9560,6 @@ fn validate_enroll_step(e: &DuressEnrollState) -> Result<(), String> {
             )
         }
         DuressEnrollStep::SetAllClear => enroll::validate_all_clear(&e.all_clear, &e.duress_pin),
-        DuressEnrollStep::SetCrkPassword => {
-            enroll::validate_duress_crk_password(&e.crk_password, &e.duress_pin, &e.all_clear)
-        }
         DuressEnrollStep::PickDelay => Ok(()),
         DuressEnrollStep::Confirm => {
             if e.memorized {
@@ -9609,6 +9676,443 @@ mod device_duress_code_tests {
             Some("8")
         );
     }
+
+    /// A second desktop registering its per-device Connect code must NOT mark
+    /// the device as locally armed, while re-registering an already locally
+    /// armed first desktop must preserve its armed status.
+    #[test]
+    fn second_desktop_registration_does_not_claim_locally_armed() {
+        let root = TempRoot::new("device-code-not-armed");
+        block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("a code is held");
+        let st = DuressLocalState::load(&root.0).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.locally_armed, Some(false));
+        assert!(!st.is_locally_armed());
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unarmed
+        );
+
+        // Simulate a first desktop that genuinely armed Cube A, then
+        // re-registers its Connect device code for the same account.
+        let mut armed = st;
+        armed.locally_armed = Some(true);
+        armed.armed_cube_ids = vec!["cube-a".to_string()];
+        armed.save(&root.0).unwrap();
+
+        let net_dir = root.0.join("bitcoin");
+        std::fs::create_dir_all(&net_dir).unwrap();
+        let cube_a = crate::app::settings::CubeSettings::new_with_id(
+            uuid::Uuid::nil(),
+            "Cube A".to_string(),
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        );
+        let mut cube_a = cube_a;
+        cube_a.id = "cube-a".to_string();
+        let settings = crate::app::settings::Settings {
+            cubes: vec![cube_a.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+
+        block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("re-registered");
+        let after = DuressLocalState::load(&root.0).unwrap();
+        assert_eq!(after.locally_armed, Some(true));
+        assert_eq!(after.armed_cube_ids, vec!["cube-a".to_string()]);
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        // Adding a new Cube B after enrollment reports partial arming.
+        let mut cube_b = crate::app::settings::CubeSettings::new_with_id(
+            uuid::Uuid::nil(),
+            "Cube B".to_string(),
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        );
+        cube_b.id = "cube-b".to_string();
+        let settings_both = crate::app::settings::Settings {
+            cubes: vec![cube_a, cube_b.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings_both).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: true
+            }
+        );
+
+        // If Cube A is deleted leaving only unarmed Cube B, the device is no
+        // longer locally armed at all.
+        let settings_only_b = crate::app::settings::Settings {
+            cubes: vec![cube_b],
+            ..Default::default()
+        };
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings_only_b).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unarmed
+        );
+
+        // Switching to a different account clears local arming.
+        block_on(hold_device_duress_code(&root.0, "9".to_string())).expect("other account");
+        let switched = DuressLocalState::load(&root.0).unwrap();
+        assert_eq!(switched.locally_armed, Some(false));
+        assert!(switched.armed_cube_ids.is_empty());
+    }
+
+    /// Unreadable local duress state, unreadable Cube settings, or an
+    /// interrupted enrollment (`arming && !enrolled`) must resolve to
+    /// `LocalDuressArmStatus::Unknown` rather than `Unarmed`.
+    #[test]
+    fn local_duress_arm_status_returns_unknown_on_unreadable_state_or_settings() {
+        let root = TempRoot::new("arm-status-unknown");
+
+        // 1. Corrupt `duress-state.json` → Unknown.
+        std::fs::write(DuressLocalState::path(&root.0), b"{not-json").unwrap();
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unknown
+        );
+
+        // 2. Interrupted enrollment (`arming = true, enrolled = false`) AND
+        //    in-flight/interrupted disarm (`arming = true, enrolled = true`) → Unknown.
+        let orphan = DuressLocalState {
+            enrolled: false,
+            arming: true,
+            ..Default::default()
+        };
+        orphan.save(&root.0).unwrap();
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unknown
+        );
+
+        let mid_transition = DuressLocalState {
+            enrolled: true,
+            arming: true,
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["cube-a".to_string()],
+            ..Default::default()
+        };
+        mid_transition.save(&root.0).unwrap();
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unknown
+        );
+
+        // 3. Legacy state file with `locally_armed` true/None but empty
+        //    `armed_cube_ids` → Unknown (never falsely claim every Cube is armed).
+        let legacy_no_ids = DuressLocalState {
+            enrolled: true,
+            locally_armed: None,
+            armed_cube_ids: Vec::new(),
+            ..Default::default()
+        };
+        legacy_no_ids.save(&root.0).unwrap();
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unknown
+        );
+
+        // 4. Valid armed state with `armed_cube_ids`, but corrupt `settings.json` → Unknown.
+        let armed = DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["cube-a".to_string()],
+            ..Default::default()
+        };
+        armed.save(&root.0).unwrap();
+        let net_dir = root.0.join("bitcoin");
+        std::fs::create_dir_all(&net_dir).unwrap();
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            b"{corrupt-settings",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unknown
+        );
+    }
+
+    /// When a device locally armed for account A signs into another enrolled
+    /// account B, `hold_device_duress_code` must overwrite account A's local
+    /// Cube duress markers with decoys before marking `locally_armed = false`.
+    #[test]
+    fn switching_from_armed_account_disarms_local_cube_markers() {
+        let root = TempRoot::new("switch-armed-disarms-markers");
+        let chain = crate::chain::ChainId::Bitcoin;
+        let cube_id = "cube-switch-a";
+        let slot = "slot-switch-a.enc";
+        let pin_bytes = *uuid::Uuid::new_v4().as_bytes();
+        let duress_pin = format!(
+            "{:06}",
+            u32::from_le_bytes([pin_bytes[0], pin_bytes[1], pin_bytes[2], pin_bytes[3]])
+                % 1_000_000
+        );
+
+        let net_dir = root.0.join("bitcoin");
+        std::fs::create_dir_all(&net_dir).unwrap();
+        let mut cube = crate::app::settings::CubeSettings::new_with_id(
+            uuid::Uuid::nil(),
+            "Armed Cube".to_string(),
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        );
+        cube.id = cube_id.to_string();
+        cube.duress_slot_file = Some(slot.to_string());
+        let settings = crate::app::settings::Settings {
+            cubes: vec![cube],
+            ..Default::default()
+        };
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+
+        // Arm the Cube's duress slot for account "7".
+        crate::services::unlock::marker::write(&root.0, chain, cube_id, slot, &duress_pin, None)
+            .expect("write armed duress marker");
+        assert!(
+            crate::services::unlock::marker::verify(
+                &root.0,
+                chain,
+                cube_id,
+                Some(slot),
+                &duress_pin,
+                None
+            ),
+            "precondition: old duress PIN verifies before account switch"
+        );
+        let armed = DuressLocalState {
+            enrolled: true,
+            account_id: Some("7".to_string()),
+            locally_armed: Some(true),
+            armed_cube_ids: vec![cube_id.to_string()],
+            ..Default::default()
+        };
+        armed.save(&root.0).unwrap();
+
+        // Sign in with another enrolled account "9".
+        block_on(hold_device_duress_code(&root.0, "9".to_string()))
+            .expect("account switch succeeds after disarming Cube markers");
+
+        assert!(
+            !crate::services::unlock::marker::verify(
+                &root.0,
+                chain,
+                cube_id,
+                Some(slot),
+                &duress_pin,
+                None
+            ),
+            "replaced account's duress marker must be overwritten with a decoy"
+        );
+        let after = DuressLocalState::load(&root.0).unwrap();
+        assert_eq!(after.account_id.as_deref(), Some("9"));
+        assert_eq!(after.locally_armed, Some(false));
+        assert!(after.armed_cube_ids.is_empty());
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unarmed
+        );
+    }
+
+    /// If disarming the replaced account's local Cube markers fails,
+    /// `hold_device_duress_code` must fail closed and NOT overwrite local state
+    /// with `locally_armed = false` while armed markers remain on disk.
+    #[test]
+    fn switching_from_armed_account_fails_closed_when_disarm_fails() {
+        let root = TempRoot::new("switch-armed-disarm-fails");
+        let armed = DuressLocalState {
+            enrolled: true,
+            account_id: Some("7".to_string()),
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["cube-still-armed".to_string()],
+            ..Default::default()
+        };
+        armed.save(&root.0).unwrap();
+
+        // Corrupt `bitcoin/settings.json` so `clear_local_cube_duress_markers_locked`
+        // fails preflight before touching any Cube.
+        let net_dir = root.0.join("bitcoin");
+        std::fs::create_dir_all(&net_dir).unwrap();
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            b"{corrupt-settings",
+        )
+        .unwrap();
+
+        assert!(
+            block_on(hold_device_duress_code(&root.0, "9".to_string())).is_none(),
+            "registration must abort when replaced account's markers cannot be cleared"
+        );
+        let after = DuressLocalState::load(&root.0).unwrap();
+        assert_eq!(after.account_id.as_deref(), Some("7"));
+        assert_eq!(after.locally_armed, Some(true));
+        assert!(
+            after.arming,
+            "pre-disarm transition breadcrumb must remain set after failed disarm"
+        );
+        assert!(after.armed_cube_ids.is_empty());
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unknown
+        );
+    }
+
+    /// If disarming during an account switch decoys Cube 1 and then fails on
+    /// Cube 2, local status must immediately report `Unknown` (never stale
+    /// `Armed` or premature `Unarmed`), and retrying after the Cube 2 blocker
+    /// clears must finish decoying Cube 2 and transition cleanly to `Unarmed`.
+    #[test]
+    fn switching_from_armed_account_partial_disarm_reports_unknown_and_retries_cleanly() {
+        let root = TempRoot::new("switch-armed-partial-disarm");
+        let chain = crate::chain::ChainId::Bitcoin;
+        let pin_bytes = *uuid::Uuid::new_v4().as_bytes();
+        let duress_pin = format!(
+            "{:06}",
+            u32::from_le_bytes([pin_bytes[0], pin_bytes[1], pin_bytes[2], pin_bytes[3]])
+                % 1_000_000
+        );
+
+        let net_dir = root.0.join("bitcoin");
+        std::fs::create_dir_all(&net_dir).unwrap();
+        let mut cube_1 = crate::app::settings::CubeSettings::new_with_id(
+            uuid::Uuid::nil(),
+            "Cube 1".to_string(),
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        );
+        cube_1.id = "cube-partial-1".to_string();
+        cube_1.duress_slot_file = Some("slot-partial-1.enc".to_string());
+
+        let mut cube_2 = crate::app::settings::CubeSettings::new_with_id(
+            uuid::Uuid::nil(),
+            "Cube 2".to_string(),
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        );
+        cube_2.id = "cube-partial-2".to_string();
+        cube_2.duress_slot_file = Some("slot-partial-2.enc".to_string());
+
+        let settings = crate::app::settings::Settings {
+            cubes: vec![cube_1.clone(), cube_2.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            net_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+
+        crate::services::unlock::marker::write(
+            &root.0,
+            chain,
+            &cube_1.id,
+            "slot-partial-1.enc",
+            &duress_pin,
+            None,
+        )
+        .unwrap();
+        crate::services::unlock::marker::write(
+            &root.0,
+            chain,
+            &cube_2.id,
+            "slot-partial-2.enc",
+            &duress_pin,
+            None,
+        )
+        .unwrap();
+        DuressLocalState {
+            enrolled: true,
+            account_id: Some("7".to_string()),
+            locally_armed: Some(true),
+            armed_cube_ids: vec![cube_1.id.clone(), cube_2.id.clone()],
+            ..Default::default()
+        }
+        .save(&root.0)
+        .unwrap();
+
+        // Block writing the decoy temp file for Cube 2 via a non-empty
+        // directory so Cube 1 is decoyed and Cube 2 fails deterministically on
+        // every OS/privilege level.
+        let cube_2_tmp =
+            crate::services::unlock::marker::path(&root.0, chain, "slot-partial-2.enc")
+                .with_extension("tmp");
+        std::fs::create_dir_all(&cube_2_tmp).unwrap();
+        std::fs::write(cube_2_tmp.join("blocker"), b"block").unwrap();
+
+        assert!(
+            block_on(hold_device_duress_code(&root.0, "9".to_string())).is_none(),
+            "first switch attempt must abort when Cube 2 decoy write fails"
+        );
+        assert!(
+            !crate::services::unlock::marker::verify(
+                &root.0,
+                chain,
+                &cube_1.id,
+                Some("slot-partial-1.enc"),
+                &duress_pin,
+                None
+            ),
+            "Cube 1 was already decoyed before Cube 2 failed"
+        );
+        assert!(
+            crate::services::unlock::marker::verify(
+                &root.0,
+                chain,
+                &cube_2.id,
+                Some("slot-partial-2.enc"),
+                &duress_pin,
+                None
+            ),
+            "Cube 2 still holds a live duress marker"
+        );
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unknown,
+            "partial disarm must resolve to Unknown, never Armed or Unarmed"
+        );
+
+        // Remove the Cube 2 blocker and retry signing into account "9".
+        std::fs::remove_dir_all(&cube_2_tmp).unwrap();
+        block_on(hold_device_duress_code(&root.0, "9".to_string()))
+            .expect("retry after blocker clears must finish disarming and succeed");
+        assert!(
+            !crate::services::unlock::marker::verify(
+                &root.0,
+                chain,
+                &cube_2.id,
+                Some("slot-partial-2.enc"),
+                &duress_pin,
+                None
+            ),
+            "retry must decoy Cube 2 as well"
+        );
+        let final_state = DuressLocalState::load(&root.0).unwrap();
+        assert_eq!(final_state.account_id.as_deref(), Some("9"));
+        assert!(!final_state.arming);
+        assert_eq!(final_state.locally_armed, Some(false));
+        assert_eq!(
+            crate::app::local_duress_arm_status(&root.0),
+            crate::app::LocalDuressArmStatus::Unarmed
+        );
+    }
 }
 
 #[cfg(test)]
@@ -9647,7 +10151,6 @@ mod duress_enroll_tests {
             duress_pin: String::new(),
             duress_pin_confirm: String::new(),
             all_clear: String::new(),
-            crk_password: String::new(),
             delay: crate::services::duress::enroll::DuressDelay::default(),
             memorized: false,
             submitting: false,
@@ -9661,14 +10164,12 @@ mod duress_enroll_tests {
         let mut s = state(DuressEnrollStep::Confirm);
         s.duress_pin = "8765".to_string();
         s.all_clear = "correct horse battery".to_string();
-        s.crk_password = "a-long-crk-password".to_string();
         s.pending_code = Some("deadbeefcafebabe".to_string());
 
         s.zeroize_secrets();
 
         assert!(s.duress_pin.is_empty());
         assert!(s.all_clear.is_empty());
-        assert!(s.crk_password.is_empty());
         assert!(s.pending_code.as_deref().unwrap_or("").is_empty());
     }
 
@@ -9681,7 +10182,6 @@ mod duress_enroll_tests {
             [
                 DuressEnrollStep::SetDuressPin,
                 DuressEnrollStep::SetAllClear,
-                DuressEnrollStep::SetCrkPassword,
                 DuressEnrollStep::PickDelay,
                 DuressEnrollStep::Confirm,
             ]
@@ -9693,7 +10193,6 @@ mod duress_enroll_tests {
         let order = [
             DuressEnrollStep::SetDuressPin,
             DuressEnrollStep::SetAllClear,
-            DuressEnrollStep::SetCrkPassword,
             DuressEnrollStep::PickDelay,
             DuressEnrollStep::Confirm,
         ];
@@ -12156,7 +12655,13 @@ mod plan_lifecycle_tests {
                 plan(PlanTier::Free, PlanStatus::Active, None, None)
             });
             panel.features = Some(features_with_duress(Some(flag)));
-            panel.duress_locally_armed = enrolled;
+            panel.duress_arm_status = if enrolled {
+                crate::app::LocalDuressArmStatus::Armed {
+                    has_unarmed_cubes: false,
+                }
+            } else {
+                crate::app::LocalDuressArmStatus::Unarmed
+            };
             assert_eq!(
                 panel.show_duress(),
                 expected,
@@ -12197,7 +12702,7 @@ mod plan_lifecycle_tests {
         let mut panel = ConnectAccountPanel::new();
         panel.plan = Some(duress_entitled_plan());
         panel.features = Some(features_with_duress(Some(false)));
-        assert!(!panel.duress_locally_armed);
+        assert!(!panel.duress_arm_status.is_armed());
         panel.duress_state = Some(crate::services::coincube::DuressState {
             active: false,
             unlock_at: None,
@@ -14718,7 +15223,9 @@ mod admitted_session_tests {
         };
         let mut panel = signed_in_shared_panel(7);
         panel.duress_state = Some(enrolled.clone());
-        panel.duress_locally_armed = true;
+        panel.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
         let generation = panel.session_generation();
         let began = panel.duress_state_seq;
 
@@ -14763,7 +15270,9 @@ mod admitted_session_tests {
         };
         let mut panel = signed_in_shared_panel(7);
         panel.duress_state = Some(enrolled.clone());
-        panel.duress_locally_armed = true;
+        panel.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
         // A Disable dialog opened meanwhile is waiting on its own disable.
         panel.duress_disable = Some(submitting_disable());
         let generation = panel.session_generation();
@@ -14774,7 +15283,7 @@ mod admitted_session_tests {
             DuressMessage::OrphanDisarmComplete(Err("synthetic".to_string()), generation),
         );
         assert!(failed.is_empty(), "{:?}", failed);
-        assert!(panel.duress_locally_armed);
+        assert!(panel.duress_arm_status.is_armed());
         let cleaned = duress(
             &mut panel,
             DuressMessage::OrphanDisarmComplete(Ok(true), generation),
@@ -14787,7 +15296,7 @@ mod admitted_session_tests {
                 .is_some_and(|d| d.submitting && d.error.is_none()),
             "an orphan cleanup answered a dialog that was not waiting on it"
         );
-        assert!(!panel.duress_locally_armed);
+        assert!(!panel.duress_arm_status.is_armed());
         assert!(
             panel
                 .duress_state

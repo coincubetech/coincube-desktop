@@ -145,6 +145,17 @@ pub fn any_stopping(dirs: &[PathBuf]) -> bool {
     keys.iter().any(|dir| is_stopping(&pending, Some(dir)))
 }
 
+/// Whether any embedded daemon under `root` (or with an unknown directory)
+/// is currently stopping in the background.
+pub(crate) fn any_stopping_under(root: &Path) -> bool {
+    let root_key = key(root);
+    let pending = stopping().0.lock().unwrap_or_else(|e| e.into_inner());
+    pending.iter().any(|dir| match dir {
+        Some(dir) => dir.starts_with(&root_key),
+        None => true,
+    })
+}
+
 /// Block until a daemon still stopping for `dir` has released it, up to
 /// [`WAIT_LIMIT`]. Returns `false` when it is still stopping: the caller must
 /// then leave the directory alone.
