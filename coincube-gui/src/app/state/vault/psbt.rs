@@ -4349,6 +4349,11 @@ async fn sign_psbt(
             },
         )?;
     }
+    merge_hardware_signature_fields(&mut psbt, &mut pruned_psbt);
+    Ok(psbt)
+}
+
+fn merge_hardware_signature_fields(psbt: &mut Psbt, pruned_psbt: &mut Psbt) {
     for (i, psbt_in) in psbt.inputs.iter_mut().enumerate() {
         if let Some(pruned_psbt_in) = pruned_psbt.inputs.get_mut(i) {
             psbt_in
@@ -4381,7 +4386,6 @@ async fn sign_psbt(
             );
         }
     }
-    Ok(psbt)
 }
 
 #[cfg(test)]
@@ -6927,86 +6931,99 @@ mod tests {
     /// holds it. Saving it again then closes the picker.
     #[tokio::test]
     async fn the_picker_stays_open_at_the_threshold_on_an_unsaved_signature() {
-        use view::vault::psbt::SigningKeyState;
         let f = crate::app::state::vault::test_support::unified::fixture();
         for (chain, sign, fingerprints, first, both) in save_cases(&f) {
             for failing_save_answers_first in [true, false] {
-                let case = (chain, failing_save_answers_first);
-                // The first signer's save is stored; the second's fails.
-                let mut requests = vec![(save_of(&first), true), (save_of(&both), false)];
-                if failing_save_answers_first {
-                    requests.swap(0, 1);
-                }
-                requests.push((save_of(&both), true));
-                let (mut state, daemon) = open_picker_saving_to(&f, chain, true, requests);
-                let cache = Cache::default();
-                let signed = |signer: usize| {
-                    Message::Signed(fingerprints[signer], Ok(sign(&f.psbt, &f.signers[signer])))
-                };
-                let first_save = state.update(daemon.clone(), &cache, signed(0));
-                let second_save = state.update(daemon.clone(), &cache, signed(1));
-
-                // The path is complete in this window. Neither a reconcile
-                // nor another signer's `Updated` closes the picker on it.
-                let _ = state.update(daemon.clone(), &cache, Message::Reconcile);
-                let _ = state.update(daemon.clone(), &cache, Message::Updated(Ok(())));
-                assert!(
-                    matches!(
-                        picker_row(&state, fingerprints[1]),
-                        SigningKeyState::InProgress(_)
-                    ),
-                    "{:?}",
-                    case
-                );
-
-                let (earlier, later) = if failing_save_answers_first {
-                    (second_save, first_save)
-                } else {
-                    (first_save, second_save)
-                };
-                for reply in drive(earlier).await {
-                    let _ = state.update(daemon.clone(), &cache, reply);
-                }
-                // One save is still out: the picker is open. If it is the
-                // older one, it does not carry the second signature, whose
-                // row already offers to save again.
-                assert!(
-                    matches!(state.modal, Some(PsbtModal::Sign(_))),
-                    "{:?}",
-                    case
-                );
-                if failing_save_answers_first {
-                    assert!(
-                        matches!(
-                            picker_row(&state, fingerprints[1]),
-                            SigningKeyState::NotSaved
-                        ),
-                        "{:?}",
-                        case
-                    );
-                }
-                for reply in drive(later).await {
-                    let _ = state.update(daemon.clone(), &cache, reply);
-                }
-                assert!(
-                    matches!(picker_row(&state, fingerprints[0]), SigningKeyState::Signed),
-                    "{:?}",
-                    case
-                );
-                assert!(
-                    matches!(
-                        picker_row(&state, fingerprints[1]),
-                        SigningKeyState::NotSaved
-                    ),
-                    "{:?}",
-                    case
-                );
-
-                settle(&mut state, &daemon, save_again()).await;
-                assert!(state.modal.is_none(), "{:?}: the picker stayed open", case);
-                assert_eq!(state.tx.sigs.primary_path().sigs_count, 2, "{:?}", case);
+                check_unsaved_signature_order(
+                    &f,
+                    (chain, sign, &fingerprints, &first, &both),
+                    failing_save_answers_first,
+                )
+                .await;
             }
         }
+    }
+
+    async fn check_unsaved_signature_order(
+        f: &crate::app::state::vault::test_support::unified::Fixture,
+        (chain, sign, fingerprints, first, both): (ChainId, SignWith, &[Fingerprint], &Psbt, &Psbt),
+        failing_save_answers_first: bool,
+    ) {
+        use view::vault::psbt::SigningKeyState;
+        let case = (chain, failing_save_answers_first);
+        // The first signer's save is stored; the second's fails.
+        let mut requests = vec![(save_of(first), true), (save_of(both), false)];
+        if failing_save_answers_first {
+            requests.swap(0, 1);
+        }
+        requests.push((save_of(both), true));
+        let (mut state, daemon) = open_picker_saving_to(f, chain, true, requests);
+        let cache = Cache::default();
+        let signed = |signer: usize| {
+            Message::Signed(fingerprints[signer], Ok(sign(&f.psbt, &f.signers[signer])))
+        };
+        let first_save = state.update(daemon.clone(), &cache, signed(0));
+        let second_save = state.update(daemon.clone(), &cache, signed(1));
+
+        // The path is complete in this window. Neither a reconcile
+        // nor another signer's `Updated` closes the picker on it.
+        let _ = state.update(daemon.clone(), &cache, Message::Reconcile);
+        let _ = state.update(daemon.clone(), &cache, Message::Updated(Ok(())));
+        assert!(
+            matches!(
+                picker_row(&state, fingerprints[1]),
+                SigningKeyState::InProgress(_)
+            ),
+            "{:?}",
+            case
+        );
+
+        let (earlier, later) = if failing_save_answers_first {
+            (second_save, first_save)
+        } else {
+            (first_save, second_save)
+        };
+        for reply in drive(earlier).await {
+            let _ = state.update(daemon.clone(), &cache, reply);
+        }
+        // One save is still out: the picker is open. If it is the
+        // older one, it does not carry the second signature, whose
+        // row already offers to save again.
+        assert!(
+            matches!(state.modal, Some(PsbtModal::Sign(_))),
+            "{:?}",
+            case
+        );
+        if failing_save_answers_first {
+            assert!(
+                matches!(
+                    picker_row(&state, fingerprints[1]),
+                    SigningKeyState::NotSaved
+                ),
+                "{:?}",
+                case
+            );
+        }
+        for reply in drive(later).await {
+            let _ = state.update(daemon.clone(), &cache, reply);
+        }
+        assert!(
+            matches!(picker_row(&state, fingerprints[0]), SigningKeyState::Signed),
+            "{:?}",
+            case
+        );
+        assert!(
+            matches!(
+                picker_row(&state, fingerprints[1]),
+                SigningKeyState::NotSaved
+            ),
+            "{:?}",
+            case
+        );
+
+        settle(&mut state, &daemon, save_again()).await;
+        assert!(state.modal.is_none(), "{:?}: the picker stayed open", case);
+        assert_eq!(state.tx.sigs.primary_path().sigs_count, 2, "{:?}", case);
     }
 
     /// A signer that signed only some inputs signs the rest while an older
