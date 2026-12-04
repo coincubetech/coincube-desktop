@@ -308,7 +308,8 @@ exists in DB.
 
 A daemon applies `updatespend` and `delspendtx` calls one at a time. Of two overlapping
 `updatespend` calls for the same transaction, the second merges into what the first stored. A
-`delspendtx` that overlaps an `updatespend` runs after it and removes the stored transaction.
+`delspendtx` that arrives while an `updatespend` is being applied waits for it, then removes the
+stored transaction. An `updatespend` applied after a `delspendtx` stores the transaction again.
 
 #### Request
 
