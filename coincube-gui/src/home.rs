@@ -3392,68 +3392,8 @@ impl Home {
         // its account already counts.
         let local = self.showing_local_restore();
         if local {
-            if self.network.is_blake2b() {
-                self.set_error(Self::LOCAL_RESTORE_NETWORKS);
-                return Task::none();
-            }
-            // Only a count known for this network decides: an unknown one
-            // is not read as zero. It asks for the count and refuses this
-            // press; the next one decides on it.
-            if self.cube_usage(self.network).0.is_none() {
-                self.error = Some(localized_format!(
-                    "This device's Cubes on {} are still being counted. Try again in a moment.",
-                    "Aún se están contando los Cubes de este dispositivo en {}. Inténtalo de nuevo en un momento.",
-                    launcher_chrome::network_name(self.network)
-                ));
-                return self.reload();
-            }
-            // Read this network's Cubes again now, before the first write:
-            // another window may have added one since the count was taken.
-            // A record that cannot be read refuses, as the kit file does.
-            let network_dir = self.datadir_path.network_directory(self.network);
-            let Ok(cubes) = local_restore_network_cubes(&network_dir) else {
-                self.error = Some(
-                    localized_copy("Couldn't read the Cubes on this device. Nothing was restored.")
-                        .to_string(),
-                );
-                return Task::none();
-            };
-            // A seed already on this network is not restored twice: the kit
-            // file restore's rule. "Open it" is offered only for a Cube the
-            // list shows; one another Connect account owns stays hidden.
-            let found = match local_restore_seed_match(&cubes, self.network, &mnemonic) {
-                Ok(found) => found,
-                // No signer from a phrase that passed its checksum: refuse
-                // as an invalid phrase, writing nothing.
-                Err(()) => {
-                    self.error = None;
-                    self.restore_phrase_error = Some(Box::new(Self::invalid_phrase_error()));
-                    return Task::none();
-                }
-            };
-            if let Some(existing) = found {
-                let listed = !self.cube_hidden_from_account(existing);
-                self.error = None;
-                self.restore_existing = Some(Box::new((
-                    existing.id.clone(),
-                    existing.name.clone(),
-                    listed,
-                )));
-                return Task::none();
-            }
-            // Keep the Connect recovery rows intact. Another window can delete
-            // its local copy after this read, making that row useful again.
-            let listed: Vec<_> = cubes
-                .iter()
-                .filter(|cube| !self.cube_hidden_from_account(cube))
-                .map(|cube| cube.id.clone())
-                .collect();
-            let counted = listed.len();
-            self.local_restore_ids = Some((self.network, listed));
-            let (_, remote) = self.cube_usage(self.network);
-            if counted + remote >= self.cube_limit() {
-                self.error = Some(self.cube_limit_error());
-                return Task::none();
+            if let Err(task) = self.check_local_phrase_restore(&mnemonic) {
+                return task;
             }
         }
 
@@ -3599,6 +3539,76 @@ impl Home {
             },
             Message::CubeCreated,
         )
+    }
+
+    fn check_local_phrase_restore(
+        &mut self,
+        mnemonic: &bip39::Mnemonic,
+    ) -> Result<(), Task<Message>> {
+        if self.network.is_blake2b() {
+            self.set_error(Self::LOCAL_RESTORE_NETWORKS);
+            return Err(Task::none());
+        }
+        // Only a count known for this network decides: an unknown one
+        // is not read as zero. It asks for the count and refuses this
+        // press; the next one decides on it.
+        if self.cube_usage(self.network).0.is_none() {
+            self.error = Some(localized_format!(
+                "This device's Cubes on {} are still being counted. Try again in a moment.",
+                "Aún se están contando los Cubes de este dispositivo en {}. Inténtalo de nuevo en un momento.",
+                launcher_chrome::network_name(self.network)
+            ));
+            return Err(self.reload());
+        }
+        // Read this network's Cubes again now, before the first write:
+        // another window may have added one since the count was taken.
+        // A record that cannot be read refuses, as the kit file does.
+        let network_dir = self.datadir_path.network_directory(self.network);
+        let Ok(cubes) = local_restore_network_cubes(&network_dir) else {
+            self.error = Some(
+                localized_copy("Couldn't read the Cubes on this device. Nothing was restored.")
+                    .to_string(),
+            );
+            return Err(Task::none());
+        };
+        // A seed already on this network is not restored twice: the kit
+        // file restore's rule. "Open it" is offered only for a Cube the
+        // list shows; one another Connect account owns stays hidden.
+        let found = match local_restore_seed_match(&cubes, self.network, mnemonic) {
+            Ok(found) => found,
+            // No signer from a phrase that passed its checksum: refuse
+            // as an invalid phrase, writing nothing.
+            Err(()) => {
+                self.error = None;
+                self.restore_phrase_error = Some(Box::new(Self::invalid_phrase_error()));
+                return Err(Task::none());
+            }
+        };
+        if let Some(existing) = found {
+            let listed = !self.cube_hidden_from_account(existing);
+            self.error = None;
+            self.restore_existing = Some(Box::new((
+                existing.id.clone(),
+                existing.name.clone(),
+                listed,
+            )));
+            return Err(Task::none());
+        }
+        // Keep the Connect recovery rows intact. Another window can delete
+        // its local copy after this read, making that row useful again.
+        let listed: Vec<_> = cubes
+            .iter()
+            .filter(|cube| !self.cube_hidden_from_account(cube))
+            .map(|cube| cube.id.clone())
+            .collect();
+        let counted = listed.len();
+        self.local_restore_ids = Some((self.network, listed));
+        let (_, remote) = self.cube_usage(self.network);
+        if counted + remote >= self.cube_limit() {
+            self.error = Some(self.cube_limit_error());
+            return Err(Task::none());
+        }
+        Ok(())
     }
 
     fn recovery_service_resolved(
