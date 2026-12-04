@@ -209,64 +209,82 @@ pub fn validate_bitcoin_vault_input_sighash(
     input_index: usize,
     input: &PsbtIn,
 ) -> Result<(), VaultSighashError> {
-    use bitcoin::psbt::PsbtSighashType;
-    use bitcoin::sighash::{EcdsaSighashType, TapSighashType};
-
     if is_taproot {
-        if let Some(st) = input.sighash_type {
-            if st != PsbtSighashType::from(TapSighashType::Default)
-                && st != PsbtSighashType::from(TapSighashType::All)
-            {
-                return Err(VaultSighashError::UnsupportedRequestedSighash {
-                    input: input_index,
-                    sighash: st.to_u32(),
-                });
-            }
-        }
-        if !input.partial_sigs.is_empty() {
-            return Err(VaultSighashError::CrossScriptTypeSignature { input: input_index });
-        }
-        if let Some(sig) = &input.tap_key_sig {
-            if !matches!(
-                sig.sighash_type,
-                TapSighashType::Default | TapSighashType::All
-            ) {
-                return Err(VaultSighashError::UnsupportedSignatureSighash {
-                    input: input_index,
-                    sighash: sig.sighash_type as u32,
-                });
-            }
-        }
-        for sig in input.tap_script_sigs.values() {
-            if !matches!(
-                sig.sighash_type,
-                TapSighashType::Default | TapSighashType::All
-            ) {
-                return Err(VaultSighashError::UnsupportedSignatureSighash {
-                    input: input_index,
-                    sighash: sig.sighash_type as u32,
-                });
-            }
-        }
+        validate_taproot_vault_input(input_index, input)
     } else {
-        if let Some(st) = input.sighash_type {
-            if st != PsbtSighashType::from(EcdsaSighashType::All) {
-                return Err(VaultSighashError::UnsupportedRequestedSighash {
-                    input: input_index,
-                    sighash: st.to_u32(),
-                });
-            }
+        validate_legacy_vault_input(input_index, input)
+    }
+}
+
+fn validate_taproot_vault_input(
+    input_index: usize,
+    input: &PsbtIn,
+) -> Result<(), VaultSighashError> {
+    use bitcoin::psbt::PsbtSighashType;
+    use bitcoin::sighash::TapSighashType;
+
+    if let Some(st) = input.sighash_type {
+        if st != PsbtSighashType::from(TapSighashType::Default)
+            && st != PsbtSighashType::from(TapSighashType::All)
+        {
+            return Err(VaultSighashError::UnsupportedRequestedSighash {
+                input: input_index,
+                sighash: st.to_u32(),
+            });
         }
-        if input.tap_key_sig.is_some() || !input.tap_script_sigs.is_empty() {
-            return Err(VaultSighashError::CrossScriptTypeSignature { input: input_index });
+    }
+    if !input.partial_sigs.is_empty() {
+        return Err(VaultSighashError::CrossScriptTypeSignature { input: input_index });
+    }
+    if let Some(sig) = &input.tap_key_sig {
+        if !matches!(
+            sig.sighash_type,
+            TapSighashType::Default | TapSighashType::All
+        ) {
+            return Err(VaultSighashError::UnsupportedSignatureSighash {
+                input: input_index,
+                sighash: sig.sighash_type as u32,
+            });
         }
-        for sig in input.partial_sigs.values() {
-            if sig.sighash_type != EcdsaSighashType::All {
-                return Err(VaultSighashError::UnsupportedSignatureSighash {
-                    input: input_index,
-                    sighash: sig.sighash_type.to_u32(),
-                });
-            }
+    }
+    for sig in input.tap_script_sigs.values() {
+        if !matches!(
+            sig.sighash_type,
+            TapSighashType::Default | TapSighashType::All
+        ) {
+            return Err(VaultSighashError::UnsupportedSignatureSighash {
+                input: input_index,
+                sighash: sig.sighash_type as u32,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_legacy_vault_input(
+    input_index: usize,
+    input: &PsbtIn,
+) -> Result<(), VaultSighashError> {
+    use bitcoin::psbt::PsbtSighashType;
+    use bitcoin::sighash::EcdsaSighashType;
+
+    if let Some(st) = input.sighash_type {
+        if st != PsbtSighashType::from(EcdsaSighashType::All) {
+            return Err(VaultSighashError::UnsupportedRequestedSighash {
+                input: input_index,
+                sighash: st.to_u32(),
+            });
+        }
+    }
+    if input.tap_key_sig.is_some() || !input.tap_script_sigs.is_empty() {
+        return Err(VaultSighashError::CrossScriptTypeSignature { input: input_index });
+    }
+    for sig in input.partial_sigs.values() {
+        if sig.sighash_type != EcdsaSighashType::All {
+            return Err(VaultSighashError::UnsupportedSignatureSighash {
+                input: input_index,
+                sighash: sig.sighash_type.to_u32(),
+            });
         }
     }
     Ok(())

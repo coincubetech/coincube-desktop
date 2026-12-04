@@ -256,8 +256,8 @@ impl DataDirectory {
     }
 
     #[cfg(unix)]
-    fn publish_rpc_socket_in_bases(&self, bases: &[PathBuf]) -> io::Result<PathBuf> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    fn create_rpc_socket_directory(bases: &[PathBuf]) -> io::Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
 
         let mut dir = None;
         let mut last_err = None;
@@ -283,14 +283,21 @@ impl DataDirectory {
                 }
             }
         }
-        let dir = dir.ok_or_else(|| {
+        dir.ok_or_else(|| {
             last_err.unwrap_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "could not create unique RPC socket directory",
                 )
             })
-        })?;
+        })
+    }
+
+    #[cfg(unix)]
+    fn publish_rpc_socket_in_bases(&self, bases: &[PathBuf]) -> io::Result<PathBuf> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = Self::create_rpc_socket_directory(bases)?;
         let path = dir.join("r.sock");
         let path_str = match path.to_str() {
             Some(s) => s,
