@@ -561,12 +561,10 @@ pub fn update_with_imported(
     match msg {
         RecoveryKitMessage::LoadStatus => load_status(rk, client, server_cube_id),
 
-        RecoveryKitMessage::StatusLoaded(res, generation) => {
-            if generation != rk.status_generation {
-                return Task::none();
-            }
+        RecoveryKitMessage::StatusLoaded(res, generation) if generation == rk.status_generation => {
             apply_kit_status(rk, res, cache, local_cube_id)
         }
+        RecoveryKitMessage::StatusLoaded(..) => Task::none(),
 
         RecoveryKitMessage::Start(mode) => start_recovery_kit(
             rk,

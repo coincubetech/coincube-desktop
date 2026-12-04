@@ -420,22 +420,7 @@ impl VaultKit {
                 };
                 Task::none()
             }
-            RecoveryKitMessage::SubmitPassword if on_password => {
-                if self.flow.sealed.is_some()
-                    || !kit_step::password_ready(&self.password, &self.confirm, self.acknowledged)
-                {
-                    return Task::none();
-                }
-                self.flow.error = None;
-                self.step = VaultKitStep::Unlock;
-                self.pin.clear();
-                self.pin_error = None;
-                if self.passkey {
-                    self.begin_reauth(ctx)
-                } else {
-                    iced::widget::operation::focus(crate::pin_input::first_digit_id())
-                }
-            }
+            RecoveryKitMessage::SubmitPassword if on_password => self.submit_kit_password(ctx),
             // The passkey prompt again, after it was cancelled or failed.
             RecoveryKitMessage::SubmitPassword
                 if unlocking && self.passkey && !self.reauth_pending =>
@@ -460,13 +445,7 @@ impl VaultKit {
                 }
                 self.pin_attempt = None;
                 self.pin.clear();
-                match result {
-                    Ok(words) => self.start_seal(words, ctx),
-                    Err(error) => {
-                        self.pin_error = Some(error);
-                        Task::none()
-                    }
-                }
+                self.handle_kit_unlock(result, ctx)
             }
             RecoveryKitMessage::PinVerified(result) => {
                 if !unlocking || !self.passkey || !self.reauth_pending {
@@ -474,15 +453,40 @@ impl VaultKit {
                 }
                 crate::services::passkey::reauth::cancel();
                 self.reauth_pending = false;
-                match result {
-                    Ok(words) => self.start_seal(words, ctx),
-                    Err(error) => {
-                        self.pin_error = Some(error);
-                        Task::none()
-                    }
-                }
+                self.handle_kit_unlock(result, ctx)
             }
             _ => Task::none(),
+        }
+    }
+
+    fn submit_kit_password(&mut self, ctx: &VaultKitContext<'_>) -> Task<Message> {
+        if self.flow.sealed.is_some()
+            || !kit_step::password_ready(&self.password, &self.confirm, self.acknowledged)
+        {
+            return Task::none();
+        }
+        self.flow.error = None;
+        self.step = VaultKitStep::Unlock;
+        self.pin.clear();
+        self.pin_error = None;
+        if self.passkey {
+            self.begin_reauth(ctx)
+        } else {
+            iced::widget::operation::focus(crate::pin_input::first_digit_id())
+        }
+    }
+
+    fn handle_kit_unlock(
+        &mut self,
+        result: Result<Zeroizing<Vec<String>>, String>,
+        ctx: &VaultKitContext<'_>,
+    ) -> Task<Message> {
+        match result {
+            Ok(words) => self.start_seal(words, ctx),
+            Err(error) => {
+                self.pin_error = Some(error);
+                Task::none()
+            }
         }
     }
 
