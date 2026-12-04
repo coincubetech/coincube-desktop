@@ -426,7 +426,9 @@ pub(crate) fn open_private_file(path: &Path) -> io::Result<std::fs::File> {
 }
 
 /// Writes `bytes` to `path` atomically: sibling `*.tmp` created with `0o600`
-/// permissions on Unix, `fsync`, then `rename`.
+/// permissions on Unix, `fsync` of the file, atomic `rename`, then `fsync` of
+/// the parent directory on Unix so the directory entry survives sudden power
+/// loss.
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -438,6 +440,15 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 

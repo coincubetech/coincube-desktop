@@ -1287,6 +1287,11 @@ pub fn internal_bitcoind_debug_log_path(
     debug_log_path
 }
 
+/// Known per-network subdirectories under a managed Bitcoin Core / Knots
+/// datadir (mainnet lives directly at the datadir root). Used as a fail-closed
+/// fallback during duress target discovery if `read_dir` fails on the datadir.
+pub const MANAGED_NODE_NETWORK_DIRS: &[&str] = &["testnet3", "testnet4", "signet", "regtest"];
+
 #[allow(unreachable_patterns)]
 pub fn bitcoind_network_dir(network: &Network) -> Option<String> {
     let dir = match network {

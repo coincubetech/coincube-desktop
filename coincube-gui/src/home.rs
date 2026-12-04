@@ -14333,7 +14333,9 @@ mod tests {
         let mut home = signed_in_home();
         home.connect_account.plan = Some(duress_entitled_plan());
         home.connect_account.features = Some(features_duress_off());
-        home.connect_account.duress_locally_armed = true;
+        home.connect_account.duress_arm_status = app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
         assert!(home.connect_account.show_duress());
 
         let _ = home.update(Message::View(ViewMessage::GoToSection(

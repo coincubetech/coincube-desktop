@@ -65,6 +65,18 @@ impl CubeWiper {
     /// Idempotent: targets that don't exist are skipped, so re-running after an
     /// interrupted wipe completes cleanly.
     pub fn execute_atomic(&self) -> io::Result<()> {
+        self.execute_with_journal_policy(true)
+    }
+
+    /// Runs the wipe with explicit control over whether `duress-wipe.journal`
+    /// is cleared once all targets are obliterated.
+    ///
+    /// Pass `clear_journal = false` when the caller cannot guarantee that
+    /// durable lock state (`active = true`) is saved or that all sibling
+    /// daemons have finished stopping — the journal stays on disk without any
+    /// clear-then-rearm crash window so the next launch completes any
+    /// remaining cleanup and keeps the device fail-closed.
+    pub fn execute_with_journal_policy(&self, clear_journal: bool) -> io::Result<()> {
         let mut first_err: Option<io::Error> = None;
         for target in &self.targets {
             if let Err(e) = obliterate(target) {
@@ -76,7 +88,9 @@ impl CubeWiper {
         if let Some(err) = first_err {
             return Err(err);
         }
-        self.journal.clear()?;
+        if clear_journal {
+            self.journal.clear()?;
+        }
         Ok(())
     }
 
@@ -84,10 +98,16 @@ impl CubeWiper {
     /// when `journal.is_pending()`. Same operation as [`execute_atomic`] —
     /// every target is re-enumerated and removed.
     pub fn complete_if_pending(&self) -> io::Result<bool> {
+        self.complete_if_pending_with_policy(true)
+    }
+
+    /// Completes an interrupted wipe, clearing `duress-wipe.journal` only when
+    /// `clear_journal` is `true` and every target was obliterated cleanly.
+    pub fn complete_if_pending_with_policy(&self, clear_journal: bool) -> io::Result<bool> {
         if !self.journal.is_pending() {
             return Ok(false);
         }
-        self.execute_atomic()?;
+        self.execute_with_journal_policy(clear_journal)?;
         Ok(true)
     }
 }
@@ -448,6 +468,33 @@ mod tests {
             "wiping a companion directly must never create .wiping.wiping"
         );
         assert!(!journal.is_pending());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_with_journal_policy_false_wipes_targets_without_clearing_journal() {
+        let root = temp_dir("keep-journal-policy");
+        let secret = root.join("mnemonics").join("seed.enc");
+        write_file(&secret, b"SENSITIVE-SEED");
+
+        let journal = WipeJournal::new(&root);
+        let journal_path = root.join(crate::services::duress::journal::WIPE_JOURNAL_FILE);
+        journal.mark_pending_activation("acct_keep").unwrap();
+        let journal_bytes_before = std::fs::read(&journal_path).unwrap();
+
+        let wiper = CubeWiper::new(vec![secret.clone()], journal.clone());
+        wiper.execute_with_journal_policy(false).unwrap();
+
+        assert!(!secret.exists(), "target must still be obliterated");
+        assert!(
+            journal.is_pending(),
+            "journal must stay pending when clear_journal = false"
+        );
+        assert_eq!(
+            std::fs::read(&journal_path).unwrap(),
+            journal_bytes_before,
+            "journal file must never have been cleared or rewritten"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

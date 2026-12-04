@@ -936,10 +936,21 @@ fn managed_node_key_directories(coincube_datadir: &CoincubeDirectory) -> Vec<Pat
     for family in crate::node::bitcoind::NodeChainFamily::ALL {
         let datadir =
             crate::node::bitcoind::internal_bitcoind_datadir_for(coincube_datadir, family);
-        if let Ok(entries) = read_dir_paths_with_retry(&datadir) {
-            for path in entries {
-                if is_dir_or_unknown(&path) {
-                    search_dirs.push(path);
+        match read_dir_paths_with_retry(&datadir) {
+            Ok(entries) => {
+                for path in entries {
+                    if is_dir_or_unknown(&path) {
+                        search_dirs.push(path);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                // Non-NotFound read_dir error (e.g. permission or transient
+                // lock): probe every known Bitcoin Core / Knots per-network
+                // subdir so onion-service keys are never silently omitted.
+                for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
+                    search_dirs.push(datadir.join(net));
                 }
             }
         }
@@ -1760,5 +1771,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(datadir.path());
         let _ = std::fs::remove_dir_all(bare.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duress_identifying_targets_falls_back_to_known_network_dirs_when_datadir_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let datadir = temp_datadir("tor-unreadable-bitcoind-datadir");
+        let bitcoind_datadir = crate::node::bitcoind::internal_bitcoind_datadir_for(
+            &datadir,
+            crate::node::bitcoind::NodeChainFamily::Bitcoin,
+        );
+        let signet_dir = bitcoind_datadir.join("signet");
+        std::fs::create_dir_all(&signet_dir).unwrap();
+        let signet_key = signet_dir.join("onion_v3_private_key");
+        std::fs::write(&signet_key, b"ONION-KEY").unwrap();
+
+        // Execute-only (`0o111`) causes `read_dir` on `bitcoind/datadir` to
+        // fail with PermissionDenied while `stat` on `signet/onion_v3_private_key`
+        // succeeds: fallback must still discover the signet onion key.
+        std::fs::set_permissions(&bitcoind_datadir, std::fs::Permissions::from_mode(0o111))
+            .unwrap();
+        let targets_exec_only = duress_identifying_targets(datadir.path());
+
+        // Fully inaccessible (`0o000`) causes both `read_dir` and `exists` to
+        // fail: fail-closed must include all known network subdirs' onion keys.
+        std::fs::set_permissions(&bitcoind_datadir, std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let targets_no_access = duress_identifying_targets(datadir.path());
+
+        // Restore permissions before assertions/cleanup.
+        std::fs::set_permissions(&bitcoind_datadir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+
+        assert!(
+            targets_exec_only.contains(&signet_key),
+            "fallback must include signet onion key when read_dir fails on datadir"
+        );
+        for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
+            let expected = bitcoind_datadir.join(net).join("onion_v3_private_key");
+            assert!(
+                targets_no_access.contains(&expected),
+                "fail-closed fallback must include {} when datadir is unreadable",
+                expected.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(datadir.path());
     }
 }

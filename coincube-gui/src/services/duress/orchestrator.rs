@@ -180,6 +180,24 @@ impl DuressOrchestrator {
     /// reconcile finishes it); the caller locks into the cryptic screen either
     /// way.
     pub async fn activate(&mut self, account_id: Option<String>) -> Result<(), DuressError> {
+        self.activate_with_journal_retention(account_id, false)
+            .await
+    }
+
+    /// Like [`Self::activate`], with explicit control over whether
+    /// `duress-wipe.journal` must be kept pending after the wipe succeeds.
+    ///
+    /// Pass `keep_journal = true` when a stopping daemon or Tor subprocess
+    /// timed out and may still flush files after this wipe pass completes; the
+    /// wipe still destroys every quiescent target immediately, while retaining
+    /// `duress-wipe.journal` guarantees the next launch performs a clean sweep
+    /// before unlocking. The journal is also retained if persisting
+    /// `active = true` fails.
+    pub async fn activate_with_journal_retention(
+        &mut self,
+        account_id: Option<String>,
+        keep_journal: bool,
+    ) -> Result<(), DuressError> {
         // Prefer the explicitly-threaded account id; fall back to the enrolled
         // id in local state so a failed read at PIN-entry time can't silently
         // drop the server lock. Warn (don't fail) if the two ever diverge — they
@@ -273,7 +291,7 @@ impl DuressOrchestrator {
         //    none, and so may a later save. The server-side lock is on the
         //    account the activation above was sent to, so the lock records
         //    that account and stays judged by it.
-        {
+        let state_saved = {
             let _file = super::lock_state_file();
             match DuressLocalState::load(&self.data_dir) {
                 Ok(current) => self.local_state = current,
@@ -285,19 +303,26 @@ impl DuressOrchestrator {
             self.local_state.active = true;
             self.local_state.record_local_lock(sent_to.as_deref());
             self.local_state.last_activation_attempt = Some(Utc::now());
-            if let Err(e) = self.local_state.save(&self.data_dir) {
-                log::error!("duress: failed to persist active state: {e}");
+            match self.local_state.save(&self.data_dir) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::error!("duress: failed to persist active state: {e}");
+                    false
+                }
             }
-        }
+        };
 
         // 5. Wipe (anchor) — runs IN PARALLEL with the POST above; starts
         //    immediately and is never gated on any network condition. Retry so a
         //    transient lock/IO error doesn't leave Cube seeds or PIN material on
-        //    disk.
+        //    disk. Keep `duress-wipe.journal` pending if the caller requested
+        //    retention (e.g. a sibling daemon was still stopping) OR if saving
+        //    `active = true` failed.
+        let clear_journal = !keep_journal && state_saved;
         let mut wiped = false;
         let mut last_err = None;
         for attempt in 1..=WIPE_RETRIES {
-            match self.wipe.execute_atomic() {
+            match self.wipe.execute_with_journal_policy(clear_journal) {
                 Ok(()) => {
                     wiped = true;
                     break;
@@ -734,6 +759,31 @@ mod tests {
         );
         assert_eq!(state.lock_account(), Some("acct_fail"));
         assert!(h.orch.journal.is_pending(), "journal remains pending");
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn activate_with_journal_retention_wipes_targets_while_keeping_journal_pending() {
+        let mut h = build(Behavior::Ok);
+        h.orch
+            .activate_with_journal_retention(Some("acct_slow_daemon".to_string()), true)
+            .await
+            .unwrap();
+
+        assert!(
+            !h.dir.join("bitcoin").join("data").exists(),
+            "quiescent targets must still be obliterated immediately"
+        );
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active, "active = true must be persisted");
+        assert!(
+            h.orch.journal.is_pending(),
+            "journal must stay pending when keep_journal = true (e.g. slow-stopping sibling daemon)"
+        );
+        assert_eq!(
+            h.orch.journal.pending_account_id().as_deref(),
+            Some("acct_slow_daemon")
+        );
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 
