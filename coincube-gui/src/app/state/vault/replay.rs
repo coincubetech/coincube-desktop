@@ -27,7 +27,10 @@
 //! - *Unknown / not yet checked*: no signatures, not enough of them, or the
 //!   verifier refused the PSBT.
 
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+};
 
 use coincube_core::{
     descriptors::{CoincubeDescError, PartialSpendInfo},
@@ -390,6 +393,19 @@ pub fn signed_only_some_inputs(
         .filter(|info| spend_info_signers(info).contains(&fingerprint))
         .count();
     signed > 0 && signed < per_input.len()
+}
+
+/// The signers with a signature on at least one input of `psbt`, each input
+/// analysed on its own as [`spend_info_for_chain`] counts it. Empty when an
+/// input cannot be analysed.
+pub fn signed_some_input(
+    chain: ChainId,
+    descriptor: &impl coincube_core::wallet_descriptor::SpendAnalysis,
+    psbt: &Psbt,
+) -> HashSet<Fingerprint> {
+    per_input_spend_info(descriptor, &counted_psbt(chain, psbt))
+        .map(|inputs| inputs.iter().flat_map(spend_info_signers).collect())
+        .unwrap_or_default()
 }
 
 /// The PSBT the spend analysis reads on `chain` (see [`spend_info_for_chain`]).
