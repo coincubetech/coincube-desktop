@@ -195,14 +195,15 @@ fn duress_wipe_targets(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut targets = Vec::new();
 
     fn push_file_and_wiping(targets: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
-        let wiping = path.with_extension("wiping");
+        let wiping = crate::services::duress::wipe::wiping_companion_path(&path);
         if exists_or_target_on_doubt(&path) && !targets.contains(&path) {
             targets.push(path);
         }
-        // `zero_and_remove_file` renames standalone files to `with_extension("wiping")`
-        // before zero-overwriting and unlinking. Probe the companion even when the
-        // original filename is absent so an interrupted wipe cannot clear the
-        // journal while leaving a renamed private key behind.
+        // `zero_and_remove_file` renames standalone files to
+        // `wiping_companion_path(&path)` (appending `.wiping` to the full
+        // filename) before zero-overwriting and unlinking. Probe the companion
+        // even when the original filename is absent so an interrupted wipe
+        // cannot clear the journal while leaving a renamed private key behind.
         if exists_or_target_on_doubt(&wiping) && !targets.contains(&wiping) {
             targets.push(wiping);
         }
@@ -354,11 +355,18 @@ fn persist_pending_wipe_lock(
     let mut st = match crate::services::duress::DuressLocalState::load(root) {
         Ok(st) => st,
         Err(e) => {
+            // `DuressLocalState::load` already returns `Ok(Default::default())`
+            // when the file is absent (`NotFound`), so `Err` means an existing
+            // `duress-state.json` failed to read, decrypt, or parse. Never
+            // overwrite it with a default struct (which would destroy
+            // `duress_code` and enrollment fields); return `false` so
+            // `complete_pending_wipe` keeps `duress-wipe.journal` intact and
+            // relaunch stays fail-closed.
             error!(
                 "duress: reading duress state during pending-wipe recovery failed; \
-                 saving active lock anyway: {e}"
+                 leaving duress-state.json untouched and keeping wipe journal pending: {e}"
             );
-            crate::services::duress::DuressLocalState::default()
+            return false;
         }
     };
     if st.active {
@@ -7430,9 +7438,9 @@ mod duress_wipe_target_tests {
     #[test]
     fn scan_targets_interrupted_wiping_companions_when_originals_are_gone() {
         // Simulate a crash immediately after `zero_and_remove_file` renamed
-        // standalone files to `with_extension("wiping")`: the originals are
-        // already gone, yet launch-time recovery must still target the
-        // `.wiping` companions.
+        // standalone files via `wiping_companion_path` (appending `.wiping`
+        // to the full filename): the originals are already gone, yet
+        // launch-time recovery must still target the `.wiping` companions.
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!(
             "coincube-wipe-wiping-{}-{}",
@@ -7441,15 +7449,19 @@ mod duress_wipe_target_tests {
         ));
         let net = root.join("bitcoin");
         let expected_companions = [
-            net.join("settings.wiping"),
+            net.join("settings.json.wiping"),
             net.join("connect_transport_key.wiping"),
-            root.join("phone-signer-identity_v2.wiping"),
+            net.join("coincubed.sqlite3.wiping"),
+            net.join("coincubed.sqlite3-wal.wiping"),
+            net.join("coincubed.sqlite3-shm.wiping"),
+            net.join("daemon.toml.wiping"),
             root.join("phone-signer-identity_v2.json.wiping"),
-            root.join("phone-signer-identity.wiping"),
-            root.join("paired-phones.wiping"),
+            root.join("phone-signer-identity_v2.json.tmp.wiping"),
+            root.join("phone-signer-identity.json.wiping"),
             root.join("paired-phones.json.wiping"),
-            root.join("pairing-transactions.wiping"),
+            root.join("paired-phones.json.tmp.wiping"),
             root.join("pairing-transactions.json.wiping"),
+            root.join("pairing-transactions.json.tmp.wiping"),
         ];
         for path in &expected_companions {
             touch(path);
@@ -7507,12 +7519,15 @@ mod duress_wipe_target_tests {
             &root
                 .join("bitcoind-blake2b")
                 .join("datadir")
-                .join("debug.wiping"),
+                .join("debug.log.wiping"),
         );
-        // Legacy `.wiping` companions when originals are already gone.
+        // Distinct `.wiping` companions for SQLite db/wal/shm & daemon.toml
+        // when originals are already gone.
         let testnet = root.join("testnet4");
-        touch(&testnet.join("coincubed.wiping"));
-        touch(&testnet.join("daemon.wiping"));
+        touch(&testnet.join("coincubed.sqlite3.wiping"));
+        touch(&testnet.join("coincubed.sqlite3-wal.wiping"));
+        touch(&testnet.join("coincubed.sqlite3-shm.wiping"));
+        touch(&testnet.join("daemon.toml.wiping"));
         // Blockchain data must still be preserved.
         touch(
             &root
@@ -7530,8 +7545,10 @@ mod duress_wipe_target_tests {
             net.join("coincubed.sqlite3-wal"),
             net.join("coincubed.sqlite3-shm"),
             net.join("daemon.toml"),
-            testnet.join("coincubed.wiping"),
-            testnet.join("daemon.wiping"),
+            testnet.join("coincubed.sqlite3.wiping"),
+            testnet.join("coincubed.sqlite3-wal.wiping"),
+            testnet.join("coincubed.sqlite3-shm.wiping"),
+            testnet.join("daemon.toml.wiping"),
             root.join("bitcoind").join("debug.log"),
             root.join("bitcoind").join("signet").join("debug.log"),
             root.join("bitcoind").join("datadir").join("debug.log"),
@@ -7545,7 +7562,7 @@ mod duress_wipe_target_tests {
                 .join("debug.log"),
             root.join("bitcoind-blake2b")
                 .join("datadir")
-                .join("debug.wiping"),
+                .join("debug.log.wiping"),
         ];
         for path in &expected {
             assert!(
@@ -7603,6 +7620,48 @@ mod duress_wipe_target_tests {
             "complete_pending_wipe must persist active = true so next launch stays locked"
         );
         assert_eq!(recovered.lock_account(), Some("acct_crash"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn complete_pending_wipe_preserves_unreadable_duress_state_and_retains_journal() {
+        use crate::services::duress::{journal::WipeJournal, DuressLocalState};
+
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-corrupt-state-wipe-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Simulate an unreadable / encrypted-without-key `duress-state.json` on
+        // disk alongside a pending `duress-wipe.journal` and leftover Cube data.
+        let original_bytes = b"sealed-or-unreadable-duress-state-bytes";
+        std::fs::write(DuressLocalState::path(&root), original_bytes).unwrap();
+        let leftover = root.join("bitcoin").join("mnemonics").join("seed.enc");
+        touch(&leftover);
+        let journal = WipeJournal::new(&root);
+        journal.mark_pending_activation("acct_keep").unwrap();
+
+        super::complete_pending_wipe(&root, &journal);
+
+        assert!(
+            !leftover.exists(),
+            "leftover Cube seed must still be wiped even when duress-state.json is unreadable"
+        );
+        assert_eq!(
+            std::fs::read(DuressLocalState::path(&root)).unwrap(),
+            original_bytes,
+            "unreadable duress-state.json must NOT be overwritten with Default::default()"
+        );
+        assert!(
+            journal.is_pending(),
+            "duress-wipe.journal must remain pending so relaunch stays fail-closed"
+        );
+        assert_eq!(journal.pending_account_id().as_deref(), Some("acct_keep"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

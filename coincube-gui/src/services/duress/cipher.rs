@@ -12,8 +12,11 @@
 //! recoverable across reboots without any Cube being unlocked.
 
 use base64::Engine;
-use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
-use rand::{rngs::OsRng, RngCore};
+use chacha20poly1305::{
+    aead::{Aead, AeadCore, OsRng},
+    ChaCha20Poly1305, KeyInit, Nonce,
+};
+use std::convert::TryInto;
 use std::io;
 use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -47,16 +50,13 @@ impl DeviceKey {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
-                if bytes.len() == KEY_LEN {
-                    let mut key = [0u8; KEY_LEN];
-                    key.copy_from_slice(&bytes);
-                    Ok(Some(Self { key }))
-                } else {
-                    Err(io::Error::new(
+                let key: [u8; KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
+                    io::Error::new(
                         io::ErrorKind::InvalidData,
                         "duress.key has unexpected length",
-                    ))
-                }
+                    )
+                })?;
+                Ok(Some(Self { key }))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -73,8 +73,8 @@ impl DeviceKey {
         if let Some(existing) = Self::load(coincube_dir)? {
             return Ok(existing);
         }
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        OsRng.fill_bytes(&mut *key);
+        let generated = Zeroizing::new(ChaCha20Poly1305::generate_key(&mut OsRng));
+        let key: Zeroizing<[u8; KEY_LEN]> = Zeroizing::new((*generated).into());
         write_key(&Self::path(coincube_dir), &key)?;
         Ok(Self { key: *key })
     }
@@ -91,14 +91,12 @@ impl DeviceKey {
     /// Encrypts a plaintext secret, returning `base64(nonce || ciphertext+tag)`.
     pub fn encrypt(&self, plaintext: &str) -> Result<String, String> {
         let cipher = ChaCha20Poly1305::new((&self.key).into());
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from(nonce_bytes);
+        let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
         let ciphertext = cipher
             .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|e| format!("duress encrypt: {e}"))?;
         let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(nonce.as_slice());
         blob.extend_from_slice(&ciphertext);
         Ok(base64::engine::general_purpose::STANDARD.encode(blob))
     }

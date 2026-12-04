@@ -70,11 +70,18 @@ pub(crate) fn load_session_from_keyring() -> Option<StoredSession> {
 
 /// Best-effort persistence of a refreshed Connect session back into the OS
 /// keyring (used by the duress locked screen so rotated refresh tokens survive
-/// across checks during multi-day lockouts).
+/// across checks during multi-day lockouts). Never overwrites an existing
+/// non-empty refresh token for the same user with a blank one.
 pub(crate) fn save_refreshed_session_to_keyring(login: &LoginResponse) {
-    let session = StoredSession {
-        login: login.clone(),
-    };
+    let mut login = login.clone();
+    if login.refresh_token.trim().is_empty() {
+        if let Some(existing) = load_session_from_keyring() {
+            if existing.user_id() == login.user.id && !existing.refresh_token().trim().is_empty() {
+                login.refresh_token = existing.refresh_token().to_string();
+            }
+        }
+    }
+    let session = StoredSession { login };
     let Ok(bytes) = serde_json::to_vec(&session) else {
         return;
     };

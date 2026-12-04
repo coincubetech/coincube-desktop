@@ -879,10 +879,10 @@ pub fn duress_identifying_targets(coincube_datadir_root: &Path) -> Vec<PathBuf> 
     for dir in managed_node_key_directories(&coincube_datadir) {
         for name in ONION_KEY_FILES {
             let key = dir.join(name);
+            let wiping = crate::services::duress::wipe::wiping_companion_path(&key);
             if exists_or_target_on_doubt(&key) && !targets.contains(&key) {
                 targets.push(key);
             }
-            let wiping = dir.join(name).with_extension("wiping");
             if exists_or_target_on_doubt(&wiping) && !targets.contains(&wiping) {
                 targets.push(wiping);
             }

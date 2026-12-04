@@ -176,7 +176,7 @@ async fn launch_folder_check(
             Err(_) => {}
         }
     }
-    if account.tokens.refresh_token.is_empty() {
+    if account.tokens.refresh_token.trim().is_empty() {
         return None;
     }
     let login = CoincubeClient::with_base_url(api_base_url.to_string())
@@ -186,6 +186,7 @@ async fn launch_folder_check(
     if login.token.is_empty() {
         return None;
     }
+    let login = normalize_refreshed_login(login, &account.tokens.refresh_token);
     persist_refreshed_cache_entry(&network_dir, account, &login).await;
     let client = client_for(api_base_url, &login.token);
     client.get_duress_state().await.ok().map(|s| s.active)
@@ -255,7 +256,7 @@ async fn recorded_account_check(
                 try_refresh = false;
             }
             if try_refresh
-                && !session.refresh_token.is_empty()
+                && !session.refresh_token.trim().is_empty()
                 && refreshed.insert(session.refresh_token.clone())
             {
                 match CoincubeClient::with_base_url(api_base_url.to_string())
@@ -265,7 +266,18 @@ async fn recorded_account_check(
                     Ok(login)
                         if !login.token.is_empty() && login.user.id.to_string() == account_id =>
                     {
+                        let login = normalize_refreshed_login(login, &session.refresh_token);
                         on_keyring_refresh(&login);
+                        sync_refreshed_token_in_caches(
+                            datadir,
+                            issuer,
+                            &session.refresh_token,
+                            &login,
+                        )
+                        .await;
+                        if !login.refresh_token.trim().is_empty() {
+                            refreshed.insert(login.refresh_token.clone());
+                        }
                         if asked.insert(login.token.clone()) {
                             let client = client_for(api_base_url, &login.token);
                             match ask_duress_state(&client).await {
@@ -291,7 +303,7 @@ async fn recorded_account_check(
             continue;
         };
         match ask_cached_accounts(
-            &network_dir,
+            datadir,
             &cache,
             account_id,
             api_base_url,
@@ -310,7 +322,7 @@ async fn recorded_account_check(
 }
 
 async fn ask_cached_accounts(
-    network_dir: &NetworkDirectory,
+    datadir: &CoincubeDirectory,
     cache: &ConnectCache,
     account_id: &str,
     api_base_url: &str,
@@ -355,7 +367,7 @@ async fn ask_cached_accounts(
         };
 
         if try_refresh
-            && !account.tokens.refresh_token.is_empty()
+            && !account.tokens.refresh_token.trim().is_empty()
             && refreshed.insert(account.tokens.refresh_token.clone())
         {
             match CoincubeClient::with_base_url(api_base_url.to_string())
@@ -363,7 +375,17 @@ async fn ask_cached_accounts(
                 .await
             {
                 Ok(login) if !login.token.is_empty() => {
-                    persist_refreshed_cache_entry(network_dir, account, &login).await;
+                    let login = normalize_refreshed_login(login, &account.tokens.refresh_token);
+                    sync_refreshed_token_in_caches(
+                        datadir,
+                        issuer,
+                        &account.tokens.refresh_token,
+                        &login,
+                    )
+                    .await;
+                    if !login.refresh_token.trim().is_empty() {
+                        refreshed.insert(login.refresh_token.clone());
+                    }
                     if login.user.id.to_string() != account_id {
                         continue;
                     }
@@ -387,12 +409,50 @@ async fn ask_cached_accounts(
     Answer::Refused
 }
 
+/// Preserves `previous_refresh_token` when a refresh response omits or blanks
+/// `refresh_token`, so neither the OS keyring nor `connect.json` drops a valid
+/// refresh token during multi-day lockouts.
+fn normalize_refreshed_login(
+    mut login: LoginResponse,
+    previous_refresh_token: &str,
+) -> LoginResponse {
+    if login.refresh_token.trim().is_empty() && !previous_refresh_token.trim().is_empty() {
+        login.refresh_token = previous_refresh_token.to_string();
+    }
+    login
+}
+
+/// Updates every `connect.json` entry across all chain folders issued by
+/// `issuer` that still holds the consumed `previous_refresh_token`, so a
+/// rotated refresh token stays synchronized across keyring and cached files.
+async fn sync_refreshed_token_in_caches(
+    datadir: &CoincubeDirectory,
+    issuer: Option<&str>,
+    previous_refresh_token: &str,
+    login: &LoginResponse,
+) {
+    if previous_refresh_token.trim().is_empty() {
+        return;
+    }
+    for chain in ChainId::ALL {
+        let network_dir = datadir.network_directory(chain);
+        let Ok(cache) = ConnectCache::from_file(&network_dir) else {
+            continue;
+        };
+        for account in &cache.accounts {
+            if account.issued_by(issuer) && account.tokens.refresh_token == previous_refresh_token {
+                persist_refreshed_cache_entry(&network_dir, account, login).await;
+            }
+        }
+    }
+}
+
 async fn persist_refreshed_cache_entry(
     network_dir: &NetworkDirectory,
     account: &Account,
     login: &LoginResponse,
 ) {
-    let next_refresh = if login.refresh_token.is_empty() {
+    let next_refresh = if login.refresh_token.trim().is_empty() {
         account.tokens.refresh_token.clone()
     } else {
         login.refresh_token.clone()
@@ -1503,5 +1563,138 @@ pub(crate) mod tests {
         );
         refresh_down.assert();
         next_lookup.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn refresh_with_empty_refresh_token_preserves_previous_token_in_keyring_and_cache() {
+        use std::sync::{Arc, Mutex};
+
+        let root = TempRoot::new("clear-refresh-empty-preserve");
+        write_lock(&root.0, Some("7"));
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::Bitcoin,
+            Some("a@example.com"),
+            &[("a@example.com", "expired-kr", "kr-refresh")],
+        );
+        let server = MockServer::start();
+        let expired = mock_status(&server, "/api/v1/connect/duress", "expired-kr", 401);
+        // Server returns a new access token but leaves `refresh_token` blank.
+        let refreshed = mock_refresh(&server, "kr-refresh", "fresh-kr", "", 7);
+        let cleared = mock_duress(&server, "fresh-kr", false);
+
+        let saved_keyring: Arc<Mutex<Option<LoginResponse>>> = Arc::new(Mutex::new(None));
+        let saved_clone = Arc::clone(&saved_keyring);
+        let result = duress_still_active_with_keyring_saver(
+            &root.dir(),
+            Some(Network::Bitcoin),
+            keyring_with_refresh(7, "expired-kr", "kr-refresh"),
+            &server.base_url(),
+            move |login| {
+                *saved_clone.lock().unwrap() = Some(login.clone());
+            },
+        )
+        .await;
+
+        assert_eq!(result, Some(false));
+        expired.assert();
+        refreshed.assert();
+        cleared.assert();
+
+        // Keyring callback receives the normalized LoginResponse with the
+        // previous non-empty refresh token preserved.
+        let kr = saved_keyring
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("keyring saver invoked");
+        assert_eq!(kr.token, "fresh-kr");
+        assert_eq!(kr.refresh_token, "kr-refresh");
+
+        // Matching connect.json entry also keeps the previous refresh token
+        // alongside the new access token.
+        let cache = ConnectCache::from_file(&root.dir().network_directory(ChainId::Bitcoin))
+            .expect("cache readable");
+        let acct = cache.active_account().expect("active account present");
+        assert_eq!(acct.tokens.access_token, "fresh-kr");
+        assert_eq!(acct.tokens.refresh_token, "kr-refresh");
+    }
+
+    #[tokio::test]
+    async fn keyring_refresh_with_rotated_token_syncs_matching_connect_json_entries() {
+        use std::sync::{Arc, Mutex};
+
+        let root = TempRoot::new("clear-refresh-sync-caches");
+        write_lock(&root.0, Some("7"));
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::Bitcoin,
+            Some("a@example.com"),
+            &[
+                ("a@example.com", "expired-kr", "shared-refresh"),
+                ("other@example.com", "other-access", "other-refresh"),
+            ],
+        );
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::BitcoinBlake2b,
+            Some("a@example.com"),
+            &[("a@example.com", "expired-kr", "shared-refresh")],
+        );
+        let server = MockServer::start();
+        let expired = mock_status(&server, "/api/v1/connect/duress", "expired-kr", 401);
+        let refreshed = mock_refresh(&server, "shared-refresh", "fresh-kr", "rotated-refresh", 7);
+        let cleared = mock_duress(&server, "fresh-kr", false);
+
+        let saved_keyring: Arc<Mutex<Option<LoginResponse>>> = Arc::new(Mutex::new(None));
+        let saved_clone = Arc::clone(&saved_keyring);
+        let result = duress_still_active_with_keyring_saver(
+            &root.dir(),
+            Some(Network::Bitcoin),
+            keyring_with_refresh(7, "expired-kr", "shared-refresh"),
+            &server.base_url(),
+            move |login| {
+                *saved_clone.lock().unwrap() = Some(login.clone());
+            },
+        )
+        .await;
+
+        assert_eq!(result, Some(false));
+        expired.assert();
+        refreshed.assert();
+        cleared.assert();
+
+        // Keyring got the rotated pair.
+        let kr = saved_keyring
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("keyring saver invoked");
+        assert_eq!(kr.token, "fresh-kr");
+        assert_eq!(kr.refresh_token, "rotated-refresh");
+
+        // Both chain folders holding the consumed refresh token were updated.
+        for chain in [ChainId::Bitcoin, ChainId::BitcoinBlake2b] {
+            let cache = ConnectCache::from_file(&root.dir().network_directory(chain))
+                .expect("cache readable");
+            let mine = cache
+                .accounts
+                .iter()
+                .find(|a| a.email == "a@example.com")
+                .expect("account present");
+            assert_eq!(mine.tokens.access_token, "fresh-kr");
+            assert_eq!(mine.tokens.refresh_token, "rotated-refresh");
+        }
+
+        // Unrelated account entry was left untouched.
+        let btc_cache = ConnectCache::from_file(&root.dir().network_directory(ChainId::Bitcoin))
+            .expect("cache readable");
+        let other = btc_cache
+            .accounts
+            .iter()
+            .find(|a| a.email == "other@example.com")
+            .expect("other account present");
+        assert_eq!(other.tokens.access_token, "other-access");
+        assert_eq!(other.tokens.refresh_token, "other-refresh");
     }
 }
