@@ -1614,6 +1614,13 @@ impl PsbtState {
                 return self.reconcile_and_maybe_close(cache);
             }
             Message::Updated(Ok(_)) => return self.psbt_saved(&daemon, cache, message),
+            // A broadcast the daemon accepted was of a spend it holds, so the
+            // spend is saved; the dialog then reads its own result.
+            Message::SpendBroadcast(txid, Ok(()))
+                if txid == self.tx.psbt.unsigned_tx.compute_txid() =>
+            {
+                return self.psbt_saved(&daemon, cache, message)
+            }
             Message::BroadcastModal(res) => return self.finish_broadcast_modal(cache, res),
             Message::Export(ImportExportMessage::Progress(Progress::Psbt(psbt))) => {
                 return self.merge_imported_psbt(psbt);
@@ -1825,10 +1832,13 @@ impl Modal for BroadcastModal {
                 );
                 return Task::perform(
                     async move { daemon.broadcast_spend_tx(&txid).await.map_err(|e| e.into()) },
-                    Message::Updated,
+                    move |res| Message::SpendBroadcast(txid, res),
                 );
             }
-            Message::Updated(res) => {
+            // Only a `broadcast_spend_tx` call for this transaction answers
+            // the dialog. A signature save answers with `Message::Updated`,
+            // which says nothing about a broadcast and is ignored here.
+            Message::SpendBroadcast(txid, res) if txid == self.txid => {
                 // Either outcome ends the in-flight state.
                 self.broadcasting = false;
                 match res {
@@ -10153,6 +10163,219 @@ mod tests {
             assert!(
                 matches!(&state.modal, Some(PsbtModal::Broadcast(d)) if !d.awaiting_confirmation())
             );
+        }
+
+        /// A spend screen with the Broadcast dialog open and waiting for
+        /// Confirm, the wallet whose broadcast record the dialog writes, and
+        /// the cache it was opened with. The daemon answers `broadcastspend`
+        /// for this spend with each of `answers` in turn, and no other call.
+        async fn open_broadcast_dialog(
+            answers: Vec<Result<serde_json::Value, crate::daemon::DaemonError>>,
+        ) -> (PsbtState, Arc<Wallet>, Cache, Arc<dyn Daemon + Sync + Send>) {
+            let f = fixture();
+            let wallet = wallet_with_hot_signer(&f);
+            let secp = secp256k1::Secp256k1::new();
+            let legacy_only = legacy(&legacy(&f.psbt, &f.signers[0]), &f.signers[1]);
+            let call = serde_json::json!({
+                "method": "broadcastspend",
+                "params": [legacy_only.unsigned_tx.compute_txid().to_string()],
+            });
+            let daemon: Arc<dyn Daemon + Sync + Send> =
+                Arc::new(crate::daemon::client::Coincubed::new(
+                    MockDaemon::new(
+                        answers
+                            .into_iter()
+                            .map(|answer| (Some(call.clone()), answer))
+                            .collect(),
+                    )
+                    .run(),
+                ));
+            let cache = Cache::default();
+            let mut state = PsbtState::new(
+                wallet.clone(),
+                SpendTx::new(
+                    None,
+                    legacy_only,
+                    Vec::new(),
+                    &f.descriptor,
+                    &secp,
+                    Network::Bitcoin,
+                ),
+                true,
+            );
+            let _ = drive(state.update(
+                daemon.clone(),
+                &cache,
+                Message::View(view::Message::Spend(
+                    view::SpendTxMessage::AcknowledgeReplay(true),
+                )),
+            ))
+            .await;
+            let _ = drive(state.update(
+                daemon.clone(),
+                &cache,
+                Message::BroadcastModal(Ok(HashSet::new())),
+            ))
+            .await;
+            assert!(
+                matches!(&state.modal, Some(PsbtModal::Broadcast(d)) if d.awaiting_confirmation())
+            );
+            (state, wallet, cache, daemon)
+        }
+
+        fn recorded_as_broadcast(wallet: &Wallet, state: &PsbtState) -> bool {
+            wallet
+                .recently_broadcast
+                .lock()
+                .unwrap()
+                .contains_key(&state.tx.psbt.unsigned_tx.compute_txid())
+        }
+
+        /// Press Confirm and feed the dialog whatever its `broadcast_spend_tx`
+        /// call answers.
+        async fn confirm_and_deliver(
+            state: &mut PsbtState,
+            cache: &Cache,
+            daemon: &Arc<dyn Daemon + Sync + Send>,
+        ) {
+            let confirm = Message::View(view::Message::Spend(view::SpendTxMessage::Confirm));
+            let call = state.update(daemon.clone(), cache, confirm);
+            deliver(state, cache, daemon, call).await;
+        }
+
+        async fn deliver(
+            state: &mut PsbtState,
+            cache: &Cache,
+            daemon: &Arc<dyn Daemon + Sync + Send>,
+            call: Task<Message>,
+        ) {
+            for reply in drive(call).await {
+                // The error toast is the app's to show, not the screen's.
+                if matches!(reply, Message::View(view::Message::ShowError(_))) {
+                    continue;
+                }
+                let _ = state.update(daemon.clone(), cache, reply);
+            }
+        }
+
+        /// A signature save answers with `Message::Updated`. Arriving while
+        /// the Broadcast dialog waits for Confirm, it is a save's reply and
+        /// nothing else: no broadcast was asked for, so none is shown or
+        /// recorded. The empty mock daemon proves no call was made.
+        #[tokio::test]
+        async fn a_save_reply_before_confirm_is_not_a_broadcast() {
+            let (mut state, wallet, cache, daemon) = open_broadcast_dialog(vec![]).await;
+            state.saved = false;
+
+            let _ = drive(state.update(daemon.clone(), &cache, Message::Updated(Ok(())))).await;
+
+            assert_ne!(state.tx.status, SpendStatus::Broadcast);
+            assert!(!recorded_as_broadcast(&wallet, &state));
+            assert!(
+                matches!(&state.modal, Some(PsbtModal::Broadcast(d)) if d.awaiting_confirmation()),
+                "the dialog still waits for Confirm"
+            );
+            assert!(state.saved, "the reply still counts as a save");
+        }
+
+        /// With the broadcast in flight, a save's reply decides nothing about
+        /// it: the dialog keeps waiting for its own call, and when that call
+        /// fails the spend is not marked or recorded as broadcast.
+        #[tokio::test]
+        async fn a_save_reply_during_a_broadcast_does_not_answer_it() {
+            let refused = crate::daemon::DaemonError::Rpc(-1, "refused".to_string());
+            let (mut state, wallet, cache, daemon) =
+                open_broadcast_dialog(vec![Err(refused)]).await;
+            let confirm = Message::View(view::Message::Spend(view::SpendTxMessage::Confirm));
+            let call = state.update(daemon.clone(), &cache, confirm);
+            state.saved = false;
+
+            let _ = drive(state.update(daemon.clone(), &cache, Message::Updated(Ok(())))).await;
+
+            assert_ne!(state.tx.status, SpendStatus::Broadcast);
+            assert!(!recorded_as_broadcast(&wallet, &state));
+            assert!(
+                matches!(&state.modal, Some(PsbtModal::Broadcast(d)) if d.broadcasting && !d.broadcast),
+                "the dialog still waits for its broadcast"
+            );
+            assert!(state.saved, "the reply still counts as a save");
+
+            deliver(&mut state, &cache, &daemon, call).await;
+
+            assert_ne!(state.tx.status, SpendStatus::Broadcast);
+            assert!(!recorded_as_broadcast(&wallet, &state));
+            assert!(
+                matches!(
+                    &state.modal,
+                    Some(PsbtModal::Broadcast(d))
+                        if !d.broadcasting && !d.broadcast && d.error.is_some()
+                ),
+                "the dialog shows the failed broadcast"
+            );
+        }
+
+        /// A save's failure is not the broadcast's either: the dialog keeps
+        /// waiting for its own call.
+        #[tokio::test]
+        async fn a_failed_save_reply_during_a_broadcast_does_not_fail_it() {
+            let (mut state, wallet, cache, daemon) =
+                open_broadcast_dialog(vec![Ok(serde_json::json!({}))]).await;
+            let confirm = Message::View(view::Message::Spend(view::SpendTxMessage::Confirm));
+            let call = state.update(daemon.clone(), &cache, confirm);
+
+            let failure = Error::Unexpected("save failed".to_string());
+            let _ =
+                drive(state.update(daemon.clone(), &cache, Message::Updated(Err(failure)))).await;
+
+            assert!(
+                matches!(
+                    &state.modal,
+                    Some(PsbtModal::Broadcast(d))
+                        if d.broadcasting && !d.broadcast && d.error.is_none()
+                ),
+                "the dialog still waits for its broadcast"
+            );
+
+            deliver(&mut state, &cache, &daemon, call).await;
+
+            assert_eq!(state.tx.status, SpendStatus::Broadcast);
+            assert!(recorded_as_broadcast(&wallet, &state));
+        }
+
+        /// The dialog's own call still decides: success marks the spend
+        /// broadcast, shows the sent screen and records it on the wallet.
+        #[tokio::test]
+        async fn the_broadcast_result_marks_the_spend_broadcast() {
+            let (mut state, wallet, cache, daemon) =
+                open_broadcast_dialog(vec![Ok(serde_json::json!({}))]).await;
+            state.saved = false;
+
+            confirm_and_deliver(&mut state, &cache, &daemon).await;
+
+            assert!(state.saved, "the daemon held the spend it broadcast");
+            assert_eq!(state.tx.status, SpendStatus::Broadcast);
+            assert!(recorded_as_broadcast(&wallet, &state));
+            assert!(
+                matches!(&state.modal, Some(PsbtModal::Broadcast(d)) if d.broadcast && !d.broadcasting)
+            );
+        }
+
+        /// …and its failure leaves the spend unmarked, with the error shown
+        /// and Confirm offered again.
+        #[tokio::test]
+        async fn a_failed_broadcast_is_not_marked_broadcast() {
+            let refused = crate::daemon::DaemonError::Rpc(-1, "refused".to_string());
+            let (mut state, wallet, cache, daemon) =
+                open_broadcast_dialog(vec![Err(refused)]).await;
+
+            confirm_and_deliver(&mut state, &cache, &daemon).await;
+
+            assert_ne!(state.tx.status, SpendStatus::Broadcast);
+            assert!(!recorded_as_broadcast(&wallet, &state));
+            assert!(matches!(
+                &state.modal,
+                Some(PsbtModal::Broadcast(d)) if d.awaiting_confirmation() && d.error.is_some()
+            ));
         }
 
         /// A re-check reply is accepted only for the generation currently in
