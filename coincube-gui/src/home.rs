@@ -16049,8 +16049,8 @@ mod tests {
     /// Walk intro → phrase → verification, answer the challenge correctly,
     /// then Continue from the backup hub. Returns the task Continue produced.
     fn walk_backup_to_verified(home: &mut Home) -> Task<Message> {
-        // Every creation opens on "Create your Recovery Kit"; the written
-        // phrase is on the backup hub, behind "I'll do this later".
+        // Every creation opens on the recovery-kit intro. Use the QA-only
+        // transition to exercise the legacy phrase verification path.
         go_to_hub(home);
         let _ = home.update(backup(BackupWalletMessage::NextStep));
         let _ = home.update(backup(BackupWalletMessage::ToggleBackupIntroCheck));
@@ -16140,8 +16140,8 @@ mod tests {
         );
         assert_eq!(
             step(&home),
-            CreationBackupStep::Choice,
-            "creation must land on the backup step, not on a finished Cube"
+            KIT_INTRO,
+            "creation must land on the recovery-kit intro before a Cube is written"
         );
         assert!(
             settings::Settings::from_file(&home.datadir_path.network_directory(network))
@@ -17563,6 +17563,7 @@ mod tests {
         let dir = tmp_datadir("bypass");
         let mut home = home_with_datadir(&dir);
         let _ = drain(start_creation(&mut home, "Skipped", "4321"));
+        go_to_hub(&mut home);
 
         let _ = home.update(Message::View(ViewMessage::CreationBackupBypassRequested));
         assert_eq!(
