@@ -1,12 +1,12 @@
 # Desktop Recovery Kit GUI suite — draft, blocked
 
 This is a separate pre-broadcast suite for Bitcoin Testnet4 and Bitcoin Blake2b
-Testnet4. It is **not currently a runnable real GUI acceptance test**. PR #1174
-(head `9e9a1f25995b4be9a6ab188240a2bf92d5f3209b`) is not integrated in the
-pinned source. The session-bound `CuaWorker` adapter, fixture-only Keychain
-isolator and approved two-chain funding integration are not implemented. The
-CLI exits BLOCKED instead of accepting imported receipts or executing a
-user-supplied driver command. Offline selftests never establish GUI acceptance.
+Testnet4. The pinned recovery prerequisite is present on Desktop master.
+The reviewed startup path uses the `coincube-desktop` origin and an
+authenticated connection to the original CUA parent. The current parent
+refuses startup with `GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE` because the live stage
+mappings and fixture-only Keychain isolator have yet to be connected. Offline
+self-tests never establish GUI acceptance.
 
 The product MCP interface does not provide this full GUI lifecycle. Native
 proposal execution, synthetic wallet UTXOs and direct signer calls cannot replace
@@ -35,8 +35,17 @@ network access or recognized funding remain BLOCKED, never PASS.
 
 ## Required real worker implementation
 
-The reserved adapter has no callable CLI override or receipt-import interface.
-Before enabling it, implement and independently review these requirements:
+The session-only launcher accepts a private configuration and the exact
+clean Desktop checkout that contains the runner. The parent creates a fresh local socket
+under a mode-0700 directory derived from the run path. The child receives one
+32-byte authentication key on inherited file descriptor 3. Both sides verify
+bounded, sequenced HMAC frames and the original wall and monotonic deadlines.
+A failure closes the session and retains pending intent for reconciliation.
+The standalone runner reports `GUI_RECOVERY_CUA_UNAVAILABLE` without that
+inherited pipe. The launcher cannot import a prior run or call an external
+driver command from configuration.
+
+Completing the live worker requires these actual-execution steps:
 
 * Bind a fresh coordinator challenge to one live CUA session, exact source
   revision and a signed, independently verified executable/build receipt. Verify

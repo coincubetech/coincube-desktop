@@ -1,8 +1,7 @@
 """Draft desktop GUI recovery coordinator. No headless action can pass this suite.
 
-The session-bound CUA adapter is intentionally unavailable until implemented and
-reviewed. The CLI therefore reports BLOCKED rather than importing old receipts,
-executing arbitrary driver commands or counting synthetic state as GUI proof.
+The coordinator requires an authenticated CUA parent. Live stage mappings
+remain gated. Stored receipts and offline workers cannot provide live proof.
 """
 import base64
 from copy import deepcopy
@@ -15,6 +14,7 @@ import subprocess
 import time
 import uuid
 
+from .gui_session import CuaWorker
 from .gui_verify import CHAINS, funding_parent, references, verify_export
 from .state import Blocked, Failed, Journal, atomic_write, digest, private_read
 
@@ -66,7 +66,8 @@ def prerequisite(config):
         checkout = Path(config["checkout"])
         remote = subprocess.check_output(["git", "remote", "get-url", "origin"], cwd=checkout, stderr=subprocess.DEVNULL).decode().strip()
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, stderr=subprocess.DEVNULL).decode().strip()
-        require(remote in ("git@github.com:coincubetech/coincube.git", "https://github.com/coincubetech/coincube.git")
+        require(remote in ("git@github.com:coincubetech/coincube-desktop.git",
+                           "https://github.com/coincubetech/coincube-desktop.git")
                 and head == config["revision"], "SOURCE")
         result = subprocess.run(["git", "merge-base", "--is-ancestor", PREREQUISITE, head], cwd=checkout,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
@@ -74,15 +75,6 @@ def prerequisite(config):
         raise Blocked("GUI_RECOVERY_SOURCE", "The pinned desktop source and recovery prerequisite could not be verified.") from None
     if result.returncode:
         raise Blocked("GUI_RECOVERY_PR1174", "PR #1174's reviewed recovery behavior is not integrated in the pinned app source; no GUI action was attempted.")
-
-
-class CuaWorker:
-    """Reserved real session adapter. Not an executable/receipt import interface."""
-    def connect(self, challenge):
-        raise Blocked("GUI_RECOVERY_CUA_UNAVAILABLE", "The reviewed session-bound desktop CUA worker adapter is not implemented; no GUI action was attempted.")
-
-    def perform(self, request):
-        raise Blocked("GUI_RECOVERY_CUA_UNAVAILABLE", "No desktop CUA session is bound to this run.")
 
 
 def read_identity(path, chain):
@@ -110,8 +102,8 @@ class GuiRecovery:
         self.config = validate_config(config)
         require(type(offline) is bool and (worker is None or offline), "DRIVER_OVERRIDE")
         self.offline = offline
-        self.worker = worker if offline else CuaWorker()
         self.root = Path(directory).absolute()
+        self.worker = worker if offline else CuaWorker(self.root)
         self.journal = Journal(self.root, {"kind": "gui_recovery", "config": config, "offline_selftest": offline})
         self.scope = str(uuid.uuid5(uuid.NAMESPACE_URL, "coincube-gui-recovery/" + str(self.root)))
         self.handshake = None
@@ -119,7 +111,11 @@ class GuiRecovery:
         self.stopped = set()
 
     def close(self):
-        self.journal.close()  # Never deletes profiles, credentials, kits, funding sources or history.
+        try:
+            if not self.offline:
+                self.worker.close()
+        finally:
+            self.journal.close()
 
     def directory(self, chain):
         require(chain in CHAINS, "CHAIN")

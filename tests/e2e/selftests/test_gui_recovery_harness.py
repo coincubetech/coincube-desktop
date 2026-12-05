@@ -27,9 +27,15 @@ def test_config_rejects_alternate_driver_and_receipt_import_paths(config, bad):
     with pytest.raises(Failed): gui.validate_config(config)
 
 
-def test_live_cua_adapter_is_explicitly_unavailable_not_a_success_receipt():
-    worker = gui.CuaWorker()
-    with pytest.raises(Blocked) as error: worker.connect({'nonce': 'fresh'})
+def test_live_cua_adapter_requires_authenticated_parent(tmp_path, monkeypatch):
+    def missing_parent():
+        raise OSError
+
+    monkeypatch.setattr('harness.gui_session.bootstrap_key', missing_parent)
+    worker = gui.CuaWorker(tmp_path)
+    with pytest.raises(Blocked) as error:
+        worker.connect({'version': 1, 'scope': 'scope', 'nonce': 'a' * 32, 'revision': 'b' * 40,
+                        'driver': 'cua_repl', 'chains': list(gui.CHAINS), 'broadcast': False})
     assert error.value.code == 'GUI_RECOVERY_CUA_UNAVAILABLE'
 
 
@@ -39,7 +45,7 @@ def test_live_worker_override_cannot_turn_offline_test_into_acceptance(config, t
 
 def test_missing_prerequisite_blocks_before_any_worker_or_profile(config, tmp_path, monkeypatch):
     monkeypatch.setattr(gui.subprocess, 'check_output', lambda argv, **kwargs:
-        b'git@github.com:coincubetech/coincube.git\n' if 'get-url' in argv else (config['revision']+'\n').encode())
+        b'git@github.com:coincubetech/coincube-desktop.git\n' if 'get-url' in argv else (config['revision']+'\n').encode())
     monkeypatch.setattr(gui.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=1))
     runner = gui.GuiRecovery(config, tmp_path / 'run')
     try:
