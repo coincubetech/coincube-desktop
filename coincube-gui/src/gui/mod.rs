@@ -1310,6 +1310,32 @@ impl GUI {
         task.map(move |message| Message::Pane(target_pane, pane::Message::tab(target_tab, message)))
     }
 
+    fn route_verified_decoy_unlock(
+        &mut self,
+        pane_id: pane_grid::Pane,
+        tab_id: usize,
+        proof: crate::pin_entry::VerifiedDecoyUnlock,
+    ) -> Task<Message> {
+        let (root, cube_id, chain) = proof.origin();
+        if cube_id.is_empty()
+            || !crate::chain::same_path(root, self.config.coincube_directory.path())
+        {
+            return Task::none();
+        }
+        let (target_pane, target_tab) = self.emergency_duress_target(pane_id, tab_id, root, chain);
+        let task = self
+            .panes
+            .get_mut(target_pane)
+            .unwrap()
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == target_tab)
+            .unwrap()
+            .activate_verified_decoy_unlock(proof);
+        self.seal_verified_seed_export_duress_surface(target_pane, target_tab);
+        task.map(move |message| Message::Pane(target_pane, pane::Message::tab(target_tab, message)))
+    }
+
     fn emergency_duress_target(
         &mut self,
         pane_id: pane_grid::Pane,
@@ -2708,6 +2734,36 @@ impl GUI {
                 _ => unreachable!(),
             };
             return Break(self.route_verified_unlock_duress(pane_id, tab_id, proof));
+        }
+        if matches!(
+            &message,
+            Message::Pane(_, pane::Message::Tab(_, inner))
+                if matches!(
+                    inner.as_ref(),
+                    tab::Message::PinEntry(
+                        crate::pin_entry::Message::Classified(_, Ok(crate::pin_entry::Verdict::DecoyUnlock(_)))
+                            | crate::pin_entry::Message::ForkClassified(_, Ok(crate::pin_entry::Verdict::DecoyUnlock(_)))
+                    )
+                )
+        ) {
+            let Message::Pane(pane_id, pane::Message::Tab(tab_id, inner)) = message else {
+                unreachable!()
+            };
+            let tab::Message::PinEntry(classified) = *inner else {
+                unreachable!()
+            };
+            let proof = match classified {
+                crate::pin_entry::Message::Classified(
+                    _,
+                    Ok(crate::pin_entry::Verdict::DecoyUnlock(proof)),
+                )
+                | crate::pin_entry::Message::ForkClassified(
+                    _,
+                    Ok(crate::pin_entry::Verdict::DecoyUnlock(proof)),
+                ) => proof,
+                _ => unreachable!(),
+            };
+            return Break(self.route_verified_decoy_unlock(pane_id, tab_id, proof));
         }
         Continue(message)
     }

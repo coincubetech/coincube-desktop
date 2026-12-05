@@ -1744,6 +1744,9 @@ pub struct ConnectAccountPanel {
     /// The sign-in in progress went through the authenticator step, so the
     /// step rail keeps its Authenticator stop until the account check ends.
     pub signing_in_with_authenticator: bool,
+    /// Optional datadir override used by tests to verify Stealth Decoy Session
+    /// gating without mutating process-global `ACTIVE_DATADIR`.
+    pub(crate) duress_datadir_override: Option<std::path::PathBuf>,
 }
 
 impl ConnectAccountPanel {
@@ -1814,6 +1817,7 @@ impl ConnectAccountPanel {
             your_name_read_pending: false,
             backup_codes_notice: None,
             signing_in_with_authenticator: false,
+            duress_datadir_override: None,
         }
     }
 
@@ -8663,16 +8667,33 @@ impl ConnectAccountPanel {
         }
     }
 
+    /// True when the active datadir (or test override) is currently inside a
+    /// Stealth Decoy Session, where every duress banner, badge, and control
+    /// must stay hidden.
+    pub fn is_decoy_session_active(&self) -> bool {
+        if let Some(root) = self.duress_datadir_override.as_deref() {
+            return crate::services::duress::decoy::active_decoy_cube_id(root).is_some();
+        }
+        crate::dir::CoincubeDirectory::active()
+            .ok()
+            .is_some_and(|dir| {
+                crate::services::duress::decoy::active_decoy_cube_id(dir.path()).is_some()
+            })
+    }
+
     /// Whether any duress surface should be shown: the paid `duress`
-    /// entitlement AND the launch gate. The single source of truth consulted
-    /// by the nav row, the route backstop, the duress view, and the
-    /// enrollment-wizard backstop.
+    /// entitlement AND the launch gate, suppressed completely during a Stealth
+    /// Decoy Session. The single source of truth consulted by the nav row, the
+    /// route backstop, the duress view, and the enrollment-wizard backstop.
     ///
     /// A launch kill-switch like Marketplace — when this is `false` the surface
     /// is *hidden*, not greyed. (The duress *unlock* path — a duress PIN at
     /// unlock — is not a UI surface and is deliberately untouched by this gate;
     /// it must keep working for enrolled accounts regardless. Master I4/I8.)
     pub fn show_duress(&self) -> bool {
+        if self.is_decoy_session_active() {
+            return false;
+        }
         self.is_duress_entitled() && self.duress_gate().on()
     }
 

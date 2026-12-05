@@ -681,7 +681,7 @@ impl PinRequest {
             match attempt {
                 Ok(PinAttempt::Locked(remaining)) => Ok(PinVerdict::Locked(remaining)),
                 Ok(PinAttempt::Classified(PinOutcome::Wrong)) => Ok(PinVerdict::Wrong),
-                Ok(PinAttempt::Classified(PinOutcome::Duress)) => {
+                Ok(PinAttempt::Classified(PinOutcome::Duress | PinOutcome::DecoyUnlock { .. })) => {
                     duress = Some(unlock::throttle::destination_unlock_duress(
                         self.root.path(),
                         &self.origin.cube_id,

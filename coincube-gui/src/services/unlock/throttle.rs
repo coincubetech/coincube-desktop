@@ -193,7 +193,7 @@ pub fn classify_seed_export(
                 Ok(SeedExportAttempt::Words(words))
             }
             Err(SignerError::InvalidPassword) => match super::unlock_blocking(loc, pin) {
-                Ok(PinOutcome::Duress) => {
+                Ok(PinOutcome::Duress | PinOutcome::DecoyUnlock { .. }) => {
                     state.record_success(root, loc.cube_id);
                     Ok(SeedExportAttempt::Duress)
                 }
@@ -309,7 +309,7 @@ fn classify_regular_pin_with(
         root,
         cube_id,
         || match verify()? {
-            PinOutcome::Duress => Ok(PinOutcome::Wrong),
+            PinOutcome::Duress | PinOutcome::DecoyUnlock { .. } => Ok(PinOutcome::Wrong),
             other => Ok(other),
         },
         || Ok(()),
@@ -397,6 +397,16 @@ fn classify_pin_with_guard(
             Ok(PinOutcome::Duress) => {
                 state.record_success(root, cube_id);
                 Ok(PinAttempt::Classified(PinOutcome::Duress))
+            }
+            Ok(PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                signer,
+            }) => {
+                state.record_success(root, cube_id);
+                Ok(PinAttempt::Classified(PinOutcome::DecoyUnlock {
+                    decoy_cube_id,
+                    signer,
+                }))
             }
             Ok(PinOutcome::Wrong) => {
                 validate()?;

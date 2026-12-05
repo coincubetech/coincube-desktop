@@ -1599,6 +1599,10 @@ fn checking_duress_ux<'a>(status: DuressGateStatus) -> Element<'a, ConnectAccoun
 /// `ENROLLMENT_ON_HOLD`. Existing enrollments continue to render armed/disarmed
 /// device status, recovery, and disable controls.
 fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
+    // Stealth Decoy Session: hide all duress status banners, badges, and controls.
+    if state.is_decoy_session_active() {
+        return Column::new().width(Length::Fill).into();
+    }
     // CDSK-4: new setup and its upsell are on hold for every plan. Existing
     // enrollment still exposes PIN status, recovery, and disable controls.
     if crate::services::duress::enroll::ENROLLMENT_ON_HOLD && !state.is_duress_enrolled() {
@@ -6103,6 +6107,65 @@ mod renewal_banner_tests {
         assert!(unknown_view.contains("Disable Duress Mode"));
         assert!(!unknown_view.contains("will not trigger a wipe"));
         assert!(!unknown_view.contains("not armed on this one"));
+    }
+
+    #[test]
+    fn connect_panel_hides_duress_ui_during_decoy_session() {
+        use crate::app::view::shared::landing::capture;
+
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-connect-decoy-hide-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut account = dashboard_panel();
+        account.duress_datadir_override = Some(dir.clone());
+        account.plan.as_mut().unwrap().entitlements.duress = true;
+        account.features.as_mut().unwrap().duress_enabled = Some(true);
+        account.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
+        account.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+
+        assert!(account.show_duress());
+
+        let decoy_state = crate::services::duress::DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_cube_id: Some("decoy-1".to_string()),
+            decoy_session_active: true,
+            ..Default::default()
+        };
+        decoy_state.save(&dir).unwrap();
+
+        assert!(
+            !account.show_duress(),
+            "ConnectAccountPanel::show_duress must return false during Decoy Session"
+        );
+        let view = capture::inspect_wide_content(
+            "duress-decoy-session-hidden",
+            duress_ux(&account),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(
+            !view.contains("Duress")
+                && !view.contains("duress")
+                && !view.contains("Disable Duress Mode"),
+            "duress_ux must render zero duress telltales during Decoy Session"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
