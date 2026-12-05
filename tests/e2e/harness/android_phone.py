@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from xml.etree import ElementTree
 
 from .android_usb import AndroidUI, QA_PACKAGE, V3_BUILDS, _preflight, bounds, require_foreground_build, wired_transport
@@ -49,11 +50,12 @@ def _leaves(nodes):
 
 
 class _Control:
-    def __init__(self, phone, selected, query, *, marker=""):
+    def __init__(self, phone, selected, query, *, marker="", review_guard=None):
         self.phone = phone
         self.selected = dict(selected.attrib)
         self.query = query
         self.marker = marker
+        self.review_guard = review_guard
 
     def get_attribute(self, name):
         if name in ("label", "name"):
@@ -139,7 +141,13 @@ class AndroidPhone(Phone):
         if len(matches) != 1 or dict(matches[0].attrib) != control.selected:
             raise Blocked("ANDROID_CONTROL_CHANGED", "The intended control changed during USB input verification.")
         visible = _labels(nodes)
-        if any(re.fullmatch("[0-9]", value) for value in AndroidUI.values(matches[0])):
+        values = AndroidUI.values(matches[0])
+        approval = "Approve" in values
+        if approval:
+            if control.review_guard is None:
+                raise Blocked("PHONE_REVIEW", "Android approval requires the verified payment review.")
+            control.review_guard(nodes)
+        if any(re.fullmatch("[0-9]", value) for value in values):
             if (self.enrollment_count is None
                     or not {"Enter your PIN", "Create a key on this phone",
                             f"{self.enrollment_count} of 6 digits entered"} <= visible):
@@ -151,7 +159,7 @@ class AndroidPhone(Phone):
             if (proof.get("phase") != "attempted" or scopes != [proof.get("scope")]
                     or not {"Enter PIN", "signing-pin-entry:empty"} <= visible):
                 raise Blocked("STRICT_SCOPE", "The protected Android refresh trigger is no longer on the original empty PIN screen.")
-        if control.marker or visible & {"Enter PIN", "Enter your PIN"}:
+        if approval or control.marker or visible & {"Enter PIN", "Enter your PIN"}:
             self.ui.require_secure(self.identity, deadline=deadline)
         self.ui.tap(matches[0], self.identity, deadline=deadline)
         self.nodes = []
@@ -193,7 +201,10 @@ class AndroidPhone(Phone):
 
     def review_xml(self):
         self.ui.require_secure(self.identity)
-        nodes = self.nodes
+        return self._review_xml(self.nodes)
+
+    @staticmethod
+    def _review_xml(nodes):
         rows = ElementTree.Element("android-review")
         mapped = {n: ElementTree.Element("node", visible="true", label=n.get("content-desc", ""),
                                          value=n.get("text", "")) for n in nodes}
@@ -203,6 +214,33 @@ class AndroidPhone(Phone):
             if node not in children:
                 rows.append(mapped[node])
         return ElementTree.tostring(rows)
+
+    def prepare_v3_approval(self, outputs, payment_rows):
+        if self.strict is None:
+            raise Blocked("STRICT_BINDING", "Android approval requires a strict request binding.")
+        approve = self._matching("Approve", cls=BUTTON)
+        reject = self._matching("Reject", cls=BUTTON)
+        controls = approve(self.nodes)
+        rows = self.v3_review_rows(self._review_xml(self.nodes), outputs)
+        # The review title can scroll out of view while the approval bar stays fixed.
+        title_visible = "Approve this payment?" in _labels(self.nodes)
+        if (len(controls) != 1 or len(reject(self.nodes)) != 1 or not rows
+                or any(payment_rows.get(key) != value for key, value in rows.items())):
+            raise Blocked("PHONE_REVIEW", "The verified Android payment frame must contain the exact review controls and rows.")
+
+        def same_review(nodes):
+            if (len(reject(nodes)) != 1 or ("Approve this payment?" in _labels(nodes)) != title_visible
+                    or self.v3_review_rows(self._review_xml(nodes), outputs) != rows):
+                raise Blocked("PHONE_REVIEW", "The verified Android payment frame changed before approval.")
+
+        control = _Control(self, controls[0], approve, review_guard=same_review)
+
+        def dispatch():
+            deadline = time.monotonic() + 15
+            self.strict.observe()
+            control.click(deadline=deadline)
+
+        return dispatch
 
     def marker_control(self, key, *, button=False):
         def query(nodes):

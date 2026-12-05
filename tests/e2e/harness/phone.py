@@ -473,6 +473,15 @@ class Phone:
     def review_xml(self):
         return self.driver.page_source
 
+    def prepare_v3_approval(self, outputs, payment_rows):
+        process = payment_rows[("process", 0)]
+
+        def same_review_process():
+            if self.process_identity() != process:
+                raise Failed("PHONE_PROCESS", "Mobile changed during approval control lookup.")
+
+        return lambda: self.click("Approve", before_dispatch=same_review_process)
+
     def enter_signing_digit(self, digit, session_id, index):
         self.click(digit)
 
@@ -1222,6 +1231,8 @@ class Phone:
             time.sleep(.3)
         else:
             raise Failed("PHONE_REVIEW", "The phone did not display the expected network, destinations, amounts and fee.")
+        dispatch_approval = (self.prepare_v3_approval(intent["outputs"], payment_rows)
+                             if self.v3 else lambda: self.click("Approve"))
         # One attempted PIN entry per run, including across crashes. Never
         # guess or retry a credential: repeated failures can wipe a signer.
         if artifacts.get("approval_started") and not reapproval:
@@ -1243,13 +1254,7 @@ class Phone:
         journal.artifact("approval_started", True)
         if self.v3 and self.process_identity() != payment_rows[("process", 0)]:
             raise Failed("PHONE_PROCESS", "Mobile changed before approval dispatch.")
-        if self.v3:
-            def same_review_process():
-                if self.process_identity() != payment_rows[("process", 0)]:
-                    raise Failed("PHONE_PROCESS", "Mobile changed during approval control lookup.")
-            self.click("Approve", before_dispatch=same_review_process)
-        else:
-            self.click("Approve")
+        dispatch_approval()
         until = time.monotonic() + timeout
         pin_entered = False
         while time.monotonic() < until:

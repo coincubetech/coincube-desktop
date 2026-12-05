@@ -36,6 +36,7 @@ class AndroidFixture:
         self.taps = []
         self.entered = 0
         self.refreshed = False
+        self.before_approval = False
 
     def identity(self):
         return UID
@@ -55,10 +56,15 @@ class AndroidFixture:
             return [node("Pending Requests"), button(f"{self.network} QA {REQUEST}")]
         if self.route == "review":
             network = "Signet" if self.failure == "network" else self.network
-            amount = 11000 if self.failure == "amount" else OUTPUT["sats"]
-            return [node("Approve this payment?"), button("Back"), button("Approve"),
-                    node(f"Output 1\n{OUTPUT['address']}\n{amount} sats"),
-                    node(f"Network\n{network}"), node(f"Network fee\n{FEE} sats")]
+            amount_changed = self.failure == "amount" or (self.before_approval and self.failure == "late_amount")
+            amount = 11000 if amount_changed else OUTPUT["sats"]
+            controls = [node("Approve this payment?"), button("Back"), button("Approve"), button("Reject")]
+            if self.before_approval and self.failure == "late_control":
+                controls[2].set("bounds", "[60,50][180,210]")
+            if self.before_approval and self.failure == "late_review_missing":
+                return controls
+            return controls + [node(f"Output 1\n{OUTPUT['address']}\n{amount} sats"),
+                               node(f"Network\n{network}"), node(f"Network fee\n{FEE} sats")]
         if self.route == "signed":
             return [node("Signature Submitted")]
         entry = "nonempty" if self.entered else "empty"
@@ -77,7 +83,8 @@ class AndroidFixture:
 
     def require_secure(self, identity, *, deadline=None):
         assert identity == UID
-        if self.failure == "capture" and self.route == "pin":
+        if ((self.failure == "capture" and self.route == "pin")
+                or (self.failure == "late_capture" and self.before_approval and self.route == "review")):
             raise Blocked("ANDROID_SECURE_WINDOW", "Fixture capture protection is absent.")
 
     def tap(self, n, identity, *, deadline=None):
@@ -105,6 +112,10 @@ class AndroidFixture:
     ("testnet4", None, None),
     ("bitcoin-blake2b-testnet4", None, None),
     ("testnet4", "capture", "ANDROID_SECURE_WINDOW"),
+    ("testnet4", "late_capture", "ANDROID_SECURE_WINDOW"),
+    ("testnet4", "late_amount", "PHONE_REVIEW"),
+    ("testnet4", "late_review_missing", "PHONE_REVIEW"),
+    ("testnet4", "late_control", "ANDROID_CONTROL_CHANGED"),
     ("testnet4", "session", "PIN_SESSION"),
     ("bitcoin-blake2b-testnet4", "network", "PHONE_REVIEW"),
     ("testnet4", "amount", "PHONE_REVIEW"),
@@ -137,9 +148,13 @@ def test_android_uses_the_existing_strict_signing_and_pin_contract(tmp_path, mon
             accesses.append(True)
             return "123456"
 
+        def before_approve():
+            ui.before_approval = True
+            return True
+
         def approve():
             phone.approve(REQUEST, intent, FEE, None, journal, 25, pin_provider=pin,
-                          session_id=SESSION, before_approve=lambda: True, before_pin=lambda: True, before_queue=lambda: True)
+                          session_id=SESSION, before_approve=before_approve, before_pin=lambda: True, before_queue=lambda: True)
 
         if code:
             with pytest.raises(Blocked) as error:
@@ -147,7 +162,7 @@ def test_android_uses_the_existing_strict_signing_and_pin_contract(tmp_path, mon
             assert error.value.code == code
             assert accesses == []
             assert ui.entered == 0
-            if failure in ("network", "amount", "not_delivered"):
+            if failure not in ("capture", "session"):
                 assert "Approve" not in ui.taps
             if failure == "not_delivered":
                 assert ui.taps == []
@@ -163,6 +178,15 @@ def test_android_uses_the_existing_strict_signing_and_pin_contract(tmp_path, mon
             assert ui.entered == 6
     finally:
         journal.close()
+
+
+def test_android_approval_rejects_a_generic_button_dispatch():
+    ui = AndroidFixture("Testnet4")
+    ui.route = "review"
+    phone = android_phone.AndroidPhone(ui, UID, 52, "ABCDEF120", "0")
+    with pytest.raises(Blocked, match="requires the verified payment review"):
+        phone.click("Approve")
+    assert ui.taps == []
 
 
 def test_android_configuration_is_explicit_and_strict(tmp_path):
