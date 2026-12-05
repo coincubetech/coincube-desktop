@@ -23,6 +23,24 @@ Connect code through a native test adapter. It does not drive desktop widgets or
 assert the balance shown in Tenshu's window; those visual acceptance checks
 remain separate. The COINCUBE Mobile steps operate the actual iPhone interface.
 
+## Android USB preflight
+
+```sh
+tests/e2e/run --qa-android-preflight /absolute/v3.apk --android-sdk /absolute/android-sdk
+tests/e2e/run --qa-android-smoke /absolute/v3-qa.apk --android-sdk /absolute/android-sdk
+```
+
+Use Android SDK Platform-Tools and Build-Tools 36.0.0 with one authorized
+wired device. Preflight checks the candidate APK and the installed signing
+certificate without installing or resetting the app. It refuses different
+certificates, including certificate rotations that have yet to be validated.
+
+The smoke check starts on the installed isolated QA app's V3 Welcome screen.
+It verifies the installed APK bytes and taps **I have an account** over USB,
+then verifies the public email screen. It never enters credentials or captures
+screenshots. Both commands produce diagnostic evidence only. The full
+strict flow continues to use the Desktop Recovery Kit and iOS signing stages.
+
 ## Fresh flow
 
 1. Verify both public explorers' Testnet4 genesis and production Connect
