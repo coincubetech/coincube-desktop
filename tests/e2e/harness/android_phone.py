@@ -50,12 +50,12 @@ def _leaves(nodes):
 
 
 class _Control:
-    def __init__(self, phone, selected, query, *, marker="", review_guard=None):
+    def __init__(self, phone, selected, query, *, marker="", guard=None):
         self.phone = phone
         self.selected = dict(selected.attrib)
         self.query = query
         self.marker = marker
-        self.review_guard = review_guard
+        self.guard = guard
 
     def get_attribute(self, name):
         if name in ("label", "name"):
@@ -79,7 +79,7 @@ class AndroidPhone(Phone):
         self.network = NETWORKS[network]
         self.device_digest = digest({"usb_serial": serial, "app": QA_PACKAGE, "android_user": user})
         self.nodes = []
-        self.enrollment_count = None
+        self.enrollment_pin = None
 
     def process_identity(self):
         transport = wired_transport(self.ui.device[0])
@@ -143,23 +143,23 @@ class AndroidPhone(Phone):
         visible = _labels(nodes)
         values = AndroidUI.values(matches[0])
         approval = "Approve" in values
-        if approval:
-            if control.review_guard is None:
-                raise Blocked("PHONE_REVIEW", "Android approval requires the verified payment review.")
-            control.review_guard(nodes)
-        if any(re.fullmatch("[0-9]", value) for value in values):
-            if (self.enrollment_count is None
-                    or not {"Enter your PIN", "Create a key on this phone",
-                            f"{self.enrollment_count} of 6 digits entered"} <= visible):
-                raise Blocked("KEY_PIN_UNCERTAIN", "The protected Android signer-creation PIN route changed.")
-            self.enrollment_count = None
+        digit = any(re.fullmatch("[0-9]", value) for value in values)
+        if control.guard is not None:
+            control.guard(nodes)
+        elif approval:
+            raise Blocked("PHONE_REVIEW", "Android approval requires the verified payment review.")
+        elif digit:
+            enrollment = self.enrollment_pin
+            self.enrollment_pin = None
+            if enrollment is None or self._enrollment_frame(nodes, enrollment[0]) != enrollment[1]:
+                raise Blocked("KEY_PIN_UNCERTAIN", "The protected Android signer-creation PIN route or keypad changed.")
         if control.marker:
             proof = self.strict.artifacts.get("strict_home_refresh", {})
             scopes = [_marker(n) for n in nodes if _marker(n).startswith("qa-home-refresh-scope:")]
             if (proof.get("phase") != "attempted" or scopes != [proof.get("scope")]
                     or not {"Enter PIN", "signing-pin-entry:empty"} <= visible):
                 raise Blocked("STRICT_SCOPE", "The protected Android refresh trigger is no longer on the original empty PIN screen.")
-        if approval or control.marker or visible & {"Enter PIN", "Enter your PIN"}:
+        if digit or approval or control.marker or visible & {"Enter PIN", "Enter your PIN"}:
             self.ui.require_secure(self.identity, deadline=deadline)
         self.ui.tap(matches[0], self.identity, deadline=deadline)
         self.nodes = []
@@ -233,7 +233,7 @@ class AndroidPhone(Phone):
                     or self.v3_review_rows(self._review_xml(nodes), outputs) != rows):
                 raise Blocked("PHONE_REVIEW", "The verified Android payment frame changed before approval.")
 
-        control = _Control(self, controls[0], approve, review_guard=same_review)
+        control = _Control(self, controls[0], approve, guard=same_review)
 
         def dispatch():
             deadline = time.monotonic() + 15
@@ -256,45 +256,85 @@ class AndroidPhone(Phone):
         return _Control(self, selected[0], query, marker=key if button else _marker(selected[0]))
 
     def require_empty_pin(self, session_id):
-        super().require_empty_pin(session_id)
-        self.ui.require_secure(self.identity)
+        self._signing_prompt(session_id, empty=True)
 
     def require_v3_empty_key_pin(self, *, entered=0):
-        super().require_v3_empty_key_pin(entered=entered)
+        self.enrollment_pin = None
+        self.labels()
+        frame = self._enrollment_frame(self.nodes, entered)
         self.ui.require_secure(self.identity)
-        self.enrollment_count = entered
+        self.enrollment_pin = entered, frame
 
     def observe_pin_probe(self, session_id, *, empty):
-        if empty:
-            self.require_empty_pin(session_id)
-        else:
-            self._signing_prompt(session_id, empty=False)
+        self._signing_prompt(session_id, empty=empty)
 
-    def _signing_prompt(self, session_id, *, empty):
-        labels = self.labels()
+    def _keypad(self, nodes, code):
+        selections = [self._matching(str(digit))(nodes) for digit in range(10)]
+        if len({matches[0] for matches in selections if len(matches) == 1}) != 10:
+            raise Blocked(code, "The protected Android PIN prompt must have one unique control per digit.")
+        return tuple(matches[0] for matches in selections)
+
+    def _enrollment_frame(self, nodes, entered):
+        labels = _labels(nodes)
+        self.reject_pin_error(labels)
+        counts = {v for v in labels if re.fullmatch(r"[0-9]+ of [0-9]+ digits entered", v)}
+        if ("Enter PIN" in labels or not {"Enter your PIN", "Create a key on this phone"} <= labels
+                or counts != {f"{entered} of 6 digits entered"}):
+            raise Blocked("KEY_PIN_UNCERTAIN", "The protected Android signer-creation PIN progress changed.")
+        return tuple(dict(node.attrib) for node in self._keypad(nodes, "KEY_PIN_UNCERTAIN"))
+
+    def _signing_keypad(self, nodes, session_id, *, empty):
+        labels = _labels(nodes)
         self.reject_pin_error(labels)
         expected = "empty" if empty else "nonempty"
-        if ("Enter PIN" not in labels
-                or {v for v in labels if v.startswith("signing-pin-session:")} != {"signing-pin-session:" + session_id}
-                or {v for v in labels if v.startswith("signing-pin-entry:")} != {"signing-pin-entry:" + expected}
-                or any(len(self.matching_controls(str(digit))) != 1 for digit in range(10))):
+        markers = [_marker(node) for node in nodes]
+        if ("Enter PIN" not in labels or "Enter your PIN" in labels
+                or [v for v in markers if v.startswith("signing-pin-session:")] != ["signing-pin-session:" + session_id]
+                or [v for v in markers if v.startswith("signing-pin-entry:")] != ["signing-pin-entry:" + expected]):
             raise Blocked("PIN_SESSION", "The protected Android PIN challenge or its entry state changed.")
+        return self._keypad(nodes, "PIN_SESSION")
+
+    def _signing_prompt(self, session_id, *, empty):
+        self.labels()
+        keypad = self._signing_keypad(self.nodes, session_id, empty=empty)
         self.ui.require_secure(self.identity)
+        return keypad
+
+    @staticmethod
+    def _require_signing_scope(nodes, scope):
+        markers = [_marker(node) for node in nodes]
+        expected = {
+            "qa-home-refresh-scope:": scope,
+            "qa-home-refresh-status:": "qa-home-refresh-status:completed",
+            "qa-home-refresh-counts:": "qa-home-refresh-counts:requested=1:started=1:completed=1:failed=0",
+        }
+        if any([v for v in markers if v.startswith(prefix)] != [value] for prefix, value in expected.items()):
+            raise Blocked("STRICT_SCOPE", "The Android PIN mount is no longer bound to the completed refresh.")
 
     def enter_signing_digit(self, digit, session_id, index):
-        self._signing_prompt(session_id, empty=index == 0)
-        proof = self.strict.artifacts.get("strict_home_refresh", {})
-        scope = self.strict.marker("qa-home-refresh-scope:")
-        if (proof.get("scope") != scope or proof.get("phase") != "completed"
-                or self.strict.marker("qa-home-refresh-status:") != "qa-home-refresh-status:completed"
-                or self.strict.marker("qa-home-refresh-counts:") !=
-                    "qa-home-refresh-counts:requested=1:started=1:completed=1:failed=0"):
-            raise Blocked("STRICT_SCOPE", "The Android PIN mount is no longer bound to the completed refresh.")
-        # Use one freshly verified keypad directly. Never redirect a PIN
-        # digit to a later route or log the digit in a selector error.
-        control, = self.matching_controls(digit)
-        self.ui.tap(ElementTree.Element("node", control.selected), self.identity)
-        self.nodes = []
+        if self.strict is None or not re.fullmatch("[0-9]", digit):
+            raise Blocked("PIN_SESSION", "Android signing PIN input requires a strict challenge and a valid keypad digit.")
+        artifacts = self.strict.artifacts
+        proof = artifacts.get("strict_home_refresh", {})
+        dispatch = artifacts.get("pin_dispatch_started", {})
+        context = artifacts.get("approval_context", {})
+        scope = proof.get("scope")
+        if (not scope or proof.get("phase") != "completed" or dispatch.get("strict_scope") != scope
+                or dispatch.get("context") != context or context.get("session_id") != session_id):
+            raise Blocked("STRICT_SCOPE", "The Android PIN mount has no durable approval and refresh binding.")
+        empty = index == 0
+        keypad = self._signing_prompt(session_id, empty=empty)
+        self._require_signing_scope(self.nodes, scope)
+        frame = tuple(dict(node.attrib) for node in keypad)
+
+        def same_pin(nodes):
+            current = self._signing_keypad(nodes, session_id, empty=empty)
+            self._require_signing_scope(nodes, scope)
+            if tuple(dict(node.attrib) for node in current) != frame:
+                raise Blocked("PIN_SESSION", "The protected Android signing keypad changed before input.")
+
+        control = _Control(self, keypad[int(digit)], self._matching(digit), guard=same_pin)
+        control.click(deadline=time.monotonic() + 15)
 
 
 @contextmanager

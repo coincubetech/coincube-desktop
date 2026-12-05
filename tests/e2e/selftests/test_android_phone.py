@@ -37,6 +37,8 @@ class AndroidFixture:
         self.entered = 0
         self.refreshed = False
         self.before_approval = False
+        self.checking_pin_dispatch = False
+        self.pin_authorized = False
 
     def identity(self):
         return UID
@@ -67,25 +69,41 @@ class AndroidFixture:
                                node(f"Network\n{network}"), node(f"Network fee\n{FEE} sats")]
         if self.route == "signed":
             return [node("Signature Submitted")]
+        keypad = [button(str(n)) for n in range(10)]
+        if self.route == "enrollment":
+            counts = [node(f"{self.entered} of 6 digits entered")]
+            if self.failure == "enrollment_count":
+                counts.append(node("1 of 6 digits entered"))
+            return [node("Enter your PIN"), node("Create a key on this phone"), *counts, *keypad]
         entry = "nonempty" if self.entered else "empty"
         state, counts = ("completed", (1, 1, 1, 0)) if self.refreshed else ("idle", (0, 0, 0, 0))
-        session = "wrong" if self.failure == "session" else SESSION
+        wrong_session = self.failure == "session" or (self.pin_authorized and self.failure == "late_pin_session")
+        session = "wrong" if wrong_session else SESSION
+        if self.pin_authorized and self.failure == "late_pin_control":
+            keypad[1].set("bounds", "[60,50][180,210]")
+        if self.pin_authorized and self.failure == "late_pin_other_key":
+            keypad[2].set("bounds", "[60,50][180,210]")
+        mount = 2 if self.pin_authorized and self.failure == "late_pin_mount" else 1
         trigger = node(resource=f"{QA_PACKAGE}:id/qa-home-refresh-trigger")
         refresh = button("QA refresh")
         trigger.append(refresh)
         return [node("Enter PIN"), node(resource=f"signing-pin-session:{session}"),
                 node(resource=f"signing-pin-entry:{entry}"),
-                node(resource=f"qa-home-refresh-scope:{SESSION}:1"),
+                node(resource=f"qa-home-refresh-scope:{SESSION}:{mount}"),
                 node(resource=f"qa-home-refresh-status:{state}"),
                 node(resource="qa-home-refresh-counts:" + ":".join(
                     f"{name}={value}" for name, value in zip(("requested", "started", "completed", "failed"), counts))),
-                trigger, refresh, *(button(str(n)) for n in range(10))]
+                trigger, refresh, *keypad]
 
     def require_secure(self, identity, *, deadline=None):
         assert identity == UID
         if ((self.failure == "capture" and self.route == "pin")
                 or (self.failure == "late_capture" and self.before_approval and self.route == "review")):
             raise Blocked("ANDROID_SECURE_WINDOW", "Fixture capture protection is absent.")
+        if self.checking_pin_dispatch:
+            if self.pin_authorized and self.failure == "late_pin_capture":
+                raise Blocked("ANDROID_SECURE_WINDOW", "Fixture capture protection is absent.")
+            self.pin_authorized = True
 
     def tap(self, n, identity, *, deadline=None):
         assert identity == UID
@@ -99,6 +117,8 @@ class AndroidFixture:
             self.route = "pin"
         elif title == "QA refresh":
             self.refreshed = True
+        elif self.route == "enrollment" and title.isdigit():
+            self.entered += 1
         elif self.route == "pin" and title.isdigit():
             assert self.refreshed
             self.entered += 1
@@ -116,6 +136,11 @@ class AndroidFixture:
     ("testnet4", "late_amount", "PHONE_REVIEW"),
     ("testnet4", "late_review_missing", "PHONE_REVIEW"),
     ("testnet4", "late_control", "ANDROID_CONTROL_CHANGED"),
+    ("testnet4", "late_pin_capture", "ANDROID_SECURE_WINDOW"),
+    ("testnet4", "late_pin_control", "ANDROID_CONTROL_CHANGED"),
+    ("testnet4", "late_pin_other_key", "PIN_SESSION"),
+    ("testnet4", "late_pin_session", "PIN_SESSION"),
+    ("testnet4", "late_pin_mount", "STRICT_SCOPE"),
     ("testnet4", "session", "PIN_SESSION"),
     ("bitcoin-blake2b-testnet4", "network", "PHONE_REVIEW"),
     ("testnet4", "amount", "PHONE_REVIEW"),
@@ -152,6 +177,14 @@ def test_android_uses_the_existing_strict_signing_and_pin_contract(tmp_path, mon
             ui.before_approval = True
             return True
 
+        original_digit = phone.enter_signing_digit
+
+        def enter_digit(digit, session_id, index):
+            ui.checking_pin_dispatch = True
+            original_digit(digit, session_id, index)
+
+        monkeypatch.setattr(phone, "enter_signing_digit", enter_digit)
+
         def approve():
             phone.approve(REQUEST, intent, FEE, None, journal, 25, pin_provider=pin,
                           session_id=SESSION, before_approve=before_approve, before_pin=lambda: True, before_queue=lambda: True)
@@ -160,9 +193,19 @@ def test_android_uses_the_existing_strict_signing_and_pin_contract(tmp_path, mon
             with pytest.raises(Blocked) as error:
                 approve()
             assert error.value.code == code
-            assert accesses == []
             assert ui.entered == 0
-            if failure not in ("capture", "session"):
+            if failure.startswith("late_pin_"):
+                assert accesses == [True]
+                assert "pin_dispatch_started" in journal.data["artifacts"]
+                assert "strict_pin_input" not in journal.data["artifacts"]
+                assert ui.taps.count("Approve") == 1
+                with pytest.raises(Blocked, match="earlier approval attempt"):
+                    approve()
+                assert ui.entered == 0
+                assert accesses == [True]
+            else:
+                assert accesses == []
+            if failure not in ("capture", "session") and not failure.startswith("late_pin_"):
                 assert "Approve" not in ui.taps
             if failure == "not_delivered":
                 assert ui.taps == []
@@ -186,6 +229,18 @@ def test_android_approval_rejects_a_generic_button_dispatch():
     phone = android_phone.AndroidPhone(ui, UID, 52, "ABCDEF120", "0")
     with pytest.raises(Blocked, match="requires the verified payment review"):
         phone.click("Approve")
+    assert ui.taps == []
+
+
+def test_android_enrollment_digit_rejects_a_conflicting_progress_row():
+    ui = AndroidFixture("Testnet4")
+    ui.route = "enrollment"
+    phone = android_phone.AndroidPhone(ui, UID, 52, "ABCDEF120", "0")
+    phone.require_v3_empty_key_pin()
+    ui.failure = "enrollment_count"
+    with pytest.raises(Blocked) as error:
+        phone.click("1")
+    assert error.value.code == "KEY_PIN_UNCERTAIN"
     assert ui.taps == []
 
 
