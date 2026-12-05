@@ -3,6 +3,7 @@ from copy import deepcopy
 import base64
 import hashlib
 import json
+import plistlib
 from pathlib import Path
 import struct
 from types import SimpleNamespace
@@ -52,6 +53,39 @@ def test_missing_prerequisite_blocks_before_any_worker_or_profile(config, tmp_pa
         with pytest.raises(Blocked, match='PR #1174'): runner.run(gui.CHAINS[0], 'preflight')
         assert not (runner.root / gui.CHAINS[0]).exists()
     finally: runner.close()
+
+
+def test_live_actor_must_match_the_signed_qa_app(config, monkeypatch):
+    checkout = Path(config["checkout"])
+    output = checkout / "tests/e2e/.local/gui-app"
+    bundle = output / "GUIRecovery.app"
+    binary = bundle / "Contents/MacOS/coincube"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"test-only app fixture")
+    (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "io.coincube.desktop", "CFBundleExecutable": "coincube",
+    }))
+    sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+    receipt = output / "build.json"
+    config["app_receipt"] = str(receipt)
+    atomic_write(receipt, json.dumps({
+        "kind": "actual-QA-GUI-observer-build-v1", "revision": config["revision"],
+        "bundle_id": "io.coincube.desktop", "app_sha256": sha, "app_binary_sha256": sha,
+    }).encode())
+    checked = []
+    monkeypatch.setattr(gui, "signed_identity", lambda *args: checked.append(args))
+
+    assert gui.signed_gui_app(config, sha) == binary
+    assert checked == [(checkout, binary)]
+    with pytest.raises(Failed, match="APP"):
+        gui.signed_gui_app(config, "b" * 64)
+    binary.write_bytes(b"replacement test executable")
+    with pytest.raises(Failed, match="APP"):
+        gui.signed_gui_app(config, sha)
+    assert checked == [(checkout, binary)]
+    config["app_receipt"] = str(receipt.with_name("borrowed.json"))
+    with pytest.raises(Failed, match="APP_PATH"):
+        gui.signed_gui_app(config, sha)
 
 
 @pytest.mark.parametrize('chain', gui.CHAINS)

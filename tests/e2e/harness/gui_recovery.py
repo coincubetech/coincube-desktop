@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 import time
@@ -16,6 +17,7 @@ import uuid
 
 from .gui_session import CuaWorker
 from .gui_verify import CHAINS, funding_parent, references, verify_export
+from .native_recovery import signed_identity
 from .state import Blocked, Failed, Journal, atomic_write, digest, private_read
 
 PREREQUISITE = "9e9a1f25995b4be9a6ab188240a2bf92d5f3209b"
@@ -75,6 +77,34 @@ def prerequisite(config):
         raise Blocked("GUI_RECOVERY_SOURCE", "The pinned desktop source and recovery prerequisite could not be verified.") from None
     if result.returncode:
         raise Blocked("GUI_RECOVERY_PR1174", "PR #1174's reviewed recovery behavior is not integrated in the pinned app source; no GUI action was attempted.")
+
+
+def signed_gui_app(config, expected_sha256):
+    """Bind CUA to the checkout's built QA app and verify it independently."""
+    checkout = Path(config["checkout"]).resolve()
+    output = checkout / "tests/e2e/.local/gui-app"
+    receipt_path = output / "build.json"
+    bundle = output / "GUIRecovery.app"
+    executable = bundle / "Contents/MacOS/coincube"
+    plist_path = bundle / "Contents/Info.plist"
+    require(Path(config["app_receipt"]) == receipt_path and output.resolve() == output
+            and executable.resolve() == executable and plist_path.resolve() == plist_path, "APP_PATH")
+    require(executable.is_file() and plist_path.is_file(), "APP_FILES")
+    try:
+        receipt = json.loads(private_read(receipt_path))
+        metadata = plistlib.loads(plist_path.read_bytes())
+        with executable.open("rb") as stream:
+            observed = hashlib.file_digest(stream, "sha256").hexdigest()
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        raise Blocked("GUI_RECOVERY_APP", "The signed Desktop QA build or its private receipt is unavailable.") from None
+    require(isinstance(receipt, dict) and isinstance(metadata, dict)
+            and receipt.get("kind") == "actual-QA-GUI-observer-build-v1"
+            and receipt.get("revision") == config["revision"]
+            and receipt.get("bundle_id") == metadata.get("CFBundleIdentifier") == "io.coincube.desktop"
+            and metadata.get("CFBundleExecutable") == "coincube"
+            and receipt.get("app_sha256") == receipt.get("app_binary_sha256") == observed == expected_sha256, "APP")
+    signed_identity(checkout, executable)
+    return executable
 
 
 def read_identity(path, chain):
@@ -190,8 +220,7 @@ class GuiRecovery:
                     and hello.get("no_broadcast") is True and hello.get("approved_funding_chains") == list(CHAINS)
                     and re.fullmatch(r"[0-9a-f]{64}", str(hello.get("app_sha256"))), "HANDSHAKE")
             if not self.offline:
-                receipt = json.loads(private_read(self.config["app_receipt"]))
-                require(receipt.get("revision") == self.config["revision"] and receipt.get("app_sha256") == hello["app_sha256"], "APP")
+                signed_gui_app(self.config, hello["app_sha256"])
             if hello.get("cache_isolation") != "fixture_device_secret_quarantine_v1":
                 raise Blocked("GUI_RECOVERY_CACHE_ISOLATION_UNAVAILABLE", "The original Cube-UUID Keychain record cannot be excluded by a fresh app profile alone; a reviewed fixture-only isolator is required.")
             self.handshake = deepcopy(hello)

@@ -16,7 +16,11 @@ session API; this suite does not authorize AppleScript or CGEvent substitutes.
 ## Intended invocation and gates
 
 Copy `gui.example.json` into protected local storage, pin the exact reviewed
-source/app receipt and use a new private run directory:
+source and use a new private run directory. The prototype build places its
+signed QA bundle and its private `build.json` receipt under
+`tests/e2e/.local/gui-app` in the selected checkout. The coordinator requires
+that fixed path and checks the actual executable bytes and signature before
+allowing any GUI stages:
 
 ```sh
 tests/e2e/run --qa-gui-recovery --qa-gui-config /private/gui.json --qa-gui-run-dir /private/gui-run
