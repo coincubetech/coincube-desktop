@@ -12,6 +12,12 @@ import {ProtocolGate} from './gate.mjs';
 
 const MAX = 65536;
 export const AX_MAPPINGS_READY = false;
+export const RUNNER_ENV = Object.freeze({
+  PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+  PYTHONDONTWRITEBYTECODE: '1',
+  PYTHONNOUSERSITE: '1',
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1',
+});
 function need(ok) { if (!ok) throw new Error('gui_session_refused'); }
 export function canonical(value) {
   function ordered(v) {
@@ -147,7 +153,7 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
     Math.max(1,Math.min(initialRemaining,permit.end_wall_ms-Date.now())-10000));
   // Fixed original launcher only. No arbitrary executable or command from config/permit.
   child = spawn('/opt/homebrew/bin/python3.12', argv,
-    {cwd:checkout,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'},stdio:['ignore','ignore','ignore','pipe'],detached:true});
+    {cwd:checkout,env:RUNNER_ENV,stdio:['ignore','ignore','ignore','pipe'],detached:true});
   control.own(child);
   child.stdio[3].on('error',()=>{failed=true;});
   child.stdio[3].end(key); // FD3 key never appears in env, argv, files or model output.

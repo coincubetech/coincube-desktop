@@ -55,7 +55,7 @@ def test_missing_prerequisite_blocks_before_any_worker_or_profile(config, tmp_pa
     finally: runner.close()
 
 
-def test_live_actor_must_match_the_signed_qa_app(config, monkeypatch):
+def test_qa_receipt_must_match_the_signed_bundle_bytes(config, monkeypatch):
     checkout = Path(config["checkout"])
     output = checkout / "tests/e2e/.local/gui-app"
     bundle = output / "GUIRecovery.app"
@@ -75,17 +75,17 @@ def test_live_actor_must_match_the_signed_qa_app(config, monkeypatch):
     checked = []
     monkeypatch.setattr(gui, "signed_identity", lambda *args: checked.append(args))
 
-    assert gui.signed_gui_app(config, sha) == binary
+    assert gui.signed_gui_app_bytes(config, sha) == binary
     assert checked == [(checkout, binary)]
     with pytest.raises(Failed, match="APP"):
-        gui.signed_gui_app(config, "b" * 64)
+        gui.signed_gui_app_bytes(config, "b" * 64)
     binary.write_bytes(b"replacement test executable")
     with pytest.raises(Failed, match="APP"):
-        gui.signed_gui_app(config, sha)
+        gui.signed_gui_app_bytes(config, sha)
     assert checked == [(checkout, binary)]
     config["app_receipt"] = str(receipt.with_name("borrowed.json"))
     with pytest.raises(Failed, match="APP_PATH"):
-        gui.signed_gui_app(config, sha)
+        gui.signed_gui_app_bytes(config, sha)
 
 
 @pytest.mark.parametrize('chain', gui.CHAINS)

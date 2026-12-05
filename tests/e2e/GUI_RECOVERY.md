@@ -19,8 +19,9 @@ Copy `gui.example.json` into protected local storage, pin the exact reviewed
 source and use a new private run directory. The prototype build places its
 signed QA bundle and its private `build.json` receipt under
 `tests/e2e/.local/gui-app` in the selected checkout. The coordinator requires
-that fixed path and checks the actual executable bytes and signature before
-allowing any GUI stages:
+that fixed path and checks signed-byte identity. Live stages additionally need
+a reviewed source-bound build. A matching local receipt supplies a revision
+claim, while codesign establishes the binary signature:
 
 ```sh
 tests/e2e/run --qa-gui-recovery --qa-gui-config /private/gui.json --qa-gui-run-dir /private/gui-run
@@ -44,6 +45,8 @@ clean Desktop checkout that contains the runner. The parent creates a fresh loca
 under a mode-0700 directory derived from the run path. The child receives one
 32-byte authentication key on inherited file descriptor 3. Both sides verify
 bounded, sequenced HMAC frames and the original wall and monotonic deadlines.
+These frames establish session integrity. The Python worker refuses live
+acceptance even if an authenticated peer sends a success response.
 A failure closes the session and retains pending intent for reconciliation.
 The standalone runner reports `GUI_RECOVERY_CUA_UNAVAILABLE` without that
 inherited pipe. The launcher cannot import a prior run or call an external

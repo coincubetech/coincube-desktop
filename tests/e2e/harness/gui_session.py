@@ -156,12 +156,16 @@ class CuaWorker:
                 require(time.time() < self.end_wall and time.clock_gettime(time.CLOCK_MONOTONIC) < self.end_mono)
                 reply = decode(self.key, raw[:-1], self.sequence, operation)
                 require(type(reply) is dict and set(reply) in ({'ok', 'result'}, {'ok', 'code'}))
-                if reply['ok'] is not True:
-                    require(reply['ok'] is False and reply.get('code') == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE')
-                    self.failed = True
-                    raise Blocked(reply['code'], 'The real CUA stage mapping is not implemented; no GUI acceptance is claimed.')
-                require(type(reply.get('result')) is dict)
-                return reply['result']
+                if reply['ok'] is False:
+                    require(reply.get('code') == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE')
+                else:
+                    require(reply['ok'] is True and type(reply.get('result')) is dict)
+                # The parent chooses this FD key. A valid frame proves session
+                # integrity, so the checked-in Python worker must independently
+                # refuse all live acceptance until a reviewed actor is wired.
+                self.failed = True
+                raise Blocked('GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE',
+                              'This checkout has no reviewed live CUA stage mappings.')
         except Blocked:
             raise
         except Exception:
@@ -179,9 +183,7 @@ class CuaWorker:
             self.failed = True
             raise Blocked('GUI_RECOVERY_CUA_UNAVAILABLE', 'No original CUA parent private pipe is attached.') from None
         self.scope = challenge['scope']
-        reply = self.exchange('connect', challenge, 10)
-        self.session = reply.get('session')
-        return reply
+        return self.exchange('connect', challenge, 10)
 
     def perform(self, request):
         try:

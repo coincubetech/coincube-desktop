@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {canonical,encode,decode,endpoint,AX_MAPPINGS_READY} from './session.mjs';
+import {canonical,encode,decode,endpoint,AX_MAPPINGS_READY,RUNNER_ENV} from './session.mjs';
 const key=Buffer.from('unit-test-only-authentication-key!');
 test('canonical authenticated frame and cross-key/sequence refusal',()=>{
  const raw=encode(key,1,'connect',{nonce:'public'}).trimEnd();
@@ -42,4 +42,9 @@ test('actual typed state consumes order/nonce before action and quarantines fail
  assert.throws(()=>wrong.consume({...action,payload:{...action.payload,stage:'funding'}}));
  assert.equal(wrong.failed,true);
 });
-
+test('the reviewed child receives fixed Python and pytest settings', () => {
+ const untrustedSettings = ['PYTHONPATH', 'PYTHONHOME', 'PYTEST_ADDOPTS', 'PYTEST_PLUGINS', 'DYLD_INSERT_LIBRARIES'];
+ assert.ok(untrustedSettings.every(name => !Object.hasOwn(RUNNER_ENV, name)));
+ assert.equal(RUNNER_ENV.PYTHONNOUSERSITE, '1');
+ assert.equal(RUNNER_ENV.PYTEST_DISABLE_PLUGIN_AUTOLOAD, '1');
+});

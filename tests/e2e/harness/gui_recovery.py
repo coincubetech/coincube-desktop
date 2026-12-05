@@ -79,8 +79,8 @@ def prerequisite(config):
         raise Blocked("GUI_RECOVERY_PR1174", "PR #1174's reviewed recovery behavior is not integrated in the pinned app source; no GUI action was attempted.")
 
 
-def signed_gui_app(config, expected_sha256):
-    """Bind CUA to the checkout's built QA app and verify it independently."""
+def signed_gui_app_bytes(config, expected_sha256):
+    """Check signed-byte identity. The local receipt does not attest source provenance."""
     checkout = Path(config["checkout"]).resolve()
     output = checkout / "tests/e2e/.local/gui-app"
     receipt_path = output / "build.json"
@@ -220,7 +220,7 @@ class GuiRecovery:
                     and hello.get("no_broadcast") is True and hello.get("approved_funding_chains") == list(CHAINS)
                     and re.fullmatch(r"[0-9a-f]{64}", str(hello.get("app_sha256"))), "HANDSHAKE")
             if not self.offline:
-                signed_gui_app(self.config, hello["app_sha256"])
+                signed_gui_app_bytes(self.config, hello["app_sha256"])
             if hello.get("cache_isolation") != "fixture_device_secret_quarantine_v1":
                 raise Blocked("GUI_RECOVERY_CACHE_ISOLATION_UNAVAILABLE", "The original Cube-UUID Keychain record cannot be excluded by a fresh app profile alone; a reviewed fixture-only isolator is required.")
             self.handshake = deepcopy(hello)

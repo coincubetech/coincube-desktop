@@ -87,7 +87,11 @@ def test_consumption_precedes_uncertain_exchange():
     assert worker.failed
 
 
-def test_actual_private_socket_authenticated_unavailable_and_no_retry():
+@pytest.mark.parametrize('reply', [
+    {'ok': False, 'code': 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'},
+    {'ok': True, 'result': {'session': 'synthetic', 'real_gui': True}},
+], ids=['official-refusal', 'synthetic-success'])
+def test_private_socket_refuses_even_authenticated_success_without_live_mapping(reply):
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp).resolve(); os.chmod(directory, 0o700)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -102,8 +106,7 @@ def test_actual_private_socket_authenticated_unavailable_and_no_retry():
                 with server.accept()[0] as connection:
                     raw = connection.recv(S.MAX_FRAME)
                     assert S.decode(KEY, raw[:-1], 1, 'connect') == {'unit': True}
-                    connection.sendall(S.encode(KEY, 1, 'connect', {'ok': False,
-                        'code': 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'}))
+                    connection.sendall(S.encode(KEY, 1, 'connect', reply))
             except Exception as error:
                 errors.append(error)
             finally:
@@ -111,8 +114,9 @@ def test_actual_private_socket_authenticated_unavailable_and_no_retry():
         thread = threading.Thread(target=serve); thread.start()
         worker = S.CuaWorker(directory); worker.key = KEY
         with patch.object(S, 'socket_directory', return_value=directory):
-            with pytest.raises(Blocked, match='not implemented'):
+            with pytest.raises(Blocked) as unavailable:
                 worker.exchange('connect', {'unit': True}, 5)
+            assert unavailable.value.code == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'
             with pytest.raises(Blocked, match='no action was replayed'):
                 worker.exchange('connect', {'unit': True}, 5)
         thread.join(5); assert not thread.is_alive() and not errors
