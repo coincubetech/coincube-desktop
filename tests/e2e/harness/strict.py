@@ -16,7 +16,7 @@ def validate_mode(config):
     if "strict_acceptance" in config and (type(mode) is not dict or mode != {"version": 1}
                              or type(mode.get("version")) is not int):
         raise Failed("STRICT_CONFIG", "Strict acceptance must explicitly select version 1.")
-    if mode is not None and config["ios"]["minimum_build"] < 39:
+    if mode is not None and "ios" in config and config["ios"]["minimum_build"] < 39:
         raise Failed("STRICT_BUILD", "Strict acceptance requires a QA Home-refresh build numbered 39 or newer.")
 
 
@@ -62,7 +62,7 @@ class StrictPolicy:
 
     def observe(self, *, pin=False):
         # Never activate: activation can silently relaunch a dead app.
-        if int(self.phone.driver.query_app_state(BUNDLE)) != 4:
+        if getattr(self.phone, "platform", "ios") != "android" and int(self.phone.driver.query_app_state(BUNDLE)) != 4:
             raise Blocked("STRICT_PROCESS", "Strict acceptance requires the original app process in the foreground at each observation.")
         process = self.phone.process_identity()
         observed = {"device": self.phone.device_digest, "build": self.phone.build, "process": process}
@@ -113,9 +113,12 @@ class StrictPolicy:
         while True:
             self.observe()
             labels = self.phone.labels()
-            from appium.webdriver.common.appiumby import AppiumBy
-            modals = self.phone.driver.find_elements(AppiumBy.IOS_PREDICATE,
-                'visible == true AND (type == "XCUIElementTypeAlert" OR type == "XCUIElementTypeSheet")')
+            if getattr(self.phone, "platform", "ios") == "android":
+                modals = self.phone.modal_visible()
+            else:
+                from appium.webdriver.common.appiumby import AppiumBy
+                modals = self.phone.driver.find_elements(AppiumBy.IOS_PREDICATE,
+                    'visible == true AND (type == "XCUIElementTypeAlert" OR type == "XCUIElementTypeSheet")')
             home = (self.phone.public_home(labels) if getattr(self.phone, "v3", False)
                     else {"Home", "Cubes", "Settings", "Add signer key"} <= labels)
             if getattr(self.phone, "v3", False):
@@ -203,6 +206,8 @@ class StrictPolicy:
             time.sleep(1)
 
     def _leaf_controls(self, prefix, *, button=False):
+        if getattr(self.phone, "platform", "ios") == "android":
+            return self.phone.marker_control(prefix, button=button)
         from appium.webdriver.common.appiumby import AppiumBy
         import json
         if button:
@@ -233,7 +238,9 @@ class StrictPolicy:
 
     def read_probe(self, session_id, *, empty=True):
         self.observe()
-        if empty:
+        if getattr(self.phone, "platform", "ios") == "android":
+            self.phone.observe_pin_probe(session_id, empty=empty)
+        elif empty:
             self.phone.require_empty_pin(session_id)
         scope = self.marker("qa-home-refresh-scope:")
         match = re.fullmatch(re.escape("qa-home-refresh-scope:" + session_id + ":") + r"([1-9][0-9]*)", scope)

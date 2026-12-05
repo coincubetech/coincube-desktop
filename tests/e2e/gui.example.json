@@ -2,7 +2,7 @@
   "version": 1,
   "checkout": "/absolute/path/to/pinned-reviewed-desktop-checkout",
   "revision": "0000000000000000000000000000000000000000",
-  "app_receipt": "/absolute/path/to/private-signed-desktop-build-receipt.json",
+  "app_receipt": "/absolute/path/to/pinned-reviewed-desktop-checkout/tests/e2e/.local/gui-app/build.json",
   "driver": {"kind": "cua_repl", "version": 1},
   "developer_mode": true,
   "maximum_fee_sats": 1000,

@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, ProxyHandler
 import uuid
 
+from .android_phone import attach_android, validate_android
 from .clients import EXPLORERS, GENESIS, GRPC, REST, Native, NoRedirect, http, public_transaction
 from .onboarding import Onboarding
 from .phone import attach
@@ -30,12 +31,17 @@ FAUCET = "https://cypherfaucet.com/api/v1/claim"
 
 def phone_state_root(config):
     repo = Path(__file__).resolve().parents[3]
-    return Path(config.get("phone_state_dir", str(repo / "tests/e2e/.local/phone")))
+    default = "android-phone" if "android" in config else "phone"
+    return Path(config.get("phone_state_dir", str(repo / "tests/e2e/.local" / default)))
+
+
+def pinned_qa_build(config):
+    return "android" in config or bool(config.get("ios", {}).get("qa_build"))
 
 
 def validate_config(config):
-    required = {"version", "account_email", "profile_dir", "connect_rest", "connect_grpc", "ios", "amount_sats", "fee_sats"}
-    optional = {"native_binary", "signing_binary", "phone_state_dir", "desktop_session_namespace", "strict_acceptance", "qa_funding", "qa_cleanup", "native_recovery"}
+    required = {"version", "account_email", "profile_dir", "connect_rest", "connect_grpc", "amount_sats", "fee_sats"}
+    optional = {"ios", "android", "native_binary", "signing_binary", "phone_state_dir", "desktop_session_namespace", "strict_acceptance", "qa_funding", "qa_cleanup", "native_recovery"}
     if not required <= set(config) or set(config) - required - optional or config["version"] != 2:
         raise Failed("CONFIG_SCHEMA", "Fresh-run configuration must use schema version 2 without vault or PSBT fixtures.")
     if config["connect_rest"] != REST or config["connect_grpc"] != GRPC:
@@ -50,11 +56,18 @@ def validate_config(config):
     for field, minimum, limit in (("amount_sats", 1_000, 100_000), ("fee_sats", 546, 10_000)):
         if type(config[field]) is not int or not minimum <= config[field] <= limit:
             raise Failed("SPEND_LIMIT", "Fresh-run amount/fee must fit the bounded Testnet4 scenario.")
-    ios = config["ios"]
-    if not {"minimum_build"} <= set(ios) or set(ios) - {"minimum_build", "appium", "xctestrun", "qa_build"}:
-        raise Failed("IOS_CONFIG", "Fresh phone configuration accepts only minimum_build, appium, xctestrun and qa_build.")
-    if type(ios["minimum_build"]) is not int or ios["minimum_build"] < 35:
-        raise Failed("IOS_BUILD", "A Keychain build containing #194 is required.")
+    if ("ios" in config) == ("android" in config):
+        raise Failed("PHONE_CONFIG", "Select either the existing iOS configuration or strict Android USB.")
+    ios = config.get("ios", {})
+    if "android" in config:
+        validate_android(config["android"])
+        if not config.get("strict_acceptance"):
+            raise Failed("ANDROID_CONFIG", "Android QA requires strict acceptance.")
+    else:
+        if not {"minimum_build"} <= set(ios) or set(ios) - {"minimum_build", "appium", "xctestrun", "qa_build"}:
+            raise Failed("IOS_CONFIG", "Fresh phone configuration accepts only minimum_build, appium, xctestrun and qa_build.")
+        if type(ios["minimum_build"]) is not int or ios["minimum_build"] < 35:
+            raise Failed("IOS_BUILD", "A Keychain build containing #194 is required.")
     validate_mode(config)
     if "native_recovery" in config:
         native_recovery.options(config["native_recovery"])
@@ -62,11 +75,11 @@ def validate_config(config):
             raise Failed("NATIVE_RECOVERY_MODE", "Native recovery full-flow gate requires strict mobile acceptance.")
     if "qa_cleanup" in config:
         qa_cleanup.options(config["qa_cleanup"])
-        if not config.get("strict_acceptance") or "qa_build" not in config.get("ios", {}):
+        if not config.get("strict_acceptance") or not pinned_qa_build(config):
             raise Failed("QA_CLEANUP_MODE", "Disposable QA cleanup requires strict acceptance and a pinned QA build.")
     if "qa_funding" in config:
         funding = qa_funding.options(config["qa_funding"])
-        if not config.get("strict_acceptance") or "qa_build" not in config.get("ios", {}):
+        if not config.get("strict_acceptance") or not pinned_qa_build(config):
             raise Failed("QA_FUNDING_MODE", "Automatic QA funding requires strict acceptance.")
         qa_funding.require(funding["maximum_amount_sats"] >= qa_funding.minimum_amount(config), "CAPACITY")
     if "qa_build" in ios:
@@ -282,8 +295,11 @@ class FreshRunner(Runner):
             if (source / "connect.json").exists() or (source / "connect_transport_key").exists():
                 copy_auth(self.config["profile_dir"], self.profile)
         self.provision = Provision(binary, self.profile, self.journal.directory, self.run_id)
-        self.phone = self.stack.enter_context(attach(self.config["ios"], strict=self.strict) if self.strict
-                                              else attach(self.config["ios"]))
+        if "android" in self.config:
+            self.phone = self.stack.enter_context(attach_android(self.config["android"], self.strict))
+        else:
+            self.phone = self.stack.enter_context(attach(self.config["ios"], strict=self.strict) if self.strict
+                                                  else attach(self.config["ios"]))
 
     def stage_authentication(self):
         registered = self.provision.call("bootstrap_auth", expected_email=self.config["account_email"],
@@ -309,6 +325,10 @@ class FreshRunner(Runner):
         store = SecretStore(Provision(self.provision.binary, phone_dir, phone_dir, secret_id), phone_dir / "phone-secrets.keychain.json")
         self.onboarding = Onboarding(self.phone, store, self.artifacts["account_identity"], self.deadline)
         state = store.load()
+        if "android" in self.config and (not state or state.get("identity") != self.onboarding.identity
+                or state.get("verified") is not True or not isinstance(state.get("pin"), str)
+                or not re.fullmatch(r"[0-9]{6}", state["pin"])):
+            raise Blocked("ANDROID_QA_CREDENTIAL", "Android strict QA requires the verified account-and-device-bound PIN already saved in Keychain.")
         if self.strict:
             self.strict.account(self.artifacts["account_identity"])
             if self.strict.requested:
@@ -689,7 +709,7 @@ class FreshRunner(Runner):
                 or type(context.get("build")) is not int or context["build"] < 38
                 or not isinstance(context.get("process"), dict)
                 or type(context["process"].get("pid")) is not int or context["process"]["pid"] <= 0
-                or context["process"].get("bundle_id") != "io.coincube.keychainApp"):
+                or context["process"].get("bundle_id") != getattr(self.phone, "bundle_id", "io.coincube.keychainApp")):
             raise Failed("APPROVAL_CHANGED", "The saved approval context does not match this run and device.")
         return binding
 
@@ -831,7 +851,7 @@ class FreshRunner(Runner):
         return {"run_id": self.run_id,
                 "account_validation": deepcopy(self.artifacts.get("phone_account_validation")),
                 "config_binding": self.journal.data["binding"],
-                "capacity_preflight": bool(self.config["ios"].get("qa_build")),
+                "capacity_preflight": pinned_qa_build(self.config),
                 "funding_preflight": "qa_funding" in self.config}
 
     def stage_phone_setup(self):
@@ -860,7 +880,7 @@ class FreshRunner(Runner):
             self.journal.artifact("phone_account_validation", {
                 "account": self.artifacts["account_identity"], "device": self.phone.device_digest,
                 "process": process, "source": "v3_account_ui"})
-            if self.config["ios"].get("qa_build"):
+            if pinned_qa_build(self.config):
                 self.preflight_capacity()
             if "qa_funding" in self.config:
                 qa_funding.preflight(self)
@@ -881,7 +901,7 @@ class FreshRunner(Runner):
             self.onboarding.wait("Testnet4")
         self.phone.click("Home")
         self.journal.artifact("phone_validation", {**self.phone_validation_identity(), "source": "settings_ui"})
-        if self.config["ios"].get("qa_build"):
+        if pinned_qa_build(self.config):
             self.preflight_capacity()
         if "qa_funding" in self.config:
             qa_funding.preflight(self)

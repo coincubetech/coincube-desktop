@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
@@ -15,12 +16,15 @@ QA_PACKAGE = BUNDLE + ".qa"
 V3_BUILDS = frozenset({51, 52})
 
 
-def _run(*args):
+def _run(*args, deadline=None):
+    timeout = 45 if deadline is None else min(45, deadline - time.monotonic())
+    if timeout <= 0:
+        raise Blocked("ANDROID_TIMEOUT", "The Android USB observation deadline expired.")
     try:
         return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=45, check=True).stdout
+                              timeout=timeout, check=True).stdout
     except (OSError, subprocess.SubprocessError):
-        raise Blocked("ANDROID_TOOL", "An Android SDK or read-only USB command failed.") from None
+        raise Blocked("ANDROID_TOOL", "An Android SDK or USB command failed.") from None
 
 
 def wired_transport(adb):
@@ -147,21 +151,27 @@ class AndroidUI:
     def __init__(self, device):
         self.device = device
 
-    def identity(self):
-        windows = _run(*self.device, "shell", "dumpsys", "window", "displays").decode(errors="replace")
+    def command(self, *args, deadline=None):
+        if deadline is None:
+            return _run(*self.device, *args)
+        return _run(*self.device, *args, deadline=deadline)
+
+    def identity(self, *, deadline=None):
+        windows = self.command("shell", "dumpsys", "window", "displays", deadline=deadline).decode(errors="replace")
         focus = re.findall(r"(?m)^\s*mCurrentFocus=Window\{([0-9a-f]+) u[0-9]+ ([^/]+)/[^}\s]+\}\s*$",
                            windows)
         if len(focus) != 1 or focus[0][1] != QA_PACKAGE:
             raise Blocked("ANDROID_FOREGROUND", "The isolated QA app must hold Android's window focus.")
-        pid = _run(*self.device, "shell", "pidof", QA_PACKAGE).strip()
+        pid = self.command("shell", "pidof", QA_PACKAGE, deadline=deadline).strip()
         if not re.fullmatch(rb"[1-9][0-9]*", pid):
             raise Blocked("ANDROID_PROCESS", "The QA app must have one foreground process.")
         return focus[0][0], pid
 
-    def snapshot(self, identity):
-        if self.identity() != identity:
+    def snapshot(self, identity, *, deadline=None):
+        observe = self.identity if deadline is None else lambda: self.identity(deadline=deadline)
+        if observe() != identity:
             raise Blocked("ANDROID_PROCESS", "The foreground QA app changed.")
-        data = _run(*self.device, "exec-out", "uiautomator", "dump", "/dev/tty")
+        data = self.command("exec-out", "uiautomator", "dump", "/dev/tty", deadline=deadline)
         match = re.search(rb"<hierarchy\b.*?</hierarchy>", data, re.S)
         if not match:
             raise Blocked("ANDROID_ACCESSIBILITY", "Android UI Automator did not expose an accessibility tree.")
@@ -170,7 +180,7 @@ class AndroidUI:
         except ElementTree.ParseError:
             raise Blocked("ANDROID_ACCESSIBILITY", "Android UI Automator returned incomplete accessibility data.") from None
         nodes = [node for node in root.iter("node") if node.get("package") == QA_PACKAGE]
-        if not nodes or self.identity() != identity:
+        if not nodes or observe() != identity:
             raise Blocked("ANDROID_ACCESSIBILITY", "A stable QA accessibility tree could not be observed.")
         return nodes
 
@@ -183,14 +193,43 @@ class AndroidUI:
                     and n.get("class") == "android.widget.Button" and n.get("enabled") == n.get("clickable") == "true"]
         if len(controls) != 1:
             raise Blocked("ANDROID_CONTROL", "The exact enabled V3 public button is missing or ambiguous.")
-        bounds = re.fullmatch(r"\[([0-9]{1,5}),([0-9]{1,5})\]\[([0-9]{1,5}),([0-9]{1,5})\]",
-                              controls[0].get("bounds", ""))
-        if not bounds:
-            raise Blocked("ANDROID_CONTROL", "Android did not report usable button bounds.")
-        left, top, right, bottom = map(int, bounds.groups())
-        if left >= right or top >= bottom or self.identity() != identity:
+        self.tap(controls[0], identity)
+
+    def tap(self, node, identity, *, deadline=None):
+        left, top, right, bottom = bounds(node)
+        process = self.identity() if deadline is None else self.identity(deadline=deadline)
+        if node.get("package") != QA_PACKAGE or process != identity:
             raise Blocked("ANDROID_CONTROL", "The target bounds or the foreground QA app changed.")
-        _run(*self.device, "shell", "input", "touchscreen", "tap", str((left + right) // 2), str((top + bottom) // 2))
+        self.command("shell", "input", "touchscreen", "tap", str((left + right) // 2),
+                     str((top + bottom) // 2), deadline=deadline)
+
+    def require_secure(self, identity, *, deadline=None):
+        windows = self.command("shell", "dumpsys", "window", "windows", deadline=deadline).decode(errors="replace")
+        matches = [block for block in re.split(r"(?m)^\s*Window #\d+ ", windows)
+                   if block.startswith(f"Window{{{identity[0]} ") and QA_PACKAGE + "/" in block.splitlines()[0]]
+        observe = self.identity if deadline is None else lambda: self.identity(deadline=deadline)
+        if (len(matches) != 1 or not re.search(r"(?m)^\s*fl=[^\n]*\bSECURE\b", matches[0])
+                or observe() != identity):
+            raise Blocked("ANDROID_SECURE_WINDOW", "The exact foreground QA window must have screenshot protection enabled.")
+
+
+def bounds(node):
+    match = re.fullmatch(r"\[([0-9]{1,5}),([0-9]{1,5})\]\[([0-9]{1,5}),([0-9]{1,5})\]",
+                         node.get("bounds", ""))
+    if match:
+        left, top, right, bottom = map(int, match.groups())
+        if left < right and top < bottom:
+            return left, top, right, bottom
+    raise Blocked("ANDROID_CONTROL", "Android did not report usable accessibility bounds.")
+
+
+def require_foreground_build(apk, sdk, ui, identity, expected):
+    if ui.identity() != identity:
+        raise Blocked("ANDROID_PROCESS", "The QA app changed during installed-build verification.")
+    observed, device = _preflight(apk, sdk)
+    if (device != ui.device or observed != expected or not observed["installed_matches_candidate"]
+            or ui.identity() != identity):
+        raise Blocked("ANDROID_APK_CHANGED", "The installed QA app or foreground process changed.")
 
 
 def public_smoke(apk, sdk):
@@ -200,14 +239,19 @@ def public_smoke(apk, sdk):
         raise Blocked("ANDROID_SMOKE_BUILD", "The installed isolated QA app must match the candidate APK bytes.")
     ui = AndroidUI(device)
     identity = ui.identity()
+    require_foreground_build(apk, sdk, ui, identity, receipt)
     welcome = ui.snapshot(identity)
     labels = set().union(*(ui.values(n) for n in welcome))
     if not {"Get started", "I have an account"} <= labels:
         raise Blocked("ANDROID_SMOKE_WELCOME", "V3 onboarding must start on its public Welcome screen.")
     ui.tap_button(welcome, "I have an account", identity)
-    email = ui.snapshot(identity)
-    labels = set().union(*(ui.values(n) for n in email))
-    if not {"What's your email?", "Continue"} <= labels or not any(n.get("class") == "android.widget.EditText" for n in email):
-        raise Blocked("ANDROID_SMOKE_EMAIL", "V3 did not navigate to the public email entry screen.")
-    receipt["status"] = "public_v3_smoke_passed"
-    return receipt
+    until = time.monotonic() + 15
+    while time.monotonic() < until:
+        email = ui.snapshot(identity, deadline=until)
+        labels = set().union(*(ui.values(n) for n in email))
+        if ({"What's your email?", "Continue"} <= labels
+                and any(n.get("class") == "android.widget.EditText" for n in email)):
+            require_foreground_build(apk, sdk, ui, identity, receipt)
+            return {**receipt, "status": "public_v3_smoke_passed"}
+        time.sleep(.25)
+    raise Blocked("ANDROID_SMOKE_EMAIL", "V3 did not navigate to the public email entry screen.")
