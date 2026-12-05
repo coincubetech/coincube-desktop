@@ -3,6 +3,7 @@ from copy import deepcopy
 import base64
 import hashlib
 import json
+import plistlib
 from pathlib import Path
 import struct
 from types import SimpleNamespace
@@ -27,9 +28,15 @@ def test_config_rejects_alternate_driver_and_receipt_import_paths(config, bad):
     with pytest.raises(Failed): gui.validate_config(config)
 
 
-def test_live_cua_adapter_is_explicitly_unavailable_not_a_success_receipt():
-    worker = gui.CuaWorker()
-    with pytest.raises(Blocked) as error: worker.connect({'nonce': 'fresh'})
+def test_live_cua_adapter_requires_authenticated_parent(tmp_path, monkeypatch):
+    def missing_parent():
+        raise OSError
+
+    monkeypatch.setattr('harness.gui_session.bootstrap_key', missing_parent)
+    worker = gui.CuaWorker(tmp_path)
+    with pytest.raises(Blocked) as error:
+        worker.connect({'version': 1, 'scope': 'scope', 'nonce': 'a' * 32, 'revision': 'b' * 40,
+                        'driver': 'cua_repl', 'chains': list(gui.CHAINS), 'broadcast': False})
     assert error.value.code == 'GUI_RECOVERY_CUA_UNAVAILABLE'
 
 
@@ -39,13 +46,46 @@ def test_live_worker_override_cannot_turn_offline_test_into_acceptance(config, t
 
 def test_missing_prerequisite_blocks_before_any_worker_or_profile(config, tmp_path, monkeypatch):
     monkeypatch.setattr(gui.subprocess, 'check_output', lambda argv, **kwargs:
-        b'git@github.com:coincubetech/coincube.git\n' if 'get-url' in argv else (config['revision']+'\n').encode())
+        b'git@github.com:coincubetech/coincube-desktop.git\n' if 'get-url' in argv else (config['revision']+'\n').encode())
     monkeypatch.setattr(gui.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=1))
     runner = gui.GuiRecovery(config, tmp_path / 'run')
     try:
         with pytest.raises(Blocked, match='PR #1174'): runner.run(gui.CHAINS[0], 'preflight')
         assert not (runner.root / gui.CHAINS[0]).exists()
     finally: runner.close()
+
+
+def test_qa_receipt_must_match_the_signed_bundle_bytes(config, monkeypatch):
+    checkout = Path(config["checkout"])
+    output = checkout / "tests/e2e/.local/gui-app"
+    bundle = output / "GUIRecovery.app"
+    binary = bundle / "Contents/MacOS/coincube"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"test-only app fixture")
+    (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "io.coincube.desktop", "CFBundleExecutable": "coincube",
+    }))
+    sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+    receipt = output / "build.json"
+    config["app_receipt"] = str(receipt)
+    atomic_write(receipt, json.dumps({
+        "kind": "actual-QA-GUI-observer-build-v1", "revision": config["revision"],
+        "bundle_id": "io.coincube.desktop", "app_sha256": sha, "app_binary_sha256": sha,
+    }).encode())
+    checked = []
+    monkeypatch.setattr(gui, "signed_identity", lambda *args: checked.append(args))
+
+    assert gui.signed_gui_app_bytes(config, sha) == binary
+    assert checked == [(checkout, binary)]
+    with pytest.raises(Failed, match="APP"):
+        gui.signed_gui_app_bytes(config, "b" * 64)
+    binary.write_bytes(b"replacement test executable")
+    with pytest.raises(Failed, match="APP"):
+        gui.signed_gui_app_bytes(config, sha)
+    assert checked == [(checkout, binary)]
+    config["app_receipt"] = str(receipt.with_name("borrowed.json"))
+    with pytest.raises(Failed, match="APP_PATH"):
+        gui.signed_gui_app_bytes(config, sha)
 
 
 @pytest.mark.parametrize('chain', gui.CHAINS)
