@@ -2,6 +2,7 @@
 from hashlib import file_digest
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
@@ -67,13 +68,14 @@ def _installed_apk(device, user, package, apksigner):
     if ("package:" + package).encode() not in packages.splitlines():
         return None
     paths = _run(*device, "shell", "pm", "path", "--user", user, package).decode(errors="replace").splitlines()
-    bases = [line.removeprefix("package:") for line in paths
-             if re.fullmatch(r"package:/data/app/(?:[A-Za-z0-9_.~+=-]+/)+base\.apk", line)]
-    if len(bases) != 1:
+    if len(paths) > 1:
+        raise Blocked("ANDROID_INSTALLED_SPLIT", "Android admission requires a standalone installed APK.")
+    if not paths or not re.fullmatch(r"package:/data/app/(?:[A-Za-z0-9_.~+=-]+/)+base\.apk", paths[0]):
         raise Blocked("ANDROID_INSTALLED_APK", "The installed package's base APK could not be verified.")
+    base = paths[0].removeprefix("package:")
     with TemporaryDirectory(prefix="coincube-qa-apk-") as directory:
         local = Path(directory) / "installed.apk"
-        _run(*device, "pull", bases[0], local)
+        _run(*device, "pull", base, local)
         return _certificate(apksigner, local), _apk_sha256(local)
 
 
@@ -99,6 +101,16 @@ def _preflight(apk, sdk):
     apk, sdk = Path(apk), Path(sdk)
     if not apk.is_absolute() or not sdk.is_absolute() or not apk.is_file():
         raise Blocked("ANDROID_APK_CONFIG", "Use absolute paths to the candidate APK and Android SDK.")
+    with TemporaryDirectory(prefix="coincube-qa-candidate-") as directory:
+        candidate = Path(directory) / "candidate.apk"
+        try:
+            shutil.copyfile(apk, candidate)
+        except OSError:
+            raise Blocked("ANDROID_APK_CONFIG", "The candidate APK could not be copied for verification.") from None
+        return _check_candidate(candidate, sdk)
+
+
+def _check_candidate(apk, sdk):
     adb = sdk / "platform-tools/adb"
     tools = sdk / "build-tools/36.0.0"
     transport = wired_transport(adb)

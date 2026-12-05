@@ -42,7 +42,7 @@ def test_preflight_refuses_incompatible_update_without_touching_apps(monkeypatch
         elif command[1:3] == ["dump", "badging"]:
             output = b"package: name='io.coincube.keychainApp' versionCode='52' versionName='1.1.1'\n"
         elif command[1:3] == ["verify", "--print-certs"]:
-            digest = "a" * 64 if command[-1] == str(apk) else "b" * 64
+            digest = "a" * 64 if Path(command[-1]).name == "candidate.apk" else "b" * 64
             output = f"Signer #1 certificate SHA-256 digest: {digest}\n".encode()
         elif command[1:] == ["-t", "6", "shell", "am", "get-current-user"]:
             output = b"0\n"
@@ -105,3 +105,32 @@ def test_tap_refuses_duplicate_controls(monkeypatch):
     with pytest.raises(Blocked) as error:
         android_usb.AndroidUI(("adb", "-t", "5")).tap_button([control, control], "I have an account", ("f01", b"42"))
     assert error.value.code == "ANDROID_CONTROL"
+
+
+def test_candidate_verification_uses_one_private_snapshot(monkeypatch, tmp_path):
+    apk = tmp_path / "input.apk"
+    apk.write_bytes(b"before rebuild")
+
+    def inspect(candidate, sdk):
+        assert sdk == tmp_path / "sdk"
+        assert candidate != apk and candidate.parent.stat().st_mode & 0o077 == 0
+        apk.write_bytes(b"after rebuild")
+        assert candidate.read_bytes() == b"before rebuild"
+        return {"status": "preflight_only"}, ("adb", "-t", "5")
+
+    monkeypatch.setattr(android_usb, "_check_candidate", inspect)
+    assert android_usb.preflight(apk, tmp_path / "sdk") == {"status": "preflight_only"}
+
+
+def test_installed_split_packages_are_not_bound_by_the_base_digest(monkeypatch):
+    def run(*command):
+        if "list" in command:
+            return b"package:io.coincube.keychainApp.qa\n"
+        if "path" in command:
+            return b"package:/data/app/fixture/base.apk\npackage:/data/app/fixture/split_config.arm64.apk\n"
+        pytest.fail("Split APKs must be refused before pulling or hashing the base.")
+
+    monkeypatch.setattr(android_usb, "_run", run)
+    with pytest.raises(Blocked) as error:
+        android_usb._installed_apk(("adb", "-t", "5"), "0", android_usb.QA_PACKAGE, "apksigner")
+    assert error.value.code == "ANDROID_INSTALLED_SPLIT"
