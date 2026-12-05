@@ -38,8 +38,36 @@ certificates, including certificate rotations that have yet to be validated.
 The smoke check starts on the installed isolated QA app's V3 Welcome screen.
 It verifies the installed APK bytes and taps **I have an account** over USB,
 then verifies the public email screen. It never enters credentials or captures
-screenshots. Both commands produce diagnostic evidence only. The full
-strict flow continues to use the Desktop Recovery Kit and iOS signing stages.
+screenshots. These two diagnostic commands do not produce strict signing
+evidence.
+
+For strict Android signing, replace the `ios` object in the private
+workstation configuration with this shape:
+
+```json
+"android": {
+  "apk": "/absolute/path/to/approved-v3-qa.apk",
+  "apk_sha256": "<full reviewed APK SHA-256>",
+  "sdk": "/absolute/path/to/android-sdk",
+  "minimum_build": 52
+}
+```
+
+Use the installed standalone `io.coincube.keychainApp.qa` app, open at V3 Home
+with the disposable account and its verified, Android-device-bound PIN saved
+in the macOS Data Protection Keychain. Set `phone_state_dir` to that Android
+QA record's parent directory if it is outside
+`tests/e2e/.local/android-phone`. Use exactly one authorized wired Android
+phone and keep its screen unlocked. The runner verifies the app bytes and
+focus over USB. It treats installing the build and provisioning the disposable
+account as workstation setup.
+
+The Android signing adapter uses the existing strict delivery, review,
+Home refresh and one-attempt PIN checks. Android window screenshot protection
+must be active during review and PIN input. The fresh runner's funding and
+broadcast path covers ordinary Bitcoin Testnet4. Two-chain GUI Recovery Kit
+acceptance additionally requires the live Desktop recovery driver and the
+Blake2b transaction path.
 
 ## Fresh flow
 

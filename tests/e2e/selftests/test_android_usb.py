@@ -89,8 +89,8 @@ def test_smoke_taps_one_enabled_v3_button_without_entering_email(monkeypatch):
         Element("node", {"text": "Continue"}),
         Element("node", {"class": "android.widget.EditText"}),
     ]
-    screens = iter((welcome, email))
-    monkeypatch.setattr(android_usb.AndroidUI, "snapshot", lambda *_: next(screens))
+    screens = iter((welcome, welcome, email))
+    monkeypatch.setattr(android_usb.AndroidUI, "snapshot", lambda *_, **kwargs: next(screens))
     commands = []
     monkeypatch.setattr(android_usb, "_run", lambda *args: commands.append(args))
 
@@ -134,3 +134,29 @@ def test_installed_split_packages_are_not_bound_by_the_base_digest(monkeypatch):
     with pytest.raises(Blocked) as error:
         android_usb._installed_apk(("adb", "-t", "5"), "0", android_usb.QA_PACKAGE, "apksigner")
     assert error.value.code == "ANDROID_INSTALLED_SPLIT"
+
+
+@pytest.mark.parametrize("changed_at", [2, 3])
+def test_smoke_rechecks_installed_bytes_in_the_original_process(monkeypatch, changed_at):
+    expected = {"package": android_usb.QA_PACKAGE, "installed_matches_candidate": True, "apk_sha256": "a" * 64}
+    calls = []
+
+    def preflight(*_):
+        calls.append("build")
+        observed = dict(expected)
+        if len(calls) == changed_at:
+            observed["apk_sha256"] = "b" * 64
+        return observed, ("adb", "-t", "5")
+
+    monkeypatch.setattr(android_usb, "_preflight", preflight)
+    monkeypatch.setattr(android_usb.AndroidUI, "identity", lambda _: ("f01", b"42"))
+    welcome = [Element("node", {"text": "Get started\nI have an account"})]
+    email = [Element("node", {"text": "What's your email?\nContinue", "class": "android.widget.EditText"})]
+    screens = iter((welcome, email))
+    monkeypatch.setattr(android_usb.AndroidUI, "snapshot", lambda *_, **kwargs: next(screens))
+    taps = []
+    monkeypatch.setattr(android_usb.AndroidUI, "tap_button", lambda *_: taps.append(True))
+
+    with pytest.raises(Blocked, match="installed QA app or foreground process changed"):
+        android_usb.public_smoke("fixture.apk", "/sdk")
+    assert taps == ([] if changed_at == 2 else [True])
