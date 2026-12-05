@@ -27,6 +27,28 @@ pub fn regtest_wallet(
 ) -> (Config, DaemonHandle) {
     wallet_on_chain(root, descriptor, bitcoin::Network::Regtest.into())
 }
+
+/// Reproduce the backend mutex contention of a scan without contacting a node.
+/// Release by sending or dropping the sender. The timeout bounds a test that
+/// accidentally waits for its own scan to finish.
+pub fn hold_backend_lock(
+    handle: &DaemonHandle,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let DaemonHandle::Controller { control, .. } = handle else {
+        panic!("the test fixture starts an embedded daemon");
+    };
+    let bitcoin = control.bitcoin.clone();
+    let (locked, acquired) = std::sync::mpsc::sync_channel(0);
+    let (release, released) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = bitcoin.lock().unwrap();
+        locked.send(()).unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(10));
+    });
+    acquired.recv_timeout(Duration::from_secs(10)).unwrap();
+    (release, holder)
+}
+
 /// Simulate an input disappearing from the disposable wallet's coin set.
 /// Test-only: this changes only the fixture's SQLite database, never a node.
 pub fn remove_coin(root: &std::path::Path, outpoint: bitcoin::OutPoint) {

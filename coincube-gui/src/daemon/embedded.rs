@@ -552,12 +552,18 @@ impl Daemon for EmbeddedDaemon {
     }
 
     async fn start_rescan(&self, t: u32) -> Result<(), DaemonError> {
-        self.command(|daemon| {
-            daemon
+        let mut handle = self.handle.clone().lock_owned().await;
+        // The poller can hold the backend lock during its initial scan. Keep
+        // the command serialized with shutdown without blocking the UI thread.
+        tokio::task::spawn_blocking(move || match handle.as_mut() {
+            Some(DaemonHandle::Controller { control, .. }) => control
                 .start_rescan(t)
-                .map_err(|e| DaemonError::Unexpected(e.to_string()))
+                .map_err(|e| DaemonError::Unexpected(e.to_string())),
+            Some(_) => Err(DaemonError::ClientNotSupported),
+            None => Err(DaemonError::DaemonStopped),
         })
         .await
+        .map_err(|e| DaemonError::Unexpected(format!("Rescan worker failed: {e}")))?
     }
 
     async fn replay_wallet_records(&self) -> Result<(), DaemonError> {
@@ -615,6 +621,68 @@ impl Daemon for EmbeddedDaemon {
     async fn get_labels_bip329(&self, offset: u32, limit: u32) -> Result<Labels, DaemonError> {
         self.command(|daemon| Ok(daemon.get_labels_bip329(offset, limit).labels))
             .await
+    }
+}
+
+#[cfg(test)]
+mod rescan_tests {
+    use super::*;
+    use std::{
+        future::Future,
+        str::FromStr,
+        task::{Context, Waker},
+        time::Duration,
+    };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rescan_yields_during_backend_contention_and_serializes_shutdown_after_cancellation() {
+        use coincube_core::descriptors::{CoincubeDescriptor, CoincubePolicy, PathInfo};
+        use coincube_core::miniscript::descriptor::DescriptorPublicKey;
+
+        let owner = DescriptorPublicKey::from_str("[aabbccdd]xpub68JJTXc1MWK8KLW4HGLXZBJknja7kDUJuFHnM424LbziEXsfkh1WQCiEjjHw4zLqSUm4rvhgyGkkuRowE9tCJSgt3TQB5J3SKAbZ2SdcKST/<0;1>/*").unwrap();
+        let recovery = DescriptorPublicKey::from_str("[aabbccdd]xpub68JJTXc1MWK8PEQozKsRatrUHXKFNkD1Cb1BuQU9Xr5moCv87anqGyXLyUd4KpnDyZgo3gz4aN1r3NiaoweFW8UutBsBbgKHzaD5HkTkifK/<0;1>/*").unwrap();
+        let descriptor = CoincubeDescriptor::new(
+            CoincubePolicy::new_legacy(
+                PathInfo::Single(owner),
+                std::collections::BTreeMap::from([(144, PathInfo::Single(recovery))]),
+            )
+            .unwrap(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (config, handle) = coincubed::mcp_test_fixture::wallet(dir.path(), descriptor);
+        let (release, holder) = coincubed::mcp_test_fixture::hold_backend_lock(&handle);
+        let daemon = EmbeddedDaemon::from_regtest_handle(config, handle);
+
+        let mut rescan = Box::pin(daemon.start_rescan(1_231_006_505));
+        let rescan_poll = rescan
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        drop(rescan);
+        let guard_held_after_cancel = daemon.handle.try_lock().is_err();
+        let mut stop = Box::pin(daemon.stop());
+        let stop_poll = stop.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+
+        drop(release);
+        holder.join().unwrap();
+        if stop_poll.is_pending() {
+            tokio::time::timeout(Duration::from_secs(10), stop)
+                .await
+                .expect("shutdown resumes once the backend unlocks")
+                .unwrap();
+        }
+        assert!(
+            rescan_poll.is_pending(),
+            "rescan must yield on its first poll"
+        );
+        assert!(
+            guard_held_after_cancel,
+            "the blocking worker must retain the lifecycle guard"
+        );
+        assert!(stop_poll.is_pending(), "shutdown must wait for the worker");
+        assert!(matches!(
+            daemon.start_rescan(1_231_006_505).await,
+            Err(DaemonError::DaemonStopped)
+        ));
     }
 }
 
