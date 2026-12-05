@@ -6,7 +6,7 @@
 //! queue + journal together drive both the POST and the wipe to completion on
 //! next launch.
 //!
-//! It lives at `duress-queue.json` in the data-directory root and is **never**
+//! It lives at [`DURESS_QUEUE_FILE`] in the data-directory root and is **never**
 //! touched by [`CubeWiper`](super::wipe::CubeWiper).
 //!
 //! Phase 4 adds the background drain loop (exponential backoff on launch and
@@ -101,7 +101,7 @@ impl DuressQueue {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         // A nonempty queue creates the device key. An empty queue does not,
         // so saving "nothing pending" on a fresh install does not plant
-        // `duress.key`.
+        // `DEVICE_KEY_FILE`.
         let bytes = super::cipher::seal_json(dir, &json, !items.is_empty())?;
         super::write_bytes_atomic(self.path.as_path(), &bytes)
     }

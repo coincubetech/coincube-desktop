@@ -77,9 +77,11 @@
 //!
 //! # What this still does not hide
 //!
-//! `duress-state.json` is sealed under `duress.key` once enrollment is written,
-//! so `enrolled: true` is not plaintext. The presence of `duress.key` at the
-//! datadir root still says a device key was minted. What the decoy buys is a
+//! [`DURESS_STATE_FILE`](crate::services::duress::DURESS_STATE_FILE) is sealed
+//! under [`DEVICE_KEY_FILE`](crate::services::duress::cipher::DEVICE_KEY_FILE)
+//! once enrollment is written, so `enrolled: true` is not plaintext. The
+//! presence of that key file at the datadir root still says a device key was
+//! minted. What the decoy buys is a
 //! `mnemonics/` folder that is uniform on its own — the case where an attacker
 //! sees the Cube's files without the root, or is timing a running process
 //! rather than reading a disk.

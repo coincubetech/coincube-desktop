@@ -14,14 +14,18 @@
 //!
 //! **Never** wiped (these live at the data-directory root, outside the Cube
 //! roots, and are what make recovery and the eventual `POST` possible):
-//! `duress-state.json`, `duress-queue.json`, `duress.key`,
-//! `duress-wipe.journal`, and the cached Connect auth under `connect/`.
+//! [`DURESS_STATE_FILE`](super::DURESS_STATE_FILE),
+//! [`DURESS_QUEUE_FILE`](super::DURESS_QUEUE_FILE),
+//! [`DEVICE_KEY_FILE`](super::cipher::DEVICE_KEY_FILE),
+//! [`WIPE_JOURNAL_FILE`](super::journal::WIPE_JOURNAL_FILE), and the cached
+//! Connect auth under `connect/`.
 //!
 //! Connect tokens stay on purpose. The cryptic screen calls `get_duress_state`
 //! with the cached session before it asks for a credential; wiping the tokens
 //! would leave that check with no session and trap the user on the screen.
-//! Enrollment itself is not stored as grep-able JSON: `duress-state.json` and
-//! a nonempty queue are sealed with `duress.key`.
+//! Enrollment itself is not stored as grep-able JSON:
+//! [`DURESS_STATE_FILE`](super::DURESS_STATE_FILE) and a nonempty queue are
+//! sealed with [`DEVICE_KEY_FILE`](super::cipher::DEVICE_KEY_FILE).
 //!
 //! Secure-erase guarantees on SSDs are weak (wear-levelling relocates blocks),
 //! so the zero-overwrite is defence-in-depth layered on top of the
@@ -68,8 +72,9 @@ impl CubeWiper {
         self.execute_with_journal_policy(true)
     }
 
-    /// Runs the wipe with explicit control over whether `duress-wipe.journal`
-    /// is cleared once all targets are obliterated.
+    /// Runs the wipe with explicit control over whether
+    /// [`WIPE_JOURNAL_FILE`](super::journal::WIPE_JOURNAL_FILE) is cleared once
+    /// all targets are obliterated.
     ///
     /// Pass `clear_journal = false` when the caller cannot guarantee that
     /// durable lock state (`active = true`) is saved or that all sibling
@@ -101,7 +106,8 @@ impl CubeWiper {
         self.complete_if_pending_with_policy(true)
     }
 
-    /// Completes an interrupted wipe, clearing `duress-wipe.journal` only when
+    /// Completes an interrupted wipe, clearing
+    /// [`WIPE_JOURNAL_FILE`](super::journal::WIPE_JOURNAL_FILE) only when
     /// `clear_journal` is `true` and every target was obliterated cleanly.
     pub fn complete_if_pending_with_policy(&self, clear_journal: bool) -> io::Result<bool> {
         if !self.journal.is_pending() {
@@ -299,8 +305,8 @@ mod tests {
         write_file(&cube_root.join("cube_b").join("wallet.db"), b"SECRET-B");
 
         // Files that must survive: duress stores at the root.
-        write_file(&root.join("duress-queue.json"), b"[{...}]");
-        write_file(&root.join("duress-state.json"), b"{...}");
+        write_file(&root.join(super::super::DURESS_QUEUE_FILE), b"[{...}]");
+        write_file(&root.join(super::super::DURESS_STATE_FILE), b"{...}");
 
         let journal = WipeJournal::new(&root);
         journal.mark_pending_activation("acct_1").unwrap();
@@ -310,8 +316,8 @@ mod tests {
         assert!(!cube_root.exists(), "cube data root must be gone");
         assert!(!journal.is_pending(), "journal marker must be cleared");
         // Survivors intact.
-        assert!(root.join("duress-queue.json").exists());
-        assert!(root.join("duress-state.json").exists());
+        assert!(root.join(super::super::DURESS_QUEUE_FILE).exists());
+        assert!(root.join(super::super::DURESS_STATE_FILE).exists());
 
         // Penetration check: the known cube string must not appear anywhere
         // under the data root.

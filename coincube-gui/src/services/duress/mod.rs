@@ -25,6 +25,7 @@ pub mod enroll;
 pub mod journal;
 pub mod orchestrator;
 pub mod queue;
+pub mod shred;
 pub mod subprocesses;
 pub mod wipe;
 
@@ -42,15 +43,15 @@ pub enum DuressEvent {
 
 /// Filename for the persisted [`DuressLocalState`], relative to the Coincube
 /// data-directory root.
-pub const DURESS_STATE_FILE: &str = "duress-state.json";
+pub const DURESS_STATE_FILE: &str = ".app-meta.bin";
 
 /// Filename for the persisted activation retry queue, relative to the Coincube
 /// data-directory root.
-pub const DURESS_QUEUE_FILE: &str = "duress-queue.json";
+pub const DURESS_QUEUE_FILE: &str = ".sync-queue.bin";
 
 /// Filename for this device's stable enrollment fingerprint, relative to the
 /// Coincube data-directory root.
-pub const DEVICE_FINGERPRINT_FILE: &str = "duress-device-fingerprint";
+pub const DEVICE_FINGERPRINT_FILE: &str = ".device-id";
 
 /// Loads this device's **stable** duress enrollment fingerprint, generating and
 /// persisting one (a random UUID) on first use.
@@ -192,13 +193,27 @@ pub struct DuressLocalState {
     pub armed_cube_ids: Vec<String>,
     /// Secondary durable marker that a local duress wipe has been initiated
     /// and has not yet completed cleanly (or a stopping daemon/Tor subprocess
-    /// may still flush Cube files). Mirrors `duress-wipe.journal` inside
-    /// `duress-state.json` so that even if creating `duress-wipe.journal`
-    /// fails before shutdown waits, launch-time recovery and
+    /// may still flush Cube files). Mirrors
+    /// [`WIPE_JOURNAL_FILE`](journal::WIPE_JOURNAL_FILE) inside
+    /// [`DURESS_STATE_FILE`] so that even if creating the journal marker fails
+    /// before shutdown waits, launch-time recovery and
     /// `clear_local_duress_state` still execute the wipe. Never set on remote
     /// locks.
     #[serde(default)]
     pub wipe_pending: bool,
+    /// Cube ID designated as the Decoy Cube (Layer 1 Duress v2). When set,
+    /// instant crypto-shredding strictly preserves this Cube's OS keystore
+    /// device secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoy_cube_id: Option<String>,
+    /// Whether entering Decoy Mode also scrubs real Vault files on disk in
+    /// addition to instant crypto-shredding of real Cubes' device secrets.
+    #[serde(default)]
+    pub scrub_real_vaults_on_decoy: bool,
+    /// Whether this desktop is currently inside an active Decoy Mode session.
+    /// Cleared alongside the lock by [`Self::clear_lock`].
+    #[serde(default)]
+    pub decoy_session_active: bool,
 }
 
 /// The Connect host and chain folder a remote lock's account belongs to
@@ -250,9 +265,9 @@ impl DuressLocalState {
     }
 
     /// Atomically persists the state. Enrollment fields are sealed under
-    /// `duress.key` so `enrolled: true` is not readable as plaintext. A
-    /// default state on a device with no key stays plaintext and does not
-    /// create one.
+    /// [`DEVICE_KEY_FILE`](cipher::DEVICE_KEY_FILE) so `enrolled: true` is not
+    /// readable as plaintext. A default state on a device with no key stays
+    /// plaintext and does not create one.
     pub fn save(&self, coincube_dir: &Path) -> io::Result<()> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -270,7 +285,10 @@ impl DuressLocalState {
             || self.locked_by_origin.is_some()
             || self.pending_activation.is_some()
             || self.unlock_at.is_some()
-            || self.last_activation_attempt.is_some();
+            || self.last_activation_attempt.is_some()
+            || self.decoy_cube_id.is_some()
+            || self.scrub_real_vaults_on_decoy
+            || self.decoy_session_active;
         let bytes = cipher::seal_json(coincube_dir, &json, sensitive)?;
         write_bytes_atomic(&Self::path(coincube_dir), &bytes)
     }
@@ -369,6 +387,7 @@ impl DuressLocalState {
         self.locked_by_account_id = None;
         self.locked_by_origin = None;
         self.remote_lock = false;
+        self.decoy_session_active = false;
     }
 
     /// Resets this state to the un-enrolled baseline for a duress *disable*
@@ -653,6 +672,9 @@ mod tests {
             locally_armed: Some(true),
             armed_cube_ids: vec!["cube_1".to_string()],
             wipe_pending: false,
+            decoy_cube_id: None,
+            scrub_real_vaults_on_decoy: false,
+            decoy_session_active: false,
         }
     }
 
@@ -845,7 +867,177 @@ mod tests {
             "enrollment must not be grep-able on disk"
         );
         // No stray temp file left behind.
-        assert!(!dir.join("duress-state.tmp").exists());
+        assert!(!DuressLocalState::path(&dir).with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layer1_decoy_fields_round_trip_encrypted_and_backcompat_defaults() {
+        // Backward compatibility: a JSON state without the new Layer 1 fields
+        // deserializes cleanly with defaults.
+        let legacy_json = r#"{"enrolled":true,"active":false}"#;
+        let legacy: DuressLocalState = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.enrolled);
+        assert_eq!(legacy.decoy_cube_id, None);
+        assert!(!legacy.scrub_real_vaults_on_decoy);
+        assert!(!legacy.decoy_session_active);
+
+        // Round-trip serialization + on-disk encryption with Layer 1 fields.
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-duress-l1-rt-{}-{:p}",
+            std::process::id(),
+            &0u8
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = DuressLocalState {
+            decoy_cube_id: Some("decoy-cube-42".to_string()),
+            scrub_real_vaults_on_decoy: true,
+            decoy_session_active: true,
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&state).unwrap();
+        assert!(wire.contains("\"decoyCubeId\""));
+        assert!(wire.contains("\"scrubRealVaultsOnDecoy\""));
+        assert!(wire.contains("\"decoySessionActive\""));
+
+        // Even with enrolled == false, setting Layer 1 fields is sensitive and
+        // must seal the file under DEVICE_KEY_FILE.
+        state.save(&dir).unwrap();
+        assert!(dir.join(cipher::DEVICE_KEY_FILE).exists());
+        let raw = std::fs::read(DuressLocalState::path(&dir)).unwrap();
+        assert!(
+            !raw.windows(b"decoy-cube-42".len())
+                .any(|w| w == b"decoy-cube-42"),
+            "decoy_cube_id must not appear in plaintext on disk"
+        );
+        assert!(
+            !raw.windows(b"decoyCubeId".len())
+                .any(|w| w == b"decoyCubeId"),
+            "Layer 1 field names must not appear in plaintext on disk"
+        );
+
+        let mut loaded = DuressLocalState::load(&dir).unwrap();
+        assert_eq!(loaded, state);
+
+        // clear_lock clears decoy_session_active while preserving enrollment config.
+        loaded.clear_lock();
+        assert!(!loaded.decoy_session_active);
+        assert_eq!(loaded.decoy_cube_id.as_deref(), Some("decoy-cube-42"));
+        assert!(loaded.scrub_real_vaults_on_decoy);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_storage_files_have_zero_overt_duress_or_wipe_telltales() {
+        // 1. None of the 6 root storage filename constants contain "duress" or "wipe".
+        let constants = [
+            cipher::DEVICE_KEY_FILE,
+            DURESS_STATE_FILE,
+            DURESS_QUEUE_FILE,
+            DEVICE_FINGERPRINT_FILE,
+            journal::WIPE_JOURNAL_FILE,
+            subprocesses::TRACKED_SUBPROCESSES_FILE,
+        ];
+        for name in constants {
+            let lower = name.to_ascii_lowercase();
+            assert!(
+                !lower.contains("duress") && !lower.contains("wipe"),
+                "root storage filename constant {:?} must not contain overt telltales",
+                name
+            );
+        }
+
+        // 2. Populate all 6 root stores under a fresh temp dir and verify zero
+        //    overt filenames and zero plaintext telltales in any file's bytes.
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-stealth-inv-{}-{:p}",
+            std::process::id(),
+            &0u8
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let test_account_id = "acct_stealth_invariant_98765";
+        let state = DuressLocalState {
+            enrolled: true,
+            active: true,
+            account_id: Some(test_account_id.to_string()),
+            duress_code: Some("enc:opaque-payload".to_string()),
+            decoy_cube_id: Some("decoy-cube-99".to_string()),
+            scrub_real_vaults_on_decoy: true,
+            decoy_session_active: true,
+            ..Default::default()
+        };
+        state.save(&dir).unwrap();
+
+        let queue = queue::DuressQueue::new(&dir);
+        queue
+            .enqueue(PendingActivation {
+                account_id: test_account_id.to_string(),
+                duress_code: "enc:opaque-payload".to_string(),
+                enqueued_at: Utc::now(),
+                attempts: 1,
+            })
+            .unwrap();
+
+        let journal = journal::WipeJournal::new(&dir);
+        journal.mark_pending_activation(test_account_id).unwrap();
+
+        let _fp = device_fingerprint(&dir).unwrap();
+        subprocesses::record_tracked_subprocess(
+            &dir,
+            4242,
+            subprocesses::TrackedSubprocessKind::SparkBridge,
+        );
+
+        // Confirm all 6 expected files exist.
+        for name in constants {
+            assert!(
+                dir.join(name).exists(),
+                "expected root store {} to exist",
+                name
+            );
+        }
+
+        fn assert_tree_stealth(dir: &Path, account_id: &str) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                assert!(
+                    !fname.contains("duress") && !fname.contains("wipe"),
+                    "filename {:?} under datadir contains overt duress/wipe telltale",
+                    path
+                );
+                if path.is_dir() {
+                    assert_tree_stealth(&path, account_id);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    let lower_bytes: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+                    for needle in [
+                        b"duress".as_slice(),
+                        b"enrolled".as_slice(),
+                        account_id.as_bytes(),
+                    ] {
+                        let lower_needle: Vec<u8> =
+                            needle.iter().map(u8::to_ascii_lowercase).collect();
+                        assert!(
+                            !lower_bytes
+                                .windows(lower_needle.len())
+                                .any(|w| w == lower_needle.as_slice()),
+                            "file {:?} contains plaintext telltale {:?}",
+                            path,
+                            String::from_utf8_lossy(needle)
+                        );
+                    }
+                }
+            }
+        }
+
+        assert_tree_stealth(&dir, test_account_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

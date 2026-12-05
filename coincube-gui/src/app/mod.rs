@@ -2053,7 +2053,7 @@ pub(crate) async fn persist_duress_enrollment_in_session(
     {
         // Guard against `write_bytes_atomic` failing AFTER `std::fs::rename`
         // already published the new state (e.g. parent-directory `sync_all`
-        // failed): blindly rolling back Cube markers when `duress-state.json`
+        // failed): blindly rolling back Cube markers when `DURESS_STATE_FILE`
         // already records `enrolled = true, locally_armed = Some(true)` would
         // leave the UI claiming armed Cubes while every slot holds a decoy.
         let already_published = {
