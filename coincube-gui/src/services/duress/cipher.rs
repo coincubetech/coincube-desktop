@@ -4,8 +4,8 @@
 //! **device key that is separate from the Cube key** (trust-posture invariant:
 //! the wipe destroys Cube material, but the duress queue + code must survive it,
 //! so they cannot be protected by the Cube key). The device key lives in
-//! `duress.key` at the data-directory root — outside the `cubes/` tree, so it is
-//! never touched by [`wipe::CubeWiper`](super::wipe::CubeWiper).
+//! [`DEVICE_KEY_FILE`] at the data-directory root — outside the `cubes/` tree,
+//! so it is never touched by [`wipe::CubeWiper`](super::wipe::CubeWiper).
 //!
 //! This is not a substitute for OS keychain storage; it raises the bar so a
 //! casual disk read doesn't reveal the raw duress code, while keeping the code
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Filename of the device key, relative to the data-directory root.
-pub const DEVICE_KEY_FILE: &str = "duress.key";
+pub const DEVICE_KEY_FILE: &str = ".app-cache.key";
 
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
@@ -34,10 +34,10 @@ pub struct DeviceKey {
 }
 
 impl DeviceKey {
-    /// Loads the device key from `coincube_dir/duress.key` **without** creating
-    /// one. Returns `Ok(None)` when the file is absent — the device never
-    /// enrolled, or the key was removed/not-yet-restored. `Err` only on a
-    /// present-but-unreadable or wrong-length file.
+    /// Loads the device key from `coincube_dir` ([`DEVICE_KEY_FILE`])
+    /// **without** creating one. Returns `Ok(None)` when the file is absent —
+    /// the device never enrolled, or the key was removed/not-yet-restored.
+    /// `Err` only on a present-but-unreadable or wrong-length file.
     ///
     /// This is the read-only accessor for the activation and drain paths, which
     /// must NEVER mint a fresh key: a new key can't decrypt a `duress_code`
@@ -53,7 +53,7 @@ impl DeviceKey {
                 let key: [u8; KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "duress.key has unexpected length",
+                        format!("{DEVICE_KEY_FILE} has unexpected length"),
                     )
                 })?;
                 Ok(Some(Self { key }))
@@ -134,13 +134,15 @@ impl DeviceKey {
     }
 }
 
-/// Seals a JSON document for `duress-state.json` / `duress-queue.json`.
+/// Seals a JSON document for [`DURESS_STATE_FILE`](super::DURESS_STATE_FILE),
+/// [`DURESS_QUEUE_FILE`](super::DURESS_QUEUE_FILE), or
+/// [`WIPE_JOURNAL_FILE`](super::journal::WIPE_JOURNAL_FILE).
 ///
 /// When a device key already exists the bytes are always ciphertext, so a
 /// later disarm does not flip the file back to grep-able JSON. `create_key`
-/// mints `duress.key` only for a payload that actually carries enrollment;
-/// an empty queue on a device that never enrolled stays plaintext and does
-/// not plant a key.
+/// mints [`DEVICE_KEY_FILE`] only for a payload that actually carries
+/// enrollment; an empty queue on a device that never enrolled stays plaintext
+/// and does not plant a key.
 pub fn seal_json(coincube_dir: &Path, json: &str, create_key: bool) -> io::Result<Vec<u8>> {
     let key = if create_key {
         Some(DeviceKey::load_or_create(coincube_dir)?)
@@ -156,9 +158,9 @@ pub fn seal_json(coincube_dir: &Path, json: &str, create_key: bool) -> io::Resul
     }
 }
 
-/// Opens a duress file. A leading `{` or `[` is legacy plaintext JSON. Anything
-/// else is a base64 envelope under `duress.key`, which is loaded and never
-/// created here.
+/// Opens a sealed duress file. A leading `{` or `[` is legacy plaintext JSON.
+/// Anything else is a base64 envelope under [`DEVICE_KEY_FILE`], which is
+/// loaded and never created here.
 pub fn open_json(coincube_dir: &Path, bytes: &[u8]) -> io::Result<Vec<u8>> {
     let start = bytes
         .iter()
@@ -173,7 +175,7 @@ pub fn open_json(coincube_dir: &Path, bytes: &[u8]) -> io::Result<Vec<u8>> {
     let key = DeviceKey::load(coincube_dir)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "encrypted duress file but duress.key is absent",
+            format!("encrypted state file but {DEVICE_KEY_FILE} is absent"),
         )
     })?;
     let plain = key.decrypt(text.trim())?;
@@ -240,7 +242,8 @@ mod tests {
         assert!(DeviceKey::load(&dir).unwrap().is_none());
         assert!(
             !DeviceKey::path(&dir).exists(),
-            "load() must not create duress.key"
+            "load() must not create {}",
+            DEVICE_KEY_FILE
         );
         // After a create, load() reads the same key (decrypts prior ciphertext).
         let created = DeviceKey::load_or_create(&dir).unwrap();

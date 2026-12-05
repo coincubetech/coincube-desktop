@@ -9783,7 +9783,7 @@ mod device_duress_code_tests {
     fn local_duress_arm_status_returns_unknown_on_unreadable_state_or_settings() {
         let root = TempRoot::new("arm-status-unknown");
 
-        // 1. Corrupt `duress-state.json` → Unknown.
+        // 1. Corrupt `DURESS_STATE_FILE` → Unknown.
         std::fs::write(DuressLocalState::path(&root.0), b"{not-json").unwrap();
         assert_eq!(
             crate::app::local_duress_arm_status(&root.0),

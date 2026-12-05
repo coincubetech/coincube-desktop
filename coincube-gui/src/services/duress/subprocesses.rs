@@ -8,8 +8,8 @@
 //! `<root>/.runtime-subprocesses.json` lets `activate_local_duress` and
 //! `complete_pending_wipe` verify identity against the OS executable name
 //! (preventing PID-reuse accidents), terminate any still-live Cube writer, and
-//! keep `duress-wipe.journal` / `wipe_pending` armed until every tracked writer
-//! has actually exited.
+//! keep [`WIPE_JOURNAL_FILE`](super::journal::WIPE_JOURNAL_FILE) /
+//! `wipe_pending` armed until every tracked writer has actually exited.
 
 use serde::{Deserialize, Serialize};
 use std::convert::TryFrom;
