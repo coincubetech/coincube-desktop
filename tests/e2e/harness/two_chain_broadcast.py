@@ -133,7 +133,29 @@ def _public_block(chain, txid):
     return locations[0]
 
 
+def _admit_current_direct_read(node, observed, txid, raw):
+    # A txindex hit can survive a reorg. A positive active-block check or an
+    # exact mempool wtxid is needed in addition to the transaction bytes.
+    block = observed.get("blockhash")
+    if block is None:
+        entry = node.call("getmempoolentry", txid, missing_ok=True)
+        wtxid = hashlib.sha256(hashlib.sha256(bytes.fromhex(raw)).digest()).digest()[::-1].hex()
+        if not isinstance(entry, dict) or entry.get("wtxid") != wtxid:
+            raise Blocked("TESTNET_MEMPOOL_READBACK", "The test node does not report these exact bytes in its mempool.")
+        return
+    _require(isinstance(block, str) and re.fullmatch(r"[0-9a-f]{64}", block),
+             "TESTNET_NODE_TX_CHANGED", "The node returned malformed block metadata.")
+    header = node.call("getblockheader", block, True)
+    _require(isinstance(header, dict) and header.get("hash") == block
+             and type(header.get("height")) is int and 0 <= header["height"] <= 2**32 - 1
+             and type(header.get("confirmations")) is int,
+             "TESTNET_NODE_TX_CHANGED", "The node returned malformed block metadata.")
+    if header["confirmations"] <= 0 or node.call("getblockhash", header["height"]) != block:
+        raise Blocked("TESTNET_CONFIRMATION_BLOCK", "The indexed block is not active on the test node.")
+
+
 def _matching_node_tx(node, chain, txid, raw):
+    location = None
     observed = node.call("getrawtransaction", txid, True, missing_ok=True)
     if observed is None:
         location = _public_block(chain, txid)
@@ -147,9 +169,11 @@ def _matching_node_tx(node, chain, txid, raw):
             raise Blocked("TESTNET_CONFIRMATION_BLOCK", "The test node cannot read the witnessed confirmation block.")
         if node.call("getblockhash", height) != block:
             raise Blocked("TESTNET_CONFIRMATION_BLOCK", "The witnessed confirmation block changed during readback.")
-    _require(observed.get("txid") == txid and observed.get("hex") == raw
-             and observed.get("in_active_chain") is not False,
+    _require(isinstance(observed, dict) and observed.get("txid") == txid
+             and observed.get("hex") == raw and observed.get("in_active_chain") is not False,
              "TESTNET_NODE_TX_CHANGED", "The node returned different signed transaction bytes.")
+    if location is None:
+        _admit_current_direct_read(node, observed, txid, raw)
     return True
 
 

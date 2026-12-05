@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ RECIPIENT = "tb1fixture"
 RAW = ("02000000000101" + PARENT_TXID + "0000000000fdffffff01"
        + (19999).to_bytes(8, "little").hex() + "22" + OUTPUT_SCRIPT + "01010100000000")
 TXID = transaction(RAW)["txid"]
+WTXID = hashlib.sha256(hashlib.sha256(bytes.fromhex(RAW)).digest()).digest()[::-1].hex()
 INTENT = {"txid": TXID, "inputs": [PARENT_TXID + ":0"],
           "outputs": [{"address": RECIPIENT, "sats": 19999}], "maximum_fee_sats": 10}
 CONFIG = {"url": "http://127.0.0.1:18443", "cookie_file": "/private/test.cookie"}
@@ -34,6 +36,8 @@ class Node:
         self.transaction_index = True
         self.block_readable = True
         self.active_block = BLOCK
+        self.indexed_block = None
+        self.mempool_wtxid = WTXID
         self.broadcasts = []
         self.calls = []
         self.refuse = False
@@ -54,7 +58,19 @@ class Node:
                 assert not self.transaction_index
                 return {"txid": TXID, "hex": self.known, "in_active_chain": True} if self.block_readable else None
             assert args == (TXID, True)
-            return {"txid": TXID, "hex": self.known} if self.known and self.transaction_index else None
+            if not self.known or not self.transaction_index:
+                return None
+            entry = {"txid": TXID, "hex": self.known}
+            if self.indexed_block:
+                entry.update(blockhash=self.indexed_block, confirmations=0)
+            return entry
+        if method == "getblockheader":
+            assert args == (self.indexed_block, True)
+            return {"hash": self.indexed_block, "height": BLOCK_HEIGHT,
+                    "confirmations": 1 if self.indexed_block == self.active_block else -1}
+        if method == "getmempoolentry":
+            assert args == (TXID,) and kwargs == {"missing_ok": True}
+            return {"wtxid": self.mempool_wtxid} if self.mempool_wtxid else None
         if method == "gettxout":
             assert args == (TXID, 0, True)
             return None if self.spent else {"scriptPubKey": {"hex": OUTPUT_SCRIPT}, "value": "0.00019999"}
@@ -205,6 +221,27 @@ class TwoChainBroadcastTest(unittest.TestCase):
         node.block_readable = False
         with self.assertRaisesRegex(Blocked, "cannot read"):
             flow.verify_funding(CONFIG, BLAKE2B, funding, OUTPUT_SCRIPT)
+
+    def test_stale_txindex_hit_from_inactive_block_does_not_count(self):
+        journal, node, _ = self.setup(BLAKE2B)
+        flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        node.indexed_block = "55" * 32
+        with self.assertRaisesRegex(Blocked, "not active"):
+            flow.verify(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        self.assertNotIn(f"two_chain_{BLAKE2B}_verified", journal.data["artifacts"])
+        node.active_block = node.indexed_block
+        self.assertTrue(flow.verify(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)["observed"])
+
+    def test_direct_mempool_readback_needs_exact_active_witness(self):
+        journal, node, _ = self.setup(BLAKE2B)
+        flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        node.mempool_wtxid = None
+        with self.assertRaisesRegex(Blocked, "mempool"):
+            flow.verify(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        node.mempool_wtxid = "55" * 32
+        with self.assertRaisesRegex(Blocked, "mempool"):
+            flow.verify(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        self.assertNotIn(f"two_chain_{BLAKE2B}_verified", journal.data["artifacts"])
 
     def test_confirmed_broadcast_readback_works_without_transaction_index(self):
         journal, node, _ = self.setup(BLAKE2B)
