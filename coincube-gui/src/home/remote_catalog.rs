@@ -53,6 +53,11 @@ impl Home {
         // leaving the generation untouched here would let an in-flight result
         // from a prior session land afterwards.
         let request_id = self.invalidate_remote_cubes();
+        if crate::services::duress::decoy::active_decoy_cube_id(self.datadir_path.path()).is_some()
+        {
+            self.remote_cubes.clear();
+            return Task::none();
+        }
         let Some(rc_client) = self.connect_account.authenticated_client() else {
             return Task::none();
         };
@@ -198,6 +203,11 @@ impl Home {
                 request_id,
                 self.remote_cubes_request
             );
+            return Task::none();
+        }
+        if crate::services::duress::decoy::active_decoy_cube_id(self.datadir_path.path()).is_some()
+        {
+            self.remote_cubes.clear();
             return Task::none();
         }
         match result {

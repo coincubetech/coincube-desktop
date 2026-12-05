@@ -121,7 +121,7 @@ impl CubeWiper {
 /// Recursively obliterates a path. Directories are emptied depth-first then
 /// removed; files are zero-overwritten then unlinked. Missing paths are a
 /// no-op so the operation is idempotent.
-fn obliterate(path: &Path) -> io::Result<()> {
+pub(super) fn obliterate(path: &Path) -> io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),

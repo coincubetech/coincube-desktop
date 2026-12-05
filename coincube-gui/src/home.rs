@@ -114,14 +114,15 @@ fn catalog_display_name(name: &str) -> String {
 /// settings directory, including BTCB2. `NETWORKS` is only the baseline
 /// launcher selector and intentionally excludes the two fork identities.
 fn locally_stored_cubes(datadir: &CoincubeDirectory) -> Vec<CubeSettings> {
-    ChainId::ALL
+    let cubes: Vec<CubeSettings> = ChainId::ALL
         .iter()
         .flat_map(|chain| {
             settings::Settings::from_file(&datadir.network_directory(*chain))
                 .map(|settings| settings.cubes)
                 .unwrap_or_default()
         })
-        .collect()
+        .collect();
+    crate::services::duress::decoy::filter_visible_cubes(datadir.path(), cubes)
 }
 
 #[derive(Debug, Clone)]
@@ -4846,6 +4847,10 @@ impl Home {
         match cubes {
             Ok(mut cubes) => {
                 cubes.retain(|cube| !self.cube_hidden_from_account(cube));
+                cubes = crate::services::duress::decoy::filter_visible_cubes(
+                    self.datadir_path.path(),
+                    cubes,
+                );
                 match self.network_catalog.iter_mut().find(|(c, _)| *c == chain) {
                     Some((_, list)) => *list = cubes,
                     None => self.network_catalog.push((chain, cubes)),
@@ -5273,6 +5278,10 @@ impl Home {
             return;
         };
         cubes.retain(|cube| !self.cube_hidden_from_account(cube));
+        *cubes = crate::services::duress::decoy::filter_visible_cubes(
+            self.datadir_path.path(),
+            std::mem::take(cubes),
+        );
         if cubes.is_empty() {
             *state = State::NoCube {
                 create_cube: *create_cube,
@@ -5290,10 +5299,16 @@ impl Home {
         self.state = state;
         let mut parked = std::mem::take(&mut self.creation_backup_cubes);
         parked.retain(|cube| !self.cube_hidden_from_account(cube));
+        parked =
+            crate::services::duress::decoy::filter_visible_cubes(self.datadir_path.path(), parked);
         self.creation_backup_cubes = parked;
         let mut catalog = std::mem::take(&mut self.network_catalog);
         for (_, cubes) in &mut catalog {
             cubes.retain(|cube| !self.cube_hidden_from_account(cube));
+            *cubes = crate::services::duress::decoy::filter_visible_cubes(
+                self.datadir_path.path(),
+                std::mem::take(cubes),
+            );
         }
         self.network_catalog = catalog;
     }
@@ -13803,6 +13818,67 @@ mod tests {
             home.remote_cubes.is_empty(),
             "a fetch issued for the signed-out account must not repopulate the list"
         );
+    }
+
+    #[test]
+    fn decoy_session_filters_local_cubes_and_suppresses_remote_cubes() {
+        let dir = tmp_datadir("decoy-session-home");
+        let mut home = signed_in_home_with_datadir(&dir);
+
+        let real = cube("real-vault-1", "Real Vault", Network::Bitcoin);
+        let decoy = cube("decoy-spark-1", "Spending", Network::Bitcoin);
+
+        let decoy_state = crate::services::duress::DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_cube_id: Some("decoy-spark-1".to_string()),
+            decoy_session_active: true,
+            ..Default::default()
+        };
+        decoy_state.save(&dir).unwrap();
+
+        // Checked local cubes are filtered down to ONLY the Decoy Cube.
+        let _ = home.update(Message::Checked {
+            for_chain: ChainId::Bitcoin,
+            res: Ok(State::Cubes {
+                cubes: vec![real, decoy],
+                create_cube: false,
+                source: ChainId::Bitcoin,
+            }),
+        });
+        match &home.state {
+            State::Cubes { cubes, .. } => {
+                assert_eq!(cubes.len(), 1);
+                assert_eq!(cubes[0].id, "decoy-spark-1");
+            }
+            _ => panic!("expected State::Cubes with only decoy cube"),
+        }
+
+        // Pre-existing remote_cubes are cleared and new RemoteCubesLoaded results
+        // are suppressed while the Decoy Session is active.
+        home.remote_cubes = vec![remote_cube("cloud-real-1", "Cloud Real", Network::Bitcoin)];
+        let _ = home.fetch_remote_cubes();
+        assert!(
+            home.remote_cubes.is_empty(),
+            "fetch_remote_cubes must clear remote_cubes during Decoy Session"
+        );
+        let current_req = home.remote_cubes_request;
+        let _ = home.update(Message::RemoteCubesLoaded {
+            request_id: current_req,
+            connect_off: Vec::new(),
+            marks: Default::default(),
+            result: Ok(vec![remote_cube(
+                "cloud-real-2",
+                "Cloud Real 2",
+                Network::Bitcoin,
+            )]),
+        });
+        assert!(
+            home.remote_cubes.is_empty(),
+            "apply_remote_cubes must suppress remote_cubes during Decoy Session"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Billing v2: an upgrade or downgrade mid-session changes which Cubes

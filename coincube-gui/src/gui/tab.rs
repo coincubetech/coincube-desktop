@@ -89,33 +89,71 @@ impl State {
         // screen. The user clears from another trusted device; the Sign-in
         // button here only confirms whether that has happened.
         let root = directory.path().to_path_buf();
-        // Fail CLOSED: if `DURESS_STATE_FILE` can't be read (parse/IO error, not a
-        // missing file — load() maps that to Ok(default)), assume the device may
-        // be locked rather than skipping the lock and opening the normal flow.
-        let (active, wipe_pending) = match crate::services::duress::DuressLocalState::load(&root) {
-            Ok(st) => (st.active, st.wipe_pending),
-            Err(e) => {
-                error!("duress: reading duress state failed at launch; locking to be safe: {e}");
-                (true, false)
-            }
-        };
         let journal = crate::services::duress::journal::WipeJournal::new(&root);
         // Phase 4: resume draining any pending activation POSTs left by a prior
         // session (the durable queue survives restarts). Started here so an
         // offline-at-activation device eventually signals Connect.
         let drain = duress_drain_task(&root);
-        if active || wipe_pending || journal.is_pending() {
-            complete_pending_wipe(&root, &journal);
-            let queue_pending = crate::services::duress::queue::DuressQueue::new(&root)
-                .is_empty()
-                .map(|empty| !empty)
-                .unwrap_or(false);
-            let mut screen =
-                crate::app::view::duress::active_screen::DuressActiveScreen::with_context(
-                    directory, network,
+
+        // Fail CLOSED: if `DURESS_STATE_FILE` can't be read (parse/IO error, not a
+        // missing file — load() maps that to Ok(default)), assume the device may
+        // be locked rather than skipping the lock and opening the normal flow.
+        match crate::services::duress::DuressLocalState::load(&root) {
+            Ok(st)
+                if st.active
+                    && st.decoy_session_active
+                    && st
+                        .decoy_cube_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty()) =>
+            {
+                // Duress v2 Stealth Decoy Session: NEVER show `State::DuressActive`.
+                // Complete any pending selective scrub (preserving the Decoy Cube),
+                // resume Connect activation drain, run a silent background clear
+                // check, and enter filtered `State::Home`.
+                let decoy_id = st.decoy_cube_id.unwrap();
+                if st.scrub_real_vaults_on_decoy && (st.wipe_pending || journal.is_pending()) {
+                    complete_pending_decoy_scrub(&root, &decoy_id, &journal);
+                }
+                let decoy_network = network.or_else(|| {
+                    crate::services::duress::decoy::find_decoy_cube(&root, &decoy_id)
+                        .map(|(chain, _)| chain.bitcoin_network())
+                });
+                let silent_check = silent_decoy_duress_check_task(directory.clone(), decoy_network);
+                let (home, command) = Home::new(directory, decoy_network);
+                return (
+                    State::Home(home),
+                    Task::batch([command.map(Message::Launch), drain, silent_check]),
                 );
-            screen.queue_pending = queue_pending;
-            return (State::DuressActive(screen), drain);
+            }
+            Ok(st) if st.active || st.wipe_pending || journal.is_pending() => {
+                complete_pending_wipe(&root, &journal);
+                let queue_pending = crate::services::duress::queue::DuressQueue::new(&root)
+                    .is_empty()
+                    .map(|empty| !empty)
+                    .unwrap_or(false);
+                let mut screen =
+                    crate::app::view::duress::active_screen::DuressActiveScreen::with_context(
+                        directory, network,
+                    );
+                screen.queue_pending = queue_pending;
+                return (State::DuressActive(screen), drain);
+            }
+            Err(e) => {
+                error!("duress: reading duress state failed at launch; locking to be safe: {e}");
+                complete_pending_wipe(&root, &journal);
+                let queue_pending = crate::services::duress::queue::DuressQueue::new(&root)
+                    .is_empty()
+                    .map(|empty| !empty)
+                    .unwrap_or(false);
+                let mut screen =
+                    crate::app::view::duress::active_screen::DuressActiveScreen::with_context(
+                        directory, network,
+                    );
+                screen.queue_pending = queue_pending;
+                return (State::DuressActive(screen), drain);
+            }
+            Ok(_) => {}
         }
 
         let (home, command) = Home::new(directory, network);
@@ -754,6 +792,143 @@ fn persist_activation_intent(root: &std::path::Path, account_id: Option<&str>) -
     journal_ok || lock_ok
 }
 
+/// Durably persists Stealth Decoy Session activation intent BEFORE stopping
+/// non-decoy daemons or entering the Decoy Session: sets `active = true`,
+/// `decoy_session_active = true`, `decoy_cube_id = Some(decoy_cube_id)`,
+/// `wipe_pending = st.scrub_real_vaults_on_decoy`, records the local lock
+/// account, pre-enqueues the silent Connect activation POST, and marks
+/// [`WipeJournal`] when `scrub_real_vaults_on_decoy == true`.
+///
+/// Returns `(scrub_real_vaults_on_decoy, extra_known_cube_ids)`.
+fn persist_decoy_activation_intent(
+    root: &std::path::Path,
+    decoy_cube_id: &str,
+    account_id: Option<&str>,
+) -> (bool, Vec<String>) {
+    let (scrub_real_vaults, extra_known_cube_ids, effective_account, connect_payload) = {
+        let _file = crate::services::duress::lock_state_file();
+        let mut st = crate::services::duress::DuressLocalState::load(root).unwrap_or_else(|e| {
+            error!(
+                "duress: failed reading state before decoy session activation; proceeding with defaults: {e}"
+            );
+            crate::services::duress::DuressLocalState::default()
+        });
+        let scrub = st.scrub_real_vaults_on_decoy;
+        let armed = st.armed_cube_ids.clone();
+        let effective_account = account_id
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| st.account_id.clone());
+        let connect_payload = match (&effective_account, &st.duress_code) {
+            (Some(acct), Some(enc)) => Some((acct.clone(), enc.clone())),
+            _ => None,
+        };
+        st.active = true;
+        st.decoy_session_active = true;
+        st.decoy_cube_id = Some(decoy_cube_id.to_string());
+        st.wipe_pending = scrub;
+        st.record_local_lock(connect_payload.as_ref().map(|(a, _)| a.as_str()));
+        st.last_activation_attempt = Some(chrono::Utc::now());
+        if let Err(e) = st.save(root) {
+            error!("duress: failed to persist decoy session activation state: {e}");
+        }
+        (scrub, armed, effective_account, connect_payload)
+    };
+
+    if scrub_real_vaults {
+        let journal = crate::services::duress::journal::WipeJournal::new(root);
+        if let Err(e) = journal.mark_pending_activation(effective_account.as_deref().unwrap_or(""))
+        {
+            error!("duress: failed to mark wipe journal for decoy selective scrub: {e}");
+        }
+    }
+
+    if let Some((acct, encrypted)) = connect_payload {
+        let pending = crate::services::duress::PendingActivation {
+            account_id: acct,
+            duress_code: encrypted,
+            enqueued_at: chrono::Utc::now(),
+            attempts: 0,
+        };
+        if let Err(e) = crate::services::duress::queue::DuressQueue::new(root).enqueue(pending) {
+            error!("duress: failed to pre-enqueue Connect activation for decoy session: {e}");
+        }
+    }
+
+    (scrub_real_vaults, extra_known_cube_ids)
+}
+
+/// Completes a pending selective real-Cube scrub during a Stealth Decoy
+/// Session (NEVER calling `complete_pending_wipe`, which would obliterate the
+/// Decoy Cube!). Clears [`WipeJournal`] and `wipe_pending` only when the
+/// selective scrub completes cleanly with no stopping real daemons remaining.
+fn complete_pending_decoy_scrub(
+    root: &std::path::Path,
+    decoy_cube_id: &str,
+    journal: &crate::services::duress::journal::WipeJournal,
+) {
+    let tracked_reaped =
+        crate::services::duress::subprocesses::terminate_and_reap_tracked_subprocesses(
+            root,
+            std::time::Duration::from_millis(500),
+        );
+    let subprocesses_stopped_before = !any_duress_subprocess_stopping(root)
+        && tracked_reaped
+        && !managed_bitcoind_has_live_owners(root);
+    let extra_known_cube_ids = {
+        let _file = crate::services::duress::lock_state_file();
+        crate::services::duress::DuressLocalState::load(root)
+            .map(|st| st.armed_cube_ids)
+            .unwrap_or_default()
+    };
+    #[cfg(not(test))]
+    let shredder = crate::services::duress::shred::OsKeystoreShredder;
+    #[cfg(test)]
+    let shredder = crate::services::duress::shred::NoopShredder;
+    let report = crate::services::duress::decoy::scrub_real_cubes_preserving_decoy(
+        root,
+        decoy_cube_id,
+        &extra_known_cube_ids,
+        &shredder,
+    );
+    let subprocesses_stopped = subprocesses_stopped_before
+        && !any_duress_subprocess_stopping(root)
+        && !managed_bitcoind_has_live_owners(root);
+    if report.is_clean() && subprocesses_stopped {
+        if journal.is_pending() {
+            if let Err(e) = journal.clear() {
+                error!("duress: failed to clear wipe journal after decoy scrub: {e}");
+            }
+        }
+        clear_state_wipe_pending(root);
+    } else if !report.is_clean() {
+        warn!(
+            "duress: decoy selective scrub incomplete (incomplete={}, errors={}, shred_failures={}); retaining recovery markers",
+            report.incomplete,
+            report.errors.len(),
+            report.shred_report.failed_cube_ids.len()
+        );
+    }
+}
+
+/// Silent background Connect duress-state check for a Stealth Decoy Session.
+/// Never surfaces errors or UI prompts; emits [`Message::SilentDecoyDuressChecked`].
+fn silent_decoy_duress_check_task(
+    datadir: CoincubeDirectory,
+    network: Option<bitcoin::Network>,
+) -> Task<Message> {
+    use crate::services::duress::clear_check::duress_still_active_persisting_keyring;
+    let api_base_url = crate::services::coincube_api_base_url();
+    let keyring = keyring_session_for_duress_check(datadir.path());
+    let result_dir = datadir.clone();
+    Task::perform(
+        async move {
+            duress_still_active_persisting_keyring(&datadir, network, keyring, &api_base_url).await
+        },
+        move |active: Option<bool>| Message::SilentDecoyDuressChecked(result_dir, active),
+    )
+}
+
 /// Builds the Phase 4 activation-queue drainer, or `None` when there's nothing
 /// to drain (empty queue) or the device key can't be loaded. The drainer fires
 /// queued `trigger-with-code` POSTs and retries them with backoff until they
@@ -1130,6 +1305,11 @@ pub enum Message {
     /// The background activation-queue drainer finished (queue emptied). No-op
     /// at the UI level — the drainer did its work as a side effect.
     DuressDrainComplete,
+    /// Silent background Connect clear check while inside a Stealth Decoy
+    /// Session. If Connect confirms `Some(false)` and no activation POST or
+    /// selective scrub is pending, clears `active` + `decoy_session_active`
+    /// silently on disk.
+    SilentDecoyDuressChecked(CoincubeDirectory, Option<bool>),
     /// Local duress activation finished (orchestrator returned): lock into the
     /// cryptic screen. The wipe has already run inside the activation task, so
     /// no Cube data reaches this transition.
@@ -3295,6 +3475,176 @@ impl Tab {
         self.activate_local_duress(root, chain, account_id)
     }
 
+    /// The unlock classifier opened a Duress v2 Decoy slot (`CCDC1\0`). Enters
+    /// Stealth Decoy Session Mode without EVER showing `State::DuressActive`.
+    pub(super) fn activate_verified_decoy_unlock(
+        &mut self,
+        proof: crate::pin_entry::VerifiedDecoyUnlock,
+    ) -> Task<Message> {
+        let Some((root, cube_id, chain, decoy_cube_id, account_id, signer)) = proof.claim() else {
+            return Task::none();
+        };
+        if !root.is_absolute() || cube_id.is_empty() || decoy_cube_id.is_empty() {
+            return Task::none();
+        }
+        self.activate_decoy_session(root, chain, decoy_cube_id, signer, account_id)
+    }
+
+    /// Activates Stealth Decoy Session Mode: persists decoy lock state and
+    /// Connect activation queue, closes the real session, stops non-decoy
+    /// daemons, routes smoothly to filtered [`State::Home`] (NEVER
+    /// [`State::DuressActive`]), and spawns silent background Connect draining
+    /// plus optional selective real-Cube scrubbing (`scrub_real_vaults_on_decoy`).
+    fn activate_decoy_session(
+        &mut self,
+        root: std::path::PathBuf,
+        chain: crate::chain::ChainId,
+        decoy_cube_id: String,
+        signer: Box<coincube_core::signer::MasterSigner>,
+        account_id: Option<String>,
+    ) -> Task<Message> {
+        let datadir = CoincubeDirectory::new(root.clone());
+        let spark_backend = match &self.state {
+            State::App(app) => app.spark_backend(),
+            State::Installer(installer) => installer.spark_backend.clone(),
+            State::Loader(loader) => loader.spark.outcome().flatten(),
+            _ => None,
+        };
+        // 1. Durably persist Stealth Decoy Session activation intent BEFORE
+        //    stopping daemons or transitioning UI.
+        let (scrub_real_vaults, extra_known_cube_ids) =
+            persist_decoy_activation_intent(&root, &decoy_cube_id, account_id.as_deref());
+        let activation_guard = InFlightLocalActivationGuard::enter(&root);
+
+        // 2. Close real session and stop non-decoy daemons in background.
+        self.stop_in_background();
+        self.seed_export_origins.clear();
+        self.pending_seed_export_trials = 0;
+        crate::app::session::close();
+        // Drop the decoy signer explicitly once we've transitioned cleanly to
+        // filtered Home (zeroized on drop; never left in global session).
+        drop(signer);
+
+        // 3. Route smoothly to filtered `State::Home` showing ONLY the Decoy
+        //    Cube (with `remote_cubes` suppressed). NEVER `State::DuressActive`.
+        let decoy_network = crate::services::duress::decoy::find_decoy_cube(&root, &decoy_cube_id)
+            .map(|(c, _)| c.bitcoin_network())
+            .unwrap_or_else(|| chain.bitcoin_network());
+        let (home, home_cmd) = Home::new(datadir.clone(), Some(decoy_network));
+        self.state = State::Home(home);
+
+        // 4. Spawn silent background Connect queue drain + optional selective
+        //    real-Cube scrub preserving the Decoy Cube.
+        let bg_task = Task::perform(
+            async move {
+                let _activation_guard = activation_guard;
+                if let Some(drainer) = build_duress_drainer(&root) {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move { drainer.run_until_empty().await });
+                    }
+                }
+                if scrub_real_vaults {
+                    let activating_spark_stopped = match spark_backend {
+                        Some(spark) => {
+                            spark
+                                .shutdown_fast(
+                                    std::time::Duration::from_millis(500),
+                                    std::time::Duration::from_millis(500),
+                                )
+                                .await
+                        }
+                        None => true,
+                    };
+                    let all_spark_stopped =
+                        crate::app::breez_spark::client::shutdown_all_spark_clients_for(
+                            &root,
+                            std::time::Duration::from_millis(500),
+                            std::time::Duration::from_millis(500),
+                        )
+                        .await;
+                    let spark_stopped = activating_spark_stopped && all_spark_stopped;
+
+                    let tor_dir = datadir.clone();
+                    let tor_guard = InFlightTorStopGuard::enter(&root);
+                    let tor_stopped = matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            tokio::task::spawn_blocking(move || {
+                                let _guard = tor_guard;
+                                crate::node::tor::stop_managed_tor_for(&tor_dir);
+                            }),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    );
+                    let daemons_stopped = matches!(
+                        tokio::task::spawn_blocking(move || {
+                            crate::daemon::stopping::wait_for_all(std::time::Duration::from_secs(5))
+                        })
+                        .await,
+                        Ok(true)
+                    );
+                    let reap_root = root.clone();
+                    let tracked_reaped = matches!(
+                        tokio::task::spawn_blocking(move || {
+                            crate::services::duress::subprocesses::terminate_and_reap_tracked_subprocesses(
+                                &reap_root,
+                                std::time::Duration::from_millis(500),
+                            )
+                        })
+                        .await,
+                        Ok(true)
+                    );
+                    let bitcoind_live = managed_bitcoind_has_live_owners(&root);
+                    let subprocesses_stopped = spark_stopped
+                        && tor_stopped
+                        && daemons_stopped
+                        && tracked_reaped
+                        && !bitcoind_live
+                        && !any_background_subprocess_stopping(&root);
+
+                    let scrub_root = root.clone();
+                    let scrub_decoy_id = decoy_cube_id.clone();
+                    let scrub_extra = extra_known_cube_ids;
+                    let report = tokio::task::spawn_blocking(move || {
+                        #[cfg(not(test))]
+                        let shredder = crate::services::duress::shred::OsKeystoreShredder;
+                        #[cfg(test)]
+                        let shredder = crate::services::duress::shred::NoopShredder;
+                        crate::services::duress::decoy::scrub_real_cubes_preserving_decoy(
+                            &scrub_root,
+                            &scrub_decoy_id,
+                            &scrub_extra,
+                            &shredder,
+                        )
+                    })
+                    .await;
+
+                    if let Ok(report) = report {
+                        if report.is_clean()
+                            && subprocesses_stopped
+                            && !any_duress_subprocess_stopping(&root)
+                            && !managed_bitcoind_has_live_owners(&root)
+                        {
+                            let journal = crate::services::duress::journal::WipeJournal::new(&root);
+                            if journal.is_pending() {
+                                if let Err(e) = journal.clear() {
+                                    error!(
+                                        "duress: failed to clear wipe journal after decoy scrub: {e}"
+                                    );
+                                }
+                            }
+                            clear_state_wipe_pending(&root);
+                        }
+                    }
+                }
+            },
+            |()| Message::DuressDrainComplete,
+        );
+
+        Task::batch([home_cmd.map(Message::Launch), bg_task])
+    }
+
     fn activate_local_duress(
         &mut self,
         root: std::path::PathBuf,
@@ -4630,6 +4980,50 @@ impl Tab {
         true
     }
 
+    /// Handles the silent background Connect duress-state check during a
+    /// Stealth Decoy Session. Clears `active` + `decoy_session_active` ONLY
+    /// when Connect confirms `Some(false)`, the activation POST queue is empty,
+    /// no local activation is in flight, and no selective scrub is pending.
+    fn on_silent_decoy_duress_checked(&mut self, datadir: CoincubeDirectory, active: Option<bool>) {
+        if active != Some(false) {
+            return;
+        }
+        let root = datadir.path();
+        if activation_still_queued(root) || local_activation_in_flight(root) {
+            return;
+        }
+        let journal = crate::services::duress::journal::WipeJournal::new(root);
+        let state_before = {
+            let _file = crate::services::duress::lock_state_file();
+            crate::services::duress::DuressLocalState::load(root)
+        };
+        let Ok(st_before) = state_before else {
+            return;
+        };
+        if !st_before.active || !st_before.decoy_session_active {
+            return;
+        }
+        if st_before.scrub_real_vaults_on_decoy && (st_before.wipe_pending || journal.is_pending())
+        {
+            if let Some(decoy_id) = st_before.decoy_cube_id.as_deref() {
+                complete_pending_decoy_scrub(root, decoy_id, &journal);
+            }
+            if journal.is_pending() {
+                return;
+            }
+        }
+        let _file = crate::services::duress::lock_state_file();
+        if let Ok(mut st) = crate::services::duress::DuressLocalState::load(root) {
+            if st.wipe_pending || journal.is_pending() {
+                return;
+            }
+            st.clear_lock();
+            if let Err(e) = st.save(root) {
+                error!("duress: failed to silently clear decoy session state: {e}");
+            }
+        }
+    }
+
     fn finish_wallets_after_unlock(&mut self, message: Message) -> TabDispatchResult {
         use std::ops::ControlFlow::{Break, Continue};
 
@@ -5835,6 +6229,9 @@ impl Tab {
             Message::DuressDetected { account_id } => {
                 Continue(self.on_pin_duress_detected(account_id))
             }
+            Message::DecoyUnlockDetected(proof) => {
+                Continue(self.activate_verified_decoy_unlock(proof))
+            }
             message => {
                 let State::PinEntry(pin_entry) = &mut self.state else {
                     unreachable!();
@@ -6615,6 +7012,10 @@ impl Tab {
                 self.route_passkey_message(msg)
             }
             (State::DuressActive(_), Message::Duress(msg)) => self.route_active_duress_message(msg),
+            (_, Message::SilentDecoyDuressChecked(datadir, active)) => {
+                self.on_silent_decoy_duress_checked(datadir, active);
+                Continue(Task::none())
+            }
             (
                 _,
                 Message::DuressActivated {
@@ -8984,6 +9385,256 @@ mod duress_wipe_target_tests {
             .unwrap();
         assert!(!legacy_wiping.exists());
         assert!(!journal.is_pending());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_new_routes_decoy_session_to_home_and_legacy_duress_to_active_screen() {
+        use crate::app::settings::{CubeSettings, Settings, SETTINGS_FILE_NAME};
+        use crate::chain::ChainId;
+        use crate::dir::CoincubeDirectory;
+        use crate::services::duress::DuressLocalState;
+
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-decoy-launch-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bitcoin")).unwrap();
+
+        let mut real = CubeSettings::new("Real".to_string(), ChainId::Bitcoin);
+        real.id = "real-1".to_string();
+        let mut decoy = CubeSettings::new("Spending".to_string(), ChainId::Bitcoin);
+        decoy.id = "decoy-1".to_string();
+        let settings = Settings {
+            cubes: vec![real.clone(), decoy.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("bitcoin").join(SETTINGS_FILE_NAME),
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+
+        // 1. active = true, decoy_session_active = true, decoy_cube_id = Some(...)
+        //    -> routes to State::Home (NEVER State::DuressActive), and visible cubes
+        //    filter to ONLY the Decoy Cube.
+        DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_cube_id: Some("decoy-1".to_string()),
+            decoy_session_active: true,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        let (state_decoy, _task) = super::State::new(CoincubeDirectory::new(root.clone()), None);
+        assert!(
+            matches!(state_decoy, super::State::Home(_)),
+            "Stealth Decoy Session must route to State::Home, never State::DuressActive"
+        );
+        let visible =
+            crate::services::duress::decoy::filter_visible_cubes(&root, vec![real, decoy]);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "decoy-1");
+
+        // 2. active = true, decoy_session_active = false -> legacy compatibility:
+        //    still routes to State::DuressActive.
+        DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_cube_id: Some("decoy-1".to_string()),
+            decoy_session_active: false,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        let (state_legacy, _task) = super::State::new(CoincubeDirectory::new(root.clone()), None);
+        assert!(
+            matches!(state_legacy, super::State::DuressActive(_)),
+            "Legacy active duress without decoy_session_active must still route to State::DuressActive"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn activate_decoy_session_hides_real_cubes_without_duress_screen_and_enqueues_connect() {
+        use crate::app::settings::{CubeSettings, Settings, SETTINGS_FILE_NAME};
+        use crate::chain::ChainId;
+        use crate::dir::CoincubeDirectory;
+        use crate::services::duress::{cipher::DeviceKey, queue::DuressQueue, DuressLocalState};
+        use coincube_core::miniscript::bitcoin;
+
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-activate-decoy-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bitcoin")).unwrap();
+
+        let mut real = CubeSettings::new("Real Vault".to_string(), ChainId::Bitcoin);
+        real.id = "real-cube-1".to_string();
+        let mut decoy = CubeSettings::new("Spending".to_string(), ChainId::Bitcoin);
+        decoy.id = "decoy-cube-1".to_string();
+        let settings = Settings {
+            cubes: vec![real.clone(), decoy.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("bitcoin").join(SETTINGS_FILE_NAME),
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+        let real_seed = root.join("bitcoin").join("mnemonics").join("real-seed.txt");
+        touch(&real_seed);
+
+        let key = DeviceKey::load_or_create(&root).unwrap();
+        let encrypted_code = key.encrypt("device-code-decoy-test").unwrap();
+        DuressLocalState {
+            enrolled: true,
+            account_id: Some("acct_decoy_1".to_string()),
+            duress_code: Some(encrypted_code),
+            decoy_cube_id: Some("decoy-cube-1".to_string()),
+            scrub_real_vaults_on_decoy: false,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        let datadir = CoincubeDirectory::new(root.clone());
+        let pin_entry = crate::pin_entry::PinEntry::new(
+            real.clone(),
+            root.clone(),
+            crate::pin_entry::PinEntrySuccess::LoadApp {
+                datadir: datadir.clone(),
+                config: crate::app::Config::new(false),
+                network: bitcoin::Network::Bitcoin,
+                internal_bitcoind: None,
+                backup: None,
+                wallet_settings: None,
+                connect_client: None,
+            },
+            Some("acct_decoy_1".to_string()),
+        );
+        let mut tab = super::Tab::new(1, super::State::PinEntry(pin_entry));
+        let signer = Box::new(
+            coincube_core::signer::MasterSigner::generate(bitcoin::Network::Bitcoin).unwrap(),
+        );
+        let proof = crate::pin_entry::VerifiedDecoyUnlock::for_test(
+            root.clone(),
+            real.id.clone(),
+            ChainId::Bitcoin,
+            "decoy-cube-1".to_string(),
+            Some("acct_decoy_1".to_string()),
+            signer,
+        );
+
+        let _task = tab.update(super::Message::PinEntry(
+            crate::pin_entry::Message::DecoyUnlockDetected(proof),
+        ));
+
+        // Transitioned straight out of PinEntry into State::Home — NEVER DuressActive!
+        assert!(
+            matches!(tab.state, super::State::Home(_)),
+            "activate_decoy_session must transition to State::Home, never State::DuressActive"
+        );
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.active);
+        assert!(st.decoy_session_active);
+        assert_eq!(st.decoy_cube_id.as_deref(), Some("decoy-cube-1"));
+        assert!(!st.wipe_pending);
+
+        // Connect activation POST was durably pre-enqueued.
+        let queued = DuressQueue::new(&root).entries().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].account_id, "acct_decoy_1");
+
+        // Hide-only mode (`scrub_real_vaults_on_decoy == false`) leaves real files intact
+        // on disk while hiding them from `filter_visible_cubes`.
+        assert!(real_seed.exists());
+        let visible =
+            crate::services::duress::decoy::filter_visible_cubes(&root, vec![real, decoy]);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "decoy-cube-1");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn silent_decoy_clear_waits_for_empty_queue_then_clears_decoy_session() {
+        use crate::dir::CoincubeDirectory;
+        use crate::services::duress::{
+            cipher::DeviceKey, queue::DuressQueue, DuressLocalState, PendingActivation,
+        };
+        use coincube_core::miniscript::bitcoin;
+
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "coincube-silent-decoy-clear-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = DeviceKey::load_or_create(&root).unwrap();
+        let encrypted_code = key.encrypt("device-code-clear").unwrap();
+        DuressLocalState {
+            enrolled: true,
+            active: true,
+            account_id: Some("acct_clear".to_string()),
+            duress_code: Some(encrypted_code.clone()),
+            decoy_cube_id: Some("decoy-1".to_string()),
+            decoy_session_active: true,
+            scrub_real_vaults_on_decoy: false,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        let queue = DuressQueue::new(&root);
+        queue
+            .enqueue(PendingActivation {
+                account_id: "acct_clear".to_string(),
+                duress_code: encrypted_code,
+                enqueued_at: chrono::Utc::now(),
+                attempts: 0,
+            })
+            .unwrap();
+
+        let datadir = CoincubeDirectory::new(root.clone());
+        let (home, _) = crate::home::Home::new(datadir.clone(), Some(bitcoin::Network::Bitcoin));
+        let mut tab = super::Tab::new(1, super::State::Home(home));
+
+        // While activation POST is still queued, Some(false) must NOT clear decoy session!
+        let _ = tab.update(super::Message::SilentDecoyDuressChecked(
+            datadir.clone(),
+            Some(false),
+        ));
+        let st_still = DuressLocalState::load(&root).unwrap();
+        assert!(
+            st_still.active && st_still.decoy_session_active,
+            "must stay in decoy session while activation POST is still queued"
+        );
+
+        // Once queue is drained, Some(false) silently clears active + decoy_session_active.
+        queue.clear().unwrap();
+        let _ = tab.update(super::Message::SilentDecoyDuressChecked(
+            datadir,
+            Some(false),
+        ));
+        let st_cleared = DuressLocalState::load(&root).unwrap();
+        assert!(!st_cleared.active);
+        assert!(!st_cleared.decoy_session_active);
+        assert_eq!(st_cleared.decoy_cube_id.as_deref(), Some("decoy-1"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

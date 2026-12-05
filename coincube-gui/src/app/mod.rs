@@ -1522,7 +1522,9 @@ pub(crate) fn duress_pin_collision_check_blocking(
                 // Already this Cube's duress PIN (a re-enrolment with the same
                 // value), or simply wrong. Neither is a collision with a real
                 // unlock PIN.
-                Ok(PinAttempt::Classified(PinOutcome::Duress | PinOutcome::Wrong)) => {}
+                Ok(PinAttempt::Classified(
+                    PinOutcome::Duress | PinOutcome::DecoyUnlock { .. } | PinOutcome::Wrong,
+                )) => {}
                 Ok(PinAttempt::Locked(remaining)) => {
                     return Err(unlock::throttle::lockout_message(remaining))
                 }
@@ -2248,7 +2250,9 @@ pub(crate) fn verify_regular_cube_pin_blocking(
                 Ok(PinAttempt::Classified(PinOutcome::Unlock(_))) => return Ok(()),
                 // The duress PIN must not satisfy a step-up, and must not
                 // reveal that it was recognised either.
-                Ok(PinAttempt::Classified(PinOutcome::Duress | PinOutcome::Wrong)) => {}
+                Ok(PinAttempt::Classified(
+                    PinOutcome::Duress | PinOutcome::DecoyUnlock { .. } | PinOutcome::Wrong,
+                )) => {}
                 Ok(PinAttempt::Locked(remaining)) => {
                     shortest_lockout =
                         Some(shortest_lockout.map_or(remaining, |current| current.min(remaining)));

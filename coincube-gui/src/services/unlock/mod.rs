@@ -93,9 +93,16 @@ pub enum PinOutcome {
     /// Correct. Carries the signer that verifying the PIN already produced —
     /// re-deriving it would mean a second 831 ms Argon2 pass.
     Unlock(Box<MasterSigner>),
-    /// The Cube's duress PIN. The caller activates duress; it must not be told
-    /// anything more than this.
+    /// The Cube's legacy v1 duress PIN. The caller activates duress; it must
+    /// not be told anything more than this.
     Duress,
+    /// The Cube's Duress v2 Decoy PIN. Carries the Decoy Cube's ID and
+    /// reconstructed [`MasterSigner`] so the caller can enter Stealth Decoy
+    /// Session Mode without ever showing a duress screen.
+    DecoyUnlock {
+        decoy_cube_id: String,
+        signer: Box<MasterSigner>,
+    },
     /// Neither.
     Wrong,
 }
@@ -106,6 +113,11 @@ impl std::fmt::Debug for PinOutcome {
         match self {
             Self::Unlock(_) => write!(f, "Unlock(<signer>)"),
             Self::Duress => write!(f, "Duress"),
+            Self::DecoyUnlock { decoy_cube_id, .. } => f
+                .debug_struct("DecoyUnlock")
+                .field("decoy_cube_id", decoy_cube_id)
+                .field("signer", &"<redacted>")
+                .finish(),
             Self::Wrong => write!(f, "Wrong"),
         }
     }
@@ -484,9 +496,10 @@ pub fn unlock_blocking(loc: &CubeLocation, pin: &str) -> Result<PinOutcome, Unlo
         }
     }
 
-    // 2. The duress marker. Identical cost, so a wrong PIN and a duress PIN
-    //    take the same time whichever way this goes.
-    if marker::verify(
+    // 2. The second slot (legacy duress marker or Duress v2 decoy slot).
+    //    Identical cost, so a wrong PIN and a duress/decoy PIN take the same
+    //    time whichever way this goes.
+    match marker::open(
         loc.datadir_root,
         loc.chain,
         loc.cube_id,
@@ -494,7 +507,17 @@ pub fn unlock_blocking(loc: &CubeLocation, pin: &str) -> Result<PinOutcome, Unlo
         pin,
         secret.as_ref(),
     ) {
-        return Ok(PinOutcome::Duress);
+        Some(marker::MarkerMatch::LegacyMarker) => return Ok(PinOutcome::Duress),
+        Some(marker::MarkerMatch::Decoy {
+            decoy_cube_id,
+            signer,
+        }) => {
+            return Ok(PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                signer,
+            })
+        }
+        None => {}
     }
 
     // 3. Nothing matched. A Cube with no PIN-protected seed reports that
@@ -3462,6 +3485,132 @@ mod chain_identity_tests {
         assert_eq!(loc.dormant_reason(), None);
         assert!(master_seed_path(&loc).is_some());
         assert_eq!(pin_requirement(&loc), PinRequirement::Required);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn runtime_test_pin(offset: u8) -> Zeroizing<String> {
+        Zeroizing::new(format!(
+            "{}{}{}{}",
+            (offset % 9) + 1,
+            ((offset.wrapping_add(3)) % 9) + 1,
+            ((offset.wrapping_add(5)) % 9) + 1,
+            ((offset.wrapping_add(7)) % 9) + 1
+        ))
+    }
+
+    #[test]
+    fn unlock_blocking_and_throttle_classify_dual_slot_decoy_unlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-unlock-decoy-slot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::signing_only();
+        let real_signer = MasterSigner::generate(Network::Bitcoin).unwrap();
+        let real_fp = real_signer.fingerprint(&secp);
+        let decoy_signer = MasterSigner::generate(Network::Bitcoin).unwrap();
+        let decoy_fp = decoy_signer.fingerprint(&secp);
+        let decoy_mnemonic = decoy_signer.mnemonic_str();
+
+        let real_pin = runtime_test_pin(1);
+        let decoy_pin = runtime_test_pin(4);
+        let wrong_pin = runtime_test_pin(8);
+        assert_ne!(*real_pin, *decoy_pin);
+        assert_ne!(*real_pin, *wrong_pin);
+        assert_ne!(*decoy_pin, *wrong_pin);
+
+        let cube_id = "cube-dual-slot-real";
+        let decoy_id = "cube-dual-slot-decoy";
+        let ts = 1_700_000_000i64;
+        real_signer
+            .store_encrypted(
+                &dir,
+                Network::Bitcoin,
+                &secp,
+                Some((format!("{}{}", MASTER_SEED_LABEL, ts), ts)),
+                &real_pin,
+                cube_id,
+                None,
+            )
+            .unwrap();
+
+        let slot = marker::new_file_name(ts);
+        marker::write_decoy_slot(
+            &dir,
+            ChainId::Bitcoin,
+            cube_id,
+            &slot,
+            &decoy_pin,
+            None,
+            decoy_id,
+            &decoy_mnemonic,
+        )
+        .unwrap();
+
+        let mut cube = CubeSettings::new("Real".to_string(), ChainId::Bitcoin);
+        cube.id = cube_id.to_string();
+        cube.created_at = ts;
+        cube.master_signer_fingerprint = Some(real_fp);
+        cube.duress_slot_file = Some(slot);
+        let loc = CubeLocation::new(&dir, &cube);
+
+        // Real PIN -> PinOutcome::Unlock with real master fingerprint.
+        match unlock_blocking(&loc, &real_pin).unwrap() {
+            PinOutcome::Unlock(signer) => assert_eq!(signer.fingerprint(&secp), real_fp),
+            other => panic!("expected Unlock, got {:?}", other),
+        }
+
+        // Decoy PIN -> PinOutcome::DecoyUnlock with decoy_cube_id and decoy master fingerprint.
+        match unlock_blocking(&loc, &decoy_pin).unwrap() {
+            PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                signer,
+            } => {
+                assert_eq!(decoy_cube_id, decoy_id);
+                assert_eq!(signer.fingerprint(&secp), decoy_fp);
+            }
+            other => panic!("expected DecoyUnlock, got {:?}", other),
+        }
+
+        // Wrong PIN -> PinOutcome::Wrong.
+        assert!(matches!(
+            unlock_blocking(&loc, &wrong_pin).unwrap(),
+            PinOutcome::Wrong
+        ));
+
+        // throttle::classify_regular_pin maps DecoyUnlock to Wrong (and charges throttle).
+        let regular_attempt = throttle::classify_regular_pin(&dir, &loc, &decoy_pin).unwrap();
+        assert!(
+            matches!(
+                regular_attempt,
+                throttle::PinAttempt::Classified(PinOutcome::Wrong)
+            ),
+            "classify_regular_pin must map DecoyUnlock to Wrong"
+        );
+        // A second failure is charged on the regular-PIN path.
+        let _ = throttle::classify_regular_pin(&dir, &loc, &wrong_pin).unwrap();
+
+        // throttle::classify_pin returns DecoyUnlock AND clears the failure counter.
+        let decoy_attempt = throttle::classify_pin(&dir, &loc, &decoy_pin).unwrap();
+        match decoy_attempt {
+            throttle::PinAttempt::Classified(PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                signer,
+            }) => {
+                assert_eq!(decoy_cube_id, decoy_id);
+                assert_eq!(signer.fingerprint(&secp), decoy_fp);
+            }
+            _ => panic!("expected Classified(DecoyUnlock)"),
+        }
+        assert_eq!(
+            throttle::ThrottleState::load(&dir).current_penalty(cube_id),
+            std::time::Duration::ZERO,
+            "classify_pin DecoyUnlock must clear throttle state"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

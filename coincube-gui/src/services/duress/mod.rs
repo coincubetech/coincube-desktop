@@ -20,6 +20,7 @@
 
 pub mod cipher;
 pub mod clear_check;
+pub mod decoy;
 pub mod drain;
 pub mod enroll;
 pub mod journal;
