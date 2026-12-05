@@ -96,6 +96,7 @@ def test_private_socket_refuses_even_authenticated_success_without_live_mapping(
         directory = Path(tmp).resolve(); os.chmod(directory, 0o700)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(directory / 's')); os.chmod(directory / 's', 0o600); server.listen(1)
+        server.settimeout(5)
         (directory / 'session.json').write_bytes(S.encode(KEY, 0, 'session', {'run_directory': str(directory),
             'end_wall_ms': int((time.time() + 10) * 1000),
             'end_CLOCK_MONOTONIC_ms': int((time.clock_gettime(time.CLOCK_MONOTONIC) + 10) * 1000)}))
@@ -104,7 +105,10 @@ def test_private_socket_refuses_even_authenticated_success_without_live_mapping(
         def serve():
             try:
                 with server.accept()[0] as connection:
-                    raw = connection.recv(S.MAX_FRAME)
+                    connection.settimeout(5)
+                    with connection.makefile('rb') as stream:
+                        raw = stream.readline(S.MAX_FRAME + 1)
+                    assert raw.endswith(b'\n') and len(raw) <= S.MAX_FRAME
                     assert S.decode(KEY, raw[:-1], 1, 'connect') == {'unit': True}
                     connection.sendall(S.encode(KEY, 1, 'connect', reply))
             except Exception as error:
@@ -113,13 +117,17 @@ def test_private_socket_refuses_even_authenticated_success_without_live_mapping(
                 server.close()
         thread = threading.Thread(target=serve); thread.start()
         worker = S.CuaWorker(directory); worker.key = KEY
-        with patch.object(S, 'socket_directory', return_value=directory):
-            with pytest.raises(Blocked) as unavailable:
-                worker.exchange('connect', {'unit': True}, 5)
-            assert unavailable.value.code == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'
-            with pytest.raises(Blocked, match='no action was replayed'):
-                worker.exchange('connect', {'unit': True}, 5)
-        thread.join(5); assert not thread.is_alive() and not errors
+        try:
+            with patch.object(S, 'socket_directory', return_value=directory):
+                with pytest.raises(Blocked) as unavailable:
+                    worker.exchange('connect', {'unit': True}, 5)
+                assert unavailable.value.code == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'
+                with pytest.raises(Blocked, match='no action was replayed'):
+                    worker.exchange('connect', {'unit': True}, 5)
+        finally:
+            thread.join(11)
+            server.close()
+        assert not thread.is_alive() and not errors
 
 
 def test_reviewed_node_protocol_offline():

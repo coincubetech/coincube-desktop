@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {canonical,encode,decode,endpoint,AX_MAPPINGS_READY,RUNNER_ENV,startupWatchdogDelay} from './session.mjs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {canonical,encode,decode,endpoint,initializeEndpoint,AX_MAPPINGS_READY,RUNNER_ENV,startupWatchdogDelay} from './session.mjs';
 const key=Buffer.from('unit-test-only-authentication-key!');
 test('canonical authenticated frame and cross-key/sequence refusal',()=>{
  const raw=encode(key,1,'connect',{nonce:'public'}).trimEnd();
@@ -16,6 +19,23 @@ test('socket selection fixed and actual AX unavailable cannot produce acceptance
  assert.match(endpoint('/private/tmp/fixture-only',501),/^\/private\/tmp\/ccgui-501-[a-f0-9]{16}$/);
  assert.throws(()=>endpoint('relative'));
  assert.equal(AX_MAPPINGS_READY,false);
+});
+
+test('failed endpoint setup allows retry and retains preexisting session data', async () => {
+ const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'qa-session-'));
+ const directory = path.join(workspace, 'endpoint');
+ try {
+  await assert.rejects(initializeEndpoint(directory, 'initial', async () => {
+   assert.equal(await fs.readFile(path.join(directory, 'session.json'), 'utf8'), 'initial');
+   throw new Error('late startup refusal');
+  }), /late startup refusal/);
+  await assert.rejects(fs.stat(directory), {code:'ENOENT'});
+  await initializeEndpoint(directory, 'retry', async () => {});
+  await assert.rejects(initializeEndpoint(directory, 'another', async () => {}), {code:'EEXIST'});
+  assert.equal(await fs.readFile(path.join(directory, 'session.json'), 'utf8'), 'retry');
+ } finally {
+  await fs.rm(workspace, {recursive:true, force:true});
+ }
 });
 
 import {conservativeRemaining} from './clock.mjs';

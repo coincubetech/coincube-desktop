@@ -66,6 +66,25 @@ export function endpoint(runDirectory, uid = process.getuid()) {
   const tag = crypto.createHash('sha256').update(runDirectory).digest('hex').slice(0, 16);
   return `/private/tmp/ccgui-${uid}-${tag}`;
 }
+export async function initializeEndpoint(directory, metadata, start) {
+  await fs.mkdir(directory, {mode: 0o700}); // Exclusive; never adopt an old endpoint.
+  const metadataPath = path.join(directory, 'session.json');
+  let createdMetadata = false;
+  try {
+    const file = await fs.open(metadataPath, 'wx', 0o600);
+    createdMetadata = true;
+    try {
+      await file.writeFile(metadata);
+    } finally {
+      await file.close();
+    }
+    return await start();
+  } catch (error) {
+    if (createdMetadata) await fs.unlink(metadataPath);
+    await fs.rmdir(directory); // Refuse to remove entries added by another process.
+    throw error;
+  }
+}
 function scopeFor(root) {
   const namespace = Buffer.from('6ba7b8119dad11d180b400c04fd430c8', 'hex');
   const bytes = crypto.createHash('sha1').update(namespace).update('coincube-gui-recovery/' + root).digest().subarray(0, 16);
@@ -125,10 +144,10 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
     need(workRemaining() > 0);
   }
   const argv = recoveryArguments(checkout, configPath, runDirectory);
-  const dir = endpoint(runDirectory); await fs.mkdir(dir, {mode: 0o700}); // Exclusive; never adopt old socket.
+  const dir = endpoint(runDirectory);
   const key = crypto.randomBytes(32), scope = scopeFor(runDirectory);
-  await fs.writeFile(path.join(dir, 'session.json'), encode(key,0,'session',{run_directory: runDirectory,
-    end_wall_ms: permit.end_wall_ms, end_CLOCK_MONOTONIC_ms: permit.end_CLOCK_MONOTONIC_ms}), {flag:'wx',mode:0o600});
+  const metadata = encode(key,0,'session',{run_directory: runDirectory,
+    end_wall_ms: permit.end_wall_ms, end_CLOCK_MONOTONIC_ms: permit.end_CLOCK_MONOTONIC_ms});
   const gate=new ProtocolGate({root:runDirectory,scope,revision:permit.revision,session:crypto.randomUUID()});
   let sequence = 0, failed = false, child = null, pending = false, cleanupUnknown = false;
   const sockets = new Set(), ownedChildren=new Set();
@@ -167,30 +186,39 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
     for (const socket of sockets) socket.destroy();
     if (server.listening) server.close();
   }
-  let watchdogDelay;
+  let timer;
   try {
-    await new Promise((resolve,reject) => {server.once('error',reject);server.listen(path.join(dir,'s'),resolve);});
-    await fs.chmod(path.join(dir,'s'),0o600);
-    await shortenClock();
-    watchdogDelay = startupWatchdogDelay(remaining());
+    await initializeEndpoint(dir, metadata, async () => {
+      try {
+        await new Promise((resolve,reject) => {server.once('error',reject);server.listen(path.join(dir,'s'),resolve);});
+        await fs.chmod(path.join(dir,'s'),0o600);
+        await shortenClock();
+        const watchdogDelay = startupWatchdogDelay(remaining());
+        timer = setTimeout(() => {
+          closeTransport();
+          control.stop().catch(() => {cleanupUnknown=true;});
+        }, watchdogDelay);
+        // Fixed original launcher only. No executable or command from config/permit.
+        child = spawn('/opt/homebrew/bin/python3.12', argv,
+          {cwd:checkout,env:RUNNER_ENV,stdio:['ignore','ignore','ignore','pipe'],detached:true});
+      } catch (error) {
+        clearTimeout(timer);
+        failed = true;
+        for (const socket of sockets) socket.destroy();
+        if (server.listening) await new Promise(resolve => server.close(resolve));
+        throw error;
+      }
+      const closeSession = () => { clearTimeout(timer); closeTransport(); key.fill(0); };
+      control.own(child);
+      child.once('error', closeSession);
+      child.once('exit', closeSession);
+      child.stdio[3].on('error',()=>{failed=true;});
+      child.stdio[3].end(key); // FD3 key never appears in env, argv, files or model output.
+    });
   } catch (error) {
-    closeTransport();
     key.fill(0);
     throw error;
   }
-  const timer = setTimeout(() => {
-    closeTransport();
-    control.stop().catch(() => {cleanupUnknown=true;});
-  }, watchdogDelay);
-  // Fixed original launcher only. No arbitrary executable or command from config/permit.
-  child = spawn('/opt/homebrew/bin/python3.12', argv,
-    {cwd:checkout,env:RUNNER_ENV,stdio:['ignore','ignore','ignore','pipe'],detached:true});
-  control.own(child);
-  child.stdio[3].on('error',()=>{failed=true;});
-  child.stdio[3].end(key); // FD3 key never appears in env, argv, files or model output.
-  const closeSession = () => { clearTimeout(timer); closeTransport(); key.fill(0); };
-  child.once('error', closeSession);
-  child.once('exit', closeSession);
   return Object.freeze({pid:child.pid, scope, infrastructure_only:true, gui_acceptance:false,
     status:() => ({exited:child.exitCode!==null||child.signalCode!==null,cleanup_unknown:cleanupUnknown,gui_acceptance:false})});
 }
