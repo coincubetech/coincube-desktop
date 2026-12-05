@@ -216,6 +216,8 @@ def attach(config, *, strict=None):
 
 
 class Phone:
+    network = "Testnet4"
+
     def __init__(self, driver, build):
         self.driver, self.build = driver, build
         self.strict = None
@@ -230,10 +232,7 @@ class Phone:
     def public_home(self, labels):
         if not self.v3:
             return {"Home", "Cubes", "Settings"} <= labels
-        from appium.webdriver.common.appiumby import AppiumBy
-        controls = self.driver.find_elements(AppiumBy.IOS_PREDICATE,
-            'visible == true AND enabled == true AND type == "XCUIElementTypeButton" '
-            'AND (label == "More" OR name == "More")')
+        controls = self.matching_buttons("More")
         # More's own page has a heading with this text, but also Back. Never
         # convert that heading, a modal or an authentication route into Home.
         return (len(controls) == 1 and "More" in labels
@@ -285,17 +284,20 @@ class Phone:
                 time.sleep(.25)
         raise Blocked("PHONE_CUBE", "The intended Cube was not found; no other Cube was selected.")
 
-    def ensure_v3_testnet_visibility(self):
+    def matching_testnet_switches(self):
         from appium.webdriver.common.appiumby import AppiumBy
+        return self.driver.find_elements(AppiumBy.IOS_PREDICATE,
+            'visible == true AND enabled == true AND type == "XCUIElementTypeSwitch" '
+            'AND (label == "Test network Cubes" OR name == "Test network Cubes")')
+
+    def ensure_v3_testnet_visibility(self):
         self.click("More")
         self.click("Advanced")
         until = time.monotonic() + 15
         dispatched = False
         while True:
             self.labels()
-            controls = self.driver.find_elements(AppiumBy.IOS_PREDICATE,
-                'visible == true AND enabled == true AND type == "XCUIElementTypeSwitch" '
-                'AND (label == "Test network Cubes" OR name == "Test network Cubes")')
+            controls = self.matching_testnet_switches()
             if len(controls) > 1:
                 raise Blocked("PHONE_VISIBILITY", "The exact test-network visibility switch is ambiguous.")
             if len(controls) == 1:
@@ -321,8 +323,8 @@ class Phone:
             f'(label == {json.dumps(cube_label)} OR name == {json.dumps(cube_label)})')
         if len(caption) > 1:
             raise Blocked("PHONE_CUBE", "The current Cube caption is ambiguous.")
-        if len(caption) == 1 and cube_label + ", Testnet4" not in labels:
-            raise Failed("PHONE_NETWORK", "The intended V3 Cube must visibly identify Testnet4.")
+        if len(caption) == 1 and f"{cube_label}, {self.network}" not in labels:
+            raise Failed("PHONE_NETWORK", "The intended V3 Cube must visibly identify the expected Testnet4 chain.")
         return len(caption) == 1
 
     def open_v3_queue(self, request_id, session_id, journal, timeout, *, before_queue):
@@ -451,16 +453,28 @@ class Phone:
                     before_dispatch()
                     if time.monotonic() >= until:
                         raise Blocked("PHONE_SELECTOR", "The final dispatch check consumed the original interval; no tap was sent." + context)
-                elements[0].click()
+                self.dispatch(elements[0], until)
                 return
             if len(elements) > 1 or time.monotonic() >= until:
                 raise Blocked("PHONE_SELECTOR", "Expected one visible, enabled Keychain control; the UI needs a selector update." + context)
             time.sleep(.25)
 
+    def dispatch(self, control, until):
+        control.click()
+
     def refresh(self):
         if self.strict:
             self.strict.before_refresh()
-        self.driver.execute_script("mobile: swipe", {"direction": "down"})
+        self.swipe("down")
+
+    def swipe(self, direction):
+        self.driver.execute_script("mobile: swipe", {"direction": direction})
+
+    def review_xml(self):
+        return self.driver.page_source
+
+    def enter_signing_digit(self, digit, session_id, index):
+        self.click(digit)
 
     def matching_cards(self, title, *, container=False):
         """A known card title may be the first line of a merged AX label."""
@@ -611,9 +625,7 @@ class Phone:
             elif "Pending Requests" in labels:
                 # QA build 39 exposes this Back tooltip. Earlier builds have
                 # no supported control: never relaunch to escape this route.
-                from appium.webdriver.common.appiumby import AppiumBy
-                controls = self.driver.find_elements(AppiumBy.IOS_PREDICATE,
-                    'visible == true AND enabled == true AND type == "XCUIElementTypeButton" AND (label == "Back" OR name == "Back")')
+                controls = self.matching_buttons("Back")
                 if len(controls) != 1:
                     raise Blocked("REQUEST_DISCOVERY_NAVIGATION_UNSUPPORTED", "Pending Requests needs one accessible Back button; this route cannot be recovered by restarting.")
                 controls[0].click()
@@ -656,7 +668,7 @@ class Phone:
     def check_fixture(self, cube_label, timeout=0):
         if self.v3:
             self.select_v3_cube(cube_label, timeout=max(timeout, 15))
-            return {"build": self.build, "network": "testnet4", "cube_visible": True}
+            return {"build": self.build, "network": self.network.casefold().replace(" ", "-"), "cube_visible": True}
         self.restore_navigation()
         self.click("Settings")
         if not any(v.casefold() == "testnet4" for v in self.labels()):
@@ -1025,12 +1037,15 @@ class Phone:
             rows[key] = value
         return rows
 
+    def v3_network_value(self):
+        return next(iter(self.v3_review_values({self.network})))
+
     def read_v3_review(self, outputs, fee_sats, observed):
         process = self.process_identity()
         if observed.get(("process", 0), process) != process:
             raise Failed("PHONE_PROCESS", "Review observations cannot span Mobile processes.")
         observed[("process", 0)] = process
-        rows = self.v3_review_rows(self.driver.page_source, outputs)
+        rows = self.v3_review_rows(self.review_xml(), outputs)
         if self.process_identity() != process:
             raise Failed("PHONE_PROCESS", "Mobile restarted while payment rows were read.")
         for key, value in rows.items():
@@ -1039,9 +1054,9 @@ class Phone:
             if key[0] in ("main", "detail") and not 1 <= key[1] <= len(outputs):
                 raise Failed("PHONE_REVIEW", "The review contains an unexpected output position.")
             observed[key] = value
-        if observed.get(("fee", 0)) not in (None, fee_sats) or observed.get(("network", 0)) not in (None, frozenset({"testnet4"})):
+        if observed.get(("fee", 0)) not in (None, fee_sats) or observed.get(("network", 0)) not in (None, frozenset({self.v3_network_value()})):
             raise Failed("PHONE_REVIEW", "The fee or network row differs from the intended payment.")
-        ready = observed.get(("fee", 0)) == fee_sats and observed.get(("network", 0)) == frozenset({"testnet4"})
+        ready = observed.get(("fee", 0)) == fee_sats and observed.get(("network", 0)) == frozenset({self.v3_network_value()})
         for index, output in enumerate(outputs, 1):
             main = observed.get(("main", index))
             if main is None:
@@ -1097,7 +1112,7 @@ class Phone:
         for index, digit in enumerate(pin):
             if self.strict:
                 self.strict.assert_live_probe(request_id, session_id, empty=index == 0)
-            self.click(digit)
+            self.enter_signing_digit(digit, session_id, index)
         if self.strict:
             self.strict.observe()
             journal.artifact("strict_pin_input", {"context": deepcopy(expected), "scope": dispatch["strict_scope"], "completed": True})
@@ -1156,7 +1171,7 @@ class Phone:
             raise Blocked("APPROVAL_BINDING", "Session-bound signing requires remote-state and private-credential guards.")
         if artifacts.get("approval_started") and not reapproval:
             raise Blocked("APPROVAL_UNCERTAIN", "An earlier approval attempt must be reconciled before any phone navigation.")
-        note = "Testnet4 QA " + request_id
+        note = f"{self.network} QA {request_id}"
         until = time.monotonic() + timeout
         if self.strict:
             self.strict.require_delivery(request_id, session_id)
@@ -1203,7 +1218,7 @@ class Phone:
                 ready = {v.casefold() for v in required} <= {v.casefold() for v in seen}
             if ready:
                 break
-            self.driver.execute_script("mobile: swipe", {"direction": "up"})
+            self.swipe("up")
             time.sleep(.3)
         else:
             raise Failed("PHONE_REVIEW", "The phone did not display the expected network, destinations, amounts and fee.")

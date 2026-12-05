@@ -1,0 +1,296 @@
+"""Strict V3 observation and input on an already-provisioned Android QA app."""
+
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import re
+import tempfile
+from xml.etree import ElementTree
+
+from .android_usb import AndroidUI, QA_PACKAGE, V3_BUILDS, _preflight, bounds, require_foreground_build, wired_transport
+from .phone import Phone
+from .qa_build import DEFINE
+from .state import Blocked, Failed, digest
+
+NETWORKS = {"testnet4": "Testnet4", "bitcoin-blake2b-testnet4": "Bitcoin Blake2b Testnet4"}
+BUTTON = "android.widget.Button"
+HOOKS = ("qa-home-refresh-", "signing-pin-session:", "signing-pin-entry:")
+
+
+def validate_android(config):
+    if (not isinstance(config, dict)
+            or set(config) != {"apk", "apk_sha256", "sdk", "minimum_build"}
+            or not isinstance(config.get("apk_sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", config["apk_sha256"])
+            or type(config.get("minimum_build")) is not int or config["minimum_build"] not in V3_BUILDS
+            or not all(isinstance(config.get(name), str) and Path(config[name]).is_absolute()
+                       for name in ("apk", "sdk"))):
+        raise Failed("ANDROID_CONFIG", "Android strict QA needs an absolute APK and SDK path, its approved SHA-256 and a reviewed V3 minimum build.")
+
+
+def _writable(node):
+    return node.get("clickable") == node.get("enabled") == "true"
+
+
+def _marker(node):
+    # Flutter Semantics(identifier:) becomes the Android resource ID.
+    identifier = node.get("resource-id", "").removeprefix(QA_PACKAGE + ":id/")
+    return identifier if identifier.startswith(HOOKS) else ""
+
+
+def _labels(nodes):
+    return set().union(*(AndroidUI.values(n) | ({marker} if (marker := _marker(n)) else set()) for n in nodes))
+
+
+def _leaves(nodes):
+    candidates = set(nodes)
+    return [node for node in nodes if not any(child is not node and child in candidates for child in node.iter())]
+
+
+class _Control:
+    def __init__(self, phone, selected, query, *, marker=""):
+        self.phone = phone
+        self.selected = dict(selected.attrib)
+        self.query = query
+        self.marker = marker
+
+    def get_attribute(self, name):
+        if name in ("label", "name"):
+            return self.marker
+        if name == "value":
+            return {"true": "1", "false": "0"}.get(self.selected.get("checked"))
+
+    def click(self, *, deadline=None):
+        self.phone.tap(self, deadline=deadline)
+
+
+class AndroidPhone(Phone):
+    platform = "android"
+    bundle_id = QA_PACKAGE
+
+    def __init__(self, ui, identity, build, serial, user, *, network="testnet4"):
+        if network not in NETWORKS:
+            raise Failed("PHONE_NETWORK", "Android QA signing requires one of the two approved Testnet4 chains.")
+        super().__init__(None, build)
+        self.ui, self.identity, self.serial, self.user = ui, identity, serial, user
+        self.network = NETWORKS[network]
+        self.device_digest = digest({"usb_serial": serial, "app": QA_PACKAGE, "android_user": user})
+        self.nodes = []
+        self.enrollment_count = None
+
+    def process_identity(self):
+        transport = wired_transport(self.ui.device[0])
+        if (transport != self.ui.device[2] or self.ui.command("get-serialno").decode().strip() != self.serial
+                or self.ui.command("shell", "am", "get-current-user").decode().strip() != self.user
+                or self.ui.identity() != self.identity):
+            raise Blocked("ANDROID_PROCESS", "The authorized USB device, Android user or foreground app changed.")
+        return {"pid": int(self.identity[1]), "bundle_id": QA_PACKAGE, "window": self.identity[0]}
+
+    def labels(self):
+        if self.strict:
+            self.strict.observe()
+        self.nodes = self.ui.snapshot(self.identity)
+        values = _labels(self.nodes)
+        if "Key limit reached" in values:
+            raise Blocked("SIGNER_LIMIT", "The QA account has reached the Mobile signer-key limit.")
+        return values
+
+    def modal_visible(self):
+        return any(n.get("class") == "android.app.Dialog" for n in self.nodes)
+
+    def _controls(self, query):
+        return [_Control(self, node, query) for node in query(self.nodes)]
+
+    @staticmethod
+    def _matching(title, *, cls=None):
+        return lambda nodes: [n for n in nodes if _writable(n)
+                              and (cls is None or n.get("class") == cls)
+                              and title in AndroidUI.values(n)]
+
+    def matching_controls(self, label):
+        return self._controls(self._matching(label))
+
+    def matching_buttons(self, label):
+        return self._controls(self._matching(label, cls=BUTTON))
+
+    def matching_testnet_switches(self):
+        return self._controls(self._matching("Test network Cubes", cls="android.widget.Switch"))
+
+    def click_line(self, line):
+        if not line or line.isdigit() or "\n" in line:
+            raise Failed("PHONE_LINE", "A request control requires one complete nonnumeric label line.")
+        if line.startswith(f"{self.network} QA ") and "Pending Requests" not in _labels(self.nodes):
+            raise Blocked("REQUEST_QUEUE_CONTEXT", "Android must identify the exact request in its authenticated queue.")
+        query = self._matching(line)
+        choices = self._controls(lambda nodes: _leaves(query(nodes)))
+        if len(choices) != 1:
+            raise Blocked("PHONE_SELECTOR", "The exact request line must identify one tappable leaf.")
+        choices[0].click()
+
+    def dispatch(self, control, until):
+        control.click(deadline=until)
+
+    def tap(self, control, *, deadline=None):
+        # A subsequent snapshot invalidates a stale coordinate target. Never
+        # replay if the accessibility check or physical dispatch is uncertain.
+        nodes = self.ui.snapshot(self.identity, deadline=deadline)
+        matches = control.query(nodes)
+        if len(matches) != 1 or dict(matches[0].attrib) != control.selected:
+            raise Blocked("ANDROID_CONTROL_CHANGED", "The intended control changed during USB input verification.")
+        visible = _labels(nodes)
+        if any(re.fullmatch("[0-9]", value) for value in AndroidUI.values(matches[0])):
+            if (self.enrollment_count is None
+                    or not {"Enter your PIN", "Create a key on this phone",
+                            f"{self.enrollment_count} of 6 digits entered"} <= visible):
+                raise Blocked("KEY_PIN_UNCERTAIN", "The protected Android signer-creation PIN route changed.")
+            self.enrollment_count = None
+        if control.marker:
+            proof = self.strict.artifacts.get("strict_home_refresh", {})
+            scopes = [_marker(n) for n in nodes if _marker(n).startswith("qa-home-refresh-scope:")]
+            if (proof.get("phase") != "attempted" or scopes != [proof.get("scope")]
+                    or not {"Enter PIN", "signing-pin-entry:empty"} <= visible):
+                raise Blocked("STRICT_SCOPE", "The protected Android refresh trigger is no longer on the original empty PIN screen.")
+        if control.marker or visible & {"Enter PIN", "Enter your PIN"}:
+            self.ui.require_secure(self.identity, deadline=deadline)
+        self.ui.tap(matches[0], self.identity, deadline=deadline)
+        self.nodes = []
+
+    @staticmethod
+    def _pin_route(nodes):
+        return bool(_labels(nodes) & {"Enter PIN", "Enter your PIN"})
+
+    def current_v3_cube(self, cube_label, labels):
+        if not isinstance(cube_label, str) or not cube_label or "\n" in cube_label:
+            raise Failed("PHONE_CUBE", "Cube observation requires the exact run-bound label.")
+        captions = [n for n in self.nodes if n.get("class") in ("android.view.View", "android.widget.TextView")
+                    and n.get("clickable") == "false" and AndroidUI.values(n) == {cube_label}]
+        if len(captions) > 1:
+            raise Blocked("PHONE_CUBE", "The Android current Cube caption is ambiguous.")
+        if captions and f"{cube_label}, {self.network}" not in labels:
+            raise Failed("PHONE_NETWORK", "The intended Cube must visibly identify the expected Testnet4 chain.")
+        return len(captions) == 1
+
+    def swipe(self, direction):
+        if direction not in {"up", "down"}:
+            raise Blocked("ANDROID_SCROLL", "Android signing supports only a verified vertical scroll.")
+        labels = self.labels()
+        if self._pin_route(self.nodes) or not (self.public_home(labels) or "Approve this payment?" in labels):
+            raise Blocked("ANDROID_SCROLL", "The exact Home or payment-review scroll surface is required.")
+        scrolls = [n for n in self.nodes if n.get("class") == "android.widget.ScrollView"
+                   and n.get("scrollable") == "true"]
+        if len(scrolls) != 1:
+            raise Blocked("ANDROID_SCROLL", "The expected single Android vertical scroll surface is unavailable.")
+        x1, y1, x2, y2 = bounds(scrolls[0])
+        play = (y2 - y1) // 4
+        if play < 40 or self.ui.identity() != self.identity:
+            raise Blocked("ANDROID_SCROLL", "The verified scroll area or process changed.")
+        x = (x1 + x2) // 2
+        low, high = y1 + play, y2 - play
+        start, end = (high, low) if direction == "up" else (low, high)
+        self.ui.command("shell", "input", "touchscreen", "swipe", str(x), str(start), str(x), str(end), "350")
+        self.nodes = []
+
+    def review_xml(self):
+        self.ui.require_secure(self.identity)
+        nodes = self.nodes
+        rows = ElementTree.Element("android-review")
+        mapped = {n: ElementTree.Element("node", visible="true", label=n.get("content-desc", ""),
+                                         value=n.get("text", "")) for n in nodes}
+        children = {child for node in nodes for child in node if child in mapped}
+        for node in nodes:
+            mapped[node].extend(mapped[child] for child in node if child in mapped)
+            if node not in children:
+                rows.append(mapped[node])
+        return ElementTree.tostring(rows)
+
+    def marker_control(self, key, *, button=False):
+        def query(nodes):
+            marks = [n for n in nodes if (_marker(n) == key if button else _marker(n).startswith(key))]
+            if len(marks) != 1 or not button:
+                return marks
+            # Flutter places the actual TextButton inside the identifier.
+            # Only the uniquely associated native button may dispatch.
+            return [n for n in marks[0].iter("node") if n in nodes and _writable(n) and n.get("class") == BUTTON]
+        selected = query(self.nodes)
+        if len(selected) != 1 or (button and sum(_marker(n) == key for n in self.nodes) != 1):
+            raise Blocked("STRICT_HOOK", "The exact Android QA refresh marker or button is missing or ambiguous.")
+        return _Control(self, selected[0], query, marker=key if button else _marker(selected[0]))
+
+    def require_empty_pin(self, session_id):
+        super().require_empty_pin(session_id)
+        self.ui.require_secure(self.identity)
+
+    def require_v3_empty_key_pin(self, *, entered=0):
+        super().require_v3_empty_key_pin(entered=entered)
+        self.ui.require_secure(self.identity)
+        self.enrollment_count = entered
+
+    def observe_pin_probe(self, session_id, *, empty):
+        if empty:
+            self.require_empty_pin(session_id)
+        else:
+            self._signing_prompt(session_id, empty=False)
+
+    def _signing_prompt(self, session_id, *, empty):
+        labels = self.labels()
+        self.reject_pin_error(labels)
+        expected = "empty" if empty else "nonempty"
+        if ("Enter PIN" not in labels
+                or {v for v in labels if v.startswith("signing-pin-session:")} != {"signing-pin-session:" + session_id}
+                or {v for v in labels if v.startswith("signing-pin-entry:")} != {"signing-pin-entry:" + expected}
+                or any(len(self.matching_controls(str(digit))) != 1 for digit in range(10))):
+            raise Blocked("PIN_SESSION", "The protected Android PIN challenge or its entry state changed.")
+        self.ui.require_secure(self.identity)
+
+    def enter_signing_digit(self, digit, session_id, index):
+        self._signing_prompt(session_id, empty=index == 0)
+        proof = self.strict.artifacts.get("strict_home_refresh", {})
+        scope = self.strict.marker("qa-home-refresh-scope:")
+        if (proof.get("scope") != scope or proof.get("phase") != "completed"
+                or self.strict.marker("qa-home-refresh-status:") != "qa-home-refresh-status:completed"
+                or self.strict.marker("qa-home-refresh-counts:") !=
+                    "qa-home-refresh-counts:requested=1:started=1:completed=1:failed=0"):
+            raise Blocked("STRICT_SCOPE", "The Android PIN mount is no longer bound to the completed refresh.")
+        # Use one freshly verified keypad directly. Never redirect a PIN
+        # digit to a later route or log the digit in a selector error.
+        control, = self.matching_controls(digit)
+        self.ui.tap(ElementTree.Element("node", control.selected), self.identity)
+        self.nodes = []
+
+
+@contextmanager
+def attach_android(config, strict, *, network="testnet4"):
+    validate_android(config)
+    if strict is None:
+        raise Failed("ANDROID_CONFIG", "The isolated Android app requires strict acceptance.")
+    if any(os.environ.get(key) for key in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT")):
+        raise Blocked("ANDROID_USB_SERVER", "Use the local Android USB server for strict acceptance.")
+    lease_path = Path(tempfile.gettempdir()) / f"coincube-testnet4-android-{os.getuid()}.lock"
+    fd = os.open(lease_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Blocked("PHONE_LOCK", "The Android USB lease has unsafe ownership or permissions.")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Blocked("PHONE_BUSY", "Another run owns Android USB input.") from None
+        receipt, device = _preflight(config["apk"], config["sdk"])
+        if (receipt["package"] != QA_PACKAGE or not receipt["installed_matches_candidate"]
+                or receipt["apk_sha256"] != config["apk_sha256"] or receipt["build"] < config["minimum_build"]):
+            raise Blocked("ANDROID_STRICT_BUILD", "The approved V3 APK must already be installed as the isolated QA app.")
+        ui = AndroidUI(device)
+        identity = ui.identity()
+        require_foreground_build(config["apk"], config["sdk"], ui, identity, receipt)
+        serial = ui.command("get-serialno").decode().strip()
+        user = ui.command("shell", "am", "get-current-user").decode().strip()
+        if not re.fullmatch("[A-Za-z0-9]{8,32}", serial) or user != "0":
+            raise Blocked("ANDROID_DEVICE", "Strict QA requires one authorized primary-user Android device.")
+        phone = AndroidPhone(ui, identity, receipt["build"], serial, user, network=network)
+        strict.pin("qa_build", {"define": DEFINE, "platform": "android", "app": {
+            "build": receipt["build"], "package": QA_PACKAGE, "apk_sha256": receipt["apk_sha256"]}})
+        strict.bind_phone(phone)
+        yield phone
+    finally:
+        os.close(fd)

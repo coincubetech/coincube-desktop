@@ -24,7 +24,7 @@ def _run(*args, deadline=None):
         return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               timeout=timeout, check=True).stdout
     except (OSError, subprocess.SubprocessError):
-        raise Blocked("ANDROID_TOOL", "An Android SDK or read-only USB command failed.") from None
+        raise Blocked("ANDROID_TOOL", "An Android SDK or USB command failed.") from None
 
 
 def wired_transport(adb):
@@ -193,14 +193,34 @@ class AndroidUI:
                     and n.get("class") == "android.widget.Button" and n.get("enabled") == n.get("clickable") == "true"]
         if len(controls) != 1:
             raise Blocked("ANDROID_CONTROL", "The exact enabled V3 public button is missing or ambiguous.")
-        bounds = re.fullmatch(r"\[([0-9]{1,5}),([0-9]{1,5})\]\[([0-9]{1,5}),([0-9]{1,5})\]",
-                              controls[0].get("bounds", ""))
-        if not bounds:
-            raise Blocked("ANDROID_CONTROL", "Android did not report usable button bounds.")
-        left, top, right, bottom = map(int, bounds.groups())
-        if left >= right or top >= bottom or self.identity() != identity:
+        self.tap(controls[0], identity)
+
+    def tap(self, node, identity, *, deadline=None):
+        left, top, right, bottom = bounds(node)
+        process = self.identity() if deadline is None else self.identity(deadline=deadline)
+        if node.get("package") != QA_PACKAGE or process != identity:
             raise Blocked("ANDROID_CONTROL", "The target bounds or the foreground QA app changed.")
-        _run(*self.device, "shell", "input", "touchscreen", "tap", str((left + right) // 2), str((top + bottom) // 2))
+        self.command("shell", "input", "touchscreen", "tap", str((left + right) // 2),
+                     str((top + bottom) // 2), deadline=deadline)
+
+    def require_secure(self, identity, *, deadline=None):
+        windows = self.command("shell", "dumpsys", "window", "windows", deadline=deadline).decode(errors="replace")
+        matches = [block for block in re.split(r"(?m)^\s*Window #\d+ ", windows)
+                   if block.startswith(f"Window{{{identity[0]} ") and QA_PACKAGE + "/" in block.splitlines()[0]]
+        observe = self.identity if deadline is None else lambda: self.identity(deadline=deadline)
+        if (len(matches) != 1 or not re.search(r"(?m)^\s*fl=[^\n]*\bSECURE\b", matches[0])
+                or observe() != identity):
+            raise Blocked("ANDROID_SECURE_WINDOW", "The exact foreground QA window must have screenshot protection enabled.")
+
+
+def bounds(node):
+    match = re.fullmatch(r"\[([0-9]{1,5}),([0-9]{1,5})\]\[([0-9]{1,5}),([0-9]{1,5})\]",
+                         node.get("bounds", ""))
+    if match:
+        left, top, right, bottom = map(int, match.groups())
+        if left < right and top < bottom:
+            return left, top, right, bottom
+    raise Blocked("ANDROID_CONTROL", "Android did not report usable accessibility bounds.")
 
 
 def require_foreground_build(apk, sdk, ui, identity, expected):
