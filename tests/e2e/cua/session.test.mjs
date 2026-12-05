@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {canonical,encode,decode,endpoint,AX_MAPPINGS_READY,RUNNER_ENV} from './session.mjs';
+import {canonical,encode,decode,endpoint,AX_MAPPINGS_READY,RUNNER_ENV,startupWatchdogDelay} from './session.mjs';
 const key=Buffer.from('unit-test-only-authentication-key!');
 test('canonical authenticated frame and cross-key/sequence refusal',()=>{
  const raw=encode(key,1,'connect',{nonce:'public'}).trimEnd();
@@ -47,4 +47,12 @@ test('the reviewed child receives fixed Python and pytest settings', () => {
  assert.ok(untrustedSettings.every(name => !Object.hasOwn(RUNNER_ENV, name)));
  assert.equal(RUNNER_ENV.PYTHONNOUSERSITE, '1');
  assert.equal(RUNNER_ENV.PYTEST_DISABLE_PLUGIN_AUTOLOAD, '1');
+});
+
+test('the startup window covers bootstrap and keeps the cleanup reserve', () => {
+  // The old threshold admitted 10,001 ms, leaving a 1 ms watchdog.
+  assert.throws(() => startupWatchdogDelay(10001), /gui_session_refused/);
+  assert.throws(() => startupWatchdogDelay(22999.99), /gui_session_refused/);
+  assert.equal(startupWatchdogDelay(23000), 13000);
+  assert.equal(startupWatchdogDelay(45000), 35000);
 });

@@ -11,6 +11,10 @@ import {rootClockRemaining} from './clock.mjs';
 import {ProtocolGate} from './gate.mjs';
 
 const MAX = 65536;
+const CLEANUP_RESERVE_MS = 10000;
+const HANDSHAKE_MS = 10000;
+// The Python worker has three seconds for FD 3 followed by its handshake.
+const MIN_BOOTSTRAP_MS = 3000 + HANDSHAKE_MS;
 export const AX_MAPPINGS_READY = false;
 export const RUNNER_ENV = Object.freeze({
   PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
@@ -19,6 +23,14 @@ export const RUNNER_ENV = Object.freeze({
   PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1',
 });
 function need(ok) { if (!ok) throw new Error('gui_session_refused'); }
+function workBudget(remainingMs) {
+  return Math.floor(remainingMs) - CLEANUP_RESERVE_MS;
+}
+export function startupWatchdogDelay(remainingMs) {
+  const workMs = workBudget(remainingMs);
+  need(workMs >= MIN_BOOTSTRAP_MS);
+  return workMs;
+}
 export function canonical(value) {
   function ordered(v) {
     if (v === null || typeof v === 'boolean' || typeof v === 'string') return v;
@@ -103,35 +115,39 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
   need(config.driver?.kind === 'cua_repl' && config.driver?.version === 1);
   need(await fs.realpath(path.dirname(runDirectory)) === path.dirname(runDirectory));
   await fs.lstat(runDirectory).then(() => { throw new Error('gui_existing_run'); }, error => need(error.code === 'ENOENT'));
+  const initialRemaining = Math.min(permit.duration_ms, await rootClockRemaining(permit));
+  let localEnd = performance.now() + initialRemaining; // NODE_PERFORMANCE_RELATIVE, not Root's absolute clock.
+  const remaining = () => Math.min(localEnd - performance.now(), permit.end_wall_ms - Date.now());
+  const workRemaining = () => workBudget(remaining());
+  startupWatchdogDelay(remaining());
+  async function shortenClock() {
+    localEnd = Math.min(localEnd, performance.now() + await rootClockRemaining(permit));
+    need(workRemaining() > 0);
+  }
   const argv = recoveryArguments(checkout, configPath, runDirectory);
   const dir = endpoint(runDirectory); await fs.mkdir(dir, {mode: 0o700}); // Exclusive; never adopt old socket.
   const key = crypto.randomBytes(32), scope = scopeFor(runDirectory);
   await fs.writeFile(path.join(dir, 'session.json'), encode(key,0,'session',{run_directory: runDirectory,
     end_wall_ms: permit.end_wall_ms, end_CLOCK_MONOTONIC_ms: permit.end_CLOCK_MONOTONIC_ms}), {flag:'wx',mode:0o600});
-  const initialRemaining=Math.min(permit.duration_ms,await rootClockRemaining(permit));
-  need(initialRemaining>10000);
-  let localEnd = performance.now() + initialRemaining; // NODE_PERFORMANCE_RELATIVE, not Root's absolute clock.
-  async function shortenClock(){
-    localEnd=Math.min(localEnd,performance.now()+await rootClockRemaining(permit));
-    need(performance.now()<localEnd);
-  }
   const gate=new ProtocolGate({root:runDirectory,scope,revision:permit.revision,session:crypto.randomUUID()});
   let sequence = 0, failed = false, child = null, pending = false, cleanupUnknown = false;
   const sockets = new Set(), ownedChildren=new Set();
   const control={
     own(c){ownedChildren.add(c);c.once('exit',()=>ownedChildren.delete(c));c.once('error',()=>{if(!c.pid)ownedChildren.delete(c);});},
-    async remaining(){await shortenClock();return Math.max(0,localEnd-performance.now());},
+    async remaining(){await shortenClock();return workRemaining();},
     async stop(){for(const c of [...ownedChildren]){try{await stopOwned(c);}catch{cleanupUnknown=true;}}},
   };
   const server = net.createServer(socket => {
-    sockets.add(socket); socket.setTimeout(Math.min(10000, Math.max(1, localEnd - performance.now())));
+    const available = workRemaining();
+    if (failed || available <= 0) { socket.destroy(); return; }
+    sockets.add(socket); socket.setTimeout(Math.min(HANDSHAKE_MS, available));
     let raw = Buffer.alloc(0), used = false;
     socket.on('timeout', () => { failed = true; socket.destroy(); });
     socket.on('error', () => { failed = true; });
     socket.on('close', () => sockets.delete(socket));
     socket.on('data', async data => {
       try {
-        need(!used && !failed && !pending && Date.now() < permit.end_wall_ms && performance.now() < localEnd);
+        need(!used && !failed && !pending && workRemaining() > 0);
         raw = Buffer.concat([raw, data]); need(raw.length <= MAX);
         if (!raw.includes(10)) return;
         need(raw.at(-1) === 10 && raw.indexOf(10) === raw.length - 1);
@@ -146,19 +162,35 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
       } catch { gate.refuse();failed = true; socket.destroy(); }
     });
   });
-  await new Promise((resolve,reject) => {server.once('error',reject);server.listen(path.join(dir,'s'),resolve);});
-  await fs.chmod(path.join(dir,'s'),0o600);
-  const timer = setTimeout(() => {failed=true; for(const s of sockets)s.destroy();server.close();
-    control.stop().catch(() => {cleanupUnknown=true;});},
-    Math.max(1,Math.min(initialRemaining,permit.end_wall_ms-Date.now())-10000));
+  function closeTransport() {
+    failed = true;
+    for (const socket of sockets) socket.destroy();
+    if (server.listening) server.close();
+  }
+  let watchdogDelay;
+  try {
+    await new Promise((resolve,reject) => {server.once('error',reject);server.listen(path.join(dir,'s'),resolve);});
+    await fs.chmod(path.join(dir,'s'),0o600);
+    await shortenClock();
+    watchdogDelay = startupWatchdogDelay(remaining());
+  } catch (error) {
+    closeTransport();
+    key.fill(0);
+    throw error;
+  }
+  const timer = setTimeout(() => {
+    closeTransport();
+    control.stop().catch(() => {cleanupUnknown=true;});
+  }, watchdogDelay);
   // Fixed original launcher only. No arbitrary executable or command from config/permit.
   child = spawn('/opt/homebrew/bin/python3.12', argv,
     {cwd:checkout,env:RUNNER_ENV,stdio:['ignore','ignore','ignore','pipe'],detached:true});
   control.own(child);
   child.stdio[3].on('error',()=>{failed=true;});
   child.stdio[3].end(key); // FD3 key never appears in env, argv, files or model output.
-  child.once('error', () => {failed=true;clearTimeout(timer);for(const s of sockets)s.destroy();server.close();key.fill(0);});
-  child.once('exit', () => {clearTimeout(timer);failed=true;for(const s of sockets)s.destroy();server.close();key.fill(0);});
+  const closeSession = () => { clearTimeout(timer); closeTransport(); key.fill(0); };
+  child.once('error', closeSession);
+  child.once('exit', closeSession);
   return Object.freeze({pid:child.pid, scope, infrastructure_only:true, gui_acceptance:false,
     status:() => ({exited:child.exitCode!==null||child.signalCode!==null,cleanup_unknown:cleanupUnknown,gui_acceptance:false})});
 }
