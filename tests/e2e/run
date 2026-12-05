@@ -116,8 +116,11 @@ if aggregate:
     result = subprocess.run([str(python), str(Path(__file__).resolve()), "--qa-gui-recovery", *gui_args])
     if result.returncode:
         raise SystemExit(result.returncode)  # No mobile signing/broadcast after GUI BLOCKED/FAIL.
-    args = [arg for arg in args if arg != "--qa-fresh"]
-    os.execv(str(python), [str(python), str(Path(__file__).resolve()), "--qa-fresh", *args])
+    # Fresh provisioning creates its own Cube and spend. A recovered-vault
+    # run must carry the GUI's verified vault identity and PSBT into signing.
+    print("GUI_RECOVERY_HANDOFF_UNAVAILABLE: The restored vault has no bound mobile signing route.",
+          file=sys.stderr)
+    raise SystemExit(2)
 if gui:
     if "--self-test" in args:
         raise SystemExit("Offline self-tests cannot be selected as GUI acceptance.")
