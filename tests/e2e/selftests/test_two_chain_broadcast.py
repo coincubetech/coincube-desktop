@@ -1,0 +1,192 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from harness import two_chain_broadcast as flow
+from harness.sponsor import transaction
+from harness.state import Blocked, Failed, Journal, private_read
+
+ORDINARY, BLAKE2B = flow.CHECKPOINTS
+PARENT_TXID = "11" * 32
+OUTPUT_SCRIPT = "0020" + "22" * 32
+RECIPIENT = "tb1fixture"
+# Synthetic wire fixture, including a mock witness. No spendable input or key.
+RAW = ("02000000000101" + PARENT_TXID + "0000000000fdffffff01"
+       + (19999).to_bytes(8, "little").hex() + "22" + OUTPUT_SCRIPT + "01010100000000")
+TXID = transaction(RAW)["txid"]
+INTENT = {"txid": TXID, "inputs": [PARENT_TXID + ":0"],
+          "outputs": [{"address": RECIPIENT, "sats": 19999}], "maximum_fee_sats": 10}
+CONFIG = {"url": "http://127.0.0.1:18443", "cookie_file": "/private/test.cookie"}
+DECODED = {"txid": TXID, "vin": [{"txid": PARENT_TXID, "vout": 0}],
+           "vout": [{"scriptPubKey": {"address": RECIPIENT}, "value": "0.00019999"}]}
+
+
+class Node:
+    def __init__(self, chain, journal):
+        self.chain = chain
+        self.journal = journal
+        self.known = None
+        self.spent = False
+        self.broadcasts = []
+        self.calls = []
+        self.refuse = False
+        self.timeout = False
+        self.fee = "0.00000001"
+
+    def call(self, method, *args, **kwargs):
+        self.calls.append(method)
+        if method == "getblockchaininfo":
+            return {"chain": "testnet4", "initialblockdownload": False}
+        if method == "getblockhash":
+            return flow.CHECKPOINTS[self.chain] if args[0] else flow.GENESIS
+        if method == "getrawtransaction":
+            assert args == (TXID, True) and kwargs == {"missing_ok": True}
+            return {"txid": TXID, "hex": self.known} if self.known else None
+        if method == "gettxout":
+            assert args == (TXID, 0, True)
+            return None if self.spent else {"scriptPubKey": {"hex": OUTPUT_SCRIPT}, "value": "0.00019999"}
+        if method == "decoderawtransaction":
+            assert args == (RAW,)
+            return DECODED
+        if method == "testmempoolaccept":
+            assert args == ([RAW],)
+            return [{"txid": TXID, "allowed": not self.refuse, "fees": {"base": self.fee}}]
+        if method == "sendrawtransaction":
+            assert args == (RAW,)
+            assert json.loads(private_read(self.journal.path))["artifacts"][
+                f"two_chain_{self.chain}_dispatch"]["txid"] == TXID
+            assert private_read(self.journal.directory / f"{self.chain}-signed.hex") == RAW.encode()
+            self.broadcasts.append(RAW)
+            if self.timeout:
+                raise Blocked("SERVICE_UNREACHABLE", "Simulated uncertain dispatch.")
+            self.known = RAW
+            return TXID
+        raise AssertionError(method)
+
+
+class TwoChainBroadcastTest(unittest.TestCase):
+    def setup(self, chain, observer_chain=None):
+        folder = self.enterContext(TemporaryDirectory())
+        journal = Journal(Path(folder), {"fixture": "synthetic-two-chain"})
+        self.addCleanup(journal.close)
+        node = Node(chain, journal)
+        self.enterContext(patch.object(flow, "Core", return_value=node))
+        observer_chain = observer_chain or chain
+        witnessed = []
+
+        def observe(url, *, missing_ok=False):
+            witnessed.append(url)
+            if url.endswith("/block-height/150308"):
+                return flow.CHECKPOINTS[observer_chain].encode()
+            assert missing_ok is True and url.endswith(f"/tx/{TXID}/hex")
+            return None if node.known is None else node.known.encode()
+
+        self.enterContext(patch.object(flow, "http", side_effect=observe))
+        return journal, node, witnessed
+
+    def test_each_chain_broadcasts_once_and_verifies_exact_bytes(self):
+        for chain in flow.CHECKPOINTS:
+            with self.subTest(chain=chain):
+                journal, node, seen = self.setup(chain)
+                self.assertEqual(flow.broadcast(journal, CONFIG, chain, RAW, INTENT, 1),
+                                 {"txid": TXID, "reconciled": False})
+                proof = flow.verify(journal, CONFIG, chain, RAW, INTENT, 1)
+                self.assertEqual(proof["txid"], TXID)
+                self.assertEqual(proof["chain"], chain)
+                self.assertTrue(proof["observed"])
+                self.assertEqual(proof["observers"], list(flow.WITNESSES[chain]))
+                for endpoint in proof["observers"]:
+                    self.assertIn(endpoint + f"/tx/{TXID}/hex", seen)
+                self.assertTrue(flow.broadcast(journal, CONFIG, chain, RAW, INTENT, 1)["reconciled"])
+                self.assertEqual(node.broadcasts, [RAW])
+
+    def test_same_genesis_wrong_node_fork_is_refused(self):
+        journal, node, seen = self.setup(ORDINARY)
+        with self.assertRaisesRegex(Failed, "wrong post-fork"):
+            flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        self.assertEqual(node.broadcasts, [])
+        self.assertEqual(seen, [])
+
+    def test_wrong_observer_fork_blocks_broadcast(self):
+        journal, node, _ = self.setup(BLAKE2B, ORDINARY)
+        with self.assertRaisesRegex(Failed, "readback service has the wrong"):
+            flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        self.assertEqual(node.broadcasts, [])
+
+    def test_false_or_changed_fee_blocks_send(self):
+        journal, node, _ = self.setup(ORDINARY)
+        node.refuse = True
+        with self.assertRaisesRegex(Blocked, "refused"):
+            flow.broadcast(journal, CONFIG, ORDINARY, RAW, INTENT, 1)
+        node.refuse = False
+        node.fee = "0.00000002"
+        with self.assertRaisesRegex(Failed, "reviewed fee"):
+            flow.broadcast(journal, CONFIG, ORDINARY, RAW, INTENT, 1)
+        self.assertEqual(node.broadcasts, [])
+        self.assertFalse(journal.data["artifacts"])
+
+    def test_uncertain_broadcast_can_only_be_reconciled(self):
+        journal, node, _ = self.setup(BLAKE2B)
+        node.timeout = True
+        with self.assertRaisesRegex(Blocked, "uncertain dispatch"):
+            flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        with self.assertRaisesRegex(Blocked, "No second dispatch"):
+            flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        node.known = RAW
+        self.assertTrue(flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)["reconciled"])
+        self.assertEqual(node.broadcasts, [RAW])
+
+    def test_altered_witness_for_same_txid_refuses_public_verification(self):
+        journal, node, _ = self.setup(BLAKE2B)
+        flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        altered = RAW[:-10] + "02" + RAW[-8:]
+        self.assertEqual(transaction(altered)["txid"], TXID)
+
+        def different_witness(url, **kwargs):
+            if url.endswith("/block-height/150308"):
+                return flow.CHECKPOINTS[BLAKE2B].encode()
+            return altered.encode()
+
+        with patch.object(flow, "http", side_effect=different_witness):
+            with self.assertRaisesRegex(Failed, "different transaction bytes"):
+                flow.verify(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        self.assertNotIn(f"two_chain_{BLAKE2B}_verified", journal.data["artifacts"])
+
+    def test_external_broadcast_does_not_qualify_as_run_evidence(self):
+        journal, node, _ = self.setup(ORDINARY)
+        node.known = RAW
+        with self.assertRaisesRegex(Blocked, "without a saved run dispatch"):
+            flow.broadcast(journal, CONFIG, ORDINARY, RAW, INTENT, 1)
+        with self.assertRaisesRegex(Failed, "exact saved broadcast dispatch"):
+            flow.verify(journal, CONFIG, ORDINARY, RAW, INTENT, 1)
+        self.assertFalse(journal.data["artifacts"])
+
+    def test_funding_requires_exact_live_unspent_output_on_selected_fork(self):
+        _, node, _ = self.setup(BLAKE2B)
+        node.known = RAW
+        funding = {"chain": BLAKE2B, "txid": TXID, "vout": 0, "value_sats": 19999, "raw_tx": RAW}
+        proof = flow.verify_funding(CONFIG, BLAKE2B, funding, OUTPUT_SCRIPT)
+        self.assertTrue(proof["chain_oracle_verified"])
+        self.assertEqual(proof["value_sats"], 19999)
+        self.assertEqual(node.broadcasts, [])
+        node.spent = True
+        with self.assertRaisesRegex(Blocked, "does not report this output as unspent"):
+            flow.verify_funding(CONFIG, BLAKE2B, funding, OUTPUT_SCRIPT)
+
+    def test_funding_refuses_new_script_before_any_rpc(self):
+        _, node, _ = self.setup(BLAKE2B)
+        funding = {"chain": BLAKE2B, "txid": TXID, "vout": 0, "value_sats": 19999, "raw_tx": RAW}
+        with self.assertRaisesRegex(Failed, "parent bytes disagree"):
+            flow.verify_funding(CONFIG, BLAKE2B, funding, "0020" + "33" * 32)
+        self.assertEqual(node.calls, [])
+
+    def test_mainnet_and_untrusted_rpc_are_refused_before_rpc(self):
+        journal, node, _ = self.setup(ORDINARY)
+        with self.assertRaisesRegex(Failed, "Only the two Testnet4 chains"):
+            flow.broadcast(journal, CONFIG, "mainnet", RAW, INTENT, 1)
+        remote = dict(CONFIG, url="http://127.0.0.1:18443@outside.invalid:80")
+        with self.assertRaisesRegex(Failed, "explicit loopback RPC"):
+            flow.broadcast(journal, remote, ORDINARY, RAW, INTENT, 1)
+        self.assertEqual(node.calls, [])
