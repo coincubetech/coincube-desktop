@@ -1,6 +1,7 @@
 /** Fixed CUA-runtime infrastructure. No selector/GUI acceptance implementation yet. */
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import {once} from 'node:events';
 import net from 'node:net';
 import path from 'node:path';
 import {spawn, execFile} from 'node:child_process';
@@ -201,6 +202,12 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
         // Fixed original launcher only. No executable or command from config/permit.
         child = spawn('/opt/homebrew/bin/python3.12', argv,
           {cwd:checkout,env:RUNNER_ENV,stdio:['ignore','ignore','ignore','pipe'],detached:true});
+        const closeSession = () => { clearTimeout(timer); closeTransport(); key.fill(0); };
+        control.own(child);
+        child.once('exit', closeSession);
+        child.stdio[3].on('error',()=>{failed=true;});
+        await once(child, 'spawn');
+        child.once('error', closeSession);
       } catch (error) {
         clearTimeout(timer);
         failed = true;
@@ -208,11 +215,6 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
         if (server.listening) await new Promise(resolve => server.close(resolve));
         throw error;
       }
-      const closeSession = () => { clearTimeout(timer); closeTransport(); key.fill(0); };
-      control.own(child);
-      child.once('error', closeSession);
-      child.once('exit', closeSession);
-      child.stdio[3].on('error',()=>{failed=true;});
       child.stdio[3].end(key); // FD3 key never appears in env, argv, files or model output.
     });
   } catch (error) {

@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,6 +35,12 @@ test('failed endpoint setup allows retry and retains preexisting session data', 
   await initializeEndpoint(directory, 'retry', async () => {});
   await assert.rejects(initializeEndpoint(directory, 'another', async () => {}), {code:'EEXIST'});
   assert.equal(await fs.readFile(path.join(directory, 'session.json'), 'utf8'), 'retry');
+  const failedSpawn = path.join(workspace, 'failed-spawn');
+  await assert.rejects(initializeEndpoint(failedSpawn, 'initial', async () => {
+   const process = spawn(path.join(workspace, 'missing-executable'));
+   await once(process, 'spawn');
+  }), {code:'ENOENT'});
+  await assert.rejects(fs.stat(failedSpawn), {code:'ENOENT'});
  } finally {
   await fs.rm(workspace, {recursive:true, force:true});
  }
