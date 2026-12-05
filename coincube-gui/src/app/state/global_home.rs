@@ -2117,69 +2117,68 @@ impl GlobalHome {
     ) -> Task<Message> {
         let persisted = result.is_ok();
         let wallet = self.wallet.clone();
-        if let (Modal::Sign(ref mut sign_modal), Some(daemon)) = (&mut self.modal, daemon) {
-            if let Some(ref mut spend_tx) = self.transfer_spend_tx {
-                use crate::app::state::vault::psbt::Modal as PsbtModalTrait;
-                let mut tasks = vec![tag_transfer_signer_results(
-                    sign_modal.update(daemon.clone(), Message::Updated(result), spend_tx),
-                    request,
-                )];
-                // Signatures held while this save was out go in now. The
-                // first that merges starts a save, which stores every
-                // signature merged so far and decides whether the transfer
-                // is signed. One whose merge is refused starts none and
-                // leaves the PSBT as this save stored it, so if none merges
-                // this reply decides below.
-                self.transfer_held_signatures
-                    .retain(|(held, _)| *held == request);
-                while !sign_modal.saving() && !self.transfer_held_signatures.is_empty() {
-                    let (_, held) = self.transfer_held_signatures.remove(0);
-                    tasks.push(tag_transfer_signer_results(
-                        sign_modal.update(daemon.clone(), held, spend_tx),
-                        request,
-                    ));
-                }
-                let task = Task::batch(tasks);
-                if sign_modal.saving() {
-                    return task;
-                }
-                // Signature counts include signatures that do not verify:
-                // only a PSBT the finalizer accepts is signed.
-                let finalizes = wallet.as_ref().is_some_and(|wallet| {
-                    crate::app::state::vault::psbt::signatures_finalize(wallet, &spend_tx.psbt)
-                });
-                // Transfer has no replay acknowledgement: a spend that needs
-                // one is finished from the Vault's PSBTs instead. Only once
-                // saved: until then the daemon's copy lacks this signature,
-                // and the picker keeps reporting the failed save.
-                let refusal =
-                    wallet
-                        .as_ref()
-                        .filter(|_| finalizes && persisted)
-                        .and_then(|wallet| {
-                            crate::app::state::vault::psbt::refusal_without_acknowledgement(
-                                wallet,
-                                &spend_tx.psbt,
-                                cache,
-                            )
-                        });
-                if let Some(refusal) = refusal {
-                    sign_modal.show_signer_notice(refusal);
-                }
-                if let Some(completion) = transfer_signing_completion_message(
-                    persisted,
-                    finalizes && refusal.is_none(),
-                    Some(request),
-                ) {
-                    return Task::batch(vec![
-                        task,
-                        Task::done(Message::View(view::Message::Home(completion))),
-                    ]);
-                }
-                return task;
-            }
+        let (Modal::Sign(sign_modal), Some(daemon), Some(spend_tx)) =
+            (&mut self.modal, daemon, &mut self.transfer_spend_tx)
+        else {
+            return Task::none();
+        };
+        use crate::app::state::vault::psbt::Modal as PsbtModalTrait;
+        let mut tasks = vec![tag_transfer_signer_results(
+            sign_modal.update(daemon.clone(), Message::Updated(result), spend_tx),
+            request,
+        )];
+        // Signatures held while this save was out go in now. The
+        // first that merges starts a save, which stores every
+        // signature merged so far and decides whether the transfer
+        // is signed. One whose merge is refused starts none and
+        // leaves the PSBT as this save stored it, so if none merges
+        // this reply decides below.
+        self.transfer_held_signatures
+            .retain(|(held, _)| *held == request);
+        while !sign_modal.saving() && !self.transfer_held_signatures.is_empty() {
+            let (_, held) = self.transfer_held_signatures.remove(0);
+            tasks.push(tag_transfer_signer_results(
+                sign_modal.update(daemon.clone(), held, spend_tx),
+                request,
+            ));
         }
-        Task::none()
+        let task = Task::batch(tasks);
+        if sign_modal.saving() {
+            return task;
+        }
+        // Signature counts include signatures that do not verify:
+        // only a PSBT the finalizer accepts is signed.
+        let finalizes = wallet.as_ref().is_some_and(|wallet| {
+            crate::app::state::vault::psbt::signatures_finalize(wallet, &spend_tx.psbt)
+        });
+        // Transfer has no replay acknowledgement: a spend that needs
+        // one is finished from the Vault's PSBTs instead. Only once
+        // saved: until then the daemon's copy lacks this signature,
+        // and the picker keeps reporting the failed save.
+        let refusal = wallet
+            .as_ref()
+            .filter(|_| finalizes && persisted)
+            .and_then(|wallet| {
+                crate::app::state::vault::psbt::refusal_without_acknowledgement(
+                    wallet,
+                    &spend_tx.psbt,
+                    cache,
+                )
+            });
+        if let Some(refusal) = refusal {
+            sign_modal.show_signer_notice(refusal);
+        }
+        if let Some(completion) = transfer_signing_completion_message(
+            persisted,
+            finalizes && refusal.is_none(),
+            Some(request),
+        ) {
+            return Task::batch(vec![
+                task,
+                Task::done(Message::View(view::Message::Home(completion))),
+            ]);
+        }
+        task
     }
 
     fn signer_is_open(&self) -> bool {

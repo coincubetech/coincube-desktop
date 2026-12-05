@@ -2767,28 +2767,7 @@ impl Home {
             Task::none()
         };
         let task = Task::batch([task, scrub_cache]);
-        // The Cube list is filtered by the signed-in account, so a sign-in,
-        // sign-out, account switch or profile load must re-read it.
-        let task = if self.launcher_account_key() != account_before {
-            // Drop the previous account's Cubes from what is cached now, so
-            // they cannot be opened while the re-reads below are in flight,
-            // or linger if one of them fails.
-            self.hide_cached_foreign_cubes();
-            // A creation's pending auto-open belongs to the account it was
-            // queued under. Once that account is replaced, the Cube may be
-            // hidden, and the open would otherwise fire when it returns.
-            // (A profile loading for the same session is not a switch.)
-            if account_before.1.is_some() && self.launcher_account_key().1 != account_before.1 {
-                self.open_created_cube = None;
-                self.open_after_registration = None;
-            }
-            // Other listed networks' Cubes are filtered when read, so they
-            // are re-read too, or one account's Cubes would linger there.
-            let others = self.refresh_network_catalog(true);
-            Task::batch(vec![task, self.reload()].into_iter().chain(others))
-        } else {
-            task
-        };
+        let task = self.refresh_launcher_cubes_after_account_change(task, account_before);
         self.refresh_displayed_networks();
         self.reconcile_launcher_session(was_authenticated, now_authenticated, explicit_logout);
         self.redirect_unavailable_duress();
@@ -2809,6 +2788,35 @@ impl Home {
         }
 
         task
+    }
+
+    fn refresh_launcher_cubes_after_account_change(
+        &mut self,
+        task: Task<Message>,
+        account_before: (bool, Option<u32>),
+    ) -> Task<Message> {
+        // The Cube list is filtered by the signed-in account, so a sign-in,
+        // sign-out, account switch or profile load must re-read it.
+        if self.launcher_account_key() != account_before {
+            // Drop the previous account's Cubes from what is cached now, so
+            // they cannot be opened while the re-reads below are in flight,
+            // or linger if one of them fails.
+            self.hide_cached_foreign_cubes();
+            // A creation's pending auto-open belongs to the account it was
+            // queued under. Once that account is replaced, the Cube may be
+            // hidden, and the open would otherwise fire when it returns.
+            // (A profile loading for the same session is not a switch.)
+            if account_before.1.is_some() && self.launcher_account_key().1 != account_before.1 {
+                self.open_created_cube = None;
+                self.open_after_registration = None;
+            }
+            // Other listed networks' Cubes are filtered when read, so they
+            // are re-read too, or one account's Cubes would linger there.
+            let others = self.refresh_network_catalog(true);
+            Task::batch(vec![task, self.reload()].into_iter().chain(others))
+        } else {
+            task
+        }
     }
 
     fn reconcile_launcher_session(
@@ -3384,68 +3392,8 @@ impl Home {
         // its account already counts.
         let local = self.showing_local_restore();
         if local {
-            if self.network.is_blake2b() {
-                self.set_error(Self::LOCAL_RESTORE_NETWORKS);
-                return Task::none();
-            }
-            // Only a count known for this network decides: an unknown one
-            // is not read as zero. It asks for the count and refuses this
-            // press; the next one decides on it.
-            if self.cube_usage(self.network).0.is_none() {
-                self.error = Some(localized_format!(
-                    "This device's Cubes on {} are still being counted. Try again in a moment.",
-                    "Aún se están contando los Cubes de este dispositivo en {}. Inténtalo de nuevo en un momento.",
-                    launcher_chrome::network_name(self.network)
-                ));
-                return self.reload();
-            }
-            // Read this network's Cubes again now, before the first write:
-            // another window may have added one since the count was taken.
-            // A record that cannot be read refuses, as the kit file does.
-            let network_dir = self.datadir_path.network_directory(self.network);
-            let Ok(cubes) = local_restore_network_cubes(&network_dir) else {
-                self.error = Some(
-                    localized_copy("Couldn't read the Cubes on this device. Nothing was restored.")
-                        .to_string(),
-                );
-                return Task::none();
-            };
-            // A seed already on this network is not restored twice: the kit
-            // file restore's rule. "Open it" is offered only for a Cube the
-            // list shows; one another Connect account owns stays hidden.
-            let found = match local_restore_seed_match(&cubes, self.network, &mnemonic) {
-                Ok(found) => found,
-                // No signer from a phrase that passed its checksum: refuse
-                // as an invalid phrase, writing nothing.
-                Err(()) => {
-                    self.error = None;
-                    self.restore_phrase_error = Some(Box::new(Self::invalid_phrase_error()));
-                    return Task::none();
-                }
-            };
-            if let Some(existing) = found {
-                let listed = !self.cube_hidden_from_account(existing);
-                self.error = None;
-                self.restore_existing = Some(Box::new((
-                    existing.id.clone(),
-                    existing.name.clone(),
-                    listed,
-                )));
-                return Task::none();
-            }
-            // Keep the Connect recovery rows intact. Another window can delete
-            // its local copy after this read, making that row useful again.
-            let listed: Vec<_> = cubes
-                .iter()
-                .filter(|cube| !self.cube_hidden_from_account(cube))
-                .map(|cube| cube.id.clone())
-                .collect();
-            let counted = listed.len();
-            self.local_restore_ids = Some((self.network, listed));
-            let (_, remote) = self.cube_usage(self.network);
-            if counted + remote >= self.cube_limit() {
-                self.error = Some(self.cube_limit_error());
-                return Task::none();
+            if let Err(task) = self.check_local_phrase_restore(&mnemonic) {
+                return task;
             }
         }
 
@@ -3591,6 +3539,76 @@ impl Home {
             },
             Message::CubeCreated,
         )
+    }
+
+    fn check_local_phrase_restore(
+        &mut self,
+        mnemonic: &bip39::Mnemonic,
+    ) -> Result<(), Task<Message>> {
+        if self.network.is_blake2b() {
+            self.set_error(Self::LOCAL_RESTORE_NETWORKS);
+            return Err(Task::none());
+        }
+        // Only a count known for this network decides: an unknown one
+        // is not read as zero. It asks for the count and refuses this
+        // press; the next one decides on it.
+        if self.cube_usage(self.network).0.is_none() {
+            self.error = Some(localized_format!(
+                "This device's Cubes on {} are still being counted. Try again in a moment.",
+                "Aún se están contando los Cubes de este dispositivo en {}. Inténtalo de nuevo en un momento.",
+                launcher_chrome::network_name(self.network)
+            ));
+            return Err(self.reload());
+        }
+        // Read this network's Cubes again now, before the first write:
+        // another window may have added one since the count was taken.
+        // A record that cannot be read refuses, as the kit file does.
+        let network_dir = self.datadir_path.network_directory(self.network);
+        let Ok(cubes) = local_restore_network_cubes(&network_dir) else {
+            self.error = Some(
+                localized_copy("Couldn't read the Cubes on this device. Nothing was restored.")
+                    .to_string(),
+            );
+            return Err(Task::none());
+        };
+        // A seed already on this network is not restored twice: the kit
+        // file restore's rule. "Open it" is offered only for a Cube the
+        // list shows; one another Connect account owns stays hidden.
+        let found = match local_restore_seed_match(&cubes, self.network, mnemonic) {
+            Ok(found) => found,
+            // No signer from a phrase that passed its checksum: refuse
+            // as an invalid phrase, writing nothing.
+            Err(()) => {
+                self.error = None;
+                self.restore_phrase_error = Some(Box::new(Self::invalid_phrase_error()));
+                return Err(Task::none());
+            }
+        };
+        if let Some(existing) = found {
+            let listed = !self.cube_hidden_from_account(existing);
+            self.error = None;
+            self.restore_existing = Some(Box::new((
+                existing.id.clone(),
+                existing.name.clone(),
+                listed,
+            )));
+            return Err(Task::none());
+        }
+        // Keep the Connect recovery rows intact. Another window can delete
+        // its local copy after this read, making that row useful again.
+        let listed: Vec<_> = cubes
+            .iter()
+            .filter(|cube| !self.cube_hidden_from_account(cube))
+            .map(|cube| cube.id.clone())
+            .collect();
+        let counted = listed.len();
+        self.local_restore_ids = Some((self.network, listed));
+        let (_, remote) = self.cube_usage(self.network);
+        if counted + remote >= self.cube_limit() {
+            self.error = Some(self.cube_limit_error());
+            return Err(Task::none());
+        }
+        Ok(())
     }
 
     fn recovery_service_resolved(
@@ -6282,15 +6300,7 @@ impl Home {
         let phone = hub && self.restore_phone;
         // The kit file path's first step, its file, is drawn here too.
         let kit_file = hub && self.restore_kit_file.is_some();
-        let steps: &[&str] = if kit_file {
-            crate::installer::RestorePath::KitFile.step_labels()
-        } else if phone {
-            crate::installer::RestorePath::Phone.steps()
-        } else if restoring {
-            restore_frame::import_steps()
-        } else {
-            create_cube_steps(self.creation_passkey_mode())
-        };
+        let steps = self.create_journey_steps(kit_file, phone, restoring);
         // Import sets a PIN only, so its Cube step has no Passkey after it.
         let passkey_step = self.creation_passkey_mode() && !restoring;
         let active_step = match (backing_up, passkey_step) {
@@ -6364,6 +6374,23 @@ impl Home {
             )
         });
         restore_frame::sheet(header, content, menu)
+    }
+
+    fn create_journey_steps(
+        &self,
+        kit_file: bool,
+        phone: bool,
+        restoring: bool,
+    ) -> &'static [&'static str] {
+        if kit_file {
+            crate::installer::RestorePath::KitFile.step_labels()
+        } else if phone {
+            crate::installer::RestorePath::Phone.steps()
+        } else if restoring {
+            restore_frame::import_steps()
+        } else {
+            create_cube_steps(self.creation_passkey_mode())
+        }
     }
 
     fn create_journey_body(&self, hub: bool, restoring: bool) -> Element<ViewMessage> {
@@ -6775,24 +6802,24 @@ impl Home {
                     .then_some(ViewMessage::RestoreFromPhrase),
             ),
         );
-        if feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED {
-            nav = nav.push(item(
+        nav = nav.push_maybe(feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED.then(|| {
+            item(
                 RESTORE_PHONE_ID,
                 "Recover with phone",
                 connect_sub,
                 self.restore_phone && !importing && self.restore_kit_file.is_none(),
                 ViewMessage::ShowRestorePhone,
-            ));
-        }
-        if self.recover_vault_offered() {
-            nav = nav.push(item(
+            )
+        }));
+        nav = nav.push_maybe(self.recover_vault_offered().then(|| {
+            item(
                 RESTORE_RECOVER_VAULT_ID,
                 "Recover a Vault",
                 None,
                 false,
                 ViewMessage::GoToSection(HomeSection::RecoverVault),
-            ));
-        }
+            )
+        }));
         nav.into()
     }
 
@@ -8626,20 +8653,87 @@ fn local_restore_blocker(
     None
 }
 
+const RECOVERY_INPUT_WIDTH: f32 = 150.0;
+const RECOVERY_INPUT_ROW_HEIGHT: f32 = 46.0;
+const RECOVERY_GRID_COL_SPACING: f32 = 40.0;
+const RECOVERY_GRID_ROW_SPACING: f32 = 30.0;
+const RECOVERY_OVERLAY_TOP_GAP: f32 = 6.0;
+const RECOVERY_GRID_WIDTH: f32 = (RECOVERY_INPUT_WIDTH * 4.0) + (RECOVERY_GRID_COL_SPACING * 3.0);
+
+fn recovery_suggestions_overlay(
+    recovery_words: &[zeroize::Zeroizing<String>; 12],
+    index: usize,
+) -> Option<Element<'_, ViewMessage>> {
+    let word_value = recovery_words.get(index)?;
+    if word_value.len() < 2 {
+        return None;
+    }
+
+    let suggestions: Vec<String> = bip39_suggestions(word_value, 12)
+        .into_iter()
+        .filter(|s| s.as_str() != word_value.as_str())
+        .take(6)
+        .collect();
+    if suggestions.is_empty() {
+        return None;
+    }
+
+    let suggestion_list = suggestions.into_iter().fold(
+        Column::new().spacing(2).width(Length::Fill),
+        |col, suggestion| {
+            col.push(
+                iced::widget::button(text(suggestion.clone()))
+                    .style(theme::button::secondary)
+                    .width(Length::Fill)
+                    .on_press(ViewMessage::SelectRecoverySuggestion {
+                        index,
+                        word: suggestion,
+                    }),
+            )
+        },
+    );
+
+    let row = index / 4;
+    let col = index % 4;
+    let top_offset = row as f32 * (RECOVERY_INPUT_ROW_HEIGHT + RECOVERY_GRID_ROW_SPACING)
+        + RECOVERY_INPUT_ROW_HEIGHT
+        + RECOVERY_OVERLAY_TOP_GAP;
+    let left_offset = col as f32 * (RECOVERY_INPUT_WIDTH + RECOVERY_GRID_COL_SPACING);
+
+    Some(
+        Column::new()
+            .push(Space::new().height(Length::Fixed(top_offset)))
+            .push(
+                Row::new()
+                    .push(Space::new().width(Length::Fill))
+                    .push(
+                        Container::new(
+                            Row::new()
+                                .push(Space::new().width(Length::Fixed(left_offset)))
+                                .push(
+                                    Container::new(suggestion_list)
+                                        .width(Length::Fixed(RECOVERY_INPUT_WIDTH))
+                                        .padding(6)
+                                        .style(theme::card::simple),
+                                )
+                                .push(Space::new().width(Length::Fill)),
+                        )
+                        .width(Length::Fixed(RECOVERY_GRID_WIDTH)),
+                    )
+                    .push(Space::new().width(Length::Fill)),
+            )
+            .into(),
+    )
+}
+
 fn recovery_input_view<'a>(
     recovery_words: &'a [zeroize::Zeroizing<String>; 12],
     active_index: Option<usize>,
     creating: bool,
     local: Option<LocalRestoreForm<'a>>,
 ) -> Element<'a, ViewMessage> {
-    use coincube_ui::widget::{Row, TextInput};
+    use coincube_ui::widget::TextInput;
 
-    const INPUT_WIDTH: f32 = 150.0;
-    const INPUT_ROW_HEIGHT: f32 = 46.0;
-    const GRID_COL_SPACING: f32 = 40.0;
-    const GRID_ROW_SPACING: f32 = 30.0;
-    const OVERLAY_TOP_GAP: f32 = 6.0;
-    const GRID_WIDTH: f32 = (INPUT_WIDTH * 4.0) + (GRID_COL_SPACING * 3.0);
     const OVERLAY_BOTTOM_RESERVE: f32 = 220.0;
 
     // An unknown word outlines only its own field. While the local restore
@@ -8667,7 +8761,7 @@ fn recovery_input_view<'a>(
                         ViewMessage::RecoveryWordInput { index, word: input }
                     }))
                     .padding(12)
-                    .width(Length::Fixed(INPUT_WIDTH))
+                    .width(Length::Fixed(RECOVERY_INPUT_WIDTH))
                     .style(if bad_word == Some(index) {
                         theme::text_input::invalid
                     } else {
@@ -8680,67 +8774,8 @@ fn recovery_input_view<'a>(
         grid = grid.push(row_widget);
     }
 
-    let suggestions_overlay: Option<Element<ViewMessage>> = active_index.and_then(|index| {
-        let word_value = recovery_words.get(index)?;
-        if word_value.len() < 2 {
-            return None;
-        }
-
-        let suggestions: Vec<String> = bip39_suggestions(word_value, 12)
-            .into_iter()
-            .filter(|s| s.as_str() != word_value.as_str())
-            .take(6)
-            .collect();
-        if suggestions.is_empty() {
-            return None;
-        }
-
-        let suggestion_list = suggestions.into_iter().fold(
-            Column::new().spacing(2).width(Length::Fill),
-            |col, suggestion| {
-                col.push(
-                    iced::widget::button(text(suggestion.clone()))
-                        .style(theme::button::secondary)
-                        .width(Length::Fill)
-                        .on_press(ViewMessage::SelectRecoverySuggestion {
-                            index,
-                            word: suggestion,
-                        }),
-                )
-            },
-        );
-
-        let row = index / 4;
-        let col = index % 4;
-        let top_offset =
-            row as f32 * (INPUT_ROW_HEIGHT + GRID_ROW_SPACING) + INPUT_ROW_HEIGHT + OVERLAY_TOP_GAP;
-        let left_offset = col as f32 * (INPUT_WIDTH + GRID_COL_SPACING);
-
-        Some(
-            Column::new()
-                .push(Space::new().height(Length::Fixed(top_offset)))
-                .push(
-                    Row::new()
-                        .push(Space::new().width(Length::Fill))
-                        .push(
-                            Container::new(
-                                Row::new()
-                                    .push(Space::new().width(Length::Fixed(left_offset)))
-                                    .push(
-                                        Container::new(suggestion_list)
-                                            .width(Length::Fixed(INPUT_WIDTH))
-                                            .padding(6)
-                                            .style(theme::card::simple),
-                                    )
-                                    .push(Space::new().width(Length::Fill)),
-                            )
-                            .width(Length::Fixed(GRID_WIDTH)),
-                        )
-                        .push(Space::new().width(Length::Fill)),
-                )
-                .into(),
-        )
-    });
+    let suggestions_overlay =
+        active_index.and_then(|index| recovery_suggestions_overlay(recovery_words, index));
 
     let overlay_layer: Element<ViewMessage> = suggestions_overlay.unwrap_or_else(|| {
         Container::new(Space::new())
@@ -8770,7 +8805,7 @@ fn recovery_input_view<'a>(
             local,
             grid_row,
             overlay_layer,
-            GRID_WIDTH,
+            RECOVERY_GRID_WIDTH,
         );
     }
 
@@ -11933,6 +11968,51 @@ mod tests {
         assert!(home.can_start_phrase_restore());
     }
 
+    async fn assert_advanced_restore_rows(home: &mut Home, name: &str, shown: &[String]) {
+        use coincube_ui::locale::{render_in, Language};
+
+        // Advanced restore always holds the recovery phrase, then
+        // Recover a Vault where this build offers it, closed until
+        // opened.
+        assert!(
+            shown.iter().any(|l| l == "Advanced restore"),
+            "{}: {:?}",
+            name,
+            shown
+        );
+        for folded in ["Recovery phrase", "Recover a Vault"] {
+            assert!(!shown.iter().any(|l| l == folded), "{}: {}", name, folded);
+        }
+        let _ = home.update(Message::View(ViewMessage::ToggleRestoreAdvanced));
+        let open = restore_frame::rendered_labels(home.restore_hub_view()).await;
+        let advanced: Vec<&str> = open
+            .iter()
+            .map(String::as_str)
+            .filter(|l| *l == "Recovery phrase" || *l == "Recover a Vault")
+            .collect();
+        let mut expected = vec!["Recovery phrase"];
+        if home.recover_vault_offered() {
+            expected.push("Recover a Vault");
+        }
+        assert_eq!(advanced, expected, "{}: {:?}", name, open);
+        assert!(
+            open.iter()
+                .any(|l| l == "Brings back the Cube. A Vault also needs its Vault descriptor."),
+            "{}: {:?}",
+            name,
+            open
+        );
+        let view = render_in(Language::Spanish, || home.restore_hub_view());
+        let open = restore_frame::rendered_labels(view).await;
+        for label in [
+            "Frase de recuperación",
+            "Recupera el Cube. Un Vault también necesita su descriptor.",
+        ] {
+            assert!(open.iter().any(|l| l == label), "{}: {:?}", name, open);
+        }
+        let _ = home.update(Message::View(ViewMessage::ToggleRestoreAdvanced));
+    }
+
     /// The Overview's rows follow the plan and the sign-in state, in the
     /// design's order and words, in both languages.
     #[tokio::test(flavor = "multi_thread")]
@@ -12020,46 +12100,7 @@ mod tests {
                     shown
                 ),
             }
-            // Advanced restore always holds the recovery phrase, then
-            // Recover a Vault where this build offers it, closed until
-            // opened.
-            assert!(
-                shown.iter().any(|l| l == "Advanced restore"),
-                "{}: {:?}",
-                name,
-                shown
-            );
-            for folded in ["Recovery phrase", "Recover a Vault"] {
-                assert!(!shown.iter().any(|l| l == folded), "{}: {}", name, folded);
-            }
-            let _ = home.update(Message::View(ViewMessage::ToggleRestoreAdvanced));
-            let open = restore_frame::rendered_labels(home.restore_hub_view()).await;
-            let advanced: Vec<&str> = open
-                .iter()
-                .map(String::as_str)
-                .filter(|l| *l == "Recovery phrase" || *l == "Recover a Vault")
-                .collect();
-            let mut expected = vec!["Recovery phrase"];
-            if home.recover_vault_offered() {
-                expected.push("Recover a Vault");
-            }
-            assert_eq!(advanced, expected, "{}: {:?}", name, open);
-            assert!(
-                open.iter()
-                    .any(|l| l == "Brings back the Cube. A Vault also needs its Vault descriptor."),
-                "{}: {:?}",
-                name,
-                open
-            );
-            let view = render_in(Language::Spanish, || home.restore_hub_view());
-            let open = restore_frame::rendered_labels(view).await;
-            for label in [
-                "Frase de recuperación",
-                "Recupera el Cube. Un Vault también necesita su descriptor.",
-            ] {
-                assert!(open.iter().any(|l| l == label), "{}: {:?}", name, open);
-            }
-            let _ = home.update(Message::View(ViewMessage::ToggleRestoreAdvanced));
+            assert_advanced_restore_rows(&mut home, name, &shown).await;
 
             let view = render_in(Language::Spanish, || home.restore_hub_view());
             let shown = restore_frame::rendered_labels(view).await;
@@ -12296,14 +12337,64 @@ mod tests {
         assert!(leaks.is_empty(), "{:?}", leaks);
     }
 
-    /// The Overview fits the smallest window, 1024×768, in both themes and
-    /// both languages, for every plan and sign-in state.
-    #[test]
-    fn the_overview_fits_the_smallest_window_in_both_themes_and_languages() {
+    fn assert_restore_hub_layout(
+        home: &Home,
+        name: &str,
+        appearance: &str,
+        palette: theme::Theme,
+        language: coincube_ui::locale::Language,
+    ) {
         use crate::app::view::shared::landing::capture;
         use coincube_ui::locale::{render_in, Language};
         const SIZE: (u32, u32) = (1024, 768);
         let (width, height) = (SIZE.0 as f32, (SIZE.1 - 100) as f32);
+        let scenario = format!("restore-hub-{}-{}-{:?}", name, appearance, language);
+        let shown = capture::inspect_full_window(
+            &scenario,
+            render_in(language, || home.create_journey_frame()),
+            SIZE,
+            appearance,
+            palette,
+        );
+        assert!(
+            shown.contains(if language == Language::Spanish {
+                "Elige qué quieres traer"
+            } else {
+                "Choose what to bring in"
+            }),
+            "{}",
+            scenario
+        );
+        for (text, bounds) in &shown.text {
+            assert!(
+                bounds.x >= 0.0
+                    && bounds.x + bounds.width <= width
+                    && bounds.y + bounds.height <= height,
+                "{}: {:?} at {:?} leaves the window",
+                scenario,
+                text,
+                bounds
+            );
+        }
+        // The Overview's own rows show no English in Spanish.
+        // The path list beside them is checked with its owner.
+        if language == Language::Spanish {
+            capture::inspect_full_window(
+                &scenario,
+                render_in(language, || home.restore_hub_view()),
+                SIZE,
+                appearance,
+                palette,
+            )
+            .assert_spanish(&scenario);
+        }
+    }
+
+    /// The Overview fits the smallest window, 1024×768, in both themes and
+    /// both languages, for every plan and sign-in state.
+    #[test]
+    fn the_overview_fits_the_smallest_window_in_both_themes_and_languages() {
+        use coincube_ui::locale::Language;
         let signed_in = |tier: AccountTier, kits: u64| {
             let mut home = signed_in_home();
             home.account_tier = tier;
@@ -12345,46 +12436,7 @@ mod tests {
             ] {
                 home.theme_mode = mode;
                 for language in [Language::English, Language::Spanish] {
-                    let scenario = format!("restore-hub-{}-{}-{:?}", name, appearance, language);
-                    let shown = capture::inspect_full_window(
-                        &scenario,
-                        render_in(language, || home.create_journey_frame()),
-                        SIZE,
-                        appearance,
-                        palette,
-                    );
-                    assert!(
-                        shown.contains(if language == Language::Spanish {
-                            "Elige qué quieres traer"
-                        } else {
-                            "Choose what to bring in"
-                        }),
-                        "{}",
-                        scenario
-                    );
-                    for (text, bounds) in &shown.text {
-                        assert!(
-                            bounds.x >= 0.0
-                                && bounds.x + bounds.width <= width
-                                && bounds.y + bounds.height <= height,
-                            "{}: {:?} at {:?} leaves the window",
-                            scenario,
-                            text,
-                            bounds
-                        );
-                    }
-                    // The Overview's own rows show no English in Spanish.
-                    // The path list beside them is checked with its owner.
-                    if language == Language::Spanish {
-                        capture::inspect_full_window(
-                            &scenario,
-                            render_in(language, || home.restore_hub_view()),
-                            SIZE,
-                            appearance,
-                            palette,
-                        )
-                        .assert_spanish(&scenario);
-                    }
+                    assert_restore_hub_layout(&home, name, appearance, palette, language);
                 }
             }
         }
@@ -16936,6 +16988,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn assert_local_restore_layout(
+        home: &Home,
+        name: &str,
+        appearance: &str,
+        palette: theme::Theme,
+        language: coincube_ui::locale::Language,
+    ) {
+        use crate::app::view::shared::landing::capture;
+        use coincube_ui::locale::{render_in, Language};
+        const SIZE: (u32, u32) = (1024, 768);
+        let width = SIZE.0 as f32;
+        let scenario = format!("local-restore-{}-{}-{:?}", name, appearance, language);
+        let shown = capture::inspect_full_window(
+            &scenario,
+            render_in(language, || home.legacy_cube_body()),
+            SIZE,
+            appearance,
+            palette,
+        );
+        assert!(!shown.text.is_empty(), "{}", scenario);
+        // The checksum message wraps at the form's width; its
+        // box grows to hold both lines instead of clipping them
+        // under the field below.
+        if name == "bad-checksum" {
+            let message = shown
+                .text
+                .iter()
+                .find(|(text, _)| {
+                    text.starts_with("These 12 words") || text.starts_with("Estas 12")
+                })
+                .map(|(_, bounds)| *bounds)
+                .expect("the checksum message is shown");
+            assert!(message.height > 30.0, "{}: {:?}", scenario, message);
+        }
+        for (text, bounds) in &shown.text {
+            assert!(
+                bounds.x >= 0.0 && bounds.x + bounds.width <= width,
+                "{}: {:?} at {:?} leaves the window",
+                scenario,
+                text,
+                bounds
+            );
+        }
+        for (i, (a, ra)) in shown.text.iter().enumerate() {
+            for (b, rb) in shown.text.iter().skip(i + 1) {
+                let overlap_x = ra.x.max(rb.x) < (ra.x + ra.width).min(rb.x + rb.width) - 1.0;
+                let overlap_y = ra.y.max(rb.y) < (ra.y + ra.height).min(rb.y + rb.height) - 1.0;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "{}: {:?} at {:?} overlaps {:?} at {:?}",
+                    scenario,
+                    a,
+                    ra,
+                    b,
+                    rb
+                );
+            }
+        }
+        if language == Language::Spanish {
+            shown.assert_spanish(&scenario);
+        }
+    }
+
     /// The form at 1024x768, in English and Spanish, dark and light: every
     /// line inside the window's width, no two lines on top of each other,
     /// and no English on the Spanish form. Covers the empty form, a bad
@@ -16943,10 +17058,7 @@ mod tests {
     /// failed write, the Cube already here and the plan's limit.
     #[test]
     fn the_local_restore_form_fits_in_both_languages_and_themes() {
-        use crate::app::view::shared::landing::capture;
         use coincube_ui::locale::{render_in, Language};
-        const SIZE: (u32, u32) = (1024, 768);
-        let width = SIZE.0 as f32;
         let swapped = "legal winner thank year wave sausage worth useful winner legal thank yellow";
         let open = |home: &mut Home| {
             home.state = State::NoCube { create_cube: false };
@@ -17011,62 +17123,7 @@ mod tests {
                     ),
                 ] {
                     home.theme_mode = mode;
-                    {
-                        let scenario =
-                            format!("local-restore-{}-{}-{:?}", name, appearance, language);
-                        let shown = capture::inspect_full_window(
-                            &scenario,
-                            render_in(language, || home.legacy_cube_body()),
-                            SIZE,
-                            appearance,
-                            palette,
-                        );
-                        assert!(!shown.text.is_empty(), "{}", scenario);
-                        // The checksum message wraps at the form's width; its
-                        // box grows to hold both lines instead of clipping them
-                        // under the field below.
-                        if name == "bad-checksum" {
-                            let message = shown
-                                .text
-                                .iter()
-                                .find(|(text, _)| {
-                                    text.starts_with("These 12 words")
-                                        || text.starts_with("Estas 12")
-                                })
-                                .map(|(_, bounds)| *bounds)
-                                .expect("the checksum message is shown");
-                            assert!(message.height > 30.0, "{}: {:?}", scenario, message);
-                        }
-                        for (text, bounds) in &shown.text {
-                            assert!(
-                                bounds.x >= 0.0 && bounds.x + bounds.width <= width,
-                                "{}: {:?} at {:?} leaves the window",
-                                scenario,
-                                text,
-                                bounds
-                            );
-                        }
-                        for (i, (a, ra)) in shown.text.iter().enumerate() {
-                            for (b, rb) in shown.text.iter().skip(i + 1) {
-                                let overlap_x =
-                                    ra.x.max(rb.x) < (ra.x + ra.width).min(rb.x + rb.width) - 1.0;
-                                let overlap_y =
-                                    ra.y.max(rb.y) < (ra.y + ra.height).min(rb.y + rb.height) - 1.0;
-                                assert!(
-                                    !(overlap_x && overlap_y),
-                                    "{}: {:?} at {:?} overlaps {:?} at {:?}",
-                                    scenario,
-                                    a,
-                                    ra,
-                                    b,
-                                    rb
-                                );
-                            }
-                        }
-                        if language == Language::Spanish {
-                            shown.assert_spanish(&scenario);
-                        }
-                    }
+                    assert_local_restore_layout(&home, name, appearance, palette, language);
                 }
             }
         }

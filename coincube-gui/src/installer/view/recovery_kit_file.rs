@@ -566,6 +566,50 @@ mod tests {
         }
     }
 
+    fn assert_limit_refusal(
+        shown: &crate::app::view::shared::landing::capture::Inspection,
+        why: &str,
+        scenario: &str,
+        language: Language,
+    ) {
+        // The note shows the first sentence as its title.
+        let (title, detail) = why.split_once(". ").unwrap();
+        for line in [format!("{}.", title), detail.to_string()] {
+            assert!(
+                shown.text.iter().any(|(text, _)| *text == line),
+                "{}: {:?}",
+                scenario,
+                line
+            );
+        }
+        for (text, bounds) in &shown.text {
+            assert!(
+                bounds.x >= 0.0 && bounds.x + bounds.width <= 1024.0,
+                "{}: {:?} at {:?} leaves the window",
+                scenario,
+                text,
+                bounds
+            );
+        }
+        for (i, (a, ra)) in shown.text.iter().enumerate() {
+            for (b, rb) in shown.text.iter().skip(i + 1) {
+                let x = ra.x.max(rb.x) < (ra.x + ra.width).min(rb.x + rb.width) - 1.0;
+                let y = ra.y.max(rb.y) < (ra.y + ra.height).min(rb.y + rb.height) - 1.0;
+                assert!(!(x && y), "{}: {:?} overlaps {:?}", scenario, a, b);
+            }
+        }
+        let texts: Vec<&str> = shown.text.iter().map(|(t, _)| t.as_str()).collect();
+        for gone in ["Continue", "Restore", "Open it", "Continuar", "Abrirlo"] {
+            assert!(!texts.contains(&gone), "{}: {} offered", scenario, gone);
+        }
+        if language == Language::Spanish {
+            assert!(why.starts_with("Alcanzaste el límite de Cubes."), "{}", why);
+            shown.assert_spanish(scenario);
+        } else {
+            assert!(why.starts_with("Cube limit reached."), "{}", why);
+        }
+    }
+
     /// The limit refusal, in Create's words, in English and Spanish and
     /// both themes at 1024×768: every line inside the window, none on top of
     /// another, no English on the Spanish screen, and no way on but Cancel.
@@ -607,42 +651,7 @@ mod tests {
                     appearance,
                     palette,
                 );
-                // The note shows the first sentence as its title.
-                let (title, detail) = why.split_once(". ").unwrap();
-                for line in [format!("{}.", title), detail.to_string()] {
-                    assert!(
-                        shown.text.iter().any(|(text, _)| *text == line),
-                        "{}: {:?}",
-                        scenario,
-                        line
-                    );
-                }
-                for (text, bounds) in &shown.text {
-                    assert!(
-                        bounds.x >= 0.0 && bounds.x + bounds.width <= 1024.0,
-                        "{}: {:?} at {:?} leaves the window",
-                        scenario,
-                        text,
-                        bounds
-                    );
-                }
-                for (i, (a, ra)) in shown.text.iter().enumerate() {
-                    for (b, rb) in shown.text.iter().skip(i + 1) {
-                        let x = ra.x.max(rb.x) < (ra.x + ra.width).min(rb.x + rb.width) - 1.0;
-                        let y = ra.y.max(rb.y) < (ra.y + ra.height).min(rb.y + rb.height) - 1.0;
-                        assert!(!(x && y), "{}: {:?} overlaps {:?}", scenario, a, b);
-                    }
-                }
-                let texts: Vec<&str> = shown.text.iter().map(|(t, _)| t.as_str()).collect();
-                for gone in ["Continue", "Restore", "Open it", "Continuar", "Abrirlo"] {
-                    assert!(!texts.contains(&gone), "{}: {} offered", scenario, gone);
-                }
-                if language == Language::Spanish {
-                    assert!(why.starts_with("Alcanzaste el límite de Cubes."), "{}", why);
-                    shown.assert_spanish(&scenario);
-                } else {
-                    assert!(why.starts_with("Cube limit reached."), "{}", why);
-                }
+                assert_limit_refusal(&shown, &why, &scenario, language);
             }
         }
     }

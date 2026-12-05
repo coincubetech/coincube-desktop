@@ -38,7 +38,7 @@ use coincube_ui::{
     icon,
     locale::Text as CopyText,
     theme,
-    widget::{CheckBox, Column, Container, Element, Row},
+    widget::{CheckBox, Column, ColumnExt, Container, Element, Row},
 };
 use iced::{
     widget::{progress_bar, Id, Space, TextInput},
@@ -1051,6 +1051,30 @@ fn old_file_note<'a, M: 'a>(view: &KitView<'a>) -> Option<Element<'a, M>> {
         .then(|| design::caption(CopyText::VaultKitOldFile.get()).into())
 }
 
+fn saved_password_kit_control<'a, M: KitHostMessage>(kit: &KitFlow) -> Element<'a, M> {
+    let both = kit.connect_saved() && kit.file_saved();
+    let saved = if both {
+        CopyText::KitSavedBothWays
+    } else if kit.connect_saved() {
+        CopyText::KitSavedToConnect
+    } else {
+        CopyText::KitSavedAsFile
+    };
+    let mut control = Row::new()
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .push(status(saved));
+    // Nothing else to offer once both are kept, or once the file is
+    // kept and Connect refused this Cube.
+    if !both && !(kit.file_saved() && kit.connect.refused()) {
+        control = control.push(
+            button::link(None, CopyText::KitSaveAnotherWay.get())
+                .on_press(flow(KitFlowMessage::ChooseWhereToKeep)),
+        );
+    }
+    control.into()
+}
+
 /// Pro and Estate: the Password Recovery Kit, before and after it is kept.
 fn save<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
     let kit = view.kit;
@@ -1065,27 +1089,7 @@ fn save<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
     );
     let update = view.mode.updates_kit();
     let (lines, control): (Vec<Element<'a, M>>, Element<'a, M>) = if any {
-        let both = kit.connect_saved() && kit.file_saved();
-        let saved = if both {
-            CopyText::KitSavedBothWays
-        } else if kit.connect_saved() {
-            CopyText::KitSavedToConnect
-        } else {
-            CopyText::KitSavedAsFile
-        };
-        let mut control = Row::new()
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .push(status(saved));
-        // Nothing else to offer once both are kept, or once the file is
-        // kept and Connect refused this Cube.
-        if !both && !(kit.file_saved() && kit.connect.refused()) {
-            control = control.push(
-                button::link(None, CopyText::KitSaveAnotherWay.get())
-                    .on_press(flow(KitFlowMessage::ChooseWhereToKeep)),
-            );
-        }
-        (Vec::new(), control.into())
+        (Vec::new(), saved_password_kit_control(kit))
     } else if sealed {
         (
             vec![design::caption(CopyText::KitPasswordSetNotSaved.get()).into()],
@@ -1162,6 +1166,28 @@ fn save<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
         .into()
 }
 
+fn password_strength_caption<'a, M: KitHostMessage>(typed: bool, strong: bool) -> Row<'a, M> {
+    let strength_word = if strong {
+        CopyText::KitPwStrong
+    } else {
+        CopyText::KitPwWeakWord
+    };
+    let mut caps = Row::new()
+        .spacing(12)
+        .push(Container::new(design::caption(CopyText::KitPwHint.get())).width(Length::Fill));
+    if typed {
+        let line = CopyText::PasswordStrength
+            .get()
+            .replacen("{strength}", strength_word.get(), 1);
+        caps = caps.push(if strong {
+            design::caption(line).into()
+        } else {
+            toned(line, Tone::Bad)
+        });
+    }
+    caps
+}
+
 fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
     let pw = view.password;
     let (strength, _) = recovery::score_password(pw, &[]);
@@ -1187,25 +1213,8 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
         },
     )
     .on_press(flow(KitFlowMessage::ToggleShowPassword));
-    let strength_word = if strong {
-        CopyText::KitPwStrong
-    } else {
-        CopyText::KitPwWeakWord
-    };
-    let mut caps = Row::new()
-        .spacing(12)
-        .push(Container::new(design::caption(CopyText::KitPwHint.get())).width(Length::Fill));
-    if typed {
-        let line = CopyText::PasswordStrength
-            .get()
-            .replacen("{strength}", strength_word.get(), 1);
-        caps = caps.push(if strong {
-            design::caption(line).into()
-        } else {
-            toned(line, Tone::Bad)
-        });
-    }
-    let mut fields = Column::new()
+    let caps = password_strength_caption::<M>(typed, strong);
+    let fields = Column::new()
         .spacing(6)
         .push(design::label(CopyText::RecoveryPassword.get()))
         .push(
@@ -1225,10 +1234,8 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
                     style
                 }),
         )
-        .push(caps);
-    if typed && !strong {
-        fields = fields.push(toned(CopyText::KitPwWeak.get(), Tone::Bad));
-    }
+        .push(caps)
+        .push_maybe((typed && !strong).then(|| toned(CopyText::KitPwWeak.get(), Tone::Bad)));
     let confirm = TextInput::new("", view.confirm.as_str())
         .on_input(|value| M::password(RecoveryKitMessage::ConfirmChanged(Zeroizing::new(value))))
         .secure(!show)
@@ -1236,13 +1243,11 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
         .padding([10, 12])
         .width(Length::Fill)
         .style(move |t, s| theme::design::control::field(t, s, 8.0, mismatch));
-    fields = fields
+    let fields = fields
         .push(Space::new().height(6))
         .push(design::label(CopyText::ConfirmRecoveryPassword.get()))
-        .push(confirm);
-    if mismatch {
-        fields = fields.push(toned(CopyText::PasswordsDonTMatch.get(), Tone::Bad));
-    }
+        .push(confirm)
+        .push_maybe(mismatch.then(|| toned(CopyText::PasswordsDonTMatch.get(), Tone::Bad)));
 
     let (heading, tip, detail, submit) = if view.mode.updates_kit() {
         (
