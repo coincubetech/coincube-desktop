@@ -39,6 +39,7 @@ class AndroidFixture:
         self.before_approval = False
         self.checking_pin_dispatch = False
         self.pin_authorized = False
+        self.scrolls = 0
 
     def identity(self):
         return UID
@@ -48,6 +49,9 @@ class AndroidFixture:
             return b"ABCDEF120"
         if args == ("shell", "am", "get-current-user"):
             return b"0"
+        if args[:4] == ("shell", "input", "touchscreen", "swipe") and self.failure == "multi_scroll":
+            self.scrolls += 1
+            return b""
         pytest.fail("No installer, screenshots, launch or extra commands are allowed.")
 
     def snapshot(self, identity, *, deadline=None):
@@ -61,6 +65,12 @@ class AndroidFixture:
             amount_changed = self.failure == "amount" or (self.before_approval and self.failure == "late_amount")
             amount = 11000 if amount_changed else OUTPUT["sats"]
             controls = [node("Approve this payment?"), button("Back"), button("Approve"), button("Reject")]
+            if self.failure == "multi_scroll":
+                scroll = node(role="android.widget.ScrollView")
+                scroll.set("scrollable", "true")
+                fields = [node(f"Output 1\n{OUTPUT['address']}\n{amount} sats"),
+                          node(f"Network\n{network}"), node(f"Network fee\n{FEE} sats")]
+                return (controls if not self.scrolls else controls[1:]) + [scroll, fields[min(self.scrolls, 2)]]
             if self.before_approval and self.failure == "late_control":
                 controls[2].set("bounds", "[60,50][180,210]")
             if self.before_approval and self.failure == "late_review_missing":
@@ -130,6 +140,7 @@ class AndroidFixture:
 
 @pytest.mark.parametrize("network,failure,code", [
     ("testnet4", None, None),
+    ("testnet4", "multi_scroll", None),
     ("bitcoin-blake2b-testnet4", None, None),
     ("testnet4", "capture", "ANDROID_SECURE_WINDOW"),
     ("testnet4", "late_capture", "ANDROID_SECURE_WINDOW"),
@@ -211,6 +222,8 @@ def test_android_uses_the_existing_strict_signing_and_pin_contract(tmp_path, mon
                 assert ui.taps == []
         else:
             approve()
+            if failure == "multi_scroll":
+                assert ui.scrolls == 2
             policy.require_completion(REQUEST, SESSION)
             assert accesses == [True]
             assert ui.taps.count("QA refresh") == 1

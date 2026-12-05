@@ -183,7 +183,10 @@ class AndroidPhone(Phone):
         if direction not in {"up", "down"}:
             raise Blocked("ANDROID_SCROLL", "Android signing supports only a verified vertical scroll.")
         labels = self.labels()
-        if self._pin_route(self.nodes) or not (self.public_home(labels) or "Approve this payment?" in labels):
+        home = self.public_home(labels)
+        payment = (self.strict is not None and self.strict.requested
+                   and len(self.matching_buttons("Approve")) == len(self.matching_buttons("Reject")) == 1)
+        if self._pin_route(self.nodes) or not (home or payment):
             raise Blocked("ANDROID_SCROLL", "The exact Home or payment-review scroll surface is required.")
         scrolls = [n for n in self.nodes if n.get("class") == "android.widget.ScrollView"
                    and n.get("scrollable") == "true"]
@@ -196,6 +199,8 @@ class AndroidPhone(Phone):
         x = (x1 + x2) // 2
         low, high = y1 + play, y2 - play
         start, end = (high, low) if direction == "up" else (low, high)
+        if payment:
+            self.ui.require_secure(self.identity)
         self.ui.command("shell", "input", "touchscreen", "swipe", str(x), str(start), str(x), str(end), "350")
         self.nodes = []
 
