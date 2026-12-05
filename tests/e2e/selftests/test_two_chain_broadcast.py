@@ -11,6 +11,8 @@ from harness.state import Blocked, Failed, Journal, private_read
 ORDINARY, BLAKE2B = flow.CHECKPOINTS
 PARENT_TXID = "11" * 32
 OUTPUT_SCRIPT = "0020" + "22" * 32
+BLOCK = "33" * 32
+BLOCK_HEIGHT = 156_210
 RECIPIENT = "tb1fixture"
 # Synthetic wire fixture, including a mock witness. No spendable input or key.
 RAW = ("02000000000101" + PARENT_TXID + "0000000000fdffffff01"
@@ -29,6 +31,9 @@ class Node:
         self.journal = journal
         self.known = None
         self.spent = False
+        self.transaction_index = True
+        self.block_readable = True
+        self.active_block = BLOCK
         self.broadcasts = []
         self.calls = []
         self.refuse = False
@@ -40,10 +45,16 @@ class Node:
         if method == "getblockchaininfo":
             return {"chain": "testnet4", "initialblockdownload": False}
         if method == "getblockhash":
+            if args == (BLOCK_HEIGHT,):
+                return self.active_block
             return flow.CHECKPOINTS[self.chain] if args[0] else flow.GENESIS
         if method == "getrawtransaction":
-            assert args == (TXID, True) and kwargs == {"missing_ok": True}
-            return {"txid": TXID, "hex": self.known} if self.known else None
+            assert kwargs == {"missing_ok": True}
+            if args == (TXID, True, BLOCK):
+                assert not self.transaction_index
+                return {"txid": TXID, "hex": self.known, "in_active_chain": True} if self.block_readable else None
+            assert args == (TXID, True)
+            return {"txid": TXID, "hex": self.known} if self.known and self.transaction_index else None
         if method == "gettxout":
             assert args == (TXID, 0, True)
             return None if self.spent else {"scriptPubKey": {"hex": OUTPUT_SCRIPT}, "value": "0.00019999"}
@@ -80,7 +91,12 @@ class TwoChainBroadcastTest(unittest.TestCase):
             witnessed.append(url)
             if url.endswith("/block-height/150308"):
                 return flow.CHECKPOINTS[observer_chain].encode()
-            assert missing_ok is True and url.endswith(f"/tx/{TXID}/hex")
+            assert missing_ok is True
+            if url.endswith(f"/tx/{TXID}"):
+                return None if node.known is None else json.dumps({
+                    "txid": TXID, "status": {"confirmed": True, "block_height": BLOCK_HEIGHT, "block_hash": BLOCK},
+                }).encode()
+            assert url.endswith(f"/tx/{TXID}/hex")
             return None if node.known is None else node.known.encode()
 
         self.enterContext(patch.object(flow, "http", side_effect=observe))
@@ -174,6 +190,40 @@ class TwoChainBroadcastTest(unittest.TestCase):
         node.spent = True
         with self.assertRaisesRegex(Blocked, "does not report this output as unspent"):
             flow.verify_funding(CONFIG, BLAKE2B, funding, OUTPUT_SCRIPT)
+
+    def test_confirmed_funding_needs_no_transaction_index(self):
+        _, node, _ = self.setup(BLAKE2B)
+        node.known = RAW
+        node.transaction_index = False
+        funding = {"chain": BLAKE2B, "txid": TXID, "vout": 0, "value_sats": 19999, "raw_tx": RAW}
+        self.assertTrue(flow.verify_funding(CONFIG, BLAKE2B, funding, OUTPUT_SCRIPT)["chain_oracle_verified"])
+        self.assertEqual(node.calls.count("getrawtransaction"), 2)
+        node.active_block = "44" * 32
+        with self.assertRaisesRegex(Blocked, "not active"):
+            flow.verify_funding(CONFIG, BLAKE2B, funding, OUTPUT_SCRIPT)
+        node.active_block = BLOCK
+        node.block_readable = False
+        with self.assertRaisesRegex(Blocked, "cannot read"):
+            flow.verify_funding(CONFIG, BLAKE2B, funding, OUTPUT_SCRIPT)
+
+    def test_confirmed_broadcast_readback_works_without_transaction_index(self):
+        journal, node, _ = self.setup(BLAKE2B)
+        flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        node.transaction_index = False
+        self.assertTrue(flow.verify(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)["observed"])
+
+    def test_public_mempool_transaction_without_node_entry_blocks_send(self):
+        journal, node, _ = self.setup(BLAKE2B)
+
+        def mempool_only(url, **kwargs):
+            if url.endswith("/block-height/150308"):
+                return flow.CHECKPOINTS[BLAKE2B].encode()
+            return json.dumps({"txid": TXID, "status": {"confirmed": False}}).encode()
+
+        with patch.object(flow, "http", side_effect=mempool_only):
+            with self.assertRaisesRegex(Blocked, "publicly visible"):
+                flow.broadcast(journal, CONFIG, BLAKE2B, RAW, INTENT, 1)
+        self.assertEqual(node.broadcasts, [])
 
     def test_funding_refuses_new_script_before_any_rpc(self):
         _, node, _ = self.setup(BLAKE2B)

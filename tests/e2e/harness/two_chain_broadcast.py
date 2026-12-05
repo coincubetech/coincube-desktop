@@ -5,6 +5,7 @@ operated test backends. BTCB2 uses product-finalized witness bytes, including
 UnifiedSighash signatures. This module does not finalize a PSBT or hold keys.
 """
 import hashlib
+import json
 import re
 from urllib.parse import urlsplit
 
@@ -100,11 +101,54 @@ def _validated_intent(chain, raw, intent, fee_sats):
     }
 
 
-def _matching_node_tx(node, txid, raw):
+def _public_block(chain, txid):
+    """Find a confirmed location from the fixed chain witnesses."""
+    locations = []
+    seen = False
+    for endpoint in WITNESSES[chain]:
+        raw = http(endpoint + f"/tx/{txid}", missing_ok=True)
+        if raw is None:
+            continue
+        seen = True
+        try:
+            observed = json.loads(raw)
+            status = observed["status"]
+            _require(observed["txid"] == txid and type(status["confirmed"]) is bool,
+                     "TESTNET_WITNESS_LOCATION", "A witness returned an invalid transaction status.")
+            if status["confirmed"] is False:
+                continue
+            height, block = status["block_height"], status["block_hash"]
+            _require(type(height) is int and 0 <= height <= 2**32 - 1
+                     and isinstance(block, str) and re.fullmatch(r"[0-9a-f]{64}", block),
+                     "TESTNET_WITNESS_LOCATION", "A witness returned invalid confirmation metadata.")
+        except (KeyError, TypeError, ValueError):
+            raise Failed("TESTNET_WITNESS_LOCATION", "A witness returned invalid confirmation metadata.") from None
+        locations.append((height, block))
+
+    if not seen:
+        return None
+    if len(locations) != len(WITNESSES[chain]) or len(set(locations)) != 1:
+        raise Blocked("TESTNET_CONFIRMATION_LOCATION",
+                      "The transaction is publicly visible but the test node and witnesses cannot reconcile its location.")
+    return locations[0]
+
+
+def _matching_node_tx(node, chain, txid, raw):
     observed = node.call("getrawtransaction", txid, True, missing_ok=True)
     if observed is None:
-        return False
-    _require(observed.get("txid") == txid and observed.get("hex") == raw,
+        location = _public_block(chain, txid)
+        if location is None:
+            return False
+        height, block = location
+        if node.call("getblockhash", height) != block:
+            raise Blocked("TESTNET_CONFIRMATION_BLOCK", "The witnessed confirmation block is not active on the test node.")
+        observed = node.call("getrawtransaction", txid, True, block, missing_ok=True)
+        if observed is None:
+            raise Blocked("TESTNET_CONFIRMATION_BLOCK", "The test node cannot read the witnessed confirmation block.")
+        if node.call("getblockhash", height) != block:
+            raise Blocked("TESTNET_CONFIRMATION_BLOCK", "The witnessed confirmation block changed during readback.")
+    _require(observed.get("txid") == txid and observed.get("hex") == raw
+             and observed.get("in_active_chain") is not False,
              "TESTNET_NODE_TX_CHANGED", "The node returned different signed transaction bytes.")
     return True
 
@@ -137,7 +181,7 @@ def verify_funding(config, chain, funding, script, maximum_sats=1_000_000):
     node = _core(config)
     _admit_node(node, chain)
     _admit_observers(chain)
-    if not _matching_node_tx(node, txid, raw):
+    if not _matching_node_tx(node, chain, txid, raw):
         raise Blocked("TESTNET_FUNDING_UNOBSERVED", "The test node has yet to observe the funding transaction.")
     _observe_transaction(chain, txid, raw)
     output = node.call("gettxout", txid, vout, True)
@@ -171,7 +215,7 @@ def broadcast(journal, config, chain, raw, intent, fee_sats):
 
     _admit_node(node, chain)
     _admit_observers(chain)
-    if _matching_node_tx(node, txid, raw):
+    if _matching_node_tx(node, chain, txid, raw):
         if previous is None:
             raise Blocked("TESTNET_EXTERNAL_BROADCAST", "The node already has this transaction without a saved run dispatch.")
         return {"txid": txid, "reconciled": True}
@@ -203,7 +247,7 @@ def verify(journal, config, chain, raw, intent, fee_sats):
     node = _core(config)
     _admit_node(node, chain)
     _admit_observers(chain)
-    if not _matching_node_tx(node, txid, raw):
+    if not _matching_node_tx(node, chain, txid, raw):
         raise Blocked("TESTNET_PUBLIC_PROPAGATION", "The broadcast is still absent from the test node.")
     _observe_transaction(chain, txid, raw)
     result = {**binding, "observed": True, "observers": list(WITNESSES[chain])}
