@@ -21,6 +21,19 @@ if sys.version_info < (3, 11, 4):
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             os.execv(executable, [executable, str(Path(__file__).resolve()), *sys.argv[1:]])
     raise SystemExit("Python 3.11.4 or newer is required.")
+android_checks = {"--qa-android-preflight", "--qa-android-smoke"}
+if android_checks.intersection(sys.argv[1:]):
+    if len(sys.argv) != 5 or sys.argv[1] not in android_checks or sys.argv[3] != "--android-sdk":
+        raise SystemExit("Use tests/e2e/run --qa-android-preflight|--qa-android-smoke /absolute/candidate.apk --android-sdk /absolute/sdk")
+    import json
+    from harness.android_usb import preflight, public_smoke
+    from harness.state import Blocked
+    try:
+        check = preflight if sys.argv[1] == "--qa-android-preflight" else public_smoke
+        print(json.dumps(check(sys.argv[2], sys.argv[4]), sort_keys=True))
+    except Blocked as error:
+        raise SystemExit(f"{error.code}: {error}") from None
+    raise SystemExit(0)
 if not python.exists():
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
 if subprocess.run([str(python), "-c", "import sys; sys.exit(sys.version_info < (3, 11, 4))"]).returncode:
