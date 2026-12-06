@@ -640,6 +640,38 @@ mod run {
             "decrypt_cubes":decrypt.requests.iter().map(|r| r.cube_id.clone()).collect::<Vec<_>>() })
     }
 
+    fn resolve_target(
+        input: &Input,
+        chain: ChainId,
+        response: ResolveSignersResponse,
+    ) -> Result<SignerTarget> {
+        check(
+            response.network == chain.api_str(),
+            "resolved_vault_network_mismatch",
+        )?;
+        let mut matches = response.targets.into_iter().filter(|target| {
+            target.key_id == input.target_key_id
+                && target.key_fingerprint == input.target_fingerprint
+        });
+        let target = matches.next().ok_or("target_unresolved")?;
+        check(matches.next().is_none(), "target_unresolved")?;
+        check(
+            !target.device_id.is_empty() && target.transport_pubkey.len() == 33,
+            "target_transport_unavailable",
+        )?;
+        if let Some(restored) = &input.restored_vault {
+            check(
+                target.device_id == restored.target_device_id,
+                "restored_target_device_mismatch",
+            )?;
+        }
+        check(
+            !chain.is_blake2b() || btcb2_signing_capable(&target.capabilities),
+            "target_blake2b_capability_required",
+        )?;
+        Ok(target)
+    }
+
     async fn execute(input: Input) -> Result<Value> {
         let chain = validate_input(&input)?;
         let (descriptor, psbt, fingerprint) = fixture(&input, chain)?;
@@ -734,33 +766,11 @@ mod run {
             AuthInterceptor::with_device_id(&account.tokens.access_token, device.clone()),
         );
         let mut output = json!({"ok":true,"action":input.action,"network":input.network,"txid":input.expected_txid,"descriptor_id":descriptor_id,"signature_count_min":1,"ready":false,"fee_sats":psbt.fee().map_err(|_| "invalid_fee")?.to_sat()});
-        let resolved = client
+        let response = client
             .resolve_signers(input.vault_id.clone())
             .await
             .map_err(rpc_error)?;
-        let matches: Vec<_> = resolved
-            .targets
-            .into_iter()
-            .filter(|t| {
-                t.key_id == input.target_key_id && t.key_fingerprint == input.target_fingerprint
-            })
-            .collect();
-        check(matches.len() == 1, "target_unresolved")?;
-        let target = matches.into_iter().next().ok_or("target_unresolved")?;
-        check(
-            !target.device_id.is_empty() && target.transport_pubkey.len() == 33,
-            "target_transport_unavailable",
-        )?;
-        if let Some(restored) = &input.restored_vault {
-            check(
-                target.device_id == restored.target_device_id,
-                "restored_target_device_mismatch",
-            )?;
-        }
-        check(
-            !chain.is_blake2b() || btcb2_signing_capable(&target.capabilities),
-            "target_blake2b_capability_required",
-        )?;
+        let target = resolve_target(&input, chain, response)?;
         if input.action == "inspect" || input.action == "request" {
             if input.action == "inspect" {
                 return Ok(output);
@@ -1338,6 +1348,30 @@ mod run {
                 psbt_sha256: hex::encode(Sha256::digest(unified.psbt().serialize())),
             });
             let chain = validate_input(&request).unwrap();
+            let mut resolution = ResolveSignersResponse {
+                network: chain.api_str().into(),
+                targets: vec![SignerTarget {
+                    device_id: "qa-phone".into(),
+                    key_id: request.target_key_id.clone(),
+                    key_fingerprint: request.target_fingerprint.clone(),
+                    transport_pubkey: vec![2; 33],
+                    capabilities: vec!["chain-identity-v1".into(), "btcb2-unified-v2".into()],
+                }],
+                ..Default::default()
+            };
+            assert!(resolve_target(&request, chain, resolution.clone()).is_ok());
+            resolution.targets[0].device_id = "other-phone".into();
+            assert_eq!(
+                resolve_target(&request, chain, resolution.clone()),
+                Err("restored_target_device_mismatch")
+            );
+            for network in ["", "testnet4"] {
+                resolution.network = network.into();
+                assert_eq!(
+                    resolve_target(&request, chain, resolution.clone()),
+                    Err("resolved_vault_network_mismatch")
+                );
+            }
             atomic_private_write(&request.psbt_file, &unified.psbt().to_string()).unwrap();
             assert!(fixture(&request, chain).is_ok());
             assert!(matches!(
