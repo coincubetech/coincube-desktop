@@ -389,6 +389,13 @@ mod run {
             check(matched, "input_not_in_descriptor")?;
         }
         let signatures = checked_signatures(chain, &psbt)?;
+        if !chain.is_blake2b() {
+            // Keep the ordinary bridge's transaction-wide sequence and signer
+            // consistency check, which reads the legacy partial signature map.
+            descriptor
+                .partial_spend_info(&psbt)
+                .map_err(|_| "inconsistent_signature_progress")?;
+        }
         for (index, signatures) in signatures.iter().enumerate() {
             let expected = input
                 .restored_vault
@@ -1315,6 +1322,29 @@ mod run {
             atomic_private_write(&request.psbt_file, &signed.to_string()).unwrap();
             atomic_private_write(&request.descriptor_file, &descriptor.to_string()).unwrap();
             assert!(fixture(&request, ChainId::Testnet4).is_ok());
+
+            let mut different_sequences = psbt.clone();
+            let mut second = different_sequences.unsigned_tx.input[0].clone();
+            let mut second_map = psbt.inputs[0].clone();
+            let previous = second_map.non_witness_utxo.as_mut().unwrap();
+            previous.version = bitcoin::transaction::Version::ONE;
+            second.previous_output.txid = previous.compute_txid();
+            second.sequence = Sequence::MAX;
+            different_sequences.unsigned_tx.input.push(second);
+            different_sequences.inputs.push(second_map);
+            let different_sequences = signers[0].sign_psbt(different_sequences, &secp).unwrap();
+            let mut inconsistent = input();
+            inconsistent.expected_txid = different_sequences.unsigned_tx.compute_txid().to_string();
+            inconsistent.target_fingerprint = request.target_fingerprint.clone();
+            inconsistent.psbt_file = dir.0.join("inconsistent.psbt");
+            inconsistent.descriptor_file = request.descriptor_file.clone();
+            atomic_private_write(&inconsistent.psbt_file, &different_sequences.to_string())
+                .unwrap();
+            assert!(matches!(
+                fixture(&inconsistent, ChainId::Testnet4),
+                Err("inconsistent_signature_progress")
+            ));
+
             atomic_private_write(&request.psbt_file, &psbt.to_string()).unwrap();
             assert!(matches!(
                 fixture(&request, ChainId::Testnet4),
