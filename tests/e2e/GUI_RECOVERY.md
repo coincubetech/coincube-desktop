@@ -28,11 +28,11 @@ tests/e2e/run --qa-gui-recovery --qa-gui-config /private/gui.json --qa-gui-run-d
 ```
 
 `--qa-flow` requires both GUI flags plus the existing strict mobile `--qa-config`
-and `--qa-run-dir`. It runs this GUI suite first, stops on any nonzero result,
-and only then invokes the unchanged strict mobile flow. Direct `--qa-fresh`
-continues to select the mobile suite independently. GUI and mobile run directories
-must be separate and not nested. GUI cases never broadcast; this does not change
-the mobile flow's separately authorized broadcast acceptance.
+and `--qa-run-dir`, with separate, non-nested run directories. It stops on any
+nonzero GUI result. After GUI acceptance it returns
+`GUI_RECOVERY_HANDOFF_UNAVAILABLE` until strict mobile signing can consume the
+same restored vault and its verified PSBT. Direct `--qa-fresh` continues to
+select the independent mobile suite, which creates its own Cube and spend.
 
 The hardcoded prerequisite is deliberately conservative: a squash/replacement
 merge requires a reviewed prerequisite update. Missing dependencies, drivers,
