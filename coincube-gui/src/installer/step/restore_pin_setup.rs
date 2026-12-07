@@ -23,7 +23,7 @@
 //! `RestoreVaultFromRecoveryKit` restores only a descriptor into an existing
 //! Cube and skips this prompt, preserving its existing unlock credentials.
 
-use iced::Task;
+use iced::{advanced::widget::Id, Task};
 
 use coincube_ui::widget::*;
 
@@ -41,6 +41,8 @@ use crate::{
 pub struct RestorePinSetupStep {
     entry: PinInput,
     confirm: PinInput,
+    entry_focus: Id,
+    confirm_focus: Id,
     /// Validation error displayed under the confirm pad — currently
     /// only "PINs do not match", but typed so it's easy to surface
     /// future validations (e.g. "PIN too weak").
@@ -58,6 +60,8 @@ impl RestorePinSetupStep {
         Self {
             entry: PinInput::new(),
             confirm: PinInput::new(),
+            entry_focus: Id::unique(),
+            confirm_focus: Id::unique(),
             error: None,
         }
     }
@@ -104,9 +108,9 @@ impl Step for RestorePinSetupStep {
                 })
             }
             RestorePinSetupMsg::Submit => {
-                // The view gates Next on `is_ready`, but handle
-                // Submit defensively in case the user hit Enter on a
-                // `pin_input` without the pads matching.
+                if !self.entry.is_complete() || !self.confirm.is_complete() {
+                    return Task::none();
+                }
                 if self.is_ready() {
                     Task::done(Message::Next)
                 } else {
@@ -124,8 +128,8 @@ impl Step for RestorePinSetupStep {
     ) -> Element<'a, Message> {
         view::restore_pin_setup(
             progress,
-            &self.entry,
-            &self.confirm,
+            self.entry.view_with_focus(self.entry_focus.clone()),
+            self.confirm.view_with_focus(self.confirm_focus.clone()),
             self.error,
             self.is_ready(),
         )
@@ -149,6 +153,82 @@ impl Step for RestorePinSetupStep {
         // back past this step — otherwise a later step might still
         // see a stale PIN from a prior pass of the wizard.
         ctx.restore_pin = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app::view::shared::landing::capture, chain::ChainId};
+    use iced::futures::StreamExt;
+    use iced_runtime::{task, Action};
+
+    #[tokio::test]
+    async fn confirmation_enter_accepts_only_a_complete_matching_pin() {
+        use crate::pin_input::Message::DigitChanged;
+
+        for chain in [ChainId::Testnet4, ChainId::BitcoinBlake2bTestnet4] {
+            let profile = crate::dir::CoincubeDirectory::new(
+                std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+            );
+            let mut hws = HardwareWallets::new(profile.clone(), chain.bitcoin_network());
+            let mut step = RestorePinSetupStep::new();
+            let mut ctx = Context::new_for_chain(chain, profile, None, None);
+            let press_enter = |step: &RestorePinSetupStep, hws: &HardwareWallets| {
+                let messages = capture::activate(
+                    step.view(hws, (3, 4)),
+                    step.confirm_focus.clone(),
+                    (1280, 860),
+                    false,
+                );
+                assert!(matches!(
+                    messages.as_slice(),
+                    [Message::RestorePinSetup(RestorePinSetupMsg::Submit)]
+                ));
+                messages.into_iter().next().unwrap()
+            };
+
+            let submit = press_enter(&step, &hws);
+            assert!(task::into_stream(step.update(&mut hws, submit)).is_none());
+            assert!(step.error.is_none());
+
+            for (field, pin) in [(PinField::Entry, "1234"), (PinField::Confirm, "1235")] {
+                for (index, digit) in pin.chars().enumerate() {
+                    let _ = step.update(
+                        &mut hws,
+                        Message::RestorePinSetup(RestorePinSetupMsg::Pin(
+                            field,
+                            DigitChanged(index, digit.to_string()),
+                        )),
+                    );
+                }
+            }
+            let submit = press_enter(&step, &hws);
+            assert!(task::into_stream(step.update(&mut hws, submit)).is_none());
+            assert!(step.error.is_some());
+            assert!(ctx.restore_pin.is_none());
+
+            let _ = step.update(
+                &mut hws,
+                Message::RestorePinSetup(RestorePinSetupMsg::Pin(
+                    PinField::Confirm,
+                    DigitChanged(3, "4".into()),
+                )),
+            );
+            let submit = press_enter(&step, &hws);
+            let mut messages = task::into_stream(step.update(&mut hws, submit)).unwrap();
+            assert!(matches!(
+                messages.next().await,
+                Some(Action::Output(Message::Next))
+            ));
+            assert!(messages.next().await.is_none());
+            assert!(step.apply(&mut ctx));
+            assert!(ctx
+                .restore_pin
+                .as_ref()
+                .is_some_and(|pin| pin.as_str() == "1234"));
+            assert!(step.entry.hidden && step.confirm.hidden);
+        }
     }
 }
 
