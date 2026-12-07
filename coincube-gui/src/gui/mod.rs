@@ -4392,8 +4392,25 @@ impl GUI {
                 let generation = crate::qa_recovery_controls::layout_generation();
                 let (stage, chain) = self.qa_public_recovery_view();
                 let protected_kit = self.qa_protected_kit();
-                let (stage, chain, kit_restore) = match protected_kit {
-                    Some((chain, kit)) => (kit.stage(), Some(chain), Some(kit)),
+                let (stage, chain, kit_restore, pin_cube) = match protected_kit {
+                    Some((chain, kit)) => (kit.stage(), Some(chain), Some(kit), None),
+                    None => match self.qa_restore_pin_cube() {
+                        Some((chain, cube)) => (
+                            crate::qa_recovery_controls::Stage::RestorePinSetup,
+                            Some(chain),
+                            None,
+                            Some(cube),
+                        ),
+                        None => (stage, chain, None, None),
+                    },
+                };
+                let spend_export = self.qa_restored_spend_export();
+                let (stage, chain, spend_export) = match spend_export {
+                    Some((chain, spend)) => (
+                        crate::qa_recovery_controls::Stage::RestoreSpendExport,
+                        Some(chain),
+                        Some(spend),
+                    ),
                     None => (stage, chain, None),
                 };
                 let preferences = self.preferences.accepted().map(|accepted| {
@@ -4408,6 +4425,8 @@ impl GUI {
                     preferences,
                     chain,
                     kit_restore,
+                    pin_cube,
+                    spend_export,
                 )
                 .map(move |layout| Message::QaRecoveryLayout(generation, layout))
             }
@@ -4509,11 +4528,18 @@ impl GUI {
             if self.overlay_origin_is_current(&sheet.origin)
                 && matches!(tab.map(|tab| &tab.state), Some(tab::State::Home(home))
                     if matches!(home.qa_public_recovery_stage(), Stage::RestoreHub)
-                        && home.qa_public_recovery_chain() == Some("bitcoin_blake2b_testnet4")
-                        && !home.connect_account.is_authenticated())
+                        && home.qa_public_recovery_chain() == Some("bitcoin_blake2b_testnet4"))
             {
+                let signed_in = tab.is_some_and(|tab| {
+                    matches!(&tab.state,
+                    tab::State::Home(home) if home.connect_account.is_authenticated())
+                });
                 return (
-                    Stage::RestoreConnectSignIn,
+                    if signed_in {
+                        Stage::RestoreConnectSignedIn
+                    } else {
+                        Stage::RestoreConnectSignIn
+                    },
                     Some("bitcoin_blake2b_testnet4"),
                 );
             }
@@ -4544,6 +4570,32 @@ impl GUI {
         let (_, pane) = self.visible_pane()?;
         match &pane.tabs.get(pane.focused_tab)?.state {
             tab::State::Installer(installer) => installer.qa_protected_kit(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_restore_pin_cube(&self) -> Option<(&'static str, &str)> {
+        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+            return None;
+        }
+        let (_, pane) = self.visible_pane()?;
+        match &pane.tabs.get(pane.focused_tab)?.state {
+            tab::State::Installer(installer) => installer.qa_restore_pin_cube(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_restored_spend_export(
+        &self,
+    ) -> Option<(&'static str, crate::qa_recovery_controls::SpendExport)> {
+        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+            return None;
+        }
+        let (_, pane) = self.visible_pane()?;
+        match &pane.tabs.get(pane.focused_tab)?.state {
+            tab::State::App(app) => app.qa_self_transfer_export(),
             _ => None,
         }
     }

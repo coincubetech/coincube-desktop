@@ -259,8 +259,15 @@ fn publish_committed_connect_issuer(directory: &File, chain: &str, access_token:
 
     let current = CStr::from_bytes_with_nul(b"qa-connect-issuer-current.json\0")
         .expect("the receipt name is NUL terminated");
+    let invalidate = || {
+        if let Err(error) = unlink_at(directory, current) {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(%error, "Unable to invalidate the QA Connect credential issuer");
+            }
+        }
+    };
     let Some(token) = access_token.filter(|token| !token.is_empty()) else {
-        let _ = unlink_at(directory, current);
+        invalidate();
         return;
     };
     let token_sha256 = sha256::Hash::hash(token.as_bytes()).to_string();
@@ -293,9 +300,10 @@ fn publish_committed_connect_issuer(directory: &File, chain: &str, access_token:
     if matches!(read_proof(), Ok(issued) if issued == expected) {
         if let Err(error) = write_receipt_at(directory, current, &expected) {
             tracing::warn!(%error, "Unable to publish the active QA Connect credential issuer");
+            invalidate();
         }
     } else {
-        let _ = unlink_at(directory, current);
+        invalidate();
     }
 }
 
@@ -315,9 +323,12 @@ pub enum Stage {
     RestoreHub,
     RestoreKitFile,
     RestoreConnectSignIn,
+    RestoreConnectSignedIn,
     RestoreConnectKit,
     RestoreKitPassword,
     RestoreKitOpened,
+    RestorePinSetup,
+    RestoreSpendExport,
     CreateForm,
     CreateBackupChoice,
 }
@@ -330,7 +341,12 @@ impl Stage {
             | Self::RestoreConnectSignIn
             | Self::RestoreConnectKit
             | Self::RestoreKitPassword
-            | Self::RestoreKitOpened => &[],
+            | Self::RestoreKitOpened
+            | Self::RestorePinSetup
+            | Self::RestoreSpendExport => &[],
+            Self::RestoreConnectSignedIn => {
+                &[(crate::app::view::connect::CLOSE_ID, "restore_connect_close")]
+            }
             Self::ColdcardAdvisory | Self::BitboxAdvisory => &[(
                 "tenshu.launcher.advisory.acknowledge",
                 "acknowledge_advisory",
@@ -483,6 +499,8 @@ pub struct KitRestore {
     password_empty: Option<bool>,
     #[serde(skip)]
     input: Option<Id>,
+    #[serde(skip)]
+    continue_button: Option<Id>,
 }
 
 impl KitRestore {
@@ -508,7 +526,15 @@ impl KitRestore {
             connect_kit_sha256,
             password_empty,
             input,
+            continue_button: None,
         })
+    }
+
+    pub(crate) fn with_continue(mut self, id: String) -> Self {
+        if self.input.is_none() {
+            self.continue_button = Some(Id::from(id));
+        }
+        self
     }
 
     pub(crate) fn stage(&self) -> Stage {
@@ -517,6 +543,32 @@ impl KitRestore {
         } else {
             Stage::RestoreKitOpened
         }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SpendExport {
+    cube_sha256: String,
+    unsigned_txid: String,
+    #[serde(skip)]
+    button: Id,
+}
+
+impl SpendExport {
+    pub(crate) fn new(cube: &str, unsigned_txid: String, button: Id) -> Option<Self> {
+        let session = SESSION.get()?;
+        if session.profile.file_name()?.to_str()? != "restored" {
+            return None;
+        }
+        let uuid = uuid::Uuid::parse_str(cube).ok()?;
+        if uuid.to_string() != cube {
+            return None;
+        }
+        Some(Self {
+            cube_sha256: sha256::Hash::hash(cube.as_bytes()).to_string(),
+            unsigned_txid,
+            button,
+        })
     }
 }
 
@@ -534,6 +586,10 @@ pub struct Layout {
     chain: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kit_restore: Option<KitRestore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_pin_cube_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spend_export: Option<SpendExport>,
     ambiguous: bool,
 }
 
@@ -563,6 +619,8 @@ impl Collect {
                 blake2b_beta: preferences.map(|value| value.1),
                 chain,
                 kit_restore: None,
+                restore_pin_cube_sha256: None,
+                spend_export: None,
                 ambiguous: false,
             },
             offset: Vector::ZERO,
@@ -617,14 +675,20 @@ impl Operation<Layout> for Collect {
         bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
-        let password_field = self
-            .layout
-            .kit_restore
-            .as_ref()
-            .and_then(|kit| kit.input.as_ref())
-            .is_some_and(|input| id == Some(input));
-        let role = if password_field {
-            "restore_kit_password"
+        let protected_role = self.layout.kit_restore.as_ref().and_then(|kit| match id {
+            Some(id) if kit.input.as_ref() == Some(id) => Some("restore_kit_password"),
+            Some(id) if kit.continue_button.as_ref() == Some(id) => Some("restore_kit_continue"),
+            _ => None,
+        });
+        let protected_role = protected_role.or_else(|| {
+            self.layout
+                .spend_export
+                .as_ref()
+                .filter(|spend| id == Some(&spend.button))
+                .map(|_| "restore_spend_export")
+        });
+        let role = if let Some(role) = protected_role {
+            role
         } else {
             let Some((_, role)) = self
                 .layout
@@ -641,7 +705,7 @@ impl Operation<Layout> for Collect {
         let Some(visible) = self.clip.and_then(|clip| clip.intersection(&full_bounds)) else {
             return;
         };
-        if password_field && visible != full_bounds {
+        if protected_role.is_some() && visible != full_bounds {
             return;
         }
         let control = Control {
@@ -670,9 +734,14 @@ pub(crate) fn collect(
     preferences: Option<(bool, bool)>,
     chain: Option<&'static str>,
     kit_restore: Option<KitRestore>,
+    restore_pin_cube: Option<&str>,
+    spend_export: Option<SpendExport>,
 ) -> Task<Layout> {
     let mut operation = Collect::new(stage, scale, preferences, chain);
     operation.layout.kit_restore = kit_restore;
+    operation.layout.restore_pin_cube_sha256 =
+        restore_pin_cube.map(|cube| sha256::Hash::hash(cube.as_bytes()).to_string());
+    operation.layout.spend_export = spend_export;
     iced_runtime::task::widget(operation)
 }
 

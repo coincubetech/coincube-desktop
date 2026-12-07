@@ -357,6 +357,8 @@ impl CoincubeClient {
         let url = format!("{}/api/v1/auth/login/verify-2fa", self.base_url);
         let response = self.client.post(&url).json(&body).send().await?;
         let response = response.check_success().await?;
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let issuer_url = response.url().clone();
         let text = response.text().await?;
         let reply: LoginReply = serde_json::from_str(&text)?;
         match reply.into_outcome() {
@@ -364,7 +366,12 @@ impl CoincubeClient {
             Err(CoincubeError::SecondFactorRequired(_)) => Err(CoincubeError::Api(
                 "authenticator step requested twice".to_string(),
             )),
-            other => other,
+            Ok(login) => {
+                #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+                crate::qa_recovery_controls::record_connect_issuer(&issuer_url, &login.login.token);
+                Ok(login)
+            }
+            Err(error) => Err(error),
         }
     }
 

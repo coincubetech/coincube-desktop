@@ -547,6 +547,12 @@ impl Step for RecoveryKitFileRestoreStep {
             None,
             input,
         )
+        .map(|kit| {
+            kit.with_continue(format!(
+                "tenshu.installer.kit-file.{}.continue",
+                self.ui_instance
+            ))
+        })
     }
 
     fn update(&mut self, _hws: &mut HardwareWallets, message: Message) -> Task<Message> {

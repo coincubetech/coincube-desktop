@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
 const SHA256 = /^[a-f0-9]{64}$/;
-const SIGNING_REQUIREMENT = 'anchor apple generic and identifier "io.coincube.desktop" and certificate leaf[subject.OU] = "8UVR249AD5"';
+const SIGNING_REQUIREMENT = '=anchor apple generic and identifier "io.coincube.desktop" and certificate leaf[subject.OU] = "8UVR249AD5"';
 const CHAIN = Object.freeze({testnet4: 1, 'bitcoin-blake2b-testnet4': 2});
 const ROLE = Object.freeze({recovery_password: 1, original_pin: 2, restored_pin: 3});
 const stores = new WeakMap();
@@ -113,7 +113,12 @@ export async function createRecoveryCredentialStore({checkout, revision, chain, 
       request[1] = CHAIN[chain];
       capability.copy(request, 2);
       try {
-        return await exchange(executable, request, expectedLength, remaining);
+        const response = await exchange(executable, request, expectedLength, remaining);
+        if (closed || workRemaining() <= 0) {
+          response.fill(0);
+          need(false);
+        }
+        return response;
       } finally {
         request.fill(0);
       }
@@ -128,6 +133,7 @@ export async function createRecoveryCredentialStore({checkout, revision, chain, 
   const store = Object.freeze({
     async initialize() {
       await call(0);
+      need(!closed);
       initialized = true;
     },
     async read(role) {

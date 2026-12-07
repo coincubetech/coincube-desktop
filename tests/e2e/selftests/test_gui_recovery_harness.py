@@ -246,8 +246,11 @@ class OfflineWorker:
             atomic_write(root / 'funding-proof.json', json.dumps(funding).encode())
             reply.update(process=proc('restart'), wallet_recognized=True, funding_facility='approved_disposable_qa', chain_oracle_verified=True, injected_utxo=False)
         elif stage == 'sign_export':
-            atomic_write(root / 'gui-signed.psbt', psbt.serialize())
-            reply.update(process=proc('restart'), gui_sign_clicked=True, ready_visible=True, self_transfer=True, native_save_dialog=True, broadcast_clicked=False, receive_index=1, change_index=1)
+            raw = psbt.serialize()
+            atomic_write(root / 'gui-signed.psbt', raw)
+            reply.update(process=proc('restart'), gui_sign_clicked=True, ready_visible=True,
+                         self_transfer=True, native_save_dialog=True, broadcast_clicked=False,
+                         receive_index=1, change_index=1, export_sha256=hashlib.sha256(raw).hexdigest())
         elif stage == 'retain': reply.update(all_owned_processes_exited=True, profiles_retained=True, funded_roots_retained=True, personal_keys_untouched=True, credential_namespace=self.scope)
         if self.mutate: self.mutate(request, reply)
         return reply
@@ -587,5 +590,22 @@ def test_blake2b_restore_requires_a_proof_of_both_original_ciphertexts(config, t
         with pytest.raises(Failed, match="CONNECT_BACKUP_IDENTITY"):
             runner.run(chain, "restore")
         assert "restore" not in runner.completed[chain]
+    finally:
+        runner.close()
+
+
+def test_sign_export_requires_the_digest_of_the_native_save(config, tmp_path):
+    def mutate(request, reply):
+        if request["stage"] == "sign_export":
+            reply["export_sha256"] = "0" * 64
+
+    runner = gui.GuiRecovery(config, tmp_path / "run", worker=OfflineWorker(mutate), offline=True)
+    chain = gui.CHAINS[0]
+    try:
+        for stage in gui.STAGES[:gui.STAGES.index("sign_export")]:
+            runner.run(chain, stage)
+        with pytest.raises(Failed, match="EXPORT_CHANGED"):
+            runner.run(chain, "sign_export")
+        assert "sign_export" not in runner.completed[chain]
     finally:
         runner.close()

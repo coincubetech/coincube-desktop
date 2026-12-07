@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { freshForeground, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
+import { freshForeground, matchesProtectedSpend, nativeExportControl, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -184,6 +184,10 @@ test('restore entry is verified on the selected chain using that chain’s actua
   assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, file), false);
   assert.equal(observedTransition('open_blake2b_connect_kit', bitcoin, connect), false);
   assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, {...connect, chain: bitcoin.chain}), false);
+  const signedIn = {...signIn, stage: 'restore_connect_signed_in'};
+  assert.equal(observedTransition('close_blake2b_connect_sheet', signedIn, blake2b), true);
+  assert.equal(observedTransition('close_blake2b_connect_sheet', signIn, blake2b), false);
+  assert.equal(observedTransition('close_blake2b_connect_sheet', signedIn, bitcoin), false);
 });
 
 test('binds protected input to the exact Cube, chain, file and installer instance', () => {
@@ -218,4 +222,25 @@ test('refuses a different encrypted Blake2b backup for the same Cube', () => {
   assert.equal(sameProtectedKit({...layout, kit_restore: {...layout.kit_restore,
     connect_kit_sha256: null}}, fixture, 4), false);
   assert.equal(sameProtectedKit(layout, {...fixture, connectKitSha256: null}, 4), false);
+});
+
+
+test('binds export to the exact restored Cube, chain and unsigned spend', () => {
+  const cubeId = '150dbca2-551d-4828-8d93-664857c1a750';
+  const txid = '1'.repeat(64);
+  const layout = {stage: 'restore_spend_export', chain: 'testnet4',
+    controls: {restore_spend_export: {focused: true}},
+    spend_export: {unsigned_txid: txid, cube_sha256: createHash('sha256').update(cubeId).digest('hex')}};
+  assert.equal(matchesProtectedSpend(layout, 'testnet4', cubeId, txid), true);
+  assert.equal(matchesProtectedSpend(layout, 'bitcoin-blake2b-testnet4', cubeId, txid), false);
+  assert.equal(matchesProtectedSpend(layout, 'testnet4', cubeId, '2'.repeat(64)), false);
+  assert.equal(matchesProtectedSpend({...layout, controls: {}}, 'testnet4', cubeId, txid), false);
+});
+
+test('native save requires one observed enabled control in one window', () => {
+  const ax = 'Window: "Save", App: COINCUBE QA.\n0 standard window ID: save-panel\n\t1 button ID: OKButton';
+  assert.equal(nativeExportControl(ax, 'OKButton', 'button'), 1);
+  assert.throws(() => nativeExportControl(ax + '\n\t2 button ID: OKButton', 'OKButton', 'button'));
+  assert.throws(() => nativeExportControl(ax + '\nWindow: "Another", App: COINCUBE QA.', 'OKButton', 'button'));
+  assert.throws(() => nativeExportControl(ax + ', disabled', 'OKButton', 'button'));
 });

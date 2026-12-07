@@ -1190,6 +1190,12 @@ impl Step for RecoveryKitRestoreStep {
             connect_kit_sha256,
             input,
         )
+        .map(|kit| {
+            kit.with_continue(format!(
+                "tenshu.installer.restore.{}.ready-next",
+                self.ui_instance
+            ))
+        })
     }
 
     fn restore_stage(&self) -> Option<crate::installer::RestoreStage> {

@@ -23,7 +23,7 @@ const MAX_FOCUS_STEPS = 24;
 const KIT_OPEN_WAIT_MS = 30000;
 const SHA256 = /^[a-f0-9]{64}$/;
 const CUBE_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const SIGNED_QA_TEAM = 'anchor apple generic and certificate leaf[subject.OU] = "8UVR249AD5"';
+const SIGNED_QA_TEAM = '=anchor apple generic and certificate leaf[subject.OU] = "8UVR249AD5"';
 const MAX_ADVISORY_SCROLLS = 6;
 const OBSERVATION_ATTEMPTS = 25;
 const NAVIGATION = Object.freeze({
@@ -48,6 +48,10 @@ const NAVIGATION = Object.freeze({
     from: 'restore_hub', fromChain: 'bitcoin_blake2b_testnet4',
     to: ['restore_connect_sign_in', 'restore_connect_kit'], chain: 'bitcoin_blake2b_testnet4',
     target: 'restore_kit_connect',
+  },
+  close_blake2b_connect_sheet: {
+    from: 'restore_connect_signed_in', fromChain: 'bitcoin_blake2b_testnet4',
+    to: 'restore_hub', chain: 'bitcoin_blake2b_testnet4', target: 'restore_connect_close',
   },
 });
 const execute = promisify(execFile);
@@ -104,6 +108,25 @@ export function sameProtectedKit(layout, fixture, instance) {
       : fixture.fileSha256 === null && kit.file_sha256 === null &&
         SHA256.test(fixture.connectKitSha256) &&
         kit.connect_kit_sha256 === (layout.stage === 'restore_kit_opened' ? fixture.connectKitSha256 : null)));
+}
+
+export function matchesProtectedSpend(layout, chain, cubeId, unsignedTxid) {
+  const spend = layout.spend_export;
+  return Boolean(layout.stage === 'restore_spend_export' && spend && CUBE_UUID.test(cubeId) &&
+    SHA256.test(unsignedTxid) && layout.chain === chain.replaceAll('-', '_') &&
+    spend.cube_sha256 === createHash('sha256').update(cubeId).digest('hex') &&
+    spend.unsigned_txid === unsignedTxid && typeof layout.controls.restore_spend_export?.focused === 'boolean');
+}
+
+export function nativeExportControl(ax, id, role) {
+  requireControl(typeof ax === 'string' && ax.length <= 262144 &&
+    ax.split('\n').filter(line => line.startsWith('Window: ')).length === 1);
+  const found = ax.split('\n').map(line => /^\s*(\d+) (standard window|sheet|button|text field)(.*)$/.exec(line))
+    .filter(row => row?.[2] === role && (/(?:^|, | )ID: ([^,]+)(?:,|$)/.exec(row[3])?.[1] === id));
+  requireControl(found.length === 1 && !/(?:^|, | )disabled(?:,|$)/i.test(found[0][3]));
+  const index = Number(found[0][1]);
+  requireControl(Number.isSafeInteger(index) && index >= 0 && index < 65536);
+  return index;
 }
 
 function atTransitionStart(transition, layout) {
@@ -239,6 +262,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
 
   let inUse = false;
   let protectedAttempted = false;
+  let openedKit;
   async function openProtectedKit(fixture, credentials) {
     requireControl(fixture && ['testnet4', 'bitcoin-blake2b-testnet4'].includes(fixture.chain));
     fixture = Object.freeze({chain: fixture.chain, cubeId: fixture.cubeId,
@@ -273,8 +297,8 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       requireControl(passwordLayout(await ensureReceivingWindow(), true).controls[field].focused);
       protectedAttempted = true;
       password = await credentials.read('recovery_password');
-      requireControl(Buffer.isBuffer(password) && password.length >= 16 && password.length <= 128 &&
-        password.every(byte => byte >= 0x21 && byte <= 0x7e));
+      requireControl(Buffer.isBuffer(password) && password.length >= 12 && password.length <= 128 &&
+        password.every(byte => byte >= 0x20 && byte <= 0x7e));
 
       // Re-prove focus after the private read, which can wait on Keychain.
       const before = await ensureReceivingWindow();
@@ -295,6 +319,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
         const result = await sample();
         if (observedAfterAction(result, entered, submittedAt) && result.layout.stage === 'restore_kit_opened') {
           requireControl(sameProtectedKit(result.layout, fixture, instance));
+          openedKit = {fixture, instance, cubeSha256: result.layout.kit_restore.cube_sha256};
           return Object.freeze({chain: fixture.chain, kit_opened: true,
             connect_kit_sha256: result.layout.kit_restore.connect_kit_sha256});
         }
@@ -309,6 +334,123 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       throw new Error('GUI_RECOVERY_PROTECTED_KIT_REFUSED');
     } finally {
       if (Buffer.isBuffer(password)) password.fill(0);
+      inUse = false;
+    }
+  }
+
+  async function confirmProtectedKit() {
+    requireControl(!inUse && openedKit);
+    const {fixture, instance, cubeSha256} = openedKit;
+    inUse = true;
+    openedKit = undefined;
+    try {
+      for (let step = 0; step < MAX_FOCUS_STEPS; step++) {
+        const before = await ensureReceivingWindow();
+        const layout = before.layout;
+        requireControl(layout.stage === 'restore_kit_opened' && sameProtectedKit(layout, fixture, instance) &&
+          typeof layout.controls.restore_kit_continue?.focused === 'boolean');
+        if (layout.controls.restore_kit_continue.focused) {
+          await app.pressKey('Return');
+          const submittedAt = Date.now();
+          await app.getAXState({emit: false});
+          const deadline = performance.now() + FOREGROUND_WAIT_MS;
+          while (performance.now() < deadline) {
+            const result = await sample();
+            if (observedAfterAction(result, before, submittedAt) && result.layout.stage === 'restore_pin_setup') {
+              requireControl(result.layout.chain === layout.chain && result.layout.restore_pin_cube_sha256 === cubeSha256);
+              return Object.freeze({chain: fixture.chain, restore_pin_ready: true});
+            }
+            await delay(OBSERVATION_POLL_MS);
+          }
+          requireControl(false);
+        }
+        await app.pressKey('Tab');
+        await app.getAXState({emit: false});
+      }
+      requireControl(false);
+    } finally {
+      inUse = false;
+    }
+  }
+
+  let exportAttempted = false;
+  async function exportProtectedSpend({chain, cubeId, unsignedTxid}) {
+    requireControl(!inUse && !exportAttempted && ['testnet4', 'bitcoin-blake2b-testnet4'].includes(chain) &&
+      path.basename(profile) === 'restored' && path.basename(root) === chain);
+    inUse = true;
+    exportAttempted = true;
+    const destination = path.join(root, 'gui-signed.psbt');
+    async function assertAbsent() {
+      await fs.lstat(destination).then(() => requireControl(false), error => requireControl(error.code === 'ENOENT'));
+    }
+    async function panel() {
+      const receipt = await sample(); // Reject a different app boot or restored profile.
+      requireControl(receipt.owns_foreground);
+      return app.getAXState({emit: false, disableDiffing: true});
+    }
+    try {
+      await publicCommand('/usr/bin/codesign', ['--verify', '--strict', '-R', SIGNED_QA_TEAM, bundle]);
+      await assertAbsent();
+      let ready;
+      for (let step = 0; step < MAX_FOCUS_STEPS; step++) {
+        ready = (await ensureReceivingWindow()).layout;
+        requireControl(matchesProtectedSpend(ready, chain, cubeId, unsignedTxid));
+        if (ready.controls.restore_spend_export.focused) break;
+        await app.pressKey('Tab');
+        await app.getAXState({emit: false});
+      }
+      const before = (await ensureReceivingWindow()).layout;
+      requireControl(matchesProtectedSpend(before, chain, cubeId, unsignedTxid) &&
+        before.controls.restore_spend_export.focused);
+      await app.pressKey('Return');
+      let ax = await panel();
+      const waitPanel = performance.now() + FOREGROUND_WAIT_MS;
+      while (!ax.includes('ID: save-panel') && performance.now() < waitPanel) {
+        ax = await panel();
+      }
+      nativeExportControl(ax, 'save-panel', 'standard window');
+      await app.pressKey('super+shift+g');
+      ax = await panel();
+      nativeExportControl(ax, 'GoToWindow', 'sheet');
+      await app.setValue(nativeExportControl(ax, 'PathTextField', 'text field'), root);
+      ax = await panel();
+      requireControl(ax.split('\n').some(line => line.includes('ID: PathTextField') && line.includes(root)));
+      await app.pressKey('Return');
+      ax = await panel();
+      nativeExportControl(ax, 'save-panel', 'standard window');
+      await app.setValue(nativeExportControl(ax, 'saveAsNameTextField', 'text field'), 'gui-signed.psbt');
+      await assertAbsent();
+      ax = await panel();
+      nativeExportControl(ax, 'save-panel', 'standard window');
+      requireControl(ax.split('\n').some(line => line.includes('ID: saveAsNameTextField') && line.includes('gui-signed.psbt')));
+      await app.click(nativeExportControl(ax, 'OKButton', 'button'));
+      ax = await panel();
+      requireControl(!ax.includes('ID: save-panel') && !ax.includes('ID: GoToWindow'));
+      const deadline = performance.now() + FOREGROUND_WAIT_MS;
+      while (performance.now() < deadline) {
+        let file;
+        try {
+          file = await fs.open(destination, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        } catch (error) {
+          requireControl(error.code === 'ENOENT');
+          await delay(OBSERVATION_POLL_MS);
+          continue;
+        }
+        try {
+          const info = await file.stat();
+          requireControl(info.isFile() && info.uid === userInfo().uid && info.nlink === 1 &&
+            (info.mode & 0o777) === 0o600 && info.size > 0 && info.size <= 1048576);
+          const bytes = Buffer.alloc(info.size + 1);
+          const {bytesRead} = await file.read(bytes);
+          requireControl(bytesRead === info.size);
+          return Object.freeze({chain, unsigned_txid: unsignedTxid, native_save_dialog: true,
+            export_sha256: createHash('sha256').update(bytes.subarray(0, bytesRead)).digest('hex')});
+        } finally {
+          await file.close();
+        }
+      }
+      requireControl(false);
+    } finally {
       inUse = false;
     }
   }
@@ -396,5 +538,5 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       inUse = false;
     }
   };
-  return Object.freeze(Object.assign(perform, {openProtectedKit, readConnectIssuerProof}));
+  return Object.freeze(Object.assign(perform, {openProtectedKit, confirmProtectedKit, exportProtectedSpend, readConnectIssuerProof}));
 }

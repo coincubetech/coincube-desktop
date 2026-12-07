@@ -162,9 +162,20 @@ captured during the original backup.
 The protected password action accepts only the disposable credential provider
 for that chain's case directory. It uses the existing source-pinned, team-signed
 native companion and macOS Data Protection Keychain. Credentials and the
-session capability travel over bounded anonymous pipes. The authenticated
-session still needs the create, factor isolation, PIN, installer and
-signed-export actions before it can accept a live run.
+session capability travel over bounded anonymous pipes. Signed host validation
+completed on both chains. This host's protected CUA runtime denied signature
+verification, access to the signed helper's Keychain operation and a probe of
+a private Unix socket. The current provider's capability lives in the running
+session. Funding requires a recoverable locator and a supported way to invoke
+the signed companion from the protected GUI session.
+
+Desktop Continue must reach the PIN screen for the same proven Cube. The
+export action is scoped to the saved one-input self-transfer selected in the
+restored Vault. It checks the native Save dialog and returns a digest of the
+private exported file for the strict coordinator to recheck. The authenticated
+session still needs credential transport, fixture creation and isolation,
+PIN and installer completion, and the live sign/export orchestration before
+it can accept a run.
 The protected export reply can carry a digest of the app's production issuer
 receipt. Both handoff consumers check that receipt against the current bearer
 and chain before making authenticated requests.
