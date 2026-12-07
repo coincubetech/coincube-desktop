@@ -333,6 +333,10 @@ pub enum Stage {
     RestoreSpendExport,
     CreateForm,
     CreateBackupChoice,
+    CreateKitIntro,
+    CreateKitPassword,
+    CreateKitFile,
+    CreateKitDone,
 }
 
 impl Stage {
@@ -389,6 +393,42 @@ impl Stage {
                 ("tenshu.create:close", "close_create"),
                 ("tenshu.create:import-or-restore", "restore_instead"),
                 ("tenshu.create:cube-submit", "submit_create"),
+                (crate::home::CREATE_NAME_ID, "create_name"),
+                (crate::home::CREATE_PIN_ENTRY_IDS[0], "create_pin_0"),
+                (crate::home::CREATE_PIN_ENTRY_IDS[1], "create_pin_1"),
+                (crate::home::CREATE_PIN_ENTRY_IDS[2], "create_pin_2"),
+                (crate::home::CREATE_PIN_ENTRY_IDS[3], "create_pin_3"),
+                (
+                    crate::home::CREATE_PIN_CONFIRM_IDS[0],
+                    "create_pin_confirm_0",
+                ),
+                (
+                    crate::home::CREATE_PIN_CONFIRM_IDS[1],
+                    "create_pin_confirm_1",
+                ),
+                (
+                    crate::home::CREATE_PIN_CONFIRM_IDS[2],
+                    "create_pin_confirm_2",
+                ),
+                (
+                    crate::home::CREATE_PIN_CONFIRM_IDS[3],
+                    "create_pin_confirm_3",
+                ),
+            ],
+            Self::CreateKitIntro | Self::CreateKitDone => {
+                &[(crate::home::kit_step::KIT_PRIMARY_ID, "create_kit_continue")]
+            }
+            Self::CreateKitPassword => &[
+                (
+                    crate::home::kit_step::KIT_PASSWORD_ID,
+                    "create_kit_password",
+                ),
+                (crate::home::kit_step::KIT_CONFIRM_ID, "create_kit_confirm"),
+                (crate::home::kit_step::KIT_PRIMARY_ID, "create_kit_continue"),
+            ],
+            Self::CreateKitFile => &[
+                (crate::home::kit_step::KIT_FILE_ID, "create_kit_save"),
+                (crate::home::kit_step::KIT_PRIMARY_ID, "create_kit_continue"),
             ],
             Self::CreateBackupChoice => &[("tenshu.create:backup-kit", "back_up_recovery_kit")],
         }
@@ -453,7 +493,74 @@ pub(crate) fn export_restored_spend(path: &Path, psbt: &[u8]) -> Option<io::Resu
 
 fn write_restored_spend(directory: &File, root: &Path, path: &Path, psbt: &[u8]) -> io::Result<()> {
     let filename = CStr::from_bytes_with_nul(b"gui-signed.psbt\0").expect("static export name");
-    if path != root.join("gui-signed.psbt") || !private_directory(directory) {
+    write_case_artifact(directory, root, path, filename, psbt)
+}
+
+const INITIAL_KIT_NAME: &str = "gui-initial.cubekit";
+
+pub(crate) fn initial_kit_filename() -> Option<&'static str> {
+    let session = SESSION.get()?;
+    (session.profile.file_name()?.to_str()? == "original"
+        && session.profile.parent()?.file_name()?.to_str()? == "testnet4")
+        .then_some(INITIAL_KIT_NAME)
+}
+
+pub(crate) fn export_initial_kit(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    initial_kit_filename().ok_or(io::ErrorKind::PermissionDenied)?;
+    let session = SESSION.get().ok_or(io::ErrorKind::PermissionDenied)?;
+    let root = session
+        .profile
+        .parent()
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    let filename = CString::new(INITIAL_KIT_NAME).expect("static kit name");
+    write_case_artifact(&session.case_directory, root, path, &filename, bytes)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CreationCredential {
+    Pin,
+    RecoveryPassword,
+}
+
+pub(crate) fn retain_creation_credential(
+    cube: uuid::Uuid,
+    role: CreationCredential,
+    secret: &[u8],
+) -> Option<bool> {
+    use crate::services::unlock::device_secret::integration;
+    initial_kit_filename()?;
+    let session = SESSION.get()?;
+    let root = session.profile.parent()?;
+    let role = match role {
+        CreationCredential::Pin if secret.len() == 4 && secret.iter().all(u8::is_ascii_digit) => {
+            "pin"
+        }
+        CreationCredential::RecoveryPassword if !secret.is_empty() => "recovery-password",
+        _ => return Some(false),
+    };
+    let account = sha256::Hash::hash(
+        format!("coincube-qa-original-v1:{}:{cube}:{role}", root.display()).as_bytes(),
+    );
+    let account = account.to_string();
+    Some(
+        integration::add(&account, secret).is_ok()
+            && integration::verify(&account).is_ok()
+            && integration::load(&account)
+                .ok()
+                .flatten()
+                .is_some_and(|stored| stored.as_slice() == secret),
+    )
+}
+
+fn write_case_artifact(
+    directory: &File,
+    root: &Path,
+    path: &Path,
+    filename: &CStr,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let visible_name = std::ffi::OsStr::from_bytes(filename.to_bytes());
+    if path != root.join(visible_name) || !private_directory(directory) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let visible = open_directory(root)?.metadata()?;
@@ -467,7 +574,7 @@ fn write_restored_spend(directory: &File, root: &Path, path: &Path, psbt: &[u8])
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         0o600,
     )?;
-    file.write_all(psbt)?;
+    file.write_all(bytes)?;
     file.sync_all()
 }
 
@@ -683,6 +790,23 @@ impl Operation<Layout> for Collect {
         if id == Some(&Id::new(ROOT_WIDGET)) {
             self.layout.ambiguous |= self.layout.bounds.replace(bounds.into()).is_some();
             self.clip = Some(bounds);
+        }
+        let role = match self.layout.stage {
+            Stage::CreateForm if id == Some(&Id::new(crate::home::CREATE_PIN_MODE_ID)) => {
+                "create_pin_mode"
+            }
+            Stage::CreateKitPassword if id == Some(&Id::new(crate::home::kit_step::KIT_ACK_ID)) => {
+                "create_kit_ack"
+            }
+            _ => return,
+        };
+        let full_bounds = bounds + self.offset;
+        if self.clip.and_then(|clip| clip.intersection(&full_bounds)) == Some(full_bounds) {
+            let control = Control {
+                bounds: full_bounds.into(),
+                focused: false,
+            };
+            self.layout.ambiguous |= self.layout.controls.insert(role, control).is_some();
         }
     }
 
