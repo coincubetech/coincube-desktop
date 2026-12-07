@@ -2,10 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import {canonical,encode,decode,endpoint,initializeEndpoint,AX_MAPPINGS_READY,RUNNER_ENV,startupWatchdogDelay,stopOwned} from './session.mjs';
+import {canonical,encode,decode,AX_MAPPINGS_READY,RUNNER_ENV,startupWatchdogDelay,stopOwned} from './session.mjs';
 const key=Buffer.from('unit-test-only-authentication-key!');
 test('canonical authenticated frame and cross-key/sequence refusal',()=>{
  const raw=encode(key,1,'connect',{nonce:'public'}).trimEnd();
@@ -17,9 +14,7 @@ test('duplicate keys and oversized/nonASCII/noninteger payloads refuse',()=>{
  assert.throws(()=>decode(key,'{"version":1,"version":1}',1));
  for(const value of [{x:'a'.repeat(65536)},{x:'☃'},{x:NaN},{x:0.1}])assert.throws(()=>canonical(value));
 });
-test('socket selection fixed and actual AX unavailable cannot produce acceptance',()=>{
- assert.match(endpoint('/private/tmp/fixture-only',501),/^\/private\/tmp\/ccgui-501-[a-f0-9]{16}$/);
- assert.throws(()=>endpoint('relative'));
+test('missing live mappings cannot produce acceptance',()=>{
  assert.equal(AX_MAPPINGS_READY,false);
 });
 
@@ -28,11 +23,9 @@ test('launcher helpers work without Node globals in the CUA runtime', async () =
  const program = `
    import assert from 'node:assert/strict';
    import {Buffer} from 'node:buffer';
-   import {getuid} from 'node:process';
    delete globalThis.process;
    delete globalThis.Buffer;
-   const {endpoint,encode,decode} = await import(${JSON.stringify(url)});
-   assert.match(endpoint('/private/tmp/fixture-only'), new RegExp('^/private/tmp/ccgui-' + getuid() + '-'));
+   const {encode,decode} = await import(${JSON.stringify(url)});
    const key = Buffer.alloc(32);
    assert.deepEqual(decode(key, encode(key, 1, 'connect', {nonce:'fixture'}).trimEnd(), 1).payload, {nonce:'fixture'});
  `;
@@ -56,29 +49,6 @@ test('cleanup sends KILL to a TERM-resistant owned worker only within its deadli
  } finally {
   if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   await exit;
- }
-});
-
-test('failed endpoint setup allows retry and retains preexisting session data', async () => {
- const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'qa-session-'));
- const directory = path.join(workspace, 'endpoint');
- try {
-  await assert.rejects(initializeEndpoint(directory, 'initial', async () => {
-   assert.equal(await fs.readFile(path.join(directory, 'session.json'), 'utf8'), 'initial');
-   throw new Error('late startup refusal');
-  }), /late startup refusal/);
-  await assert.rejects(fs.stat(directory), {code:'ENOENT'});
-  await initializeEndpoint(directory, 'retry', async () => {});
-  await assert.rejects(initializeEndpoint(directory, 'another', async () => {}), {code:'EEXIST'});
-  assert.equal(await fs.readFile(path.join(directory, 'session.json'), 'utf8'), 'retry');
-  const failedSpawn = path.join(workspace, 'failed-spawn');
-  await assert.rejects(initializeEndpoint(failedSpawn, 'initial', async () => {
-   const process = spawn(path.join(workspace, 'missing-executable'));
-   await once(process, 'spawn');
-  }), {code:'ENOENT'});
-  await assert.rejects(fs.stat(failedSpawn), {code:'ENOENT'});
- } finally {
-  await fs.rm(workspace, {recursive:true, force:true});
  }
 });
 

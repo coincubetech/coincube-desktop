@@ -3,7 +3,6 @@ import {Buffer} from 'node:buffer';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import {once} from 'node:events';
-import net from 'node:net';
 import {userInfo} from 'node:os';
 import path from 'node:path';
 import {spawn, execFile} from 'node:child_process';
@@ -64,30 +63,6 @@ export function decode(key, raw, sequence) {
   const expected = crypto.createHmac('sha256', key).update(canonical(body)).digest();
   need(crypto.timingSafeEqual(mac, expected));
   return body;
-}
-export function endpoint(runDirectory, uid = userInfo().uid) {
-  need(path.isAbsolute(runDirectory) && path.normalize(runDirectory) === runDirectory);
-  const tag = crypto.createHash('sha256').update(runDirectory).digest('hex').slice(0, 16);
-  return `/private/tmp/ccgui-${uid}-${tag}`;
-}
-export async function initializeEndpoint(directory, metadata, start) {
-  await fs.mkdir(directory, {mode: 0o700}); // Exclusive; never adopt an old endpoint.
-  const metadataPath = path.join(directory, 'session.json');
-  let createdMetadata = false;
-  try {
-    const file = await fs.open(metadataPath, 'wx', 0o600);
-    createdMetadata = true;
-    try {
-      await file.writeFile(metadata);
-    } finally {
-      await file.close();
-    }
-    return await start();
-  } catch (error) {
-    if (createdMetadata) await fs.unlink(metadataPath);
-    await fs.rmdir(directory); // Refuse to remove entries added by another process.
-    throw error;
-  }
 }
 function scopeFor(root) {
   const namespace = Buffer.from('6ba7b8119dad11d180b400c04fd430c8', 'hex');
@@ -178,82 +153,66 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
     need(workRemaining() > 0);
   }
   const argv = recoveryArguments(checkout, configPath, runDirectory);
-  const dir = endpoint(runDirectory);
   const key = crypto.randomBytes(32), scope = scopeFor(runDirectory);
   const metadata = encode(key,0,'session',{run_directory: runDirectory,
     end_wall_ms: permit.end_wall_ms, end_CLOCK_MONOTONIC_ms: permit.end_CLOCK_MONOTONIC_ms});
   const gate=new ProtocolGate({root:runDirectory,scope,revision:permit.revision,session:crypto.randomUUID()});
-  let sequence = 0, failed = false, child = null, pending = false, cleanupUnknown = false;
-  const sockets = new Set(), ownedChildren=new Set();
-  const control={
-    own(c){ownedChildren.add(c);c.once('exit',()=>ownedChildren.delete(c));c.once('error',()=>{if(!c.pid)ownedChildren.delete(c);});},
-    async remaining(){await shortenClock();return workRemaining();},
-    async stop(){for(const c of [...ownedChildren]){try{await stopOwned(c,remaining);}catch{cleanupUnknown=true;}}},
-  };
-  const server = net.createServer(socket => {
-    const available = workRemaining();
-    if (failed || available <= 0) { socket.destroy(); return; }
-    sockets.add(socket); socket.setTimeout(Math.min(HANDSHAKE_MS, available));
-    let raw = Buffer.alloc(0), used = false;
-    socket.on('timeout', () => { failed = true; socket.destroy(); });
-    socket.on('error', () => { failed = true; });
-    socket.on('close', () => sockets.delete(socket));
-    socket.on('data', async data => {
-      try {
-        need(!used && !failed && !pending && workRemaining() > 0);
-        raw = Buffer.concat([raw, data]); need(raw.length <= MAX);
-        if (!raw.includes(10)) return;
-        need(raw.at(-1) === 10 && raw.indexOf(10) === raw.length - 1);
-        const request = decode(key, raw.subarray(0, -1).toString('ascii'), sequence + 1);
-        gate.consume(request);
-        need(request.operation==='connect'); // Real stage handlers remain deliberately unavailable.
-        sequence++; used = true; pending = true;
-        await shortenClock(); // Fresh actual Root clocks, never renew a prior local bound.
-        // No synthetic hello, process proof, observation, or stage receipt is emitted.
-        socket.end(encode(key, sequence, request.operation, {ok:false,code:'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'}));
-        gate.refuse();failed = true;
-      } catch { gate.refuse();failed = true; socket.destroy(); }
-    });
-  });
+  let child, transport, timer, cleanupUnknown = false;
+  let raw = Buffer.alloc(0), used = false, failed = false;
   function closeTransport() {
     failed = true;
-    for (const socket of sockets) socket.destroy();
-    if (server.listening) server.close();
+    transport?.destroy();
   }
-  let timer;
-  try {
-    await initializeEndpoint(dir, metadata, async () => {
-      try {
-        await new Promise((resolve,reject) => {server.once('error',reject);server.listen(path.join(dir,'s'),resolve);});
-        await fs.chmod(path.join(dir,'s'),0o600);
-        await shortenClock();
-        const watchdogDelay = startupWatchdogDelay(remaining());
-        timer = setTimeout(() => {
-          closeTransport();
-          control.stop().catch(() => {cleanupUnknown=true;});
-        }, watchdogDelay);
-        // Fixed original launcher only. No executable or command from config/permit.
-        child = spawn('/opt/homebrew/bin/python3.12', argv,
-          {cwd:checkout,env:RUNNER_ENV,stdio:['ignore','ignore','ignore','pipe'],detached:true});
-        const closeSession = () => { clearTimeout(timer); closeTransport(); key.fill(0); };
-        control.own(child);
-        child.once('exit', closeSession);
-        child.stdio[3].on('error',()=>{failed=true;});
-        await once(child, 'spawn');
-        child.once('error', closeSession);
-      } catch (error) {
-        clearTimeout(timer);
-        failed = true;
-        for (const socket of sockets) socket.destroy();
-        if (server.listening) await new Promise(resolve => server.close(resolve));
-        throw error;
-      }
-      child.stdio[3].end(key); // FD3 key never appears in env, argv, files or model output.
-    });
-  } catch (error) {
+  function closeSession() {
+    clearTimeout(timer);
+    closeTransport();
     key.fill(0);
+  }
+  async function stop() {
+    try {await stopOwned(child, remaining);} catch {cleanupUnknown = true;}
+  }
+  async function receive(data) {
+    try {
+      need(!used && !failed && workRemaining() > 0);
+      transport.setTimeout(Math.min(HANDSHAKE_MS, workRemaining()));
+      raw = Buffer.concat([raw, data]); need(raw.length <= MAX);
+      if (!raw.includes(10)) return;
+      need(raw.at(-1) === 10 && raw.indexOf(10) === raw.length - 1);
+      const request = decode(key, raw.subarray(0, -1).toString('ascii'), 1);
+      gate.consume(request);
+      need(request.operation === 'connect');
+      used = true;
+      await shortenClock();
+      need(!failed);
+      // No synthetic hello, observations, or stage receipts are emitted.
+      transport.end(encode(key, 1, request.operation, {ok:false,code:'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'}));
+      gate.refuse();
+    } catch {gate.refuse(); closeTransport();}
+  }
+
+  try {
+    await shortenClock();
+    const watchdogDelay = startupWatchdogDelay(remaining());
+    // The key and authenticated messages use separate private inherited pipes.
+    // No listening socket, connection address, or driver override is needed.
+    child = spawn('/opt/homebrew/bin/python3.12', argv,
+      {cwd:checkout,env:RUNNER_ENV,stdio:['ignore','ignore','ignore','pipe','pipe'],detached:true});
+    transport = child.stdio[4];
+    child.once('exit', closeSession);
+    timer = setTimeout(() => {closeTransport(); void stop();}, watchdogDelay);
+    child.stdio[3].on('error', closeTransport);
+    transport.on('error', closeTransport);
+    transport.on('timeout', closeTransport);
+    transport.on('data', receive);
+    await once(child, 'spawn');
+    child.once('error', closeSession);
+    transport.write(metadata);
+    child.stdio[3].end(key);
+  } catch (error) {
+    closeSession();
+    await stop();
     throw error;
   }
-  return Object.freeze({pid:child.pid, scope, infrastructure_only:true, gui_acceptance:false,
+  return Object.freeze({pid:child.pid, scope,infrastructure_only:true,gui_acceptance:false,
     status:() => ({exited:child.exitCode!==null||child.signalCode!==null,cleanup_unknown:cleanupUnknown,gui_acceptance:false})});
 }

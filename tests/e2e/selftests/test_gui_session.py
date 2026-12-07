@@ -1,6 +1,4 @@
 """Offline session transport tests. No CUA app/helper/Keychain operation."""
-import hashlib
-import json
 import os
 from pathlib import Path
 import socket
@@ -43,19 +41,26 @@ def test_non_ascii_or_inexact_payload_refuses():
             S.canonical(value)
 
 
-def test_socket_path_is_fixed_root_bound():
-    p = S.socket_directory('/private/tmp/fixture-only')
-    assert p.parent == Path('/private/tmp')
-    assert p.name == 'ccgui-' + str(os.getuid()) + '-' + hashlib.sha256(b'/private/tmp/fixture-only').hexdigest()[:16]
-    with pytest.raises(ValueError):
-        S.socket_directory('relative')
+def test_channel_requires_a_private_unnamed_socket():
+    peer, child = socket.socketpair()
+    with peer, child:
+        with S.inherited_channel(os.dup(child.fileno())) as stream:
+            assert stream.family == socket.AF_UNIX
+            assert not stream.getsockname() and not stream.getpeername()
+    with tempfile.TemporaryFile() as regular:
+        with pytest.raises(ValueError):
+            S.inherited_channel(regular.fileno())
+    with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(Path(tmp) / 'named'))
+        with pytest.raises(ValueError):
+            S.inherited_channel(os.dup(listener.fileno()))
 
 
 def test_no_parent_pipe_is_blocked_without_socket_contact():
     worker = S.CuaWorker('/private/tmp/fixture-only')
     challenge = {'version': 1, 'scope': 'scope', 'nonce': 'a' * 32, 'revision': 'b' * 40,
                  'driver': 'cua_repl', 'chains': list(S.CHAINS), 'broadcast': False}
-    with patch.object(S, 'bootstrap_key', side_effect=ValueError()), patch.object(S.socket, 'socket') as connect:
+    with patch.object(S, 'bootstrap_key', side_effect=ValueError()), patch.object(S, 'inherited_channel') as connect:
         with pytest.raises(Blocked, match='private pipe'):
             worker.connect(challenge)
         connect.assert_not_called()
@@ -91,42 +96,38 @@ def test_consumption_precedes_uncertain_exchange():
     {'ok': False, 'code': 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'},
     {'ok': True, 'result': {'session': 'synthetic', 'real_gui': True}},
 ], ids=['official-refusal', 'synthetic-success'])
-def test_private_socket_refuses_even_authenticated_success_without_live_mapping(reply):
+def test_private_channel_refuses_even_authenticated_success_without_live_mapping(reply):
     with tempfile.TemporaryDirectory() as tmp:
-        directory = Path(tmp).resolve(); os.chmod(directory, 0o700)
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(str(directory / 's')); os.chmod(directory / 's', 0o600); server.listen(1)
-        server.settimeout(5)
-        (directory / 'session.json').write_bytes(S.encode(KEY, 0, 'session', {'run_directory': str(directory),
-            'end_wall_ms': int((time.time() + 10) * 1000),
-            'end_CLOCK_MONOTONIC_ms': int((time.clock_gettime(time.CLOCK_MONOTONIC) + 10) * 1000)}))
-        os.chmod(directory / 'session.json', 0o600)
+        directory = Path(tmp).resolve()
+        parent, stream = socket.socketpair()
         errors = []
+
         def serve():
             try:
-                with server.accept()[0] as connection:
-                    connection.settimeout(5)
-                    with connection.makefile('rb') as stream:
-                        raw = stream.readline(S.MAX_FRAME + 1)
-                    assert raw.endswith(b'\n') and len(raw) <= S.MAX_FRAME
-                    assert S.decode(KEY, raw[:-1], 1, 'connect') == {'unit': True}
-                    connection.sendall(S.encode(KEY, 1, 'connect', reply))
+                with parent:
+                    parent.sendall(S.encode(KEY, 0, 'session', {'run_directory': str(directory),
+                        'end_wall_ms': int((time.time() + 10) * 1000),
+                        'end_CLOCK_MONOTONIC_ms': int((time.clock_gettime(time.CLOCK_MONOTONIC) + 10) * 1000)}))
+                    raw = S.read_frame(parent, time.clock_gettime(time.CLOCK_MONOTONIC) + 5)
+                    assert S.decode(KEY, raw, 1, 'connect') == {'unit': True}
+                    parent.sendall(S.encode(KEY, 1, 'connect', reply))
             except Exception as error:
                 errors.append(error)
-            finally:
-                server.close()
-        thread = threading.Thread(target=serve); thread.start()
-        worker = S.CuaWorker(directory); worker.key = KEY
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        worker = S.CuaWorker(directory)
+        worker.key = KEY
+        worker.stream = stream
         try:
-            with patch.object(S, 'socket_directory', return_value=directory):
-                with pytest.raises(Blocked) as unavailable:
-                    worker.exchange('connect', {'unit': True}, 5)
-                assert unavailable.value.code == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'
-                with pytest.raises(Blocked, match='no action was replayed'):
-                    worker.exchange('connect', {'unit': True}, 5)
+            with pytest.raises(Blocked) as unavailable:
+                worker.exchange('connect', {'unit': True}, 5)
+            assert unavailable.value.code == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'
+            with pytest.raises(Blocked, match='no action was replayed'):
+                worker.exchange('connect', {'unit': True}, 5)
         finally:
+            worker.close()
             thread.join(11)
-            server.close()
         assert not thread.is_alive() and not errors
 
 
@@ -158,18 +159,18 @@ def test_bootstrap_exact_pipe_bytes_no_files(raw,accepted):
         close.assert_called_once_with(3)
 
 
-def test_expired_original_clock_refuses_before_socket_connection():
+def test_expired_original_clock_refuses_before_sending_a_request():
     with tempfile.TemporaryDirectory() as tmp:
-        root=Path(tmp).resolve();os.chmod(root,0o700)
-        server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
-        try:
-            server.bind(str(root/'s'));os.chmod(root/'s',0o600)
-            (root/'session.json').write_bytes(S.encode(KEY,0,'session',{'run_directory':str(root),
-                'end_wall_ms':int((time.time()+100)*1000),'end_CLOCK_MONOTONIC_ms':0}))
-            os.chmod(root/'session.json',0o600)
-            worker=S.CuaWorker(root);worker.key=KEY
-            with patch.object(S,'socket_directory',return_value=root),patch.object(S.socket,'socket') as connect:
-                with pytest.raises(Blocked):worker.exchange('connect',{},10)
-                connect.assert_not_called()
+        root = Path(tmp).resolve()
+        parent, stream = socket.socketpair()
+        with parent:
+            parent.sendall(S.encode(KEY, 0, 'session', {'run_directory': str(root),
+                'end_wall_ms': int((time.time() + 100) * 1000), 'end_CLOCK_MONOTONIC_ms': 0}))
+            worker = S.CuaWorker(root)
+            worker.key = KEY
+            worker.stream = stream
+            with pytest.raises(Blocked):
+                worker.exchange('connect', {}, 10)
             assert worker.failed
-        finally:server.close()
+            parent.settimeout(2)
+            assert parent.recv(1) == b''
