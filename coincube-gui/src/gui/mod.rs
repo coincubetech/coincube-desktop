@@ -3115,7 +3115,16 @@ impl GUI {
             } else {
                 Task::none()
             };
-        Task::batch([screen, size])
+        let layout = Task::batch([screen, size]);
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if crate::qa_recovery_controls::active() {
+            if let Some(id) = id {
+                // The dedicated, explicitly started QA app can request focus
+                // once. Later foreground losses are handled only by refusal.
+                return Task::batch([layout, window::gain_focus(id)]);
+            }
+        }
+        layout
     }
 
     fn apply_screen_size(&mut self, size: Option<Size>, zoom: Zoom) -> Task<Message> {
