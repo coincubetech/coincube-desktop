@@ -163,6 +163,7 @@ jobs:
           cp coincube-spark-bridge/target/${{ matrix.target }}/minimal/coincube-spark-bridge "$stage/"
           cp LICENCE README.md "$stage/"
           tar czf "$stage.tar.gz" "$stage"
+          python3 contrib/check_release_tarball.py "$stage.tar.gz" "$stage/coincube-mcp"
 
           tar tzf "$stage.tar.gz" | grep -q "^$stage/coincube-spark-bridge$" \
             || { echo "coincube-spark-bridge missing from $stage.tar.gz"; tar tzf "$stage.tar.gz"; exit 1; }
