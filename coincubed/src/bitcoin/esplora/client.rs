@@ -580,7 +580,10 @@ impl Client {
             {
                 Ok(result) => result,
                 Err(
-                    error @ (Error::Admission(crate::connect::AdmissionError::Unavailable)
+                    error @ (Error::Admission(
+                        crate::connect::AdmissionError::Unavailable
+                        | crate::connect::AdmissionError::IndexerBehind,
+                    )
                     | Error::AllCooling),
                 ) => {
                     last_error = Some(error);
@@ -1079,6 +1082,46 @@ mod tests {
             .iter()
             .all(|head| !head.to_ascii_lowercase().contains("authorization:")
                 && !head.contains("synthetic-jwt")));
+    }
+
+    #[test]
+    fn lagging_primary_after_cooldown_still_uses_verified_fallback_for_reads_and_send() {
+        use bitcoin::hashes::Hash;
+        let hash = bitcoin::BlockHash::from_byte_array([7; 32]);
+        let primary = mock_esplora(StdHashMap::new()); // 404 at the current anchor height.
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![],
+        };
+        let fallback = mock_esplora(StdHashMap::from([
+            ("/block-height/900000", (200, hash.to_string())),
+            ("/blocks/tip/height", (200, "900000".into())),
+            ("/tx", (200, tx.compute_txid().to_string())),
+        ]));
+        let backend = backend_fixture(&primary, authority_fixture(hash))
+            .with_test_fallback(fallback.base.clone());
+        let client = Client::new_for_connect(backend, Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(client.providers[0].is_cooling());
+        // The next request after the lag cooldown must recheck Connect, then
+        // still use the admitted backup if Connect remains behind.
+        client.providers[0].clear_cooldown();
+        assert_eq!(
+            client
+                .try_in_order(|provider| provider.get_height())
+                .unwrap(),
+            900000
+        );
+        assert!(client.providers[0].is_cooling());
+        client.providers[0].clear_cooldown();
+        client.broadcast_tx(&tx).unwrap();
+        assert!(fallback.requests().iter().any(|path| path == "/tx"));
+        assert_eq!(
+            primary.requests().len(),
+            3,
+            "startup, wallet read, and broadcast each recheck the primary"
+        );
     }
 
     #[test]
