@@ -116,29 +116,51 @@ def native_binaries(config):
     return provision, signing
 
 
+def case_journal(directory, config, node, case):
+    route, _, proof, profile, _ = case
+    binding = {"route": route, "proof": proof, "profile": str(profile),
+               "android": config["android"], "node": node}
+    return Journal(directory, binding)
+
+
+def readback(journal, node, case, deadline):
+    route, manifest, proof, _, _ = case
+    chain, fee = route["chain"], proof["fee_sats"]
+    strict = StrictPolicy(journal)
+    artifacts = strict.artifacts
+    require(two_chain_broadcast._receipt_key(chain, "dispatch") in artifacts, "NO_DISPATCH")
+    raw = private_read(journal.directory / f"{chain}-signed.hex").decode("ascii")
+    require(len(raw) % 2 == 0 and re.fullmatch(r"[0-9a-f]+", raw), "FINAL_BYTES")
+    signed = artifacts.get("signed_approval", {})
+    require(signed == {"request": artifacts.get("strict_request"), "pin": artifacts.get("strict_pin_input"),
+                       "raw_sha256": hashlib.sha256(bytes.fromhex(raw)).hexdigest()}
+            and signed["request"] is not None and signed["pin"] is not None, "SIGNED_READBACK")
+    intent = prepare_intent(node, chain, manifest, proof, check_unspent=False)
+    until = time.monotonic() + deadline
+    while True:
+        try:
+            result = two_chain_broadcast.verify(journal, node, chain, raw, intent, fee)
+            strict.pin("verified", result)
+            return result
+        except Blocked as error:
+            remaining = until - time.monotonic()
+            if error.code != "TESTNET_PUBLIC_PROPAGATION" or remaining <= 0:
+                raise
+            time.sleep(min(2, remaining))
+
+
 def sign_case(stack, directory, config, node, case, gui_config, deadline):
     route, manifest, proof, profile, content = case
     chain, fee = route["chain"], proof["fee_sats"]
-    binding = {"route": route, "proof": proof, "profile": str(profile),
-               "android": config["android"], "node": node}
-    journal = Journal(directory, binding)
+    journal = case_journal(directory, config, node, case)
     stack.callback(journal.close)
     strict = StrictPolicy(journal)
     artifacts = strict.artifacts
     broadcast_key = two_chain_broadcast._receipt_key(chain, "dispatch")
-    intent = prepare_intent(node, chain, manifest, proof, check_unspent=broadcast_key not in artifacts)
     if broadcast_key in artifacts:
-        # A saved dispatch is readback-only. The user can disconnect the Pixel
-        # after signing without preventing independent txid verification.
-        raw = private_read(journal.directory / f"{chain}-signed.hex").decode("ascii")
-        signed = artifacts.get("signed_approval", {})
-        require(signed == {"request": artifacts.get("strict_request"), "pin": artifacts.get("strict_pin_input"),
-                           "raw_sha256": hashlib.sha256(bytes.fromhex(raw)).hexdigest()}
-                and signed["request"] is not None and signed["pin"] is not None, "SIGNED_READBACK")
-        result = two_chain_broadcast.verify(journal, node, chain, raw, intent, fee)
-        strict.pin("verified", result)
-        return result
+        return readback(journal, node, case, deadline)
 
+    intent = prepare_intent(node, chain, manifest, proof, check_unspent=True)
     binaries = native_binaries(gui_config)
     account, desktop = desktop_account(profile, route, config)
     phone = stack.enter_context(attach_android(config["android"], strict, network=chain))
@@ -239,10 +261,12 @@ def sign_case(stack, directory, config, node, case, gui_config, deadline):
     strict.pin("signed_approval", {"request": artifacts["strict_request"], "pin": artifacts["strict_pin_input"],
                                   "raw_sha256": hashlib.sha256(bytes.fromhex(raw)).hexdigest()})
     onboarding.reconcile_pin(purpose)
-    two_chain_broadcast.broadcast(journal, node, chain, raw, intent, fee)
-    result = two_chain_broadcast.verify(journal, node, chain, raw, intent, fee)
-    journal.artifact("verified", result)
-    return result
+    try:
+        two_chain_broadcast.broadcast(journal, node, chain, raw, intent, fee)
+    except Blocked as error:
+        if isinstance(error, Failed) or broadcast_key not in artifacts:
+            raise
+    return readback(journal, node, case, deadline)
 
 
 def settings(gui_file, mobile_file, nodes_file):
@@ -260,15 +284,27 @@ def settings(gui_file, mobile_file, nodes_file):
     return gui_config, config, nodes
 
 
-def run(settings, gui_directory, mobile_directory, deadline):
+def run(settings, gui_directory, mobile_directory, deadline, *, readback_only=False):
     gui_config, config, nodes = settings
+    private_read(Path(gui_directory) / "checkpoint.json")
     lease = Journal(gui_directory, {"kind": "gui_recovery", "config": gui_config, "offline_selftest": False})
     try:
         cases = [recovered_case(lease, gui_config, chain) for chain in gui_recovery.CHAINS]
         results = []
         for chain, case in zip(gui_recovery.CHAINS, cases, strict=True):
+            directory = Path(mobile_directory) / chain
             with ExitStack() as stack:
-                results.append(sign_case(stack, Path(mobile_directory) / chain, config, nodes[chain], case, gui_config, deadline))
+                if readback_only:
+                    if not (directory / "checkpoint.json").exists():
+                        continue
+                    journal = case_journal(directory, config, nodes[chain], case)
+                    stack.callback(journal.close)
+                    if two_chain_broadcast._receipt_key(chain, "dispatch") in journal.data["artifacts"]:
+                        results.append(readback(journal, nodes[chain], case, deadline))
+                else:
+                    results.append(sign_case(stack, directory, config, nodes[chain], case, gui_config, deadline))
+        if not results:
+            raise Blocked("RECOVERED_NO_DISPATCH", "Neither recovered Vault has a saved broadcast dispatch to verify.")
         return results
     finally:
         lease.close()

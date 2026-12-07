@@ -387,7 +387,7 @@ def test_recovered_vault_handoff_uses_protected_queue_then_readback(tmp_path, mo
         assert journal.data["artifacts"][dispatch_key] == "saved-intent"
         events.append("verify")
         if events.count("verify") == 1:
-            raise Blocked("TESTNET_PUBLIC_PROPAGATION", "Fixture is waiting for the observer.")
+            raise Blocked("TESTNET_MEMPOOL_READBACK", "Fixture is waiting for the observer.")
         return verified
 
     monkeypatch.setattr(handoff.two_chain_broadcast, "broadcast", broadcast)

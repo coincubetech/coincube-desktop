@@ -5,7 +5,6 @@ import fcntl
 import os
 from pathlib import Path
 import re
-import tempfile
 import time
 from xml.etree import ElementTree
 
@@ -349,7 +348,9 @@ def attach_android(config, strict, *, network="testnet4"):
         raise Failed("ANDROID_CONFIG", "The isolated Android app requires strict acceptance.")
     if any(os.environ.get(key) for key in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT")):
         raise Blocked("ANDROID_USB_SERVER", "Use the local Android USB server for strict acceptance.")
-    lease_path = Path(tempfile.gettempdir()) / f"coincube-testnet4-android-{os.getuid()}.lock"
+    # CUA and Terminal processes can have different TMPDIR values. Both
+    # entry points must lock the same device lease before using ADB input.
+    lease_path = Path("/tmp").resolve() / f"coincube-testnet4-android-{os.getuid()}.lock"
     fd = os.open(lease_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(fd)

@@ -46,6 +46,11 @@ selects the aggregate command with `mobile_config`, `mobile_directory`,
 the reviewed protected Desktop actor to produce the handoff evidence. Direct `--qa-fresh` still selects the independent
 mobile suite and creates a separate Cube and spend.
 
+If the process exits during chain verification, use `--qa-recovered-readback`
+with the original GUI flags, mobile flags and node file. It only verifies
+saved dispatches, so it can complete a txid lookup after the Pixel has been
+disconnected. It never sends another transaction.
+
 The hardcoded prerequisite is deliberately conservative: a squash/replacement
 merge requires a reviewed prerequisite update. Missing dependencies, drivers,
 network access or recognized funding remain BLOCKED, never PASS.

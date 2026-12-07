@@ -42,6 +42,13 @@ if not stamp.exists() or stamp.read_text() != digest:
     subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(requirements)], check=True)
     stamp.write_text(digest)
 
+if ("--qa-recovered-readback" in sys.argv[1:]
+        or {"--qa-flow", "--qa-recovered-nodes"} <= set(sys.argv[1:])):
+    if Path(sys.prefix) != venv:
+        # The CUA child inherits descriptors 3/4 from its reviewed launcher.
+        # Keep them across this exec into the pinned descriptor-verifier venv.
+        os.execv(str(python), [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+
 if "--qa-recovery-live" in sys.argv[1:]:
     if Path(sys.prefix) != venv:
         os.execv(str(python), [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -92,14 +99,16 @@ if "--qa-recovery-local" in args:
                           "-q", "--tb=short", "-o", "junit_family=xunit1", "-o", "log_cli=false", "-o", "log_level=CRITICAL",
                           "--qa-recovery-binaries", str(receipt), "--junitxml=" + str(directory / "results.xml"),
                           *args])
+
 gui = "--qa-gui-recovery" in args
 aggregate = "--qa-flow" in args
-if gui and aggregate:
-    raise SystemExit("Select either --qa-gui-recovery or --qa-flow.")
-if aggregate:
+readback = "--qa-recovered-readback" in args
+if sum((gui, aggregate, readback)) > 1:
+    raise SystemExit("Select one Desktop recovery mode.")
+if aggregate or readback:
     if "--qa-compatibility" in args or "--qa-preflight" in args or "--self-test" in args:
         raise SystemExit("--qa-flow requires full strict acceptance; no compatibility, preflight-only or self-test substitution.")
-    args.remove("--qa-flow")
+    args.remove("--qa-recovered-readback" if readback else "--qa-flow")
     gui_args = []
     for flag in ("--qa-gui-config", "--qa-gui-run-dir"):
         if flag not in args or args.index(flag) + 1 >= len(args):
@@ -119,6 +128,8 @@ if aggregate:
     gui_command = [str(python), str(Path(__file__).resolve()), "--qa-gui-recovery", *gui_args]
     recovered_nodes_flag = "--qa-recovered-nodes"
     if recovered_nodes_flag not in args:
+        if readback:
+            raise SystemExit("--qa-recovered-readback requires the original --qa-recovered-nodes file.")
         result = subprocess.run(gui_command)
         if result.returncode:
             raise SystemExit(result.returncode)
@@ -132,31 +143,38 @@ if aggregate:
     from harness import recovered_handoff
     from harness.state import Blocked, Failed
 
-    parser = argparse.ArgumentParser(prog="tests/e2e/run --qa-flow", allow_abbrev=False)
+    parser = argparse.ArgumentParser(prog="tests/e2e/run", allow_abbrev=False)
     parser.add_argument("--qa-fresh", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--qa-config", required=True)
     parser.add_argument("--qa-run-dir", required=True)
     parser.add_argument(recovered_nodes_flag, required=True)
-    parser.add_argument("--qa-confirm", action="store_true", required=True)
+    if aggregate:
+        parser.add_argument("--qa-confirm", action="store_true", required=True)
     parser.add_argument("--qa-deadline", type=int, default=90)
     options = parser.parse_args(args)
     if not 1 <= options.qa_deadline <= 3600:
         parser.error("--qa-deadline must be between 1 and 3600 seconds.")
+    os.umask(0o077)
     try:
-        if not (stat.S_ISFIFO(os.fstat(3).st_mode) or stat.S_ISSOCK(os.fstat(3).st_mode)) or not stat.S_ISSOCK(os.fstat(4).st_mode):
-            raise OSError
-    except OSError:
-        raise SystemExit("GUI_RECOVERY_CUA_UNAVAILABLE: Start from the protected CUA session.") from None
-    try:
+        if aggregate:
+            try:
+                key_mode, channel_mode = os.fstat(3).st_mode, os.fstat(4).st_mode
+                if not (stat.S_ISFIFO(key_mode) or stat.S_ISSOCK(key_mode)) or not stat.S_ISSOCK(channel_mode):
+                    raise OSError
+            except OSError:
+                raise SystemExit("GUI_RECOVERY_CUA_UNAVAILABLE: Start from the protected CUA session.") from None
         settings = recovered_handoff.settings(gui_args[1], options.qa_config, options.qa_recovered_nodes)
-        try:
-            result = subprocess.run(gui_command, pass_fds=(3, 4))
-        finally:
-            os.close(3)
-            os.close(4)
-        if result.returncode:
-            raise SystemExit(result.returncode)  # Never sign or broadcast after GUI BLOCKED/FAIL.
-        verified = recovered_handoff.run(settings, gui_directory, mobile_directory, options.qa_deadline)
+        if aggregate:
+            try:
+                result = subprocess.run(gui_command, pass_fds=(3, 4))
+            finally:
+                os.close(3)
+                os.close(4)
+            if result.returncode:
+                raise SystemExit(result.returncode)  # Never sign or broadcast after GUI BLOCKED/FAIL.
+            verified = recovered_handoff.run(settings, gui_directory, mobile_directory, options.qa_deadline)
+        else:
+            verified = recovered_handoff.run(settings, gui_directory, mobile_directory, options.qa_deadline, readback_only=True)
     except Blocked as error:
         print(error.code + ": " + str(error), file=sys.stderr)
         raise SystemExit(1 if isinstance(error, Failed) else 2) from None

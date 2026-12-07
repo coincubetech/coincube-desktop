@@ -130,3 +130,24 @@ def test_aggregate_rejects_a_directory_alias_before_gui(launcher, tmp_path):
         invoke(["--qa-flow", "--qa-gui-config", "gui.json", "--qa-gui-run-dir", str(gui),
                 "--qa-config", "mobile.json", "--qa-run-dir", str(alias)])
     assert not events
+
+
+def test_recovered_readback_does_not_start_gui_or_need_descriptors(launcher, tmp_path, monkeypatch, capsys):
+    from harness import recovered_handoff
+
+    invoke, events, _ = launcher
+    gui, mobile = tmp_path / "gui", tmp_path / "mobile"
+    monkeypatch.setattr(recovered_handoff, "settings", lambda *args: args)
+
+    def handoff(settings, gui_dir, mobile_dir, deadline, *, readback_only):
+        assert (settings, gui_dir, mobile_dir, deadline) == (("gui.json", "mobile.json", "nodes.json"), gui, mobile, 90)
+        assert readback_only
+        return [{"chain": "testnet4", "txid": "b" * 64}]
+
+    monkeypatch.setattr(recovered_handoff, "run", handoff)
+    with pytest.raises(SystemExit) as stopped:
+        invoke(["--qa-recovered-readback", "--qa-gui-config", "gui.json", "--qa-gui-run-dir", str(gui),
+                "--qa-config", "mobile.json", "--qa-run-dir", str(mobile), "--qa-recovered-nodes", "nodes.json"])
+    assert stopped.value.code == 0
+    assert not events
+    assert "b" * 64 in capsys.readouterr().out
