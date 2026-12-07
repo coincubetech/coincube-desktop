@@ -6430,3 +6430,5 @@ mod received_invite_cubes_tests {
         assert_eq!(parsed.cubes[1].mark_seed(), None);
     }
 }
+
+mod public_btcb2;

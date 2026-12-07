@@ -217,7 +217,9 @@ fn build_blocking_client(
     // minreq tries to read the raw bytes as UTF-8 and fails with
     // `InvalidUtf8InResponse`. Force the server to send uncompressed
     // responses to avoid this.
-    builder = builder.header("Accept-Encoding", "identity");
+    builder = builder
+        .header("Accept-Encoding", "identity")
+        .header("User-Agent", "COINCUBE-Desktop");
     if let Some(token) = token {
         builder = builder.header("Authorization", &format!("Bearer {}", token));
     }
@@ -373,16 +375,48 @@ impl Client {
         abort: Arc<AtomicBool>,
     ) -> Result<Self, Error> {
         let config = backend.config();
-        let provider = Provider {
-            name: "authenticated Connect".to_string(),
-            client: build_blocking_client(&config.addr, config.token.as_deref()),
+        let mut providers = vec![Provider {
+            name: "Connect BTCB2".to_string(),
+            client: build_blocking_client(&config.addr, None),
             cooldown_until: Mutex::new(None),
-        };
-        backend
-            .validate(|height| admission_hash_at(&provider, &abort, height, transport_cooldown(1)))
-            .map_err(|error| admission_error(&provider, error))?;
+        }];
+        if let Some(endpoint) = &config.fallback_addr {
+            providers.push(Provider {
+                name: "mempool.guide BTCB2".to_string(),
+                client: build_blocking_client(endpoint, None),
+                cooldown_until: Mutex::new(None),
+            });
+        }
+        let mut admitted = false;
+        let mut last_error = None;
+        for provider in &providers {
+            match backend.validate(|height| {
+                admission_hash_at(
+                    provider,
+                    &abort,
+                    height,
+                    transport_cooldown(providers.len()),
+                )
+            }) {
+                Ok(_) => {
+                    admitted = true;
+                    break;
+                }
+                Err(
+                    error @ (crate::connect::AdmissionError::Unavailable
+                    | crate::connect::AdmissionError::IndexerBehind
+                    | crate::connect::AdmissionError::Throttled),
+                ) => {
+                    last_error = Some(admission_error(provider, error));
+                }
+                Err(error) => return Err(admission_error(provider, error)),
+            }
+        }
+        if !admitted {
+            return Err(last_error.unwrap_or(Error::AllCooling));
+        }
         Ok(Self {
-            providers: vec![provider],
+            providers,
             abort,
             #[cfg(feature = "native-recovery")]
             scan_pacer: None,
@@ -542,7 +576,18 @@ impl Client {
                 log::debug!("Esplora skipping {} (cooling down)", provider.name,);
                 continue;
             }
-            let result = self.call_admitted(provider, &mut op, check_after, transport_backoff)?;
+            let result = match self.call_admitted(provider, &mut op, check_after, transport_backoff)
+            {
+                Ok(result) => result,
+                Err(
+                    error @ (Error::Admission(crate::connect::AdmissionError::Unavailable)
+                    | Error::AllCooling),
+                ) => {
+                    last_error = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let retryable = should_fall_back(&result);
             let throttled = is_throttled(&result);
             let transport_failure = is_transport_failure(&result);
@@ -994,6 +1039,66 @@ mod tests {
             server.requests().iter().filter(|p| *p == "/tx").count(),
             before
         );
+    }
+
+    #[test]
+    fn connect_outage_falls_back_for_wallet_reads_and_broadcast_without_account_headers() {
+        use bitcoin::hashes::Hash;
+        let hash = bitcoin::BlockHash::from_byte_array([7; 32]);
+        let primary = mock_esplora(StdHashMap::from([(
+            "/block-height/900000",
+            (503, "down".into()),
+        )]));
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![],
+        };
+        let fallback = mock_esplora(StdHashMap::from([
+            ("/block-height/900000", (200, hash.to_string())),
+            ("/blocks/tip/height", (200, "900000".into())),
+            ("/tx", (200, tx.compute_txid().to_string())),
+        ]));
+        let authority = authority_fixture(hash);
+        let backend =
+            backend_fixture(&primary, authority).with_test_fallback(fallback.base.clone());
+        let client = Client::new_for_connect(backend, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(
+            client
+                .try_in_order(|provider| provider.get_height())
+                .unwrap(),
+            900000
+        );
+        client.broadcast_tx(&tx).unwrap();
+        assert!(fallback.requests().iter().any(|path| path == "/tx"));
+        assert!(fallback
+            .heads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|head| !head.to_ascii_lowercase().contains("authorization:")
+                && !head.contains("synthetic-jwt")));
+    }
+
+    #[test]
+    fn authenticated_primary_hash_mismatch_is_not_hidden_by_public_fallback() {
+        use bitcoin::hashes::Hash;
+        let hash = bitcoin::BlockHash::from_byte_array([7; 32]);
+        let primary = mock_esplora(StdHashMap::from([(
+            "/block-height/900000",
+            (200, bitcoin::BlockHash::all_zeros().to_string()),
+        )]));
+        let fallback = mock_esplora(StdHashMap::new());
+        let backend = backend_fixture(&primary, authority_fixture(hash))
+            .with_test_fallback(fallback.base.clone());
+        assert!(matches!(
+            Client::new_for_connect(backend, Arc::new(AtomicBool::new(false))),
+            Err(Error::Admission(
+                crate::connect::AdmissionError::HashMismatch
+            ))
+        ));
+        assert!(fallback.requests().is_empty());
     }
 
     #[test]
