@@ -120,6 +120,113 @@ test('refuses a different or ambiguous AX window even after native foreground re
   );
 });
 
+test('allows a post-AX foreground publish after delayed activation near the deadline', async () => {
+  let elapsed = 0;
+  let requests = 0;
+  let verifiedAt;
+  const sample = async () => {
+    if (elapsed < 3960) return {owns_foreground: false};
+    const publishedAt = 3960 + Math.floor((elapsed - 3960) / 400) * 400;
+    return {
+      owns_foreground: true,
+      captured_unix_ms: 10_000 + publishedAt,
+      written_unix_ms: 10_000 + publishedAt,
+    };
+  };
+  const receipt = await waitForForeground(
+    sample,
+    async () => { requests++; },
+    async () => {
+      verifiedAt = elapsed;
+      elapsed += 120;
+    },
+    {
+      wallNow: () => 10_000 + elapsed,
+      monotonicNow: () => elapsed,
+      pause: async milliseconds => { elapsed += milliseconds; },
+    },
+  );
+
+  assert.equal(requests, 2);
+  assert.equal(verifiedAt, 3960);
+  assert.equal(receipt.captured_unix_ms, 14_360);
+});
+
+test('fails promptly if foreground drops or stalls during post-AX confirmation past the activation deadline', async () => {
+  let droppedElapsed = 0;
+  let droppedRequests = 0;
+  let droppedVerifications = 0;
+  await assert.rejects(
+    waitForForeground(
+      async () => {
+        if (droppedElapsed < 3960 || droppedElapsed === 4200) return {owns_foreground: false};
+        if (droppedElapsed > 4200) {
+          return {owns_foreground: true, captured_unix_ms: 10_000 + droppedElapsed, written_unix_ms: 10_000 + droppedElapsed};
+        }
+        return {owns_foreground: true, captured_unix_ms: 13_960, written_unix_ms: 13_960};
+      },
+      async () => { droppedRequests++; },
+      async () => {
+        droppedVerifications++;
+        droppedElapsed += 120;
+      },
+      {
+        wallNow: () => 10_000 + droppedElapsed,
+        monotonicNow: () => droppedElapsed,
+        pause: async milliseconds => { droppedElapsed += milliseconds; },
+      },
+    ),
+    /GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE/,
+  );
+  assert.equal(droppedRequests, 2);
+  assert.equal(droppedVerifications, 1);
+  assert.equal(droppedElapsed, 4200);
+
+  let preDeadlineDropElapsed = 0;
+  let preDeadlineVerifications = 0;
+  await assert.rejects(
+    waitForForeground(
+      async () => {
+        if (preDeadlineDropElapsed === 3800) {
+          return {owns_foreground: true, captured_unix_ms: 13_800, written_unix_ms: 13_800};
+        }
+        if (preDeadlineDropElapsed >= 4000) {
+          return {owns_foreground: true, captured_unix_ms: 10_000 + preDeadlineDropElapsed, written_unix_ms: 10_000 + preDeadlineDropElapsed};
+        }
+        return {owns_foreground: false};
+      },
+      async () => {},
+      async () => { preDeadlineVerifications++; },
+      {
+        wallNow: () => 10_000 + preDeadlineDropElapsed,
+        monotonicNow: () => preDeadlineDropElapsed,
+        pause: async milliseconds => { preDeadlineDropElapsed += milliseconds; },
+      },
+    ),
+    /GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE/,
+  );
+  assert.equal(preDeadlineVerifications, 1);
+  assert.equal(preDeadlineDropElapsed, 4000);
+
+  let stalledElapsed = 0;
+  await assert.rejects(
+    waitForForeground(
+      async () => (stalledElapsed < 3960
+        ? {owns_foreground: false}
+        : {owns_foreground: true, captured_unix_ms: 13_960, written_unix_ms: 13_960}),
+      async () => {},
+      async () => { stalledElapsed += 120; },
+      {
+        wallNow: () => 10_000 + stalledElapsed,
+        monotonicNow: () => stalledElapsed,
+        pause: async milliseconds => { stalledElapsed += milliseconds; },
+      },
+    ),
+    /GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE/,
+  );
+  assert.equal(stalledElapsed, 5080);
+});
+
 test('renews an expired request for the same live boot without replacing it', async t => {
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'coincube-qa-reopen-'));
   t.after(() => fs.rm(profile, {recursive: true, force: true}));
