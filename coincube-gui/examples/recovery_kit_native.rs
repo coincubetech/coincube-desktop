@@ -1482,6 +1482,16 @@ mod native {
 
         orphan_local_unchanged(old, &origin, &state)?;
         remote_guard(&http, &input.access_token, &client, identity).await?;
+        if modern
+            && recovery_native::create_capacity_available(c.chain, c.run_id, c.owner_id, &client)
+                .await?
+        {
+            return Err(if state.phase == "new" {
+                "native_retirement_capacity_available"
+            } else {
+                "native_retirement_capacity_changed"
+            });
+        }
         if state.phase == "new" {
             orphan_claim(&state, false)?;
             state.phase = "delete_started".into();

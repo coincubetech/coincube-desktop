@@ -521,8 +521,15 @@ class NativeRecovery:
             pending = {'request_sha256':digest(request),'helper_sha256':receipt['sha256']}
             require(self.journal.data['artifacts'].get('pending_orphan_remote', pending) == pending, 'ORPHAN_PENDING_CHANGED')
             self.journal.artifact('pending_orphan_remote', pending)
-            observed = checked_process(self.config,self.binding,executable,receipt,request,self.directory,
-                                       access_token=account['tokens']['access_token'])
+            try:
+                observed = checked_process(self.config,self.binding,executable,receipt,request,self.directory,
+                                           access_token=account['tokens']['access_token'])
+            except NativeActionBlocked as error:
+                if not modern or error.native_code != 'native_retirement_capacity_available':
+                    raise
+                # The signed helper found room before recording its first DELETE intent.
+                del self.journal.data['artifacts']['pending_orphan_remote']; self.journal.save()
+                return None
             context.verify_protection_view()
             require(remote not in qa_cleanup.protected_ids(context,data)
                     and private_read(old/'checkpoint.json') == cp_raw and private_read(old_case/'state.json') == raw,
