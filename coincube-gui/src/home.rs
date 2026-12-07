@@ -11414,9 +11414,12 @@ mod tests {
 
         // Blake2b's ordinary file row is disabled in the native view. Only
         // the Connect entry can start a Recovery Kit restore on that chain.
-        home.network = ChainId::BitcoinBlake2bTestnet4;
-        home.restore_kit_file = None;
-        let blake2b_hub = mapped_roles(home.qa_public_recovery_stage(), home.view()).await;
+        let mut blake2b = signed_in_home();
+        blake2b.network = ChainId::BitcoinBlake2bTestnet4;
+        blake2b.state = State::NoCube { create_cube: false };
+        blake2b.remote_cubes = vec![connect_cube(1, ChainId::BitcoinBlake2bTestnet4, true)];
+        drop(blake2b.update(Message::View(ViewMessage::ShowRestoreHub)));
+        let blake2b_hub = mapped_roles(blake2b.qa_public_recovery_stage(), blake2b.view()).await;
         assert!(
             blake2b_hub.contains(&"restore_kit_connect"),
             "{:?}",
