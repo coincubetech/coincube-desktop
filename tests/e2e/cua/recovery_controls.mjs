@@ -90,24 +90,32 @@ export function freshForeground(receipt, after, now) {
     now >= receipt.written_unix_ms && now - receipt.captured_unix_ms <= MAX_ACTION_SAMPLE_AGE_MS;
 }
 
-export async function waitForForeground(sample, activate, {
+export async function waitForForeground(sample, activate, verifyWindow, {
   wallNow = Date.now,
   monotonicNow = () => performance.now(),
   pause = delay,
 } = {}) {
-  const after = wallNow();
+  let after = wallNow();
   const deadline = monotonicNow() + FOREGROUND_WAIT_MS;
   let requests = 0;
   let nextRequest = -Infinity;
+  let windowNeedsVerification = false;
   while (monotonicNow() < deadline) {
     const receipt = await sample();
     const now = monotonicNow();
     if (now >= deadline) break;
-    if (freshForeground(receipt, after, wallNow())) return receipt;
-    if (!receipt.owns_foreground && requests < 2 && now >= nextRequest) {
-      await activate();
-      requests++;
-      nextRequest = monotonicNow() + ACTIVATION_RETRY_MS;
+    if (freshForeground(receipt, after, wallNow())) {
+      if (!windowNeedsVerification) return receipt;
+      await verifyWindow();
+      after = wallNow();
+      windowNeedsVerification = false;
+    } else if (!receipt.owns_foreground) {
+      windowNeedsVerification = true;
+      if (requests < 2 && now >= nextRequest) {
+        await activate();
+        requests++;
+        nextRequest = monotonicNow() + ACTIVATION_RETRY_MS;
+      }
     }
     await pause(OBSERVATION_POLL_MS);
   }
@@ -193,7 +201,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
     await assertWindow();
     // LaunchServices can take several native layout ticks to activate the
     // fixture. Keep the input check bound to a fresh post-AX foreground sample.
-    return waitForForeground(sample, () => requestFixtureActivation(profile, bootId));
+    return waitForForeground(sample, () => requestFixtureActivation(profile, bootId), assertWindow);
   }
 
   let inUse = false;
