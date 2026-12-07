@@ -53,6 +53,95 @@ pub const DURESS_QUEUE_FILE: &str = ".sync-queue.bin";
 /// Coincube data-directory root.
 pub const DEVICE_FINGERPRINT_FILE: &str = ".device-id";
 
+/// Pre-Layer-1 overt root filenames, kept private to this module for one-way
+/// migration + cleanup via [`migrate_legacy_root_files`].
+const LEGACY_DEVICE_KEY_FILE: &str = "duress.key";
+const LEGACY_DURESS_STATE_FILE: &str = "duress-state.json";
+const LEGACY_DURESS_QUEUE_FILE: &str = "duress-queue.json";
+const LEGACY_DEVICE_FINGERPRINT_FILE: &str = "duress-device-fingerprint";
+const LEGACY_WIPE_JOURNAL_FILE: &str = "duress-wipe.journal";
+
+/// Dedicated leaf mutex serializing [`migrate_legacy_root_files`] without ever
+/// re-entering [`STATE_FILE`] or [`OPERATION`].
+static LEGACY_MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Idempotently migrates pre-Layer-1 overt root files (`duress.key`,
+/// `duress-state.json`, `duress-queue.json`, `duress-device-fingerprint`,
+/// `duress-wipe.journal`) to their neutral Layer 1 dotfiles, removing any
+/// leftover overt files so upgraded installs preserve state and leave zero
+/// `duress*` / `wipe*` filenames on disk.
+///
+/// Ordering:
+/// 1. `duress.key` → `.app-cache.key` FIRST so the device key is in place for
+///    decrypting/sealing all remaining stores.
+/// 2. Each remaining `(legacy, current)` pair:
+///    - `legacy` present & `current` absent: atomic `rename` (falling back to
+///      atomic copy + fsync + unlink across filesystems) + parent-dir fsync.
+///    - BOTH present: preserve `current` (newer) and unlink `legacy`.
+/// 3. If a legacy wipe journal was migrated and `.app-cache.key` exists, seal
+///    any plaintext JSON or legacy TSV content in-place atomically.
+pub(crate) fn migrate_legacy_root_files(root: &Path) {
+    let _guard = LEGACY_MIGRATION_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // 1. Key FIRST so all subsequent decrypt/seal operations find it.
+    let _ = migrate_one_legacy_file(root, LEGACY_DEVICE_KEY_FILE, cipher::DEVICE_KEY_FILE);
+
+    // 2. Remaining stores.
+    let _ = migrate_one_legacy_file(root, LEGACY_DURESS_STATE_FILE, DURESS_STATE_FILE);
+    let _ = migrate_one_legacy_file(root, LEGACY_DURESS_QUEUE_FILE, DURESS_QUEUE_FILE);
+    let _ = migrate_one_legacy_file(
+        root,
+        LEGACY_DEVICE_FINGERPRINT_FILE,
+        DEVICE_FINGERPRINT_FILE,
+    );
+    let migrated_journal =
+        migrate_one_legacy_file(root, LEGACY_WIPE_JOURNAL_FILE, journal::WIPE_JOURNAL_FILE);
+
+    // 3. Seal migrated plaintext/TSV journal in-place when a key exists.
+    if migrated_journal {
+        journal::seal_migrated_journal_if_plaintext(root);
+    }
+}
+
+/// Migrates one `(legacy_name, current_name)` root file pair under `root`.
+/// Returns `true` when `legacy` was moved into `current` (as opposed to absent
+/// or discarded because `current` already existed).
+fn migrate_one_legacy_file(root: &Path, legacy_name: &str, current_name: &str) -> bool {
+    let legacy = root.join(legacy_name);
+    if !legacy.exists() {
+        return false;
+    }
+    let current = root.join(current_name);
+    if current.exists() {
+        allow_overwrite(&legacy);
+        if std::fs::remove_file(&legacy).is_ok() {
+            let _ = sync_parent_dir(&legacy);
+        }
+        return false;
+    }
+    match std::fs::rename(&legacy, &current) {
+        Ok(()) => {
+            let _ = sync_parent_dir(&current);
+            true
+        }
+        Err(_) => {
+            // Fallback for cross-filesystem moves or platform rename quirks:
+            // atomic copy + fsync into `current`, then remove `legacy`.
+            if let Ok(bytes) = std::fs::read(&legacy) {
+                if write_bytes_atomic(&current, &bytes).is_ok() {
+                    allow_overwrite(&legacy);
+                    let _ = std::fs::remove_file(&legacy);
+                    let _ = sync_parent_dir(&legacy);
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 /// Loads this device's **stable** duress enrollment fingerprint, generating and
 /// persisting one (a random UUID) on first use.
 ///
@@ -62,6 +151,7 @@ pub const DEVICE_FINGERPRINT_FILE: &str = ".device-id";
 /// time would make the server unable to recognise the same desktop. Persisted
 /// at the data-directory root, outside the wiped `cubes/` tree.
 pub fn device_fingerprint(coincube_dir: &Path) -> io::Result<String> {
+    migrate_legacy_root_files(coincube_dir);
     let path = coincube_dir.join(DEVICE_FINGERPRINT_FILE);
     match std::fs::read_to_string(&path) {
         // Accept only a well-formed UUID. A non-empty-but-corrupt file (e.g. a
@@ -253,6 +343,7 @@ impl DuressLocalState {
     /// Loads the persisted state, returning [`DuressLocalState::default`] when
     /// the file does not exist yet (first launch / never enrolled).
     pub fn load(coincube_dir: &Path) -> io::Result<Self> {
+        migrate_legacy_root_files(coincube_dir);
         match std::fs::read(Self::path(coincube_dir)) {
             Ok(bytes) => {
                 let plain = cipher::open_json(coincube_dir, &bytes)?;
@@ -269,6 +360,7 @@ impl DuressLocalState {
     /// readable as plaintext. A default state on a device with no key stays
     /// plaintext and does not create one.
     pub fn save(&self, coincube_dir: &Path) -> io::Result<()> {
+        migrate_legacy_root_files(coincube_dir);
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let sensitive = self.enrolled
@@ -429,19 +521,51 @@ impl DuressLocalState {
     }
 }
 
-/// Creates a fresh file with `0o600` permissions atomically at creation time
-/// on Unix (`OpenOptionsExt::mode(0o600)`), eliminating the post-create
-/// `chmod` window where sensitive duress files could briefly be readable by
-/// other local users.
-pub(crate) fn open_private_file(path: &Path) -> io::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Clears any Windows read-only attribute on `path` so an atomic `rename` or
+/// `remove_file` can replace/unlink it. No-op on Unix, where directory write
+/// permission governs rename/unlink.
+fn allow_overwrite(path: &Path) {
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
     }
-    // Remove any stale pre-existing file first so `mode(0o600)` always applies
-    // to a freshly created inode.
-    let _ = std::fs::remove_file(path);
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Creates a brand-new exclusive file (`create_new(true)`) with `0o600`
+/// permissions atomically at creation time on Unix (`OpenOptionsExt::mode`),
+/// eliminating both the post-create `chmod` window and temp-file collisions
+/// between concurrent writers.
+fn create_unique_private_file(path: &Path) -> io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -471,42 +595,46 @@ pub(crate) fn sync_path_and_parent(path: &Path) -> io::Result<()> {
         .sync_all()?;
     #[cfg(not(windows))]
     std::fs::File::open(path)?.sync_all()?;
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        std::fs::File::open(dir)?.sync_all()?;
-    }
+    sync_parent_dir(path)?;
     Ok(())
 }
 
-/// Writes `bytes` to `path` atomically: sibling `*.tmp` created with `0o600`
-/// permissions on Unix, `fsync` of the file, atomic `rename`, then `fsync` of
-/// the parent directory on Unix so the directory entry survives sudden power
-/// loss.
+/// Writes `bytes` to `path` atomically: unique sibling `.{name}.{uuid}.tmp`
+/// opened with `create_new(true)` (`0o600` on Unix), `fsync` of the file,
+/// atomic `rename` (clearing Windows read-only attributes on `path` first),
+/// then `fsync` of the parent directory on Unix. Cleans up the temp file on
+/// any write, sync, or rename error.
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = open_private_file(&tmp)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("duress");
+    let tmp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4());
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    let write_res = (|| -> io::Result<()> {
+        let mut f = create_unique_private_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
-    std::fs::rename(&tmp, path)?;
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        std::fs::File::open(dir)?.sync_all()?;
+    allow_overwrite(path);
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
+    sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -1072,5 +1200,202 @@ mod tests {
         assert!(!first_desktop.is_locally_armed());
         assert_eq!(first_desktop.locally_armed, None);
         assert!(first_desktop.armed_cube_ids.is_empty());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-duress-mod-{}-{}-{}",
+            tag,
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn legacy_root_files_migrate_preserve_state_seal_journal_and_remove_overt_names() {
+        let dir = temp_dir("legacy-upgrade");
+
+        // Build a complete pre-Layer-1 datadir using the old overt filenames.
+        let key_bytes: [u8; 32] = rand::random();
+        let key = cipher::DeviceKey::from_bytes(key_bytes);
+        std::fs::write(dir.join(LEGACY_DEVICE_KEY_FILE), key_bytes).unwrap();
+
+        let expected_fp = uuid::Uuid::new_v4().to_string();
+        std::fs::write(dir.join(LEGACY_DEVICE_FINGERPRINT_FILE), &expected_fp).unwrap();
+
+        let orig_state = DuressLocalState {
+            enrolled: true,
+            active: true,
+            account_id: Some("acct_upgrade_42".to_string()),
+            duress_code: Some(key.encrypt("code-upgrade-secret").unwrap()),
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["cube-a".to_string()],
+            ..Default::default()
+        };
+        let state_json = serde_json::to_string_pretty(&orig_state).unwrap();
+        let sealed_state = key.encrypt(&state_json).unwrap();
+        std::fs::write(dir.join(LEGACY_DURESS_STATE_FILE), sealed_state.as_bytes()).unwrap();
+
+        let pending_item = PendingActivation {
+            account_id: "acct_upgrade_42".to_string(),
+            duress_code: orig_state.duress_code.clone().unwrap(),
+            enqueued_at: Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap(),
+            attempts: 2,
+        };
+        let queue_json = serde_json::to_string_pretty(std::slice::from_ref(&pending_item)).unwrap();
+        let sealed_queue = key.encrypt(&queue_json).unwrap();
+        std::fs::write(dir.join(LEGACY_DURESS_QUEUE_FILE), sealed_queue.as_bytes()).unwrap();
+
+        // Pre-Layer-1 plaintext JSON journal.
+        std::fs::write(
+            dir.join(LEGACY_WIPE_JOURNAL_FILE),
+            r#"{"accountId":"acct_upgrade_42","createdAt":"2026-12-01T10:00:00Z"}"#,
+        )
+        .unwrap();
+
+        // Trigger migration via normal public load APIs.
+        let loaded_state = DuressLocalState::load(&dir).unwrap();
+        assert_eq!(loaded_state, orig_state);
+        assert_eq!(device_fingerprint(&dir).unwrap(), expected_fp);
+        let loaded_queue = queue::DuressQueue::new(&dir).entries().unwrap();
+        assert_eq!(loaded_queue, vec![pending_item]);
+        let j = journal::WipeJournal::new(&dir);
+        assert!(j.is_pending());
+        assert_eq!(j.pending_account_id().as_deref(), Some("acct_upgrade_42"));
+
+        // Migrated journal must now be sealed (zero plaintext accountId or JSON keys).
+        let journal_raw = std::fs::read(dir.join(journal::WIPE_JOURNAL_FILE)).unwrap();
+        assert!(
+            !journal_raw
+                .windows(b"acct_upgrade_42".len())
+                .any(|w| w == b"acct_upgrade_42")
+                && !journal_raw
+                    .windows(b"accountId".len())
+                    .any(|w| w == b"accountId"),
+            "migrated journal must be sealed in-place"
+        );
+
+        // Zero overt `duress*` or `wipe*` filenames may survive on disk.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_lowercase();
+            assert!(
+                !name.contains("duress") && !name.contains("wipe"),
+                "legacy overt filename survived migration: {}",
+                name
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_migration_preserves_newer_files_and_removes_legacy_duplicates() {
+        let dir = temp_dir("legacy-both-exist");
+
+        // Write valid newer Layer 1 files first.
+        let new_key = cipher::DeviceKey::load_or_create(&dir).unwrap();
+        let new_fp = device_fingerprint(&dir).unwrap();
+        let new_state = DuressLocalState {
+            enrolled: true,
+            active: false,
+            account_id: Some("acct_newer".to_string()),
+            duress_code: Some(new_key.encrypt("newer-code").unwrap()),
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["cube-new".to_string()],
+            ..Default::default()
+        };
+        new_state.save(&dir).unwrap();
+        let new_queue_item = PendingActivation {
+            account_id: "acct_newer".to_string(),
+            duress_code: new_state.duress_code.clone().unwrap(),
+            enqueued_at: Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap(),
+            attempts: 1,
+        };
+        queue::DuressQueue::new(&dir)
+            .enqueue(new_queue_item.clone())
+            .unwrap();
+        let new_journal = journal::WipeJournal::new(&dir);
+        new_journal.mark_pending_activation("acct_newer").unwrap();
+
+        // Plant stale legacy duplicates beside them.
+        std::fs::write(dir.join(LEGACY_DEVICE_KEY_FILE), [0xAAu8; 32]).unwrap();
+        std::fs::write(
+            dir.join(LEGACY_DEVICE_FINGERPRINT_FILE),
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(LEGACY_DURESS_STATE_FILE),
+            r#"{"enrolled":false,"active":true}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(LEGACY_DURESS_QUEUE_FILE), b"[]").unwrap();
+        std::fs::write(
+            dir.join(LEGACY_WIPE_JOURNAL_FILE),
+            b"acct_old\t2026-01-01T00:00:00Z\n",
+        )
+        .unwrap();
+
+        // Loading must preserve the newer files and delete every legacy duplicate.
+        assert_eq!(DuressLocalState::load(&dir).unwrap(), new_state);
+        assert_eq!(device_fingerprint(&dir).unwrap(), new_fp);
+        assert_eq!(
+            queue::DuressQueue::new(&dir).entries().unwrap(),
+            vec![new_queue_item]
+        );
+        assert_eq!(
+            new_journal.pending_account_id().as_deref(),
+            Some("acct_newer")
+        );
+        for legacy_name in [
+            LEGACY_DEVICE_KEY_FILE,
+            LEGACY_DURESS_STATE_FILE,
+            LEGACY_DURESS_QUEUE_FILE,
+            LEGACY_DEVICE_FINGERPRINT_FILE,
+            LEGACY_WIPE_JOURNAL_FILE,
+        ] {
+            assert!(
+                !dir.join(legacy_name).exists(),
+                "legacy duplicate {} must be removed",
+                legacy_name
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_bytes_atomic_handles_concurrent_writers_without_tmp_leaks() {
+        let dir = temp_dir("atomic-concurrent");
+        let target = dir.join(DURESS_STATE_FILE);
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = target.clone();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        let payload = format!("writer-{i}-iter-{j}");
+                        write_bytes_atomic(&p, payload.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(target.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "write_bytes_atomic left temp files behind: {:?}",
+            leftovers
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

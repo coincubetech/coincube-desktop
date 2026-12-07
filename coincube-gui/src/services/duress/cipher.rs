@@ -46,6 +46,15 @@ impl DeviceKey {
     /// recovery if the original key later returns. Key creation belongs to the
     /// enrollment/registration paths via [`load_or_create`](Self::load_or_create).
     pub fn load(coincube_dir: &Path) -> io::Result<Option<Self>> {
+        super::migrate_legacy_root_files(coincube_dir);
+        Self::load_no_migrate(coincube_dir)
+    }
+
+    /// Reads [`DEVICE_KEY_FILE`] without triggering legacy-file migration.
+    /// Used internally by [`super::migrate_legacy_root_files`] and
+    /// [`super::journal::WipeJournal`] after migration has already run, to
+    /// prevent lock re-entrancy.
+    pub(super) fn load_no_migrate(coincube_dir: &Path) -> io::Result<Option<Self>> {
         let path = Self::path(coincube_dir);
         match std::fs::read(&path) {
             Ok(bytes) => {

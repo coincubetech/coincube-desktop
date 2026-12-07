@@ -8097,8 +8097,9 @@ mod duress_wipe_target_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        // Simulate an unreadable / encrypted-without-key `DURESS_STATE_FILE` on
-        // disk alongside a pending `WIPE_JOURNAL_FILE` and leftover Cube data.
+        // Simulate an unreadable `DURESS_STATE_FILE` on disk alongside a
+        // sealed pending `WIPE_JOURNAL_FILE` and leftover Cube data.
+        let _ = crate::services::duress::cipher::DeviceKey::load_or_create(&root).unwrap();
         let original_bytes = b"sealed-or-unreadable-duress-state-bytes";
         std::fs::write(DuressLocalState::path(&root), original_bytes).unwrap();
         let leftover = root.join("bitcoin").join("mnemonics").join("seed.enc");

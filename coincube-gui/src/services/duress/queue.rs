@@ -85,20 +85,22 @@ impl DuressQueue {
     }
 
     fn read_locked(&self) -> io::Result<Vec<PendingActivation>> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        super::migrate_legacy_root_files(dir);
         let bytes = match std::fs::read(self.path.as_path()) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let plain = super::cipher::open_json(dir, &bytes)?;
         serde_json::from_slice(&plain).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     fn write_locked(&self, items: &[PendingActivation]) -> io::Result<()> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        super::migrate_legacy_root_files(dir);
         let json = serde_json::to_string_pretty(items)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         // A nonempty queue creates the device key. An empty queue does not,
         // so saving "nothing pending" on a fresh install does not plant
         // `DEVICE_KEY_FILE`.
