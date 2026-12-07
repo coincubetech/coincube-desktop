@@ -69,7 +69,8 @@ class Node:
             return {"hash": self.indexed_block, "height": BLOCK_HEIGHT,
                     "confirmations": 1 if self.indexed_block == self.active_block else -1}
         if method == "getmempoolentry":
-            assert args == (TXID,) and kwargs == {"missing_ok": True}
+            assert args == (TXID,)
+            assert kwargs == {"missing_ok": True}
             return {"wtxid": self.mempool_wtxid} if self.mempool_wtxid else None
         if method == "gettxout":
             assert args == (TXID, 0, True)

@@ -147,7 +147,8 @@ def test_android_already_visible_cube_needs_no_home_swipe(monkeypatch, network):
     monkeypatch.setattr(phone, "ensure_v3_testnet_visibility", lambda: None)
 
     assert phone.check_fixture(CUBE) == {"build": 52, "network": network, "cube_visible": True}
-    assert not ui.taps and ui.scrolls == 0
+    assert not ui.taps
+    assert ui.scrolls == 0
 
     ui.network = "Signet"
     with pytest.raises(Failed) as caught:
