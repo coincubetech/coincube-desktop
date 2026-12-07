@@ -13,6 +13,7 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +26,7 @@ struct Session {
     title: String,
     boot_id: uuid::Uuid,
     activation_requested: AtomicBool,
+    reopen_in_progress: AtomicBool,
 }
 
 impl Session {
@@ -37,6 +39,7 @@ impl Session {
             title: format!("COINCUBE QA Recovery {}", &profile_scope[..16]),
             boot_id: uuid::Uuid::new_v4(),
             activation_requested: AtomicBool::new(false),
+            reopen_in_progress: AtomicBool::new(false),
         }
     }
 }
@@ -332,17 +335,100 @@ pub(crate) fn collect(
     iced_runtime::task::widget(Collect::new(stage, scale, preferences, chain))
 }
 
+fn has_public_activation_surface(layout: &Layout) -> bool {
+    let Some(window) = &layout.bounds else {
+        return false;
+    };
+    let valid_window = window.width.is_finite()
+        && window.height.is_finite()
+        && window.width > 0.0
+        && window.height > 0.0;
+    let scrollable_advisory = matches!(
+        layout.stage,
+        Stage::ColdcardAdvisory | Stage::BitboxAdvisory
+    ) && layout.advisory_viewport.as_ref().is_some_and(|viewport| {
+        viewport.width > 0.0
+            && viewport.height > 0.0
+            && viewport.x >= window.x
+            && viewport.y >= window.y
+            && viewport.x + viewport.width <= window.x + window.width
+            && viewport.y + viewport.height <= window.y + window.height
+    });
+    !layout.ambiguous && valid_window && (!layout.controls.is_empty() || scrollable_advisory)
+}
+
+fn fresh_bound_activation_requested(request: &Path) -> bool {
+    let Ok(info) = request.symlink_metadata() else {
+        return false;
+    };
+    // SAFETY: geteuid does not borrow data.
+    let owner = unsafe { libc::geteuid() };
+    info.is_file()
+        && info.uid() == owner
+        && info.permissions().mode() & 0o777 == 0o600
+        && info.nlink() == 1
+        && info.len() == 0
+        && info.modified().is_ok_and(|mtime| {
+            mtime
+                .elapsed()
+                .is_ok_and(|age| age <= std::time::Duration::from_secs(2))
+        })
+}
+
+/// A normal LaunchServices reopen can activate an already-running app when
+/// an in-process cooperative request cannot. Only this private QA bundle may
+/// be reopened, and the control driver independently verifies foreground.
+fn reopen_bound_app(session: &'static Session) {
+    let Some(bundle) = session
+        .profile
+        .parent()
+        .map(|root| root.join("COINCUBE QA Controls.app"))
+    else {
+        return;
+    };
+    let expected_executable = bundle.join("Contents/MacOS/qa-coincube-controls");
+    let request = session
+        .profile
+        .join(format!("qa-recovery-focus-{}", session.boot_id));
+    if std::env::current_exe().ok().as_ref() != Some(&expected_executable)
+        || !fresh_bound_activation_requested(&request)
+        || session.reopen_in_progress.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    if fs::remove_file(&request).is_err()
+        || std::thread::Builder::new()
+            .name("qa-launchservices-reopen".into())
+            .spawn(move || {
+                let _ = Command::new("/usr/bin/open")
+                    .arg("-a")
+                    .arg(bundle)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                session.reopen_in_progress.store(false, Ordering::Relaxed);
+            })
+            .is_err()
+    {
+        session.reopen_in_progress.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Request activation after the fixture's first visible layout has rendered.
-fn request_initial_activation(session: &Session, layout: &Layout) {
+fn request_initial_activation(session: &'static Session, layout: &Layout) {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send, sel, MainThreadMarker};
 
-    if layout.ambiguous
-        || layout.controls.is_empty()
-        || MainThreadMarker::new().is_none()
-        || session.activation_requested.swap(true, Ordering::Relaxed)
-        || crate::app::settings::system_accessibility::owns_foreground()
-    {
+    if !has_public_activation_surface(layout) || MainThreadMarker::new().is_none() {
+        return;
+    }
+    let at_startup = !session.activation_requested.swap(true, Ordering::Relaxed);
+    if !at_startup {
+        reopen_bound_app(session);
+        return;
+    }
+    if crate::app::settings::system_accessibility::owns_foreground() {
         return;
     }
     // SAFETY: AppKit is accessed on the main thread. The shared application
@@ -445,4 +531,57 @@ fn connect_service_cannot_collide_with_a_personal_or_other_run_session() {
     assert!(original
         .connect_service
         .starts_with("io.coincube.desktop.qa.connect."));
+}
+
+#[cfg(test)]
+#[test]
+fn a_clipped_advisory_can_request_activation_before_its_button_is_visible() {
+    let surface = Bounds {
+        x: 0.0,
+        y: 0.0,
+        width: 480.0,
+        height: 320.0,
+    };
+    let mut layout = Collect::new(Stage::BitboxAdvisory, 1.0, None, None).layout;
+    layout.bounds = Some(surface.clone());
+    assert!(!has_public_activation_surface(&layout));
+
+    layout.advisory_viewport = Some(surface);
+    assert!(layout.controls.is_empty());
+    assert!(has_public_activation_surface(&layout));
+
+    layout.ambiguous = true;
+    assert!(!has_public_activation_surface(&layout));
+    layout.ambiguous = false;
+    layout.stage = Stage::Unavailable;
+    assert!(!has_public_activation_surface(&layout));
+}
+
+#[cfg(test)]
+#[test]
+fn binding_activation_requires_a_private_file_for_this_boot() {
+    use std::os::unix::fs::{symlink, OpenOptionsExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let session = Session::new(directory.path(), directory.path());
+    let request = directory
+        .path()
+        .join(format!("qa-recovery-focus-{}", session.boot_id));
+    let other = directory.path().join("other-request");
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&other)
+        .unwrap();
+    assert!(!fresh_bound_activation_requested(&request));
+
+    symlink(&other, &request).unwrap();
+    assert!(!fresh_bound_activation_requested(&request));
+    fs::remove_file(&request).unwrap();
+
+    fs::rename(&other, &request).unwrap();
+    assert!(fresh_bound_activation_requested(&request));
+    fs::set_permissions(&request, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!fresh_bound_activation_requested(&request));
 }

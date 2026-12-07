@@ -125,23 +125,19 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
     requireControl(receipt.boot_id === bootId);
     return receipt;
   }
-  const app = await cua.getApp(bundleId);
+  const app = await cua.getApp(bundle);
 
   async function assertWindow() {
     const ax = await app.getAXState({emit: false, disableDiffing: true});
     requireControl(ax.includes(`Window: "${title}", App: `) &&
       ax.split('\n').filter(line => line.startsWith('Window: ')).length === 1);
-    const window = ax.split('\n').find(line => line.includes(`standard window ${title}, Secondary Actions: Raise`));
-    requireControl(window);
-    const index = Number(/^\s*(\d+)\s/.exec(window)?.[1]);
-    requireControl(Number.isSafeInteger(index));
-    return index;
   }
 
   async function ensureReceivingWindow() {
-    const window = await assertWindow();
+    await assertWindow();
     if (!(await sample()).owns_foreground) {
-      await app.performSecondaryAction(window, 'Raise');
+      const request = await fs.open(path.join(profile, `qa-recovery-focus-${bootId}`), 'wx', 0o600);
+      await request.close();
       await assertWindow();
     }
     // Use a foreground observation made after the actual AX window check.
