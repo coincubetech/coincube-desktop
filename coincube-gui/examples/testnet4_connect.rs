@@ -68,6 +68,7 @@ mod run {
     type Result<T> = std::result::Result<T, &'static str>;
     const MAX_FILE: u64 = 4_000_000;
     const GRPC: &str = "https://grpc.coincube.io:443";
+    const REST: &str = "https://api.coincube.io";
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -686,9 +687,14 @@ mod run {
         Ok(target)
     }
 
-    fn configured_account(cache: &ConnectCache) -> Result<&Account> {
+    fn production_account(cache: &ConnectCache, recovered: bool) -> Result<&Account> {
         let account = cache.active_account().ok_or("connect_auth_required")?;
-        check(account.issued_by(None), "connect_wrong_issuer")?;
+        // Recovered profiles are written by Desktop. Their configured-origin
+        // marker cannot attest that the credential was actually issued here.
+        check(
+            account.issued_by(recovered.then_some(REST)),
+            "connect_wrong_issuer",
+        )?;
         Ok(account)
     }
 
@@ -704,7 +710,7 @@ mod run {
         let key = DeviceTransportKey::load_existing_for_integration(&network_dir)
             .map_err(|_| "transport_key_unavailable")?;
         let cache = ConnectCache::from_file(&network_dir).map_err(|_| "connect_auth_required")?;
-        let account = configured_account(&cache)?;
+        let account = production_account(&cache, input.restored_vault.is_some())?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "clock_error")?
@@ -719,7 +725,7 @@ mod run {
             .filter(|s| !s.is_empty())
             .ok_or("connect_device_required")?;
         // Set before constructing the REST client; never load a project .env.
-        std::env::set_var("COINCUBE_API_URL", "https://api.coincube.io");
+        std::env::set_var("COINCUBE_API_URL", REST);
         let mut rest = CoincubeClient::new();
         rest.set_token(&account.tokens.access_token);
         if let Some(restored) = &input.restored_vault {
@@ -1006,7 +1012,7 @@ mod run {
         }
 
         #[test]
-        fn production_bridge_refuses_foreign_account_issuer() {
+        fn production_bridge_requires_an_explicit_production_issuer_for_recovered_profiles() {
             let mut cache: ConnectCache = serde_json::from_value(json!({
                 "active_email": "fixture@example.test",
                 "accounts": [{
@@ -1017,12 +1023,20 @@ mod run {
                 }]
             }))
             .unwrap();
+            for recovered in [false, true] {
+                assert!(matches!(
+                    production_account(&cache, recovered),
+                    Err("connect_wrong_issuer")
+                ));
+            }
+            cache.accounts[0].api_base_url = None;
+            assert!(production_account(&cache, false).is_ok());
             assert!(matches!(
-                configured_account(&cache),
+                production_account(&cache, true),
                 Err("connect_wrong_issuer")
             ));
-            cache.accounts[0].api_base_url = None;
-            assert!(configured_account(&cache).is_ok());
+            cache.accounts[0].api_base_url = Some(REST.to_owned());
+            assert!(production_account(&cache, true).is_ok());
         }
 
         #[test]

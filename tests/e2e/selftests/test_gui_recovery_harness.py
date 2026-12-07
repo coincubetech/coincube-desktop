@@ -482,16 +482,49 @@ def test_aggregate_verifies_both_chains_without_gating_signing_on_first_readback
 
 
 @pytest.mark.parametrize("chain", gui.CHAINS)
-def test_foreign_connect_bearer_is_never_sent_to_production_rest(monkeypatch, tmp_path, chain):
+@pytest.mark.parametrize("issuer", [None, "https://foreign.example.test", "https://api.coincube.io.example.test"])
+def test_unproven_connect_bearer_is_never_sent_to_production_rest(monkeypatch, tmp_path, chain, issuer):
     from harness import recovered_handoff as handoff
 
     profile = tmp_path / "restored"
     network = profile / chain
     network.mkdir(mode=0o700, parents=True)
     account = {"email": "fixture@example.test", "device_id": "test-device",
-               "api_base_url": "https://foreign.example.test", "tokens": {"access_token": "fixture"}}
+               "api_base_url": issuer, "tokens": {"access_token": "fixture"}}
     atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
-    monkeypatch.setattr(handoff, "http", lambda *args, **kwargs: pytest.fail("A foreign bearer must never leave the profile."))
+    monkeypatch.setattr(handoff, "http", lambda *args, **kwargs: pytest.fail("An unproven bearer must never leave the profile."))
 
     with pytest.raises(Failed, match="DESKTOP_ISSUER"):
         handoff.desktop_account(profile, {"chain": chain}, {"account_email": account["email"]})
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+def test_production_issuer_admits_owner_and_vault_checks(monkeypatch, tmp_path, chain):
+    from harness import recovered_handoff as handoff
+
+    network = tmp_path / chain
+    network.mkdir(mode=0o700)
+    route = {"chain": chain, "owner_user_id": 4, "cube_id": 7,
+             "cube_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "cube_name": "QA restored Cube"}
+    account = {"email": "fixture@example.test", "device_id": "test-device", "api_base_url": handoff.REST,
+               "tokens": {"access_token": "fixture"}}
+    atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
+    cube = {"id": 7, "uuid": route["cube_uuid"], "userId": 4, "name": route["cube_name"],
+            "network": chain, "status": "active"}
+    replies = [
+        ("/api/v1/user", {"id": 4}),
+        ("/api/v1/connect/cubes", {"success": True, "data": [cube]}),
+        ("/api/v1/connect/cubes/shared-with-me", {"success": True, "data": []}),
+    ]
+
+    def http(url, *, headers):
+        endpoint, reply = replies.pop(0)
+        assert url == handoff.REST + endpoint
+        assert headers == {"Authorization": "Bearer fixture"}
+        return json.dumps(reply).encode()
+
+    monkeypatch.setattr(handoff, "http", http)
+    assert handoff.desktop_account(tmp_path, route, {"account_email": account["email"]}) == (
+        handoff.digest({"email": account["email"], "user_id": 4}), handoff.digest(account["device_id"]),
+    )
+    assert not replies

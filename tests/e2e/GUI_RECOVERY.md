@@ -41,7 +41,10 @@ restored Master signature and exact funded self-transfer before opening a
 Connect session. It then requires the existing secure USB approval flow and
 an exact two-signature result before broadcasting. The mobile stage attempts
 both dispatches before waiting for either public observer. A failed Desktop case or a
-missing route stops before mobile signing. The CUA launcher's optional `recovered` object
+missing route stops before mobile signing. An eligible recovered actor records
+`https://api.coincube.io` as the explicit `api_base_url` when it saves the Connect
+credential. A missing or null issuer leaves the origin ambiguous and blocks both
+handoff consumers before an authenticated HTTP request. The CUA launcher's optional `recovered` object
 selects the aggregate command with `mobile_config`, `mobile_directory`,
 `nodes_config` and `confirm: true`. Live aggregate acceptance still requires
 the reviewed protected Desktop actor to produce the handoff evidence. Direct `--qa-fresh` still selects the independent
