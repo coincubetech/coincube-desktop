@@ -344,7 +344,9 @@ impl App {
                         // folder: discard their ids so the next sign-in
                         // registers afresh and none is replayed. Read the
                         // account before the teardown below clears it.
-                        let scrub_target = self.connect_cache_scrub_target();
+                        let scrub_target = self.connect_cache_scrub_target(
+                            crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+                        );
                         self.record_connect_token_scrub(scrub_target);
                         let discard = self.discard_connect_device_ids();
                         // The stream is parked for good after this refusal
@@ -652,7 +654,24 @@ impl App {
     /// Connect-served Cubes are strictly scoped to `[self.cache.chain()]` and
     /// their own `issuing_api(...)` (invariant I3 — never touching
     /// `bitcoin/connect.json` or another host's entry).
-    pub(super) fn connect_cache_scrub_target(&self) -> Option<ConnectCacheScrubTarget> {
+    pub(super) fn connect_cache_scrub_target(
+        &self,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) -> Option<ConnectCacheScrubTarget> {
+        let (mut ending_access_token, mut ending_refresh_token) =
+            self.panels.connect.account.ending_session_tokens();
+        // At start-up the stream runs on the saved session before the panel
+        // authenticates; that stream session is then the one ending.
+        if ending_access_token.is_none() && ending_refresh_token.is_none() {
+            if let Some(tokens) = self
+                .connect_auth
+                .as_ref()
+                .and_then(|auth| auth.try_read().ok())
+            {
+                ending_access_token = Some(tokens.access_token.clone()).filter(|t| !t.is_empty());
+                ending_refresh_token = Some(tokens.refresh_token.clone()).filter(|t| !t.is_empty());
+            }
+        }
         let email = self
             .connect_email
             .clone()
@@ -676,6 +695,9 @@ impl App {
             email,
             chains,
             issuer,
+            mode,
+            ending_access_token,
+            ending_refresh_token,
         })
     }
 
@@ -687,9 +709,11 @@ impl App {
     /// removal clears in-memory state.
     fn discard_connect_device_ids(&self) -> Task<Message> {
         use crate::services::connect::client::cache::{
-            clear_tokens_in_chain_folders, discard_device_id_in_chain_folders, DeviceIdDiscard,
+            discard_device_id_in_chain_folders, DeviceIdDiscard,
         };
-        let Some(target) = self.connect_cache_scrub_target() else {
+        let Some(target) = self.connect_cache_scrub_target(
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+        ) else {
             return Task::none();
         };
         Task::perform(
@@ -711,13 +735,7 @@ impl App {
                         ),
                     }
                 }
-                clear_tokens_in_chain_folders(
-                    &target.datadir,
-                    &target.email,
-                    target.chains,
-                    target.issuer.as_deref(),
-                )
-                .await;
+                target.clear_tokens().await;
             },
             |()| Message::ConnectDeviceIdsDiscarded,
         )
@@ -1368,7 +1386,9 @@ impl App {
     /// may refuse the cancel too, and the server lets them expire.
     fn end_served_session(&mut self, reason: String) -> Task<Message> {
         log::warn!("[CONNECT GRPC] This Cube's Connect session ended: {reason}");
-        let scrub_target = self.connect_cache_scrub_target();
+        let scrub_target = self.connect_cache_scrub_target(
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+        );
         self.record_connect_token_scrub(scrub_target.clone());
         let scrub = scrub_target
             .map(ConnectCacheScrubTarget::into_task)
@@ -1384,10 +1404,14 @@ impl App {
             _ => Task::none(),
         };
         if self.requires_connect() {
-            self.invalidate_fork_session();
+            self.invalidate_fork_session(
+                crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+            );
         } else {
             // It keeps the reopen notice (`revoke_local_connect_services`).
-            self.revoke_local_connect_services();
+            self.revoke_local_connect_services(
+                crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+            );
         }
         Task::batch([cancel, scrub])
     }
@@ -1399,9 +1423,38 @@ pub(super) struct ConnectCacheScrubTarget {
     pub(super) email: String,
     pub(super) chains: Vec<crate::chain::ChainId>,
     pub(super) issuer: Option<String>,
+    pub(super) mode: crate::app::state::connect::ConnectSessionEndMode,
+    pub(super) ending_access_token: Option<String>,
+    pub(super) ending_refresh_token: Option<String>,
 }
 
 impl ConnectCacheScrubTarget {
+    async fn clear_tokens(self) {
+        match self.mode {
+            crate::app::state::connect::ConnectSessionEndMode::DeliberateSignOut => {
+                crate::services::connect::client::cache::clear_tokens_in_chain_folders(
+                    &self.datadir,
+                    &self.email,
+                    self.chains,
+                    self.issuer.as_deref(),
+                )
+                .await;
+            }
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded => {
+                crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_session_end(
+                    &self.datadir,
+                    Some(&self.email),
+                    self.chains,
+                    self.issuer.as_deref(),
+                    self.ending_access_token.as_deref(),
+                    self.ending_refresh_token.as_deref(),
+                )
+                .await;
+            }
+            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession => {}
+        }
+    }
+
     pub(super) fn bump_epoch(&self) {
         crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
             &self.datadir,
@@ -1414,16 +1467,7 @@ impl ConnectCacheScrubTarget {
     }
 
     pub(crate) fn into_discard_task<M: Send + 'static>(self) -> Task<M> {
-        Task::future(async move {
-            crate::services::connect::client::cache::clear_tokens_in_chain_folders(
-                &self.datadir,
-                &self.email,
-                self.chains,
-                self.issuer.as_deref(),
-            )
-            .await;
-        })
-        .discard()
+        Task::future(self.clear_tokens()).discard()
     }
 }
 

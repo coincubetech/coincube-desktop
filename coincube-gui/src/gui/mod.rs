@@ -2581,9 +2581,26 @@ impl GUI {
         let (pane_id, tab_id) = (*pane_id, *tab_id);
         let msg = connect_account_message(inner)?;
         match msg {
-            crate::app::view::ConnectAccountMessage::LogOut
-            | crate::app::view::ConnectAccountMessage::SessionRevokedLogOut => {
+            crate::app::view::ConnectAccountMessage::LogOut => {
                 Some((tab::AuthChange::LogOut, pane_id, tab_id))
+            }
+            crate::app::view::ConnectAccountMessage::SessionRevokedLogOut => {
+                let matches_saved_session = self
+                    .panes
+                    .get(pane_id)
+                    .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
+                    .and_then(|tab| match &tab.state {
+                        tab::State::App(app) => Some(
+                            app.connect_sheet_account()
+                                .session_end_matches_saved_session(),
+                        ),
+                        tab::State::Home(home) => {
+                            Some(home.connect_account.session_end_matches_saved_session())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                matches_saved_session.then_some((tab::AuthChange::SessionEnded, pane_id, tab_id))
             }
             crate::app::view::ConnectAccountMessage::SetSession(login, epoch)
             | crate::app::view::ConnectAccountMessage::OtpVerified(login, epoch, _)
@@ -2739,7 +2756,7 @@ impl GUI {
                 self.accepted_tab_auth_revision(origin_pane, origin_tab)
                     .is_some_and(|after| after != before)
             }),
-            tab::AuthChange::LogOut => true,
+            tab::AuthChange::LogOut | tab::AuthChange::SessionEnded => true,
         };
         if accepted && matches!(change, tab::AuthChange::SignIn { .. }) {
             // A sign-in anywhere ends the signed-out notice everywhere.
@@ -8427,6 +8444,274 @@ impl GUI {
                     | AppMessage::View(crate::app::view::Message::ConnectAccount(
                         crate::app::view::ConnectAccountMessage::AuthCommitAccepted { .. }
                         | crate::app::view::ConnectAccountMessage::AuthCommitRejected { .. })))))
+    }
+}
+
+#[cfg(test)]
+mod stale_session_compare_and_clear_tests {
+    use super::*;
+    use crate::{
+        app::{self, state::connect::ConnectFlowStep, view::ConnectAccountMessage},
+        chain::ChainId,
+        services::{
+            coincube::{LoginResponse, User},
+            connect::client::{
+                auth::AccessTokenResponse,
+                cache::{Account, CONNECT_CACHE_FILENAME},
+            },
+        },
+    };
+    use iced::futures::StreamExt;
+
+    const EMAIL: &str = "shell@example.invalid";
+    const NEW_ACCESS: &str = "new-saved-access";
+    const NEW_REFRESH: &str = "new-saved-refresh";
+    const STALE_ACCESS: &str = "stale-ending-access";
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn run_test(test: impl FnOnce() + Send + 'static) {
+        let result = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(test)
+            .unwrap()
+            .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn user() -> User {
+        User {
+            id: 7,
+            email: EMAIL.into(),
+            email_verified: Some(true),
+            display_name: None,
+        }
+    }
+
+    fn set_home_session(home: &mut home::Home, access_token: &str) {
+        let mut client = crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:1");
+        client.set_token(access_token);
+        home.connect_account.client = client;
+        home.connect_account.user = Some(user());
+        home.connect_account.step = ConnectFlowStep::Dashboard;
+    }
+
+    fn store_saved_session() {
+        let login = LoginResponse {
+            requires_2fa: false,
+            token: NEW_ACCESS.into(),
+            refresh_token: NEW_REFRESH.into(),
+            user: user(),
+        };
+        app::state::connect::write_connect_secret(
+            app::state::connect::CONNECT_KEYRING_USER,
+            &serde_json::to_vec(&login).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn seed_caches(root: &std::path::Path) {
+        for chain in ChainId::ALL {
+            let dir = CoincubeDirectory::new(root.to_path_buf()).network_directory(chain);
+            std::fs::create_dir_all(dir.path()).unwrap();
+            std::fs::write(
+                dir.path().join(CONNECT_CACHE_FILENAME),
+                serde_json::to_vec(&serde_json::json!({
+                    "active_email": EMAIL,
+                    "accounts": [{
+                        "email": EMAIL,
+                        "tokens": AccessTokenResponse {
+                            access_token: NEW_ACCESS.into(),
+                            refresh_token: NEW_REFRESH.into(),
+                            expires_at: 2000,
+                        },
+                    }],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn assert_caches(root: &std::path::Path, preserved: bool) {
+        for chain in ChainId::ALL {
+            let dir = CoincubeDirectory::new(root.to_path_buf()).network_directory(chain);
+            let tokens = Account::from_cache(&dir, EMAIL).unwrap().unwrap().tokens;
+            if preserved {
+                assert_eq!(tokens.access_token, NEW_ACCESS, "{chain:?}");
+                assert_eq!(tokens.refresh_token, NEW_REFRESH, "{chain:?}");
+            } else {
+                assert!(
+                    tokens.access_token.is_empty(),
+                    "access token remains for {:?}",
+                    chain
+                );
+                assert!(
+                    tokens.refresh_token.is_empty(),
+                    "refresh token remains for {:?}",
+                    chain
+                );
+            }
+        }
+    }
+
+    fn saved_session_is_present() -> bool {
+        app::state::connect::read_connect_secret(app::state::connect::CONNECT_KEYRING_USER)
+            .is_some()
+    }
+
+    async fn drain(task: Task<Message>) {
+        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+            return;
+        };
+        while let Ok(Some(_)) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), stream.next()).await
+        {}
+    }
+
+    fn app_home_gui(root: &std::path::Path, app_access: &str) -> GUI {
+        let (mut app, _) = app::shell_tests::bitcoin_app(root);
+        app::shell_tests::signed_in_connect_for_shell(&mut app);
+        app::shell_tests::set_connect_token_for_shell(&mut app, app_access);
+        let (mut home, startup) =
+            home::Home::new_for_chain(CoincubeDirectory::new(root.to_path_buf()), None);
+        drop(startup);
+        set_home_session(&mut home, NEW_ACCESS);
+        GUI::reviewer_app_home_gui(app, home)
+    }
+
+    fn home_pair_gui(root: &std::path::Path, origin_access: &str) -> GUI {
+        let directory = CoincubeDirectory::new(root.to_path_buf());
+        let (mut origin, startup) = home::Home::new_for_chain(directory.clone(), None);
+        drop(startup);
+        set_home_session(&mut origin, origin_access);
+        let (mut sibling, startup) = home::Home::new_for_chain(directory.clone(), None);
+        drop(startup);
+        set_home_session(&mut sibling, NEW_ACCESS);
+        let mut pane = pane::Pane::new_with_tab(tab::State::Home(origin));
+        pane.tabs.push(tab::Tab::new(2, tab::State::Home(sibling)));
+        let (panes, pane_id) = pane_grid::State::new(pane);
+        GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(directory, None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            preferences_sheet: None,
+            connect_sheet: None,
+            preferences: unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: worldview::Sharing::default(),
+        }
+    }
+
+    fn assert_home_is_signed_in(gui: &GUI, index: usize, expected: bool) {
+        let tab::State::Home(home) = &gui.panes.get(gui.focus.unwrap()).unwrap().tabs[index].state
+        else {
+            panic!("Home tab closed")
+        };
+        assert_eq!(
+            matches!(home.connect_account.step, ConnectFlowStep::Dashboard),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_stale_app_session_end_preserves_the_new_session_and_home() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                for (ending_access, is_stale) in [(STALE_ACCESS, true), (NEW_ACCESS, false)] {
+                    app::state::connect::delete_connect_secret(
+                        app::state::connect::CONNECT_KEYRING_USER,
+                    );
+                    let root = tempfile::tempdir().unwrap();
+                    seed_caches(root.path());
+                    store_saved_session();
+                    let mut gui = app_home_gui(root.path(), ending_access);
+
+                    drain(gui.reviewer_account(1, ConnectAccountMessage::SessionRevokedLogOut))
+                        .await;
+
+                    assert_home_is_signed_in(&gui, 1, is_stale);
+                    assert_eq!(saved_session_is_present(), is_stale, "{ending_access}");
+                    assert_caches(root.path(), is_stale);
+                    drop(gui);
+                }
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn a_stale_home_session_end_preserves_the_new_session_and_sibling_home() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                for (ending_access, is_stale) in [(STALE_ACCESS, true), (NEW_ACCESS, false)] {
+                    app::state::connect::delete_connect_secret(
+                        app::state::connect::CONNECT_KEYRING_USER,
+                    );
+                    let root = tempfile::tempdir().unwrap();
+                    seed_caches(root.path());
+                    store_saved_session();
+                    let mut gui = home_pair_gui(root.path(), ending_access);
+
+                    drain(
+                        gui.reviewer_home_account(1, ConnectAccountMessage::SessionRevokedLogOut),
+                    )
+                    .await;
+
+                    assert_home_is_signed_in(&gui, 1, is_stale);
+                    assert_eq!(saved_session_is_present(), is_stale, "{ending_access}");
+                    assert_caches(root.path(), is_stale);
+                    drop(gui);
+                }
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn deliberate_sign_out_from_a_stale_app_still_clears_everywhere() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+                let root = tempfile::tempdir().unwrap();
+                seed_caches(root.path());
+                store_saved_session();
+                let mut gui = app_home_gui(root.path(), STALE_ACCESS);
+
+                drain(gui.reviewer_account(1, ConnectAccountMessage::LogOut)).await;
+
+                assert_home_is_signed_in(&gui, 1, false);
+                assert!(!saved_session_is_present());
+                assert_caches(root.path(), false);
+                drop(gui);
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
     }
 }
 

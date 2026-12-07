@@ -5460,7 +5460,7 @@ impl App {
     ) -> Task<Message> {
         use crate::gui::tab::AuthChange;
         match change {
-            AuthChange::LogOut => self.invalidate_claim_session(),
+            AuthChange::LogOut | AuthChange::SessionEnded => self.invalidate_claim_session(),
             AuthChange::SignIn { .. } if originated => {}
             AuthChange::SignIn { .. } if self.claim_session_invalidated => {}
             AuthChange::SignIn { user_id, .. } => {
@@ -7465,19 +7465,25 @@ impl App {
         }
     }
 
-    fn reconcile_bound_connect_client(&mut self, explicit_logout: bool) {
+    fn reconcile_bound_connect_client(
+        &mut self,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) {
         if let Some(bound) = &self.fork_connect_client {
             let current = self.panels.connect.account.authenticated_client();
             let changed = current.as_ref().is_some_and(|current| {
                 current.base_url != bound.base_url || current.token() != bound.token()
             });
-            if explicit_logout || changed || current.is_none() {
+            if mode != crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
+                || changed
+                || current.is_none()
+            {
                 if self.requires_connect() {
-                    self.invalidate_fork_session();
+                    self.invalidate_fork_session(mode);
                 } else if self.cache.connect_served {
                     // Opened Connect-served, since promoted: Connect services
                     // go and the reopen notice stays.
-                    self.revoke_local_connect_services();
+                    self.revoke_local_connect_services(mode);
                 } else {
                     // A local Cube follows its account as a Bitcoin Cube does
                     // (Desktop plan PR 5): the session it was opened with has
@@ -7798,7 +7804,17 @@ impl App {
         );
         // Capture the Connect cache scrub target before panel/bound teardown
         // clears in-memory email/issuer state.
-        let scrub_target = self.connect_cache_scrub_target();
+        let scrub_mode = if matches!(
+            &msg,
+            Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::LogOut
+            ))
+        ) {
+            crate::app::state::connect::ConnectSessionEndMode::DeliberateSignOut
+        } else {
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded
+        };
+        let scrub_target = self.connect_cache_scrub_target(scrub_mode);
         let gen_before = self.panels.connect.account.session_generation();
         self.capture_connect_auth_snapshots(&msg);
         let auth_revision_before = self.panels.connect.account.accepted_auth_revision();
@@ -7810,11 +7826,21 @@ impl App {
             self.apply_committed_connect_login(committed_login, auth_revision_before);
         self.cache.connect_authenticated = self.panels.connect.account.is_authenticated();
         self.cache.restorable_connect_session = self.panels.connect.account.has_stored_session();
+        let panel_session_cleared = self.panels.connect.account.session_generation() != gen_before
+            && self.panels.connect.account.session_email().is_none()
+            && self.panels.connect.account.client.token().is_none();
+        let invalidation_mode = if explicit_logout {
+            scrub_mode
+        } else if panel_session_cleared {
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded
+        } else {
+            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
+        };
         let refresh_recovery_kit = self.refresh_recovery_kit_after_connect_auth(
             was_authenticated,
             previous_server_cube_id.is_some(),
         );
-        self.reconcile_bound_connect_client(explicit_logout);
+        self.reconcile_bound_connect_client(invalidation_mode);
         // Mirror the server-controlled Marketplace flags so the nav
         // rails and route guard reflect the latest `/connect/features`
         // stance. Recomputed after every ConnectAccount/ConnectCube
@@ -7826,15 +7852,14 @@ impl App {
         // the Connect panel from the view layer.
         self.cache.btcb2_server_enabled = self.panels.connect.account.bitcoin_blake2b_enabled();
         if self.requires_connect() && current_features_denied {
-            self.invalidate_fork_session();
+            self.invalidate_fork_session(
+                crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession,
+            );
             return Task::none();
         }
         self.sync_connect_claim_session(session_epoch, explicit_logout);
         self.sync_connect_sidebar();
         self.sync_connect_stream_after_auth(was_authenticated);
-        let panel_session_cleared = self.panels.connect.account.session_generation() != gen_before
-            && self.panels.connect.account.session_email().is_none()
-            && self.panels.connect.account.client.token().is_none();
         let scrub_cache = if !self.cache.connect_authenticated
             && (was_authenticated || explicit_logout || panel_session_cleared)
         {
@@ -10224,8 +10249,12 @@ impl App {
             })
     }
 
-    pub(crate) fn on_local_auth_change(&mut self, originated: bool) {
-        self.revoke_local_connect_services();
+    pub(crate) fn on_local_auth_change(
+        &mut self,
+        originated: bool,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) {
+        self.revoke_local_connect_services(mode);
         // A Cube opened Connect-served keeps its reopen notice; detaching
         // would hand it a sign-in form.
         if !originated && !self.cache.connect_served {
@@ -10254,16 +10283,19 @@ impl App {
         self.cache.chain().is_blake2b() && !self.cache.connect_served && !self.requires_connect()
     }
 
-    pub(crate) fn revoke_local_connect_services(&mut self) {
+    pub(crate) fn revoke_local_connect_services(
+        &mut self,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) {
         self.revoke_claim();
         self.fork_connect_client = None;
         self.panels.global_home.set_fork_connect_client(None);
         if self.cache.connect_served {
             // Opened Connect-served and since promoted to its managed node:
             // no in-Cube sign-in until it is reopened (I3). The admitted
-            // panel drops its session from memory (the saved sign-in is not
-            // its own, so the keyring is left) and shows the reopen notice.
-            self.panels.connect.revoke_admitted_client();
+            // panel drops its session from memory and applies the caller's
+            // saved-session clearing policy before showing the reopen notice.
+            self.panels.connect.revoke_admitted_client(mode);
         } else {
             self.panels.connect.account.use_local_backend();
         }
@@ -10275,7 +10307,10 @@ impl App {
         self.cache.clear_btcb2_fiat();
     }
 
-    pub fn invalidate_fork_session(&mut self) {
+    pub(crate) fn invalidate_fork_session(
+        &mut self,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) {
         if self.cache.chain().is_blake2b() {
             // Bump only this chain's scrub epoch so any in-flight
             // `save_served_session` for this torn-down Cube aborts without
@@ -10294,7 +10329,7 @@ impl App {
             }
             self.fork_connect_client = None;
             self.panels.global_home.set_fork_connect_client(None);
-            self.panels.connect.revoke_admitted_client();
+            self.panels.connect.revoke_admitted_client(mode);
             self.clear_connect_session_state();
             self.cache.restorable_connect_session = false;
             self.cache.connect_authenticated = false;
@@ -13734,7 +13769,9 @@ pub(crate) mod tests {
         let mut app = fork_app(&root, true);
         app.cache.datadir_path = CoincubeDirectory::new(root.clone());
         seed_connect_session_state(&mut app);
-        app.revoke_local_connect_services();
+        app.revoke_local_connect_services(
+            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession,
+        );
         assert_connect_session_state_cleared(&app);
         assert!(app.connect_auth.is_none());
         assert!(app.fork_connect_client.is_none());
@@ -13742,7 +13779,9 @@ pub(crate) mod tests {
         let mut app = fork_app(&root, true);
         app.cache.datadir_path = CoincubeDirectory::new(root.clone());
         seed_connect_session_state(&mut app);
-        app.invalidate_fork_session();
+        app.invalidate_fork_session(
+            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession,
+        );
         assert_connect_session_state_cleared(&app);
         assert!(app.connect_auth.is_none());
         assert!(app.fork_connect_client.is_none());
@@ -18016,6 +18055,12 @@ pub(crate) mod shell_tests {
         });
         app.panels.connect.account.step = state::connect::ConnectFlowStep::Dashboard;
         app.cache.connect_authenticated = true;
+    }
+
+    pub(crate) fn set_connect_token_for_shell(app: &mut App, token: &str) {
+        let mut client = crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:1");
+        client.set_token(token);
+        app.panels.connect.account.client = client;
     }
 
     pub(crate) fn bitcoin_app_with_id(root: &std::path::Path, id: &str) -> App {

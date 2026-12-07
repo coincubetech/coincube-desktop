@@ -913,6 +913,7 @@ async fn clear_tokens_locked(
     network_dir: &NetworkDirectory,
     email: Option<&str>,
     expected_issuer: Option<&str>,
+    ending_tokens: Option<(Option<&str>, Option<&str>)>,
 ) -> Result<bool, ConnectCacheError> {
     let mut path = network_dir.path().to_path_buf();
     path.push(CONNECT_CACHE_FILENAME);
@@ -962,6 +963,22 @@ async fn clear_tokens_locked(
     else {
         return Ok(false);
     };
+
+    if let Some((ending_access, ending_refresh)) = ending_tokens {
+        let access_matches = ending_access.is_some_and(|ending| {
+            !ending.is_empty()
+                && !account.tokens.access_token.is_empty()
+                && account.tokens.access_token == ending
+        });
+        let refresh_matches = ending_refresh.is_some_and(|ending| {
+            !ending.is_empty()
+                && !account.tokens.refresh_token.is_empty()
+                && account.tokens.refresh_token == ending
+        });
+        if !access_matches && !refresh_matches {
+            return Ok(false);
+        }
+    }
 
     let mut changed = false;
     if !account.tokens.access_token.is_empty()
@@ -1025,11 +1042,43 @@ pub async fn clear_tokens_in_chain_folders_for_email_or_active(
     let mut cleared = Vec::new();
     for chain in chains {
         let dir = datadir.network_directory(chain);
-        match clear_tokens_locked(&dir, email, expected_issuer).await {
+        match clear_tokens_locked(&dir, email, expected_issuer, None).await {
             Ok(true) => cleared.push(chain),
             Ok(false) => {}
             Err(error) => {
                 tracing::warn!("Cannot clear Connect cache tokens for {chain}: {error}");
+            }
+        }
+    }
+    cleared
+}
+
+/// Clear only the session that actually ended. Either non-empty ending token
+/// may identify it; an empty stored or ending token is never a match. The
+/// comparison, epoch advance and clear all share the cache write lock.
+pub async fn clear_tokens_in_chain_folders_for_session_end(
+    datadir: &crate::dir::CoincubeDirectory,
+    email: Option<&str>,
+    chains: impl IntoIterator<Item = crate::chain::ChainId>,
+    expected_issuer: Option<&str>,
+    ending_access_token: Option<&str>,
+    ending_refresh_token: Option<&str>,
+) -> Vec<crate::chain::ChainId> {
+    let mut cleared = Vec::new();
+    for chain in chains {
+        let dir = datadir.network_directory(chain);
+        match clear_tokens_locked(
+            &dir,
+            email,
+            expected_issuer,
+            Some((ending_access_token, ending_refresh_token)),
+        )
+        .await
+        {
+            Ok(true) => cleared.push(chain),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!("Cannot clear ended Connect cache tokens for {chain}: {error}");
             }
         }
     }
@@ -2893,6 +2942,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_end_scrub_preserves_new_tokens_and_accepts_a_matching_refresh_token() {
+        use crate::chain::ChainId;
+        use crate::dir::CoincubeDirectory;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let email = "alice@example.com";
+        let bitcoin = datadir.network_directory(ChainId::Bitcoin);
+        write_cache(&bitcoin, &[(email, None)]);
+        let saved = Account::from_cache(&bitcoin, email)
+            .unwrap()
+            .unwrap()
+            .tokens;
+
+        let stale_clear = super::clear_tokens_in_chain_folders_for_session_end(
+            &datadir,
+            Some(email),
+            [ChainId::Bitcoin],
+            None,
+            Some("old-access"),
+            Some("old-refresh"),
+        )
+        .await;
+        assert!(stale_clear.is_empty());
+        let still_saved = Account::from_cache(&bitcoin, email).unwrap().unwrap();
+        assert_eq!(still_saved.tokens.access_token, saved.access_token);
+        assert_eq!(still_saved.tokens.refresh_token, saved.refresh_token);
+        assert_eq!(still_saved.tokens.expires_at, saved.expires_at);
+
+        // Some served sessions identify the ending session by refresh token
+        // when the access-token identity is unavailable.
+        let cleared = super::clear_tokens_in_chain_folders_for_session_end(
+            &datadir,
+            Some(email),
+            [ChainId::Bitcoin],
+            None,
+            Some("old-access"),
+            Some(&saved.refresh_token),
+        )
+        .await;
+        assert_eq!(cleared, vec![ChainId::Bitcoin]);
+        let scrubbed = Account::from_cache(&bitcoin, email).unwrap().unwrap();
+        assert!(scrubbed.tokens.access_token.is_empty());
+        assert!(scrubbed.tokens.refresh_token.is_empty());
+    }
+
+    #[tokio::test]
     async fn in_flight_persist_served_tokens_aborts_after_scrub_even_with_post_scrub_snapshot() {
         let root = tempfile::tempdir().unwrap();
         let dir = NetworkDirectory::new(root.path().to_path_buf());
@@ -2910,7 +3006,7 @@ mod tests {
 
         // 3. Sign-out / teardown scrubs connect.json before the in-flight save
         //    has even read its snapshot.
-        assert!(super::clear_tokens_locked(&dir, Some(email), None)
+        assert!(super::clear_tokens_locked(&dir, Some(email), None, None)
             .await
             .unwrap());
         let scrubbed_snapshot = ConnectCache::from_file(&dir).unwrap();
@@ -2944,9 +3040,11 @@ mod tests {
         let empty_root = tempfile::tempdir().unwrap();
         let empty_dir = NetworkDirectory::new(empty_root.path().to_path_buf());
         let empty_epoch = super::current_token_scrub_epoch(&empty_dir);
-        assert!(!super::clear_tokens_locked(&empty_dir, Some(email), None)
-            .await
-            .unwrap());
+        assert!(
+            !super::clear_tokens_locked(&empty_dir, Some(email), None, None)
+                .await
+                .unwrap()
+        );
         assert!(super::persist_served_tokens_with_scrub_epoch(
             &empty_dir,
             email,
