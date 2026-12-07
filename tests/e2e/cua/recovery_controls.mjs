@@ -6,6 +6,7 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
@@ -13,6 +14,10 @@ const BOOT_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 const MAX_RECEIPT_BYTES = 4096;
 const MAX_RECEIPT_AGE_MS = 2000;
 const MAX_ACTION_SAMPLE_AGE_MS = 160;
+const FOREGROUND_WAIT_MS = 4000;
+const ACTIVATION_RETRY_MS = 2000;
+const SIGNATURE_COMMAND_TIMEOUT_MS = 6000;
+const OBSERVATION_POLL_MS = 40;
 const MAX_FOCUS_STEPS = 24;
 const MAX_ADVISORY_SCROLLS = 6;
 const OBSERVATION_ATTEMPTS = 25;
@@ -38,7 +43,7 @@ function requireControl(valid) {
 }
 
 async function publicCommand(executable, args) {
-  const { stdout } = await execute(executable, args, { timeout: 1800, maxBuffer: 4096 });
+  const { stdout } = await execute(executable, args, { timeout: SIGNATURE_COMMAND_TIMEOUT_MS, maxBuffer: 4096 });
   return stdout.trim();
 }
 
@@ -83,6 +88,30 @@ export function observedTransition(role, before, after) {
 export function freshForeground(receipt, after, now) {
   return receipt.owns_foreground === true && receipt.captured_unix_ms > after &&
     now >= receipt.written_unix_ms && now - receipt.captured_unix_ms <= MAX_ACTION_SAMPLE_AGE_MS;
+}
+
+export async function waitForForeground(sample, activate, {
+  wallNow = Date.now,
+  monotonicNow = () => performance.now(),
+  pause = delay,
+} = {}) {
+  const after = wallNow();
+  const deadline = monotonicNow() + FOREGROUND_WAIT_MS;
+  let requests = 0;
+  let nextRequest = -Infinity;
+  while (monotonicNow() < deadline) {
+    const receipt = await sample();
+    const now = monotonicNow();
+    if (now >= deadline) break;
+    if (freshForeground(receipt, after, wallNow())) return receipt;
+    if (!receipt.owns_foreground && requests < 2 && now >= nextRequest) {
+      await activate();
+      requests++;
+      nextRequest = monotonicNow() + ACTIVATION_RETRY_MS;
+    }
+    await pause(OBSERVATION_POLL_MS);
+  }
+  throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE');
 }
 
 export function observedAfterAction(receipt, before, completedAt) {
@@ -144,7 +173,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   const title = `COINCUBE QA Recovery ${scope}`;
   await publicCommand('/usr/bin/codesign', ['--verify', '--strict', bundle]);
   const signature = await execute('/usr/bin/codesign', ['-d', '--verbose=2', bundle],
-    {timeout: 1800, maxBuffer: 4096});
+    {timeout: SIGNATURE_COMMAND_TIMEOUT_MS, maxBuffer: 4096});
   requireControl(signature.stderr.split('\n').includes(`Identifier=${bundleId}`));
   const bootId = (await observe(profile, pid)).boot_id;
   async function sample() {
@@ -162,18 +191,9 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
 
   async function ensureReceivingWindow() {
     await assertWindow();
-    if (!(await sample()).owns_foreground) {
-      await requestFixtureActivation(profile, bootId);
-      await assertWindow();
-    }
-    // Use a foreground observation made after the actual AX window check.
-    const after = Date.now();
-    for (let attempt = 0; attempt < OBSERVATION_ATTEMPTS; attempt++) {
-      const receipt = await sample();
-      if (freshForeground(receipt, after, Date.now())) return receipt;
-      await delay(40);
-    }
-    throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE');
+    // LaunchServices can take several native layout ticks to activate the
+    // fixture. Keep the input check bound to a fresh post-AX foreground sample.
+    return waitForForeground(sample, () => requestFixtureActivation(profile, bootId));
   }
 
   let inUse = false;
@@ -194,7 +214,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
           if (observedAfterAction(next, before, completedAt) && afterPress(before.layout, next.layout)) {
             return next.layout;
           }
-          await delay(40);
+          await delay(OBSERVATION_POLL_MS);
         }
         throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_OBSERVATION_STALLED');
       }
