@@ -87,38 +87,17 @@ impl Step for RestorePinSetupStep {
     }
 
     fn update(&mut self, _hws: &mut HardwareWallets, message: Message) -> Task<Message> {
-        let Message::RestorePinSetup(msg) = message else {
+        let Message::RestorePinSetup(RestorePinSetupMsg::Pin(field, message)) = message else {
             return Task::none();
         };
-        match msg {
-            RestorePinSetupMsg::Pin(PinField::Entry, pin_msg) => {
-                // Reset the mismatch error as soon as the user edits
-                // either pad — it'll be recomputed on Submit /
-                // is_ready, and leaving it visible while the user is
-                // still typing is misleading.
-                self.error = None;
-                self.entry.update(pin_msg).map(move |m| {
-                    Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Entry, m))
-                })
-            }
-            RestorePinSetupMsg::Pin(PinField::Confirm, pin_msg) => {
-                self.error = None;
-                self.confirm.update(pin_msg).map(move |m| {
-                    Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Confirm, m))
-                })
-            }
-            RestorePinSetupMsg::Submit => {
-                if !self.entry.is_complete() || !self.confirm.is_complete() {
-                    return Task::none();
-                }
-                if self.is_ready() {
-                    Task::done(Message::Next)
-                } else {
-                    self.error = Some("PINs do not match.");
-                    Task::none()
-                }
-            }
-        }
+        self.error = None;
+        let input = match field {
+            PinField::Entry => &mut self.entry,
+            PinField::Confirm => &mut self.confirm,
+        };
+        input
+            .update(message)
+            .map(move |message| Message::RestorePinSetup(RestorePinSetupMsg::Pin(field, message)))
     }
 
     fn view<'a>(
@@ -137,7 +116,8 @@ impl Step for RestorePinSetupStep {
 
     fn apply(&mut self, ctx: &mut Context) -> bool {
         if !self.is_ready() {
-            self.error = Some("PINs do not match.");
+            self.error = (self.entry.is_complete() && self.confirm.is_complete())
+                .then_some("PINs do not match.");
             return false;
         }
         // Store the PIN in the Context so `install_local_wallet` can
@@ -156,84 +136,34 @@ impl Step for RestorePinSetupStep {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{app::view::shared::landing::capture, chain::ChainId};
-    use iced::futures::StreamExt;
-    use iced_runtime::{task, Action};
-
-    #[tokio::test]
-    async fn confirmation_enter_accepts_only_a_complete_matching_pin() {
-        use crate::pin_input::Message::DigitChanged;
-
-        for chain in [ChainId::Testnet4, ChainId::BitcoinBlake2bTestnet4] {
-            let profile = crate::dir::CoincubeDirectory::new(
-                std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
-            );
-            let mut hws = HardwareWallets::new(profile.clone(), chain.bitcoin_network());
-            let mut step = RestorePinSetupStep::new();
-            let mut ctx = Context::new_for_chain(chain, profile, None, None);
-            let press_enter = |step: &RestorePinSetupStep, hws: &HardwareWallets| {
-                let messages = capture::activate(
-                    step.view(hws, (3, 4)),
-                    step.confirm_focus.clone(),
-                    (1280, 860),
-                    false,
-                );
-                assert!(matches!(
-                    messages.as_slice(),
-                    [Message::RestorePinSetup(RestorePinSetupMsg::Submit)]
-                ));
-                messages.into_iter().next().unwrap()
-            };
-
-            let submit = press_enter(&step, &hws);
-            assert!(task::into_stream(step.update(&mut hws, submit)).is_none());
-            assert!(step.error.is_none());
-
-            for (field, pin) in [(PinField::Entry, "1234"), (PinField::Confirm, "1235")] {
-                for (index, digit) in pin.chars().enumerate() {
-                    let _ = step.update(
-                        &mut hws,
-                        Message::RestorePinSetup(RestorePinSetupMsg::Pin(
-                            field,
-                            DigitChanged(index, digit.to_string()),
-                        )),
-                    );
-                }
-            }
-            let submit = press_enter(&step, &hws);
-            assert!(task::into_stream(step.update(&mut hws, submit)).is_none());
-            assert!(step.error.is_some());
-            assert!(ctx.restore_pin.is_none());
-
-            let _ = step.update(
-                &mut hws,
-                Message::RestorePinSetup(RestorePinSetupMsg::Pin(
-                    PinField::Confirm,
-                    DigitChanged(3, "4".into()),
-                )),
-            );
-            let submit = press_enter(&step, &hws);
-            let mut messages = task::into_stream(step.update(&mut hws, submit)).unwrap();
-            assert!(matches!(
-                messages.next().await,
-                Some(Action::Output(Message::Next))
-            ));
-            assert!(messages.next().await.is_none());
-            assert!(step.apply(&mut ctx));
-            assert!(ctx
-                .restore_pin
-                .as_ref()
-                .is_some_and(|pin| pin.as_str() == "1234"));
-            assert!(step.entry.hidden && step.confirm.hidden);
-        }
-    }
-}
-
 impl From<RestorePinSetupStep> for Box<dyn Step> {
     fn from(s: RestorePinSetupStep) -> Box<dyn Step> {
         Box::new(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app::view::shared::landing::capture, chain::ChainId, dir::CoincubeDirectory};
+
+    #[test]
+    fn confirmation_enter_emits_one_stage_scoped_submit() {
+        let chain = ChainId::Testnet4;
+        let dir =
+            CoincubeDirectory::new(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let hws = HardwareWallets::new(dir, chain.bitcoin_network());
+        let step = RestorePinSetupStep::new();
+        let messages = capture::activate(
+            step.view(&hws, (3, 4)),
+            step.confirm_focus.clone(),
+            (1280, 860),
+            false,
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::RestorePinSetup(RestorePinSetupMsg::Submit)]
+        ));
+        assert!(step.entry.hidden && step.confirm.hidden);
     }
 }

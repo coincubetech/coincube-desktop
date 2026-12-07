@@ -1564,7 +1564,11 @@ impl Installer {
                 .unwrap_or(true)
             && matches!(
                 message,
-                Message::Next | Message::Previous | Message::BackToApp(..) | Message::Install
+                Message::Next
+                    | Message::Previous
+                    | Message::BackToApp(..)
+                    | Message::Install
+                    | Message::RestorePinSetup(message::RestorePinSetupMsg::Submit)
             )
         {
             return Task::none();
@@ -1583,6 +1587,15 @@ impl Installer {
                 Task::none()
             }
             Message::Next => self.next(),
+            Message::RestorePinSetup(message::RestorePinSetupMsg::Submit) => {
+                // Handle the PIN submit in this update. A queued second submit
+                // must stay bound to the PIN step after the first advances.
+                if self.steps[self.current].restore_stage() == Some(RestoreStage::Pin) {
+                    self.next()
+                } else {
+                    Task::none()
+                }
+            }
             Message::Previous => self.previous(),
             Message::LeaveRestore(destination) => {
                 self.restore_exit = Some(destination);
@@ -5619,6 +5632,52 @@ mod kit_file_restore_flow_tests {
         let ctx = &installer.context;
         assert!(ctx.recovered_signer.is_none() && !ctx.installs_vault());
         assert!(ctx.cube_id.is_none() && ctx.restore_source.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_matching_restore_pin_submit_advances_at_most_one_step() {
+        use crate::installer::message::{PinField, RestorePinSetupMsg};
+        use crate::pin_input::Message::DigitChanged;
+
+        let chain = ChainId::Testnet4;
+        let dir = root("pin-submit");
+        let mut installer = installer_on(&dir, chain, fixtures::kit_source(chain.api_str(), true));
+        open(&mut installer, fixtures::password().as_str()).await;
+        let _ = installer.update(Message::Next);
+        let pin_step = installer.current;
+        assert_eq!(stage(&installer), Some(RestoreStage::Pin));
+
+        let submit = Message::RestorePinSetup(RestorePinSetupMsg::Submit);
+        let _ = installer.update(submit.clone());
+        assert_eq!(installer.current, pin_step);
+
+        for (field, pin) in [(PinField::Entry, "1234"), (PinField::Confirm, "1235")] {
+            for (index, digit) in pin.chars().enumerate() {
+                let _ = installer.update(Message::RestorePinSetup(RestorePinSetupMsg::Pin(
+                    field,
+                    DigitChanged(index, digit.to_string()),
+                )));
+            }
+        }
+        let _ = installer.update(submit.clone());
+        assert_eq!(installer.current, pin_step);
+        assert!(installer.context.restore_pin.is_none());
+
+        let _ = installer.update(Message::RestorePinSetup(RestorePinSetupMsg::Pin(
+            PinField::Confirm,
+            DigitChanged(3, "4".into()),
+        )));
+        let _ = installer.update(submit.clone());
+        assert!(installer.current > pin_step);
+        assert!(installer
+            .context
+            .restore_pin
+            .as_deref()
+            .is_some_and(|pin| pin == "1234"));
+        let after = installer.current;
+        let _ = installer.update(submit);
+        assert_eq!(installer.current, after);
+        assert!(!dir.path().exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]
