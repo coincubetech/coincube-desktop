@@ -23,8 +23,9 @@ def test_authenticated_roundtrip_and_wrong_key():
 
 @pytest.mark.parametrize('sequence,operation', [(2, 'connect'), (1, 'perform')])
 def test_cross_sequence_or_operation_refuses(sequence, operation):
+    frame = S.encode(KEY, 1, 'connect', {})[:-1]
     with pytest.raises(ValueError):
-        S.decode(KEY, S.encode(KEY, 1, 'connect', {})[:-1], sequence, operation)
+        S.decode(KEY, frame, sequence, operation)
 
 
 def test_duplicate_unknown_fields_and_oversize_refuse():
@@ -46,14 +47,17 @@ def test_channel_requires_a_private_unnamed_socket():
     with peer, child:
         with S.inherited_channel(os.dup(child.fileno())) as stream:
             assert stream.family == socket.AF_UNIX
-            assert not stream.getsockname() and not stream.getpeername()
+            assert not stream.getsockname()
+            assert not stream.getpeername()
     with tempfile.TemporaryFile() as regular:
+        descriptor = regular.fileno()
         with pytest.raises(ValueError):
-            S.inherited_channel(regular.fileno())
+            S.inherited_channel(descriptor)
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(str(Path(tmp) / 'named'))
+        descriptor = os.dup(listener.fileno())
         with pytest.raises(ValueError):
-            S.inherited_channel(os.dup(listener.fileno()))
+            S.inherited_channel(descriptor)
 
 
 def test_no_parent_pipe_is_blocked_without_socket_contact():
@@ -101,6 +105,7 @@ def test_private_channel_refuses_even_authenticated_success_without_live_mapping
         directory = Path(tmp).resolve()
         parent, stream = socket.socketpair()
         errors = []
+        requests = []
 
         def serve():
             try:
@@ -109,7 +114,7 @@ def test_private_channel_refuses_even_authenticated_success_without_live_mapping
                         'end_wall_ms': int((time.time() + 10) * 1000),
                         'end_CLOCK_MONOTONIC_ms': int((time.clock_gettime(time.CLOCK_MONOTONIC) + 10) * 1000)}))
                     raw = S.read_frame(parent, time.clock_gettime(time.CLOCK_MONOTONIC) + 5)
-                    assert S.decode(KEY, raw, 1, 'connect') == {'unit': True}
+                    requests.append(S.decode(KEY, raw, 1, 'connect'))
                     parent.sendall(S.encode(KEY, 1, 'connect', reply))
             except Exception as error:
                 errors.append(error)
@@ -128,7 +133,9 @@ def test_private_channel_refuses_even_authenticated_success_without_live_mapping
         finally:
             worker.close()
             thread.join(11)
-        assert not thread.is_alive() and not errors
+        assert not thread.is_alive()
+        assert not errors
+        assert requests == [{'unit': True}]
 
 
 def test_reviewed_node_protocol_offline():

@@ -102,8 +102,9 @@ def test_tap_refuses_duplicate_controls(monkeypatch):
     control = Element("node", {"content-desc": "I have an account", "class": "android.widget.Button", "package": android_usb.QA_PACKAGE,
                                "enabled": "true", "clickable": "true", "bounds": "[10,20][50,80]"})
     monkeypatch.setattr(android_usb, "_run", lambda *_: pytest.fail("Duplicate controls must not dispatch input."))
+    ui = android_usb.AndroidUI(("adb", "-t", "5"))
     with pytest.raises(Blocked) as error:
-        android_usb.AndroidUI(("adb", "-t", "5")).tap_button([control, control], "I have an account", ("f01", b"42"))
+        ui.tap_button([control, control], "I have an account", ("f01", b"42"))
     assert error.value.code == "ANDROID_CONTROL"
 
 
@@ -113,7 +114,8 @@ def test_candidate_verification_uses_one_private_snapshot(monkeypatch, tmp_path)
 
     def inspect(candidate, sdk):
         assert sdk == tmp_path / "sdk"
-        assert candidate != apk and candidate.parent.stat().st_mode & 0o077 == 0
+        assert candidate != apk
+        assert candidate.parent.stat().st_mode & 0o077 == 0
         apk.write_bytes(b"after rebuild")
         assert candidate.read_bytes() == b"before rebuild"
         return {"status": "preflight_only"}, ("adb", "-t", "5")

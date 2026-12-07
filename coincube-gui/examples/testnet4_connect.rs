@@ -336,6 +336,38 @@ mod run {
                 && psbt.outputs.len() == psbt.unsigned_tx.output.len(),
             "invalid_psbt",
         )?;
+        validate_fixture_prevouts(&descriptor, &psbt)?;
+        let signatures = checked_signatures(chain, &psbt)?;
+        // Both chains require one spend path and identical sequences across inputs.
+        // On Blake2b the legacy maps are empty; checked_signatures verifies the
+        // unified signatures above.
+        descriptor
+            .partial_spend_info(&psbt)
+            .map_err(|_| "inconsistent_signature_progress")?;
+        for (index, signatures) in signatures.iter().enumerate() {
+            let expected = input
+                .restored_vault
+                .as_ref()
+                .map(|binding| binding.master_fingerprint);
+            check(
+                signatures.len() == 1
+                    && signatures.keys().all(|key| {
+                        psbt.inputs[index]
+                            .bip32_derivation
+                            .get(&key.inner)
+                            .is_some_and(|(origin, _)| {
+                                *origin != fingerprint
+                                    && expected.is_none_or(|expected| *origin == expected)
+                                    && descriptor.contains_fingerprint_in_path(*origin, None)
+                            })
+                    }),
+                "expected_one_local_signature",
+            )?;
+        }
+        Ok((descriptor, psbt, fingerprint))
+    }
+
+    fn validate_fixture_prevouts(descriptor: &CoincubeDescriptor, psbt: &Psbt) -> Result<()> {
         let secp = secp256k1::Secp256k1::verification_only();
         for (txin, pin) in psbt.unsigned_tx.input.iter().zip(&psbt.inputs) {
             check(
@@ -391,34 +423,7 @@ mod run {
             }
             check(matched, "input_not_in_descriptor")?;
         }
-        let signatures = checked_signatures(chain, &psbt)?;
-        // Both chains require one spend path and identical sequences across inputs.
-        // On Blake2b the legacy maps are empty; checked_signatures verifies the
-        // unified signatures above.
-        descriptor
-            .partial_spend_info(&psbt)
-            .map_err(|_| "inconsistent_signature_progress")?;
-        for (index, signatures) in signatures.iter().enumerate() {
-            let expected = input
-                .restored_vault
-                .as_ref()
-                .map(|binding| binding.master_fingerprint);
-            check(
-                signatures.len() == 1
-                    && signatures.keys().all(|key| {
-                        psbt.inputs[index]
-                            .bip32_derivation
-                            .get(&key.inner)
-                            .is_some_and(|(origin, _)| {
-                                *origin != fingerprint
-                                    && expected.is_none_or(|expected| *origin == expected)
-                                    && descriptor.contains_fingerprint_in_path(*origin, None)
-                            })
-                    }),
-                "expected_one_local_signature",
-            )?;
-        }
-        Ok((descriptor, psbt, fingerprint))
+        Ok(())
     }
 
     type InputSignatures = BTreeMap<coincube_core::miniscript::bitcoin::PublicKey, Vec<u8>>;
