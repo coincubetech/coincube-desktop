@@ -37,7 +37,7 @@ mod run {
         chain::ChainId,
         descriptors::{CoincubeDescriptor, PathInfo},
         miniscript::{
-            bitcoin::{bip32::Fingerprint, consensus, psbt::Psbt, secp256k1, Network},
+            bitcoin::{bip32::Fingerprint, consensus, psbt::Psbt, secp256k1, Network, Transaction},
             psbt::PsbtExt,
         },
         psbt_unified::{unified_signatures, UnifiedPsbt},
@@ -198,6 +198,19 @@ mod run {
                 "session_id_required",
             )?;
         }
+        validate_abort_input(input)?;
+        if input.action == "collect" {
+            check(
+                input.output_psbt_file.as_ref().is_some_and(|p| {
+                    p.is_absolute() && p != &input.psbt_file && p != &input.descriptor_file
+                }),
+                "output_file_required",
+            )?;
+        }
+        Ok(chain)
+    }
+
+    fn validate_abort_input(input: &Input) -> Result<()> {
         if input.action == "cancel" {
             check(
                 input
@@ -222,15 +235,7 @@ mod run {
                 "unexpected_abort_authorization",
             )?;
         }
-        if input.action == "collect" {
-            check(
-                input.output_psbt_file.as_ref().is_some_and(|p| {
-                    p.is_absolute() && p != &input.psbt_file && p != &input.descriptor_file
-                }),
-                "output_file_required",
-            )?;
-        }
-        Ok(chain)
+        Ok(())
     }
 
     fn request_note(input: &Input) -> String {
@@ -716,6 +721,78 @@ mod run {
         Ok(())
     }
 
+    fn validate_restored_creator_device(
+        restored: Option<&RestoredVault>,
+        device: &str,
+    ) -> Result<()> {
+        if let Some(restored) = restored {
+            verify_restored_creator_device(restored, device)?;
+        }
+        Ok(())
+    }
+
+    async fn validate_restored_account(
+        rest: &CoincubeClient,
+        restored: Option<&RestoredVault>,
+    ) -> Result<()> {
+        if let Some(restored) = restored {
+            let owner = rest.get_user().await.map_err(rest_error)?;
+            check(
+                owner.id == restored.owner_user_id,
+                "restored_account_mismatch",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn finalize_collected_transaction(
+        chain: ChainId,
+        psbt: &Psbt,
+        merged: &Psbt,
+        fingerprint: Fingerprint,
+        expected_txid: &str,
+    ) -> Result<Transaction> {
+        let secp = secp256k1::Secp256k1::verification_only();
+        for (index, signatures) in checked_signatures(chain, merged)?.iter().enumerate() {
+            check(
+                signatures.len() == 2
+                    && signatures.keys().any(|key| {
+                        psbt.inputs[index]
+                            .bip32_derivation
+                            .get(&key.inner)
+                            .is_some_and(|(origin, _)| *origin == fingerprint)
+                    }),
+                "phone_signature_missing",
+            )?;
+        }
+        let transaction = if chain.is_blake2b() {
+            let unified = UnifiedPsbt::from_psbt(merged.clone()).map_err(|_| "invalid_psbt")?;
+            let finalized = finalize_p2wsh_all_unified(&unified, &secp)
+                .map_err(|_| "signatures_incomplete_or_invalid")?;
+            check(
+                finalized
+                    .inputs
+                    .iter()
+                    .all(|input| input.unified_used == 2 && input.legacy_used == 0),
+                "signature_chain_mismatch",
+            )?;
+            finalized.transaction
+        } else {
+            let mut finalized = merged.clone();
+            finalized
+                .finalize_mut(&secp)
+                .map_err(|_| "signatures_incomplete_or_invalid")?;
+            finalized
+                .extract(&secp)
+                .map_err(|_| "signature_verification_failed")?
+        };
+        check(
+            transaction.compute_txid().to_string() == expected_txid,
+            "transaction_intent_mismatch",
+        )?;
+        Ok(transaction)
+    }
+
     async fn execute(input: Input) -> Result<Value> {
         let chain = validate_input(&input)?;
         let (descriptor, psbt, fingerprint) = fixture(&input, chain)?;
@@ -742,20 +819,12 @@ mod run {
             .as_ref()
             .filter(|s| !s.is_empty())
             .ok_or("connect_device_required")?;
-        if let Some(restored) = &input.restored_vault {
-            verify_restored_creator_device(restored, device)?;
-        }
+        validate_restored_creator_device(input.restored_vault.as_ref(), device)?;
         // Set before constructing the REST client; never load a project .env.
         std::env::set_var("COINCUBE_API_URL", REST);
         let mut rest = CoincubeClient::new();
         rest.set_token(&account.tokens.access_token);
-        if let Some(restored) = &input.restored_vault {
-            let owner = rest.get_user().await.map_err(rest_error)?;
-            check(
-                owner.id == restored.owner_user_id,
-                "restored_account_mismatch",
-            )?;
-        }
+        validate_restored_account(&rest, input.restored_vault.as_ref()).await?;
         if let Some(binding) = &input.abort_binding {
             let user = rest.get_user().await.map_err(rest_error)?;
             check(user.id == binding.owner_user_id, "abort_account_mismatch")?;
@@ -927,43 +996,12 @@ mod run {
         }
         let merged =
             merge_returned_signatures(&input, chain, &session, device, &key, &psbt, fingerprint)?;
-        let secp = secp256k1::Secp256k1::verification_only();
-        for (index, signatures) in checked_signatures(chain, &merged)?.iter().enumerate() {
-            check(
-                signatures.len() == 2
-                    && signatures.keys().any(|key| {
-                        psbt.inputs[index]
-                            .bip32_derivation
-                            .get(&key.inner)
-                            .is_some_and(|(origin, _)| *origin == fingerprint)
-                    }),
-                "phone_signature_missing",
-            )?;
-        }
-        let transaction = if chain.is_blake2b() {
-            let unified = UnifiedPsbt::from_psbt(merged.clone()).map_err(|_| "invalid_psbt")?;
-            let finalized = finalize_p2wsh_all_unified(&unified, &secp)
-                .map_err(|_| "signatures_incomplete_or_invalid")?;
-            check(
-                finalized
-                    .inputs
-                    .iter()
-                    .all(|input| input.unified_used == 2 && input.legacy_used == 0),
-                "signature_chain_mismatch",
-            )?;
-            finalized.transaction
-        } else {
-            let mut finalized = merged.clone();
-            finalized
-                .finalize_mut(&secp)
-                .map_err(|_| "signatures_incomplete_or_invalid")?;
-            finalized
-                .extract(&secp)
-                .map_err(|_| "signature_verification_failed")?
-        };
-        check(
-            transaction.compute_txid().to_string() == input.expected_txid,
-            "transaction_intent_mismatch",
+        let transaction = finalize_collected_transaction(
+            chain,
+            &psbt,
+            &merged,
+            fingerprint,
+            &input.expected_txid,
         )?;
         atomic_private_write(
             input
