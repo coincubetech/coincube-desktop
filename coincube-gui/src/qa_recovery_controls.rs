@@ -447,7 +447,7 @@ impl Operation<Layout> for Collect {
             .stage
             .selectors()
             .iter()
-            .find(|(selector, _)| id == Some(&Id::new(*selector)))
+            .find(|(selector, _)| id == Some(&Id::new(selector)))
         else {
             return;
         };
