@@ -627,12 +627,16 @@ impl std::fmt::Debug for DuressEnrollmentPayload {
 
 /// Sensitive payload for [`Message::ArmLocalDuressCubes`]. Arms local Cubes on
 /// an already-enrolled Connect account (either re-arming newly created Real
-/// Cubes or arming a second desktop) without re-enrolling on the server or
-/// clobbering existing `duress_code` / `account_id`.
+/// Cubes or arming a second desktop) without re-enrolling on the server.
+/// Carries an optional newly-registered device `duress_code` and `account_id`
+/// for second-desktop arming so Connect remote lockdown is guaranteed before
+/// local arming reports `Armed`.
 #[derive(Clone)]
 pub struct DuressLocalArmPayload {
     pub duress_pin: Zeroizing<String>,
     pub decoy: Option<DecoyEnrollmentConfig>,
+    pub duress_code: Option<Zeroizing<String>>,
+    pub account_id: Option<String>,
     pub gen: u64,
 }
 
@@ -641,6 +645,11 @@ impl std::fmt::Debug for DuressLocalArmPayload {
         f.debug_struct("DuressLocalArmPayload")
             .field("duress_pin", &"<redacted>")
             .field("decoy", &self.decoy)
+            .field(
+                "duress_code",
+                &self.duress_code.as_ref().map(|_| "<redacted>"),
+            )
+            .field("account_id", &self.account_id)
             .field("gen", &self.gen)
             .finish()
     }

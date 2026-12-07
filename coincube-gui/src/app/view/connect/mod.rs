@@ -1680,12 +1680,21 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
             )
             .push(iced::widget::Space::new().height(Length::Fixed(6.0)))
             .push(
-                text::p2_regular(localized_copy(
-                    "Unlocking any one Cube with your duress PIN wipes every Cube on this \
-                     device and signals Connect to lock your entire account — this locks all \
-                     of your Cubes, not just the one you opened. The device then shows a \
-                     dead-end screen until you clear duress from another trusted device.",
-                ))
+                text::p2_regular(if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+                    localized_copy(
+                        "Unlocking any one Cube with your duress PIN wipes every Cube on this \
+                         device and signals Connect to lock your entire account — this locks all \
+                         of your Cubes, not just the one you opened. The device then shows a \
+                         dead-end screen until you clear duress from another trusted device.",
+                    )
+                } else {
+                    localized_copy(
+                        "Unlocking any armed Real Cube with your duress PIN silently opens your \
+                         Decoy Cube while signaling Connect to lock your account in the \
+                         background. You can optionally scrub real Vaults on decoy unlock, and \
+                         clear duress from another trusted device when you are safe.",
+                    )
+                })
                 .width(Length::Fill)
                 .style(theme::text::secondary),
             )
@@ -2450,11 +2459,19 @@ fn append_other_device_duress<'a>(
         )
         .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
         .push(
-            text::p2_regular(localized_copy(
-                "It was set up on another device, so it is not armed on this one — \
-                 entering your duress PIN here will not trigger a wipe. Manage duress \
-                 mode from the device where you enabled it.",
-            ))
+            text::p2_regular(if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+                localized_copy(
+                    "It was set up on another device, so it is not armed on this one — \
+                     entering your duress PIN here will not trigger a wipe. Manage duress \
+                     mode from the device where you enabled it.",
+                )
+            } else {
+                localized_copy(
+                    "It was set up on another device, so it is not armed on this one — \
+                     entering your duress PIN here will not open your Decoy Cube or lock your \
+                     account. Arm this device below to protect local Cubes here too.",
+                )
+            })
             .width(Length::Fill)
             .style(theme::text::secondary),
         );

@@ -2571,6 +2571,8 @@ impl Home {
         let app::message::DuressLocalArmPayload {
             duress_pin,
             decoy,
+            duress_code,
+            account_id,
             gen,
         } = payload;
         let session = self.connect_account.session_watch();
@@ -2579,6 +2581,8 @@ impl Home {
                 self.datadir_path.clone(),
                 duress_pin,
                 decoy,
+                duress_code,
+                account_id,
                 Some(session),
             ),
             |res| res,

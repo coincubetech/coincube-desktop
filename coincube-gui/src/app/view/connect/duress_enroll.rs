@@ -428,9 +428,12 @@ fn enrollment_step_ready(state: &DuressEnrollState) -> bool {
                     .decoy_candidates
                     .iter()
                     .any(|c| c.cube_id == id && c.is_eligible())
+                    && state
+                        .decoy_candidates
+                        .iter()
+                        .any(|c| c.cube_id != id && c.is_eligible())
             });
-            state.decoy_candidates.len() >= 2
-                && selected_eligible
+            selected_eligible
                 && state.decoy_pin.len() == 4
                 && state.decoy_pin.chars().all(|c| c.is_ascii_digit())
         }
@@ -449,11 +452,12 @@ fn decoy_candidate_list<'a>(
     on_select: impl Fn(String) -> DuressMessage + 'a,
 ) -> Column<'a, ConnectAccountMessage> {
     let mut list = Column::new().spacing(8);
-    if candidates.len() < 2 {
+    let eligible_count = candidates.iter().filter(|c| c.is_eligible()).count();
+    if eligible_count < 2 {
         list = list.push(
             text::p2_regular(localized_copy(
-                "Create at least two local Cubes on this device (one Decoy Cube and at least one \
-                 Real Cube to protect) before setting up Duress Mode.",
+                "Create at least two PIN-protected local Cubes on this device (one Decoy Cube and \
+                 at least one Real Cube to protect) before setting up Duress Mode.",
             ))
             .style(theme::text::warning),
         );
@@ -785,13 +789,15 @@ pub(crate) fn local_arm_ux_inner(
     let subtitle = if state.is_second_desktop {
         localized_copy(
             "Duress Mode is already enabled on your Connect account, but this computer isn't \
-             armed yet. Pick your local Decoy Cube and enter your duress PIN to arm every Real \
-             Cube here without changing your Connect enrollment.",
+             armed yet. Pick a local Decoy Cube (fund it with a small believable balance and use \
+             it occasionally so it looks active) and enter your duress PIN to arm every Real Cube \
+             here without changing your Connect enrollment.",
         )
     } else {
         localized_copy(
             "One or more Real Cubes created after enrollment aren't armed yet. Confirm your \
-             Decoy Cube and duress PIN to seal decoy slots onto every Real Cube on this device.",
+             Decoy Cube and existing duress PIN to seal decoy slots onto every Real Cube on this \
+             device.",
         )
     };
 
@@ -800,9 +806,12 @@ pub(crate) fn local_arm_ux_inner(
             .decoy_candidates
             .iter()
             .any(|c| c.cube_id == id && c.is_eligible())
+            && state
+                .decoy_candidates
+                .iter()
+                .any(|c| c.cube_id != id && c.is_eligible())
     });
-    let form_ready = state.decoy_candidates.len() >= 2
-        && selected_eligible
+    let form_ready = selected_eligible
         && state.decoy_pin.len() == 4
         && state.decoy_pin.chars().all(|c| c.is_ascii_digit())
         && state.duress_pin.len() == 4

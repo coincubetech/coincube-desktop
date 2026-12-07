@@ -1900,6 +1900,9 @@ pub enum DuressMessage {
     LocalArmPinConfirmChanged(String),
     LocalArmScrubToggled(bool),
     SubmitLocalArm,
+    /// Result of registering this desktop's per-device duress code with Connect
+    /// prior to arming local Cubes on a second desktop.
+    LocalArmCodeRegistered(Result<zeroize::Zeroizing<String>, String>, u64),
     LocalArmComplete(Result<(), String>, u64),
     /// Mainnet cubes + per-cube recovery-kit status, loaded for the duress
     /// intro screen's "set up a Recovery Kit for each Cube" checklist.
@@ -2019,6 +2022,12 @@ impl std::fmt::Debug for DuressMessage {
             LocalArmDecoyCubeSelected(id) => write!(f, "LocalArmDecoyCubeSelected({:?})", id),
             LocalArmScrubToggled(b) => write!(f, "LocalArmScrubToggled({})", b),
             SubmitLocalArm => write!(f, "SubmitLocalArm"),
+            LocalArmCodeRegistered(Ok(_), gen) => {
+                write!(f, "LocalArmCodeRegistered(Ok(<redacted>), {})", gen)
+            }
+            LocalArmCodeRegistered(Err(e), gen) => {
+                write!(f, "LocalArmCodeRegistered(Err({:?}), {})", e, gen)
+            }
             LocalArmComplete(res, gen) => write!(f, "LocalArmComplete({:?}, {})", res, gen),
             CubesLoaded(cubes, gen, seq) => write!(
                 f,
