@@ -220,6 +220,164 @@ mod seed_export_duress_gui_tests {
     }
 
     #[test]
+    fn verified_decoy_unlock_from_secondary_pin_sheet_seals_window_without_duress_screen() {
+        let result = std::thread::Builder::new()
+            .name("decoy-unlock-global-seal".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _enter = runtime.enter();
+                let _guard = crate::app::session::test_guard();
+                let path = std::env::temp_dir()
+                    .join(format!("decoy-global-seal-{}", uuid::Uuid::new_v4()));
+                let (source, _) = crate::app::shell_tests::bitcoin_app(&path);
+                let root = source.datadir().clone();
+                let real_cube_id = source.cube_settings().id.clone();
+                let chain = source.cube_settings().network;
+
+                // Write settings.json containing both the Real Cube and Decoy Cube.
+                let mut decoy = crate::app::settings::CubeSettings::new_with_raw_id(
+                    "decoy-seal-cube".into(),
+                    "Spending".into(),
+                    chain,
+                );
+                let decoy_signer = Box::new(
+                    coincube_core::signer::MasterSigner::generate(chain.bitcoin_network()).unwrap(),
+                );
+                let decoy_fp = decoy_signer.fingerprint(
+                    &coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::signing_only(),
+                );
+                decoy.master_signer_fingerprint = Some(decoy_fp);
+                let btc_dir = path.join(chain.dir_name());
+                std::fs::create_dir_all(&btc_dir).unwrap();
+                std::fs::write(
+                    btc_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+                    serde_json::to_vec_pretty(&crate::app::settings::Settings {
+                        cubes: vec![source.cube_settings().clone(), decoy],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+                let (home, startup) = home::Home::new_for_chain(root, None);
+                drop(startup);
+                let (mut gui, pane_id) = GUI::reviewer_split_app_home_gui(source, home);
+                let sibling_pane = gui.focus.unwrap();
+                let generation = gui.panes.get(pane_id).unwrap().tabs[0]
+                    .app_generation_token()
+                    .unwrap();
+
+                // Open a sibling tab in the other pane, plus preferences_sheet and connect_sheet,
+                // plus an active Real Cube session.
+                let (mut revealing, _) = crate::app::shell_tests::bitcoin_app(&path);
+                revealing.reviewer_show_seed_phrase_for_test();
+                let pane = gui.panes.get_mut(sibling_pane).unwrap();
+                pane.tabs.push(tab::Tab::new(3, tab::State::App(revealing)));
+                pane.focused_tab = 1;
+                gui.preferences_sheet = Some(PreferencesSheet {
+                    origin: OverlayOrigin {
+                        pane: pane_id,
+                        tab_id: 1,
+                        source: tab::PreferencesSource::Home,
+                        focus: None,
+                    },
+                    page: PreferencesPageState::default(),
+                    worldview_changed: None,
+                    about: about::AboutState::default(),
+                    diagnostics: diagnostics::DiagnosticsState::load(
+                        &gui.config.coincube_directory,
+                    ),
+                });
+                let real_pin = format!("{:06}", (std::process::id() % 899_999) + 100_000);
+                crate::app::session::open(
+                    "foreground-seed-reveal",
+                    zeroize::Zeroizing::new(real_pin),
+                );
+
+                let proof = crate::pin_entry::VerifiedDecoyUnlock::for_test(
+                    path.clone(),
+                    real_cube_id,
+                    chain,
+                    "decoy-seal-cube".into(),
+                    None,
+                    decoy_signer,
+                );
+                let pending = gui.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(
+                        1,
+                        tab::Message::AppAsync(
+                            generation,
+                            Box::new(tab::Message::Run(AppMessage::View(
+                                crate::app::view::Message::DuressActivateDecoy(proof),
+                            ))),
+                        ),
+                    ),
+                ));
+
+                // All sibling tabs, sibling panes, and overlay sheets MUST be sealed
+                // immediately — NEVER showing State::DuressActive!
+                let pane = gui.panes.get(pane_id).unwrap();
+                assert_eq!(
+                    pane.tabs.len(),
+                    1,
+                    "sibling tabs must be closed on decoy unlock"
+                );
+                assert_eq!(gui.panes.iter().count(), 1, "sibling panes must be closed");
+                assert!(
+                    !matches!(pane.tabs[0].state, tab::State::DuressActive(_)),
+                    "decoy unlock must NEVER enter State::DuressActive"
+                );
+                assert!(
+                    !matches!(pane.tabs[0].state, tab::State::App(_)),
+                    "Real Cube App tab must be immediately hidden on decoy unlock"
+                );
+                assert!(gui.preferences_sheet.is_none());
+                assert!(gui.connect_sheet.is_none());
+                assert!(
+                    crate::app::session::pin_for("foreground-seed-reveal").is_none(),
+                    "prior Real Cube session must be closed"
+                );
+                assert!(
+                    crate::app::session::unlocked_signer("decoy-seal-cube", decoy_fp).is_some(),
+                    "Decoy Cube unlocked signer must survive sealing"
+                );
+
+                // Remote DuressLockRemote echo during active Decoy Session must be ignored.
+                drop(gui.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(
+                        1,
+                        tab::Message::Run(AppMessage::View(
+                            crate::app::view::Message::DuressLockRemote,
+                        )),
+                    ),
+                )));
+                assert!(
+                    !matches!(
+                        gui.panes.get(pane_id).unwrap().tabs[0].state,
+                        tab::State::DuressActive(_)
+                    ),
+                    "remote duress echo during Decoy Session must NEVER switch to DuressActive"
+                );
+
+                drop(pending);
+                crate::app::session::close();
+                drop(gui);
+                std::fs::remove_dir_all(path).ok();
+            })
+            .unwrap()
+            .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
     fn unlock_duress_hides_foreground_seed_reveal_before_wipe_task_runs() {
         let result = std::thread::Builder::new()
             .name("unlock-duress-immediate-global-seal".into())
@@ -1322,8 +1480,8 @@ impl GUI {
         {
             return Task::none();
         }
-        let (target_pane, target_tab) = self.emergency_duress_target(pane_id, tab_id, root, chain);
-        let task = self
+        let (target_pane, target_tab) = self.emergency_decoy_target(pane_id, tab_id, root, chain);
+        let (admitted, task) = self
             .panes
             .get_mut(target_pane)
             .unwrap()
@@ -1332,8 +1490,91 @@ impl GUI {
             .find(|tab| tab.id == target_tab)
             .unwrap()
             .activate_verified_decoy_unlock(proof);
-        self.seal_verified_seed_export_duress_surface(target_pane, target_tab);
+        if admitted {
+            self.seal_decoy_session_surface(target_pane, target_tab);
+        }
         task.map(move |message| Message::Pane(target_pane, pane::Message::tab(target_tab, message)))
+    }
+
+    /// Selects a live target tab for Stealth Decoy Session activation. Unlike
+    /// [`Self::emergency_duress_target`], if no tab exists it installs a
+    /// neutral [`tab::State::Home`] tab — NEVER [`tab::State::DuressActive`].
+    fn emergency_decoy_target(
+        &mut self,
+        pane_id: pane_grid::Pane,
+        tab_id: usize,
+        root: &std::path::Path,
+        chain: crate::chain::ChainId,
+    ) -> (pane_grid::Pane, usize) {
+        if self
+            .panes
+            .get(pane_id)
+            .is_some_and(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+        {
+            return (pane_id, tab_id);
+        }
+        let mut target = self
+            .panes
+            .iter()
+            .find_map(|(id, pane)| pane.tabs.first().map(|tab| (*id, tab.id)));
+        if target.is_none() {
+            let datadir = CoincubeDirectory::new(root.to_path_buf());
+            let (home, _unused_cmd) =
+                crate::home::Home::new(datadir, Some(chain.bitcoin_network()));
+            let state = tab::State::Home(home);
+            let other_pane = self.panes.iter().next().map(|(id, _)| *id);
+            if let Some(pane) = self.panes.get_mut(pane_id) {
+                let emergency_id = usize::MAX;
+                pane.tabs.push(tab::Tab::new(emergency_id, state));
+                pane.focused_tab = pane.tabs.len() - 1;
+                target = Some((pane_id, emergency_id));
+            } else if let Some(other_id) = other_pane {
+                let pane = self.panes.get_mut(other_id).expect("pane still exists");
+                let emergency_id = usize::MAX;
+                pane.tabs.push(tab::Tab::new(emergency_id, state));
+                pane.focused_tab = pane.tabs.len() - 1;
+                target = Some((other_id, emergency_id));
+            } else {
+                let (panes, new_pane) = pane_grid::State::new(pane::Pane::new_with_tab(state));
+                self.panes = panes;
+                self.focus = Some(new_pane);
+                target = Some((new_pane, 1));
+            }
+        }
+        target.expect("emergency decoy target was installed")
+    }
+
+    /// Seals the window immediately after an admitted Stealth Decoy Session
+    /// unlock: closes all sibling tabs across all panes, closes empty panes,
+    /// clears `preferences_sheet` and `connect_sheet`, and focuses the target
+    /// Decoy Session tab.
+    ///
+    /// Prior Real Cube session secrets were already cleared by
+    /// `app::session::close()` inside `Tab::activate_decoy_session` BEFORE
+    /// storing the Decoy Cube's unlocked signer, so this method intentionally
+    /// does NOT call `app::session::close()` again.
+    fn seal_decoy_session_surface(&mut self, pane_id: pane_grid::Pane, tab_id: usize) {
+        let mut empty_panes = Vec::new();
+        for (&other_id, pane) in self.panes.iter_mut() {
+            pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
+            if other_id != pane_id && pane.tabs.is_empty() {
+                empty_panes.push(other_id);
+            }
+        }
+        for empty in empty_panes {
+            self.panes.close(empty);
+        }
+        if let Some(pane) = self.panes.get_mut(pane_id) {
+            pane.focused_tab = pane
+                .tabs
+                .iter()
+                .position(|tab| tab.id == tab_id)
+                .unwrap_or(0);
+        }
+        self.focus = Some(pane_id);
+        self.preferences_sheet = None;
+        self.connect_sheet = None;
+        self.publish_preferences_sheet();
     }
 
     fn emergency_duress_target(
@@ -2483,6 +2724,18 @@ impl GUI {
             };
             return Break(self.route_verified_seed_export_duress(pane_id, tab_id, proof));
         }
+        if let tab::Message::Run(AppMessage::View(
+            crate::app::view::Message::DuressActivateDecoy(_),
+        )) = message.as_ref()
+        {
+            let tab::Message::Run(AppMessage::View(
+                crate::app::view::Message::DuressActivateDecoy(proof),
+            )) = *message
+            else {
+                unreachable!()
+            };
+            return Break(self.route_verified_decoy_unlock(pane_id, tab_id, proof));
+        }
         let current = self
             .panes
             .get(pane_id)
@@ -2743,24 +2996,30 @@ impl GUI {
                     tab::Message::PinEntry(
                         crate::pin_entry::Message::Classified(_, Ok(crate::pin_entry::Verdict::DecoyUnlock(_)))
                             | crate::pin_entry::Message::ForkClassified(_, Ok(crate::pin_entry::Verdict::DecoyUnlock(_)))
-                    )
+                            | crate::pin_entry::Message::DecoyUnlockDetected(_)
+                    ) | tab::Message::Run(AppMessage::View(
+                        crate::app::view::Message::DuressActivateDecoy(_)
+                    ))
                 )
         ) {
             let Message::Pane(pane_id, pane::Message::Tab(tab_id, inner)) = message else {
                 unreachable!()
             };
-            let tab::Message::PinEntry(classified) = *inner else {
-                unreachable!()
-            };
-            let proof = match classified {
-                crate::pin_entry::Message::Classified(
-                    _,
-                    Ok(crate::pin_entry::Verdict::DecoyUnlock(proof)),
+            let proof = match *inner {
+                tab::Message::PinEntry(
+                    crate::pin_entry::Message::Classified(
+                        _,
+                        Ok(crate::pin_entry::Verdict::DecoyUnlock(proof)),
+                    )
+                    | crate::pin_entry::Message::ForkClassified(
+                        _,
+                        Ok(crate::pin_entry::Verdict::DecoyUnlock(proof)),
+                    )
+                    | crate::pin_entry::Message::DecoyUnlockDetected(proof),
                 )
-                | crate::pin_entry::Message::ForkClassified(
-                    _,
-                    Ok(crate::pin_entry::Verdict::DecoyUnlock(proof)),
-                ) => proof,
+                | tab::Message::Run(AppMessage::View(
+                    crate::app::view::Message::DuressActivateDecoy(proof),
+                )) => proof,
                 _ => unreachable!(),
             };
             return Break(self.route_verified_decoy_unlock(pane_id, tab_id, proof));
@@ -3568,6 +3827,14 @@ impl GUI {
                 crate::app::view::Message::DuressLockRemote
             ))
         );
+        if remote
+            && crate::services::duress::decoy::active_decoy_cube_id(
+                self.config.coincube_directory.path(),
+            )
+            .is_some()
+        {
+            return Task::none();
+        }
         let result = {
             let Some(pane) = self.panes.get_mut(pane_id) else {
                 return Task::none();

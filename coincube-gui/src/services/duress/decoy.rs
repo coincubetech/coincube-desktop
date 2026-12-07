@@ -180,10 +180,13 @@ pub fn scrub_real_cubes_preserving_decoy(
             .and_then(|name| MnemonicFileName::from_str(name).ok())
             .map(|parsed| parsed.fingerprint)
     });
+    let decoy_wallet_is_legacy = decoy_settings
+        .vault_wallet_id
+        .as_ref()
+        .is_some_and(crate::app::settings::WalletId::is_legacy);
     let decoy_wallet_dir_name = decoy_settings
         .vault_wallet_id
         .as_ref()
-        .filter(|wid| !wid.is_legacy())
         .map(ToString::to_string);
     let decoy_spark_dir_name = decoy_fp.map(|fp| fp.to_string());
 
@@ -209,8 +212,15 @@ pub fn scrub_real_cubes_preserving_decoy(
     for dir_name in DECOY_CHAIN_NON_DECOY_DIRS {
         obliterate_if_present(&decoy_chain_dir.join(dir_name), &mut report);
     }
-    for file_name in CHAIN_NON_DECOY_FILES {
-        obliterate_file_and_wiping(&decoy_chain_dir.join(file_name), &mut report);
+    if decoy_wallet_is_legacy {
+        // Legacy wallets store `coincubed.sqlite3*`, `daemon.toml`, and
+        // `coincubed_watchonly_wallet` directly at `<decoy_chain_dir>/`;
+        // preserve them when the Decoy Cube owns the legacy Vault.
+        obliterate_file_and_wiping(&decoy_chain_dir.join("connect_transport_key"), &mut report);
+    } else {
+        for file_name in CHAIN_NON_DECOY_FILES {
+            obliterate_file_and_wiping(&decoy_chain_dir.join(file_name), &mut report);
+        }
     }
     obliterate_if_present(
         &wiping_companion_path(&decoy_chain_dir.join(SETTINGS_FILE_NAME)),
@@ -896,6 +906,94 @@ mod tests {
         // mnemonics/ and spark/ were NOT blindly wiped!
         assert!(seed_path.exists());
         assert!(spark_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scrub_preserves_legacy_vault_decoy_cube_root_files_and_scrubs_real_vault() {
+        use crate::app::settings::WalletId;
+
+        let root = temp_dir("legacy-decoy-vault");
+        let real_fp = Fingerprint::from([0x11, 0x22, 0x33, 0x44]);
+        let decoy_fp = Fingerprint::from([0xaa, 0xbb, 0xcc, 0xdd]);
+        let real_wid = WalletId::new(real_fp.to_string(), Some(100));
+        // Legacy wallet (`timestamp == None`): daemon stores sqlite3/toml/watchonly
+        // directly under `<chain_dir>/` AND may hold `data/legacy`.
+        let decoy_legacy_wid = WalletId::new(decoy_fp.to_string(), None);
+        assert!(decoy_legacy_wid.is_legacy());
+
+        let mut real = CubeSettings::new("Real".to_string(), ChainId::Bitcoin);
+        real.id = "real-legacy-peer".to_string();
+        real.master_signer_fingerprint = Some(real_fp);
+        real.vault_wallet_id = Some(real_wid.clone());
+
+        let mut decoy = CubeSettings::new("Legacy Decoy".to_string(), ChainId::Bitcoin);
+        decoy.id = "decoy-legacy-vault".to_string();
+        decoy.master_signer_fingerprint = Some(decoy_fp);
+        decoy.vault_wallet_id = Some(decoy_legacy_wid.clone());
+
+        let settings = Settings {
+            cubes: vec![real.clone(), decoy.clone()],
+            ..Default::default()
+        };
+        write_file(
+            &root.join("bitcoin").join(SETTINGS_FILE_NAME),
+            &serde_json::to_vec_pretty(&settings).unwrap(),
+        );
+
+        let btc_dir = root.join("bitcoin");
+        let decoy_sqlite = btc_dir.join("coincubed.sqlite3");
+        let decoy_sqlite_wal = btc_dir.join("coincubed.sqlite3-wal");
+        let decoy_daemon_toml = btc_dir.join("daemon.toml");
+        let decoy_watchonly = btc_dir
+            .join("coincubed_watchonly_wallet")
+            .join("wallet.dat");
+        let decoy_data_legacy = btc_dir
+            .join("data")
+            .join(decoy_legacy_wid.to_string())
+            .join("state.bin");
+        let real_data = btc_dir
+            .join("data")
+            .join(real_wid.to_string())
+            .join("coincubed.sqlite3");
+        let transport_key = btc_dir.join("connect_transport_key");
+        let real_seed = btc_dir.join("mnemonics").join(format!(
+            "mnemonic-{real_fp}-{MASTER_SEED_LABEL}1700000000-1700000000.txt"
+        ));
+        let decoy_seed = btc_dir.join("mnemonics").join(format!(
+            "mnemonic-{decoy_fp}-{MASTER_SEED_LABEL}1700000000-1700000000.txt"
+        ));
+
+        write_file(&decoy_sqlite, b"DECOY-LEGACY-DB");
+        write_file(&decoy_sqlite_wal, b"DECOY-LEGACY-WAL");
+        write_file(&decoy_daemon_toml, b"DECOY-LEGACY-DAEMON");
+        write_file(&decoy_watchonly, b"DECOY-LEGACY-WATCHONLY");
+        write_file(&decoy_data_legacy, b"DECOY-LEGACY-DATA-SUBDIR");
+        write_file(&real_data, b"REAL-VAULT-DB");
+        write_file(&transport_key, b"CONNECT-TRANSPORT-KEY");
+        write_file(&real_seed, b"REAL-SEED");
+        write_file(&decoy_seed, b"DECOY-SEED");
+
+        let shredder = RecordingShredder::new();
+        let report = scrub_real_cubes_preserving_decoy(&root, "decoy-legacy-vault", &[], &shredder);
+
+        assert!(
+            report.is_clean(),
+            "legacy decoy selective scrub must be clean: {:?}",
+            report
+        );
+        // Legacy Decoy Vault files MUST survive untouched!
+        assert!(decoy_sqlite.exists());
+        assert!(decoy_sqlite_wal.exists());
+        assert!(decoy_daemon_toml.exists());
+        assert!(decoy_watchonly.exists());
+        assert!(decoy_data_legacy.exists());
+        assert!(decoy_seed.exists());
+        // Real Cube material and Connect transport key MUST be scrubbed!
+        assert!(!real_data.exists());
+        assert!(!real_seed.exists());
+        assert!(!transport_key.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

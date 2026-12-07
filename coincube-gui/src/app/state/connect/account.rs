@@ -5350,6 +5350,13 @@ impl ConnectAccountPanel {
         }
         match outcome {
             DuressCheckOutcome::Ok(s) if s.active => {
+                // Stealth Decoy Session: never expose the active duress
+                // recovery screen, countdown timer, or all-clear prompt while
+                // the Decoy Session is active. Admit normally (with all duress
+                // UI suppressed by `show_duress() == false`).
+                if self.is_decoy_session_active() {
+                    return self.admit_sign_in_after_duress_check(s, seen);
+                }
                 // This signed-in device is the trusted recovery vehicle:
                 // show the all-clear entry. Do NOT persist
                 // DuressLocalState.active here — the launch reconcile
@@ -7239,6 +7246,11 @@ impl ConnectAccountPanel {
         active: bool,
         unlock_at: Option<chrono::DateTime<chrono::Utc>>,
     ) {
+        // Stealth Decoy Session: never enter `DuressRecovery` while decoy mode
+        // is active, so no recovery prompt or countdown ever blows decoy cover.
+        if self.is_decoy_session_active() {
+            return;
+        }
         if active && !matches!(self.step, ConnectFlowStep::DuressRecovery { .. }) {
             // Tear down any open enrollment wizard before
             // routing to recovery: recovery supersedes it,
@@ -17408,5 +17420,53 @@ mod logout_revocation_tests {
         assert!(del_401.client.token().is_none());
 
         logout_mock.assert_hits(0);
+    }
+
+    #[test]
+    fn decoy_session_suppresses_duress_recovery_on_sign_in_and_active_duress_entry() {
+        use crate::services::coincube::{DuressCheckOutcome, DuressState};
+        use crate::services::duress::DuressLocalState;
+
+        let dir = tempfile::tempdir().unwrap();
+        DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_session_active: true,
+            decoy_cube_id: Some("decoy-connect-1".into()),
+            ..Default::default()
+        }
+        .save(dir.path())
+        .unwrap();
+
+        let mut panel = ConnectAccountPanel::new();
+        panel.duress_datadir_override = Some(dir.path().to_path_buf());
+        panel.step = ConnectFlowStep::CheckingDuress {
+            status: DuressGateStatus::Checking,
+        };
+        assert!(panel.is_decoy_session_active());
+        assert!(!panel.show_duress());
+
+        let gen = panel.session_generation;
+        let active_state = DuressState {
+            enrolled: true,
+            active: true,
+            unlock_at: Some(chrono::Utc::now() + chrono::Duration::hours(24)),
+            this_device_registered: true,
+        };
+        let _ =
+            panel.apply_sign_in_duress_check(DuressCheckOutcome::Ok(active_state), gen, 0, None);
+        assert!(
+            !matches!(panel.step, ConnectFlowStep::DuressRecovery { .. }),
+            "apply_sign_in_duress_check must NEVER enter DuressRecovery during Decoy Session"
+        );
+
+        panel.enter_recovery_for_active_duress(
+            true,
+            Some(chrono::Utc::now() + chrono::Duration::hours(24)),
+        );
+        assert!(
+            !matches!(panel.step, ConnectFlowStep::DuressRecovery { .. }),
+            "enter_recovery_for_active_duress must NEVER enter DuressRecovery during Decoy Session"
+        );
     }
 }

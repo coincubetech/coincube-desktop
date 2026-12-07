@@ -517,9 +517,6 @@ impl App {
                 // follows this write. Operations re-read the file at each
                 // step, so they keep `active`.
                 let _file = crate::services::duress::lock_state_file();
-                // Before the write, so that a clear which arrived before
-                // this lock and is written after it leaves the lock alone.
-                crate::services::duress::remote_lock_written(&root, order);
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
                     Err(e) => {
@@ -527,9 +524,32 @@ impl App {
                             "[CONNECT GRPC] reading duress state failed; \
                              not overwriting: {e}"
                         );
-                        return;
+                        crate::services::duress::remote_lock_written(&root, order);
+                        return true;
                     }
                 };
+                // Stealth Decoy Session: never blow decoy cover on a remote
+                // `DuressActivated` echo (including this desktop's own silent
+                // activation POST). Update `unlock_at` quietly if present, do
+                // NOT set `remote_lock = true`, and suppress `DuressLockRemote`.
+                if st.decoy_session_active {
+                    if unlock_at.is_some() {
+                        st.unlock_at = unlock_at;
+                        for attempt in 1..=3 {
+                            match st.save(&root) {
+                                Ok(()) => break,
+                                Err(e) => log::warn!(
+                                    "[CONNECT GRPC] persist decoy unlock_at \
+                                     attempt {attempt}/3 failed: {e}"
+                                ),
+                            }
+                        }
+                    }
+                    return false;
+                }
+                // Before the write, so that a clear which arrived before
+                // this lock and is written after it leaves the lock alone.
+                crate::services::duress::remote_lock_written(&root, order);
                 st.active = true;
                 st.unlock_at = unlock_at;
                 // The locked screen then trusts only this account's saved
@@ -549,8 +569,15 @@ impl App {
                         ),
                     }
                 }
+                true
             },
-            |_| Message::View(view::Message::DuressLockRemote),
+            |should_lock| {
+                if should_lock {
+                    Message::View(view::Message::DuressLockRemote)
+                } else {
+                    Message::CacheUpdated
+                }
+            },
         )
     }
 
@@ -1780,5 +1807,51 @@ mod remote_duress_tests {
         assert!(!DuressLocalState::load(&root.0).unwrap().active);
         run(lock);
         assert!(DuressLocalState::load(&root.0).unwrap().active);
+    }
+
+    #[test]
+    fn remote_duress_activated_during_decoy_session_suppresses_loud_lock_and_updates_unlock_at() {
+        let root = TempRoot::new("remote-duress-during-decoy-session");
+        enrolled_as_3(&root);
+        let mut st = DuressLocalState::load(&root.0).unwrap();
+        st.active = true;
+        st.decoy_session_active = true;
+        st.decoy_cube_id = Some("decoy-cube-echo".into());
+        st.remote_lock = false;
+        st.unlock_at = None;
+        st.save(&root.0).unwrap();
+
+        let app = signed_in_app(&root);
+        let unlock_at = Some(chrono::Utc::now() + chrono::Duration::hours(24));
+        let task = app.handle_connect_duress_activated(unlock_at, "desktop".into());
+        let messages: Vec<super::Message> = {
+            use iced::futures::StreamExt;
+            let mut out = Vec::new();
+            if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                iced::futures::executor::block_on(async {
+                    while let Some(action) = stream.next().await {
+                        if let iced_runtime::Action::Output(msg) = action {
+                            out.push(msg);
+                        }
+                    }
+                });
+            }
+            out
+        };
+
+        // Must NOT emit `DuressLockRemote` (which would blow decoy cover into
+        // `State::DuressActive`); emits neutral `Message::CacheUpdated` instead.
+        assert!(
+            !messages.iter().any(|m| matches!(
+                m,
+                crate::app::Message::View(crate::app::view::Message::DuressLockRemote)
+            )),
+            "DuressActivated echo during Decoy Session must NEVER emit DuressLockRemote"
+        );
+        let after = DuressLocalState::load(&root.0).unwrap();
+        assert!(after.active);
+        assert!(after.decoy_session_active);
+        assert!(!after.remote_lock);
+        assert!(after.unlock_at.is_some());
     }
 }
