@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 
 const MAX_RECEIPT_BYTES = 4096;
 const MAX_RECEIPT_AGE_MS = 2000;
+const MAX_ACTION_SAMPLE_AGE_MS = 160;
 const MAX_FOCUS_STEPS = 24;
 const MAX_ADVISORY_SCROLLS = 6;
 const OBSERVATION_ATTEMPTS = 25;
@@ -44,6 +45,8 @@ export function validReceipt(receipt, pid, now) {
   const age = now - receipt?.written_unix_ms;
   return receipt?.version === 1 && receipt.pid === pid &&
     Number.isSafeInteger(receipt.sequence) && receipt.sequence >= 0 &&
+    /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(receipt.boot_id) &&
+    typeof receipt.owns_foreground === 'boolean' &&
     Number.isSafeInteger(receipt.written_unix_ms) && age >= 0 && age <= MAX_RECEIPT_AGE_MS &&
     receipt.layout?.ambiguous === false && Boolean(receipt.layout.controls && receipt.layout.bounds);
 }
@@ -60,7 +63,7 @@ async function observe(profile, pid) {
     requireControl(bytesRead === stat.size);
     const receipt = JSON.parse(bytes.subarray(0, bytesRead).toString('utf8'));
     requireControl(validReceipt(receipt, pid, Date.now()));
-    return {sequence: receipt.sequence, layout: receipt.layout};
+    return receipt;
   } finally {
     await handle.close();
   }
@@ -74,14 +77,9 @@ export function observedTransition(role, before, after) {
     (!transition.reveals || (!before.controls[transition.reveals] && after.controls[transition.reveals])));
 }
 
-export function registrationNumber(record) {
-  return /^ASN:(0x[0-9a-f]+-0x[0-9a-f]+)(?:-"[A-Za-z0-9_]+")?:$/i.exec(record)?.[1];
-}
-
-async function foregroundMatches(registration, pid) {
-  const front = await publicCommand('/usr/bin/lsappinfo', ['front']);
-  if (registrationNumber(front) !== registration) return false;
-  return await publicCommand('/usr/bin/lsappinfo', ['info', '-only', 'pid', front]) === `"pid"=${pid}`;
+export function freshForeground(receipt, after, now) {
+  return receipt.owns_foreground === true && receipt.written_unix_ms > after &&
+    now >= receipt.written_unix_ms && now - receipt.written_unix_ms <= MAX_ACTION_SAMPLE_AGE_MS;
 }
 
 async function assertDirectory(directory) {
@@ -118,26 +116,15 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   const bundleId = `io.coincube.desktop.qa.controls.${scope}`;
   const title = `COINCUBE QA Recovery ${scope}`;
   await publicCommand('/usr/bin/codesign', ['--verify', '--strict', bundle]);
-
-  const find = () => publicCommand('/usr/bin/lsappinfo', ['find', `pid=${pid}`]);
-  const registration = registrationNumber(await find());
-  requireControl(registration);
-  const expectedIdentity = [
-    `"pid"=${pid}`,
-    `"CFBundleIdentifier"=${JSON.stringify(bundleId)}`,
-    `"LSBundlePath"=${JSON.stringify(bundle)}`,
-    `"CFBundleExecutablePath"=${JSON.stringify(image)}`,
-  ].join('\n');
-  async function assertProcess() {
-    const current = await find();
-    requireControl(registrationNumber(current) === registration);
-    const identity = await publicCommand('/usr/bin/lsappinfo', [
-      'info', '-only', 'pid,bundleid,bundlepath,executablepath', current,
-    ]);
-    requireControl(identity === expectedIdentity);
+  const signature = await execute('/usr/bin/codesign', ['-d', '--verbose=2', bundle],
+    {timeout: 1800, maxBuffer: 4096});
+  requireControl(signature.stderr.split('\n').includes(`Identifier=${bundleId}`));
+  const bootId = (await observe(profile, pid)).boot_id;
+  async function sample() {
+    const receipt = await observe(profile, pid);
+    requireControl(receipt.boot_id === bootId);
+    return receipt;
   }
-  await assertProcess();
-  await observe(profile, pid);
   const app = await cua.getApp(bundleId);
 
   async function assertWindow() {
@@ -152,13 +139,19 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   }
 
   async function ensureReceivingWindow() {
-    await assertProcess();
     const window = await assertWindow();
-    if (!await foregroundMatches(registration, pid)) {
+    if (!(await sample()).owns_foreground) {
       await app.performSecondaryAction(window, 'Raise');
       await assertWindow();
     }
-    requireControl(await foregroundMatches(registration, pid));
+    // Use a foreground observation made after the actual AX window check.
+    const after = Date.now();
+    for (let attempt = 0; attempt < OBSERVATION_ATTEMPTS; attempt++) {
+      const receipt = await sample();
+      if (freshForeground(receipt, after, Date.now())) return receipt;
+      await delay(40);
+    }
+    throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE');
   }
 
   let inUse = false;
@@ -168,12 +161,9 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
     try {
       const transition = NAVIGATION[role];
       const control = transition.target ?? role;
-      const sample = () => observe(profile, pid);
       async function interact(action, beforePress, afterPress = () => true) {
-        await ensureReceivingWindow();
-        const before = await sample();
+        const before = await ensureReceivingWindow();
         requireControl(before.layout.stage === transition.from && beforePress(before.layout));
-        requireControl(await foregroundMatches(registration, pid));
         await action(before.layout);
         await app.getAXState({emit: false});
         for (let attempt = 0; attempt < OBSERVATION_ATTEMPTS; attempt++) {

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { observedTransition, registrationNumber, validReceipt } from './recovery_controls.mjs';
+import { freshForeground, observedTransition, validReceipt } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
   const receipt = {
     version: 1, pid: 321, sequence: 10, written_unix_ms: now - 100,
+    boot_id: '7c978e3b-6ca4-4e2a-b673-c8028ad4c5f0', owns_foreground: true,
     layout: {ambiguous: false, controls: {}, bounds: {}},
   };
   assert.equal(validReceipt(receipt, 321, now), true);
@@ -55,10 +56,10 @@ test('requires the selected chain to match the native Testnet choice', () => {
 });
 
 
-test('binds named and frontmost LaunchServices records to the same original registration', () => {
-  assert.equal(registrationNumber('ASN:0x0-0x3ee4de0f-"COINCUBE_QA_Controls":'),
-    registrationNumber('ASN:0x0-0x3ee4de0f:'));
-  assert.notEqual(registrationNumber('ASN:0x0-0x3ee4de0f:'),
-    registrationNumber('ASN:0x0-0x3ee4de10:'));
-  assert.equal(registrationNumber('unknown owner'), undefined);
+test('requires a prompt new affirmative native foreground sample before input', () => {
+  const receipt = {written_unix_ms: 1000, owns_foreground: true};
+  assert.equal(freshForeground(receipt, 999, 1040), true);
+  assert.equal(freshForeground(receipt, 1000, 1040), false);
+  assert.equal(freshForeground(receipt, 999, 1300), false);
+  assert.equal(freshForeground({ ...receipt, owns_foreground: false }, 999, 1040), false);
 });

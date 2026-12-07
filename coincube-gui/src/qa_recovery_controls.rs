@@ -23,6 +23,7 @@ struct Session {
     profile: PathBuf,
     connect_service: String,
     title: String,
+    boot_id: uuid::Uuid,
 }
 
 impl Session {
@@ -33,6 +34,7 @@ impl Session {
             profile: profile.to_owned(),
             connect_service: format!("io.coincube.desktop.qa.connect.{scope}"),
             title: format!("COINCUBE QA Recovery {}", &profile_scope[..16]),
+            boot_id: uuid::Uuid::new_v4(),
         }
     }
 }
@@ -334,13 +336,16 @@ pub(crate) fn publish(layout: Layout) -> std::io::Result<()> {
         version: u8,
         pid: u32,
         sequence: u64,
+        boot_id: uuid::Uuid,
         written_unix_ms: u64,
+        owns_foreground: bool,
         layout: Layout,
     }
 
     let Some(session) = SESSION.get() else {
         return Ok(());
     };
+    let owns_foreground = crate::app::settings::system_accessibility::owns_foreground();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(std::io::Error::other)?;
@@ -349,7 +354,9 @@ pub(crate) fn publish(layout: Layout) -> std::io::Result<()> {
         version: 1,
         pid: std::process::id(),
         sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        boot_id: session.boot_id,
         written_unix_ms,
+        owns_foreground,
         layout,
     };
     let mut file = tempfile::NamedTempFile::new_in(&session.profile)?;
