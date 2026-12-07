@@ -37,7 +37,8 @@ REPLY_FIELDS = {
     "unlock": {"process", "new_pin_used", "cube_open", "vault_open"},
     "funding": {"process", "wallet_recognized", "funding_facility", "chain_oracle_verified", "injected_utxo"},
     "sign_export": {"process", "gui_sign_clicked", "ready_visible", "partial_signature_visible", "self_transfer",
-                    "native_save_dialog", "broadcast_clicked", "receive_index", "change_index", "connect_route"},
+                    "native_save_dialog", "broadcast_clicked", "receive_index", "change_index", "connect_route",
+                    "connect_issuer_receipt_sha256"},
     "retain": {"all_owned_processes_exited", "profiles_retained", "funded_roots_retained", "personal_keys_untouched", "credential_namespace"},
 }
 COMMON_REPLY = {"request_sha256", "scope", "session", "chain", "stage", "nonce", "broadcast", "evidence_source", "gui_action", "sensitive_output_logged", "screenshots_of_secrets", "observation_sha256"}
@@ -354,6 +355,12 @@ class GuiRecovery:
         self.save(chain, "derivation", {"receive_index": reply["receive_index"], "change_index": reply["change_index"]})
         raw = private_read(self.directory(chain) / "gui-signed.psbt")
         self.save(chain, "export_sha256", hashlib.sha256(raw).hexdigest())
+        if "connect_issuer_receipt_sha256" in reply:
+            require(route is not None, "CONNECT_ISSUER")
+            receipt = self.directory(chain) / "restored" / "qa-connect-issuer-current.json"
+            evidence_sha256 = hashlib.sha256(private_read(receipt)).hexdigest()
+            require(evidence_sha256 == reply["connect_issuer_receipt_sha256"], "CONNECT_ISSUER")
+            self.save(chain, "connect_issuer_receipt_sha256", evidence_sha256)
 
     def stage_verify(self, chain):
         identity = self.state(chain)["identity"]

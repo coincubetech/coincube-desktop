@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { freshForeground, observedAfterAction, observedTransition, requestFixtureActivation, validReceipt, waitForForeground } from './recovery_controls.mjs';
+import { freshForeground, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -183,4 +184,22 @@ test('restore entry is verified on the selected chain using that chain’s actua
   assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, file), false);
   assert.equal(observedTransition('open_blake2b_connect_kit', bitcoin, connect), false);
   assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, {...connect, chain: bitcoin.chain}), false);
+});
+
+test('binds protected input to the exact Cube, chain, file and installer instance', () => {
+  const cubeId = '150dbca2-551d-4828-8d93-664857c1a750';
+  const fileSha256 = 'a'.repeat(64);
+  const fixture = {chain: 'testnet4', cubeId, fileSha256};
+  const kit = {instance: 4, cube_sha256: createHash('sha256').update(cubeId).digest('hex'),
+    file_sha256: fileSha256, password_empty: true};
+  const state = {chain: 'testnet4', kit_restore: kit};
+  assert.equal(sameProtectedKit(state, fixture, 4), true);
+  assert.equal(sameProtectedKit(state, fixture, 5), false);
+  assert.equal(sameProtectedKit(state, {...fixture, fileSha256: 'b'.repeat(64)}), false);
+  assert.equal(sameProtectedKit(state, {...fixture, cubeId: '00cd8c28-535a-46f6-be4f-7ed21da36c2d'}), false);
+  const cloudState = {chain: 'bitcoin_blake2b_testnet4', kit_restore: {...kit, file_sha256: null}};
+  const cloud = {...fixture, chain: 'bitcoin-blake2b-testnet4', fileSha256: null};
+  assert.equal(sameProtectedKit(cloudState, cloud, 4), true);
+  assert.equal(sameProtectedKit(cloudState, fixture, 4), false);
+  assert.equal(sameProtectedKit(cloudState, {...cloud, fileSha256}, 4), false);
 });

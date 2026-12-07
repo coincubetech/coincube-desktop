@@ -19,6 +19,10 @@ const ACTIVATION_RETRY_MS = 2000;
 const SIGNATURE_COMMAND_TIMEOUT_MS = 6000;
 const OBSERVATION_POLL_MS = 40;
 const MAX_FOCUS_STEPS = 24;
+const KIT_OPEN_WAIT_MS = 30000;
+const SHA256 = /^[a-f0-9]{64}$/;
+const CUBE_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const SIGNED_QA_TEAM = 'anchor apple generic and certificate leaf[subject.OU] = "8UVR249AD5"';
 const MAX_ADVISORY_SCROLLS = 6;
 const OBSERVATION_ATTEMPTS = 25;
 const NAVIGATION = Object.freeze({
@@ -84,6 +88,18 @@ async function observe(profile, pid) {
   } finally {
     await handle.close();
   }
+}
+
+export function sameProtectedKit(layout, fixture, instance) {
+  const kit = layout.kit_restore;
+  return Boolean(kit && ['testnet4', 'bitcoin-blake2b-testnet4'].includes(fixture.chain) &&
+    CUBE_UUID.test(fixture.cubeId) && layout.chain === fixture.chain.replaceAll('-', '_') &&
+    Number.isSafeInteger(kit.instance) && kit.instance > 0 &&
+    (instance === undefined || kit.instance === instance) &&
+    kit.cube_sha256 === createHash('sha256').update(fixture.cubeId).digest('hex') &&
+    (fixture.chain === 'testnet4'
+      ? SHA256.test(fixture.fileSha256) && kit.file_sha256 === fixture.fileSha256
+      : fixture.fileSha256 === null && kit.file_sha256 === null));
 }
 
 function atTransitionStart(transition, layout) {
@@ -218,7 +234,111 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   }
 
   let inUse = false;
-  return async role => {
+  let protectedAttempted = false;
+  async function openProtectedKit(fixture, readCredential) {
+    requireControl(fixture && ['testnet4', 'bitcoin-blake2b-testnet4'].includes(fixture.chain));
+    fixture = Object.freeze({chain: fixture.chain, cubeId: fixture.cubeId, fileSha256: fixture.fileSha256});
+    requireControl(!inUse && !protectedAttempted && typeof readCredential === 'function' &&
+      path.basename(profile) === 'restored' && path.basename(root) === fixture.chain);
+    inUse = true;
+    let password;
+    try {
+      // Public navigation can use an ad-hoc QA build. Only the team-signed
+      // fixture app may receive private input.
+      await publicCommand('/usr/bin/codesign', ['--verify', '--strict', '-R', SIGNED_QA_TEAM, bundle]);
+      const initial = (await sample()).layout;
+      requireControl(initial.stage === 'restore_kit_password' &&
+        sameProtectedKit(initial, fixture) && initial.kit_restore.password_empty === true);
+      const instance = initial.kit_restore.instance;
+      const field = 'restore_kit_password';
+      function passwordLayout(receipt, empty) {
+        const layout = receipt.layout;
+        requireControl(layout.stage === 'restore_kit_password' &&
+          sameProtectedKit(layout, fixture, instance) &&
+          layout.kit_restore.password_empty === empty &&
+          typeof layout.controls[field]?.focused === 'boolean');
+        return layout;
+      }
+      for (let step = 0; step < MAX_FOCUS_STEPS; step++) {
+        const before = await ensureReceivingWindow();
+        if (passwordLayout(before, true).controls[field].focused) break;
+        await app.pressKey('Tab');
+        await app.getAXState({emit: false});
+      }
+      requireControl(passwordLayout(await ensureReceivingWindow(), true).controls[field].focused);
+      protectedAttempted = true;
+      password = await readCredential();
+      requireControl(Buffer.isBuffer(password) && password.length >= 16 && password.length <= 128 &&
+        password.every(byte => byte >= 0x21 && byte <= 0x7e));
+
+      // Re-prove focus after the private read, which can wait on Keychain.
+      const before = await ensureReceivingWindow();
+      requireControl(passwordLayout(before, true).controls[field].focused);
+      await app.typeText(password.toString('ascii'));
+      const typedAt = Date.now();
+      password.fill(0);
+      await app.getAXState({emit: false});
+
+      const entered = await ensureReceivingWindow();
+      requireControl(observedAfterAction(entered, before, typedAt) &&
+        passwordLayout(entered, false).controls[field].focused);
+      await app.pressKey('Return');
+      const submittedAt = Date.now();
+      await app.getAXState({emit: false});
+      const deadline = performance.now() + KIT_OPEN_WAIT_MS;
+      while (performance.now() < deadline) {
+        const result = await sample();
+        if (observedAfterAction(result, entered, submittedAt) && result.layout.stage === 'restore_kit_opened') {
+          requireControl(sameProtectedKit(result.layout, fixture, instance));
+          return Object.freeze({chain: fixture.chain, kit_opened: true});
+        }
+        if (result.layout.kit_restore && !sameProtectedKit(result.layout, fixture, instance)) {
+          requireControl(false);
+        }
+        await delay(OBSERVATION_POLL_MS);
+      }
+      requireControl(false);
+    } catch {
+      // Do not echo errors from the helper or transport after private input.
+      throw new Error('GUI_RECOVERY_PROTECTED_KIT_REFUSED');
+    } finally {
+      if (Buffer.isBuffer(password)) password.fill(0);
+      inUse = false;
+    }
+  }
+
+  async function readConnectIssuerProof(chain) {
+    requireControl(!inUse && ['testnet4', 'bitcoin-blake2b-testnet4'].includes(chain) &&
+      path.basename(profile) === 'restored' && path.basename(root) === chain);
+    inUse = true;
+    try {
+      await publicCommand('/usr/bin/codesign', ['--verify', '--strict', '-R', SIGNED_QA_TEAM, bundle]);
+      await assertWindow();
+      await sample(); // Proves this restored profile still belongs to the bound boot.
+      const file = await fs.open(path.join(profile, 'qa-connect-issuer-current.json'),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await file.stat();
+        requireControl(info.isFile() && info.uid === userInfo().uid &&
+          (info.mode & 0o777) === 0o600 && info.nlink === 1 && info.size > 0 && info.size <= 1024);
+        const raw = Buffer.alloc(info.size + 1);
+        const {bytesRead} = await file.read(raw);
+        requireControl(bytesRead === info.size);
+        const evidence = raw.subarray(0, bytesRead);
+        const issuer = JSON.parse(evidence.toString('utf8'));
+        requireControl(Object.keys(issuer).sort().join(',') === 'chain,origin,token_sha256,version' &&
+          issuer.version === 1 && issuer.chain === chain && issuer.origin === 'https://api.coincube.io' &&
+          typeof issuer.token_sha256 === 'string' && SHA256.test(issuer.token_sha256));
+        return createHash('sha256').update(evidence).digest('hex');
+      } finally {
+        await file.close();
+      }
+    } finally {
+      inUse = false;
+    }
+  }
+
+  const perform = async role => {
     requireControl(!inUse && Object.hasOwn(NAVIGATION, role));
     inUse = true;
     try {
@@ -270,4 +390,5 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       inUse = false;
     }
   };
+  return Object.freeze(Object.assign(perform, {openProtectedKit, readConnectIssuerProof}));
 }

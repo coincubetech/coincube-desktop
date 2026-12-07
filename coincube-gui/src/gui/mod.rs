@@ -4391,14 +4391,25 @@ impl GUI {
             Message::QaRecoveryProbe => {
                 let generation = crate::qa_recovery_controls::layout_generation();
                 let (stage, chain) = self.qa_public_recovery_view();
+                let protected_kit = self.qa_protected_kit();
+                let (stage, chain, kit_restore) = match protected_kit {
+                    Some((chain, kit)) => (kit.stage(), Some(chain), Some(kit)),
+                    None => (stage, chain, None),
+                };
                 let preferences = self.preferences.accepted().map(|accepted| {
                     (
                         accepted.preferences.developer_mode,
                         accepted.preferences.bitcoin_blake2b_beta,
                     )
                 });
-                crate::qa_recovery_controls::collect(stage, self.scale_factor(), preferences, chain)
-                    .map(move |layout| Message::QaRecoveryLayout(generation, layout))
+                crate::qa_recovery_controls::collect(
+                    stage,
+                    self.scale_factor(),
+                    preferences,
+                    chain,
+                    kit_restore,
+                )
+                .map(move |layout| Message::QaRecoveryLayout(generation, layout))
             }
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
             Message::QaRecoveryLayout(generation, layout) => {
@@ -4522,6 +4533,18 @@ impl GUI {
                 (Stage::RestoreConnectKit, Some("bitcoin_blake2b_testnet4"))
             }
             _ => (Stage::Unavailable, None),
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_protected_kit(&self) -> Option<(&'static str, crate::qa_recovery_controls::KitRestore)> {
+        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+            return None;
+        }
+        let (_, pane) = self.visible_pane()?;
+        match &pane.tabs.get(pane.focused_tab)?.state {
+            tab::State::Installer(installer) => installer.qa_protected_kit(),
+            _ => None,
         }
     }
 

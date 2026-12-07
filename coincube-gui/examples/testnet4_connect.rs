@@ -99,6 +99,7 @@ mod run {
         descriptor_sha256: String,
         target_device_id: String,
         creator_device_sha256: Option<String>,
+        connect_issuer_receipt_sha256: Option<String>,
         owner_user_id: u32,
         psbt_sha256: String,
     }
@@ -703,6 +704,41 @@ mod run {
         Ok(account)
     }
 
+    fn recovered_account<'a>(
+        cache: &'a ConnectCache,
+        profile: &Path,
+        chain: ChainId,
+        restored: &RestoredVault,
+    ) -> Result<&'a Account> {
+        if let Ok(account) = production_account(cache, true) {
+            return Ok(account);
+        }
+        let account = cache.active_account().ok_or("connect_auth_required")?;
+        check(account.issued_by(None), "connect_wrong_issuer")?;
+        let expected = restored
+            .connect_issuer_receipt_sha256
+            .as_deref()
+            .ok_or("connect_wrong_issuer")?;
+        let token_hash = hex::encode(Sha256::digest(account.tokens.access_token.as_bytes()));
+        let receipt = private_read(&profile.join(format!("qa-connect-issuer-{token_hash}.json")))?;
+        check(
+            hex::encode(Sha256::digest(receipt.as_bytes())) == expected,
+            "connect_wrong_issuer",
+        )?;
+        let receipt: Value = serde_json::from_str(&receipt).map_err(|_| "connect_wrong_issuer")?;
+        check(
+            receipt
+                == json!({
+                    "version": 1,
+                    "chain": chain.api_str(),
+                    "origin": REST,
+                    "token_sha256": token_hash,
+                }),
+            "connect_wrong_issuer",
+        )?;
+        Ok(account)
+    }
+
     async fn execute(input: Input) -> Result<Value> {
         let chain = validate_input(&input)?;
         let (descriptor, psbt, fingerprint) = fixture(&input, chain)?;
@@ -715,7 +751,12 @@ mod run {
         let key = DeviceTransportKey::load_existing_for_integration(&network_dir)
             .map_err(|_| "transport_key_unavailable")?;
         let cache = ConnectCache::from_file(&network_dir).map_err(|_| "connect_auth_required")?;
-        let account = production_account(&cache, input.restored_vault.is_some())?;
+        let account = match &input.restored_vault {
+            Some(restored) => {
+                recovered_account(&cache, Path::new(&input.profile_dir), chain, restored)?
+            }
+            None => production_account(&cache, false)?,
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "clock_error")?
@@ -1042,6 +1083,49 @@ mod run {
             ));
             cache.accounts[0].api_base_url = Some(REST.to_owned());
             assert!(production_account(&cache, true).is_ok());
+        }
+
+        #[test]
+        fn recovered_bridge_rechecks_issuer_receipt_for_the_current_token() {
+            let dir = TempDir::new();
+            let chain = ChainId::BitcoinBlake2bTestnet4;
+            let mut cache: ConnectCache = serde_json::from_value(json!({
+                "active_email": "fixture@example.test",
+                "accounts": [{
+                    "email": "fixture@example.test",
+                    "device_id": "fixture-device",
+                    "tokens": {"access_token": "fixture", "refresh_token": "", "expires_at": 1}
+                }]
+            }))
+            .unwrap();
+            let token_hash = hex::encode(Sha256::digest(b"fixture"));
+            let receipt = json!({
+                "version": 1, "chain": chain.api_str(), "origin": REST, "token_sha256": token_hash,
+            })
+            .to_string();
+            atomic_private_write(
+                &dir.0.join(format!("qa-connect-issuer-{token_hash}.json")),
+                &receipt,
+            )
+            .unwrap();
+            let mut restored: RestoredVault = serde_json::from_value(json!({
+                "cube_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                "master_fingerprint": "12345678",
+                "descriptor_sha256": "a".repeat(64),
+                "target_device_id": "fixture-device",
+                "owner_user_id": 42,
+                "psbt_sha256": "b".repeat(64),
+                "connect_issuer_receipt_sha256": hex::encode(Sha256::digest(receipt.as_bytes())),
+            }))
+            .unwrap();
+
+            assert!(recovered_account(&cache, &dir.0, chain, &restored).is_ok());
+            assert!(recovered_account(&cache, &dir.0, ChainId::Testnet4, &restored).is_err());
+            cache.accounts[0].api_base_url = Some("https://foreign.example.test".to_owned());
+            assert!(recovered_account(&cache, &dir.0, chain, &restored).is_err());
+            cache.accounts[0].api_base_url = None;
+            restored.connect_issuer_receipt_sha256 = Some("f".repeat(64));
+            assert!(recovered_account(&cache, &dir.0, chain, &restored).is_err());
         }
 
         #[test]
@@ -1439,6 +1523,7 @@ mod run {
             .unwrap();
             request.restored_vault = Some(RestoredVault {
                 creator_device_sha256: None,
+                connect_issuer_receipt_sha256: None,
                 cube_uuid: "94bb0e10-88bc-4b21-868f-7c3e4413c971".into(),
                 master_fingerprint: signers[0].fingerprint(&secp),
                 descriptor_sha256: hex::encode(Sha256::digest(descriptor.to_string().as_bytes())),

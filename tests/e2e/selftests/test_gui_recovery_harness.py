@@ -528,3 +528,40 @@ def test_production_issuer_admits_owner_and_vault_checks(monkeypatch, tmp_path, 
         handoff.digest({"email": account["email"], "user_id": 4}), handoff.digest(account["device_id"]),
     )
     assert not replies
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+@pytest.mark.parametrize("tamper", [None, "foreign_origin", "other_token", "other_chain", "other_receipt"])
+def test_restored_issuer_receipt_binds_the_exact_bearer_before_rest(monkeypatch, tmp_path, chain, tamper):
+    from harness import recovered_handoff as handoff
+
+    profile = tmp_path / "restored"
+    network = profile / chain
+    network.mkdir(mode=0o700, parents=True)
+    account = {"email": "fixture@example.test", "device_id": "qa-device",
+               "tokens": {"access_token": "fixture"}}
+    atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
+    token_hash = hashlib.sha256(b"fixture").hexdigest()
+    receipt = {"version": 1, "chain": chain, "origin": handoff.REST, "token_sha256": token_hash}
+    if tamper == "foreign_origin":
+        receipt["origin"] = "https://foreign.example.test"
+    elif tamper == "other_token":
+        receipt["token_sha256"] = "b" * 64
+    elif tamper == "other_chain":
+        receipt["chain"] = next(item for item in gui.CHAINS if item != chain)
+    raw = json.dumps(receipt).encode()
+    atomic_write(profile / f"qa-connect-issuer-{token_hash}.json", raw)
+    proof = hashlib.sha256(raw).hexdigest() if tamper != "other_receipt" else "c" * 64
+
+    class SentToProduction(Exception):
+        pass
+
+    def call(url, *, headers):
+        assert url == handoff.REST + "/api/v1/user"
+        assert headers == {"Authorization": "Bearer fixture"}
+        raise SentToProduction
+
+    monkeypatch.setattr(handoff, "http", call)
+    expected = SentToProduction if tamper is None else Failed
+    with pytest.raises(expected):
+        handoff.desktop_account(profile, {"chain": chain}, {"account_email": account["email"]}, proof)

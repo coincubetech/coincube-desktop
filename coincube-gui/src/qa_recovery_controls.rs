@@ -162,6 +162,10 @@ fn unlink_at(directory: &File, name: &CStr) -> io::Result<()> {
 }
 
 fn write_receipt(directory: &File, receipt: &impl Serialize) -> io::Result<()> {
+    write_receipt_at(directory, RECEIPT_NAME, receipt)
+}
+
+fn write_receipt_at(directory: &File, target: &CStr, receipt: &impl Serialize) -> io::Result<()> {
     let name = CString::new(format!(".qa-recovery-receipt-{}", uuid::Uuid::new_v4()))
         .map_err(io::Error::other)?;
     let mut file = open_at(
@@ -175,7 +179,7 @@ fn write_receipt(directory: &File, receipt: &impl Serialize) -> io::Result<()> {
         file.flush()?;
         let dir = directory.as_raw_fd();
         // SAFETY: both names and the directory descriptor remain live.
-        if unsafe { libc::renameat(dir, name.as_ptr(), dir, RECEIPT_NAME.as_ptr()) } < 0 {
+        if unsafe { libc::renameat(dir, name.as_ptr(), dir, target.as_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -184,6 +188,49 @@ fn write_receipt(directory: &File, receipt: &impl Serialize) -> io::Result<()> {
         let _ = unlink_at(directory, &name);
     }
     result
+}
+
+/// Record the issuing HTTPS origin only at an actual auth response, using
+/// the response URL after network routing. The receipt identifies the token
+/// without containing either bearer or refresh credential.
+pub(crate) fn record_connect_issuer(response_url: &reqwest::Url, access_token: &str) {
+    let Some(session) = SESSION.get() else {
+        return;
+    };
+    if session.profile.file_name().and_then(|name| name.to_str()) != Some("restored") {
+        return;
+    }
+    let chain = session
+        .profile
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    let Some(chain @ ("testnet4" | "bitcoin-blake2b-testnet4")) = chain else {
+        return;
+    };
+    let origin = response_url.origin().ascii_serialization();
+    if origin != "https://api.coincube.io" || access_token.is_empty() {
+        return;
+    }
+    let token_sha256 = sha256::Hash::hash(access_token.as_bytes()).to_string();
+    let name = CString::new(format!("qa-connect-issuer-{token_sha256}.json"))
+        .expect("SHA-256 hex cannot contain a NUL");
+    let receipt = serde_json::json!({
+        "version": 1,
+        "chain": chain,
+        "origin": origin,
+        "token_sha256": token_sha256,
+    });
+    // Publish the pointer only after the token-specific receipt is retained.
+    // The protected actor hashes this public proof at GUI export. The signer
+    // then independently checks the retained source against its current token.
+    let current = CStr::from_bytes_with_nul(b"qa-connect-issuer-current.json\0")
+        .expect("the receipt name is NUL terminated");
+    if let Err(error) = write_receipt_at(&session.profile_directory, &name, &receipt)
+        .and_then(|_| write_receipt_at(&session.profile_directory, current, &receipt))
+    {
+        tracing::warn!(%error, "Unable to record the QA Connect credential issuer");
+    }
 }
 
 const ROOT_WIDGET: &str = "qa.recovery.public_layout";
@@ -203,6 +250,8 @@ pub enum Stage {
     RestoreKitFile,
     RestoreConnectSignIn,
     RestoreConnectKit,
+    RestoreKitPassword,
+    RestoreKitOpened,
     CreateForm,
     CreateBackupChoice,
 }
@@ -213,7 +262,9 @@ impl Stage {
             Self::Unavailable
             | Self::RestoreKitFile
             | Self::RestoreConnectSignIn
-            | Self::RestoreConnectKit => &[],
+            | Self::RestoreConnectKit
+            | Self::RestoreKitPassword
+            | Self::RestoreKitOpened => &[],
             Self::ColdcardAdvisory | Self::BitboxAdvisory => &[(
                 "tenshu.launcher.advisory.acknowledge",
                 "acknowledge_advisory",
@@ -355,6 +406,51 @@ struct Control {
     focused: bool,
 }
 
+/// Public proof of the selected full kit. Neither credentials nor the raw AX tree
+/// are collected. The widget id is only used by the native layout operation.
+#[derive(Clone, Debug, Serialize)]
+pub struct KitRestore {
+    instance: u64,
+    cube_sha256: String,
+    file_sha256: Option<String>,
+    password_empty: Option<bool>,
+    #[serde(skip)]
+    input: Option<Id>,
+}
+
+impl KitRestore {
+    pub(crate) fn new(
+        instance: u64,
+        cube: &str,
+        file_sha256: Option<String>,
+        input: Option<(String, bool)>,
+    ) -> Option<Self> {
+        let uuid = uuid::Uuid::parse_str(cube).ok()?;
+        if uuid.to_string() != cube {
+            return None;
+        }
+        let (input, password_empty) = match input {
+            Some((id, empty)) => (Some(Id::from(id)), Some(empty)),
+            None => (None, None),
+        };
+        Some(Self {
+            instance,
+            cube_sha256: sha256::Hash::hash(cube.as_bytes()).to_string(),
+            file_sha256,
+            password_empty,
+            input,
+        })
+    }
+
+    pub(crate) fn stage(&self) -> Stage {
+        if self.input.is_some() {
+            Stage::RestoreKitPassword
+        } else {
+            Stage::RestoreKitOpened
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Layout {
     stage: Stage,
@@ -367,6 +463,8 @@ pub struct Layout {
     developer_mode: Option<bool>,
     blake2b_beta: Option<bool>,
     chain: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kit_restore: Option<KitRestore>,
     ambiguous: bool,
 }
 
@@ -395,6 +493,7 @@ impl Collect {
                 developer_mode: preferences.map(|value| value.0),
                 blake2b_beta: preferences.map(|value| value.1),
                 chain,
+                kit_restore: None,
                 ambiguous: false,
             },
             offset: Vector::ZERO,
@@ -449,21 +548,33 @@ impl Operation<Layout> for Collect {
         bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
-        let Some((_, role)) = self
+        let password_field = self
             .layout
-            .stage
-            .selectors()
-            .iter()
-            .find(|(selector, _)| id == Some(&Id::new(selector)))
-        else {
+            .kit_restore
+            .as_ref()
+            .and_then(|kit| kit.input.as_ref())
+            .is_some_and(|input| id == Some(input));
+        let role = if password_field {
+            "restore_kit_password"
+        } else {
+            let Some((_, role)) = self
+                .layout
+                .stage
+                .selectors()
+                .iter()
+                .find(|(selector, _)| id == Some(&Id::new(selector)))
+            else {
+                return;
+            };
+            *role
+        };
+        let full_bounds = bounds + self.offset;
+        let Some(visible) = self.clip.and_then(|clip| clip.intersection(&full_bounds)) else {
             return;
         };
-        let Some(visible) = self
-            .clip
-            .and_then(|clip| clip.intersection(&(bounds + self.offset)))
-        else {
+        if password_field && visible != full_bounds {
             return;
-        };
+        }
         let control = Control {
             bounds: visible.into(),
             focused: state.is_focused(),
@@ -489,8 +600,11 @@ pub(crate) fn collect(
     scale: f32,
     preferences: Option<(bool, bool)>,
     chain: Option<&'static str>,
+    kit_restore: Option<KitRestore>,
 ) -> Task<Layout> {
-    iced_runtime::task::widget(Collect::new(stage, scale, preferences, chain))
+    let mut operation = Collect::new(stage, scale, preferences, chain);
+    operation.layout.kit_restore = kit_restore;
+    iced_runtime::task::widget(operation)
 }
 
 fn has_public_activation_surface(layout: &Layout) -> bool {

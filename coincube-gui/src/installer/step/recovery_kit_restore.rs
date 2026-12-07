@@ -1138,6 +1138,41 @@ impl From<RecoveryKitRestoreStep> for Box<dyn Step> {
 }
 
 impl Step for RecoveryKitRestoreStep {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_kit_restore(&self) -> Option<crate::qa_recovery_controls::KitRestore> {
+        use crate::chain::ChainId;
+        if self.scope != RestoreScope::Full
+            || self.network_filter != ChainId::BitcoinBlake2bTestnet4.api_str()
+        {
+            return None;
+        }
+        let (selected, input) = match &self.phase {
+            Phase::PasswordEntry {
+                selected,
+                attempts: 0,
+            } if !self.processing => (
+                selected,
+                Some((
+                    format!(
+                        "tenshu.installer.restore.{}.password-input",
+                        self.ui_instance
+                    ),
+                    self.password.is_empty(),
+                )),
+            ),
+            Phase::Ready {
+                selected,
+                seed: Some(_),
+                descriptor: Some(RecoveredWalletBlob::Vault(_)),
+            } => (selected, None),
+            _ => return None,
+        };
+        if selected.network != self.network_filter {
+            return None;
+        }
+        crate::qa_recovery_controls::KitRestore::new(self.ui_instance, &selected.uuid, None, input)
+    }
+
     fn restore_stage(&self) -> Option<crate::installer::RestoreStage> {
         Some(self.stage())
     }
@@ -1436,6 +1471,37 @@ pub(crate) mod tests {
             Some("u")
         ));
         assert!(cube_passes_filter("mainnet", "u", "mainnet", None));
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    #[test]
+    fn protected_connect_observation_requires_blake2b_testnet_and_a_fresh_password_step() {
+        let network = "bitcoin-blake2b-testnet4";
+        let mut selected = candidate("QA only", true);
+        selected.network = network.into();
+        selected.uuid = "b1fd5341-e361-40de-afa4-c107404a388b".into();
+        let mut step = RecoveryKitRestoreStep::new(RestoreScope::Full, network.into(), None);
+        assert!(step.qa_kit_restore().is_none());
+        step.phase = Phase::PasswordEntry {
+            selected: selected.clone(),
+            attempts: 0,
+        };
+        let received = serde_json::to_value(step.qa_kit_restore().unwrap()).unwrap();
+        assert_eq!(received["password_empty"], true);
+        assert!(received["file_sha256"].is_null());
+        assert!(received.get("input").is_none());
+
+        step.phase = Phase::PasswordEntry {
+            selected: selected.clone(),
+            attempts: 1,
+        };
+        assert!(step.qa_kit_restore().is_none());
+        step.phase = Phase::PasswordEntry {
+            selected,
+            attempts: 0,
+        };
+        step.network_filter = "bitcoin-blake2b".into();
+        assert!(step.qa_kit_restore().is_none());
     }
 
     fn candidate(name: &str, has_kit: bool) -> RestoreCubeCandidate {

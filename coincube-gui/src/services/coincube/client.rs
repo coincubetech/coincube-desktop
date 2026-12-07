@@ -284,7 +284,12 @@ impl CoincubeClient {
         .await?;
         let response = response.check_success().await?;
 
-        Ok(response.json().await?)
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let issuer_url = response.url().clone();
+        let login: LoginResponse = response.json().await?;
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        crate::qa_recovery_controls::record_connect_issuer(&issuer_url, &login.token);
+        Ok(login)
     }
 
     /// Best-effort server-side session revocation (`POST /api/v1/auth/logout`).
@@ -330,9 +335,14 @@ impl CoincubeClient {
         }
         .await?;
         let response = response.check_success().await?;
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let issuer_url = response.url().clone();
         let body = response.text().await?;
         let reply: LoginReply = serde_json::from_str(&body)?;
-        Ok(reply.into_outcome()?.login)
+        let login = reply.into_outcome()?.login;
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        crate::qa_recovery_controls::record_connect_issuer(&issuer_url, &login.token);
+        Ok(login)
     }
 
     /// `POST /auth/login/verify-2fa`: finishes a sign-in that

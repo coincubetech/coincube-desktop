@@ -148,16 +148,19 @@ they are neither imported nor counted as a fresh two-chain GUI acceptance run.
 
 ### Current CUA capability boundary
 
-The documented native API exposes `setValue(index, value: string)`,
-`typeText(text: string)`, `paste(text: string)`, key presses and observations.
-It exposes no opaque secret-reference input, Keychain lookup or protected-file
-reader/transport. A chat can drive public GUI steps, but a protected random PIN
-cannot currently be loaded into those string arguments through a documented
-secret handle. No unsupported Codex IPC, internal token discovery or runtime
-filesystem assumption is part of this design. The owner has explicitly authorized creation and storage of disposable QA PINs;
-that scope does not require a new permission prompt. The missing supported opaque
-secret-input and protected artifact transport capabilities remain concrete
-blockers to unattended operation, not a completed adapter.
+The real CUA runtime has passed a public-probe test with a private inherited
+child pipe. The scoped password action accepts a credential buffer only after
+the signed restored profile, focused field, expected Cube and chain match.
+For a local kit it also checks the hash of the selected encrypted file. The
+driver clears its buffer after typing and requires the app to show that the same
+full kit opened. The observation covers no AX contents or credential bytes.
+
+A source-owned Keychain provider and the remaining create, factor isolation,
+PIN, installer and signed-export actions still need to be connected to the
+authenticated session. The current session stays closed to live acceptance.
+The protected export reply can carry a digest of the app's production issuer
+receipt. Both handoff consumers check that receipt against the current bearer
+and chain before making authenticated requests.
 
 The verifier intentionally accepts only a one-input, one-output self-transfer
 sweep: fund exactly one recognized fixture coin, choose the GUI self-transfer
