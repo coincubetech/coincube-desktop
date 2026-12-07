@@ -221,15 +221,82 @@ pub(crate) fn record_connect_issuer(response_url: &reqwest::Url, access_token: &
         "origin": origin,
         "token_sha256": token_sha256,
     });
-    // Publish the pointer only after the token-specific receipt is retained.
-    // The protected actor hashes this public proof at GUI export. The signer
-    // then independently checks the retained source against its current token.
+    if let Err(error) = write_receipt_at(&session.profile_directory, &name, &receipt) {
+        tracing::warn!(%error, "Unable to record the QA Connect credential issuer");
+    }
+}
+
+/// Publish the proof for the *active persisted* token only. Authentication
+/// responses may complete out of order or lose the guarded cache commit.
+pub(crate) fn publish_active_connect_issuer(network_directory: &Path, access_token: Option<&str>) {
+    use std::io::Read;
+
+    let Some(session) = SESSION.get() else {
+        return;
+    };
+    if session.profile.file_name().and_then(|name| name.to_str()) != Some("restored")
+        || network_directory.parent() != Some(session.profile.as_path())
+    {
+        return;
+    }
+    let Some(chain @ ("testnet4" | "bitcoin-blake2b-testnet4")) =
+        network_directory.file_name().and_then(|name| name.to_str())
+    else {
+        return;
+    };
+    if session
+        .profile
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        != Some(chain)
+    {
+        return;
+    }
     let current = CStr::from_bytes_with_nul(b"qa-connect-issuer-current.json\0")
         .expect("the receipt name is NUL terminated");
-    if let Err(error) = write_receipt_at(&session.profile_directory, &name, &receipt)
-        .and_then(|_| write_receipt_at(&session.profile_directory, current, &receipt))
-    {
-        tracing::warn!(%error, "Unable to record the QA Connect credential issuer");
+    let Some(token) = access_token.filter(|token| !token.is_empty()) else {
+        let _ = unlink_at(&session.profile_directory, current);
+        return;
+    };
+    let token_sha256 = sha256::Hash::hash(token.as_bytes()).to_string();
+    let name = CString::new(format!("qa-connect-issuer-{token_sha256}.json"))
+        .expect("SHA-256 hex cannot contain a NUL");
+    let read_proof = || -> io::Result<serde_json::Value> {
+        let file = open_at(
+            &session.profile_directory,
+            &name,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid takes no arguments and borrows no data.
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(1025).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    let expected = serde_json::json!({
+        "version": 1,
+        "chain": chain,
+        "origin": "https://api.coincube.io",
+        "token_sha256": token_sha256,
+    });
+    if matches!(read_proof(), Ok(issued) if issued == expected) {
+        if let Err(error) = write_receipt_at(&session.profile_directory, current, &expected) {
+            tracing::warn!(%error, "Unable to publish the active QA Connect credential issuer");
+        }
+    } else {
+        let _ = unlink_at(&session.profile_directory, current);
     }
 }
 

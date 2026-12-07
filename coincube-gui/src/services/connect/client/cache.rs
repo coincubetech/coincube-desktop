@@ -730,6 +730,14 @@ async fn update_connect_cache_inner(
         .await
         .map_err(|e| ConnectCacheError::WritingFile(format!("Failed to truncate file: {}", e)))?;
 
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    crate::qa_recovery_controls::publish_active_connect_issuer(
+        network_dir.path(),
+        cache
+            .active_account()
+            .map(|account| account.tokens.access_token.as_str()),
+    );
+
     Ok(tokens)
 }
 
