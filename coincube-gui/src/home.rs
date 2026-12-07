@@ -6181,6 +6181,71 @@ impl Home {
         self.launcher_modal(layout)
     }
 
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_public_recovery_chain(&self) -> Option<&'static str> {
+        match self.network {
+            ChainId::Testnet4 => Some("testnet4"),
+            ChainId::BitcoinBlake2bTestnet4 => Some("bitcoin_blake2b_testnet4"),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_public_recovery_stage(&self) -> crate::qa_recovery_controls::Stage {
+        use crate::qa_recovery_controls::Stage;
+        if self.passkey_ceremony.is_some()
+            || self.native_passkey_ceremony.is_some()
+            || self.delete_cube_modal.is_some()
+            || self.delete_remote_cube_modal.is_some()
+            || self.recovery_method_modal.is_some()
+            || self.rename_cube_modal.is_some()
+            || self.create_network_menu
+            || self.creating_cube
+        {
+            return Stage::Unavailable;
+        }
+        if let Some(advisory) = self.advisory_notice {
+            return match advisory.id {
+                crate::hw_advisory::COLDCARD_RNG_2026_07 => Stage::ColdcardAdvisory,
+                crate::hw_advisory::BITBOX_FIRMWARE_2026_08 => Stage::BitboxAdvisory,
+                _ => Stage::Unavailable,
+            };
+        }
+        let testnet = matches!(
+            self.network,
+            ChainId::Testnet4 | ChainId::BitcoinBlake2bTestnet4
+        );
+        if self.showing_create_journey() && testnet {
+            if self.restore_hub
+                && !self.restore_phone
+                && self.restore_kit_file.is_none()
+                && !matches!(self.state, State::CreationBackup(_))
+            {
+                return Stage::RestoreHub;
+            }
+            if matches!(
+                self.state,
+                State::CreationBackup(CreationBackupStep::Choice)
+            ) {
+                return Stage::CreateBackupChoice;
+            }
+            if self.showing_create_form() && !self.showing_import_or_restore() {
+                return Stage::CreateForm;
+            }
+        } else if launcher_catalog::catalog_visible(self) {
+            return if self.catalog.network_menu {
+                Stage::NetworkMenu
+            } else if self.catalog.plan_menu || self.catalog.key_open() {
+                Stage::Unavailable
+            } else if testnet {
+                Stage::Launcher
+            } else {
+                Stage::ChooseTestnet
+            };
+        }
+        Stage::Unavailable
+    }
+
     fn launcher_modal<'a>(&'a self, layout: Element<'a, Message>) -> Element<'a, Message> {
         if let Some(modal) = &self.delete_cube_modal {
             Modal::new(Container::new(layout).height(Length::Fill), modal.view())
@@ -7536,30 +7601,40 @@ fn advisory_notice_modal(
     advisory: &'static crate::hw_advisory::Advisory,
 ) -> Element<'static, Message> {
     Container::new(
-        Container::new(scrollable(
-            Column::new()
-                .spacing(15)
-                .padding(25)
-                .width(Length::Fill)
-                .push(h4_bold(advisory.headline))
-                .push(p1_regular(advisory.notice))
-                .push(
-                    Row::new()
-                        .spacing(10)
-                        .push(
-                            button::secondary(Some(icon::link_icon()), advisory.guide_label)
-                                .on_press(Message::View(ViewMessage::OpenUrl(
-                                    advisory.url.to_string(),
-                                )))
-                                .width(Length::Fill),
-                        )
-                        .push(
-                            button::primary(Some(icon::check_icon()), localized_copy("Got it"))
+        Container::new(
+            scrollable(
+                Column::new()
+                    .spacing(15)
+                    .padding(25)
+                    .width(Length::Fill)
+                    .push(h4_bold(advisory.headline))
+                    .push(p1_regular(advisory.notice))
+                    .push(
+                        Row::new()
+                            .spacing(10)
+                            .push(
+                                button::secondary(Some(icon::link_icon()), advisory.guide_label)
+                                    .on_press(Message::View(ViewMessage::OpenUrl(
+                                        advisory.url.to_string(),
+                                    )))
+                                    .width(Length::Fill),
+                            )
+                            .push(
+                                button::primary_action(
+                                    "tenshu.launcher.advisory.acknowledge",
+                                    Some(icon::check_icon()),
+                                    localized_copy("Got it"),
+                                    |id| Message::View(create_journey_focus(id)),
+                                )
                                 .on_press(Message::View(ViewMessage::DismissAdvisoryNotice))
                                 .width(Length::Fill),
-                        ),
-                ),
-        ))
+                            ),
+                    ),
+            )
+            .id(iced::advanced::widget::Id::new(
+                "tenshu.launcher.advisory.scroll",
+            )),
+        )
         .width(Length::Fill)
         .max_width(560)
         .max_height(700)
@@ -11301,6 +11376,36 @@ mod tests {
         assert!(launcher_catalog::catalog_visible(&home));
         drop(home.update(Message::View(ViewMessage::ShowCreateCube(true))));
         assert!(home.showing_create_journey());
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn protected_recovery_control_layout_tracks_visible_testnet_views() {
+        use crate::qa_recovery_controls::mapped_roles;
+
+        let mut home = home();
+        home.advisory_notice = None;
+        home.network = ChainId::Testnet4;
+        home.state = State::NoCube { create_cube: false };
+        home.server_cube_limit = Some(2);
+
+        let launcher = mapped_roles(home.qa_public_recovery_stage(), home.view()).await;
+        assert_eq!(launcher, ["create_cube", "open_restore"]);
+
+        let _ = home.update(Message::View(ViewMessage::ShowCreateCube(true)));
+        let create = mapped_roles(home.qa_public_recovery_stage(), home.view()).await;
+        assert!(create.contains(&"close_create"), "{:?}", create);
+        assert!(!create.contains(&"submit_create"));
+
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        let hub = mapped_roles(home.qa_public_recovery_stage(), home.view()).await;
+        assert!(hub.contains(&"restore_kit_file"), "{:?}", hub);
+        assert!(!hub.contains(&"create_cube"));
+
+        home.network = ChainId::Bitcoin;
+        assert!(mapped_roles(home.qa_public_recovery_stage(), home.view())
+            .await
+            .is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
