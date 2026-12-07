@@ -43,12 +43,14 @@ async function publicCommand(executable, args) {
 }
 
 export function validReceipt(receipt, pid, now) {
-  const age = now - receipt?.written_unix_ms;
+  const age = now - receipt?.captured_unix_ms;
   return receipt?.version === 1 && receipt.pid === pid &&
     Number.isSafeInteger(receipt.sequence) && receipt.sequence >= 0 &&
     BOOT_ID.test(receipt.boot_id) &&
     typeof receipt.owns_foreground === 'boolean' &&
-    Number.isSafeInteger(receipt.written_unix_ms) && age >= 0 && age <= MAX_RECEIPT_AGE_MS &&
+    Number.isSafeInteger(receipt.written_unix_ms) && Number.isSafeInteger(receipt.captured_unix_ms) &&
+    receipt.captured_unix_ms <= receipt.written_unix_ms && receipt.written_unix_ms <= now &&
+    age >= 0 && age <= MAX_RECEIPT_AGE_MS &&
     receipt.layout?.ambiguous === false && Boolean(receipt.layout.controls && receipt.layout.bounds);
 }
 
@@ -79,12 +81,12 @@ export function observedTransition(role, before, after) {
 }
 
 export function freshForeground(receipt, after, now) {
-  return receipt.owns_foreground === true && receipt.written_unix_ms > after &&
-    now >= receipt.written_unix_ms && now - receipt.written_unix_ms <= MAX_ACTION_SAMPLE_AGE_MS;
+  return receipt.owns_foreground === true && receipt.captured_unix_ms > after &&
+    now >= receipt.written_unix_ms && now - receipt.captured_unix_ms <= MAX_ACTION_SAMPLE_AGE_MS;
 }
 
 export function observedAfterAction(receipt, before, completedAt) {
-  return receipt.sequence > before.sequence && receipt.written_unix_ms > completedAt;
+  return receipt.sequence > before.sequence && receipt.captured_unix_ms > completedAt;
 }
 
 async function assertDirectory(directory) {

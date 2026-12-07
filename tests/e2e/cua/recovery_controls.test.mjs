@@ -9,7 +9,7 @@ import { freshForeground, observedAfterAction, observedTransition, requestFixtur
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
   const receipt = {
-    version: 1, pid: 321, sequence: 10, written_unix_ms: now - 100,
+    version: 1, pid: 321, sequence: 10, written_unix_ms: now - 100, captured_unix_ms: now - 110,
     boot_id: '7c978e3b-6ca4-4e2a-b673-c8028ad4c5f0', owns_foreground: true,
     layout: {ambiguous: false, controls: {}, bounds: {}},
   };
@@ -17,6 +17,8 @@ test('requires fresh, scoped and unambiguous receipt data', () => {
   assert.equal(validReceipt(receipt, 322, now), false);
   assert.equal(validReceipt(receipt, 321, now + 3000), false);
   assert.equal(validReceipt(receipt, 321, now - 200), false);
+  assert.equal(validReceipt({...receipt, captured_unix_ms: now - 2200}, 321, now), false);
+  assert.equal(validReceipt({...receipt, captured_unix_ms: now - 95}, 321, now), false);
   assert.equal(validReceipt({...receipt, layout: {...receipt.layout, ambiguous: true}}, 321, now), false);
 });
 
@@ -60,7 +62,7 @@ test('requires the selected chain to match the native Testnet choice', () => {
 
 
 test('requires a prompt new affirmative native foreground sample before input', () => {
-  const receipt = {written_unix_ms: 1000, owns_foreground: true};
+  const receipt = {written_unix_ms: 1010, captured_unix_ms: 1000, owns_foreground: true};
   assert.equal(freshForeground(receipt, 999, 1040), true);
   assert.equal(freshForeground(receipt, 1000, 1040), false);
   assert.equal(freshForeground(receipt, 999, 1300), false);
@@ -108,10 +110,10 @@ test('does not refresh a symlink or an overly broad activation request', async t
 
 
 test('a later sequence cannot report a state captured before the input completes', () => {
-  const before = {sequence: 10, written_unix_ms: 1000};
+  const before = {sequence: 10, captured_unix_ms: 1000};
   const completed = 1200;
-  assert.equal(observedAfterAction({sequence: 11, written_unix_ms: 1160}, before, completed), false);
-  assert.equal(observedAfterAction({sequence: 11, written_unix_ms: 1200}, before, completed), false);
-  assert.equal(observedAfterAction({sequence: 10, written_unix_ms: 1201}, before, completed), false);
-  assert.equal(observedAfterAction({sequence: 12, written_unix_ms: 1201}, before, completed), true);
+  assert.equal(observedAfterAction({sequence: 11, captured_unix_ms: 1160, written_unix_ms: 1201}, before, completed), false);
+  assert.equal(observedAfterAction({sequence: 11, captured_unix_ms: 1200, written_unix_ms: 1202}, before, completed), false);
+  assert.equal(observedAfterAction({sequence: 10, captured_unix_ms: 1201, written_unix_ms: 1201}, before, completed), false);
+  assert.equal(observedAfterAction({sequence: 12, captured_unix_ms: 1201, written_unix_ms: 1201}, before, completed), true);
 });

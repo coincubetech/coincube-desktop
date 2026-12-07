@@ -303,6 +303,8 @@ struct Control {
 #[derive(Clone, Debug, Serialize)]
 pub struct Layout {
     stage: Stage,
+    #[serde(skip)]
+    captured_unix_ms: u64,
     scale: f32,
     bounds: Option<Bounds>,
     advisory_viewport: Option<Bounds>,
@@ -330,6 +332,7 @@ impl Collect {
         Self {
             layout: Layout {
                 stage,
+                captured_unix_ms: 0,
                 scale,
                 bounds: None,
                 advisory_viewport: None,
@@ -414,7 +417,11 @@ impl Operation<Layout> for Collect {
     }
 
     fn finish(&self) -> operation::Outcome<Layout> {
+        let Ok(captured_unix_ms) = unix_ms() else {
+            return operation::Outcome::None;
+        };
         let mut layout = self.layout.clone();
+        layout.captured_unix_ms = captured_unix_ms;
         if layout.ambiguous || layout.bounds.is_none() {
             layout.controls.clear();
         }
@@ -551,6 +558,13 @@ fn request_initial_activation(session: &'static Session, layout: &Layout) {
     }
 }
 
+fn unix_ms() -> io::Result<u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    u64::try_from(now.as_millis()).map_err(io::Error::other)
+}
+
 pub(crate) fn publish(layout: Layout) -> std::io::Result<()> {
     #[derive(Serialize)]
     struct Receipt {
@@ -559,6 +573,7 @@ pub(crate) fn publish(layout: Layout) -> std::io::Result<()> {
         sequence: u64,
         boot_id: uuid::Uuid,
         written_unix_ms: u64,
+        captured_unix_ms: u64,
         owns_foreground: bool,
         layout: Layout,
     }
@@ -568,16 +583,14 @@ pub(crate) fn publish(layout: Layout) -> std::io::Result<()> {
     };
     request_initial_activation(session, &layout);
     let owns_foreground = crate::app::settings::system_accessibility::owns_foreground();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(std::io::Error::other)?;
-    let written_unix_ms = u64::try_from(now.as_millis()).map_err(std::io::Error::other)?;
+    let written_unix_ms = unix_ms()?;
     let receipt = Receipt {
         version: 1,
         pid: std::process::id(),
         sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
         boot_id: session.boot_id,
         written_unix_ms,
+        captured_unix_ms: layout.captured_unix_ms,
         owns_foreground,
         layout,
     };
