@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
-import { freshForeground, observedTransition, validReceipt } from './recovery_controls.mjs';
+import { freshForeground, observedTransition, requestFixtureActivation, validReceipt } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -62,4 +65,43 @@ test('requires a prompt new affirmative native foreground sample before input', 
   assert.equal(freshForeground(receipt, 1000, 1040), false);
   assert.equal(freshForeground(receipt, 999, 1300), false);
   assert.equal(freshForeground({ ...receipt, owns_foreground: false }, 999, 1040), false);
+});
+
+test('renews an expired request for the same live boot without replacing it', async t => {
+  const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'coincube-qa-reopen-'));
+  t.after(() => fs.rm(profile, {recursive: true, force: true}));
+  const bootId = '7c978e3b-6ca4-4e2a-b673-c8028ad4c5f0';
+  const request = path.join(profile, `qa-recovery-focus-${bootId}`);
+  await fs.writeFile(request, '', {flag: 'wx', mode: 0o600});
+  const expired = new Date(Date.now() - 10_000);
+  await fs.utimes(request, expired, expired);
+  const before = await fs.stat(request);
+
+  await requestFixtureActivation(profile, bootId);
+  const renewed = await fs.stat(request);
+  assert.equal(renewed.ino, before.ino);
+  assert.ok(renewed.mtimeMs > before.mtimeMs);
+  assert.equal(renewed.mode & 0o777, 0o600);
+
+  await fs.unlink(request);
+  await requestFixtureActivation(profile, bootId);
+  assert.equal((await fs.stat(request)).size, 0);
+});
+
+test('does not refresh a symlink or an overly broad activation request', async t => {
+  const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'coincube-qa-reopen-'));
+  t.after(() => fs.rm(profile, {recursive: true, force: true}));
+  const bootId = '7c978e3b-6ca4-4e2a-b673-c8028ad4c5f0';
+  const request = path.join(profile, `qa-recovery-focus-${bootId}`);
+  const unrelated = path.join(profile, 'unrelated');
+  await fs.writeFile(unrelated, '', {flag: 'wx', mode: 0o600});
+  const before = await fs.stat(unrelated);
+  await fs.symlink(unrelated, request);
+  await assert.rejects(requestFixtureActivation(profile, bootId));
+  assert.equal((await fs.stat(unrelated)).mtimeMs, before.mtimeMs);
+
+  await fs.unlink(request);
+  await fs.writeFile(request, '', {flag: 'wx', mode: 0o600});
+  await fs.chmod(request, 0o644);
+  await assert.rejects(requestFixtureActivation(profile, bootId), /GUI_RECOVERY_PUBLIC_CONTROL_UNVERIFIED/);
 });

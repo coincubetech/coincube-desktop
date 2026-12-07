@@ -9,6 +9,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
+const BOOT_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 const MAX_RECEIPT_BYTES = 4096;
 const MAX_RECEIPT_AGE_MS = 2000;
 const MAX_ACTION_SAMPLE_AGE_MS = 160;
@@ -45,7 +46,7 @@ export function validReceipt(receipt, pid, now) {
   const age = now - receipt?.written_unix_ms;
   return receipt?.version === 1 && receipt.pid === pid &&
     Number.isSafeInteger(receipt.sequence) && receipt.sequence >= 0 &&
-    /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(receipt.boot_id) &&
+    BOOT_ID.test(receipt.boot_id) &&
     typeof receipt.owns_foreground === 'boolean' &&
     Number.isSafeInteger(receipt.written_unix_ms) && age >= 0 && age <= MAX_RECEIPT_AGE_MS &&
     receipt.layout?.ambiguous === false && Boolean(receipt.layout.controls && receipt.layout.bounds);
@@ -102,6 +103,26 @@ function advisoryCenter(layout) {
   ];
 }
 
+export async function requestFixtureActivation(profile, bootId) {
+  requireControl(BOOT_ID.test(bootId));
+  const filename = path.join(profile, `qa-recovery-focus-${bootId}`);
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const request = await fs.open(filename, flags, 0o600);
+  try {
+    const stat = await request.stat();
+    requireControl(stat.isFile() && stat.uid === userInfo().uid && (stat.mode & 0o777) === 0o600 &&
+      stat.nlink <= 1 && stat.size === 0);
+    // An unlinked file was already consumed by the native app. Otherwise renew
+    // this exact inode so a missed activation window cannot poison the QA boot.
+    if (stat.nlink === 1) {
+      const now = new Date();
+      await request.utimes(now, now);
+    }
+  } finally {
+    await request.close();
+  }
+}
+
 /** Bind only the original live process in a private QA run root. */
 export async function bindPublicRecoveryControls({cua, profile, pid}) {
   requireControl(typeof cua?.getApp === 'function' && path.isAbsolute(profile) && Number.isSafeInteger(pid) && pid > 0);
@@ -136,8 +157,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   async function ensureReceivingWindow() {
     await assertWindow();
     if (!(await sample()).owns_foreground) {
-      const request = await fs.open(path.join(profile, `qa-recovery-focus-${bootId}`), 'wx', 0o600);
-      await request.close();
+      await requestFixtureActivation(profile, bootId);
       await assertWindow();
     }
     // Use a foreground observation made after the actual AX window check.
