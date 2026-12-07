@@ -152,8 +152,10 @@ The real CUA runtime has passed a public-probe test with a private inherited
 child pipe. The scoped password action accepts a credential buffer only after
 the signed restored profile, focused field, expected Cube and chain match.
 For a local kit it also checks the hash of the selected encrypted file. The
-driver clears its buffer after typing and requires the app to show that the same
-full kit opened. The observation covers no AX contents or credential bytes.
+driver clears its buffer after typing and requires the app to show that the
+selected Cube's full kit opened. The observation exposes no AX contents or
+credential bytes. Live Blake2b acceptance still needs to bind the downloaded
+encrypted kit bytes to the original backup.
 
 A source-owned Keychain provider and the remaining create, factor isolation,
 PIN, installer and signed-export actions still need to be connected to the

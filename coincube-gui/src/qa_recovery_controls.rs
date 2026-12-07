@@ -229,8 +229,6 @@ pub(crate) fn record_connect_issuer(response_url: &reqwest::Url, access_token: &
 /// Publish the proof for the *active persisted* token only. Authentication
 /// responses may complete out of order or lose the guarded cache commit.
 pub(crate) fn publish_active_connect_issuer(network_directory: &Path, access_token: Option<&str>) {
-    use std::io::Read;
-
     let Some(session) = SESSION.get() else {
         return;
     };
@@ -253,22 +251,23 @@ pub(crate) fn publish_active_connect_issuer(network_directory: &Path, access_tok
     {
         return;
     }
+    publish_committed_connect_issuer(&session.profile_directory, chain, access_token);
+}
+
+fn publish_committed_connect_issuer(directory: &File, chain: &str, access_token: Option<&str>) {
+    use std::io::Read;
+
     let current = CStr::from_bytes_with_nul(b"qa-connect-issuer-current.json\0")
         .expect("the receipt name is NUL terminated");
     let Some(token) = access_token.filter(|token| !token.is_empty()) else {
-        let _ = unlink_at(&session.profile_directory, current);
+        let _ = unlink_at(directory, current);
         return;
     };
     let token_sha256 = sha256::Hash::hash(token.as_bytes()).to_string();
     let name = CString::new(format!("qa-connect-issuer-{token_sha256}.json"))
         .expect("SHA-256 hex cannot contain a NUL");
     let read_proof = || -> io::Result<serde_json::Value> {
-        let file = open_at(
-            &session.profile_directory,
-            &name,
-            libc::O_RDONLY | libc::O_NONBLOCK,
-            0,
-        )?;
+        let file = open_at(directory, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
         let metadata = file.metadata()?;
         // SAFETY: geteuid takes no arguments and borrows no data.
         if !metadata.is_file()
@@ -292,11 +291,11 @@ pub(crate) fn publish_active_connect_issuer(network_directory: &Path, access_tok
         "token_sha256": token_sha256,
     });
     if matches!(read_proof(), Ok(issued) if issued == expected) {
-        if let Err(error) = write_receipt_at(&session.profile_directory, current, &expected) {
+        if let Err(error) = write_receipt_at(directory, current, &expected) {
             tracing::warn!(%error, "Unable to publish the active QA Connect credential issuer");
         }
     } else {
-        let _ = unlink_at(&session.profile_directory, current);
+        let _ = unlink_at(directory, current);
     }
 }
 
@@ -1019,4 +1018,45 @@ fn reopen_allows_a_path_alias_for_the_exact_executable_only() {
     std::os::unix::fs::symlink(&expected, &alias).unwrap();
     assert!(matches_bundle_executable(&alias, &expected));
     assert!(!matches_bundle_executable(&unrelated, &expected));
+}
+
+#[cfg(test)]
+#[test]
+fn protected_issuer_pointer_changes_only_for_the_committed_token() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = File::open(root.path()).unwrap();
+    let active = root.path().join("qa-connect-issuer-current.json");
+    let issue = |token: &str, chain: &str| {
+        let token_sha256 = sha256::Hash::hash(token.as_bytes()).to_string();
+        let name = CString::new(format!("qa-connect-issuer-{token_sha256}.json")).unwrap();
+        let receipt = serde_json::json!({
+            "version": 1,
+            "chain": chain,
+            "origin": "https://api.coincube.io",
+            "token_sha256": token_sha256,
+        });
+        write_receipt_at(&directory, &name, &receipt).unwrap();
+        receipt
+    };
+    let read_active =
+        || serde_json::from_slice::<serde_json::Value>(&fs::read(&active).unwrap()).unwrap();
+
+    let first = issue("public-test-token-one", "testnet4");
+    assert!(!active.exists());
+    publish_committed_connect_issuer(&directory, "testnet4", Some("public-test-token-one"));
+    assert_eq!(read_active(), first);
+
+    let next = issue("public-test-token-two", "testnet4");
+    assert_eq!(read_active(), first);
+    publish_committed_connect_issuer(&directory, "testnet4", Some("public-test-token-one"));
+    assert_eq!(read_active(), first);
+    publish_committed_connect_issuer(&directory, "testnet4", Some("public-test-token-two"));
+    assert_eq!(read_active(), next);
+
+    publish_committed_connect_issuer(
+        &directory,
+        "bitcoin-blake2b-testnet4",
+        Some("public-test-token-two"),
+    );
+    assert!(!active.exists());
 }
