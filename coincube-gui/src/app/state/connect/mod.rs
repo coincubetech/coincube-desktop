@@ -5,7 +5,7 @@ pub mod delete_account;
 pub mod your_name;
 
 #[cfg(not(test))]
-pub(crate) const CONNECT_KEYRING_SERVICE: &str = if cfg!(debug_assertions) {
+const CONNECT_KEYRING_SERVICE: &str = if cfg!(debug_assertions) {
     "dev.coincube.Connect"
 } else {
     "io.coincube.Connect"
@@ -14,13 +14,12 @@ pub(crate) const CONNECT_KEYRING_SERVICE: &str = if cfg!(debug_assertions) {
 // Direct legacy keyring consumers also stay outside development/production
 // namespaces when linked into unit tests.
 #[cfg(test)]
-pub(crate) const CONNECT_KEYRING_SERVICE: &str = "dev.coincube.Connect.unit-tests";
+const CONNECT_KEYRING_SERVICE: &str = "dev.coincube.Connect.unit-tests";
 
 pub(crate) const CONNECT_KEYRING_USER: &str = "global_session";
 
-#[cfg(not(test))]
-fn connect_keyring_service() -> &'static str {
-    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+pub(crate) fn connect_keyring_service() -> &'static str {
+    #[cfg(all(not(test), feature = "integration-tests", target_os = "macos"))]
     if let Some(service) = crate::qa_recovery_controls::connect_service() {
         return service;
     }

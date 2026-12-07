@@ -83,6 +83,10 @@ export function freshForeground(receipt, after, now) {
     now >= receipt.written_unix_ms && now - receipt.written_unix_ms <= MAX_ACTION_SAMPLE_AGE_MS;
 }
 
+export function observedAfterAction(receipt, before, completedAt) {
+  return receipt.sequence > before.sequence && receipt.written_unix_ms > completedAt;
+}
+
 async function assertDirectory(directory) {
   const stat = await fs.lstat(directory);
   requireControl(await fs.realpath(directory) === directory &&
@@ -181,10 +185,13 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
         const before = await ensureReceivingWindow();
         requireControl(before.layout.stage === transition.from && beforePress(before.layout));
         await action(before.layout);
+        const completedAt = Date.now();
         await app.getAXState({emit: false});
         for (let attempt = 0; attempt < OBSERVATION_ATTEMPTS; attempt++) {
           const next = await sample();
-          if (next.sequence > before.sequence && afterPress(before.layout, next.layout)) return next.layout;
+          if (observedAfterAction(next, before, completedAt) && afterPress(before.layout, next.layout)) {
+            return next.layout;
+          }
           await delay(40);
         }
         throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_OBSERVATION_STALLED');

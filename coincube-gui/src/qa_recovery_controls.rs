@@ -8,11 +8,13 @@ use iced::{Rectangle, Task, Vector};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
-use std::fs;
-use std::io::Write;
+use std::ffi::{CStr, CString};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -22,6 +24,7 @@ static SESSION: OnceLock<Session> = OnceLock::new();
 
 struct Session {
     profile: PathBuf,
+    profile_directory: File,
     connect_service: String,
     title: String,
     boot_id: uuid::Uuid,
@@ -30,11 +33,12 @@ struct Session {
 }
 
 impl Session {
-    fn new(profile: &Path, root: &Path) -> Self {
+    fn new(profile: &Path, root: &Path, profile_directory: File) -> Self {
         let scope = sha256::Hash::hash(root.as_os_str().as_bytes());
         let profile_scope = sha256::Hash::hash(profile.as_os_str().as_bytes()).to_string();
         Self {
             profile: profile.to_owned(),
+            profile_directory,
             connect_service: format!("io.coincube.desktop.qa.connect.{scope}"),
             title: format!("COINCUBE QA Recovery {}", &profile_scope[..16]),
             boot_id: uuid::Uuid::new_v4(),
@@ -44,6 +48,103 @@ impl Session {
     }
 }
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static LAYOUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+const DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
+// SAFETY: the literal has exactly one nul terminator.
+const RECEIPT_NAME: &CStr =
+    unsafe { CStr::from_bytes_with_nul_unchecked(b"qa-public-recovery-controls.json\0") };
+
+pub(crate) fn layout_generation() -> u64 {
+    LAYOUT_GENERATION.load(Ordering::Relaxed)
+}
+
+pub(crate) fn invalidate_layout() {
+    if active() {
+        LAYOUT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn open_at(
+    directory: &File,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> io::Result<File> {
+    // SAFETY: the directory and nul-terminated name are live for this call.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            libc::c_int::from(mode),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat succeeded and supplied a new, owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut directory = File::open("/")?;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let name = CString::new(name.as_bytes()).map_err(io::Error::other)?;
+        directory = open_at(&directory, &name, DIRECTORY_FLAGS, 0)?;
+    }
+    Ok(directory)
+}
+
+fn private_directory(directory: &File) -> bool {
+    // SAFETY: geteuid has no preconditions and borrows no data.
+    let owner = unsafe { libc::geteuid() };
+    directory.metadata().is_ok_and(|metadata| {
+        metadata.is_dir()
+            && metadata.uid() == owner
+            && metadata.permissions().mode() & 0o777 == 0o700
+    })
+}
+
+fn unlink_at(directory: &File, name: &CStr) -> io::Result<()> {
+    // SAFETY: the directory and nul-terminated name are live for this call.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn write_receipt(directory: &File, receipt: &impl Serialize) -> io::Result<()> {
+    let name = CString::new(format!(".qa-recovery-receipt-{}", uuid::Uuid::new_v4()))
+        .map_err(io::Error::other)?;
+    let mut file = open_at(
+        directory,
+        &name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )?;
+    let result = (|| {
+        serde_json::to_writer(&mut file, receipt)?;
+        file.flush()?;
+        let dir = directory.as_raw_fd();
+        // SAFETY: both names and the directory descriptor remain live.
+        if unsafe { libc::renameat(dir, name.as_ptr(), dir, RECEIPT_NAME.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlink_at(directory, &name);
+    }
+    result
+}
+
 const ROOT_WIDGET: &str = "qa.recovery.public_layout";
 pub(crate) const INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -129,30 +230,25 @@ pub fn bootstrap(args: &[String]) -> Result<(), &'static str> {
         return Err("QA public controls require a new private Testnet4 profile");
     }
     let path = Path::new(profile);
-    let private = |path: &Path| {
-        let Ok(metadata) = path.symlink_metadata() else {
-            return false;
-        };
-        // SAFETY: geteuid has no preconditions or borrowed data.
-        metadata.is_dir()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.permissions().mode() & 0o777 == 0o700
-    };
-    let Some(root) = path.parent() else {
-        return Err("QA public controls require a new private Testnet4 profile");
-    };
-    if !path.is_absolute()
-        || path.canonicalize().ok().as_deref() != Some(path)
-        || !private(root)
-        || !private(path)
+    const INVALID: &str = "QA public controls require a new private Testnet4 profile";
+    let root = path.parent().ok_or(INVALID)?;
+    if path.canonicalize().ok().as_deref() != Some(path) {
+        return Err(INVALID);
+    }
+    let root_directory = open_directory(root).map_err(|_| INVALID)?;
+    let name = CString::new(path.file_name().ok_or(INVALID)?.as_bytes()).map_err(|_| INVALID)?;
+    let profile_directory =
+        open_at(&root_directory, &name, DIRECTORY_FLAGS, 0).map_err(|_| INVALID)?;
+    if !private_directory(&root_directory)
+        || !private_directory(&profile_directory)
         || !fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
     {
-        return Err("QA public controls require a new private Testnet4 profile");
+        return Err(INVALID);
     }
     // Both QA profiles under the same run root can use its own Connect
     // session. Normal development and release sessions are outside this scope.
     SESSION
-        .set(Session::new(path, root))
+        .set(Session::new(path, root, profile_directory))
         .map_err(|_| "QA public controls are already bound")
 }
 
@@ -357,8 +453,10 @@ fn has_public_activation_surface(layout: &Layout) -> bool {
     !layout.ambiguous && valid_window && (!layout.controls.is_empty() || scrollable_advisory)
 }
 
-fn fresh_bound_activation_requested(request: &Path) -> bool {
-    let Ok(info) = request.symlink_metadata() else {
+fn fresh_bound_activation_requested(directory: &File, request: &CStr) -> bool {
+    let Ok(info) = open_at(directory, request, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+        .and_then(|file| file.metadata())
+    else {
         return false;
     };
     // SAFETY: geteuid does not borrow data.
@@ -375,6 +473,10 @@ fn fresh_bound_activation_requested(request: &Path) -> bool {
         })
 }
 
+fn matches_bundle_executable(actual: &Path, expected: &Path) -> bool {
+    actual.canonicalize().is_ok_and(|path| path == expected)
+}
+
 /// A normal LaunchServices reopen can activate an already-running app when
 /// an in-process cooperative request cannot. Only this private QA bundle may
 /// be reopened, and the control driver independently verifies foreground.
@@ -387,16 +489,17 @@ fn reopen_bound_app(session: &'static Session) {
         return;
     };
     let expected_executable = bundle.join("Contents/MacOS/qa-coincube-controls");
-    let request = session
-        .profile
-        .join(format!("qa-recovery-focus-{}", session.boot_id));
-    if std::env::current_exe().ok().as_ref() != Some(&expected_executable)
-        || !fresh_bound_activation_requested(&request)
+    let Ok(request) = CString::new(format!("qa-recovery-focus-{}", session.boot_id)) else {
+        return;
+    };
+    if !std::env::current_exe()
+        .is_ok_and(|path| matches_bundle_executable(&path, &expected_executable))
+        || !fresh_bound_activation_requested(&session.profile_directory, &request)
         || session.reopen_in_progress.swap(true, Ordering::Relaxed)
     {
         return;
     }
-    if fs::remove_file(&request).is_err()
+    if unlink_at(&session.profile_directory, &request).is_err()
         || std::thread::Builder::new()
             .name("qa-launchservices-reopen".into())
             .spawn(move || {
@@ -478,11 +581,7 @@ pub(crate) fn publish(layout: Layout) -> std::io::Result<()> {
         owns_foreground,
         layout,
     };
-    let mut file = tempfile::NamedTempFile::new_in(&session.profile)?;
-    serde_json::to_writer(file.as_file_mut(), &receipt)?;
-    file.flush()?;
-    file.persist(session.profile.join("qa-public-recovery-controls.json"))?;
-    Ok(())
+    write_receipt(&session.profile_directory, &receipt)
 }
 
 #[cfg(test)]
@@ -523,9 +622,19 @@ pub(crate) async fn mapped_roles<M>(stage: Stage, element: Element<'_, M>) -> Ve
 fn connect_service_cannot_collide_with_a_personal_or_other_run_session() {
     let first_root = Path::new("/private/tmp/example-qa-run-one");
     let second_root = Path::new("/private/tmp/example-qa-run-two");
-    let original = Session::new(&first_root.join("original"), first_root);
-    let restored = Session::new(&first_root.join("restore"), first_root);
-    let unrelated = Session::new(&second_root.join("original"), second_root);
+    let directory = tempfile::tempdir().unwrap();
+    let opened = File::open(directory.path()).unwrap();
+    let original = Session::new(
+        &first_root.join("original"),
+        first_root,
+        opened.try_clone().unwrap(),
+    );
+    let restored = Session::new(
+        &first_root.join("restore"),
+        first_root,
+        opened.try_clone().unwrap(),
+    );
+    let unrelated = Session::new(&second_root.join("original"), second_root, opened);
     assert_eq!(original.connect_service, restored.connect_service);
     assert_ne!(original.connect_service, unrelated.connect_service);
     assert!(original
@@ -563,10 +672,11 @@ fn binding_activation_requires_a_private_file_for_this_boot() {
     use std::os::unix::fs::{symlink, OpenOptionsExt};
 
     let directory = tempfile::tempdir().unwrap();
-    let session = Session::new(directory.path(), directory.path());
-    let request = directory
-        .path()
-        .join(format!("qa-recovery-focus-{}", session.boot_id));
+    let opened = File::open(directory.path()).unwrap();
+    let session = Session::new(directory.path(), directory.path(), opened);
+    let name = format!("qa-recovery-focus-{}", session.boot_id);
+    let request = directory.path().join(&name);
+    let relative = CString::new(name).unwrap();
     let other = directory.path().join("other-request");
     fs::OpenOptions::new()
         .create_new(true)
@@ -574,14 +684,67 @@ fn binding_activation_requires_a_private_file_for_this_boot() {
         .mode(0o600)
         .open(&other)
         .unwrap();
-    assert!(!fresh_bound_activation_requested(&request));
+    assert!(!fresh_bound_activation_requested(
+        &session.profile_directory,
+        &relative
+    ));
 
     symlink(&other, &request).unwrap();
-    assert!(!fresh_bound_activation_requested(&request));
+    assert!(!fresh_bound_activation_requested(
+        &session.profile_directory,
+        &relative
+    ));
     fs::remove_file(&request).unwrap();
 
     fs::rename(&other, &request).unwrap();
-    assert!(fresh_bound_activation_requested(&request));
+    assert!(fresh_bound_activation_requested(
+        &session.profile_directory,
+        &relative
+    ));
     fs::set_permissions(&request, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(!fresh_bound_activation_requested(&request));
+    assert!(!fresh_bound_activation_requested(
+        &session.profile_directory,
+        &relative
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn receipt_stays_in_the_admitted_directory_after_a_path_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let retained = root.path().join("retained");
+    let other = root.path().join("other");
+    fs::create_dir(&profile).unwrap();
+    fs::create_dir(&other).unwrap();
+    let directory = File::open(&profile).unwrap();
+    let other_receipt = other.join("qa-public-recovery-controls.json");
+    fs::write(&other_receipt, "unrelated content").unwrap();
+    fs::rename(&profile, &retained).unwrap();
+    std::os::unix::fs::symlink(&other, &profile).unwrap();
+
+    write_receipt(&directory, &serde_json::json!({"sequence": 13})).unwrap();
+    assert_eq!(
+        fs::read_to_string(other_receipt).unwrap(),
+        "unrelated content"
+    );
+    assert_eq!(
+        fs::read_to_string(retained.join("qa-public-recovery-controls.json")).unwrap(),
+        r#"{"sequence":13}"#
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn reopen_allows_a_path_alias_for_the_exact_executable_only() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let expected = root.join("expected");
+    let unrelated = root.join("unrelated");
+    let alias = root.join("alias");
+    fs::write(&expected, "fixture executable").unwrap();
+    fs::write(&unrelated, "other executable").unwrap();
+    std::os::unix::fs::symlink(&expected, &alias).unwrap();
+    assert!(matches_bundle_executable(&alias, &expected));
+    assert!(!matches_bundle_executable(&unrelated, &expected));
 }

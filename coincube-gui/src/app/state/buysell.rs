@@ -6,7 +6,7 @@ use crate::{
         menu::Menu,
         message::Message,
         state::{
-            connect::{CONNECT_KEYRING_SERVICE, CONNECT_KEYRING_USER},
+            connect::{connect_keyring_service, CONNECT_KEYRING_USER},
             State,
         },
         view::{self, buysell::*},
@@ -504,7 +504,7 @@ impl BuySellPanel {
         if self.login.as_ref().is_none() {
             // 1. Try the shared Connect global keyring first
             let connect_session =
-                keyring::Entry::new(CONNECT_KEYRING_SERVICE, CONNECT_KEYRING_USER)
+                keyring::Entry::new(connect_keyring_service(), CONNECT_KEYRING_USER)
                     .ok()
                     .and_then(|e| e.get_secret().ok())
                     .and_then(|b| serde_json::from_slice::<LoginResponse>(&b).ok());
@@ -583,7 +583,7 @@ impl BuySellPanel {
         let bytes = serde_json::to_vec(&login).unwrap();
 
         // write to the shared Connect global keyring
-        match keyring::Entry::new(CONNECT_KEYRING_SERVICE, CONNECT_KEYRING_USER) {
+        match keyring::Entry::new(connect_keyring_service(), CONNECT_KEYRING_USER) {
             Ok(entry) => {
                 let _ = entry.delete_credential();
                 if let Err(e) = entry.set_secret(&bytes) {
@@ -621,7 +621,7 @@ impl BuySellPanel {
         self.login = None;
 
         // clear shared Connect global keyring
-        if let Ok(entry) = keyring::Entry::new(CONNECT_KEYRING_SERVICE, CONNECT_KEYRING_USER) {
+        if let Ok(entry) = keyring::Entry::new(connect_keyring_service(), CONNECT_KEYRING_USER) {
             let _ = entry.delete_credential();
         }
 

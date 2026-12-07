@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { freshForeground, observedTransition, requestFixtureActivation, validReceipt } from './recovery_controls.mjs';
+import { freshForeground, observedAfterAction, observedTransition, requestFixtureActivation, validReceipt } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -104,4 +104,14 @@ test('does not refresh a symlink or an overly broad activation request', async t
   await fs.writeFile(request, '', {flag: 'wx', mode: 0o600});
   await fs.chmod(request, 0o644);
   await assert.rejects(requestFixtureActivation(profile, bootId), /GUI_RECOVERY_PUBLIC_CONTROL_UNVERIFIED/);
+});
+
+
+test('a later sequence cannot report a state captured before the input completes', () => {
+  const before = {sequence: 10, written_unix_ms: 1000};
+  const completed = 1200;
+  assert.equal(observedAfterAction({sequence: 11, written_unix_ms: 1160}, before, completed), false);
+  assert.equal(observedAfterAction({sequence: 11, written_unix_ms: 1200}, before, completed), false);
+  assert.equal(observedAfterAction({sequence: 10, written_unix_ms: 1201}, before, completed), false);
+  assert.equal(observedAfterAction({sequence: 12, written_unix_ms: 1201}, before, completed), true);
 });

@@ -1017,7 +1017,7 @@ pub enum Message {
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     QaRecoveryProbe,
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
-    QaRecoveryLayout(crate::qa_recovery_controls::Layout),
+    QaRecoveryLayout(u64, crate::qa_recovery_controls::Layout),
     FontLoaded(Result<(), iced::font::Error>),
     Pane(pane_grid::Pane, pane::Message),
     KeyPressed(Key),
@@ -2339,6 +2339,13 @@ impl GUI {
     /// compared must stay English: build it in `Language::English` or keep it
     /// a code and localize it at display.
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if !matches!(
+            &message,
+            Message::QaRecoveryProbe | Message::QaRecoveryLayout(..)
+        ) {
+            crate::qa_recovery_controls::invalidate_layout();
+        }
         let (language, worldview) = (self.language(), self.worldview());
         coincube_ui::locale::render_in(language, || {
             coincube_ui::worldview_copy::render_in(worldview, || self.update_in_language(message))
@@ -4382,6 +4389,7 @@ impl GUI {
             Message::Tick => self.handle_tick(),
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
             Message::QaRecoveryProbe => {
+                let generation = crate::qa_recovery_controls::layout_generation();
                 let (stage, chain) = self.qa_public_recovery_view();
                 let preferences = self.preferences.accepted().map(|accepted| {
                     (
@@ -4390,10 +4398,13 @@ impl GUI {
                     )
                 });
                 crate::qa_recovery_controls::collect(stage, self.scale_factor(), preferences, chain)
-                    .map(Message::QaRecoveryLayout)
+                    .map(move |layout| Message::QaRecoveryLayout(generation, layout))
             }
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
-            Message::QaRecoveryLayout(layout) => {
+            Message::QaRecoveryLayout(generation, layout) => {
+                if generation != crate::qa_recovery_controls::layout_generation() {
+                    return Task::none();
+                }
                 if let Err(error) = crate::qa_recovery_controls::publish(layout) {
                     tracing::warn!(%error, "Could not publish public QA control layout");
                 }
