@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { freshForeground, observedAfterAction, observedTransition, requestFixtureActivation, validReceipt } from './recovery_controls.mjs';
+import { freshForeground, matchesProtectedSpend, nativeExportControl, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -69,6 +70,57 @@ test('requires a prompt new affirmative native foreground sample before input', 
   assert.equal(freshForeground({ ...receipt, owns_foreground: false }, 999, 1040), false);
 });
 
+test('waits for delayed macOS activation and only accepts a fresh foreground capture', async () => {
+  let elapsed = 0;
+  let requests = 0;
+  let verifiedAt;
+  const sample = async () => ({
+    owns_foreground: elapsed < 80 || elapsed >= 1600,
+    captured_unix_ms: elapsed < 80 ? 9990 : 10_000 + elapsed,
+    written_unix_ms: 10_000 + elapsed,
+  });
+  const receipt = await waitForForeground(sample, async () => { requests++; }, async () => { verifiedAt = elapsed; }, {
+    wallNow: () => 10_000 + elapsed,
+    monotonicNow: () => elapsed,
+    pause: async milliseconds => { elapsed += milliseconds; },
+  });
+
+  assert.equal(requests, 1);
+  assert.equal(verifiedAt, 1600);
+  assert.equal(receipt.captured_unix_ms, 11_640);
+});
+
+test('persistent background state expires after at most two spaced activation requests', async () => {
+  let elapsed = 0;
+  const requests = [];
+  await assert.rejects(
+    waitForForeground(async () => ({owns_foreground: false}), async () => { requests.push(elapsed); }, async () => assert.fail("background window was verified"), {
+      monotonicNow: () => elapsed,
+      pause: async milliseconds => { elapsed += milliseconds; },
+    }),
+    /GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE/,
+  );
+  assert.deepEqual(requests, [0, 2000]);
+  assert.equal(elapsed, 4000);
+});
+
+test('refuses a different or ambiguous AX window even after native foreground returns', async () => {
+  let elapsed = 0;
+  const sample = async () => ({
+    owns_foreground: elapsed >= 800,
+    captured_unix_ms: 10_000 + elapsed,
+    written_unix_ms: 10_000 + elapsed,
+  });
+  await assert.rejects(
+    waitForForeground(sample, async () => {}, async () => { throw new Error('ambiguous AX window'); }, {
+      wallNow: () => 10_000 + elapsed,
+      monotonicNow: () => elapsed,
+      pause: async milliseconds => { elapsed += milliseconds; },
+    }),
+    /ambiguous AX window/,
+  );
+});
+
 test('renews an expired request for the same live boot without replacing it', async t => {
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'coincube-qa-reopen-'));
   t.after(() => fs.rm(profile, {recursive: true, force: true}));
@@ -116,4 +168,79 @@ test('a later sequence cannot report a state captured before the input completes
   assert.equal(observedAfterAction({sequence: 11, captured_unix_ms: 1200, written_unix_ms: 1202}, before, completed), false);
   assert.equal(observedAfterAction({sequence: 10, captured_unix_ms: 1201, written_unix_ms: 1201}, before, completed), false);
   assert.equal(observedAfterAction({sequence: 12, captured_unix_ms: 1201, written_unix_ms: 1201}, before, completed), true);
+});
+
+
+test('restore entry is verified on the selected chain using that chain’s actual path', () => {
+  const bitcoin = {stage: 'restore_hub', chain: 'testnet4'};
+  const blake2b = {stage: 'restore_hub', chain: 'bitcoin_blake2b_testnet4'};
+  const file = {...bitcoin, stage: 'restore_kit_file'};
+  const signIn = {...blake2b, stage: 'restore_connect_sign_in'};
+  const connect = {...blake2b, stage: 'restore_connect_kit'};
+  assert.equal(observedTransition('open_testnet4_kit_file', bitcoin, file), true);
+  assert.equal(observedTransition('open_testnet4_kit_file', blake2b, file), false);
+  assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, signIn), true);
+  assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, connect), true);
+  assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, file), false);
+  assert.equal(observedTransition('open_blake2b_connect_kit', bitcoin, connect), false);
+  assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, {...connect, chain: bitcoin.chain}), false);
+  const signedIn = {...signIn, stage: 'restore_connect_signed_in'};
+  assert.equal(observedTransition('close_blake2b_connect_sheet', signedIn, blake2b), true);
+  assert.equal(observedTransition('close_blake2b_connect_sheet', signIn, blake2b), false);
+  assert.equal(observedTransition('close_blake2b_connect_sheet', signedIn, bitcoin), false);
+});
+
+test('binds protected input to the exact Cube, chain, file and installer instance', () => {
+  const cubeId = '150dbca2-551d-4828-8d93-664857c1a750';
+  const fileSha256 = 'a'.repeat(64);
+  const fixture = {chain: 'testnet4', cubeId, fileSha256};
+  const kit = {instance: 4, cube_sha256: createHash('sha256').update(cubeId).digest('hex'),
+    file_sha256: fileSha256, password_empty: true, connect_kit_sha256: null};
+  const state = {chain: 'testnet4', kit_restore: kit};
+  assert.equal(sameProtectedKit(state, fixture, 4), true);
+  assert.equal(sameProtectedKit(state, fixture, 5), false);
+  assert.equal(sameProtectedKit(state, {...fixture, fileSha256: 'b'.repeat(64)}), false);
+  assert.equal(sameProtectedKit(state, {...fixture, cubeId: '00cd8c28-535a-46f6-be4f-7ed21da36c2d'}), false);
+  const cloudState = {chain: 'bitcoin_blake2b_testnet4', kit_restore: {...kit, file_sha256: null}};
+  const cloud = {...fixture, chain: 'bitcoin-blake2b-testnet4', fileSha256: null,
+    connectKitSha256: 'd'.repeat(64)};
+  assert.equal(sameProtectedKit(cloudState, cloud, 4), true);
+  assert.equal(sameProtectedKit(cloudState, fixture, 4), false);
+  assert.equal(sameProtectedKit(cloudState, {...cloud, fileSha256}, 4), false);
+});
+
+test('refuses a different encrypted Blake2b backup for the same Cube', () => {
+  const cubeId = '150dbca2-551d-4828-8d93-664857c1a750';
+  const connectKitSha256 = 'd'.repeat(64);
+  const fixture = {chain: 'bitcoin-blake2b-testnet4', cubeId, fileSha256: null, connectKitSha256};
+  const layout = {chain: 'bitcoin_blake2b_testnet4', stage: 'restore_kit_opened',
+    kit_restore: {instance: 4, cube_sha256: createHash('sha256').update(cubeId).digest('hex'),
+      file_sha256: null, password_empty: null, connect_kit_sha256: connectKitSha256}};
+  assert.equal(sameProtectedKit(layout, fixture, 4), true);
+  assert.equal(sameProtectedKit({...layout, kit_restore: {...layout.kit_restore,
+    connect_kit_sha256: 'e'.repeat(64)}}, fixture, 4), false);
+  assert.equal(sameProtectedKit({...layout, kit_restore: {...layout.kit_restore,
+    connect_kit_sha256: null}}, fixture, 4), false);
+  assert.equal(sameProtectedKit(layout, {...fixture, connectKitSha256: null}, 4), false);
+});
+
+
+test('binds export to the exact restored Cube, chain and unsigned spend', () => {
+  const cubeId = '150dbca2-551d-4828-8d93-664857c1a750';
+  const txid = '1'.repeat(64);
+  const layout = {stage: 'restore_spend_export', chain: 'testnet4',
+    controls: {restore_spend_export: {focused: true}},
+    spend_export: {unsigned_txid: txid, cube_sha256: createHash('sha256').update(cubeId).digest('hex')}};
+  assert.equal(matchesProtectedSpend(layout, 'testnet4', cubeId, txid), true);
+  assert.equal(matchesProtectedSpend(layout, 'bitcoin-blake2b-testnet4', cubeId, txid), false);
+  assert.equal(matchesProtectedSpend(layout, 'testnet4', cubeId, '2'.repeat(64)), false);
+  assert.equal(matchesProtectedSpend({...layout, controls: {}}, 'testnet4', cubeId, txid), false);
+});
+
+test('native save requires one observed enabled control in one window', () => {
+  const ax = 'Window: "Save", App: COINCUBE QA.\n0 standard window ID: save-panel\n\t1 button ID: OKButton';
+  assert.equal(nativeExportControl(ax, 'OKButton', 'button'), 1);
+  assert.throws(() => nativeExportControl(ax + '\n\t2 button ID: OKButton', 'OKButton', 'button'));
+  assert.throws(() => nativeExportControl(ax + '\nWindow: "Another", App: COINCUBE QA.', 'OKButton', 'button'));
+  assert.throws(() => nativeExportControl(ax + ', disabled', 'OKButton', 'button'));
 });

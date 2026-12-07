@@ -27,6 +27,7 @@ static SESSION: OnceLock<Session> = OnceLock::new();
 struct Session {
     profile: PathBuf,
     profile_directory: File,
+    case_directory: File,
     connect_service: String,
     buy_sell_service: String,
     title: String,
@@ -36,12 +37,13 @@ struct Session {
 }
 
 impl Session {
-    fn new(profile: &Path, root: &Path, profile_directory: File) -> Self {
+    fn new(profile: &Path, root: &Path, profile_directory: File, case_directory: File) -> Self {
         let scope = sha256::Hash::hash(root.as_os_str().as_bytes());
         let profile_scope = sha256::Hash::hash(profile.as_os_str().as_bytes()).to_string();
         Self {
             profile: profile.to_owned(),
             profile_directory,
+            case_directory,
             connect_service: format!("io.coincube.desktop.qa.connect.{scope}"),
             buy_sell_service: format!("io.coincube.desktop.qa.buysell.{scope}"),
             title: format!("COINCUBE QA Recovery {}", &profile_scope[..16]),
@@ -162,6 +164,10 @@ fn unlink_at(directory: &File, name: &CStr) -> io::Result<()> {
 }
 
 fn write_receipt(directory: &File, receipt: &impl Serialize) -> io::Result<()> {
+    write_receipt_at(directory, RECEIPT_NAME, receipt)
+}
+
+fn write_receipt_at(directory: &File, target: &CStr, receipt: &impl Serialize) -> io::Result<()> {
     let name = CString::new(format!(".qa-recovery-receipt-{}", uuid::Uuid::new_v4()))
         .map_err(io::Error::other)?;
     let mut file = open_at(
@@ -175,7 +181,7 @@ fn write_receipt(directory: &File, receipt: &impl Serialize) -> io::Result<()> {
         file.flush()?;
         let dir = directory.as_raw_fd();
         // SAFETY: both names and the directory descriptor remain live.
-        if unsafe { libc::renameat(dir, name.as_ptr(), dir, RECEIPT_NAME.as_ptr()) } < 0 {
+        if unsafe { libc::renameat(dir, name.as_ptr(), dir, target.as_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -184,6 +190,123 @@ fn write_receipt(directory: &File, receipt: &impl Serialize) -> io::Result<()> {
         let _ = unlink_at(directory, &name);
     }
     result
+}
+
+/// Record the issuing HTTPS origin only at an actual auth response, using
+/// the response URL after network routing. The receipt identifies the token
+/// without containing either bearer or refresh credential.
+pub(crate) fn record_connect_issuer(response_url: &reqwest::Url, access_token: &str) {
+    let Some(session) = SESSION.get() else {
+        return;
+    };
+    if session.profile.file_name().and_then(|name| name.to_str()) != Some("restored") {
+        return;
+    }
+    let chain = session
+        .profile
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    let Some(chain @ ("testnet4" | "bitcoin-blake2b-testnet4")) = chain else {
+        return;
+    };
+    let origin = response_url.origin().ascii_serialization();
+    if origin != "https://api.coincube.io" || access_token.is_empty() {
+        return;
+    }
+    let token_sha256 = sha256::Hash::hash(access_token.as_bytes()).to_string();
+    let name = CString::new(format!("qa-connect-issuer-{token_sha256}.json"))
+        .expect("SHA-256 hex cannot contain a NUL");
+    let receipt = serde_json::json!({
+        "version": 1,
+        "chain": chain,
+        "origin": origin,
+        "token_sha256": token_sha256,
+    });
+    if let Err(error) = write_receipt_at(&session.profile_directory, &name, &receipt) {
+        tracing::warn!(%error, "Unable to record the QA Connect credential issuer");
+    }
+}
+
+/// Publish the proof for the *active persisted* token only. Authentication
+/// responses may complete out of order or lose the guarded cache commit.
+pub(crate) fn publish_active_connect_issuer(network_directory: &Path, access_token: Option<&str>) {
+    let Some(session) = SESSION.get() else {
+        return;
+    };
+    if session.profile.file_name().and_then(|name| name.to_str()) != Some("restored")
+        || network_directory.parent() != Some(session.profile.as_path())
+    {
+        return;
+    }
+    let Some(chain @ ("testnet4" | "bitcoin-blake2b-testnet4")) =
+        network_directory.file_name().and_then(|name| name.to_str())
+    else {
+        return;
+    };
+    if session
+        .profile
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        != Some(chain)
+    {
+        return;
+    }
+    publish_committed_connect_issuer(&session.profile_directory, chain, access_token);
+}
+
+fn publish_committed_connect_issuer(directory: &File, chain: &str, access_token: Option<&str>) {
+    use std::io::Read;
+
+    let current = CStr::from_bytes_with_nul(b"qa-connect-issuer-current.json\0")
+        .expect("the receipt name is NUL terminated");
+    let invalidate = || {
+        if let Err(error) = unlink_at(directory, current) {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(%error, "Unable to invalidate the QA Connect credential issuer");
+            }
+        }
+    };
+    let Some(token) = access_token.filter(|token| !token.is_empty()) else {
+        invalidate();
+        return;
+    };
+    let token_sha256 = sha256::Hash::hash(token.as_bytes()).to_string();
+    let name = CString::new(format!("qa-connect-issuer-{token_sha256}.json"))
+        .expect("SHA-256 hex cannot contain a NUL");
+    let read_proof = || -> io::Result<serde_json::Value> {
+        let file = open_at(directory, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid takes no arguments and borrows no data.
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(1025).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    let expected = serde_json::json!({
+        "version": 1,
+        "chain": chain,
+        "origin": "https://api.coincube.io",
+        "token_sha256": token_sha256,
+    });
+    if matches!(read_proof(), Ok(issued) if issued == expected) {
+        if let Err(error) = write_receipt_at(directory, current, &expected) {
+            tracing::warn!(%error, "Unable to publish the active QA Connect credential issuer");
+            invalidate();
+        }
+    } else {
+        invalidate();
+    }
 }
 
 const ROOT_WIDGET: &str = "qa.recovery.public_layout";
@@ -200,6 +323,14 @@ pub enum Stage {
     NetworkMenu,
     Preferences,
     RestoreHub,
+    RestoreKitFile,
+    RestoreConnectSignIn,
+    RestoreConnectSignedIn,
+    RestoreConnectKit,
+    RestoreKitPassword,
+    RestoreKitOpened,
+    RestorePinSetup,
+    RestoreSpendExport,
     CreateForm,
     CreateBackupChoice,
 }
@@ -207,7 +338,17 @@ pub enum Stage {
 impl Stage {
     fn selectors(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Unavailable => &[],
+            Self::Unavailable
+            | Self::RestoreKitFile
+            | Self::RestoreConnectSignIn
+            | Self::RestoreConnectKit
+            | Self::RestoreKitPassword
+            | Self::RestoreKitOpened
+            | Self::RestorePinSetup
+            | Self::RestoreSpendExport => &[],
+            Self::RestoreConnectSignedIn => {
+                &[(crate::app::view::connect::CLOSE_ID, "restore_connect_close")]
+            }
             Self::ColdcardAdvisory | Self::BitboxAdvisory => &[(
                 "tenshu.launcher.advisory.acknowledge",
                 "acknowledge_advisory",
@@ -241,6 +382,7 @@ impl Stage {
             ],
             Self::RestoreHub => &[
                 ("tenshu.restore:start:kit-file", "restore_kit_file"),
+                ("tenshu.restore:start:kit", "restore_kit_connect"),
                 ("tenshu.restore:advanced", "advanced_restore"),
             ],
             Self::CreateForm => &[
@@ -289,8 +431,44 @@ pub fn bootstrap(args: &[String]) -> Result<(), &'static str> {
     // Both QA profiles under the same run root can use its own Connect
     // session. Normal development and release sessions are outside this scope.
     SESSION
-        .set(Session::new(path, root, profile_directory))
+        .set(Session::new(path, root, profile_directory, root_directory))
         .map_err(|_| "QA public controls are already bound")
+}
+
+/// Use the dialog's returned path to authorize a new file in the retained
+/// restored case only. A misdirected or replacement save cannot write a PSBT.
+pub(crate) fn export_restored_spend(path: &Path, psbt: &[u8]) -> Option<io::Result<()>> {
+    let session = SESSION.get()?;
+    Some((|| {
+        if session.profile.file_name().and_then(|name| name.to_str()) != Some("restored") {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let root = session
+            .profile
+            .parent()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        write_restored_spend(&session.case_directory, root, path, psbt)
+    })())
+}
+
+fn write_restored_spend(directory: &File, root: &Path, path: &Path, psbt: &[u8]) -> io::Result<()> {
+    let filename = CStr::from_bytes_with_nul(b"gui-signed.psbt\0").expect("static export name");
+    if path != root.join("gui-signed.psbt") || !private_directory(directory) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let visible = open_directory(root)?.metadata()?;
+    let retained = directory.metadata()?;
+    if (visible.dev(), visible.ino()) != (retained.dev(), retained.ino()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut file = open_at(
+        directory,
+        filename,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )?;
+    file.write_all(psbt)?;
+    file.sync_all()
 }
 
 pub(crate) fn active() -> bool {
@@ -348,6 +526,90 @@ struct Control {
     focused: bool,
 }
 
+/// Public proof of the selected full kit. Neither credentials nor the raw AX tree
+/// are collected. The widget id is only used by the native layout operation.
+#[derive(Clone, Debug, Serialize)]
+pub struct KitRestore {
+    instance: u64,
+    cube_sha256: String,
+    file_sha256: Option<String>,
+    connect_kit_sha256: Option<String>,
+    password_empty: Option<bool>,
+    #[serde(skip)]
+    input: Option<Id>,
+    #[serde(skip)]
+    continue_button: Option<Id>,
+}
+
+impl KitRestore {
+    pub(crate) fn new(
+        instance: u64,
+        cube: &str,
+        file_sha256: Option<String>,
+        connect_kit_sha256: Option<String>,
+        input: Option<(String, bool)>,
+    ) -> Option<Self> {
+        let uuid = uuid::Uuid::parse_str(cube).ok()?;
+        if uuid.to_string() != cube {
+            return None;
+        }
+        let (input, password_empty) = match input {
+            Some((id, empty)) => (Some(Id::from(id)), Some(empty)),
+            None => (None, None),
+        };
+        Some(Self {
+            instance,
+            cube_sha256: sha256::Hash::hash(cube.as_bytes()).to_string(),
+            file_sha256,
+            connect_kit_sha256,
+            password_empty,
+            input,
+            continue_button: None,
+        })
+    }
+
+    pub(crate) fn with_continue(mut self, id: String) -> Self {
+        if self.input.is_none() {
+            self.continue_button = Some(Id::from(id));
+        }
+        self
+    }
+
+    pub(crate) fn stage(&self) -> Stage {
+        if self.input.is_some() {
+            Stage::RestoreKitPassword
+        } else {
+            Stage::RestoreKitOpened
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SpendExport {
+    cube_sha256: String,
+    unsigned_txid: String,
+    #[serde(skip)]
+    button: Id,
+}
+
+impl SpendExport {
+    pub(crate) fn new(cube: &str, unsigned_txid: String, button: Id) -> Option<Self> {
+        let session = SESSION.get()?;
+        if session.profile.file_name()?.to_str()? != "restored" {
+            return None;
+        }
+        let uuid = uuid::Uuid::parse_str(cube).ok()?;
+        if uuid.to_string() != cube {
+            return None;
+        }
+        Some(Self {
+            cube_sha256: sha256::Hash::hash(cube.as_bytes()).to_string(),
+            unsigned_txid,
+            button,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Layout {
     stage: Stage,
@@ -360,6 +622,12 @@ pub struct Layout {
     developer_mode: Option<bool>,
     blake2b_beta: Option<bool>,
     chain: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kit_restore: Option<KitRestore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_pin_cube_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spend_export: Option<SpendExport>,
     ambiguous: bool,
 }
 
@@ -388,6 +656,9 @@ impl Collect {
                 developer_mode: preferences.map(|value| value.0),
                 blake2b_beta: preferences.map(|value| value.1),
                 chain,
+                kit_restore: None,
+                restore_pin_cube_sha256: None,
+                spend_export: None,
                 ambiguous: false,
             },
             offset: Vector::ZERO,
@@ -442,21 +713,39 @@ impl Operation<Layout> for Collect {
         bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
-        let Some((_, role)) = self
-            .layout
-            .stage
-            .selectors()
-            .iter()
-            .find(|(selector, _)| id == Some(&Id::new(selector)))
-        else {
+        let protected_role = self.layout.kit_restore.as_ref().and_then(|kit| match id {
+            Some(id) if kit.input.as_ref() == Some(id) => Some("restore_kit_password"),
+            Some(id) if kit.continue_button.as_ref() == Some(id) => Some("restore_kit_continue"),
+            _ => None,
+        });
+        let protected_role = protected_role.or_else(|| {
+            self.layout
+                .spend_export
+                .as_ref()
+                .filter(|spend| id == Some(&spend.button))
+                .map(|_| "restore_spend_export")
+        });
+        let role = if let Some(role) = protected_role {
+            role
+        } else {
+            let Some((_, role)) = self
+                .layout
+                .stage
+                .selectors()
+                .iter()
+                .find(|(selector, _)| id == Some(&Id::new(selector)))
+            else {
+                return;
+            };
+            *role
+        };
+        let full_bounds = bounds + self.offset;
+        let Some(visible) = self.clip.and_then(|clip| clip.intersection(&full_bounds)) else {
             return;
         };
-        let Some(visible) = self
-            .clip
-            .and_then(|clip| clip.intersection(&(bounds + self.offset)))
-        else {
+        if protected_role.is_some() && visible != full_bounds {
             return;
-        };
+        }
         let control = Control {
             bounds: visible.into(),
             focused: state.is_focused(),
@@ -482,8 +771,16 @@ pub(crate) fn collect(
     scale: f32,
     preferences: Option<(bool, bool)>,
     chain: Option<&'static str>,
+    kit_restore: Option<KitRestore>,
+    restore_pin_cube: Option<&str>,
+    spend_export: Option<SpendExport>,
 ) -> Task<Layout> {
-    iced_runtime::task::widget(Collect::new(stage, scale, preferences, chain))
+    let mut operation = Collect::new(stage, scale, preferences, chain);
+    operation.layout.kit_restore = kit_restore;
+    operation.layout.restore_pin_cube_sha256 =
+        restore_pin_cube.map(|cube| sha256::Hash::hash(cube.as_bytes()).to_string());
+    operation.layout.spend_export = spend_export;
+    iced_runtime::task::widget(operation)
 }
 
 fn has_public_activation_surface(layout: &Layout) -> bool {
@@ -689,13 +986,20 @@ fn connect_service_cannot_collide_with_a_personal_or_other_run_session() {
         &first_root.join("original"),
         first_root,
         opened.try_clone().unwrap(),
+        opened.try_clone().unwrap(),
     );
     let restored = Session::new(
         &first_root.join("restore"),
         first_root,
         opened.try_clone().unwrap(),
+        opened.try_clone().unwrap(),
     );
-    let unrelated = Session::new(&second_root.join("original"), second_root, opened);
+    let unrelated = Session::new(
+        &second_root.join("original"),
+        second_root,
+        opened.try_clone().unwrap(),
+        opened,
+    );
     assert_eq!(original.connect_service, restored.connect_service);
     assert_eq!(original.buy_sell_service, restored.buy_sell_service);
     assert_ne!(original.buy_sell_service, unrelated.buy_sell_service);
@@ -740,7 +1044,12 @@ fn binding_activation_requires_a_private_file_for_this_boot() {
 
     let directory = tempfile::tempdir().unwrap();
     let opened = File::open(directory.path()).unwrap();
-    let session = Session::new(directory.path(), directory.path(), opened);
+    let session = Session::new(
+        directory.path(),
+        directory.path(),
+        opened.try_clone().unwrap(),
+        opened,
+    );
     let name = format!("qa-recovery-focus-{}", session.boot_id);
     let request = directory.path().join(&name);
     let relative = CString::new(name).unwrap();
@@ -831,4 +1140,73 @@ fn reopen_allows_a_path_alias_for_the_exact_executable_only() {
     std::os::unix::fs::symlink(&expected, &alias).unwrap();
     assert!(matches_bundle_executable(&alias, &expected));
     assert!(!matches_bundle_executable(&unrelated, &expected));
+}
+
+#[cfg(test)]
+#[test]
+fn protected_issuer_pointer_changes_only_for_the_committed_token() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = File::open(root.path()).unwrap();
+    let active = root.path().join("qa-connect-issuer-current.json");
+    let issue = |token: &str, chain: &str| {
+        let token_sha256 = sha256::Hash::hash(token.as_bytes()).to_string();
+        let name = CString::new(format!("qa-connect-issuer-{token_sha256}.json")).unwrap();
+        let receipt = serde_json::json!({
+            "version": 1,
+            "chain": chain,
+            "origin": "https://api.coincube.io",
+            "token_sha256": token_sha256,
+        });
+        write_receipt_at(&directory, &name, &receipt).unwrap();
+        receipt
+    };
+    let read_active =
+        || serde_json::from_slice::<serde_json::Value>(&fs::read(&active).unwrap()).unwrap();
+
+    let first = issue("public-test-token-one", "testnet4");
+    assert!(!active.exists());
+    publish_committed_connect_issuer(&directory, "testnet4", Some("public-test-token-one"));
+    assert_eq!(read_active(), first);
+
+    let next = issue("public-test-token-two", "testnet4");
+    assert_eq!(read_active(), first);
+    publish_committed_connect_issuer(&directory, "testnet4", Some("public-test-token-one"));
+    assert_eq!(read_active(), first);
+    publish_committed_connect_issuer(&directory, "testnet4", Some("public-test-token-two"));
+    assert_eq!(read_active(), next);
+
+    publish_committed_connect_issuer(
+        &directory,
+        "bitcoin-blake2b-testnet4",
+        Some("public-test-token-two"),
+    );
+    assert!(!active.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn protected_spend_writer_refuses_a_wrong_or_replaced_save_directory() {
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace = workspace.path().canonicalize().unwrap();
+    let root = workspace.join("approved");
+    let other = workspace.join("different");
+    for path in [&root, &other] {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let directory = File::open(&root).unwrap();
+    let rejected = other.join("gui-signed.psbt");
+    assert!(write_restored_spend(&directory, &root, &rejected, b"private fixture").is_err());
+    assert!(!rejected.exists());
+
+    let target = root.join("gui-signed.psbt");
+    write_restored_spend(&directory, &root, &target, b"private fixture").unwrap();
+    assert_eq!(target.metadata().unwrap().mode() & 0o777, 0o600);
+    assert!(write_restored_spend(&directory, &root, &target, b"replacement").is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"private fixture");
+
+    fs::rename(&root, workspace.join("retained")).unwrap();
+    fs::rename(&other, &root).unwrap();
+    assert!(write_restored_spend(&directory, &root, &target, b"replacement").is_err());
+    assert!(!target.exists());
 }

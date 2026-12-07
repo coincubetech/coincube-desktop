@@ -3535,6 +3535,32 @@ fn copy_exists(
 }
 
 impl App {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_self_transfer_export(
+        &self,
+    ) -> Option<(&'static str, crate::qa_recovery_controls::SpendExport)> {
+        use crate::chain::ChainId;
+        let chain = match self.cube_settings.network {
+            ChainId::Testnet4 => "testnet4",
+            ChainId::BitcoinBlake2bTestnet4 => "bitcoin_blake2b_testnet4",
+            _ => return None,
+        };
+        if !matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::PSBTs(_))
+        ) || self.panels.imported_holds_route()
+        {
+            return None;
+        }
+        let spend = self.panels.psbts.as_ref()?.qa_self_transfer_export()?;
+        let export = crate::qa_recovery_controls::SpendExport::new(
+            &self.cube_settings.id,
+            spend.tx.psbt.unsigned_tx.compute_txid().to_string(),
+            view::vault::psbt::action_id(spend.action_scope(), "overview.export"),
+        )?;
+        Some((chain, export))
+    }
+
     #[cfg(test)]
     pub(crate) fn current_menu_for_test(&self) -> &Menu {
         &self.panels.current

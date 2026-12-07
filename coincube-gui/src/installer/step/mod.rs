@@ -89,6 +89,10 @@ pub trait Step {
     fn restore_done(&self) -> bool {
         false
     }
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_kit_restore(&self) -> Option<crate::qa_recovery_controls::KitRestore> {
+        None
+    }
     /// Where this step sits on the Create Vault stepper, if it is one of
     /// that wizard's steps.
     fn vault_stage(&self) -> Option<super::VaultStage> {

@@ -522,6 +522,39 @@ impl Step for RecoveryKitFileRestoreStep {
         Some(crate::installer::RestoreStage::Password)
     }
 
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_kit_restore(&self) -> Option<crate::qa_recovery_controls::KitRestore> {
+        use coincube_core::miniscript::bitcoin::hashes::{sha256, Hash};
+        let header = self.header.as_ref()?;
+        if self.chain != ChainId::Testnet4 || !header.includes_wallet_descriptor {
+            return None;
+        }
+        let input = match &self.phase {
+            Phase::Password { failed: false } => Some((
+                format!("tenshu.installer.kit-file.{}.password", self.ui_instance),
+                self.password.is_empty(),
+            )),
+            Phase::Ready {
+                wallet: Some(RecoveredWalletBlob::Vault(_)),
+                ..
+            } => None,
+            _ => return None,
+        };
+        crate::qa_recovery_controls::KitRestore::new(
+            self.ui_instance,
+            &header.cube_id,
+            Some(sha256::Hash::hash(&self.kit.bytes).to_string()),
+            None,
+            input,
+        )
+        .map(|kit| {
+            kit.with_continue(format!(
+                "tenshu.installer.kit-file.{}.continue",
+                self.ui_instance
+            ))
+        })
+    }
+
     fn update(&mut self, _hws: &mut HardwareWallets, message: Message) -> Task<Message> {
         let Message::RecoveryKitFileRestore(message) = message else {
             return Task::none();
@@ -801,6 +834,27 @@ pub(crate) mod tests {
             signed_in: false,
             user_id: None,
         }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    #[test]
+    fn protected_file_observation_requires_a_full_kit_and_never_carries_password_bytes() {
+        let dir = TempDir::new("protected-observation");
+        let kit = kit_source(here(), true);
+        let mut step = step_for(kit, &dir);
+        let empty = serde_json::to_value(step.qa_kit_restore().unwrap()).unwrap();
+        assert_eq!(empty["password_empty"], true);
+        assert_eq!(empty["file_sha256"].as_str().unwrap().len(), 64);
+        assert!(empty.get("input").is_none());
+
+        let probe = "test-only password bytes";
+        step.password = Zeroizing::new(probe.to_string());
+        let typed = serde_json::to_string(&step.qa_kit_restore().unwrap()).unwrap();
+        assert!(!typed.contains(probe));
+        assert!(typed.contains("\"password_empty\":false"));
+
+        let partial = step_for(kit_source(here(), false), &dir);
+        assert!(partial.qa_kit_restore().is_none());
     }
 
     fn step_for(kit: KitFileSource, dir: &TempDir) -> RecoveryKitFileRestoreStep {

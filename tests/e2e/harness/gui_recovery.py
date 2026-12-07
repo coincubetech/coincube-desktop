@@ -31,13 +31,14 @@ REPLY_FIELDS = {
     "backup": {"product_flow", "has_encrypted_seed", "has_encrypted_descriptor", "identity_sha256"},
     "exit_original": {"process", "exited_normally", "process_absent", "hot_cache_absent"},
     "exclude_original_cache": {"method", "service", "account", "original_record_absent", "other_records_unchanged", "fixture_owned", "funded", "full_kit_sha256", "isolation_receipt_sha256"},
-    "restore": {"new_pin_distinct", "full_kit_sha256", "cube_open", "vault_open", "original_process_absent", "process"},
+    "restore": {"new_pin_distinct", "full_kit_sha256", "cube_open", "vault_open", "original_process_absent", "process", "connect_kit_sha256"},
     "restart": {"process", "previous_process_absent", "exited_normally", "locked_cube_visible"},
     "wrong_pin": {"wrong_pin_refused", "cube_open", "fixture_unchanged", "process"},
     "unlock": {"process", "new_pin_used", "cube_open", "vault_open"},
     "funding": {"process", "wallet_recognized", "funding_facility", "chain_oracle_verified", "injected_utxo"},
     "sign_export": {"process", "gui_sign_clicked", "ready_visible", "partial_signature_visible", "self_transfer",
-                    "native_save_dialog", "broadcast_clicked", "receive_index", "change_index", "connect_route"},
+                    "native_save_dialog", "broadcast_clicked", "receive_index", "change_index", "connect_route",
+                    "connect_issuer_receipt_sha256", "export_sha256"},
     "retain": {"all_owned_processes_exited", "profiles_retained", "funded_roots_retained", "personal_keys_untouched", "credential_namespace"},
 }
 COMMON_REPLY = {"request_sha256", "scope", "session", "chain", "stage", "nonce", "broadcast", "evidence_source", "gui_action", "sensitive_output_logged", "screenshots_of_secrets", "observation_sha256"}
@@ -262,6 +263,10 @@ class GuiRecovery:
             require(len(envelope) >= 52 and envelope[0] in (1, 2) and envelope[1] == 1, "FULL_KIT")
         require(kit["encrypted_seed"] != kit["encrypted_descriptor"], "FULL_KIT")
         self.save(chain, "kit_sha256", digest(kit))
+        if chain == "bitcoin-blake2b-testnet4":
+            # Match the native download proof over both authenticated wire fields.
+            ciphertext_pair = "\0".join((kit["encrypted_seed"], kit["encrypted_descriptor"]))
+            self.save(chain, "connect_kit_sha256", hashlib.sha256(ciphertext_pair.encode("ascii")).hexdigest())
 
     def stage_exit_original(self, chain):
         reply = self.request(chain, "exit_original")
@@ -295,6 +300,9 @@ class GuiRecovery:
         require(self.state(chain).get("cache_isolation", {}).get("original_record_absent") is True, "CACHE_ISOLATION")
         require(not (self.directory(chain) / "restored").exists(), "RESTORE_NOT_ABSENT")
         reply = self.request(chain, "restore"); directory = self.directory(chain)
+        if chain == "bitcoin-blake2b-testnet4":
+            expected = self.state(chain).get("connect_kit_sha256")
+            require(expected is not None and reply.get("connect_kit_sha256") == expected, "CONNECT_BACKUP_IDENTITY")
         identity = read_identity(directory / "restored-identity.json", chain)
         require(identity == self.state(chain)["identity"] and reply.get("new_pin_distinct") is True
                 and reply.get("full_kit_sha256") == self.state(chain)["kit_sha256"]
@@ -353,7 +361,15 @@ class GuiRecovery:
             require(reply.get("ready_visible") is True, "SIGN")
         self.save(chain, "derivation", {"receive_index": reply["receive_index"], "change_index": reply["change_index"]})
         raw = private_read(self.directory(chain) / "gui-signed.psbt")
-        self.save(chain, "export_sha256", hashlib.sha256(raw).hexdigest())
+        export_sha256 = hashlib.sha256(raw).hexdigest()
+        require(reply.get("export_sha256") == export_sha256, "EXPORT_CHANGED")
+        self.save(chain, "export_sha256", export_sha256)
+        if "connect_issuer_receipt_sha256" in reply:
+            require(route is not None, "CONNECT_ISSUER")
+            receipt = self.directory(chain) / "restored" / "qa-connect-issuer-current.json"
+            evidence_sha256 = hashlib.sha256(private_read(receipt)).hexdigest()
+            require(evidence_sha256 == reply["connect_issuer_receipt_sha256"], "CONNECT_ISSUER")
+            self.save(chain, "connect_issuer_receipt_sha256", evidence_sha256)
 
     def stage_verify(self, chain):
         identity = self.state(chain)["identity"]
