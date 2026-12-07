@@ -74,11 +74,14 @@ export function observedTransition(role, before, after) {
     (!transition.reveals || (!before.controls[transition.reveals] && after.controls[transition.reveals])));
 }
 
-async function currentFrontPid() {
+export function registrationNumber(record) {
+  return /^ASN:(0x[0-9a-f]+-0x[0-9a-f]+)(?:-"[A-Za-z0-9_]+")?:$/i.exec(record)?.[1];
+}
+
+async function foregroundMatches(registration, pid) {
   const front = await publicCommand('/usr/bin/lsappinfo', ['front']);
-  requireControl(/^ASN:0x[0-9a-f]+-0x[0-9a-f]+:$/i.test(front));
-  const pidText = await publicCommand('/usr/bin/lsappinfo', ['info', '-only', 'pid', front]);
-  return Number(/^"pid"=(\d+)$/.exec(pidText)?.[1]);
+  if (registrationNumber(front) !== registration) return false;
+  return await publicCommand('/usr/bin/lsappinfo', ['info', '-only', 'pid', front]) === `"pid"=${pid}`;
 }
 
 async function assertDirectory(directory) {
@@ -114,16 +117,24 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   const scope = createHash('sha256').update(profile).digest('hex').slice(0, 16);
   const bundleId = `io.coincube.desktop.qa.controls.${scope}`;
   const title = `COINCUBE QA Recovery ${scope}`;
-  const manifestId = await publicCommand('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleIdentifier', path.join(bundle, 'Contents/Info.plist')]);
-  requireControl(manifestId === bundleId);
   await publicCommand('/usr/bin/codesign', ['--verify', '--strict', bundle]);
 
-  const readProcess = field => publicCommand('/bin/ps', ['-ww', '-p', String(pid), '-o', `${field}=`]);
-  const started = await readProcess('lstart');
+  const find = () => publicCommand('/usr/bin/lsappinfo', ['find', `pid=${pid}`]);
+  const registration = registrationNumber(await find());
+  requireControl(registration);
+  const expectedIdentity = [
+    `"pid"=${pid}`,
+    `"CFBundleIdentifier"=${JSON.stringify(bundleId)}`,
+    `"LSBundlePath"=${JSON.stringify(bundle)}`,
+    `"CFBundleExecutablePath"=${JSON.stringify(image)}`,
+  ].join('\n');
   async function assertProcess() {
-    requireControl(started && await readProcess('lstart') === started &&
-      await readProcess('comm') === image &&
-      await readProcess('command') === `${image} --datadir ${profile} --testnet4`);
+    const current = await find();
+    requireControl(registrationNumber(current) === registration);
+    const identity = await publicCommand('/usr/bin/lsappinfo', [
+      'info', '-only', 'pid,bundleid,bundlepath,executablepath', current,
+    ]);
+    requireControl(identity === expectedIdentity);
   }
   await assertProcess();
   await observe(profile, pid);
@@ -143,11 +154,11 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   async function ensureReceivingWindow() {
     await assertProcess();
     const window = await assertWindow();
-    if (await currentFrontPid() !== pid) {
+    if (!await foregroundMatches(registration, pid)) {
       await app.performSecondaryAction(window, 'Raise');
       await assertWindow();
     }
-    requireControl(await currentFrontPid() === pid);
+    requireControl(await foregroundMatches(registration, pid));
   }
 
   let inUse = false;
@@ -162,7 +173,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
         await ensureReceivingWindow();
         const before = await sample();
         requireControl(before.layout.stage === transition.from && beforePress(before.layout));
-        requireControl(await currentFrontPid() === pid);
+        requireControl(await foregroundMatches(registration, pid));
         await action(before.layout);
         await app.getAXState({emit: false});
         for (let attempt = 0; attempt < OBSERVATION_ATTEMPTS; attempt++) {

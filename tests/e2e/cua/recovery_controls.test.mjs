@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { observedTransition, validReceipt } from './recovery_controls.mjs';
+import { observedTransition, registrationNumber, validReceipt } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -52,4 +52,13 @@ test('requires the selected chain to match the native Testnet choice', () => {
   assert.equal(observedTransition('select_testnet4', networkMenu, blake), false);
   assert.equal(observedTransition('select_blake2b_testnet4', networkMenu, ordinary), false);
   assert.equal(observedTransition('select_blake2b_testnet4', networkMenu, blake), true);
+});
+
+
+test('binds named and frontmost LaunchServices records to the same original registration', () => {
+  assert.equal(registrationNumber('ASN:0x0-0x3ee4de0f-"COINCUBE_QA_Controls":'),
+    registrationNumber('ASN:0x0-0x3ee4de0f:'));
+  assert.notEqual(registrationNumber('ASN:0x0-0x3ee4de0f:'),
+    registrationNumber('ASN:0x0-0x3ee4de10:'));
+  assert.equal(registrationNumber('unknown owner'), undefined);
 });
