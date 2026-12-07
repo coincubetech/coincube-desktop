@@ -3524,11 +3524,47 @@ pub struct RegisterDeviceDuressCodeRequest {
 }
 
 /// Body for `POST /api/v1/connect/duress/trigger-with-code` (UNAUTHENTICATED).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggerWithCodeRequest {
     pub account_id: String,
     pub duress_code: String,
+}
+
+impl std::fmt::Debug for TriggerWithCodeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TriggerWithCodeRequest")
+            .field("account_id", &self.account_id)
+            .field("duress_code", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Body for `POST /api/v1/connect/client/sync-status` (UNAUTHENTICATED).
+///
+/// Neutral Duress Mode v2 Layer 1 cold-activation envelope matching
+/// `coincube-api`'s `SilentSyncStatus` handler. Uses neutral field names so
+/// passive network/proxy observers do not see duress-named paths or keys.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SilentSyncStatusRequest {
+    pub client_ref: String,
+    pub sync_token: String,
+}
+
+impl std::fmt::Debug for SilentSyncStatusRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SilentSyncStatusRequest")
+            .field("client_ref", &self.client_ref)
+            .field("sync_token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Data payload returned by `POST /api/v1/connect/client/sync-status`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SilentSyncStatusResponse {
+    pub ok: bool,
 }
 
 /// Body for `POST /api/v1/connect/duress/clear` (authenticated).

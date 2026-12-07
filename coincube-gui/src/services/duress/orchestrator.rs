@@ -58,16 +58,26 @@ pub trait DuressTrigger: Send + Sync + 'static {
 impl DuressTrigger for crate::services::coincube::CoincubeClient {
     async fn trigger(&self, account_id: &str, duress_code: &str) -> Result<(), TriggerError> {
         use crate::services::coincube::CoincubeError;
-        match self.trigger_duress_with_code(account_id, duress_code).await {
-            Ok(_) => Ok(()),
-            Err(CoincubeError::Network(_)) | Err(CoincubeError::RateLimited { .. }) => {
+        match self
+            .trigger_duress_silent_or_fallback(account_id, duress_code)
+            .await
+        {
+            Ok(()) => Ok(()),
+            // Network, 429, 5xx, and malformed/non-ok 200 envelopes (e.g. a
+            // Wi-Fi captive portal intercepting the request with HTML) are all
+            // retriable so the drainer never drops a pending lock prematurely.
+            Err(CoincubeError::Network(_))
+            | Err(CoincubeError::RateLimited { .. })
+            | Err(CoincubeError::Parse(_))
+            | Err(CoincubeError::Api(_)) => Err(TriggerError::Retriable),
+            Err(CoincubeError::Unsuccessful(info))
+                if matches!(info.status_code, 300..=399 | 404 | 405 | 408 | 429)
+                    || info.status_code >= 500 =>
+            {
                 Err(TriggerError::Retriable)
             }
-            Err(CoincubeError::Unsuccessful(info)) if info.status_code >= 500 => {
-                Err(TriggerError::Retriable)
-            }
-            // 4xx (other than 429, handled above), parse errors, etc. — the
-            // server will never accept this request; stop retrying.
+            // Definitive client rejections from the fallback route (400, 401,
+            // 403, 409, 410, 422, etc.) — stop retrying.
             Err(_) => Err(TriggerError::Terminal),
         }
     }
