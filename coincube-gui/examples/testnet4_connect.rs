@@ -142,8 +142,11 @@ mod run {
             _ => return Err("wrong_network"),
         };
         check(
-            !chain.is_blake2b()
-                || (input.restored_vault.is_some() && input.action != "cleanup_audit"),
+            chain == ChainId::Testnet4 || input.action != "cleanup_audit",
+            "cleanup_audit_requires_testnet4",
+        )?;
+        check(
+            !chain.is_blake2b() || input.restored_vault.is_some(),
             "restored_vault_binding_required",
         )?;
         if let Some(restored) = &input.restored_vault {
@@ -389,13 +392,12 @@ mod run {
             check(matched, "input_not_in_descriptor")?;
         }
         let signatures = checked_signatures(chain, &psbt)?;
-        if !chain.is_blake2b() {
-            // Keep the ordinary bridge's transaction-wide sequence and signer
-            // consistency check, which reads the legacy partial signature map.
-            descriptor
-                .partial_spend_info(&psbt)
-                .map_err(|_| "inconsistent_signature_progress")?;
-        }
+        // Both chains require one spend path and identical sequences across inputs.
+        // On Blake2b the legacy maps are empty; checked_signatures verifies the
+        // unified signatures above.
+        descriptor
+            .partial_spend_info(&psbt)
+            .map_err(|_| "inconsistent_signature_progress")?;
         for (index, signatures) in signatures.iter().enumerate() {
             let expected = input
                 .restored_vault
@@ -1332,14 +1334,22 @@ mod run {
             second.sequence = Sequence::MAX;
             different_sequences.unsigned_tx.input.push(second);
             different_sequences.inputs.push(second_map);
-            let different_sequences = signers[0].sign_psbt(different_sequences, &secp).unwrap();
+            let legacy_different_sequences = signers[0]
+                .sign_psbt(different_sequences.clone(), &secp)
+                .unwrap();
             let mut inconsistent = input();
-            inconsistent.expected_txid = different_sequences.unsigned_tx.compute_txid().to_string();
+            inconsistent.expected_txid = legacy_different_sequences
+                .unsigned_tx
+                .compute_txid()
+                .to_string();
             inconsistent.target_fingerprint = request.target_fingerprint.clone();
             inconsistent.psbt_file = dir.0.join("inconsistent.psbt");
             inconsistent.descriptor_file = request.descriptor_file.clone();
-            atomic_private_write(&inconsistent.psbt_file, &different_sequences.to_string())
-                .unwrap();
+            atomic_private_write(
+                &inconsistent.psbt_file,
+                &legacy_different_sequences.to_string(),
+            )
+            .unwrap();
             assert!(matches!(
                 fixture(&inconsistent, ChainId::Testnet4),
                 Err("inconsistent_signature_progress")
@@ -1378,6 +1388,12 @@ mod run {
                 psbt_sha256: hex::encode(Sha256::digest(unified.psbt().serialize())),
             });
             let chain = validate_input(&request).unwrap();
+            request.action = "cleanup_audit".into();
+            assert_eq!(
+                validate_input(&request),
+                Err("cleanup_audit_requires_testnet4")
+            );
+            request.action = "inspect".into();
             let mut resolution = ResolveSignersResponse {
                 network: chain.api_str().into(),
                 targets: vec![SignerTarget {
@@ -1439,6 +1455,23 @@ mod run {
             assert!(matches!(
                 fixture(&request, chain),
                 Err("restored_psbt_mismatch")
+            ));
+
+            let unified_different_sequences =
+                coincube_core::unified_signing::sign_p2wsh_all_unified(
+                    &signers[0],
+                    &UnifiedPsbt::from_psbt(different_sequences).unwrap(),
+                    &secp,
+                )
+                .unwrap();
+            let psbt = unified_different_sequences.psbt();
+            request.expected_txid = psbt.unsigned_tx.compute_txid().to_string();
+            request.restored_vault.as_mut().unwrap().psbt_sha256 =
+                hex::encode(Sha256::digest(psbt.serialize()));
+            atomic_private_write(&request.psbt_file, &psbt.to_string()).unwrap();
+            assert!(matches!(
+                fixture(&request, chain),
+                Err("inconsistent_signature_progress")
             ));
         }
     }
