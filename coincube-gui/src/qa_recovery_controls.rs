@@ -27,6 +27,7 @@ static SESSION: OnceLock<Session> = OnceLock::new();
 struct Session {
     profile: PathBuf,
     profile_directory: File,
+    case_directory: File,
     connect_service: String,
     buy_sell_service: String,
     title: String,
@@ -36,12 +37,13 @@ struct Session {
 }
 
 impl Session {
-    fn new(profile: &Path, root: &Path, profile_directory: File) -> Self {
+    fn new(profile: &Path, root: &Path, profile_directory: File, case_directory: File) -> Self {
         let scope = sha256::Hash::hash(root.as_os_str().as_bytes());
         let profile_scope = sha256::Hash::hash(profile.as_os_str().as_bytes()).to_string();
         Self {
             profile: profile.to_owned(),
             profile_directory,
+            case_directory,
             connect_service: format!("io.coincube.desktop.qa.connect.{scope}"),
             buy_sell_service: format!("io.coincube.desktop.qa.buysell.{scope}"),
             title: format!("COINCUBE QA Recovery {}", &profile_scope[..16]),
@@ -429,8 +431,44 @@ pub fn bootstrap(args: &[String]) -> Result<(), &'static str> {
     // Both QA profiles under the same run root can use its own Connect
     // session. Normal development and release sessions are outside this scope.
     SESSION
-        .set(Session::new(path, root, profile_directory))
+        .set(Session::new(path, root, profile_directory, root_directory))
         .map_err(|_| "QA public controls are already bound")
+}
+
+/// Use the dialog's returned path to authorize a new file in the retained
+/// restored case only. A misdirected or replacement save cannot write a PSBT.
+pub(crate) fn export_restored_spend(path: &Path, psbt: &[u8]) -> Option<io::Result<()>> {
+    let session = SESSION.get()?;
+    Some((|| {
+        if session.profile.file_name().and_then(|name| name.to_str()) != Some("restored") {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let root = session
+            .profile
+            .parent()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        write_restored_spend(&session.case_directory, root, path, psbt)
+    })())
+}
+
+fn write_restored_spend(directory: &File, root: &Path, path: &Path, psbt: &[u8]) -> io::Result<()> {
+    let filename = CStr::from_bytes_with_nul(b"gui-signed.psbt\0").expect("static export name");
+    if path != root.join("gui-signed.psbt") || !private_directory(directory) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let visible = open_directory(root)?.metadata()?;
+    let retained = directory.metadata()?;
+    if (visible.dev(), visible.ino()) != (retained.dev(), retained.ino()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut file = open_at(
+        directory,
+        filename,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )?;
+    file.write_all(psbt)?;
+    file.sync_all()
 }
 
 pub(crate) fn active() -> bool {
@@ -948,13 +986,20 @@ fn connect_service_cannot_collide_with_a_personal_or_other_run_session() {
         &first_root.join("original"),
         first_root,
         opened.try_clone().unwrap(),
+        opened.try_clone().unwrap(),
     );
     let restored = Session::new(
         &first_root.join("restore"),
         first_root,
         opened.try_clone().unwrap(),
+        opened.try_clone().unwrap(),
     );
-    let unrelated = Session::new(&second_root.join("original"), second_root, opened);
+    let unrelated = Session::new(
+        &second_root.join("original"),
+        second_root,
+        opened.try_clone().unwrap(),
+        opened,
+    );
     assert_eq!(original.connect_service, restored.connect_service);
     assert_eq!(original.buy_sell_service, restored.buy_sell_service);
     assert_ne!(original.buy_sell_service, unrelated.buy_sell_service);
@@ -999,7 +1044,12 @@ fn binding_activation_requires_a_private_file_for_this_boot() {
 
     let directory = tempfile::tempdir().unwrap();
     let opened = File::open(directory.path()).unwrap();
-    let session = Session::new(directory.path(), directory.path(), opened);
+    let session = Session::new(
+        directory.path(),
+        directory.path(),
+        opened.try_clone().unwrap(),
+        opened,
+    );
     let name = format!("qa-recovery-focus-{}", session.boot_id);
     let request = directory.path().join(&name);
     let relative = CString::new(name).unwrap();
@@ -1131,4 +1181,32 @@ fn protected_issuer_pointer_changes_only_for_the_committed_token() {
         Some("public-test-token-two"),
     );
     assert!(!active.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn protected_spend_writer_refuses_a_wrong_or_replaced_save_directory() {
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace = workspace.path().canonicalize().unwrap();
+    let root = workspace.join("approved");
+    let other = workspace.join("different");
+    for path in [&root, &other] {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let directory = File::open(&root).unwrap();
+    let rejected = other.join("gui-signed.psbt");
+    assert!(write_restored_spend(&directory, &root, &rejected, b"private fixture").is_err());
+    assert!(!rejected.exists());
+
+    let target = root.join("gui-signed.psbt");
+    write_restored_spend(&directory, &root, &target, b"private fixture").unwrap();
+    assert_eq!(target.metadata().unwrap().mode() & 0o777, 0o600);
+    assert!(write_restored_spend(&directory, &root, &target, b"replacement").is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"private fixture");
+
+    fs::rename(&root, workspace.join("retained")).unwrap();
+    fs::rename(&other, &root).unwrap();
+    assert!(write_restored_spend(&directory, &root, &target, b"replacement").is_err());
+    assert!(!target.exists());
 }

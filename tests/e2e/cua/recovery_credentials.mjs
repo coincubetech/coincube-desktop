@@ -153,4 +153,3 @@ export function scopedRecoveryCredentials(store, chain, caseDirectory) {
   const scope = stores.get(store);
   return scope?.chain === chain && scope.caseDirectory === caseDirectory;
 }
-

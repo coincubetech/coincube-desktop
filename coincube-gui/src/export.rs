@@ -326,7 +326,7 @@ impl Export {
     ) {
         if let Err(e) = match export_type {
             ImportExportType::Transactions => export_transactions(&sender, daemon, path).await,
-            ImportExportType::ExportPsbt(str) => export_string(&sender, path, str).await,
+            ImportExportType::ExportPsbt(psbt) => export_psbt(&sender, path, psbt).await,
             ImportExportType::Descriptor(descriptor) => {
                 export_descriptor(&sender, path, descriptor).await
             }
@@ -625,6 +625,22 @@ pub async fn export_descriptor(
     send_progress!(sender, Ended);
 
     Ok(())
+}
+
+async fn export_psbt(
+    sender: &UnboundedSender<Progress>,
+    path: PathBuf,
+    psbt: String,
+) -> Result<(), Error> {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    if let Some(result) = crate::qa_recovery_controls::export_restored_spend(&path, psbt.as_bytes())
+    {
+        result?;
+        send_progress!(sender, Progress(100.0));
+        send_progress!(sender, Ended);
+        return Ok(());
+    }
+    export_string(sender, path, psbt).await
 }
 
 pub async fn export_string(
