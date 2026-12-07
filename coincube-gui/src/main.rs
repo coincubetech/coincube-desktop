@@ -67,6 +67,9 @@ Options:
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    coincube_gui::qa_recovery_controls::bootstrap(&std::env::args().collect::<Vec<_>>())?;
+
     // Load .env for runtime env var overrides (COINCUBE_API_URL, etc.) ONLY in
     // debug builds so developers can point at local services without rebuilding.
     // Release builds must never load an untrusted .env from the working directory

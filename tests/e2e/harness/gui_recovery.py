@@ -18,6 +18,7 @@ import uuid
 from .gui_session import CuaWorker
 from .gui_verify import CHAINS, funding_parent, references, verify_export
 from .native_recovery import signed_identity
+from .recovered_route import validate_route
 from .state import Blocked, Failed, Journal, atomic_write, digest, private_read
 
 PREREQUISITE = "9e9a1f25995b4be9a6ab188240a2bf92d5f3209b"
@@ -25,7 +26,7 @@ CACHE_SERVICE = "io.coincube.desktop.device-secret.v1"
 STAGES = ("preflight", "create", "mode_parity", "backup", "exit_original", "exclude_original_cache", "restore", "restart", "wrong_pin",
           "unlock", "funding", "sign_export", "verify", "retain")
 REPLY_FIELDS = {
-    "create": {"developer_mode", "cube_open", "vault_open", "process", "credentials_saved", "credential_namespace"},
+    "create": {"developer_mode", "cube_open", "vault_open", "process", "credentials_saved", "credential_namespace", "connect_route"},
     "mode_parity": {"off_creation_hidden", "off_identity", "on_identity", "developer_mode_restored_on", "gate_bypassed"},
     "backup": {"product_flow", "has_encrypted_seed", "has_encrypted_descriptor", "identity_sha256"},
     "exit_original": {"process", "exited_normally", "process_absent", "hot_cache_absent"},
@@ -35,7 +36,8 @@ REPLY_FIELDS = {
     "wrong_pin": {"wrong_pin_refused", "cube_open", "fixture_unchanged", "process"},
     "unlock": {"process", "new_pin_used", "cube_open", "vault_open"},
     "funding": {"process", "wallet_recognized", "funding_facility", "chain_oracle_verified", "injected_utxo"},
-    "sign_export": {"process", "gui_sign_clicked", "ready_visible", "self_transfer", "native_save_dialog", "broadcast_clicked", "receive_index", "change_index"},
+    "sign_export": {"process", "gui_sign_clicked", "ready_visible", "partial_signature_visible", "self_transfer",
+                    "native_save_dialog", "broadcast_clicked", "receive_index", "change_index", "connect_route"},
     "retain": {"all_owned_processes_exited", "profiles_retained", "funded_roots_retained", "personal_keys_untouched", "credential_namespace"},
 }
 COMMON_REPLY = {"request_sha256", "scope", "session", "chain", "stage", "nonce", "broadcast", "evidence_source", "gui_action", "sensitive_output_logged", "screenshots_of_secrets", "observation_sha256"}
@@ -235,7 +237,10 @@ class GuiRecovery:
         reply = self.request(chain, "create"); directory = self.directory(chain)
         require(reply.get("developer_mode") is True and reply.get("cube_open") is True and reply.get("vault_open") is True, "CREATE")
         self.save(chain, "original_process", process(reply["process"], directory / "original", self.handshake["app_sha256"]))
-        self.save(chain, "identity", read_identity(directory / "original-identity.json", chain))
+        identity = read_identity(directory / "original-identity.json", chain)
+        self.save(chain, "identity", identity)
+        if "connect_route" in reply:
+            self.save(chain, "connect_route", validate_route(reply["connect_route"], identity))
         require(reply.get("credentials_saved") is True and reply.get("credential_namespace") == self.scope, "CREDENTIALS")
 
     def stage_mode_parity(self, chain):
@@ -337,8 +342,15 @@ class GuiRecovery:
     def stage_sign_export(self, chain):
         reply = self.request(chain, "sign_export")
         require(reply.get("process") == self.state(chain)["restart_process"] and reply.get("gui_sign_clicked") is True
-                and reply.get("ready_visible") is True and reply.get("self_transfer") is True
+                and reply.get("self_transfer") is True
                 and reply.get("native_save_dialog") is True and reply.get("broadcast_clicked") is False, "SIGN")
+        route = self.state(chain).get("connect_route")
+        if route is not None or "connect_route" in reply:
+            require(validate_route(reply.get("connect_route"), self.state(chain)["identity"]) == route,
+                    "CONNECT_ROUTE_CHANGED")
+            require(reply.get("partial_signature_visible") is True and reply.get("ready_visible") is False, "SIGN_PARTIAL")
+        else:
+            require(reply.get("ready_visible") is True, "SIGN")
         self.save(chain, "derivation", {"receive_index": reply["receive_index"], "change_index": reply["change_index"]})
         raw = private_read(self.directory(chain) / "gui-signed.psbt")
         self.save(chain, "export_sha256", hashlib.sha256(raw).hexdigest())

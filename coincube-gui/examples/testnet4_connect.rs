@@ -53,7 +53,7 @@ mod run {
         services::{
             coincube::{CoincubeClient, CoincubeError},
             connect::{
-                client::cache::ConnectCache,
+                client::cache::{Account, ConnectCache},
                 crypto::{seal_to_device, DeviceTransportKey},
                 grpc::{
                     self, connect_v1::*, interceptor::AuthInterceptor, session::GrpcSessionClient,
@@ -68,6 +68,7 @@ mod run {
     type Result<T> = std::result::Result<T, &'static str>;
     const MAX_FILE: u64 = 4_000_000;
     const GRPC: &str = "https://grpc.coincube.io:443";
+    const REST: &str = "https://api.coincube.io";
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -97,6 +98,7 @@ mod run {
         master_fingerprint: Fingerprint,
         descriptor_sha256: String,
         target_device_id: String,
+        creator_device_sha256: Option<String>,
         owner_user_id: u32,
         psbt_sha256: String,
     }
@@ -154,6 +156,10 @@ mod run {
                 valid_request_id(&restored.cube_uuid)
                     && hex_string(&restored.descriptor_sha256, 64)
                     && hex_string(&restored.psbt_sha256, 64)
+                    && restored
+                        .creator_device_sha256
+                        .as_deref()
+                        .is_none_or(|digest| hex_string(digest, 64))
                     && !restored.target_device_id.is_empty()
                     && restored.target_device_id.len() <= 128
                     && restored.owner_user_id > 0
@@ -686,6 +692,17 @@ mod run {
         Ok(target)
     }
 
+    fn production_account(cache: &ConnectCache, recovered: bool) -> Result<&Account> {
+        let account = cache.active_account().ok_or("connect_auth_required")?;
+        // Recovered profiles are written by Desktop. Their configured-origin
+        // marker cannot attest that the credential was actually issued here.
+        check(
+            account.issued_by(recovered.then_some(REST)),
+            "connect_wrong_issuer",
+        )?;
+        Ok(account)
+    }
+
     async fn execute(input: Input) -> Result<Value> {
         let chain = validate_input(&input)?;
         let (descriptor, psbt, fingerprint) = fixture(&input, chain)?;
@@ -698,7 +715,7 @@ mod run {
         let key = DeviceTransportKey::load_existing_for_integration(&network_dir)
             .map_err(|_| "transport_key_unavailable")?;
         let cache = ConnectCache::from_file(&network_dir).map_err(|_| "connect_auth_required")?;
-        let account = cache.active_account().ok_or("connect_auth_required")?;
+        let account = production_account(&cache, input.restored_vault.is_some())?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "clock_error")?
@@ -713,10 +730,18 @@ mod run {
             .filter(|s| !s.is_empty())
             .ok_or("connect_device_required")?;
         // Set before constructing the REST client; never load a project .env.
-        std::env::set_var("COINCUBE_API_URL", "https://api.coincube.io");
+        std::env::set_var("COINCUBE_API_URL", REST);
         let mut rest = CoincubeClient::new();
         rest.set_token(&account.tokens.access_token);
         if let Some(restored) = &input.restored_vault {
+            if let Some(expected_device) = &restored.creator_device_sha256 {
+                let creator =
+                    serde_json::to_vec(device).map_err(|_| "restored_creator_mismatch")?;
+                check(
+                    hex::encode(Sha256::digest(&creator)) == *expected_device,
+                    "restored_creator_mismatch",
+                )?;
+            }
             let owner = rest.get_user().await.map_err(rest_error)?;
             check(
                 owner.id == restored.owner_user_id,
@@ -989,6 +1014,34 @@ mod run {
 
         fn input() -> Input {
             serde_json::from_value(json!({"action":"inspect","network":"testnet4","profile_dir":"/private/fixture","psbt_file":"/private/draft.psbt","descriptor_file":"/private/descriptor","expected_txid":"ab".repeat(32),"cube_id":1,"vault_id":"1","target_key_id":"2","target_fingerprint":"12345678","request_id":"12345678-1234-4234-8234-123456789abc"})).unwrap()
+        }
+
+        #[test]
+        fn production_bridge_requires_an_explicit_production_issuer_for_recovered_profiles() {
+            let mut cache: ConnectCache = serde_json::from_value(json!({
+                "active_email": "fixture@example.test",
+                "accounts": [{
+                    "email": "fixture@example.test",
+                    "device_id": "fixture-device",
+                    "api_base_url": "https://foreign.example.test",
+                    "tokens": {"access_token": "fixture", "refresh_token": "", "expires_at": 1}
+                }]
+            }))
+            .unwrap();
+            for recovered in [false, true] {
+                assert!(matches!(
+                    production_account(&cache, recovered),
+                    Err("connect_wrong_issuer")
+                ));
+            }
+            cache.accounts[0].api_base_url = None;
+            assert!(production_account(&cache, false).is_ok());
+            assert!(matches!(
+                production_account(&cache, true),
+                Err("connect_wrong_issuer")
+            ));
+            cache.accounts[0].api_base_url = Some(REST.to_owned());
+            assert!(production_account(&cache, true).is_ok());
         }
 
         #[test]
@@ -1385,6 +1438,7 @@ mod run {
             )
             .unwrap();
             request.restored_vault = Some(RestoredVault {
+                creator_device_sha256: None,
                 cube_uuid: "94bb0e10-88bc-4b21-868f-7c3e4413c971".into(),
                 master_fingerprint: signers[0].fingerprint(&secp),
                 descriptor_sha256: hex::encode(Sha256::digest(descriptor.to_string().as_bytes())),

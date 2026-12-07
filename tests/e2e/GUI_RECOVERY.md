@@ -27,12 +27,35 @@ claim, while codesign establishes the binary signature:
 tests/e2e/run --qa-gui-recovery --qa-gui-config /private/gui.json --qa-gui-run-dir /private/gui-run
 ```
 
-`--qa-flow` requires both GUI flags plus the existing strict mobile `--qa-config`
-and `--qa-run-dir`, with separate, non-nested run directories. It stops on any
-nonzero GUI result. After GUI acceptance it returns
-`GUI_RECOVERY_HANDOFF_UNAVAILABLE` until strict mobile signing can consume the
-same restored vault and its verified PSBT. Direct `--qa-fresh` continues to
-select the independent mobile suite, which creates its own Cube and spend.
+The aggregate `--qa-flow` entry point accepts the two GUI flags, the existing
+strict Android `--qa-config` and `--qa-run-dir`, and a private
+`--qa-recovered-nodes` file with `--qa-confirm`. Use separate non-nested run
+directories. The nodes file maps each chain name (`testnet4` and
+`bitcoin-blake2b-testnet4`) to an explicit loopback RPC `url` and absolute
+`cookie_file` path. Each node must pass its post-fork checkpoint and independent
+readback checks.
+
+Aggregate signing requires the authenticated Desktop session to attest the
+same Cube, Vault and Pixel route at creation and export. It verifies the
+restored Master signature and exact funded self-transfer before opening a
+Connect session. It then requires the existing secure USB approval flow and
+an exact two-signature result before broadcasting. The mobile stage attempts
+both dispatches before waiting for either public observer. A failed Desktop case or a
+missing route stops before mobile signing. An eligible recovered actor records
+`https://api.coincube.io` as the explicit `api_base_url` when it saves the Connect
+credential. A missing or null issuer leaves the origin ambiguous and blocks both
+handoff consumers before an authenticated HTTP request. The CUA launcher's optional `recovered` object
+selects the aggregate command with `mobile_config`, `mobile_directory`,
+`nodes_config` and `confirm: true`. Live aggregate acceptance still requires
+the reviewed protected Desktop actor to produce the handoff evidence. Direct `--qa-fresh` still selects the independent
+mobile suite and creates a separate Cube and spend.
+
+If the process exits during chain verification, use `--qa-recovered-readback`
+with the original GUI flags, mobile flags and node file. It only verifies
+saved dispatches, so it can complete txid lookups after the Pixel has been
+disconnected. Each successful observation is retained. The command succeeds
+only when both dispatches have been verified. It never sends another
+transaction.
 
 The hardcoded prerequisite is deliberately conservative: a squash/replacement
 merge requires a reviewed prerequisite update. Missing dependencies, drivers,
