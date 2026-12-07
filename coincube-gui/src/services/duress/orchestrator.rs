@@ -243,35 +243,7 @@ impl DuressOrchestrator {
             }
         }
         let account_id = account_id.or(enrolled);
-
-        // 1. Journal marker FIRST. Fast, local, durable. The recorded account id
-        //    lets the launch-time reconcile finish an interrupted wipe, so it's
-        //    the crash-recovery anchor — retry it on a transient error. A total
-        //    failure is logged distinctly but never fatal: the wipe (step 4)
-        //    still runs (showing Cube data after a duress trigger is worse than a
-        //    non-recoverable partial wipe), but operators must know that an
-        //    interrupted wipe will NOT be auto-completed on next launch.
-        let mut journaled = false;
-        for attempt in 1..=JOURNAL_RETRIES {
-            match self
-                .journal
-                .mark_pending_activation(account_id.as_deref().unwrap_or(""))
-            {
-                Ok(()) => {
-                    journaled = true;
-                    break;
-                }
-                Err(e) => log::error!(
-                    "duress: wipe-journal write attempt {attempt}/{JOURNAL_RETRIES} failed: {e}"
-                ),
-            }
-        }
-        if !journaled {
-            log::error!(
-                "duress: wipe journal could not be persisted; the wipe will still run, but an \
-                 interrupted wipe will NOT be auto-completed on next launch"
-            );
-        }
+        self.mark_activation_pending(account_id.as_deref());
 
         // 2 + 3. Connect tiers only — a Some account AND a stored code. Durably
         //    enqueue the *encrypted* code (never plaintext) BEFORE the wipe, then
@@ -296,6 +268,50 @@ impl DuressOrchestrator {
             .filter(|_| self.local_state.duress_code.is_some());
         self.enqueue_connect_activation(account_id.as_ref());
 
+        let state_saved = self.persist_active_lock(sent_to.as_deref());
+        self.shred_real_cube_secrets();
+        let wipe_result = self.wipe_with_retries(!keep_journal && state_saved);
+
+        // 6. Transition UI to the cryptic activation screen.
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(DuressEvent::Activated);
+        }
+
+        wipe_result
+    }
+
+    fn mark_activation_pending(&self, account_id: Option<&str>) {
+        // 1. Journal marker FIRST. Fast, local, durable. The recorded account id
+        //    lets the launch-time reconcile finish an interrupted wipe, so it's
+        //    the crash-recovery anchor — retry it on a transient error. A total
+        //    failure is logged distinctly but never fatal: the wipe (step 4)
+        //    still runs (showing Cube data after a duress trigger is worse than a
+        //    non-recoverable partial wipe), but operators must know that an
+        //    interrupted wipe will NOT be auto-completed on next launch.
+        let mut journaled = false;
+        for attempt in 1..=JOURNAL_RETRIES {
+            match self
+                .journal
+                .mark_pending_activation(account_id.unwrap_or(""))
+            {
+                Ok(()) => {
+                    journaled = true;
+                    break;
+                }
+                Err(e) => log::error!(
+                    "duress: wipe-journal write attempt {attempt}/{JOURNAL_RETRIES} failed: {e}"
+                ),
+            }
+        }
+        if !journaled {
+            log::error!(
+                "duress: wipe journal could not be persisted; the wipe will still run, but an \
+                 interrupted wipe will NOT be auto-completed on next launch"
+            );
+        }
+    }
+
+    fn persist_active_lock(&mut self, sent_to: Option<&str>) -> bool {
         // 4. Persist active state BEFORE wiping (the file survives the wipe, so
         //    even a crash or power-pull mid-wipe leaves the device locked into
         //    the cryptic screen on relaunch). Logged-not-fatal: the journal
@@ -317,28 +333,28 @@ impl DuressOrchestrator {
         //    none, and so may a later save. The server-side lock is on the
         //    account the activation above was sent to, so the lock records
         //    that account and stays judged by it.
-        let state_saved = {
-            let _file = super::lock_state_file();
-            match DuressLocalState::load(&self.data_dir) {
-                Ok(current) => self.local_state = current,
-                Err(e) => log::error!(
-                    "duress: re-reading duress state before persisting the lock failed; \
-                     saving the copy read before the wipe: {e}"
-                ),
+        let _file = super::lock_state_file();
+        match DuressLocalState::load(&self.data_dir) {
+            Ok(current) => self.local_state = current,
+            Err(e) => log::error!(
+                "duress: re-reading duress state before persisting the lock failed; \
+                 saving the copy read before the wipe: {e}"
+            ),
+        }
+        self.local_state.active = true;
+        self.local_state.wipe_pending = true;
+        self.local_state.record_local_lock(sent_to);
+        self.local_state.last_activation_attempt = Some(Utc::now());
+        match self.local_state.save(&self.data_dir) {
+            Ok(()) => true,
+            Err(e) => {
+                log::error!("duress: failed to persist active state: {e}");
+                false
             }
-            self.local_state.active = true;
-            self.local_state.wipe_pending = true;
-            self.local_state.record_local_lock(sent_to.as_deref());
-            self.local_state.last_activation_attempt = Some(Utc::now());
-            match self.local_state.save(&self.data_dir) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::error!("duress: failed to persist active state: {e}");
-                    false
-                }
-            }
-        };
+        }
+    }
 
+    fn shred_real_cube_secrets(&self) {
         // 4.5. Instant crypto-shred (Layer 1): delete OS keystore device secrets
         //      for all real Cubes right BEFORE file deletion starts so v3 seeds
         //      become cryptographically unrecoverable immediately, even if power
@@ -366,14 +382,15 @@ impl DuressOrchestrator {
                 }
             }
         }
+    }
 
+    fn wipe_with_retries(&mut self, clear_journal: bool) -> Result<(), DuressError> {
         // 5. Wipe (anchor) — runs IN PARALLEL with the POST above; starts
         //    immediately and is never gated on any network condition. Retry so a
         //    transient lock/IO error doesn't leave Cube seeds or PIN material on
         //    disk. Keep `WIPE_JOURNAL_FILE` and `wipe_pending` pending if the
         //    caller requested retention (e.g. a sibling daemon was still
         //    stopping) OR if saving `active = true` failed.
-        let clear_journal = !keep_journal && state_saved;
         let mut wiped = false;
         let mut last_err = None;
         for attempt in 1..=WIPE_RETRIES {
@@ -389,29 +406,7 @@ impl DuressOrchestrator {
             }
         }
         if wiped && clear_journal {
-            let _file = super::lock_state_file();
-            match DuressLocalState::load(&self.data_dir) {
-                Ok(mut current) => {
-                    if current.wipe_pending {
-                        current.wipe_pending = false;
-                        if let Err(e) = current.save(&self.data_dir) {
-                            log::error!("duress: failed to clear wipe_pending after wipe: {e}");
-                        } else {
-                            self.local_state = current;
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::error!(
-                        "duress: re-reading duress state to clear wipe_pending failed: {e}"
-                    );
-                }
-            }
-        }
-
-        // 6. Transition UI to the cryptic activation screen.
-        if let Some(tx) = &self.event_tx {
-            let _ = tx.send(DuressEvent::Activated);
+            self.clear_wipe_pending();
         }
 
         match (wiped, last_err) {
@@ -419,6 +414,25 @@ impl DuressOrchestrator {
             (false, Some(e)) => Err(DuressError::Io(e)),
             // Unreachable: WIPE_RETRIES >= 1, so a non-wipe leaves an error.
             (false, None) => Ok(()),
+        }
+    }
+
+    fn clear_wipe_pending(&mut self) {
+        let _file = super::lock_state_file();
+        match DuressLocalState::load(&self.data_dir) {
+            Ok(mut current) => {
+                if current.wipe_pending {
+                    current.wipe_pending = false;
+                    if let Err(e) = current.save(&self.data_dir) {
+                        log::error!("duress: failed to clear wipe_pending after wipe: {e}");
+                    } else {
+                        self.local_state = current;
+                    }
+                }
+            }
+            Err(e) => {
+                log::error!("duress: re-reading duress state to clear wipe_pending failed: {e}");
+            }
         }
     }
 
