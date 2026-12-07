@@ -347,6 +347,15 @@ impl App {
                         let scrub_target = self.connect_cache_scrub_target(
                             crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
                         );
+                        if let Some(target) = &scrub_target {
+                            self.panels
+                                .connect
+                                .account
+                                .retain_stream_session_end_tokens(
+                                    target.ending_access_token.clone(),
+                                    target.ending_refresh_token.clone(),
+                                );
+                        }
                         self.record_connect_token_scrub(scrub_target);
                         let discard = self.discard_connect_device_ids();
                         // The stream is parked for good after this refusal

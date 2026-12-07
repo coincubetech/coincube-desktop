@@ -8689,6 +8689,65 @@ mod stale_session_compare_and_clear_tests {
     }
 
     #[test]
+    fn startup_computer_removal_clears_only_its_matching_saved_session_and_home() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                for (ending_access, ending_refresh, is_stale) in [
+                    (NEW_ACCESS, NEW_REFRESH, false),
+                    (STALE_ACCESS, "stale-refresh", true),
+                    ("", NEW_REFRESH, false),
+                ] {
+                    let root = tempfile::tempdir().unwrap();
+                    seed_caches(root.path());
+                    store_saved_session();
+                    let (mut app, _) = app::shell_tests::bitcoin_app(root.path());
+                    app::shell_tests::set_startup_connect_stream_for_shell(
+                        &mut app,
+                        EMAIL,
+                        ending_access,
+                        ending_refresh,
+                    );
+                    assert!(app.connect_sheet_account().client.token().is_none());
+                    let (mut home, startup) = home::Home::new_for_chain(
+                        CoincubeDirectory::new(root.path().to_path_buf()),
+                        None,
+                    );
+                    drop(startup);
+                    set_home_session(&mut home, NEW_ACCESS);
+                    let mut gui = GUI::reviewer_app_home_gui(app, home);
+                    let task = gui.update(Message::Pane(
+                        gui.focus.unwrap(),
+                        pane::Message::tab(
+                            1,
+                            tab::Message::Run(AppMessage::ConnectStream(
+                                crate::services::connect::grpc::ConnectStreamMessage::Refused(
+                                    crate::services::connect::grpc::trouble::Refusal::DeviceRevoked,
+                                ),
+                            )),
+                        ),
+                    ));
+                    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+                    while let Some(action) = stream.next().await {
+                        if let iced_runtime::Action::Output(message) = action {
+                            if GUI::reviewer_is_account_message(&message) {
+                                drain(gui.update(message)).await;
+                            }
+                        }
+                    }
+                    assert_eq!(saved_session_is_present(), is_stale, "{ending_access}");
+                    assert_home_is_signed_in(&gui, 1, is_stale);
+                    assert_caches(root.path(), is_stale);
+                    drop(gui);
+                }
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
+    }
+
+    #[test]
     fn deliberate_sign_out_from_a_stale_app_still_clears_everywhere() {
         run_test(|| {
             let _guard = app::session::test_guard();

@@ -1580,6 +1580,9 @@ pub struct ConnectAccountPanel {
     /// The refresh token currently being checked. A rejection can arrive when
     /// there is no panel access token, so retain this identity until teardown.
     pending_refresh_token: Option<String>,
+    /// A stream can end its saved session before this panel authenticates.
+    /// Retain that identity through the queued sign-out after the stream drops.
+    pending_session_end_tokens: Option<(Option<String>, Option<String>)>,
     /// Connect, not the user, signed this computer out. The GUI mirrors it
     /// to every tab; sign-in or Not now clears it.
     pub signed_out_by: Option<crate::app::SignedOutBy>,
@@ -1751,6 +1754,7 @@ impl ConnectAccountPanel {
             unverified: None,
             pending_restore_email: None,
             pending_refresh_token: None,
+            pending_session_end_tokens: None,
             signed_out_by: None,
             session_generation: 0,
             session_changes: Default::default(),
@@ -2028,6 +2032,7 @@ impl ConnectAccountPanel {
         self.unverified = None;
         self.pending_restore_email = None;
         self.pending_refresh_token = None;
+        self.pending_session_end_tokens = None;
         self.user = None;
         self.plan = None;
         self.features = None;
@@ -2437,7 +2442,18 @@ impl ConnectAccountPanel {
             .as_deref()
             .and_then(|token| self.saved_refresh_token_for(token))
             .or_else(|| self.pending_refresh_token.clone());
+        if access_token.is_none() && refresh_token.is_none() {
+            return self.pending_session_end_tokens.clone().unwrap_or_default();
+        }
         (access_token, refresh_token)
+    }
+
+    pub(crate) fn retain_stream_session_end_tokens(
+        &mut self,
+        access_token: Option<String>,
+        refresh_token: Option<String>,
+    ) {
+        self.pending_session_end_tokens = Some((access_token, refresh_token));
     }
 
     fn saved_session_matches(
@@ -2506,6 +2522,7 @@ impl ConnectAccountPanel {
         new_login: bool,
     ) -> iced::Task<Message> {
         self.pending_refresh_token = None;
+        self.pending_session_end_tokens = None;
         self.save_session_to_keyring(&session);
         self.client.set_token(&session.login.token);
         self.accepted_auth_revision = self.accepted_auth_revision.wrapping_add(1);
@@ -6204,6 +6221,7 @@ impl ConnectAccountPanel {
         self.unverified = None;
         self.pending_restore_email = None;
         self.pending_refresh_token = None;
+        self.pending_session_end_tokens = None;
         self.session_generation += 1;
         self.session_changed();
         self.user = None;

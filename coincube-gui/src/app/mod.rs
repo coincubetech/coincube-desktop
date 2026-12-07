@@ -18063,6 +18063,22 @@ pub(crate) mod shell_tests {
         app.panels.connect.account.client = client;
     }
 
+    pub(crate) fn set_startup_connect_stream_for_shell(
+        app: &mut App,
+        email: &str,
+        access_token: &str,
+        refresh_token: &str,
+    ) {
+        app.connect_email = Some(email.into());
+        app.connect_auth = Some(Arc::new(tokio::sync::RwLock::new(
+            crate::services::connect::client::auth::AccessTokenResponse {
+                access_token: access_token.into(),
+                refresh_token: refresh_token.into(),
+                expires_at: 2000,
+            },
+        )));
+    }
+
     pub(crate) fn bitcoin_app_with_id(root: &std::path::Path, id: &str) -> App {
         let (mut app, _) = bitcoin_app(root);
         app.cube_settings.id = id.to_owned();
