@@ -370,3 +370,57 @@ def test_funding_stage_requires_typed_public_coin_metadata(config, tmp_path, fie
         with pytest.raises(Failed, match='FUNDING'): runner.run(gui.CHAINS[0], 'funding')
         assert 'funding' not in runner.state(gui.CHAINS[0])
     finally: runner.close()
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+def test_exact_handoff_rechecks_gui_export_and_chain_route(config, tmp_path, chain):
+    from harness import recovered_handoff
+    from harness.state import Journal
+
+    psbt, manifest = signature_case(chain)
+    identity = {k: manifest[k] for k in ("root_fingerprint", "descriptor", "chain")}
+    identity["cube_id"] = "5d32feb0-fe68-4dc2-9659-189cc8eab77a"
+    route = {"chain": chain, "cube_uuid": identity["cube_id"], "cube_id": 61, "cube_name": "QA recovery",
+             "vault_id": 72, "owner_user_id": 8, "target_key_id": 53, "target_fingerprint": "23da96bf",
+             "target_device_id": "pixel-fixture-connect", "target_usb_device": "a" * 64}
+    runner = Journal(tmp_path / "run", {"test": "public mock data"})
+    try:
+        folder = runner.directory / chain
+        folder.mkdir(mode=0o700)
+        raw = psbt.serialize()
+        atomic_write(folder / "reopened-identity.json", json.dumps(identity).encode())
+        atomic_write(folder / "gui-signed.psbt", raw)
+        proof = gui_verify.verify_export(raw, manifest)
+        assert proof["output_sats"] == 99738
+        assert proof["funding_script"] != proof["output_script"]
+        runtime = {"offline_selftest": False, "revision": config["revision"], "session": "session", "scope": "scope"}
+        record = {"identity": identity, "connect_route": route,
+                  "derivation": {k: manifest[k] for k in ("receive_index", "change_index")},
+                  "funding": manifest["funding"], "export_sha256": hashlib.sha256(raw).hexdigest(),
+                  "signature_proof": proof, "acceptance": {"kind": "real_gui_prebroadcast", "chain": chain,
+                    "broadcast": False, "identity_sha256": digest(identity), "signature_proof": proof}}
+        for stage in ("create", "sign_export"):
+            record[stage + "_receipt"] = {"evidence_source": "live_cua", "chain": chain, "stage": stage,
+                "connect_route": deepcopy(route), "session": "session", "scope": "scope"}
+        record["sign_export_receipt"].update(partial_signature_visible=True, ready_visible=False, broadcast_clicked=False)
+        runner.artifact_batch({chain: record, "runtime": runtime})
+        for stage in gui.STAGES:
+            runner.outcome(chain + ":" + stage, "passed")
+        assert recovered_handoff.recovered_case(runner, config, chain) == (
+            route, {**manifest, "cube_id": identity["cube_id"]}, proof, folder / "restored", raw)
+
+        record["sign_export_receipt"]["connect_route"]["target_device_id"] = "different-device"
+        with pytest.raises(Failed, match="GUI_ROUTE"):
+            recovered_handoff.recovered_case(runner, config, chain)
+        record["sign_export_receipt"]["connect_route"] = deepcopy(route)
+
+        atomic_write(folder / "gui-signed.psbt", base64.b64encode(raw))
+        with pytest.raises(Failed, match="GUI_EXPORT"):
+            recovered_handoff.recovered_case(runner, config, chain)
+        atomic_write(folder / "gui-signed.psbt", raw)
+
+        runtime["offline_selftest"] = True
+        with pytest.raises(Failed, match="GUI_INCOMPLETE"):
+            recovered_handoff.recovered_case(runner, config, chain)
+    finally:
+        runner.close()

@@ -287,3 +287,118 @@ def test_android_configuration_is_explicit_and_strict(tmp_path):
     config["ios"] = {"minimum_build": 52}
     with pytest.raises(Failed, match="exactly one phone transport"):
         qa_build.configure_fresh(config)
+
+
+@pytest.mark.parametrize("chain", ["testnet4", "bitcoin-blake2b-testnet4"])
+def test_recovered_vault_handoff_uses_protected_queue_then_readback(tmp_path, monkeypatch, chain):
+    from contextlib import ExitStack, contextmanager
+    import sys
+
+    from harness import recovered_handoff as handoff
+    from harness.state import atomic_write
+
+    monkeypatch.setattr(android_phone, "wired_transport", lambda _: "5")
+    monkeypatch.setattr(strict, "IDLE_SECONDS", 0)
+    ui = AndroidFixture(android_phone.NETWORKS[chain])
+    phone = android_phone.AndroidPhone(ui, UID, 52, "ABCDEF120", "0", network=chain)
+    monkeypatch.setattr(phone, "check_account", lambda email: None)
+    monkeypatch.setattr(phone, "go_home", lambda: None)
+    monkeypatch.setattr(phone, "ensure_v3_testnet_visibility", lambda: None)
+
+    @contextmanager
+    def attach(config, policy, *, network):
+        assert network == chain
+        policy.bind_phone(phone)
+        yield phone
+
+    route = {"chain": chain, "cube_uuid": "fixture-uuid", "cube_id": 12, "cube_name": CUBE,
+             "vault_id": 34, "owner_user_id": 42, "target_key_id": 56, "target_fingerprint": "b" * 8,
+             "target_device_id": "fixture-pixel", "target_usb_device": phone.device_digest}
+    proof = {"txid": "a" * 64, "psbt_sha256": "c" * 64, "fee_sats": FEE}
+    intent = {"txid": proof["txid"], "outputs": [OUTPUT], "inputs": ["b" * 64 + ":0"], "maximum_fee_sats": FEE}
+    case = (route, {"descriptor": "fixture-descriptor", "root_fingerprint": "d" * 8}, proof, tmp_path / "restored", b"public-psbt")
+    config = {"android": {}, "account_email": "disposable@example.test"}
+    phone_root = tmp_path / "phone"
+    account, desktop = "fixture-account", "e" * 64
+    existing = Journal(phone_root / account, {"account": account, "device": phone.device_digest})
+    existing.close()
+    monkeypatch.setattr(handoff, "native_binaries", lambda cfg: ("fixture-provisioner", "fixture-connect"))
+    monkeypatch.setattr(handoff, "desktop_account", lambda *args: (account, desktop))
+    monkeypatch.setattr(handoff, "attach_android", attach)
+    monkeypatch.setattr(handoff, "phone_state_root", lambda _: phone_root)
+    monkeypatch.setattr(handoff, "prepare_intent", lambda *args, **kwargs: intent)
+    credential = {"identity": account + ":" + phone.device_digest, "verified": True, "pin": "123456"}
+
+    class Store:
+        def __init__(self, *args):
+            pass
+
+        def load(self):
+            return credential.copy()
+
+        def save(self, value):
+            credential.update(value)
+            if "pending_attempt" not in value:
+                credential.pop("pending_attempt", None)
+
+    events = []
+    raw = "0123456789"
+
+    class Bridge:
+        def __init__(self, binary, fixture, *, network):
+            assert binary == "fixture-connect" and network == chain
+            assert fixture["restored_vault"]["creator_device_sha256"] == desktop
+            assert fixture["restored_vault"]["target_device_id"] == "fixture-pixel"
+            assert fixture["target_key_id"] == "56"
+
+        @staticmethod
+        def call(action, **fields):
+            events.append(action)
+            result = {"fee_sats": FEE, "descriptor_id": "1234abcd"}
+            if action == "request":
+                assert ui.route == "home"
+                monkeypatch.setattr(sys.modules[__name__], "REQUEST", fields["request_id"])
+                return {**result, "session_id": SESSION, "request_id": fields["request_id"]}
+            if action == "collect":
+                assert fields["session_id"] == SESSION
+                if ui.route == "signed":
+                    return {**result, "ready": True, "signature_count_min": 2, "raw_transaction": raw}
+                return {**result, "ready": False, "submitted_signature_count": 0,
+                        "status": 2 if ui.route == "home" else 3}
+            return result
+
+    monkeypatch.setattr(handoff, "SecretStore", Store)
+    monkeypatch.setattr(handoff, "Native", Bridge)
+    dispatch_key = handoff.two_chain_broadcast._receipt_key(chain, "dispatch")
+
+    def broadcast(journal, node, network, raw_tx, actual_intent, fee):
+        assert (network, raw_tx, actual_intent, fee) == (chain, raw, intent, FEE)
+        assert ui.route == "signed" and len([tap for tap in ui.taps if tap.isdigit()]) == 6
+        assert journal.data["artifacts"]["v3_queue_entry"]["phase"] == "completed"
+        assert journal.data["artifacts"]["strict_pin_input"]["completed"]
+        atomic_write(journal.directory / f"{chain}-signed.hex", raw.encode())
+        journal.artifact(dispatch_key, "saved-intent")
+        events.append("broadcast")
+
+    verified = {"chain": chain, "txid": proof["txid"]}
+
+    def verify(journal, node, network, raw_tx, actual_intent, fee):
+        assert (network, raw_tx, actual_intent, fee) == (chain, raw, intent, FEE)
+        assert journal.data["artifacts"][dispatch_key] == "saved-intent"
+        events.append("verify")
+        if events.count("verify") == 1:
+            raise Blocked("TESTNET_PUBLIC_PROPAGATION", "Fixture is waiting for the observer.")
+        return verified
+
+    monkeypatch.setattr(handoff.two_chain_broadcast, "broadcast", broadcast)
+    monkeypatch.setattr(handoff.two_chain_broadcast, "verify", verify)
+    directory = tmp_path / "mobile"
+    with ExitStack() as stack, pytest.raises(Blocked, match="waiting for the observer"):
+        handoff.sign_case(stack, directory, config, {}, case, {}, 2)
+    assert "pending_attempt" not in credential
+    monkeypatch.setattr(handoff, "native_binaries", lambda cfg: pytest.fail("Readback must not build signing tools."))
+    monkeypatch.setattr(handoff, "attach_android", lambda *args, **kw: pytest.fail("Readback must not need the Pixel."))
+    with ExitStack() as stack:
+        assert handoff.sign_case(stack, directory, config, {}, case, {}, 2) == verified
+    assert events.count("request") == events.count("broadcast") == 1
+    assert events[-2:] == ["verify", "verify"]

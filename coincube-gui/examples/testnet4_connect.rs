@@ -97,6 +97,7 @@ mod run {
         master_fingerprint: Fingerprint,
         descriptor_sha256: String,
         target_device_id: String,
+        creator_device_sha256: Option<String>,
         owner_user_id: u32,
         psbt_sha256: String,
     }
@@ -154,6 +155,10 @@ mod run {
                 valid_request_id(&restored.cube_uuid)
                     && hex_string(&restored.descriptor_sha256, 64)
                     && hex_string(&restored.psbt_sha256, 64)
+                    && restored
+                        .creator_device_sha256
+                        .as_deref()
+                        .is_none_or(|digest| hex_string(digest, 64))
                     && !restored.target_device_id.is_empty()
                     && restored.target_device_id.len() <= 128
                     && restored.owner_user_id > 0
@@ -712,6 +717,14 @@ mod run {
         let mut rest = CoincubeClient::new();
         rest.set_token(&account.tokens.access_token);
         if let Some(restored) = &input.restored_vault {
+            if let Some(expected_device) = &restored.creator_device_sha256 {
+                let creator =
+                    serde_json::to_vec(device).map_err(|_| "restored_creator_mismatch")?;
+                check(
+                    hex::encode(Sha256::digest(&creator)) == *expected_device,
+                    "restored_creator_mismatch",
+                )?;
+            }
             let owner = rest.get_user().await.map_err(rest_error)?;
             check(
                 owner.id == restored.owner_user_id,
@@ -1380,6 +1393,7 @@ mod run {
             )
             .unwrap();
             request.restored_vault = Some(RestoredVault {
+                creator_device_sha256: None,
                 cube_uuid: "94bb0e10-88bc-4b21-868f-7c3e4413c971".into(),
                 master_fingerprint: signers[0].fingerprint(&secp),
                 descriptor_sha256: hex::encode(Sha256::digest(descriptor.to_string().as_bytes())),

@@ -107,20 +107,61 @@ if aggregate:
         index = args.index(flag)
         gui_args += args[index:index+2]
         del args[index:index+2]
-    if "--qa-config" not in args or "--qa-run-dir" not in args:
-        raise SystemExit("--qa-flow also requires the existing strict mobile config and run directory.")
+    for flag in ("--qa-config", "--qa-run-dir"):
+        if args.count(flag) != 1 or args.index(flag) + 1 >= len(args) or args[args.index(flag) + 1].startswith("--"):
+            raise SystemExit("--qa-flow also requires the existing strict mobile config and run directory.")
     gui_directory = Path(gui_args[gui_args.index("--qa-gui-run-dir") + 1]).absolute()
     mobile_directory = Path(args[args.index("--qa-run-dir") + 1]).absolute()
+    if gui_directory != gui_directory.resolve() or mobile_directory != mobile_directory.resolve():
+        raise SystemExit("GUI and mobile run directories must use canonical paths.")
     if gui_directory == mobile_directory or gui_directory in mobile_directory.parents or mobile_directory in gui_directory.parents:
         raise SystemExit("GUI and mobile run directories must be separate and not nested.")
-    result = subprocess.run([str(python), str(Path(__file__).resolve()), "--qa-gui-recovery", *gui_args])
-    if result.returncode:
-        raise SystemExit(result.returncode)  # No mobile signing/broadcast after GUI BLOCKED/FAIL.
-    # Fresh provisioning creates its own Cube and spend. A recovered-vault
-    # run must carry the GUI's verified vault identity and PSBT into signing.
-    print("GUI_RECOVERY_HANDOFF_UNAVAILABLE: The restored vault has no bound mobile signing route.",
-          file=sys.stderr)
-    raise SystemExit(2)
+    gui_command = [str(python), str(Path(__file__).resolve()), "--qa-gui-recovery", *gui_args]
+    recovered_nodes_flag = "--qa-recovered-nodes"
+    if recovered_nodes_flag not in args:
+        result = subprocess.run(gui_command)
+        if result.returncode:
+            raise SystemExit(result.returncode)
+        print("GUI_RECOVERY_HANDOFF_UNAVAILABLE: Supply the two loopback Testnet4 observers for recovered-Vault signing.",
+              file=sys.stderr)
+        raise SystemExit(2)
+
+    import argparse
+    import json
+    import stat
+    from harness import recovered_handoff
+    from harness.state import Blocked, Failed
+
+    parser = argparse.ArgumentParser(prog="tests/e2e/run --qa-flow", allow_abbrev=False)
+    parser.add_argument("--qa-fresh", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--qa-config", required=True)
+    parser.add_argument("--qa-run-dir", required=True)
+    parser.add_argument(recovered_nodes_flag, required=True)
+    parser.add_argument("--qa-confirm", action="store_true", required=True)
+    parser.add_argument("--qa-deadline", type=int, default=90)
+    options = parser.parse_args(args)
+    if not 1 <= options.qa_deadline <= 3600:
+        parser.error("--qa-deadline must be between 1 and 3600 seconds.")
+    try:
+        if not (stat.S_ISFIFO(os.fstat(3).st_mode) or stat.S_ISSOCK(os.fstat(3).st_mode)) or not stat.S_ISSOCK(os.fstat(4).st_mode):
+            raise OSError
+    except OSError:
+        raise SystemExit("GUI_RECOVERY_CUA_UNAVAILABLE: Start from the protected CUA session.") from None
+    try:
+        settings = recovered_handoff.settings(gui_args[1], options.qa_config, options.qa_recovered_nodes)
+        try:
+            result = subprocess.run(gui_command, pass_fds=(3, 4))
+        finally:
+            os.close(3)
+            os.close(4)
+        if result.returncode:
+            raise SystemExit(result.returncode)  # Never sign or broadcast after GUI BLOCKED/FAIL.
+        verified = recovered_handoff.run(settings, gui_directory, mobile_directory, options.qa_deadline)
+    except Blocked as error:
+        print(error.code + ": " + str(error), file=sys.stderr)
+        raise SystemExit(1 if isinstance(error, Failed) else 2) from None
+    print(json.dumps([{"chain": item["chain"], "txid": item["txid"]} for item in verified]))
+    raise SystemExit(0)
 if gui:
     if "--self-test" in args:
         raise SystemExit("Offline self-tests cannot be selected as GUI acceptance.")

@@ -1,6 +1,7 @@
 """Exercise wrapper argument routing without bootstrap or live acceptance."""
 import ast
 from pathlib import Path
+import stat
 import sys
 from types import SimpleNamespace
 
@@ -25,8 +26,10 @@ def launcher():
     events = []
 
     def invoke(args, gui_status=0):
-        def run(argv):
+        def run(argv, **kwargs):
             events.append(("gui", argv))
+            if kwargs:
+                events.append(("inherited", kwargs["pass_fds"]))
             return SimpleNamespace(returncode=gui_status)
 
         def replace(executable, argv):
@@ -37,7 +40,9 @@ def launcher():
                      "root": script.parent, "python": Path("/offline/python"),
                      "sys": SimpleNamespace(argv=[str(script), *args], stderr=sys.stderr),
                      "subprocess": SimpleNamespace(run=run),
-                     "os": SimpleNamespace(execv=replace, umask=lambda mode: None, environ={})}
+                     "os": SimpleNamespace(execv=replace, umask=lambda mode: None, environ={},
+                                           fstat=lambda fd: SimpleNamespace(st_mode=stat.S_IFIFO if fd == 3 else stat.S_IFSOCK),
+                                           close=lambda fd: events.append(("closed", fd)))}
         with pytest.raises(ExecIntercept) as replaced:
             exec(code, namespace)
         return replaced.value.argv
@@ -87,3 +92,41 @@ def test_flow_rejects_substitutes_before_gui_or_mobile(launcher, mode):
     with pytest.raises(SystemExit, match="full strict acceptance"):
         invoke(["--qa-flow", "--qa-fresh", mode])
     assert events == []
+
+
+
+@pytest.mark.parametrize("gui_status", [0, 1, 2])
+def test_recovered_flow_reserves_descriptors_and_runs_only_after_gui(launcher, tmp_path, monkeypatch, capsys, gui_status):
+    from harness import recovered_handoff
+
+    invoke, events, _ = launcher
+    gui, mobile = tmp_path / "gui", tmp_path / "mobile"
+    monkeypatch.setattr(recovered_handoff, "settings", lambda *args: args)
+
+    def handoff(settings, gui_dir, mobile_dir, deadline):
+        events.append(("handoff", (settings, gui_dir, mobile_dir, deadline)))
+        return [{"chain": "testnet4", "txid": "a" * 64}]
+
+    monkeypatch.setattr(recovered_handoff, "run", handoff)
+    with pytest.raises(SystemExit) as stopped:
+        invoke(["--qa-flow", "--qa-gui-config", "gui.json", "--qa-gui-run-dir", str(gui),
+                "--qa-config", "mobile.json", "--qa-run-dir", str(mobile), "--qa-confirm",
+                "--qa-recovered-nodes", "nodes.json", "--qa-deadline", "51"], gui_status=gui_status)
+    assert stopped.value.code == gui_status
+    assert events[1:4] == [("inherited", (3, 4)), ("closed", 3), ("closed", 4)]
+    if gui_status:
+        assert len(events) == 4
+    else:
+        assert events[4] == ("handoff", (("gui.json", "mobile.json", "nodes.json"), gui, mobile, 51))
+        assert "a" * 64 in capsys.readouterr().out
+
+
+def test_aggregate_rejects_a_directory_alias_before_gui(launcher, tmp_path):
+    invoke, events, _ = launcher
+    gui, alias = tmp_path / "gui", tmp_path / "alias"
+    gui.mkdir()
+    alias.symlink_to(gui, target_is_directory=True)
+    with pytest.raises(SystemExit, match="canonical"):
+        invoke(["--qa-flow", "--qa-gui-config", "gui.json", "--qa-gui-run-dir", str(gui),
+                "--qa-config", "mobile.json", "--qa-run-dir", str(alias)])
+    assert not events
