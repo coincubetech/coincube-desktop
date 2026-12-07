@@ -1295,6 +1295,66 @@ mod native {
         Ok(work_lock)
     }
 
+    fn validate_orphan_source(
+        cp: &serde_json::Value,
+        origin: &State,
+        case: &Path,
+        id: uuid::Uuid,
+        owner_id: u32,
+        modern: bool,
+    ) -> Result<()> {
+        let origin_source = &origin.config.source_head;
+        check(
+            cp.pointer("/artifacts/build/source/head")
+                .and_then(|v| v.as_str())
+                == Some(origin_source)
+                && (modern
+                    || cp
+                        .pointer("/artifacts/build/sha256")
+                        .and_then(|v| v.as_str())
+                        == Some(ORPHAN_HELPER)),
+            "native_orphan_source",
+        )?;
+        orphan_origin_valid(origin, case, id, owner_id, modern)?;
+        process_absent(&origin.creator)?;
+        for forbidden in ["quarantined-original", "restored"] {
+            check(absent(&case.join(forbidden))?, "native_orphan_shape")?;
+        }
+        check(state_staging_absent(case)?, "native_orphan_shape")?;
+        check(case.join("original").is_dir(), "native_orphan_shape")?;
+        if modern {
+            let files = origin
+                .original_files
+                .as_ref()
+                .ok_or("native_inventory_rows_missing")?;
+            check(
+                Some(files_digest(files)?) == origin.original_manifest
+                    && manifest_files(&case.join("original"))? == *files,
+                "native_original_changed",
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn check_orphan_retirement_capacity(
+        c: &Config,
+        client: &CoincubeClient,
+        modern: bool,
+        phase: &str,
+    ) -> Result<()> {
+        if modern
+            && recovery_native::create_capacity_available(c.chain, c.run_id, c.owner_id, client)
+                .await?
+        {
+            return Err(if phase == "new" {
+                "native_retirement_capacity_available"
+            } else {
+                "native_retirement_capacity_changed"
+            });
+        }
+        Ok(())
+    }
+
     async fn retire_orphan(input: &OrphanInput, modern: bool) -> Result<()> {
         let c = &input.config;
         preflight(c)?; // Always the current compiled source, never origin compatibility.
@@ -1349,36 +1409,8 @@ mod native {
             serde_json::from_slice(&cp_raw).map_err(|_| "native_orphan_snapshot")?;
         let origin: State =
             serde_json::from_slice(&state_raw).map_err(|_| "native_orphan_snapshot")?;
+        validate_orphan_source(&cp, &origin, &case, id, c.owner_id, modern)?;
         let origin_source = &origin.config.source_head;
-        check(
-            cp.pointer("/artifacts/build/source/head")
-                .and_then(|v| v.as_str())
-                == Some(origin_source)
-                && (modern
-                    || cp
-                        .pointer("/artifacts/build/sha256")
-                        .and_then(|v| v.as_str())
-                        == Some(ORPHAN_HELPER)),
-            "native_orphan_source",
-        )?;
-        orphan_origin_valid(&origin, &case, id, c.owner_id, modern)?;
-        process_absent(&origin.creator)?;
-        for forbidden in ["quarantined-original", "restored"] {
-            check(absent(&case.join(forbidden))?, "native_orphan_shape")?;
-        }
-        check(state_staging_absent(&case)?, "native_orphan_shape")?;
-        check(case.join("original").is_dir(), "native_orphan_shape")?;
-        if modern {
-            let files = origin
-                .original_files
-                .as_ref()
-                .ok_or("native_inventory_rows_missing")?;
-            check(
-                Some(files_digest(files)?) == origin.original_manifest
-                    && manifest_files(&case.join("original"))? == *files,
-                "native_original_changed",
-            )?;
-        }
         let identity = origin.identity.as_ref().ok_or("native_identity_missing")?;
         let kit = origin.kit.as_ref().ok_or("native_kit_missing")?;
         let old_dp = orphan_dp(&origin)?;
@@ -1483,16 +1515,7 @@ mod native {
 
         orphan_local_unchanged(old, &origin, &state)?;
         remote_guard(&http, &input.access_token, &client, identity).await?;
-        if modern
-            && recovery_native::create_capacity_available(c.chain, c.run_id, c.owner_id, &client)
-                .await?
-        {
-            return Err(if state.phase == "new" {
-                "native_retirement_capacity_available"
-            } else {
-                "native_retirement_capacity_changed"
-            });
-        }
+        check_orphan_retirement_capacity(c, &client, modern, &state.phase).await?;
         if state.phase == "new" {
             orphan_claim(&state, false)?;
             state.phase = "delete_started".into();
