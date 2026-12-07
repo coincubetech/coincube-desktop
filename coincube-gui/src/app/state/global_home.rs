@@ -3993,7 +3993,19 @@ impl GlobalHome {
         self.validate_entered_amount(cache);
     }
 
+    /// Restarts unlocking the destination Cube on the Wallets page.
+    ///
+    /// Callers must not invoke this while a send or PSBT build is in flight:
+    /// invalidating the destination would drop the in-flight
+    /// `TransferFinished` callback and leave `is_sending` stuck on step 1.
     fn restart_other_cube_unlock(&mut self, refusal: ScopeRefusal) -> Task<Message> {
+        debug_assert!(
+            !self.is_sending,
+            "restart_other_cube_unlock called while a send or PSBT build is in flight"
+        );
+        if self.is_sending {
+            return Task::none();
+        }
         self.reset_other_cube();
         self.invalidate_transfer_destination();
         self.current_view.step = 1;
@@ -8226,6 +8238,28 @@ mod tests {
                     assert!(!home.is_sending, "{}", label);
                 }
             }
+        }
+
+        #[cfg(debug_assertions)]
+        #[test]
+        #[should_panic(expected = "restart_other_cube_unlock")]
+        fn restart_other_cube_unlock_panics_in_debug_while_sending() {
+            let (mut home, _wallet) = home_on_transfer_screen();
+            home.is_sending = true;
+            let _ = home.restart_other_cube_unlock(ScopeRefusal::Stale);
+        }
+
+        #[cfg(not(debug_assertions))]
+        #[test]
+        fn restart_other_cube_unlock_is_noop_in_release_while_sending() {
+            let (mut home, _wallet) = home_on_transfer_screen();
+            home.is_sending = true;
+            let generation = home.transfer_request_generation;
+            let step = home.current_view.step;
+            let _ = home.restart_other_cube_unlock(ScopeRefusal::Stale);
+            assert!(home.is_sending);
+            assert_eq!(home.transfer_request_generation, generation);
+            assert_eq!(home.current_view.step, step);
         }
 
         /// The other signer's signature was made for another transaction. It
