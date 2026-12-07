@@ -15,6 +15,7 @@ const MAX_RECEIPT_BYTES = 4096;
 const MAX_RECEIPT_AGE_MS = 2000;
 const MAX_ACTION_SAMPLE_AGE_MS = 160;
 const FOREGROUND_WAIT_MS = 4000;
+const POST_AX_FOREGROUND_WAIT_MS = 1000;
 const ACTIVATION_RETRY_MS = 2000;
 const SIGNATURE_COMMAND_TIMEOUT_MS = 6000;
 const OBSERVATION_POLL_MS = 40;
@@ -96,7 +97,8 @@ export async function waitForForeground(sample, activate, verifyWindow, {
   pause = delay,
 } = {}) {
   let after = wallNow();
-  const deadline = monotonicNow() + FOREGROUND_WAIT_MS;
+  const activationDeadline = monotonicNow() + FOREGROUND_WAIT_MS;
+  let deadline = activationDeadline;
   let requests = 0;
   let nextRequest = -Infinity;
   let windowNeedsVerification = false;
@@ -109,7 +111,10 @@ export async function waitForForeground(sample, activate, verifyWindow, {
       await verifyWindow();
       after = wallNow();
       windowNeedsVerification = false;
+      deadline = Math.max(deadline, monotonicNow() + POST_AX_FOREGROUND_WAIT_MS);
     } else if (!receipt.owns_foreground) {
+      deadline = activationDeadline;
+      if (now >= activationDeadline) break;
       windowNeedsVerification = true;
       if (requests < 2 && now >= nextRequest) {
         await activate();
