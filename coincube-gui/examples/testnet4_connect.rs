@@ -53,7 +53,7 @@ mod run {
         services::{
             coincube::{CoincubeClient, CoincubeError},
             connect::{
-                client::cache::ConnectCache,
+                client::cache::{Account, ConnectCache},
                 crypto::{seal_to_device, DeviceTransportKey},
                 grpc::{
                     self, connect_v1::*, interceptor::AuthInterceptor, session::GrpcSessionClient,
@@ -686,6 +686,12 @@ mod run {
         Ok(target)
     }
 
+    fn configured_account(cache: &ConnectCache) -> Result<&Account> {
+        let account = cache.active_account().ok_or("connect_auth_required")?;
+        check(account.issued_by(None), "connect_wrong_issuer")?;
+        Ok(account)
+    }
+
     async fn execute(input: Input) -> Result<Value> {
         let chain = validate_input(&input)?;
         let (descriptor, psbt, fingerprint) = fixture(&input, chain)?;
@@ -698,7 +704,7 @@ mod run {
         let key = DeviceTransportKey::load_existing_for_integration(&network_dir)
             .map_err(|_| "transport_key_unavailable")?;
         let cache = ConnectCache::from_file(&network_dir).map_err(|_| "connect_auth_required")?;
-        let account = cache.active_account().ok_or("connect_auth_required")?;
+        let account = configured_account(&cache)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "clock_error")?
@@ -997,6 +1003,26 @@ mod run {
 
         fn input() -> Input {
             serde_json::from_value(json!({"action":"inspect","network":"testnet4","profile_dir":"/private/fixture","psbt_file":"/private/draft.psbt","descriptor_file":"/private/descriptor","expected_txid":"ab".repeat(32),"cube_id":1,"vault_id":"1","target_key_id":"2","target_fingerprint":"12345678","request_id":"12345678-1234-4234-8234-123456789abc"})).unwrap()
+        }
+
+        #[test]
+        fn production_bridge_refuses_foreign_account_issuer() {
+            let mut cache: ConnectCache = serde_json::from_value(json!({
+                "active_email": "fixture@example.test",
+                "accounts": [{
+                    "email": "fixture@example.test",
+                    "device_id": "fixture-device",
+                    "api_base_url": "https://foreign.example.test",
+                    "tokens": {"access_token": "fixture", "refresh_token": "", "expires_at": 1}
+                }]
+            }))
+            .unwrap();
+            assert!(matches!(
+                configured_account(&cache),
+                Err("connect_wrong_issuer")
+            ));
+            cache.accounts[0].api_base_url = None;
+            assert!(configured_account(&cache).is_ok());
         }
 
         #[test]

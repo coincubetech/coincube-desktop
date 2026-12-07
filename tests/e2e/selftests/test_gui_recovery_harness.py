@@ -479,3 +479,19 @@ def test_aggregate_verifies_both_chains_without_gating_signing_on_first_readback
         verified = handoff.run(({}, config, nodes), desktop, mobile, 2, readback_only=True)
         assert [record["chain"] for record in verified] == list(gui.CHAINS)
         assert events[len(before_retry):] == [("readback", chain) for chain in gui.CHAINS]
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+def test_foreign_connect_bearer_is_never_sent_to_production_rest(monkeypatch, tmp_path, chain):
+    from harness import recovered_handoff as handoff
+
+    profile = tmp_path / "restored"
+    network = profile / chain
+    network.mkdir(mode=0o700, parents=True)
+    account = {"email": "fixture@example.test", "device_id": "test-device",
+               "api_base_url": "https://foreign.example.test", "tokens": {"access_token": "fixture"}}
+    atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
+    monkeypatch.setattr(handoff, "http", lambda *args, **kwargs: pytest.fail("A foreign bearer must never leave the profile."))
+
+    with pytest.raises(Failed, match="DESKTOP_ISSUER"):
+        handoff.desktop_account(profile, {"chain": chain}, {"account_email": account["email"]})

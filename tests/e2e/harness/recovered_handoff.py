@@ -69,6 +69,7 @@ def desktop_account(profile, route, config):
     accounts = [account for account in cache["accounts"] if account["email"] == cache.get("active_email")]
     require(len(accounts) == 1 and accounts[0]["email"].casefold() == config["account_email"].casefold(), "DESKTOP_EMAIL")
     account = accounts[0]
+    require(account.get("api_base_url") is None, "DESKTOP_ISSUER")
     require(isinstance(account.get("device_id"), str) and account["device_id"], "DESKTOP_DEVICE")
     headers = {"Authorization": "Bearer " + account["tokens"]["access_token"]}
     owner = json.loads(http(REST + "/api/v1/user", headers=headers))
