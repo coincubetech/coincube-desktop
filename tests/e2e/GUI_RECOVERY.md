@@ -28,11 +28,11 @@ tests/e2e/run --qa-gui-recovery --qa-gui-config /private/gui.json --qa-gui-run-d
 ```
 
 `--qa-flow` requires both GUI flags plus the existing strict mobile `--qa-config`
-and `--qa-run-dir`. It runs this GUI suite first, stops on any nonzero result,
-and only then invokes the unchanged strict mobile flow. Direct `--qa-fresh`
-continues to select the mobile suite independently. GUI and mobile run directories
-must be separate and not nested. GUI cases never broadcast; this does not change
-the mobile flow's separately authorized broadcast acceptance.
+and `--qa-run-dir`, with separate, non-nested run directories. It stops on any
+nonzero GUI result. After GUI acceptance it returns
+`GUI_RECOVERY_HANDOFF_UNAVAILABLE` until strict mobile signing can consume the
+same restored vault and its verified PSBT. Direct `--qa-fresh` continues to
+select the independent mobile suite, which creates its own Cube and spend.
 
 The hardcoded prerequisite is deliberately conservative: a squash/replacement
 merge requires a reviewed prerequisite update. Missing dependencies, drivers,
@@ -41,16 +41,16 @@ network access or recognized funding remain BLOCKED, never PASS.
 ## Required real worker implementation
 
 The session-only launcher accepts a private configuration and the exact
-clean Desktop checkout that contains the runner. The parent creates a fresh local socket
-under a mode-0700 directory derived from the run path. The child receives one
-32-byte authentication key on inherited file descriptor 3. Both sides verify
-bounded, sequenced HMAC frames and the original wall and monotonic deadlines.
-These frames establish session integrity. The Python worker refuses live
-acceptance even if an authenticated peer sends a success response.
+clean Desktop checkout that contains the runner. The parent supplies a 32-byte
+authentication key on inherited file descriptor 3 and opens an unnamed local
+stream on descriptor 4. The CUA runtime can pass these descriptors directly to
+its child without opening a listener. Both sides verify bounded, sequenced HMAC
+frames and the original wall and monotonic deadlines. The Python worker refuses
+live acceptance even if an authenticated peer sends a success response.
 A failure closes the session and retains pending intent for reconciliation.
-The standalone runner reports `GUI_RECOVERY_CUA_UNAVAILABLE` without that
-inherited pipe. The launcher cannot import a prior run or call an external
-driver command from configuration.
+The standalone runner reports `GUI_RECOVERY_CUA_UNAVAILABLE` without the
+inherited descriptors. The launcher cannot import a prior run or call an
+external driver command from configuration.
 
 Completing the live worker requires these actual-execution steps:
 

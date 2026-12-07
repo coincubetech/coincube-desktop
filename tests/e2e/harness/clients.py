@@ -98,12 +98,15 @@ def assert_transaction(tx, intent):
 
 
 class Native:
-    def __init__(self, binary, fixture):
+    def __init__(self, binary, fixture, *, network="testnet4"):
+        if network not in ("testnet4", "bitcoin-blake2b-testnet4"):
+            raise Failed("NATIVE_BINDING", "The Connect helper requires an approved Testnet4 chain.")
         self.binary = binary
         self.fixture = fixture
+        self.network = network
 
     def call(self, action, **extra):
-        request = dict(self.fixture, action=action, network="testnet4", **extra)
+        request = dict(self.fixture, action=action, network=self.network, **extra)
         try:
             result = subprocess.run([self.binary], input=json.dumps(request).encode(),
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
@@ -124,7 +127,7 @@ class Native:
                              "connect_rpc_refused", "connect_rest_refused", "output_directory_unavailable"}
             category = Blocked if code in environmental else Failed
             raise category("NATIVE_" + code.upper(), "Native Connect prerequisite or validation failed: " + code)
-        if reply.get("network") != "testnet4" or reply.get("txid") != self.fixture["expected_txid"]:
+        if reply.get("network") != self.network or reply.get("txid") != self.fixture["expected_txid"]:
             raise Failed("NATIVE_BINDING", "Native helper returned the wrong chain or transaction.")
         return reply
 

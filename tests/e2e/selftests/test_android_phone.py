@@ -138,6 +138,23 @@ class AndroidFixture:
             pytest.fail("Unexpected Android control.")
 
 
+@pytest.mark.parametrize("network", ["testnet4", "bitcoin-blake2b-testnet4"])
+def test_android_already_visible_cube_needs_no_home_swipe(monkeypatch, network):
+    display = android_phone.NETWORKS[network]
+    ui = AndroidFixture(display)
+    phone = android_phone.AndroidPhone(ui, UID, 52, "ABCDEF120", "0", network=network)
+    monkeypatch.setattr(phone, "go_home", lambda: None)
+    monkeypatch.setattr(phone, "ensure_v3_testnet_visibility", lambda: None)
+
+    assert phone.check_fixture(CUBE) == {"build": 52, "network": network, "cube_visible": True}
+    assert not ui.taps and ui.scrolls == 0
+
+    ui.network = "Signet"
+    with pytest.raises(Failed) as caught:
+        phone.check_fixture(CUBE)
+    assert caught.value.code == "PHONE_NETWORK"
+
+
 @pytest.mark.parametrize("network,failure,code", [
     ("testnet4", None, None),
     ("testnet4", "multi_scroll", None),

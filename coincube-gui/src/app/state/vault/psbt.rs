@@ -4176,14 +4176,11 @@ pub(crate) fn merge_signatures_pub(
 /// Reuse the application's signature-only merge in the opt-in integration runner.
 #[cfg(feature = "integration-tests")]
 pub fn merge_testnet4_integration_signatures(
+    chain: ChainId,
     psbt: &mut Psbt,
     signed_psbt: &Psbt,
 ) -> Result<(), UnifiedFinalizeError> {
-    merge_signatures_for_chain(
-        ChainId::from(Network::Testnet4).is_blake2b(),
-        psbt,
-        signed_psbt,
-    )
+    merge_signatures_for_chain(chain.is_blake2b(), psbt, signed_psbt)
 }
 
 /// Sign with the Vault's hot key, keyed on the chain: `SIGHASH_ALL` into

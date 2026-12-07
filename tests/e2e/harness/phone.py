@@ -264,6 +264,10 @@ class Phone:
         """
         self.go_home()
         self.ensure_v3_testnet_visibility()
+        labels = self.labels()
+        # Android may expose the current Cube without a scrollable Home node.
+        if self.public_home(labels) and self.current_v3_cube(cube_label, labels):
+            return
         self.refresh()
         until = time.monotonic() + timeout
         for direction in ("Next Cube", "Previous Cube"):

@@ -2353,19 +2353,22 @@ pub fn recover_mnemonic<'a>(
 /// stays dumb — the caller owns the matching rule.
 pub fn restore_pin_setup<'a>(
     progress: (usize, usize),
-    entry: &'a crate::pin_input::PinInput,
-    confirm: &'a crate::pin_input::PinInput,
+    entry: Element<'a, crate::pin_input::Message>,
+    confirm: Element<'a, crate::pin_input::Message>,
     error: Option<&'static str>,
     ready: bool,
 ) -> Element<'a, Message> {
     use message::{PinField, RestorePinSetupMsg};
 
-    let entry_view = entry
-        .view()
-        .map(|m| Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Entry, m)));
-    let confirm_view = confirm
-        .view()
-        .map(|m| Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Confirm, m)));
+    let submit = Message::RestorePinSetup(RestorePinSetupMsg::Submit);
+    let entry_view =
+        entry.map(|m| Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Entry, m)));
+    let confirm_view = confirm.map(|m| {
+        Message::RestorePinSetup(match m {
+            crate::pin_input::Message::Submit => RestorePinSetupMsg::Submit,
+            m => RestorePinSetupMsg::Pin(PinField::Confirm, m),
+        })
+    });
 
     layout(
         progress,
@@ -2393,7 +2396,7 @@ pub fn restore_pin_setup<'a>(
             .push(
                 button::secondary(None, localized_copy("Next"))
                     .width(Length::Fixed(200.0))
-                    .on_press_maybe(if ready { Some(Message::Next) } else { None }),
+                    .on_press_maybe(ready.then_some(submit)),
             ),
         true,
         Some(Message::Previous),
