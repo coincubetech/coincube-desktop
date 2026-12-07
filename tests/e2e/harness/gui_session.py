@@ -9,7 +9,7 @@ import socket
 import stat
 import time
 
-from .state import Blocked, private_read
+from .state import Blocked
 
 MAX_FRAME = 65536
 ACTIONS = ('create', 'mode_parity', 'backup', 'exit_original', 'exclude_original_cache',
@@ -65,13 +65,6 @@ def decode(key, raw, sequence, operation):
     return value['payload']
 
 
-def socket_directory(directory):
-    root = Path(directory)
-    require(root.is_absolute() and root.resolve() == root)
-    tag = hashlib.sha256(str(root).encode()).hexdigest()[:16]
-    return Path('/private/tmp') / ('ccgui-' + str(os.getuid()) + '-' + tag)
-
-
 def bootstrap_key():
     """Only the reviewed CUA parent supplies this private pipe. Never read env/argv/files."""
     meta = os.fstat(3)
@@ -94,10 +87,39 @@ def bootstrap_key():
     return result
 
 
+def inherited_channel(fd=4):
+    """Take ownership of the CUA parent's private, unnamed stream."""
+    meta = os.fstat(fd)
+    require(stat.S_ISSOCK(meta.st_mode) and meta.st_uid == os.getuid())
+    stream = socket.socket(fileno=fd)
+    try:
+        require(stream.family == socket.AF_UNIX and stream.type == socket.SOCK_STREAM
+                and not stream.getsockname() and not stream.getpeername())
+    except Exception:
+        stream.close()
+        raise
+    return stream
+
+
+def read_frame(stream, deadline):
+    raw = bytearray()
+    while b'\n' not in raw:
+        remaining = deadline - time.clock_gettime(time.CLOCK_MONOTONIC)
+        require(remaining > 0)
+        stream.settimeout(remaining)
+        data = stream.recv(min(4096, MAX_FRAME + 1 - len(raw)))
+        require(data)
+        raw.extend(data)
+        require(len(raw) <= MAX_FRAME)
+    require(raw.endswith(b'\n') and raw.count(b'\n') == 1)
+    return raw[:-1]
+
+
 class CuaWorker:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.key = None
+        self.stream = None
         self.sequence = 0
         self.session = None
         self.scope = None
@@ -110,6 +132,9 @@ class CuaWorker:
         if isinstance(self.key, bytearray):
             self.key[:] = b'\0' * len(self.key)
         self.key = None
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
         self.failed = True
 
     def exchange(self, operation, payload, seconds):
@@ -117,59 +142,37 @@ class CuaWorker:
             raise Blocked('GUI_RECOVERY_SESSION_UNCERTAIN', 'Retain the GUI session; no action was replayed.')
         self.sequence += 1
         try:
-            parent = socket_directory(self.directory)
-            meta = parent.lstat()
-            require(parent.resolve() == parent and stat.S_ISDIR(meta.st_mode)
-                    and meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o700)
-            endpoint = parent / 's'
-            before = endpoint.lstat()
-            require(stat.S_ISSOCK(before.st_mode) and before.st_uid == os.getuid()
-                    and stat.S_IMODE(before.st_mode) == 0o600)
-            metadata = decode(self.key, private_read(parent / 'session.json').strip(), 0, 'session')
-            info = (parent / 'session.json').lstat()
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
-            require(metadata['run_directory'] == str(self.directory.resolve())
-                    and type(metadata['end_wall_ms']) is int and type(metadata['end_CLOCK_MONOTONIC_ms']) is int)
-            ends = (metadata['end_wall_ms'] / 1000, metadata['end_CLOCK_MONOTONIC_ms'] / 1000)
-            if self.end_wall is None:
-                self.end_wall, self.end_mono = ends
-            require(ends == (self.end_wall, self.end_mono))
-            seconds = min(seconds, self.end_wall - time.time(), self.end_mono - time.clock_gettime(time.CLOCK_MONOTONIC))
-            require(seconds > 0)
             deadline = time.clock_gettime(time.CLOCK_MONOTONIC) + seconds
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(seconds)
-                connection.connect(str(endpoint))
-                require(endpoint.lstat() == before)
-                connection.sendall(encode(self.key, self.sequence, operation, payload))
-                raw = bytearray()
-                while b'\n' not in raw:
-                    left = deadline - time.clock_gettime(time.CLOCK_MONOTONIC)
-                    require(left > 0)
-                    connection.settimeout(left)
-                    data = connection.recv(min(4096, MAX_FRAME + 1 - len(raw)))
-                    require(data)
-                    raw.extend(data)
-                    require(len(raw) <= MAX_FRAME)
-                require(raw.endswith(b'\n') and raw.count(b'\n') == 1)
-                require(time.time() < self.end_wall and time.clock_gettime(time.CLOCK_MONOTONIC) < self.end_mono)
-                reply = decode(self.key, raw[:-1], self.sequence, operation)
-                require(type(reply) is dict and set(reply) in ({'ok', 'result'}, {'ok', 'code'}))
-                if reply['ok'] is False:
-                    require(reply.get('code') == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE')
-                else:
-                    require(reply['ok'] is True and type(reply.get('result')) is dict)
-                # The parent chooses this FD key. A valid frame proves session
-                # integrity, so the checked-in Python worker must independently
-                # refuse all live acceptance until a reviewed actor is wired.
-                self.failed = True
-                raise Blocked('GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE',
-                              'This checkout has no reviewed live CUA stage mappings.')
+            if self.end_wall is None:
+                metadata = decode(self.key, read_frame(self.stream, deadline), 0, 'session')
+                require(type(metadata) is dict
+                        and set(metadata) == {'run_directory', 'end_wall_ms', 'end_CLOCK_MONOTONIC_ms'}
+                        and metadata['run_directory'] == str(self.directory.resolve())
+                        and type(metadata['end_wall_ms']) is int and type(metadata['end_CLOCK_MONOTONIC_ms']) is int)
+                self.end_wall = metadata['end_wall_ms'] / 1000
+                self.end_mono = metadata['end_CLOCK_MONOTONIC_ms'] / 1000
+            now = time.clock_gettime(time.CLOCK_MONOTONIC)
+            deadline = min(deadline, self.end_mono, now + self.end_wall - time.time())
+            require(deadline > now)
+            self.stream.settimeout(deadline - now)
+            self.stream.sendall(encode(self.key, self.sequence, operation, payload))
+            raw = read_frame(self.stream, deadline)
+            require(time.time() < self.end_wall and time.clock_gettime(time.CLOCK_MONOTONIC) < deadline)
+            reply = decode(self.key, raw, self.sequence, operation)
+            require(type(reply) is dict and set(reply) in ({'ok', 'result'}, {'ok', 'code'}))
+            if reply['ok'] is False:
+                require(reply.get('code') == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE')
+            else:
+                require(reply['ok'] is True and type(reply.get('result')) is dict)
+            # Valid frames establish integrity, while the reviewed actor gate
+            # remains mandatory for any live stage.
+            self.close()
+            raise Blocked('GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE',
+                          'This checkout has no reviewed live CUA stage mappings.')
         except Blocked:
             raise
         except Exception:
-            self.failed = True
+            self.close()
             raise Blocked('GUI_RECOVERY_SESSION_UNCERTAIN', 'The authenticated GUI transport did not complete; retain pending intent, no retry.') from None
 
     def connect(self, challenge):
@@ -179,8 +182,9 @@ class CuaWorker:
             raise Blocked('GUI_RECOVERY_SESSION_UNCERTAIN', 'A fresh original CUA session is required.')
         try:
             self.key = bootstrap_key()
+            self.stream = inherited_channel()
         except Exception:
-            self.failed = True
+            self.close()
             raise Blocked('GUI_RECOVERY_CUA_UNAVAILABLE', 'No original CUA parent private pipe is attached.') from None
         self.scope = challenge['scope']
         return self.exchange('connect', challenge, 10)

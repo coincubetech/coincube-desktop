@@ -187,6 +187,13 @@ impl PinInput {
 
     /// Render the PIN input row (4 digit fields + eye toggle).
     pub fn view(&self) -> Element<Message> {
+        self.view_with_focus(first_digit_id())
+    }
+
+    pub(crate) fn view_with_focus(
+        &self,
+        first_digit: iced::advanced::widget::Id,
+    ) -> Element<Message> {
         let mut pin_inputs = Row::new().spacing(15).align_y(Alignment::Center);
 
         for i in 0..4 {
@@ -199,7 +206,7 @@ impl PinInput {
                 .on_input(move |v| Message::DigitChanged(i, v))
                 .on_submit(Message::Submit);
             let input = if i == 0 {
-                input.id(first_digit_id())
+                input.id(first_digit.clone())
             } else {
                 input
             };

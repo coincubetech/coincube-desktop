@@ -120,6 +120,19 @@ pub mod integration {
         }
 
         #[test]
+        fn ordinary_recovery_uses_an_independent_fallback_without_credentials() {
+            let config = recovery_esplora_config(ChainId::Testnet4, "synthetic-token");
+            assert_eq!(config.addr, "https://mempool.space/testnet4/api");
+            assert_eq!(
+                config.fallback_addr.as_deref(),
+                Some("https://blockstream.info/testnet4/api")
+            );
+            assert!(config.token.is_none() && config.fallback_token.is_none());
+            assert!(config.secondary_fallback_addr.is_none());
+            assert!(config.secondary_fallback_token.is_none());
+        }
+
+        #[test]
         fn public_and_blake2b_defaults_are_unchanged() {
             for chain in [
                 ChainId::Bitcoin,
@@ -337,16 +350,13 @@ pub(crate) fn public_esplora_url(network: bitcoin::Network) -> String {
 /// endpoint is also throttled.
 ///
 /// Returns `None` for networks where blockstream doesn't publish a
-/// public Esplora (signet, testnet4, regtest); those flows just skip
+/// public Esplora (signet, regtest); those flows just skip
 /// straight from mempool to the Connect backstop.
 pub(crate) fn public_esplora_fallback_url(network: bitcoin::Network) -> Option<String> {
     match network {
         bitcoin::Network::Bitcoin => Some("https://blockstream.info/api".to_string()),
         bitcoin::Network::Testnet => Some("https://blockstream.info/testnet/api".to_string()),
-        // Blockstream doesn't host signet / testnet4 / regtest. Returning
-        // None means the daemon's provider chain shrinks to
-        // mempool → Connect for these networks, which matches the
-        // previous behaviour exactly.
+        bitcoin::Network::Testnet4 => Some("https://blockstream.info/testnet4/api".to_string()),
         _ => None,
     }
 }
@@ -1554,7 +1564,11 @@ impl Installer {
                 .unwrap_or(true)
             && matches!(
                 message,
-                Message::Next | Message::Previous | Message::BackToApp(..) | Message::Install
+                Message::Next
+                    | Message::Previous
+                    | Message::BackToApp(..)
+                    | Message::Install
+                    | Message::RestorePinSetup(message::RestorePinSetupMsg::Submit)
             )
         {
             return Task::none();
@@ -1573,6 +1587,15 @@ impl Installer {
                 Task::none()
             }
             Message::Next => self.next(),
+            Message::RestorePinSetup(message::RestorePinSetupMsg::Submit) => {
+                // Handle the PIN submit in this update. A queued second submit
+                // must stay bound to the PIN step after the first advances.
+                if self.steps[self.current].restore_stage() == Some(RestoreStage::Pin) {
+                    self.next()
+                } else {
+                    Task::none()
+                }
+            }
             Message::Previous => self.previous(),
             Message::LeaveRestore(destination) => {
                 self.restore_exit = Some(destination);
@@ -4629,7 +4652,7 @@ mod chain_provider_tests {
     }
 
     #[test]
-    fn the_bitcoin_family_provider_chains_are_unchanged() {
+    fn bitcoin_family_provider_chains_have_independent_fallbacks() {
         // Mainnet: Connect primary, public fallbacks.
         let main = connect_esplora_config(ChainId::Bitcoin, "jwt");
         assert_eq!(main.addr, connect_url(ChainId::Bitcoin));
@@ -4642,11 +4665,17 @@ mod chain_provider_tests {
             Some("https://blockstream.info/api")
         );
         assert!(connect_esplora_config(bitcoin::Network::Bitcoin, "jwt") == main);
-        // A test network: public primary, Connect backstop.
+        // Testnet4: public providers first. Authenticate only to Connect.
         let t4 = connect_esplora_config(ChainId::Testnet4, "jwt");
         assert_eq!(t4.addr, "https://mempool.space/testnet4/api");
         assert_eq!(
             t4.fallback_addr.as_deref(),
+            Some("https://blockstream.info/testnet4/api")
+        );
+        assert!(t4.token.is_none() && t4.fallback_token.is_none());
+        assert_eq!(t4.secondary_fallback_token.as_deref(), Some("jwt"));
+        assert_eq!(
+            t4.secondary_fallback_addr.as_deref(),
             Some(connect_url(ChainId::Testnet4).as_str())
         );
     }
@@ -5603,6 +5632,52 @@ mod kit_file_restore_flow_tests {
         let ctx = &installer.context;
         assert!(ctx.recovered_signer.is_none() && !ctx.installs_vault());
         assert!(ctx.cube_id.is_none() && ctx.restore_source.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_matching_restore_pin_submit_advances_at_most_one_step() {
+        use crate::installer::message::{PinField, RestorePinSetupMsg};
+        use crate::pin_input::Message::DigitChanged;
+
+        let chain = ChainId::Testnet4;
+        let dir = root("pin-submit");
+        let mut installer = installer_on(&dir, chain, fixtures::kit_source(chain.api_str(), true));
+        open(&mut installer, fixtures::password().as_str()).await;
+        let _ = installer.update(Message::Next);
+        let pin_step = installer.current;
+        assert_eq!(stage(&installer), Some(RestoreStage::Pin));
+
+        let submit = Message::RestorePinSetup(RestorePinSetupMsg::Submit);
+        let _ = installer.update(submit.clone());
+        assert_eq!(installer.current, pin_step);
+
+        for (field, pin) in [(PinField::Entry, "1234"), (PinField::Confirm, "1235")] {
+            for (index, digit) in pin.chars().enumerate() {
+                let _ = installer.update(Message::RestorePinSetup(RestorePinSetupMsg::Pin(
+                    field,
+                    DigitChanged(index, digit.to_string()),
+                )));
+            }
+        }
+        let _ = installer.update(submit.clone());
+        assert_eq!(installer.current, pin_step);
+        assert!(installer.context.restore_pin.is_none());
+
+        let _ = installer.update(Message::RestorePinSetup(RestorePinSetupMsg::Pin(
+            PinField::Confirm,
+            DigitChanged(3, "4".into()),
+        )));
+        let _ = installer.update(submit.clone());
+        assert!(installer.current > pin_step);
+        assert!(installer
+            .context
+            .restore_pin
+            .as_deref()
+            .is_some_and(|pin| pin == "1234"));
+        let after = installer.current;
+        let _ = installer.update(submit);
+        assert_eq!(installer.current, after);
+        assert!(!dir.path().exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

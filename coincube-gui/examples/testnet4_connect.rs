@@ -25,7 +25,7 @@ fn main() {
 #[cfg(feature = "integration-tests")]
 mod run {
     use std::{
-        collections::BTreeSet,
+        collections::{BTreeMap, BTreeSet},
         fs::{self, OpenOptions},
         io::{Read, Write},
         path::{Path, PathBuf},
@@ -34,12 +34,14 @@ mod run {
     };
 
     use coincube_core::{
+        chain::ChainId,
         descriptors::{CoincubeDescriptor, PathInfo},
         miniscript::{
-            bitcoin::{bip32::Fingerprint, psbt::Psbt, secp256k1, Network},
+            bitcoin::{bip32::Fingerprint, consensus, psbt::Psbt, secp256k1, Network},
             psbt::PsbtExt,
         },
-        psbt_unified::UnifiedPsbt,
+        psbt_unified::{unified_signatures, UnifiedPsbt},
+        unified_finalize::{finalize_p2wsh_all_unified, verify_all_signatures},
     };
     use coincube_gui::{
         app::{
@@ -47,6 +49,7 @@ mod run {
             wallet::descriptor_id_fingerprint,
         },
         dir::CoincubeDirectory,
+        mobile_signing::{btcb2_signing_capable, returned_wire_psbt, signing_wire_psbt},
         services::{
             coincube::{CoincubeClient, CoincubeError},
             connect::{
@@ -84,6 +87,18 @@ mod run {
         output_psbt_file: Option<PathBuf>,
         authorize_abort: Option<String>,
         abort_binding: Option<AbortBinding>,
+        restored_vault: Option<RestoredVault>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RestoredVault {
+        cube_uuid: String,
+        master_fingerprint: Fingerprint,
+        descriptor_sha256: String,
+        target_device_id: String,
+        owner_user_id: u32,
+        psbt_sha256: String,
     }
 
     #[derive(Deserialize)]
@@ -120,8 +135,32 @@ mod run {
             })
     }
 
-    fn validate_input(input: &Input) -> Result<()> {
-        check(input.network == "testnet4", "wrong_network")?;
+    fn validate_input(input: &Input) -> Result<ChainId> {
+        let chain = match input.network.as_str() {
+            "testnet4" => ChainId::Testnet4,
+            "bitcoin-blake2b-testnet4" => ChainId::BitcoinBlake2bTestnet4,
+            _ => return Err("wrong_network"),
+        };
+        check(
+            chain == ChainId::Testnet4 || input.action != "cleanup_audit",
+            "cleanup_audit_requires_testnet4",
+        )?;
+        check(
+            !chain.is_blake2b() || input.restored_vault.is_some(),
+            "restored_vault_binding_required",
+        )?;
+        if let Some(restored) = &input.restored_vault {
+            check(
+                valid_request_id(&restored.cube_uuid)
+                    && hex_string(&restored.descriptor_sha256, 64)
+                    && hex_string(&restored.psbt_sha256, 64)
+                    && !restored.target_device_id.is_empty()
+                    && restored.target_device_id.len() <= 128
+                    && restored.owner_user_id > 0
+                    && restored.master_fingerprint.to_string() != input.target_fingerprint,
+                "invalid_restored_vault_binding",
+            )?;
+        }
         check(
             matches!(
                 input.action.as_str(),
@@ -184,7 +223,16 @@ mod run {
                 "output_file_required",
             )?;
         }
-        Ok(())
+        Ok(chain)
+    }
+
+    fn request_note(input: &Input) -> String {
+        let label = if input.network == ChainId::BitcoinBlake2bTestnet4.api_str() {
+            "Bitcoin Blake2b Testnet4"
+        } else {
+            "Testnet4"
+        };
+        format!("{label} QA {}", input.request_id)
     }
 
     fn private_read(path: &Path) -> Result<String> {
@@ -244,11 +292,25 @@ mod run {
 
     /// Verify the prepared transaction against authenticated prevouts and descriptor
     /// derivations before any remote mutation. Only native P2WSH primary spends.
-    fn fixture(input: &Input) -> Result<(CoincubeDescriptor, Psbt, Fingerprint)> {
+    fn fixture(input: &Input, chain: ChainId) -> Result<(CoincubeDescriptor, Psbt, Fingerprint)> {
         let descriptor = CoincubeDescriptor::from_str(private_read(&input.descriptor_file)?.trim())
             .map_err(|_| "invalid_descriptor")?;
+        if let Some(restored) = &input.restored_vault {
+            check(
+                hex::encode(Sha256::digest(descriptor.to_string().as_bytes()))
+                    == restored.descriptor_sha256
+                    && descriptor.contains_fingerprint_in_path(restored.master_fingerprint, None),
+                "restored_descriptor_mismatch",
+            )?;
+        }
         let psbt =
             Psbt::from_str(private_read(&input.psbt_file)?.trim()).map_err(|_| "invalid_psbt")?;
+        if let Some(restored) = &input.restored_vault {
+            check(
+                hex::encode(Sha256::digest(psbt.serialize())) == restored.psbt_sha256,
+                "restored_psbt_mismatch",
+            )?;
+        }
         let fingerprint =
             Fingerprint::from_str(&input.target_fingerprint).map_err(|_| "invalid_identity")?;
         check(
@@ -329,21 +391,77 @@ mod run {
             }
             check(matched, "input_not_in_descriptor")?;
         }
-        let unified = UnifiedPsbt::from_psbt(psbt.clone()).map_err(|_| "invalid_psbt")?;
-        coincube_core::unified_finalize::verify_all_signatures(&unified, &secp)
-            .map_err(|_| "invalid_existing_signature")?;
-        let progress = descriptor
+        let signatures = checked_signatures(chain, &psbt)?;
+        // Both chains require one spend path and identical sequences across inputs.
+        // On Blake2b the legacy maps are empty; checked_signatures verifies the
+        // unified signatures above.
+        descriptor
             .partial_spend_info(&psbt)
             .map_err(|_| "inconsistent_signature_progress")?;
-        check(
-            progress.primary_path().sigs_count == 1
-                && !progress
-                    .primary_path()
-                    .signed_pubkeys
-                    .contains_key(&fingerprint),
-            "expected_one_local_signature",
-        )?;
+        for (index, signatures) in signatures.iter().enumerate() {
+            let expected = input
+                .restored_vault
+                .as_ref()
+                .map(|binding| binding.master_fingerprint);
+            check(
+                signatures.len() == 1
+                    && signatures.keys().all(|key| {
+                        psbt.inputs[index]
+                            .bip32_derivation
+                            .get(&key.inner)
+                            .is_some_and(|(origin, _)| {
+                                *origin != fingerprint
+                                    && expected.is_none_or(|expected| *origin == expected)
+                                    && descriptor.contains_fingerprint_in_path(*origin, None)
+                            })
+                    }),
+                "expected_one_local_signature",
+            )?;
+        }
         Ok((descriptor, psbt, fingerprint))
+    }
+
+    type InputSignatures = BTreeMap<coincube_core::miniscript::bitcoin::PublicKey, Vec<u8>>;
+
+    fn signature_maps(chain: ChainId, psbt: &UnifiedPsbt) -> Result<Vec<InputSignatures>> {
+        let unified = unified_signatures(psbt).map_err(|_| "invalid_psbt_signature")?;
+        check(
+            chain.is_blake2b() || unified.is_empty(),
+            "signature_chain_mismatch",
+        )?;
+        let mut inputs = Vec::<InputSignatures>::with_capacity(psbt.psbt().inputs.len());
+        for input in &psbt.psbt().inputs {
+            check(
+                input.tap_script_sigs.is_empty()
+                    && input.tap_key_sig.is_none()
+                    && input.final_script_sig.is_none()
+                    && input.final_script_witness.is_none(),
+                "unexpected_signature_kind",
+            )?;
+            check(
+                !chain.is_blake2b() || input.partial_sigs.is_empty(),
+                "signature_chain_mismatch",
+            )?;
+            inputs.push(
+                input
+                    .partial_sigs
+                    .iter()
+                    .map(|(key, sig)| (*key, sig.to_vec()))
+                    .collect(),
+            );
+        }
+        for signature in unified {
+            inputs[signature.input_index].insert(signature.public_key, signature.signature);
+        }
+        Ok(inputs)
+    }
+
+    fn checked_signatures(chain: ChainId, psbt: &Psbt) -> Result<Vec<InputSignatures>> {
+        let psbt = UnifiedPsbt::from_psbt(psbt.clone()).map_err(|_| "invalid_psbt")?;
+        let signatures = signature_maps(chain, &psbt)?;
+        verify_all_signatures(&psbt, &secp256k1::Secp256k1::verification_only())
+            .map_err(|_| "invalid_existing_signature")?;
+        Ok(signatures)
     }
 
     fn rpc_error(error: tonic::Status) -> &'static str {
@@ -378,12 +496,12 @@ mod run {
         target: &SignerTarget,
     ) -> Result<()> {
         check(
-            session.network == "testnet4"
+            session.network == input.network
                 && session.vault_id == input.vault_id
                 && session.request_id == input.request_id
                 && session.descriptor_id == descriptor_id
                 && session.created_by_device_id == device
-                && session.note == format!("Testnet4 QA {}", input.request_id),
+                && session.note == request_note(input),
             "session_binding_mismatch",
         )?;
         if matches!(input.action.as_str(), "collect" | "cancel") {
@@ -449,6 +567,7 @@ mod run {
     /// Validate and merge the encrypted signatures returned for this exact request.
     fn merge_returned_signatures(
         input: &Input,
+        chain: ChainId,
         session: &SigningSession,
         device: &str,
         key: &DeviceTransportKey,
@@ -456,6 +575,10 @@ mod run {
         fingerprint: Fingerprint,
     ) -> Result<Psbt> {
         let mut merged = psbt.clone();
+        let baseline = signature_maps(
+            chain,
+            &UnifiedPsbt::from_psbt(psbt.clone()).map_err(|_| "invalid_psbt")?,
+        )?;
         for signature in &session.submitted_signatures {
             check(
                 signature.signed_psbt.is_empty()
@@ -482,22 +605,23 @@ mod run {
                     &input.request_id,
                 )
                 .map_err(|_| "signature_open_failed")?;
-            let delta = Psbt::deserialize(&bytes).map_err(|_| "invalid_returned_psbt")?;
+            let delta = returned_wire_psbt(chain.is_blake2b(), &bytes)
+                .map_err(|_| "invalid_returned_psbt")?;
             check(
                 delta.unsigned_tx == psbt.unsigned_tx && delta.inputs.len() == psbt.inputs.len(),
                 "returned_transaction_mismatch",
             )?;
-            for (local, remote) in psbt.inputs.iter().zip(&delta.inputs) {
-                check(
-                    remote.tap_script_sigs.is_empty() && remote.tap_key_sig.is_none(),
-                    "unexpected_signature_kind",
-                )?;
-                for (pubkey, sig) in &remote.partial_sigs {
-                    if let Some(existing) = local.partial_sigs.get(pubkey) {
+            let returned = signature_maps(
+                chain,
+                &UnifiedPsbt::from_psbt(delta.clone()).map_err(|_| "invalid_returned_psbt")?,
+            )?;
+            for (index, signatures) in returned.iter().enumerate() {
+                for (pubkey, sig) in signatures {
+                    if let Some(existing) = baseline[index].get(pubkey) {
                         check(existing == sig, "signature_conflict")?;
                     } else {
                         check(
-                            local
+                            psbt.inputs[index]
                                 .bip32_derivation
                                 .get(&pubkey.inner)
                                 .is_some_and(|(fp, _)| fp == &fingerprint),
@@ -506,7 +630,7 @@ mod run {
                     }
                 }
             }
-            merge_testnet4_integration_signatures(&mut merged, &delta)
+            merge_testnet4_integration_signatures(chain, &mut merged, &delta)
                 .map_err(|_| "signature_merge_failed")?;
         }
         Ok(merged)
@@ -525,12 +649,44 @@ mod run {
             "decrypt_cubes":decrypt.requests.iter().map(|r| r.cube_id.clone()).collect::<Vec<_>>() })
     }
 
+    fn resolve_target(
+        input: &Input,
+        chain: ChainId,
+        response: ResolveSignersResponse,
+    ) -> Result<SignerTarget> {
+        check(
+            response.network == chain.api_str(),
+            "resolved_vault_network_mismatch",
+        )?;
+        let mut matches = response.targets.into_iter().filter(|target| {
+            target.key_id == input.target_key_id
+                && target.key_fingerprint == input.target_fingerprint
+        });
+        let target = matches.next().ok_or("target_unresolved")?;
+        check(matches.next().is_none(), "target_unresolved")?;
+        check(
+            !target.device_id.is_empty() && target.transport_pubkey.len() == 33,
+            "target_transport_unavailable",
+        )?;
+        if let Some(restored) = &input.restored_vault {
+            check(
+                target.device_id == restored.target_device_id,
+                "restored_target_device_mismatch",
+            )?;
+        }
+        check(
+            !chain.is_blake2b() || btcb2_signing_capable(&target.capabilities),
+            "target_blake2b_capability_required",
+        )?;
+        Ok(target)
+    }
+
     async fn execute(input: Input) -> Result<Value> {
-        validate_input(&input)?;
-        let (descriptor, psbt, fingerprint) = fixture(&input)?;
+        let chain = validate_input(&input)?;
+        let (descriptor, psbt, fingerprint) = fixture(&input, chain)?;
         let descriptor_id = descriptor_id_fingerprint(&descriptor).to_string();
         let network_dir =
-            CoincubeDirectory::new(input.profile_dir.clone()).network_directory(Network::Testnet4);
+            CoincubeDirectory::new(input.profile_dir.clone()).network_directory(chain);
         // Validate private file mode and refuse replacement of missing/corrupt keys.
         let _ = private_read(&network_dir.path().join("connect_transport_key"))?;
         let _ = private_read(&network_dir.path().join("connect.json"))?;
@@ -555,6 +711,13 @@ mod run {
         std::env::set_var("COINCUBE_API_URL", "https://api.coincube.io");
         let mut rest = CoincubeClient::new();
         rest.set_token(&account.tokens.access_token);
+        if let Some(restored) = &input.restored_vault {
+            let owner = rest.get_user().await.map_err(rest_error)?;
+            check(
+                owner.id == restored.owner_user_id,
+                "restored_account_mismatch",
+            )?;
+        }
         if let Some(binding) = &input.abort_binding {
             let user = rest.get_user().await.map_err(rest_error)?;
             check(user.id == binding.owner_user_id, "abort_account_mismatch")?;
@@ -585,7 +748,15 @@ mod run {
             return Ok(cleanup_inventory(&input, owner.id, &pending, &decrypt));
         }
         let cube = rest.get_cube(input.cube_id).await.map_err(rest_error)?;
-        check(cube.network == "testnet4", "connect_cube_wrong_network")?;
+        check(cube.network == input.network, "connect_cube_wrong_network")?;
+        if let Some(restored) = &input.restored_vault {
+            check(
+                cube.id == input.cube_id
+                    && cube.uuid == restored.cube_uuid
+                    && cube.has_recovery_kit,
+                "restored_cube_mismatch",
+            )?;
+        }
         let vault = rest
             .get_connect_vault(input.cube_id)
             .await
@@ -603,32 +774,21 @@ mod run {
             channel,
             AuthInterceptor::with_device_id(&account.tokens.access_token, device.clone()),
         );
-        let mut output = json!({"ok":true,"action":input.action,"network":"testnet4","txid":input.expected_txid,"descriptor_id":descriptor_id,"signature_count_min":1,"ready":false,"fee_sats":psbt.fee().map_err(|_| "invalid_fee")?.to_sat()});
-        let resolved = client
+        let mut output = json!({"ok":true,"action":input.action,"network":input.network,"txid":input.expected_txid,"descriptor_id":descriptor_id,"signature_count_min":1,"ready":false,"fee_sats":psbt.fee().map_err(|_| "invalid_fee")?.to_sat()});
+        let response = client
             .resolve_signers(input.vault_id.clone())
             .await
             .map_err(rpc_error)?;
-        let matches: Vec<_> = resolved
-            .targets
-            .into_iter()
-            .filter(|t| {
-                t.key_id == input.target_key_id && t.key_fingerprint == input.target_fingerprint
-            })
-            .collect();
-        check(matches.len() == 1, "target_unresolved")?;
-        let target = matches.into_iter().next().ok_or("target_unresolved")?;
-        check(
-            !target.device_id.is_empty() && target.transport_pubkey.len() == 33,
-            "target_transport_unavailable",
-        )?;
+        let target = resolve_target(&input, chain, response)?;
         if input.action == "inspect" || input.action == "request" {
             if input.action == "inspect" {
                 return Ok(output);
             }
-            let wire = descriptor
+            let pruned = descriptor
                 .prune_bip32_derivs_last_avail(psbt)
-                .map_err(|_| "invalid_spending_path")?
-                .serialize();
+                .map_err(|_| "invalid_spending_path")?;
+            let wire = signing_wire_psbt(chain.is_blake2b(), pruned)
+                .map_err(|_| "invalid_signing_wire")?;
             let seal = |bytes: &[u8]| -> Result<PayloadEnvelope> {
                 let sealed = seal_to_device(&target.transport_pubkey, &input.request_id, bytes)
                     .map_err(|_| "payload_seal_failed")?;
@@ -647,8 +807,8 @@ mod run {
                 descriptor_envelopes: vec![seal(descriptor.to_string().as_bytes())?],
                 targets: vec![target.clone()],
                 payload_scheme: PayloadScheme::EciesV1 as i32,
-                note: format!("Testnet4 QA {}", input.request_id),
-                network: "testnet4".into(),
+                note: request_note(&input),
+                network: chain.api_str().into(),
                 ttl: Some(prost_types::Duration {
                     seconds: 86400,
                     nanos: 0,
@@ -727,25 +887,45 @@ mod run {
             )?;
             return Ok(output);
         }
-        let merged = merge_returned_signatures(&input, &session, device, &key, &psbt, fingerprint)?;
+        let merged =
+            merge_returned_signatures(&input, chain, &session, device, &key, &psbt, fingerprint)?;
         let secp = secp256k1::Secp256k1::verification_only();
-        let mut finalized = merged.clone();
-        finalized
-            .finalize_mut(&secp)
-            .map_err(|_| "signatures_incomplete_or_invalid")?;
-        finalized
-            .extract(&secp)
-            .map_err(|_| "signature_verification_failed")?;
-        let progress = descriptor
-            .partial_spend_info(&merged)
-            .map_err(|_| "inconsistent_signature_progress")?;
+        for (index, signatures) in checked_signatures(chain, &merged)?.iter().enumerate() {
+            check(
+                signatures.len() == 2
+                    && signatures.keys().any(|key| {
+                        psbt.inputs[index]
+                            .bip32_derivation
+                            .get(&key.inner)
+                            .is_some_and(|(origin, _)| *origin == fingerprint)
+                    }),
+                "phone_signature_missing",
+            )?;
+        }
+        let transaction = if chain.is_blake2b() {
+            let unified = UnifiedPsbt::from_psbt(merged.clone()).map_err(|_| "invalid_psbt")?;
+            let finalized = finalize_p2wsh_all_unified(&unified, &secp)
+                .map_err(|_| "signatures_incomplete_or_invalid")?;
+            check(
+                finalized
+                    .inputs
+                    .iter()
+                    .all(|input| input.unified_used == 2 && input.legacy_used == 0),
+                "signature_chain_mismatch",
+            )?;
+            finalized.transaction
+        } else {
+            let mut finalized = merged.clone();
+            finalized
+                .finalize_mut(&secp)
+                .map_err(|_| "signatures_incomplete_or_invalid")?;
+            finalized
+                .extract(&secp)
+                .map_err(|_| "signature_verification_failed")?
+        };
         check(
-            progress.primary_path().sigs_count >= 2
-                && progress
-                    .primary_path()
-                    .signed_pubkeys
-                    .contains_key(&fingerprint),
-            "phone_signature_missing",
+            transaction.compute_txid().to_string() == input.expected_txid,
+            "transaction_intent_mismatch",
         )?;
         atomic_private_write(
             input
@@ -754,7 +934,10 @@ mod run {
                 .ok_or("output_file_required")?,
             &merged.to_string(),
         )?;
-        output["signature_count_min"] = json!(progress.primary_path().sigs_count);
+        output["signature_count_min"] = json!(2);
+        if input.restored_vault.is_some() {
+            output["raw_transaction"] = json!(consensus::encode::serialize_hex(&transaction));
+        }
         output["ready"] = json!(true);
         Ok(output)
     }
@@ -1140,16 +1323,156 @@ mod run {
             request.descriptor_file = dir.0.join("descriptor");
             atomic_private_write(&request.psbt_file, &signed.to_string()).unwrap();
             atomic_private_write(&request.descriptor_file, &descriptor.to_string()).unwrap();
-            assert!(fixture(&request).is_ok());
+            assert!(fixture(&request, ChainId::Testnet4).is_ok());
+
+            let mut different_sequences = psbt.clone();
+            let mut second = different_sequences.unsigned_tx.input[0].clone();
+            let mut second_map = psbt.inputs[0].clone();
+            let previous = second_map.non_witness_utxo.as_mut().unwrap();
+            previous.version = bitcoin::transaction::Version::ONE;
+            second.previous_output.txid = previous.compute_txid();
+            second.sequence = Sequence::MAX;
+            different_sequences.unsigned_tx.input.push(second);
+            different_sequences.inputs.push(second_map);
+            let legacy_different_sequences = signers[0]
+                .sign_psbt(different_sequences.clone(), &secp)
+                .unwrap();
+            let mut inconsistent = input();
+            inconsistent.expected_txid = legacy_different_sequences
+                .unsigned_tx
+                .compute_txid()
+                .to_string();
+            inconsistent.target_fingerprint = request.target_fingerprint.clone();
+            inconsistent.psbt_file = dir.0.join("inconsistent.psbt");
+            inconsistent.descriptor_file = request.descriptor_file.clone();
+            atomic_private_write(
+                &inconsistent.psbt_file,
+                &legacy_different_sequences.to_string(),
+            )
+            .unwrap();
+            assert!(matches!(
+                fixture(&inconsistent, ChainId::Testnet4),
+                Err("inconsistent_signature_progress")
+            ));
+
             atomic_private_write(&request.psbt_file, &psbt.to_string()).unwrap();
             assert!(matches!(
-                fixture(&request),
+                fixture(&request, ChainId::Testnet4),
                 Err("expected_one_local_signature")
             ));
             let mut forged = signed;
             forged.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(30_000);
             atomic_private_write(&request.psbt_file, &forged.to_string()).unwrap();
-            assert!(matches!(fixture(&request), Err("prevout_mismatch")));
+            assert!(matches!(
+                fixture(&request, ChainId::Testnet4),
+                Err("prevout_mismatch")
+            ));
+
+            request.network = ChainId::BitcoinBlake2bTestnet4.api_str().into();
+            assert_eq!(
+                validate_input(&request),
+                Err("restored_vault_binding_required")
+            );
+            let unified = coincube_core::unified_signing::sign_p2wsh_all_unified(
+                &signers[0],
+                &UnifiedPsbt::from_psbt(psbt).unwrap(),
+                &secp,
+            )
+            .unwrap();
+            request.restored_vault = Some(RestoredVault {
+                cube_uuid: "94bb0e10-88bc-4b21-868f-7c3e4413c971".into(),
+                master_fingerprint: signers[0].fingerprint(&secp),
+                descriptor_sha256: hex::encode(Sha256::digest(descriptor.to_string().as_bytes())),
+                target_device_id: "qa-phone".into(),
+                owner_user_id: 9,
+                psbt_sha256: hex::encode(Sha256::digest(unified.psbt().serialize())),
+            });
+            let chain = validate_input(&request).unwrap();
+            request.action = "cleanup_audit".into();
+            assert_eq!(
+                validate_input(&request),
+                Err("cleanup_audit_requires_testnet4")
+            );
+            request.action = "inspect".into();
+            let mut resolution = ResolveSignersResponse {
+                network: chain.api_str().into(),
+                targets: vec![SignerTarget {
+                    device_id: "qa-phone".into(),
+                    key_id: request.target_key_id.clone(),
+                    key_fingerprint: request.target_fingerprint.clone(),
+                    transport_pubkey: vec![2; 33],
+                    capabilities: vec!["chain-identity-v1".into(), "btcb2-unified-v2".into()],
+                }],
+                ..Default::default()
+            };
+            assert!(resolve_target(&request, chain, resolution.clone()).is_ok());
+            resolution.targets[0].device_id = "other-phone".into();
+            assert_eq!(
+                resolve_target(&request, chain, resolution.clone()),
+                Err("restored_target_device_mismatch")
+            );
+            for network in ["", "testnet4"] {
+                resolution.network = network.into();
+                assert_eq!(
+                    resolve_target(&request, chain, resolution.clone()),
+                    Err("resolved_vault_network_mismatch")
+                );
+            }
+            atomic_private_write(&request.psbt_file, &unified.psbt().to_string()).unwrap();
+            assert!(fixture(&request, chain).is_ok());
+            assert!(matches!(
+                fixture(&request, ChainId::Testnet4),
+                Err("signature_chain_mismatch")
+            ));
+
+            let wireless = signing_wire_psbt(true, unified.psbt().clone()).unwrap();
+            let on_phone =
+                UnifiedPsbt::from_psbt(returned_wire_psbt(true, &wireless).unwrap()).unwrap();
+            let signed = coincube_core::unified_signing::sign_p2wsh_all_unified(
+                &signers[1],
+                &on_phone,
+                &secp,
+            )
+            .unwrap();
+            let returned = returned_wire_psbt(
+                true,
+                &signing_wire_psbt(true, signed.psbt().clone()).unwrap(),
+            )
+            .unwrap();
+            let mut merged = unified.psbt().clone();
+            merge_testnet4_integration_signatures(chain, &mut merged, &returned).unwrap();
+            let finalized =
+                finalize_p2wsh_all_unified(&UnifiedPsbt::from_psbt(merged).unwrap(), &secp)
+                    .unwrap();
+            assert_eq!(
+                finalized.transaction.compute_txid().to_string(),
+                request.expected_txid
+            );
+            assert_eq!(finalized.inputs[0].unified_used, 2);
+            assert_eq!(finalized.inputs[0].legacy_used, 0);
+
+            request.restored_vault.as_mut().unwrap().psbt_sha256 = "ab".repeat(32);
+            assert!(matches!(
+                fixture(&request, chain),
+                Err("restored_psbt_mismatch")
+            ));
+
+            let unified_different_sequences =
+                coincube_core::unified_signing::sign_p2wsh_all_unified(
+                    &signers[0],
+                    &UnifiedPsbt::from_psbt(different_sequences).unwrap(),
+                    &secp,
+                )
+                .unwrap();
+            let psbt = unified_different_sequences.psbt();
+            request.expected_txid = psbt.unsigned_tx.compute_txid().to_string();
+            request.restored_vault.as_mut().unwrap().psbt_sha256 =
+                hex::encode(Sha256::digest(psbt.serialize()));
+            atomic_private_write(&request.psbt_file, &psbt.to_string()).unwrap();
+            assert!(matches!(
+                fixture(&request, chain),
+                Err("inconsistent_signature_progress")
+            ));
         }
     }
 }

@@ -1,6 +1,7 @@
 """Exercise wrapper argument routing without bootstrap or live acceptance."""
 import ast
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -34,7 +35,7 @@ def launcher():
 
         namespace = {"__file__": str(script), "Path": Path,
                      "root": script.parent, "python": Path("/offline/python"),
-                     "sys": SimpleNamespace(argv=[str(script), *args]),
+                     "sys": SimpleNamespace(argv=[str(script), *args], stderr=sys.stderr),
                      "subprocess": SimpleNamespace(run=run),
                      "os": SimpleNamespace(execv=replace, umask=lambda mode: None, environ={})}
         with pytest.raises(ExecIntercept) as replaced:
@@ -45,21 +46,27 @@ def launcher():
 
 
 @pytest.mark.parametrize("fresh_flags", [[], ["--qa-fresh"], ["--qa-fresh", "--qa-fresh"]])
-def test_flow_reaches_strict_pytest_without_wrapper_flags(launcher, tmp_path, fresh_flags):
+def test_flow_refuses_to_sign_a_fresh_vault_after_gui_recovery(launcher, tmp_path, fresh_flags, capsys):
     invoke, events, script = launcher
     gui_options = ["--qa-gui-config", "gui.json", "--qa-gui-run-dir", str(tmp_path / "gui")]
     mobile_options = ["--qa-config", "mobile.json", "--qa-run-dir", str(tmp_path / "mobile"),
                       "--qa-confirm", "--qa-deadline", "60"]
-    child = invoke(["--qa-flow", *fresh_flags, *gui_options, *mobile_options])
-    assert events == [("gui", ["/offline/python", str(script), "--qa-gui-recovery", *gui_options]),
-                      ("exec", child)]
-    # Follow the intercepted re-exec through the same dispatcher, never a process.
-    pytest_argv = invoke(child[2:])
-    assert pytest_argv[:4] == ["/offline/python", "-m", "pytest", str(script.parent / "test_full_flow.py")]
-    assert "--qa-fresh" not in pytest_argv
-    assert pytest_argv[pytest_argv.index("--qa-config"):] == [
-        *mobile_options, "--junitxml=" + str(tmp_path / "mobile" / "results.xml")]
-    assert not (tmp_path / "gui").exists()
+    with pytest.raises(SystemExit) as stopped:
+        invoke(["--qa-flow", *fresh_flags, *gui_options, *mobile_options])
+    assert stopped.value.code == 2
+    assert "GUI_RECOVERY_HANDOFF_UNAVAILABLE" in capsys.readouterr().err
+    assert events == [("gui", ["/offline/python", str(script), "--qa-gui-recovery", *gui_options])]
+    assert not (tmp_path / "mobile").exists()
+
+
+def test_direct_fresh_flow_still_selects_the_strict_mobile_suite(launcher, tmp_path):
+    invoke, events, script = launcher
+    mobile_options = ["--qa-config", "mobile.json", "--qa-run-dir", str(tmp_path / "mobile"),
+                      "--qa-confirm", "--qa-deadline", "60"]
+    child = invoke(["--qa-fresh", *mobile_options])
+    assert events == [("exec", child)]
+    assert child[:4] == ["/offline/python", "-m", "pytest", str(script.parent / "test_full_flow.py")]
+    assert "--qa-fresh" not in child
 
 
 @pytest.mark.parametrize("gui_status", [1, 2])
