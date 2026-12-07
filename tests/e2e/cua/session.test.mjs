@@ -23,6 +23,23 @@ test('socket selection fixed and actual AX unavailable cannot produce acceptance
  assert.equal(AX_MAPPINGS_READY,false);
 });
 
+test('launcher helpers work without Node globals in the CUA runtime', async () => {
+ const url = new URL('./session.mjs', import.meta.url).href;
+ const program = `
+   import assert from 'node:assert/strict';
+   import {Buffer} from 'node:buffer';
+   import {getuid} from 'node:process';
+   delete globalThis.process;
+   delete globalThis.Buffer;
+   const {endpoint,encode,decode} = await import(${JSON.stringify(url)});
+   assert.match(endpoint('/private/tmp/fixture-only'), new RegExp('^/private/tmp/ccgui-' + getuid() + '-'));
+   const key = Buffer.alloc(32);
+   assert.deepEqual(decode(key, encode(key, 1, 'connect', {nonce:'fixture'}).trimEnd(), 1).payload, {nonce:'fixture'});
+ `;
+ const child = spawn(process.execPath, ['--input-type=module', '-e', program], {stdio:'inherit'});
+ assert.deepEqual(await once(child, 'exit'), [0, null]);
+});
+
 test('failed endpoint setup allows retry and retains preexisting session data', async () => {
  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'qa-session-'));
  const directory = path.join(workspace, 'endpoint');

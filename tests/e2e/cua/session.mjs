@@ -1,12 +1,15 @@
 /** Fixed CUA-runtime infrastructure. No selector/GUI acceptance implementation yet. */
+import {Buffer} from 'node:buffer';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import {once} from 'node:events';
 import net from 'node:net';
+import {userInfo} from 'node:os';
 import path from 'node:path';
 import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {performance} from 'node:perf_hooks';
+import {clearTimeout, setTimeout} from 'node:timers';
 import {fileURLToPath} from 'node:url';
 import {rootClockRemaining} from './clock.mjs';
 import {ProtocolGate} from './gate.mjs';
@@ -62,7 +65,7 @@ export function decode(key, raw, sequence) {
   need(crypto.timingSafeEqual(mac, expected));
   return body;
 }
-export function endpoint(runDirectory, uid = process.getuid()) {
+export function endpoint(runDirectory, uid = userInfo().uid) {
   need(path.isAbsolute(runDirectory) && path.normalize(runDirectory) === runDirectory);
   const tag = crypto.createHash('sha256').update(runDirectory).digest('hex').slice(0, 16);
   return `/private/tmp/ccgui-${uid}-${tag}`;
@@ -97,19 +100,30 @@ function recoveryArguments(checkout, configPath, runDirectory) {
     '--qa-gui-config', configPath, '--qa-gui-run-dir', runDirectory];
 }
 
-async function stopOwned(child) {
-  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
-  const result = await promisify(execFile)('/bin/ps', ['-p',String(child.pid),'-o','uid=,pgid='],
-    {timeout:3000,maxBuffer:4096});
+function childRunning(child) {
+  return child?.pid && child.exitCode === null && child.signalCode === null;
+}
+
+async function signalOwned(child, signal) {
+  if (!childRunning(child)) return;
+  const run = promisify(execFile);
+  const options = {timeout:3000,maxBuffer:4096};
+  const result = await run('/bin/ps', ['-p',String(child.pid),'-o','uid=,pgid='], options);
   const fields = result.stdout.trim().split(/\s+/);
-  need(fields.length === 2 && Number(fields[0]) === process.getuid() && Number(fields[1]) === child.pid);
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  process.kill(-child.pid,'SIGTERM');
-  await Promise.race([new Promise(resolve => child.once('exit',resolve)),new Promise(resolve => setTimeout(resolve,3000))]);
-  if (child.exitCode === null && child.signalCode === null) {
-    process.kill(-child.pid,'SIGKILL');
-    await Promise.race([new Promise(resolve => child.once('exit',resolve)),new Promise(resolve => setTimeout(resolve,3000))]);
-    need(child.exitCode!==null || child.signalCode!==null);
+  need(fields.length === 2 && Number(fields[0]) === userInfo().uid && Number(fields[1]) === child.pid);
+  if (!childRunning(child)) return;
+  await run('/bin/kill', ['-s',signal,'--',String(-child.pid)], options);
+}
+
+async function stopOwned(child) {
+  if (!childRunning(child)) return;
+  const exited = once(child, 'exit');
+  await signalOwned(child, 'TERM');
+  await Promise.race([exited, new Promise(resolve => setTimeout(resolve,3000))]);
+  if (childRunning(child)) {
+    await signalOwned(child, 'KILL');
+    await Promise.race([exited, new Promise(resolve => setTimeout(resolve,3000))]);
+    need(!childRunning(child));
   }
 }
 /** Called only by Root inside the actual CUA runtime. Never selects/launches a GUI app. */
@@ -122,7 +136,7 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
   need(await fs.realpath(checkout) === checkout && await fs.realpath(configPath) === configPath);
   need(path.isAbsolute(runDirectory) && path.normalize(runDirectory) === runDirectory);
   const info = await fs.lstat(configPath);
-  need(info.isFile() && info.uid === process.getuid() && (info.mode & 0o777) === 0o600 && info.nlink === 1);
+  need(info.isFile() && info.uid === userInfo().uid && (info.mode & 0o777) === 0o600 && info.nlink === 1);
   const git = async args => (await promisify(execFile)('/usr/bin/git',args,{cwd:checkout,timeout:10000,maxBuffer:1048576})).stdout;
   need((await git(['rev-parse','HEAD'])).trim() === permit.revision && (await git(['status','--porcelain'])).trim() === '');
   need(['git@github.com:coincubetech/coincube-desktop.git','https://github.com/coincubetech/coincube-desktop.git'].includes((await git(['remote','get-url','origin'])).trim()));
