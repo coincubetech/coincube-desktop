@@ -13,7 +13,7 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,7 @@ struct Session {
     connect_service: String,
     title: String,
     boot_id: uuid::Uuid,
+    activation_requested: AtomicBool,
 }
 
 impl Session {
@@ -35,6 +36,7 @@ impl Session {
             connect_service: format!("io.coincube.desktop.qa.connect.{scope}"),
             title: format!("COINCUBE QA Recovery {}", &profile_scope[..16]),
             boot_id: uuid::Uuid::new_v4(),
+            activation_requested: AtomicBool::new(false),
         }
     }
 }
@@ -330,6 +332,36 @@ pub(crate) fn collect(
     iced_runtime::task::widget(Collect::new(stage, scale, preferences, chain))
 }
 
+/// Request activation after the fixture's first visible layout has rendered.
+fn request_initial_activation(session: &Session, layout: &Layout) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, sel, MainThreadMarker};
+
+    if layout.ambiguous
+        || layout.controls.is_empty()
+        || MainThreadMarker::new().is_none()
+        || session.activation_requested.swap(true, Ordering::Relaxed)
+        || crate::app::settings::system_accessibility::owns_foreground()
+    {
+        return;
+    }
+    // SAFETY: AppKit is accessed on the main thread. The shared application
+    // belongs to this already-admitted QA process. Activation is a request,
+    // and neither this call nor its return value authorizes input.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return;
+        }
+        let modern: bool = msg_send![app, respondsToSelector: sel!(activate)];
+        if modern {
+            let (): () = msg_send![app, activate];
+        } else {
+            let (): () = msg_send![app, activateIgnoringOtherApps: false];
+        }
+    }
+}
+
 pub(crate) fn publish(layout: Layout) -> std::io::Result<()> {
     #[derive(Serialize)]
     struct Receipt {
@@ -345,6 +377,7 @@ pub(crate) fn publish(layout: Layout) -> std::io::Result<()> {
     let Some(session) = SESSION.get() else {
         return Ok(());
     };
+    request_initial_activation(session, &layout);
     let owns_foreground = crate::app::settings::system_accessibility::owns_foreground();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
