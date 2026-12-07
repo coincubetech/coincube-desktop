@@ -9,9 +9,11 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::ffi::{CStr, CString};
-use std::fs::{self, File};
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +28,7 @@ struct Session {
     profile: PathBuf,
     profile_directory: File,
     connect_service: String,
+    buy_sell_service: String,
     title: String,
     boot_id: uuid::Uuid,
     activation_requested: AtomicBool,
@@ -40,6 +43,7 @@ impl Session {
             profile: profile.to_owned(),
             profile_directory,
             connect_service: format!("io.coincube.desktop.qa.connect.{scope}"),
+            buy_sell_service: format!("io.coincube.desktop.qa.buysell.{scope}"),
             title: format!("COINCUBE QA Recovery {}", &profile_scope[..16]),
             boot_id: uuid::Uuid::new_v4(),
             activation_requested: AtomicBool::new(false),
@@ -110,6 +114,43 @@ fn private_directory(directory: &File) -> bool {
             && metadata.uid() == owner
             && metadata.permissions().mode() & 0o777 == 0o700
     })
+}
+
+fn directory_is_empty(directory: &File) -> io::Result<bool> {
+    let dot = CStr::from_bytes_with_nul(b".\0").expect("one terminated path component");
+    let file = open_at(directory, dot, DIRECTORY_FLAGS, 0)?;
+    // SAFETY: file is a live, independently opened directory. On success the
+    // directory stream takes ownership of its descriptor.
+    let stream = unsafe { libc::fdopendir(file.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = file.into_raw_fd();
+    // SAFETY: stream is live, and each entry is inspected before reading the
+    // next one. Darwin exposes the calling thread's errno through __error.
+    let result = unsafe {
+        let errno = libc::__error();
+        loop {
+            *errno = 0;
+            let entry = libc::readdir(stream);
+            if entry.is_null() {
+                break if *errno == 0 {
+                    Ok(true)
+                } else {
+                    Err(io::Error::last_os_error())
+                };
+            }
+            let name = CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes();
+            if name != b"." && name != b".." {
+                break Ok(false);
+            }
+        }
+    };
+    // SAFETY: stream is still live and exclusively owned here.
+    if unsafe { libc::closedir(stream) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    result
 }
 
 fn unlink_at(directory: &File, name: &CStr) -> io::Result<()> {
@@ -241,7 +282,7 @@ pub fn bootstrap(args: &[String]) -> Result<(), &'static str> {
         open_at(&root_directory, &name, DIRECTORY_FLAGS, 0).map_err(|_| INVALID)?;
     if !private_directory(&root_directory)
         || !private_directory(&profile_directory)
-        || !fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+        || !directory_is_empty(&profile_directory).is_ok_and(|empty| empty)
     {
         return Err(INVALID);
     }
@@ -265,6 +306,13 @@ pub(crate) fn connect_service() -> Option<&'static str> {
     SESSION
         .get()
         .map(|session| session.connect_service.as_str())
+}
+
+#[cfg(not(test))]
+pub(crate) fn buy_sell_service() -> Option<&'static str> {
+    SESSION
+        .get()
+        .map(|session| session.buy_sell_service.as_str())
 }
 
 pub(crate) fn view<'a, M: 'a>(content: Element<'a, M>) -> Element<'a, M> {
@@ -649,6 +697,12 @@ fn connect_service_cannot_collide_with_a_personal_or_other_run_session() {
     );
     let unrelated = Session::new(&second_root.join("original"), second_root, opened);
     assert_eq!(original.connect_service, restored.connect_service);
+    assert_eq!(original.buy_sell_service, restored.buy_sell_service);
+    assert_ne!(original.buy_sell_service, unrelated.buy_sell_service);
+    assert_ne!(original.buy_sell_service, original.connect_service);
+    assert!(original
+        .buy_sell_service
+        .starts_with("io.coincube.desktop.qa.buysell."));
     assert_ne!(original.connect_service, unrelated.connect_service);
     assert!(original
         .connect_service
@@ -719,6 +773,23 @@ fn binding_activation_requires_a_private_file_for_this_boot() {
         &session.profile_directory,
         &relative
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn admission_checks_the_retained_directory_for_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    let directory = File::open(&profile).unwrap();
+    assert!(directory_is_empty(&directory).unwrap());
+
+    fs::write(profile.join("prior-fixture"), "test data").unwrap();
+    fs::rename(&profile, root.path().join("retained")).unwrap();
+    fs::create_dir(&profile).unwrap();
+
+    assert!(!directory_is_empty(&directory).unwrap());
+    assert!(directory_is_empty(&File::open(&profile).unwrap()).unwrap());
 }
 
 #[cfg(test)]

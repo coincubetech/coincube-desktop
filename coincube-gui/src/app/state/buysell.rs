@@ -15,11 +15,23 @@ use crate::{
     services::{coincube::*, mavapay::*},
 };
 
-const KEYRING_SERVICE_NAME: &str = if cfg!(debug_assertions) {
+#[cfg(not(test))]
+const LEGACY_KEYRING_SERVICE_NAME: &str = if cfg!(debug_assertions) {
     "dev.coincube.Vault"
 } else {
     "io.coincube.Vault"
 };
+
+#[cfg(test)]
+const LEGACY_KEYRING_SERVICE_NAME: &str = "dev.coincube.Vault.unit-tests";
+
+fn legacy_keyring_service() -> &'static str {
+    #[cfg(all(not(test), feature = "integration-tests", target_os = "macos"))]
+    if let Some(service) = crate::qa_recovery_controls::buy_sell_service() {
+        return service;
+    }
+    LEGACY_KEYRING_SERVICE_NAME
+}
 
 impl State for BuySellPanel {
     fn view<'a>(
@@ -519,7 +531,7 @@ impl BuySellPanel {
             }
 
             // 2. Fall back to the legacy wallet-scoped keyring
-            match keyring::Entry::new(KEYRING_SERVICE_NAME, &self.wallet.name) {
+            match keyring::Entry::new(legacy_keyring_service(), &self.wallet.name) {
                 Ok(entry) => {
                     if let Ok(user_data) = entry.get_secret() {
                         match serde_json::from_slice::<LoginResponse>(&user_data) {
@@ -594,7 +606,7 @@ impl BuySellPanel {
         }
 
         // also write to the legacy wallet-scoped keyring
-        match keyring::Entry::new(KEYRING_SERVICE_NAME, &self.wallet.name) {
+        match keyring::Entry::new(legacy_keyring_service(), &self.wallet.name) {
             Ok(entry) => {
                 let _ = entry.delete_credential();
                 if let Err(e) = entry.set_secret(&bytes) {
@@ -626,7 +638,7 @@ impl BuySellPanel {
         }
 
         // clear legacy wallet-scoped keyring
-        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE_NAME, &self.wallet.name) {
+        if let Ok(entry) = keyring::Entry::new(legacy_keyring_service(), &self.wallet.name) {
             if let Err(e) = entry.delete_credential() {
                 log::error!("[BUYSELL] Unable to delete credentials from OS keyring: {e:?}")
             }
