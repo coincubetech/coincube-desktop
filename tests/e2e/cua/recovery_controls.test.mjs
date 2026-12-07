@@ -72,26 +72,28 @@ test('requires a prompt new affirmative native foreground sample before input', 
 test('waits for delayed macOS activation and only accepts a fresh foreground capture', async () => {
   let elapsed = 0;
   let requests = 0;
+  let verifiedAt;
   const sample = async () => ({
     owns_foreground: elapsed < 80 || elapsed >= 1600,
     captured_unix_ms: elapsed < 80 ? 9990 : 10_000 + elapsed,
     written_unix_ms: 10_000 + elapsed,
   });
-  const receipt = await waitForForeground(sample, async () => { requests++; }, {
+  const receipt = await waitForForeground(sample, async () => { requests++; }, async () => { verifiedAt = elapsed; }, {
     wallNow: () => 10_000 + elapsed,
     monotonicNow: () => elapsed,
     pause: async milliseconds => { elapsed += milliseconds; },
   });
 
   assert.equal(requests, 1);
-  assert.equal(receipt.captured_unix_ms, 11_600);
+  assert.equal(verifiedAt, 1600);
+  assert.equal(receipt.captured_unix_ms, 11_640);
 });
 
 test('persistent background state expires after at most two spaced activation requests', async () => {
   let elapsed = 0;
   const requests = [];
   await assert.rejects(
-    waitForForeground(async () => ({owns_foreground: false}), async () => { requests.push(elapsed); }, {
+    waitForForeground(async () => ({owns_foreground: false}), async () => { requests.push(elapsed); }, async () => assert.fail("background window was verified"), {
       monotonicNow: () => elapsed,
       pause: async milliseconds => { elapsed += milliseconds; },
     }),
@@ -99,6 +101,23 @@ test('persistent background state expires after at most two spaced activation re
   );
   assert.deepEqual(requests, [0, 2000]);
   assert.equal(elapsed, 4000);
+});
+
+test('refuses a different or ambiguous AX window even after native foreground returns', async () => {
+  let elapsed = 0;
+  const sample = async () => ({
+    owns_foreground: elapsed >= 800,
+    captured_unix_ms: 10_000 + elapsed,
+    written_unix_ms: 10_000 + elapsed,
+  });
+  await assert.rejects(
+    waitForForeground(sample, async () => {}, async () => { throw new Error('ambiguous AX window'); }, {
+      wallNow: () => 10_000 + elapsed,
+      monotonicNow: () => elapsed,
+      pause: async milliseconds => { elapsed += milliseconds; },
+    }),
+    /ambiguous AX window/,
+  );
 });
 
 test('renews an expired request for the same live boot without replacing it', async t => {
