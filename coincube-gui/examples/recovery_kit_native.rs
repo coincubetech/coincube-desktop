@@ -727,6 +727,7 @@ mod native {
                 client.clone(),
                 &c.case_root.join("oracle-retirement.jsonl"),
                 c.ordinary_backend,
+                None,
             )
             .await?,
         );
@@ -1942,6 +1943,8 @@ mod native {
                     "native_original_changed",
                 )?;
                 let (oracle_client, _) = auth(&c)?;
+                let isolated =
+                    (c.chain == ChainId::Testnet4).then(|| root.join("wipe-oracle-data"));
                 state.wipe_oracle = Some(
                     recovery_native::require_unfunded(
                         &CoincubeDirectory::new(original.clone()),
@@ -1949,10 +1952,16 @@ mod native {
                         oracle_client,
                         &root.join("oracle-wipe.jsonl"),
                         c.ordinary_backend,
+                        isolated.as_deref(),
                     )
                     .await?,
                 );
-                state.wipe_manifest = Some(manifest(&original)?);
+                let final_manifest = manifest(&original)?;
+                check(
+                    isolated.is_none() || state.original_manifest.as_ref() == Some(&final_manifest),
+                    "native_original_changed",
+                )?;
+                state.wipe_manifest = Some(final_manifest);
                 save(root, &state)?;
                 let factor =
                     device_secret::load(&identity.cube.id).map_err(|_| "native_original_factor")?;
