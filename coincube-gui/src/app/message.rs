@@ -566,6 +566,33 @@ pub enum Message {
     /// which writes the active Cube's duress PIN hash and this device's
     /// encrypted duress code into `DuressLocalState`.
     CompleteDuressEnrollment(DuressEnrollmentPayload),
+    /// Arm local Cube duress slots on an already-enrolled account (re-arming
+    /// newly created Real Cubes on a primary desktop or arming a second
+    /// desktop without re-enrolling server-side).
+    ArmLocalDuressCubes(DuressLocalArmPayload),
+}
+
+/// Optional Duress v2 Decoy Cube configuration sealed locally into Real Cubes'
+/// second slots during enrollment or local arming. `decoy_pin` is used once
+/// locally to unlock the Decoy Cube's seed and is never stored on disk.
+#[derive(Clone)]
+pub struct DecoyEnrollmentConfig {
+    pub decoy_cube_id: String,
+    pub decoy_pin: Zeroizing<String>,
+    pub scrub_real_vaults_on_decoy: bool,
+}
+
+impl std::fmt::Debug for DecoyEnrollmentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecoyEnrollmentConfig")
+            .field("decoy_cube_id", &self.decoy_cube_id)
+            .field("decoy_pin", &"<redacted>")
+            .field(
+                "scrub_real_vaults_on_decoy",
+                &self.scrub_real_vaults_on_decoy,
+            )
+            .finish()
+    }
 }
 
 /// Sensitive payload for [`Message::CompleteDuressEnrollment`]. The duress PIN
@@ -581,6 +608,9 @@ pub struct DuressEnrollmentPayload {
     /// Connect account id, persisted so the unauth activation POST can address
     /// it later. `None` for sovereign (no-Connect) enrollment.
     pub account_id: Option<String>,
+    /// Duress v2 Decoy Cube configuration; `None` preserves legacy wipe-only
+    /// slot enrollment.
+    pub decoy: Option<DecoyEnrollmentConfig>,
     pub gen: u64,
 }
 
@@ -589,6 +619,28 @@ impl std::fmt::Debug for DuressEnrollmentPayload {
         f.debug_struct("DuressEnrollmentPayload")
             .field("duress_pin", &"<redacted>")
             .field("duress_code", &"<redacted>")
+            .field("decoy", &self.decoy)
+            .field("gen", &self.gen)
+            .finish()
+    }
+}
+
+/// Sensitive payload for [`Message::ArmLocalDuressCubes`]. Arms local Cubes on
+/// an already-enrolled Connect account (either re-arming newly created Real
+/// Cubes or arming a second desktop) without re-enrolling on the server or
+/// clobbering existing `duress_code` / `account_id`.
+#[derive(Clone)]
+pub struct DuressLocalArmPayload {
+    pub duress_pin: Zeroizing<String>,
+    pub decoy: Option<DecoyEnrollmentConfig>,
+    pub gen: u64,
+}
+
+impl std::fmt::Debug for DuressLocalArmPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuressLocalArmPayload")
+            .field("duress_pin", &"<redacted>")
+            .field("decoy", &self.decoy)
             .field("gen", &self.gen)
             .finish()
     }

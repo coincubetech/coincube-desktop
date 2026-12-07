@@ -1999,6 +1999,7 @@ impl Home {
             }
 
             Message::PersistDuressEnrollment(payload) => self.persist_duress_enrollment(payload),
+            Message::ArmLocalDuressCubes(payload) => self.arm_local_duress_cubes(payload),
             Message::View(ViewMessage::ConnectAccount(
                 ConnectAccountMessage::OpenRecoveryService(target),
             )) => self.open_recovery_service(target),
@@ -2511,17 +2512,19 @@ impl Home {
             duress_pin,
             duress_code,
             account_id,
+            decoy,
             ..
         } = payload;
         // The persist waits for the duress operation lock: it asks this
         // again before it writes.
         let session = self.connect_account.session_watch();
         Task::perform(
-            app::persist_duress_enrollment_in_session(
+            app::persist_duress_enrollment_with_decoy_in_session(
                 self.datadir_path.clone(),
                 duress_pin,
                 duress_code,
                 account_id,
+                decoy,
                 Some(session),
             ),
             |res| res,
@@ -2554,6 +2557,52 @@ impl Home {
                     )),
                 )))
             }
+        })
+    }
+
+    fn arm_local_duress_cubes(
+        &mut self,
+        payload: app::message::DuressLocalArmPayload,
+    ) -> Task<Message> {
+        if payload.gen != self.connect_account.session_generation() {
+            log::warn!("duress: ignoring local arming request from a stale session");
+            return Task::none();
+        }
+        let app::message::DuressLocalArmPayload {
+            duress_pin,
+            decoy,
+            gen,
+        } = payload;
+        let session = self.connect_account.session_watch();
+        Task::perform(
+            app::arm_local_cubes_for_duress_in_session(
+                self.datadir_path.clone(),
+                duress_pin,
+                decoy,
+                Some(session),
+            ),
+            |res| res,
+        )
+        .then(move |res| match res {
+            Ok(false) => {
+                log::warn!("duress: local arming aborted: its session ended first");
+                Task::none()
+            }
+            Ok(true) => Task::batch([
+                Task::done(Message::View(ViewMessage::ConnectAccount(
+                    ConnectAccountMessage::Duress(app::view::DuressMessage::LocalArmComplete(
+                        Ok(()),
+                        gen,
+                    )),
+                ))),
+                Task::done(Message::View(ViewMessage::Check)),
+            ]),
+            Err(e) => Task::done(Message::View(ViewMessage::ConnectAccount(
+                ConnectAccountMessage::Duress(app::view::DuressMessage::LocalArmComplete(
+                    Err(e),
+                    gen,
+                )),
+            ))),
         })
     }
 
@@ -9214,6 +9263,9 @@ fn map_connect_task(task: Task<app::message::Message>) -> Task<Message> {
         app::message::Message::CompleteDuressEnrollment(payload) => {
             Message::PersistDuressEnrollment(payload)
         }
+        app::message::Message::ArmLocalDuressCubes(payload) => {
+            Message::ArmLocalDuressCubes(payload)
+        }
         app::message::Message::ConnectSignedOutBy(reason) => Message::ConnectSignedOutBy(reason),
         // The duress-disable confirmation toast (Issue 2). Home has no toast
         // surface; the Duress panel already reflects the disabled state in its
@@ -9304,6 +9356,9 @@ pub enum Message {
     /// duress PIN + device code (the panel itself can't). Without this the
     /// enrollment would be silently dropped by `map_connect_task`.
     PersistDuressEnrollment(app::message::DuressEnrollmentPayload),
+    /// Relay of `app::Message::ArmLocalDuressCubes` from the Connect panel
+    /// hosted here (re-arming newly created Real Cubes or arming a 2nd desktop).
+    ArmLocalDuressCubes(app::message::DuressLocalArmPayload),
     /// Window ID extracted for passkey webview.
     PasskeyWindowId(iced_wry::ExtractedWindowId),
     /// Passkey webview manager update.

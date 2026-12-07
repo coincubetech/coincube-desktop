@@ -1548,6 +1548,114 @@ pub(crate) fn duress_pin_collision_check_blocking(
     Ok(())
 }
 
+/// Validates and extracts the Decoy Cube's BIP-39 mnemonic so it can be sealed
+/// into every Real Cube's second (`duress_slot_file`) slot.
+///
+/// Runs on a blocking pool before server enrollment and again before local
+/// slot writes. Refuses:
+/// - unknown `decoy_cube_id`,
+/// - single-Cube inventories (must have at least one Real Cube to protect),
+/// - a duress PIN too similar to `decoy_pin` (prevents fat-fingering the
+///   decoy's own unlock PIN vs the duress PIN),
+/// - passkey-only or no-local-seed Cubes (their seed cannot be extracted to
+///   seal into Real Cubes' decoy slots), and
+/// - wrong PIN, lockout, or duress outcomes on the Decoy Cube.
+pub(crate) fn resolve_decoy_mnemonic_blocking(
+    root: &std::path::Path,
+    decoy_cube_id: &str,
+    decoy_pin: &str,
+    duress_pin: &str,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    use crate::services::unlock::{self, throttle::PinAttempt, PinOutcome, PinRequirement};
+
+    if decoy_cube_id.is_empty() {
+        return Err("Select a Decoy Cube before continuing.".to_string());
+    }
+    if decoy_pin.is_empty() {
+        return Err("Enter the unlock PIN for your Decoy Cube.".to_string());
+    }
+    if crate::services::duress::enroll::too_similar(duress_pin, decoy_pin) {
+        return Err(
+            "That duress PIN is too close to your Decoy Cube's unlock PIN. Choose a clearly \
+             different PIN so you don't type one meaning the other."
+                .to_string(),
+        );
+    }
+
+    let inventory = duress_cube_inventory(root)?;
+    if inventory.is_empty() {
+        return Err(DURESS_NO_CUBES_MSG.to_string());
+    }
+    ensure_import_duress_compatibility(&inventory)?;
+
+    let mut decoy_cube: Option<&settings::CubeSettings> = None;
+    let mut real_cube_count = 0usize;
+    for entry in &inventory {
+        for cube in &entry.settings.cubes {
+            if cube.id == decoy_cube_id {
+                decoy_cube = Some(cube);
+            } else {
+                real_cube_count += 1;
+            }
+        }
+    }
+
+    let Some(decoy_cube) = decoy_cube else {
+        return Err(
+            "The selected Decoy Cube could not be found on this device. Refresh and pick a \
+             local Cube."
+                .to_string(),
+        );
+    };
+    if real_cube_count == 0 {
+        return Err(
+            "You need at least one other Cube on this device to protect alongside your Decoy Cube."
+                .to_string(),
+        );
+    }
+    if decoy_cube.is_passkey_cube() {
+        return Err(format!(
+            "Cube '{}' is protected by a passkey and can't be used as a Decoy Cube because its \
+             seed can't be sealed locally. Pick a PIN-protected Cube instead.",
+            decoy_cube.name
+        ));
+    }
+
+    let loc = unlock::CubeLocation::new(root, decoy_cube);
+    match unlock::pin_requirement(&loc) {
+        PinRequirement::Required => {}
+        PinRequirement::NoLocalSeed => {
+            return Err(format!(
+                "Cube '{}' doesn't have a local PIN-protected seed on this device, so it can't be \
+                 used as a Decoy Cube. Pick a PIN-protected local Cube instead.",
+                decoy_cube.name
+            ));
+        }
+        PinRequirement::Unprotected => {
+            return Err(format!(
+                "Cube '{}' doesn't have a PIN-protected seed yet, so it can't be used as a Decoy \
+                 Cube. Protect it with a PIN first or pick another Cube.",
+                decoy_cube.name
+            ));
+        }
+    }
+
+    match unlock::throttle::classify_regular_pin(root, &loc, decoy_pin) {
+        Ok(PinAttempt::Classified(PinOutcome::Unlock(signer))) => Ok(signer.mnemonic_str()),
+        Ok(PinAttempt::Classified(
+            PinOutcome::Wrong | PinOutcome::Duress | PinOutcome::DecoyUnlock { .. },
+        )) => Err(format!(
+            "That unlock PIN didn't open Decoy Cube '{}'. Enter its regular unlock PIN.",
+            decoy_cube.name
+        )),
+        Ok(PinAttempt::Locked(remaining)) => Err(unlock::throttle::lockout_message(remaining)),
+        Err(e) => Err(format!(
+            "Couldn't unlock Decoy Cube '{}': {e}",
+            decoy_cube.name
+        )),
+    }
+}
+
 /// Best-effort restore of the first `count` networks' settings to their
 /// pre-enrollment snapshot, undoing the duress PIN hashes written in step 1.
 /// Used when a later step (another network, or the local-state save) fails, so
@@ -1697,10 +1805,11 @@ pub(crate) fn describe_rollback(
     msg
 }
 
-fn arm_duress_marker(
+fn arm_duress_slot(
     root: &std::path::Path,
     cube: &settings::CubeSettings,
     duress_pin: &str,
+    decoy: Option<(&str, &str)>,
 ) -> Result<ArmedMarker, String> {
     let secret = crate::services::unlock::device_secret::load_optional(&cube.id).map_err(|e| {
         format!(
@@ -1726,15 +1835,27 @@ fn arm_duress_marker(
     });
     // The marker must use the *same* wire version and key material as
     // this Cube's seed file, or the pair stops being indistinguishable.
-    crate::services::unlock::marker::write(
-        root,
-        cube.network,
-        &cube.id,
-        &file_name,
-        duress_pin,
-        secret.as_ref(),
-    )
-    .map_err(|e| format!("Couldn't arm the duress PIN on Cube '{}' ({e}).", cube.name))?;
+    let write_res = match decoy {
+        Some((decoy_cube_id, decoy_mnemonic)) => crate::services::unlock::marker::write_decoy_slot(
+            root,
+            cube.network,
+            &cube.id,
+            &file_name,
+            duress_pin,
+            secret.as_ref(),
+            decoy_cube_id,
+            decoy_mnemonic,
+        ),
+        None => crate::services::unlock::marker::write(
+            root,
+            cube.network,
+            &cube.id,
+            &file_name,
+            duress_pin,
+            secret.as_ref(),
+        ),
+    };
+    write_res.map_err(|e| format!("Couldn't arm the duress PIN on Cube '{}' ({e}).", cube.name))?;
     Ok(ArmedMarker {
         root: root.to_path_buf(),
         cube_id: cube.id.clone(),
@@ -1742,6 +1863,34 @@ fn arm_duress_marker(
         network: cube.network,
         file_name,
         reused_slot,
+    })
+}
+
+fn disarm_decoy_cube_slot(
+    root: &std::path::Path,
+    cube: &settings::CubeSettings,
+) -> Result<(), String> {
+    let Some(slot) = cube.duress_slot_file.as_deref() else {
+        return Ok(());
+    };
+    let secret = crate::services::unlock::device_secret::load_optional(&cube.id).map_err(|e| {
+        format!(
+            "Couldn't reach your system keychain to disarm Decoy Cube '{}': {e}",
+            cube.name
+        )
+    })?;
+    crate::services::unlock::marker::write_decoy(
+        root,
+        cube.network,
+        &cube.id,
+        slot,
+        secret.as_ref(),
+    )
+    .map_err(|e| {
+        format!(
+            "Couldn't clear any prior duress slot on Decoy Cube '{}' ({e}).",
+            cube.name
+        )
     })
 }
 
@@ -1773,11 +1922,20 @@ async fn persist_duress_marker_names(
     Ok(())
 }
 
+enum DuressStateCodeUpdate<'a> {
+    Replace {
+        duress_code: &'a str,
+        account_id: Option<String>,
+    },
+    PreserveExisting,
+}
+
 fn persist_duress_local_state(
     root: &std::path::Path,
-    duress_code: &str,
-    account_id: Option<String>,
+    code_update: DuressStateCodeUpdate<'_>,
     armed_cube_ids: Vec<String>,
+    decoy_cube_id: Option<String>,
+    scrub_real_vaults_on_decoy: bool,
 ) -> Result<(), String> {
     // load() already maps a missing file to Ok(default); a real parse/IO
     // error must NOT be papered over with a default that save() then writes
@@ -1788,6 +1946,9 @@ fn persist_duress_local_state(
     st.enrolled = true;
     st.locally_armed = Some(true);
     st.armed_cube_ids = armed_cube_ids;
+    st.decoy_cube_id = decoy_cube_id;
+    st.scrub_real_vaults_on_decoy = scrub_real_vaults_on_decoy;
+    st.decoy_session_active = false;
     // Enrollment is now fully recorded, so the orphan breadcrumb has done
     // its job. Cleared in the same write that sets `enrolled`, so the two
     // can never disagree.
@@ -1795,13 +1956,57 @@ fn persist_duress_local_state(
     // A pending "migration turned duress off" notice is false from here
     // on: the user has just turned it back on.
     st.migration_disarm_notice = false;
-    st.account_id = account_id;
-    if !duress_code.is_empty() {
-        let key = crate::services::duress::cipher::DeviceKey::load_or_create(root)
-            .map_err(|e| e.to_string())?;
-        st.duress_code = Some(key.encrypt(duress_code)?);
+    match code_update {
+        DuressStateCodeUpdate::Replace {
+            duress_code,
+            account_id,
+        } => {
+            st.account_id = account_id;
+            if !duress_code.is_empty() {
+                let key = crate::services::duress::cipher::DeviceKey::load_or_create(root)
+                    .map_err(|e| e.to_string())?;
+                st.duress_code = Some(key.encrypt(duress_code)?);
+            }
+        }
+        DuressStateCodeUpdate::PreserveExisting => {}
     }
     st.save(root).map_err(|e| e.to_string())
+}
+
+/// Summary of this device's active local Duress Mode configuration for UI copy
+/// (distinguishing Duress v2 Decoy Mode from legacy wipe-only enrollments).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalDuressModeSummary {
+    pub decoy_cube_id: Option<String>,
+    pub decoy_cube_name: Option<String>,
+    pub scrub_real_vaults_on_decoy: bool,
+}
+
+/// Reads the local Duress Mode summary for this data directory when this device
+/// is locally armed. Resolves `decoy_cube_name` from local Cube settings when
+/// `decoy_cube_id` is configured.
+pub(crate) fn local_duress_mode_summary(root: &std::path::Path) -> Option<LocalDuressModeSummary> {
+    let st = crate::services::duress::DuressLocalState::load(root).ok()?;
+    if !st.is_locally_armed() {
+        return None;
+    }
+    let decoy_cube_name = st.decoy_cube_id.as_deref().and_then(|decoy_id| {
+        let dirs = duress_enroll_network_dirs(root).ok()?;
+        for dir in &dirs {
+            let Ok(settings) = crate::app::settings::Settings::from_file(dir) else {
+                continue;
+            };
+            if let Some(cube) = settings.cubes.iter().find(|c| c.id == decoy_id) {
+                return Some(cube.name.clone());
+            }
+        }
+        None
+    });
+    Some(LocalDuressModeSummary {
+        decoy_cube_id: st.decoy_cube_id,
+        decoy_cube_name,
+        scrub_real_vaults_on_decoy: st.scrub_real_vaults_on_decoy,
+    })
 }
 
 /// Local duress PIN arming state on this device, distinct from account-level
@@ -1837,6 +2042,8 @@ impl LocalDuressArmStatus {
 ///   is tracked, at least one of those armed Cubes still exists locally.
 ///   `has_unarmed_cubes` is `true` when at least one local Cube was created
 ///   after enrollment (its slot is a decoy, not armed with the duress PIN).
+///   The configured Decoy Cube (if any) is skipped because it is intentionally
+///   not armed to trigger duress against itself.
 /// - [`LocalDuressArmStatus::Unknown`] is returned whenever local duress state
 ///   or Cube settings cannot be read, or when an interrupted enrollment left
 ///   `arming = true`, so callers never falsely tell the user that entering the
@@ -1869,6 +2076,9 @@ pub(crate) fn local_duress_arm_status(root: &std::path::Path) -> LocalDuressArmS
             return LocalDuressArmStatus::Unknown;
         };
         for cube in &settings.cubes {
+            if st.decoy_cube_id.as_deref() == Some(cube.id.as_str()) {
+                continue;
+            }
             if st.armed_cube_ids.iter().any(|id| id == &cube.id) {
                 armed_present = true;
             } else {
@@ -1884,26 +2094,78 @@ pub(crate) fn local_duress_arm_status(root: &std::path::Path) -> LocalDuressArmS
     }
 }
 
-/// Persists a duress enrollment on this device: arms the duress PIN on every
-/// Cube, then records the enrollment. `session` watches the Connect session
-/// it was completed under; `Ok(false)` when that session ended before the
-/// first write, in which case nothing was written.
-///
-/// The caller drops a completion that outlived its session before it starts
-/// this. Two waits come after that check: the one for the duress operation
-/// lock, which can last as long as another duress operation, and the
-/// preflight, which checks the duress PIN against every Cube at about a
-/// second each. So the session is asked about again once the lock is held,
-/// which spares an ended one the preflight, and once more with the state
-/// file locked, immediately before the first write. A sign-out during
-/// either wait would otherwise still arm the duress PIN and record the
-/// account just left. Once the first write is made the enrollment runs to
-/// its end: the server has it, and stopping would mean a rollback.
+/// Persists a legacy (wipe-only) duress enrollment on this device. Delegates to
+/// [`persist_duress_enrollment_with_decoy_in_session`] with `decoy = None`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn persist_duress_enrollment_in_session(
     datadir: CoincubeDirectory,
     duress_pin: zeroize::Zeroizing<String>,
     duress_code: zeroize::Zeroizing<String>,
     account_id: Option<String>,
+    session: Option<crate::app::state::connect::account::SessionWatch>,
+) -> Result<bool, String> {
+    persist_duress_enrollment_with_decoy_in_session(
+        datadir,
+        duress_pin,
+        duress_code,
+        account_id,
+        None,
+        session,
+    )
+    .await
+}
+
+/// Persists a duress enrollment on this device (either Duress v2 Decoy Mode
+/// when `decoy` is `Some` or legacy wipe-only when `decoy` is `None`).
+/// `session` watches the Connect session it was completed under; returns
+/// `Ok(false)` when that session ended before the first write, in which case
+/// nothing was written.
+pub(crate) async fn persist_duress_enrollment_with_decoy_in_session(
+    datadir: CoincubeDirectory,
+    duress_pin: zeroize::Zeroizing<String>,
+    duress_code: zeroize::Zeroizing<String>,
+    account_id: Option<String>,
+    decoy: Option<message::DecoyEnrollmentConfig>,
+    session: Option<crate::app::state::connect::account::SessionWatch>,
+) -> Result<bool, String> {
+    arm_and_persist_duress_in_session(
+        datadir,
+        duress_pin,
+        decoy,
+        DuressStateCodeUpdate::Replace {
+            duress_code: &duress_code,
+            account_id,
+        },
+        session,
+    )
+    .await
+}
+
+/// Arms local Cubes on this device for an already-enrolled Connect account
+/// (re-arming newly created Real Cubes on an armed desktop OR arming a second
+/// desktop) without re-enrolling on the server or clobbering existing
+/// `duress_code` / `account_id`.
+pub(crate) async fn arm_local_cubes_for_duress_in_session(
+    datadir: CoincubeDirectory,
+    duress_pin: zeroize::Zeroizing<String>,
+    decoy: Option<message::DecoyEnrollmentConfig>,
+    session: Option<crate::app::state::connect::account::SessionWatch>,
+) -> Result<bool, String> {
+    arm_and_persist_duress_in_session(
+        datadir,
+        duress_pin,
+        decoy,
+        DuressStateCodeUpdate::PreserveExisting,
+        session,
+    )
+    .await
+}
+
+async fn arm_and_persist_duress_in_session(
+    datadir: CoincubeDirectory,
+    duress_pin: zeroize::Zeroizing<String>,
+    decoy: Option<message::DecoyEnrollmentConfig>,
+    code_update: DuressStateCodeUpdate<'_>,
     session: Option<crate::app::state::connect::account::SessionWatch>,
 ) -> Result<bool, String> {
     let _operation = crate::services::duress::lock_operation().await;
@@ -1915,9 +2177,9 @@ pub(crate) async fn persist_duress_enrollment_in_session(
     if session_ended() {
         return Ok(false);
     }
-    // A duress wipe takes every Cube on EVERY network under the datadir, so the
-    // duress PIN must trip from any of them — set it (and verify against it) on
-    // all per-network settings, not just the active one.
+    // A duress activation covers every Real Cube on EVERY network under the
+    // datadir, so the duress PIN must trip from any of them — set it (and
+    // verify against it) on all per-network settings, not just the active one.
     let root = datadir.path().to_path_buf();
     // Whole-operation preflight: every directory's identity and every Cube's
     // chain are validated before a single byte is written (see
@@ -1930,11 +2192,24 @@ pub(crate) async fn persist_duress_enrollment_in_session(
         return Err(DURESS_NO_CUBES_MSG.to_string());
     }
 
-    // 0. Guard against a duress PIN that collides with a real unlock PIN, and
-    //    against having no Cubes to arm, BEFORE writing anything. This mirrors
-    //    the wizard's pre-flight check (which runs before any server enroll);
-    //    re-running it here is the authoritative guard against an on-disk Cube
-    //    set that changed since the pre-flight.
+    // 0a. In Duress v2 Decoy Mode, unlock and extract the Decoy Cube's mnemonic
+    //     BEFORE setting `arming = true` or writing any slot files.
+    let resolved_decoy: Option<(String, zeroize::Zeroizing<String>, bool)> = match decoy {
+        Some(cfg) => {
+            let mnemonic = resolve_decoy_mnemonic_blocking(
+                &root,
+                &cfg.decoy_cube_id,
+                &cfg.decoy_pin,
+                &duress_pin,
+            )?;
+            Some((cfg.decoy_cube_id, mnemonic, cfg.scrub_real_vaults_on_decoy))
+        }
+        None => None,
+    };
+
+    // 0b. Guard against a duress PIN that collides with ANY Cube's real unlock
+    //     PIN (including the Decoy Cube), and against having no Cubes to arm,
+    //     BEFORE writing anything.
     duress_pin_collision_check_blocking(&root, &duress_pin)?;
 
     // The pre-write state of every network, so a later step can roll back —
@@ -1944,30 +2219,6 @@ pub(crate) async fn persist_duress_enrollment_in_session(
     let prior_settings: Vec<crate::app::settings::Settings> =
         inventory.into_iter().map(|e| e.settings).collect();
 
-    // 1. A duress marker → every Cube on every network.
-    //
-    //    The marker replaces the old per-Cube `duress_pin_hash`. That hash was
-    //    Argon2id at m=19 MiB (27 ms a guess) sitting next to a seed file at
-    //    m=256 MiB (831 ms a guess), so an attacker with the datadir cracked
-    //    the duress PIN in seconds and learned that duress was armed at all.
-    //    The marker is sealed by the same codec at the same parameters, so
-    //    there is no cheap oracle and no tell (invariant I2). See
-    //    `services::unlock::marker`.
-    //
-    //    Sequential writes have no cross-file transaction, so a later failure
-    //    rolls back the markers already written — the device must never end up
-    //    with some Cubes armed and others not.
-    //
-    //    Before the first write, drop an `arming` breadcrumb in
-    //    `DuressLocalState`. A crash between here and the state write in step 2
-    //    leaves live markers with no enrollment to explain them, and since
-    //    unit 6b no scan of the datadir can detect that — every Cube carries a
-    //    second slot, and a marker is indistinguishable from a decoy on
-    //    purpose. The breadcrumb is what `reconcile_duress_*` reads instead.
-    //
-    //    The pre-existing `enrolled` flag comes back from that same read: it is
-    //    what turns "this Cube's slot was overwritten" into "a live duress PIN
-    //    was overwritten", which a rollback message has to admit to.
     #[cfg(test)]
     persist_seam::pause(&root, persist_seam::At::Preflighted).await;
 
@@ -1990,12 +2241,25 @@ pub(crate) async fn persist_duress_enrollment_in_session(
         Err(e) => return Err(format!("{e} No changes were kept.")),
     };
 
+    let expected_decoy_cube_id: Option<String> =
+        resolved_decoy.as_ref().map(|(id, _, _)| id.clone());
+    let expected_scrub: bool = resolved_decoy.as_ref().is_some_and(|(_, _, scrub)| *scrub);
+    let decoy_slot_arg: Option<(&str, &str)> = resolved_decoy
+        .as_ref()
+        .map(|(id, mnemonic, _)| (id.as_str(), mnemonic.as_str()));
+
     let mut armed_cubes: Vec<ArmedMarker> = Vec::new();
+    let mut decoy_cube_to_disarm: Option<&settings::CubeSettings> = None;
     let mut arm_failure: Option<String> = None;
 
     'arming: for settings in &prior_settings {
         for cube in &settings.cubes {
-            match arm_duress_marker(&root, cube, &duress_pin) {
+            if expected_decoy_cube_id.as_deref() == Some(cube.id.as_str()) {
+                // Never arm the Decoy Cube to trigger duress against itself.
+                decoy_cube_to_disarm = Some(cube);
+                continue;
+            }
+            match arm_duress_slot(&root, cube, &duress_pin, decoy_slot_arg) {
                 Ok(marker) => armed_cubes.push(marker),
                 Err(err) => {
                     arm_failure = Some(err);
@@ -2011,53 +2275,67 @@ pub(crate) async fn persist_duress_enrollment_in_session(
         return Err(describe_rollback(msg, still_armed, lost));
     }
 
-    // Settings files were present but held no Cubes — no marker was written
-    // anywhere. Abort rather than mark duress enabled with nothing that can
-    // trip a wipe.
+    // Settings files were present but held no Real Cubes — no marker was
+    // written anywhere. Clear the `arming` breadcrumb and abort rather than
+    // marking duress enabled with nothing that can trigger it.
     if armed_cubes.is_empty() {
-        return Err(
-            "Couldn't find any Cubes on this device to protect with duress mode.".to_string(),
-        );
+        {
+            let _file = crate::services::duress::lock_state_file();
+            if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&root) {
+                st.arming = false;
+                let _ = st.save(&root);
+            }
+        }
+        return Err(DURESS_NO_CUBES_MSG.to_string());
+    }
+
+    // If the Decoy Cube already had a `duress_slot_file` (e.g. from a prior
+    // legacy enrollment), overwrite it with an inert decoy so entering the
+    // duress PIN on the Decoy Cube itself cannot trigger duress. Track its
+    // name if a prior enrolled slot was overwritten so any subsequent rollback
+    // reports the deactivated prior PIN honestly.
+    let mut disarmed_decoy_reused: Option<String> = None;
+    if let Some(decoy_cube) = decoy_cube_to_disarm {
+        if let Err(err) = disarm_decoy_cube_slot(&root, decoy_cube) {
+            let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
+            let still_armed = rollback_duress_markers(&armed_cubes);
+            return Err(describe_rollback(err, still_armed, lost));
+        }
+        if was_enrolled && decoy_cube.duress_slot_file.is_some() {
+            disarmed_decoy_reused = Some(decoy_cube.name.clone());
+        }
     }
 
     #[cfg(test)]
     persist_seam::pause(&root, persist_seam::At::Armed).await;
 
-    // 1b. Record each marker's file name.
-    //
-    //     The name is random, so this is the **only** way to find the file
-    //     again — a marker whose name was never written down is an
-    //     unreferenced blob that no PIN can reach, and the Cube would report
-    //     duress as unarmed while the file sat there. Persist before declaring
-    //     success, and roll the markers back if it fails, exactly as step 2
-    //     does.
+    // 1b. Record each armed Real Cube's slot file name in `settings.json`.
     if let Err(error) =
         persist_duress_marker_names(&network_dirs, &prior_settings, &armed_cubes).await
     {
-        let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
+        let mut lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
+        if let Some(name) = disarmed_decoy_reused {
+            lost.push(name);
+        }
         let still_armed = rollback_duress_markers(&armed_cubes);
         return Err(describe_rollback(error, still_armed, lost));
     }
 
-    // 2. Encrypted device code + account id → DuressLocalState. The encrypted
-    //    code is skipped when empty (the server-enroll path re-enters with an
-    //    empty code once it's already stored). The account id is set
-    //    unconditionally — including to `None` for a sovereign enrollment — so
-    //    re-enrolling sovereign clears any previously stored Connect account id
-    //    and local activation can't trigger-with-code against a stale account.
-    //    `load` is resilient (missing → default); only `save` and the
-    //    encryption are fail-loud. If this fails AFTER step 1 armed the PIN
-    //    hashes, roll those back too — otherwise Cubes stay armed (and would
-    //    wipe on the duress PIN) while the matching enrollment state is missing.
+    // 2. Persist DuressLocalState (including decoy_cube_id,
+    //    scrub_real_vaults_on_decoy, armed_cube_ids = Real Cube IDs only).
     let armed_cube_ids: Vec<String> = armed_cubes.iter().map(|m| m.cube_id.clone()).collect();
-    if let Err(e) =
-        persist_duress_local_state(&root, &duress_code, account_id, armed_cube_ids.clone())
-    {
+    if let Err(e) = persist_duress_local_state(
+        &root,
+        code_update,
+        armed_cube_ids.clone(),
+        expected_decoy_cube_id.clone(),
+        expected_scrub,
+    ) {
         // Guard against `write_bytes_atomic` failing AFTER `std::fs::rename`
         // already published the new state (e.g. parent-directory `sync_all`
         // failed): blindly rolling back Cube markers when `DURESS_STATE_FILE`
-        // already records `enrolled = true, locally_armed = Some(true)` would
-        // leave the UI claiming armed Cubes while every slot holds a decoy.
+        // already records the new state would leave the UI claiming armed Cubes
+        // while every slot holds an inert decoy.
         let already_published = {
             let _file = crate::services::duress::lock_state_file();
             matches!(
@@ -2067,6 +2345,8 @@ pub(crate) async fn persist_duress_enrollment_in_session(
                         && !st.arming
                         && st.locally_armed == Some(true)
                         && st.armed_cube_ids == armed_cube_ids
+                        && st.decoy_cube_id == expected_decoy_cube_id
+                        && st.scrub_real_vaults_on_decoy == expected_scrub
             )
         };
         if already_published {
@@ -2092,7 +2372,10 @@ pub(crate) async fn persist_duress_enrollment_in_session(
                 "Duress PIN was written, but confirming state durability on disk failed ({e})."
             ));
         }
-        let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
+        let mut lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
+        if let Some(name) = disarmed_decoy_reused {
+            lost.push(name);
+        }
         let still_armed = rollback_duress_markers(&armed_cubes);
         return Err(describe_rollback(e, still_armed, lost));
     }
@@ -8649,6 +8932,7 @@ impl App {
             duress_pin,
             duress_code,
             account_id,
+            decoy,
             ..
         } = payload;
         let datadir = self.datadir.clone();
@@ -8656,11 +8940,12 @@ impl App {
         // again before it writes.
         let session = self.panels.connect.account.session_watch();
         Task::perform(
-            persist_duress_enrollment_in_session(
+            persist_duress_enrollment_with_decoy_in_session(
                 datadir,
                 duress_pin,
                 duress_code,
                 account_id,
+                decoy,
                 Some(session),
             ),
             |res| res,
@@ -8689,6 +8974,45 @@ impl App {
                     e,
                 )
                 .toast(),
+            ))),
+        })
+    }
+
+    fn route_duress_local_arm(&mut self, payload: message::DuressLocalArmPayload) -> Task<Message> {
+        if payload.gen != self.panels.connect.account.session_generation() {
+            log::warn!("duress: ignoring local arming request from a stale session");
+            return Task::none();
+        }
+        let crate::app::message::DuressLocalArmPayload {
+            duress_pin,
+            decoy,
+            gen,
+        } = payload;
+        let datadir = self.datadir.clone();
+        let session = self.panels.connect.account.session_watch();
+        Task::perform(
+            arm_local_cubes_for_duress_in_session(datadir, duress_pin, decoy, Some(session)),
+            |res| res,
+        )
+        .then(move |res| match res {
+            Ok(false) => {
+                log::warn!("duress: local arming aborted: its session ended first");
+                Task::none()
+            }
+            Ok(true) => Task::batch([
+                Task::done(Message::View(view::Message::ConnectAccount(
+                    view::ConnectAccountMessage::Duress(view::DuressMessage::LocalArmComplete(
+                        Ok(()),
+                        gen,
+                    )),
+                ))),
+                Task::done(Message::CacheUpdated),
+            ]),
+            Err(e) => Task::done(Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::Duress(view::DuressMessage::LocalArmComplete(
+                    Err(e),
+                    gen,
+                )),
             ))),
         })
     }
@@ -10004,6 +10328,9 @@ impl App {
             }
             Message::CompleteDuressEnrollment(payload) => {
                 return self.route_duress_enrollment(payload);
+            }
+            Message::ArmLocalDuressCubes(payload) => {
+                return self.route_duress_local_arm(payload);
             }
             Message::RecoveryHeartbeatSent(res) => {
                 // Fire-and-forget: the heartbeat must never affect app state
@@ -16847,7 +17174,6 @@ mod duress_chain_identity_tests {
             root.clone(),
         )))
         .expect("ordinary disarm");
-
         for (cube, chain) in [(&main, ChainId::Bitcoin), (&sig, ChainId::Signet)] {
             assert!(cube.has_duress_slot(&root), "slot kept for {}", cube.id);
             assert!(
@@ -16867,6 +17193,431 @@ mod duress_chain_identity_tests {
             DuressLocalState::load(&root).unwrap(),
             DuressLocalState::default()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn runtime_distinct_pins(count: usize) -> Vec<String> {
+        let mut seed = uuid::Uuid::new_v4().as_u128();
+        let mut pins: Vec<String> = Vec::with_capacity(count);
+        while pins.len() < count {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let candidate = format!("{:04}", (seed % 9000) + 1000);
+            if pins
+                .iter()
+                .all(|existing| !crate::services::duress::enroll::too_similar(&candidate, existing))
+            {
+                pins.push(candidate);
+            }
+        }
+        pins
+    }
+
+    fn pin_protected_cube(
+        root: &Path,
+        id: &str,
+        name: &str,
+        chain: ChainId,
+        pin: &str,
+    ) -> (CubeSettings, coincube_core::signer::MasterSigner) {
+        let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+        let signer = coincube_core::signer::MasterSigner::generate(chain.bitcoin_network())
+            .expect("generate signer");
+        let fp = signer.fingerprint(&secp);
+        signer
+            .store_encrypted_for_chain(root, chain, &secp, None, pin, id, None)
+            .expect("store encrypted seed");
+        let mut cube = CubeSettings::new_with_raw_id(id.to_string(), name.to_string(), chain);
+        cube.created_at = 1_700_000_000;
+        cube.master_signer_fingerprint = Some(fp);
+        (cube, signer)
+    }
+
+    #[test]
+    fn resolve_decoy_mnemonic_validates_inventory_and_pin_requirements() {
+        let root = temp_root("resolve-decoy");
+        let pins = runtime_distinct_pins(3);
+        let (real_pin, decoy_pin, duress_pin) = (&pins[0], &pins[1], &pins[2]);
+
+        let (decoy_cube, decoy_signer) = pin_protected_cube(
+            &root,
+            "decoy-1",
+            "Everyday Spark",
+            ChainId::Bitcoin,
+            decoy_pin,
+        );
+        let (real_cube, _real_signer) =
+            pin_protected_cube(&root, "real-1", "Family Vault", ChainId::Bitcoin, real_pin);
+        let mut passkey_cube = CubeSettings::new_with_raw_id(
+            "passkey-1".to_string(),
+            "Passkey Cube".to_string(),
+            ChainId::Bitcoin,
+        );
+        passkey_cube.passkey_metadata = Some(crate::app::settings::PasskeyMetadata {
+            credential_id: "synthetic-cred".to_string(),
+            rp_id: "coincube.io".to_string(),
+            created_at: 1_700_000_000,
+            label: None,
+        });
+        let no_seed_cube = CubeSettings::new_with_raw_id(
+            "noseed-1".to_string(),
+            "Remote Only".to_string(),
+            ChainId::Bitcoin,
+        );
+
+        // Single-Cube inventory is refused (must have at least one Real Cube).
+        write_settings(&root, "bitcoin", vec![decoy_cube.clone()]);
+        let err = resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, decoy_pin, duress_pin)
+            .expect_err("single cube must be refused");
+        assert!(err.contains("at least one other Cube"), "{}", err);
+
+        // Full inventory with Real + Decoy + Passkey + No-seed Cubes.
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![
+                decoy_cube.clone(),
+                real_cube.clone(),
+                passkey_cube.clone(),
+                no_seed_cube.clone(),
+            ],
+        );
+
+        // Unknown Decoy Cube ID is refused.
+        assert!(
+            resolve_decoy_mnemonic_blocking(&root, "missing-id", decoy_pin, duress_pin).is_err()
+        );
+
+        // Duress PIN too close / identical to Decoy PIN is refused.
+        assert!(
+            resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, decoy_pin, decoy_pin).is_err()
+        );
+        let reversed: String = decoy_pin.chars().rev().collect();
+        assert!(
+            resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, decoy_pin, &reversed).is_err()
+        );
+
+        // Passkey-only Cube is refused with clear guidance.
+        let err = resolve_decoy_mnemonic_blocking(&root, &passkey_cube.id, decoy_pin, duress_pin)
+            .expect_err("passkey cube must be refused");
+        assert!(err.contains("passkey"), "{}", err);
+
+        // No-local-seed Cube is refused.
+        let err = resolve_decoy_mnemonic_blocking(&root, &no_seed_cube.id, decoy_pin, duress_pin)
+            .expect_err("no-seed cube must be refused");
+        assert!(err.contains("local PIN-protected seed"), "{}", err);
+
+        // Wrong Decoy PIN is refused.
+        let err = resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, real_pin, duress_pin)
+            .expect_err("wrong decoy PIN must be refused");
+        assert!(err.contains("Everyday Spark"), "{}", err);
+
+        // Valid Decoy PIN returns the exact Decoy Cube mnemonic.
+        let resolved =
+            resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, decoy_pin, duress_pin)
+                .expect("valid decoy resolves mnemonic");
+        assert_eq!(resolved.as_str(), decoy_signer.mnemonic_str().as_str());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decoy_enrollment_arms_real_cubes_disarms_decoy_and_updates_arm_status() {
+        let root = temp_root("decoy-enrol");
+        let pins = runtime_distinct_pins(4);
+        let (real1_pin, real2_pin, decoy_pin, duress_pin) =
+            (&pins[0], &pins[1], &pins[2], &pins[3]);
+        let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+
+        let (mut decoy_cube, decoy_signer) = pin_protected_cube(
+            &root,
+            "decoy-spark",
+            "Everyday Spark",
+            ChainId::Bitcoin,
+            decoy_pin,
+        );
+        let decoy_fp = decoy_signer.fingerprint(&secp);
+        // Simulate a prior legacy duress marker sitting on the chosen Decoy Cube.
+        let legacy_slot = crate::services::unlock::marker::new_file_name(decoy_cube.created_at);
+        crate::services::unlock::marker::write(
+            &root,
+            ChainId::Bitcoin,
+            &decoy_cube.id,
+            &legacy_slot,
+            duress_pin,
+            None,
+        )
+        .expect("write prior legacy marker");
+        decoy_cube.duress_slot_file = Some(legacy_slot);
+
+        let (real_cube, _real_signer) = pin_protected_cube(
+            &root,
+            "real-vault",
+            "Family Vault",
+            ChainId::Bitcoin,
+            real1_pin,
+        );
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![decoy_cube.clone(), real_cube.clone()],
+        );
+
+        let code = crate::services::duress::enroll::generate_duress_code();
+        let persisted = block_on(persist_duress_enrollment_with_decoy_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            zeroize::Zeroizing::new(code),
+            Some("acct-v2".to_string()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                scrub_real_vaults_on_decoy: true,
+            }),
+            None,
+        ))
+        .expect("decoy enrollment persists");
+        assert!(persisted);
+
+        // Local state records Real Cube only, decoy metadata, and no arming breadcrumb.
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.locally_armed, Some(true));
+        assert!(!st.arming);
+        assert_eq!(st.armed_cube_ids, vec!["real-vault".to_string()]);
+        assert_eq!(st.decoy_cube_id.as_deref(), Some("decoy-spark"));
+        assert!(st.scrub_real_vaults_on_decoy);
+        assert!(!st.decoy_session_active);
+        assert_eq!(st.account_id.as_deref(), Some("acct-v2"));
+        assert!(st.duress_code.is_some());
+
+        // Reload persisted settings and verify unlock outcomes on BOTH Cubes.
+        let net_dir = CoincubeDirectory::new(root.clone()).network_directory(ChainId::Bitcoin);
+        let saved = Settings::from_file(&net_dir).unwrap();
+        let saved_real = saved.cubes.iter().find(|c| c.id == "real-vault").unwrap();
+        let saved_decoy = saved.cubes.iter().find(|c| c.id == "decoy-spark").unwrap();
+        assert!(saved_real.duress_slot_file.is_some());
+
+        // Entering the duress PIN on the Real Cube yields PinOutcome::DecoyUnlock
+        // with the exact Decoy Cube signer!
+        let real_loc = crate::services::unlock::CubeLocation::new(&root, saved_real);
+        match crate::services::unlock::unlock_blocking(&real_loc, duress_pin).unwrap() {
+            crate::services::unlock::PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                signer,
+            } => {
+                assert_eq!(decoy_cube_id, "decoy-spark");
+                assert_eq!(signer.fingerprint(&secp), decoy_fp);
+            }
+            other => panic!("expected DecoyUnlock on Real Cube, got {:?}", other),
+        }
+
+        // Entering the duress PIN on the Decoy Cube itself must NOT trigger
+        // duress (prior legacy marker was overwritten with an inert decoy).
+        let decoy_loc = crate::services::unlock::CubeLocation::new(&root, saved_decoy);
+        assert!(matches!(
+            crate::services::unlock::unlock_blocking(&decoy_loc, duress_pin).unwrap(),
+            crate::services::unlock::PinOutcome::Wrong
+        ));
+
+        // 1 armed Real Cube + 1 Decoy Cube => fully Armed (`has_unarmed_cubes: false`).
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+        let summary = local_duress_mode_summary(&root).expect("mode summary present");
+        assert_eq!(summary.decoy_cube_id.as_deref(), Some("decoy-spark"));
+        assert_eq!(summary.decoy_cube_name.as_deref(), Some("Everyday Spark"));
+        assert!(summary.scrub_real_vaults_on_decoy);
+
+        // Creating a 2nd Real Cube afterward flips `has_unarmed_cubes` to true.
+        let (real_cube_2, _) =
+            pin_protected_cube(&root, "real-2", "Second Vault", ChainId::Bitcoin, real2_pin);
+        let mut with_second = saved.cubes.clone();
+        with_second.push(real_cube_2.clone());
+        write_settings(&root, "bitcoin", with_second);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: true
+            }
+        );
+
+        // Re-arming via `arm_local_cubes_for_duress_in_session` arms BOTH Real
+        // Cubes while preserving existing `duress_code` and `account_id`.
+        let prior_encrypted_code = st.duress_code.clone();
+        let rearmed = block_on(arm_local_cubes_for_duress_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                scrub_real_vaults_on_decoy: false,
+            }),
+            None,
+        ))
+        .expect("re-arming new Real Cube succeeds");
+        assert!(rearmed);
+
+        let st_after = DuressLocalState::load(&root).unwrap();
+        assert_eq!(st_after.duress_code, prior_encrypted_code);
+        assert_eq!(st_after.account_id.as_deref(), Some("acct-v2"));
+        assert_eq!(st_after.armed_cube_ids.len(), 2);
+        assert!(!st_after.armed_cube_ids.contains(&"decoy-spark".to_string()));
+        assert!(!st_after.scrub_real_vaults_on_decoy);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        // Deleting all Real Cubes leaving only the Decoy Cube resolves to Unarmed.
+        write_settings(&root, "bitcoin", vec![saved_decoy.clone()]);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unarmed
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn second_desktop_local_arm_preserves_device_code_and_fails_cleanly_on_bad_pin() {
+        let root = temp_root("second-desktop-arm");
+        let pins = runtime_distinct_pins(3);
+        let (real_pin, decoy_pin, duress_pin) = (&pins[0], &pins[1], &pins[2]);
+
+        let (decoy_cube, _) = pin_protected_cube(
+            &root,
+            "decoy-2nd",
+            "Travel Spark",
+            ChainId::Bitcoin,
+            decoy_pin,
+        );
+        let (real_cube, _) = pin_protected_cube(
+            &root,
+            "real-2nd",
+            "Primary Vault",
+            ChainId::Bitcoin,
+            real_pin,
+        );
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![decoy_cube.clone(), real_cube.clone()],
+        );
+
+        // Simulate a 2nd desktop that registered a Connect device code for an
+        // already-enrolled account, so `locally_armed = Some(false)`.
+        let existing_code = crate::services::duress::enroll::generate_duress_code();
+        let key = crate::services::duress::cipher::DeviceKey::load_or_create(&root).unwrap();
+        let encrypted_code = key.encrypt(&existing_code).unwrap();
+        DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(false),
+            account_id: Some("acct-2nd".to_string()),
+            duress_code: Some(encrypted_code.clone()),
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unarmed
+        );
+        assert!(local_duress_mode_summary(&root).is_none());
+
+        // Wrong Decoy PIN fails preflight without mutating `locally_armed`.
+        let err = block_on(arm_local_cubes_for_duress_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(real_pin.clone()),
+                scrub_real_vaults_on_decoy: false,
+            }),
+            None,
+        ))
+        .expect_err("wrong decoy PIN must fail");
+        assert!(err.contains("Travel Spark"), "{}", err);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unarmed
+        );
+
+        // Correct Decoy PIN arms the Real Cube without clobbering `duress_code`
+        // or `account_id`.
+        let armed = block_on(arm_local_cubes_for_duress_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                scrub_real_vaults_on_decoy: false,
+            }),
+            None,
+        ))
+        .expect("2nd desktop arming succeeds");
+        assert!(armed);
+
+        let st = DuressLocalState::load(&root).unwrap();
+        assert_eq!(st.locally_armed, Some(true));
+        assert_eq!(st.account_id.as_deref(), Some("acct-2nd"));
+        assert_eq!(st.duress_code, Some(encrypted_code));
+        assert_eq!(st.decoy_cube_id.as_deref(), Some("decoy-2nd"));
+        assert_eq!(st.armed_cube_ids, vec!["real-2nd".to_string()]);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_enrollment_clears_prior_decoy_fields() {
+        let root = temp_root("legacy-clears-decoy");
+        let pins = runtime_distinct_pins(2);
+        let (real_pin, duress_pin) = (&pins[0], &pins[1]);
+
+        let (real_cube, _) = pin_protected_cube(
+            &root,
+            "real-legacy",
+            "Legacy Vault",
+            ChainId::Bitcoin,
+            real_pin,
+        );
+        write_settings(&root, "bitcoin", vec![real_cube]);
+        DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(true),
+            decoy_cube_id: Some("old-decoy".to_string()),
+            scrub_real_vaults_on_decoy: true,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        let code = crate::services::duress::enroll::generate_duress_code();
+        block_on(persist_duress_enrollment_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            zeroize::Zeroizing::new(code),
+            Some("acct-legacy".to_string()),
+            None,
+        ))
+        .expect("legacy enrollment succeeds");
+
+        let st = DuressLocalState::load(&root).unwrap();
+        assert_eq!(st.decoy_cube_id, None);
+        assert!(!st.scrub_real_vaults_on_decoy);
+        assert_eq!(st.armed_cube_ids, vec!["real-legacy".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
