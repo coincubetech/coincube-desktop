@@ -393,12 +393,20 @@ def test_recovered_vault_handoff_uses_protected_queue_then_readback(tmp_path, mo
     monkeypatch.setattr(handoff.two_chain_broadcast, "broadcast", broadcast)
     monkeypatch.setattr(handoff.two_chain_broadcast, "verify", verify)
     directory = tmp_path / "mobile"
-    with ExitStack() as stack, pytest.raises(Blocked, match="waiting for the observer"):
-        handoff.sign_case(stack, directory, config, {}, case, {}, 2)
+    with ExitStack() as stack:
+        handoff.dispatch_case(stack, directory, config, {}, case, {}, 2)
     assert "pending_attempt" not in credential
+    assert "verify" not in events
     monkeypatch.setattr(handoff, "native_binaries", lambda cfg: pytest.fail("Readback must not build signing tools."))
     monkeypatch.setattr(handoff, "attach_android", lambda *args, **kw: pytest.fail("Readback must not need the Pixel."))
+    journal = handoff.case_journal(directory, config, {}, case)
+    try:
+        with pytest.raises(Blocked, match="waiting for the observer"):
+            handoff.readback(journal, {}, case, 2)
+        assert handoff.readback(journal, {}, case, 2) == verified
+    finally:
+        journal.close()
     with ExitStack() as stack:
-        assert handoff.sign_case(stack, directory, config, {}, case, {}, 2) == verified
+        handoff.dispatch_case(stack, directory, config, {}, case, {}, 2)
     assert events.count("request") == events.count("broadcast") == 1
     assert events[-2:] == ["verify", "verify"]

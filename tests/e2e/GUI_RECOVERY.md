@@ -39,7 +39,8 @@ Aggregate signing requires the authenticated Desktop session to attest the
 same Cube, Vault and Pixel route at creation and export. It verifies the
 restored Master signature and exact funded self-transfer before opening a
 Connect session. It then requires the existing secure USB approval flow and
-an exact two-signature result before broadcasting. A failed Desktop case or a
+an exact two-signature result before broadcasting. The mobile stage attempts
+both dispatches before waiting for either public observer. A failed Desktop case or a
 missing route stops before mobile signing. The CUA launcher's optional `recovered` object
 selects the aggregate command with `mobile_config`, `mobile_directory`,
 `nodes_config` and `confirm: true`. Live aggregate acceptance still requires
@@ -48,8 +49,10 @@ mobile suite and creates a separate Cube and spend.
 
 If the process exits during chain verification, use `--qa-recovered-readback`
 with the original GUI flags, mobile flags and node file. It only verifies
-saved dispatches, so it can complete a txid lookup after the Pixel has been
-disconnected. It never sends another transaction.
+saved dispatches, so it can complete txid lookups after the Pixel has been
+disconnected. Each successful observation is retained. The command succeeds
+only when both dispatches have been verified. It never sends another
+transaction.
 
 The hardcoded prerequisite is deliberately conservative: a squash/replacement
 merge requires a reviewed prerequisite update. Missing dependencies, drivers,

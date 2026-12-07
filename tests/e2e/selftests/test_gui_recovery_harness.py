@@ -424,3 +424,58 @@ def test_exact_handoff_rechecks_gui_export_and_chain_route(config, tmp_path, cha
             recovered_handoff.recovered_case(runner, config, chain)
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("missing_dispatch", [False, True])
+def test_aggregate_verifies_both_chains_without_gating_signing_on_first_readback(monkeypatch, tmp_path, missing_dispatch):
+    from harness import recovered_handoff as handoff
+    from harness.state import Journal
+
+    desktop, mobile = tmp_path / "gui", tmp_path / "mobile"
+    config = {"android": {}}
+    journal = Journal(desktop, {"kind": "gui_recovery", "config": {}, "offline_selftest": False})
+    journal.close()
+    nodes = {chain: {} for chain in gui.CHAINS}
+    cases = {chain: ({"chain": chain}, {}, {}, desktop / chain, b"fixture") for chain in gui.CHAINS}
+    monkeypatch.setattr(handoff, "recovered_case", lambda lease, config, chain: cases[chain])
+    events = []
+
+    def dispatch(stack, directory, config, node, case, gui_config, deadline):
+        chain = case[0]["chain"]
+        events.append(("dispatch", chain))
+        if missing_dispatch and chain == gui.CHAINS[1]:
+            raise Blocked("FIXTURE_NOT_DISPATCHED", "Fixture intentionally did not dispatch.")
+        journal = handoff.case_journal(directory, config, node, case)
+        stack.callback(journal.close)
+        journal.artifact(handoff.two_chain_broadcast._receipt_key(chain, "dispatch"), True)
+
+    def readback(journal, node, case, deadline):
+        chain = case[0]["chain"]
+        events.append(("readback", chain))
+        if not missing_dispatch and chain == gui.CHAINS[0] and events.count(("readback", chain)) == 1:
+            raise Blocked("TESTNET_PUBLIC_PROPAGATION", "Fixture observer has not caught up.")
+        result = {"chain": chain, "txid": ("a" if chain == gui.CHAINS[0] else "b") * 64}
+        journal.artifact("verified", result)
+        return result
+
+    monkeypatch.setattr(handoff, "dispatch_case", dispatch)
+    monkeypatch.setattr(handoff, "readback", readback)
+    expected_block = "FIXTURE_NOT_DISPATCHED" if missing_dispatch else "TESTNET_PUBLIC_PROPAGATION"
+    with pytest.raises(Blocked, match=expected_block) as error:
+        handoff.run(({}, config, nodes), desktop, mobile, 2)
+    assert error.value.code == "RECOVERED_INCOMPLETE"
+    before_retry = [
+        ("dispatch", gui.CHAINS[0]), ("dispatch", gui.CHAINS[1]), ("readback", gui.CHAINS[0]),
+    ]
+    if not missing_dispatch:
+        before_retry.append(("readback", gui.CHAINS[1]))
+    assert events == before_retry
+
+    if missing_dispatch:
+        with pytest.raises(Blocked, match="RECOVERED_NO_DISPATCH"):
+            handoff.run(({}, config, nodes), desktop, mobile, 2, readback_only=True)
+        assert events[len(before_retry):] == [("readback", gui.CHAINS[0])]
+    else:
+        verified = handoff.run(({}, config, nodes), desktop, mobile, 2, readback_only=True)
+        assert [record["chain"] for record in verified] == list(gui.CHAINS)
+        assert events[len(before_retry):] == [("readback", chain) for chain in gui.CHAINS]

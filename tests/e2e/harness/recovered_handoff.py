@@ -147,9 +147,11 @@ def readback(journal, node, case, deadline):
             if error.code != "TESTNET_PUBLIC_PROPAGATION" or remaining <= 0:
                 raise
             time.sleep(min(2, remaining))
+            if time.monotonic() >= until:
+                raise
 
 
-def sign_case(stack, directory, config, node, case, gui_config, deadline):
+def dispatch_case(stack, directory, config, node, case, gui_config, deadline):
     route, manifest, proof, profile, content = case
     chain, fee = route["chain"], proof["fee_sats"]
     journal = case_journal(directory, config, node, case)
@@ -158,7 +160,7 @@ def sign_case(stack, directory, config, node, case, gui_config, deadline):
     artifacts = strict.artifacts
     broadcast_key = two_chain_broadcast._receipt_key(chain, "dispatch")
     if broadcast_key in artifacts:
-        return readback(journal, node, case, deadline)
+        return
 
     intent = prepare_intent(node, chain, manifest, proof, check_unspent=True)
     binaries = native_binaries(gui_config)
@@ -266,7 +268,6 @@ def sign_case(stack, directory, config, node, case, gui_config, deadline):
     except Blocked as error:
         if isinstance(error, Failed) or broadcast_key not in artifacts:
             raise
-    return readback(journal, node, case, deadline)
 
 
 def settings(gui_file, mobile_file, nodes_file):
@@ -278,7 +279,6 @@ def settings(gui_file, mobile_file, nodes_file):
     require(type(nodes) is dict and set(nodes) == set(gui_recovery.CHAINS), "NODES")
     for node in nodes.values():
         require(type(node) is dict and set(node) == {"url", "cookie_file"}
-
                 and isinstance(node["cookie_file"], str) and Path(node["cookie_file"]).is_absolute(), "NODE_CONFIG")
         two_chain_broadcast._core(node)  # Validate loopback and cookie-file schema before GUI work.
     return gui_config, config, nodes
@@ -289,22 +289,37 @@ def run(settings, gui_directory, mobile_directory, deadline, *, readback_only=Fa
     private_read(Path(gui_directory) / "checkpoint.json")
     lease = Journal(gui_directory, {"kind": "gui_recovery", "config": gui_config, "offline_selftest": False})
     try:
-        cases = [recovered_case(lease, gui_config, chain) for chain in gui_recovery.CHAINS]
+        cases = [(chain, Path(mobile_directory) / chain, nodes[chain], recovered_case(lease, gui_config, chain))
+                 for chain in gui_recovery.CHAINS]
+        errors = {}
+        if not readback_only:
+            # A slow public observer must not hold the Pixel or stop the
+            # other restored Vault from reaching its own broadcast boundary.
+            for chain, directory, node, case in cases:
+                try:
+                    with ExitStack() as stack:
+                        dispatch_case(stack, directory, config, node, case, gui_config, deadline)
+                except Blocked as error:
+                    errors[chain] = error
+
         results = []
-        for chain, case in zip(gui_recovery.CHAINS, cases, strict=True):
-            directory = Path(mobile_directory) / chain
-            with ExitStack() as stack:
-                if readback_only:
-                    if not (directory / "checkpoint.json").exists():
-                        continue
-                    journal = case_journal(directory, config, nodes[chain], case)
-                    stack.callback(journal.close)
-                    if two_chain_broadcast._receipt_key(chain, "dispatch") in journal.data["artifacts"]:
-                        results.append(readback(journal, nodes[chain], case, deadline))
-                else:
-                    results.append(sign_case(stack, directory, config, nodes[chain], case, gui_config, deadline))
-        if not results:
-            raise Blocked("RECOVERED_NO_DISPATCH", "Neither recovered Vault has a saved broadcast dispatch to verify.")
+        for chain, directory, node, case in cases:
+            try:
+                if not (directory / "checkpoint.json").exists():
+                    raise Blocked("RECOVERED_NO_DISPATCH", f"{chain} has no saved broadcast to verify.")
+                journal = case_journal(directory, config, node, case)
+                try:
+                    if two_chain_broadcast._receipt_key(chain, "dispatch") not in journal.data["artifacts"]:
+                        raise Blocked("RECOVERED_NO_DISPATCH", f"{chain} has no saved broadcast to verify.")
+                    results.append(readback(journal, node, case, deadline))
+                finally:
+                    journal.close()
+            except Blocked as error:
+                errors.setdefault(chain, error)
+        if errors:
+            problem = Failed if any(isinstance(error, Failed) for error in errors.values()) else Blocked
+            details = ", ".join(f"{chain} {error.code}" for chain, error in errors.items())
+            raise problem("RECOVERED_INCOMPLETE", "Both recovered Vaults must pass signing and readback. " + details)
         return results
     finally:
         lease.close()
