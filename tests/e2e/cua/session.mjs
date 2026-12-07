@@ -104,25 +104,44 @@ function childRunning(child) {
   return child?.pid && child.exitCode === null && child.signalCode === null;
 }
 
-async function signalOwned(child, signal) {
-  if (!childRunning(child)) return;
-  const run = promisify(execFile);
-  const options = {timeout:3000,maxBuffer:4096};
-  const result = await run('/bin/ps', ['-p',String(child.pid),'-o','uid=,pgid='], options);
-  const fields = result.stdout.trim().split(/\s+/);
-  need(fields.length === 2 && Number(fields[0]) === userInfo().uid && Number(fields[1]) === child.pid);
-  if (!childRunning(child)) return;
-  await run('/bin/kill', ['-s',signal,'--',String(-child.pid)], options);
+function cleanupTimeout(remaining) {
+  const timeout = Math.floor(Math.min(remaining(), 3000));
+  need(timeout > 0);
+  return timeout;
 }
 
-async function stopOwned(child) {
+async function signalOwned(child, signal, remaining) {
+  if (!childRunning(child)) return;
+  const run = promisify(execFile);
+  const runBeforeDeadline = (file, args) => run(file, args, {timeout:cleanupTimeout(remaining),maxBuffer:4096});
+  try {
+    const result = await runBeforeDeadline('/bin/ps', ['-p',String(child.pid),'-o','uid=,pgid=']);
+    if (!childRunning(child)) return;
+    const fields = result.stdout.trim().split(/\s+/);
+    need(fields.length === 2 && Number(fields[0]) === userInfo().uid && Number(fields[1]) === child.pid);
+    await runBeforeDeadline('/bin/kill', ['-s',signal,'--',String(-child.pid)]);
+  } catch (error) {
+    if (childRunning(child)) throw error;
+  }
+}
+
+export async function stopOwned(child, remaining) {
   if (!childRunning(child)) return;
   const exited = once(child, 'exit');
-  await signalOwned(child, 'TERM');
-  await Promise.race([exited, new Promise(resolve => setTimeout(resolve,3000))]);
+  const wait = async () => {
+    if (!childRunning(child)) return;
+    let timer;
+    try {
+      await Promise.race([exited, new Promise(resolve => {timer = setTimeout(resolve, cleanupTimeout(remaining));})]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  await signalOwned(child, 'TERM', remaining);
+  await wait();
   if (childRunning(child)) {
-    await signalOwned(child, 'KILL');
-    await Promise.race([exited, new Promise(resolve => setTimeout(resolve,3000))]);
+    await signalOwned(child, 'KILL', remaining);
+    await wait();
     need(!childRunning(child));
   }
 }
@@ -169,7 +188,7 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
   const control={
     own(c){ownedChildren.add(c);c.once('exit',()=>ownedChildren.delete(c));c.once('error',()=>{if(!c.pid)ownedChildren.delete(c);});},
     async remaining(){await shortenClock();return workRemaining();},
-    async stop(){for(const c of [...ownedChildren]){try{await stopOwned(c);}catch{cleanupUnknown=true;}}},
+    async stop(){for(const c of [...ownedChildren]){try{await stopOwned(c,remaining);}catch{cleanupUnknown=true;}}},
   };
   const server = net.createServer(socket => {
     const available = workRemaining();

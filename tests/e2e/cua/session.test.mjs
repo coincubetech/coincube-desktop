@@ -5,7 +5,7 @@ import {once} from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {canonical,encode,decode,endpoint,initializeEndpoint,AX_MAPPINGS_READY,RUNNER_ENV,startupWatchdogDelay} from './session.mjs';
+import {canonical,encode,decode,endpoint,initializeEndpoint,AX_MAPPINGS_READY,RUNNER_ENV,startupWatchdogDelay,stopOwned} from './session.mjs';
 const key=Buffer.from('unit-test-only-authentication-key!');
 test('canonical authenticated frame and cross-key/sequence refusal',()=>{
  const raw=encode(key,1,'connect',{nonce:'public'}).trimEnd();
@@ -38,6 +38,25 @@ test('launcher helpers work without Node globals in the CUA runtime', async () =
  `;
  const child = spawn(process.execPath, ['--input-type=module', '-e', program], {stdio:'inherit'});
  assert.deepEqual(await once(child, 'exit'), [0, null]);
+});
+
+test('cleanup sends KILL to a TERM-resistant owned worker only within its deadline', async () => {
+ const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); process.stdout.write('ready');"],
+  {detached:true, stdio:['ignore','pipe','inherit']});
+ const exit = once(child, 'exit');
+ try {
+  await once(child.stdout, 'data');
+  // Permit ps, TERM, and a short wait. The next process check must be refused.
+  const budgets = [1500, 1500, 20, 0];
+  await assert.rejects(stopOwned(child, () => budgets.shift() ?? 0), /gui_session_refused/);
+  assert.equal(child.signalCode, null);
+  const deadline = performance.now() + 6000;
+  await stopOwned(child, () => deadline - performance.now());
+  assert.deepEqual(await exit, [null, 'SIGKILL']);
+ } finally {
+  if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  await exit;
+ }
 });
 
 test('failed endpoint setup allows retry and retains preexisting session data', async () => {
