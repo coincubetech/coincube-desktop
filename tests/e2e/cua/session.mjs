@@ -70,9 +70,29 @@ function scopeFor(root) {
   bytes[6] = (bytes[6] & 15) | 80; bytes[8] = (bytes[8] & 63) | 128;
   const h = bytes.toString('hex'); return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
 }
-function recoveryArguments(checkout, configPath, runDirectory) {
-  return [path.join(checkout, 'tests/e2e/run'), '--qa-gui-recovery',
-    '--qa-gui-config', configPath, '--qa-gui-run-dir', runDirectory];
+export async function recoveryArguments(checkout, configPath, runDirectory, recovered) {
+  const prefix = [path.join(checkout, 'tests/e2e/run')];
+  const gui = ['--qa-gui-config', configPath, '--qa-gui-run-dir', runDirectory];
+  if (recovered === undefined) return [...prefix, '--qa-gui-recovery', ...gui];
+
+  need(recovered && Object.getPrototypeOf(recovered) === Object.prototype &&
+    Object.keys(recovered).sort().join(',') === 'confirm,mobile_config,mobile_directory,nodes_config');
+  const {confirm, mobile_config, mobile_directory, nodes_config} = recovered;
+  need(confirm === true);
+  for (const file of [mobile_config, nodes_config]) {
+    need(typeof file === 'string' && path.isAbsolute(file) && await fs.realpath(file) === file);
+    const info = await fs.lstat(file);
+    need(info.isFile() && info.uid === userInfo().uid && (info.mode & 0o777) === 0o600 && info.nlink === 1);
+  }
+  need(typeof mobile_directory === 'string' && path.isAbsolute(mobile_directory) &&
+    path.normalize(mobile_directory) === mobile_directory &&
+    await fs.realpath(path.dirname(mobile_directory)) === path.dirname(mobile_directory) &&
+    mobile_directory !== runDirectory && !mobile_directory.startsWith(runDirectory + path.sep) &&
+    !runDirectory.startsWith(mobile_directory + path.sep));
+  await fs.lstat(mobile_directory).then(() => { throw new Error('gui_existing_mobile_run'); },
+    error => need(error.code === 'ENOENT'));
+  return [...prefix, '--qa-flow', ...gui, '--qa-config', mobile_config,
+    '--qa-run-dir', mobile_directory, '--qa-recovered-nodes', nodes_config, '--qa-confirm'];
 }
 
 function childRunning(child) {
@@ -121,7 +141,7 @@ export async function stopOwned(child, remaining) {
   }
 }
 /** Called only by Root inside the actual CUA runtime. Never selects/launches a GUI app. */
-export async function startSession({cua, checkout, configPath, runDirectory, permit}) {
+export async function startSession({cua, checkout, configPath, runDirectory, permit, recovered}) {
   need(cua && typeof cua.getApp === 'function');
   need(permit && Object.keys(permit).sort().join(',') === 'duration_ms,end_CLOCK_MONOTONIC_ms,end_wall_ms,revision');
   need(Number.isSafeInteger(permit.duration_ms) && permit.duration_ms > 0 && permit.duration_ms <= 14400000);
@@ -135,7 +155,11 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
   need((await git(['rev-parse','HEAD'])).trim() === permit.revision && (await git(['status','--porcelain'])).trim() === '');
   need(['git@github.com:coincubetech/coincube-desktop.git','https://github.com/coincubetech/coincube-desktop.git'].includes((await git(['remote','get-url','origin'])).trim()));
   need(fileURLToPath(import.meta.url) === path.join(checkout,'tests/e2e/cua/session.mjs'));
-  for(const relative of ['tests/e2e/cua/session.mjs','tests/e2e/cua/clock.mjs','tests/e2e/cua/gate.mjs','tests/e2e/harness/gui_session.py','tests/e2e/harness/gui_recovery.py','tests/e2e/run']) {
+  const sources = ['tests/e2e/cua/session.mjs', 'tests/e2e/cua/clock.mjs', 'tests/e2e/cua/gate.mjs',
+    'tests/e2e/harness/gui_session.py', 'tests/e2e/harness/gui_recovery.py', 'tests/e2e/run'];
+  if (recovered !== undefined) sources.push('tests/e2e/harness/recovered_handoff.py',
+    'tests/e2e/harness/recovered_route.py', 'tests/e2e/harness/gui_verify.py');
+  for (const relative of sources) {
     need(await fs.readFile(path.join(checkout,relative),'utf8') === await git(['show',`${permit.revision}:${relative}`]));
   }
   const config = JSON.parse(await fs.readFile(configPath, 'utf8'));
@@ -152,7 +176,7 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
     localEnd = Math.min(localEnd, performance.now() + await rootClockRemaining(permit));
     need(workRemaining() > 0);
   }
-  const argv = recoveryArguments(checkout, configPath, runDirectory);
+  const argv = await recoveryArguments(checkout, configPath, runDirectory, recovered);
   const key = crypto.randomBytes(32), scope = scopeFor(runDirectory);
   const metadata = encode(key,0,'session',{run_directory: runDirectory,
     end_wall_ms: permit.end_wall_ms, end_CLOCK_MONOTONIC_ms: permit.end_CLOCK_MONOTONIC_ms});

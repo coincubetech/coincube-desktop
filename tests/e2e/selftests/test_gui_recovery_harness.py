@@ -370,3 +370,161 @@ def test_funding_stage_requires_typed_public_coin_metadata(config, tmp_path, fie
         with pytest.raises(Failed, match='FUNDING'): runner.run(gui.CHAINS[0], 'funding')
         assert 'funding' not in runner.state(gui.CHAINS[0])
     finally: runner.close()
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+def test_exact_handoff_rechecks_gui_export_and_chain_route(config, tmp_path, chain):
+    from harness import recovered_handoff
+    from harness.state import Journal
+
+    psbt, manifest = signature_case(chain)
+    identity = {k: manifest[k] for k in ("root_fingerprint", "descriptor", "chain")}
+    identity["cube_id"] = "5d32feb0-fe68-4dc2-9659-189cc8eab77a"
+    route = {"chain": chain, "cube_uuid": identity["cube_id"], "cube_id": 61, "cube_name": "QA recovery",
+             "vault_id": 72, "owner_user_id": 8, "target_key_id": 53, "target_fingerprint": "23da96bf",
+             "target_device_id": "pixel-fixture-connect", "target_usb_device": "a" * 64}
+    runner = Journal(tmp_path / "run", {"test": "public mock data"})
+    try:
+        folder = runner.directory / chain
+        folder.mkdir(mode=0o700)
+        raw = psbt.serialize()
+        atomic_write(folder / "reopened-identity.json", json.dumps(identity).encode())
+        atomic_write(folder / "gui-signed.psbt", raw)
+        proof = gui_verify.verify_export(raw, manifest)
+        assert proof["output_sats"] == 99738
+        assert proof["funding_script"] != proof["output_script"]
+        runtime = {"offline_selftest": False, "revision": config["revision"], "session": "session", "scope": "scope"}
+        record = {"identity": identity, "connect_route": route,
+                  "derivation": {k: manifest[k] for k in ("receive_index", "change_index")},
+                  "funding": manifest["funding"], "export_sha256": hashlib.sha256(raw).hexdigest(),
+                  "signature_proof": proof, "acceptance": {"kind": "real_gui_prebroadcast", "chain": chain,
+                    "broadcast": False, "identity_sha256": digest(identity), "signature_proof": proof}}
+        for stage in ("create", "sign_export"):
+            record[stage + "_receipt"] = {"evidence_source": "live_cua", "chain": chain, "stage": stage,
+                "connect_route": deepcopy(route), "session": "session", "scope": "scope"}
+        record["sign_export_receipt"].update(partial_signature_visible=True, ready_visible=False, broadcast_clicked=False)
+        runner.artifact_batch({chain: record, "runtime": runtime})
+        for stage in gui.STAGES:
+            runner.outcome(chain + ":" + stage, "passed")
+        assert recovered_handoff.recovered_case(runner, config, chain) == (
+            route, {**manifest, "cube_id": identity["cube_id"]}, proof, folder / "restored", raw)
+
+        record["sign_export_receipt"]["connect_route"]["target_device_id"] = "different-device"
+        with pytest.raises(Failed, match="GUI_ROUTE"):
+            recovered_handoff.recovered_case(runner, config, chain)
+        record["sign_export_receipt"]["connect_route"] = deepcopy(route)
+
+        atomic_write(folder / "gui-signed.psbt", base64.b64encode(raw))
+        with pytest.raises(Failed, match="GUI_EXPORT"):
+            recovered_handoff.recovered_case(runner, config, chain)
+        atomic_write(folder / "gui-signed.psbt", raw)
+
+        runtime["offline_selftest"] = True
+        with pytest.raises(Failed, match="GUI_INCOMPLETE"):
+            recovered_handoff.recovered_case(runner, config, chain)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("missing_dispatch", [False, True])
+def test_aggregate_verifies_both_chains_without_gating_signing_on_first_readback(monkeypatch, tmp_path, missing_dispatch):
+    from harness import recovered_handoff as handoff
+    from harness.state import Journal
+
+    desktop, mobile = tmp_path / "gui", tmp_path / "mobile"
+    config = {"android": {}}
+    journal = Journal(desktop, {"kind": "gui_recovery", "config": {}, "offline_selftest": False})
+    journal.close()
+    nodes = {chain: {} for chain in gui.CHAINS}
+    cases = {chain: ({"chain": chain}, {}, {}, desktop / chain, b"fixture") for chain in gui.CHAINS}
+    monkeypatch.setattr(handoff, "recovered_case", lambda lease, config, chain: cases[chain])
+    events = []
+
+    def dispatch(stack, directory, config, node, case, gui_config, deadline):
+        chain = case[0]["chain"]
+        events.append(("dispatch", chain))
+        if missing_dispatch and chain == gui.CHAINS[1]:
+            raise Blocked("FIXTURE_NOT_DISPATCHED", "Fixture intentionally did not dispatch.")
+        journal = handoff.case_journal(directory, config, node, case)
+        stack.callback(journal.close)
+        journal.artifact(handoff.two_chain_broadcast._receipt_key(chain, "dispatch"), True)
+
+    def readback(journal, node, case, deadline):
+        chain = case[0]["chain"]
+        events.append(("readback", chain))
+        if not missing_dispatch and chain == gui.CHAINS[0] and events.count(("readback", chain)) == 1:
+            raise Blocked("TESTNET_PUBLIC_PROPAGATION", "Fixture observer has not caught up.")
+        result = {"chain": chain, "txid": ("a" if chain == gui.CHAINS[0] else "b") * 64}
+        journal.artifact("verified", result)
+        return result
+
+    monkeypatch.setattr(handoff, "dispatch_case", dispatch)
+    monkeypatch.setattr(handoff, "readback", readback)
+    expected_block = "FIXTURE_NOT_DISPATCHED" if missing_dispatch else "TESTNET_PUBLIC_PROPAGATION"
+    with pytest.raises(Blocked, match=expected_block) as error:
+        handoff.run(({}, config, nodes), desktop, mobile, 2)
+    assert error.value.code == "RECOVERED_INCOMPLETE"
+    before_retry = [
+        ("dispatch", gui.CHAINS[0]), ("dispatch", gui.CHAINS[1]), ("readback", gui.CHAINS[0]),
+    ]
+    if not missing_dispatch:
+        before_retry.append(("readback", gui.CHAINS[1]))
+    assert events == before_retry
+
+    if missing_dispatch:
+        with pytest.raises(Blocked, match="RECOVERED_NO_DISPATCH"):
+            handoff.run(({}, config, nodes), desktop, mobile, 2, readback_only=True)
+        assert events[len(before_retry):] == [("readback", gui.CHAINS[0])]
+    else:
+        verified = handoff.run(({}, config, nodes), desktop, mobile, 2, readback_only=True)
+        assert [record["chain"] for record in verified] == list(gui.CHAINS)
+        assert events[len(before_retry):] == [("readback", chain) for chain in gui.CHAINS]
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+@pytest.mark.parametrize("issuer", [None, "https://foreign.example.test", "https://api.coincube.io.example.test"])
+def test_unproven_connect_bearer_is_never_sent_to_production_rest(monkeypatch, tmp_path, chain, issuer):
+    from harness import recovered_handoff as handoff
+
+    profile = tmp_path / "restored"
+    network = profile / chain
+    network.mkdir(mode=0o700, parents=True)
+    account = {"email": "fixture@example.test", "device_id": "test-device",
+               "api_base_url": issuer, "tokens": {"access_token": "fixture"}}
+    atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
+    monkeypatch.setattr(handoff, "http", lambda *args, **kwargs: pytest.fail("An unproven bearer must never leave the profile."))
+
+    with pytest.raises(Failed, match="DESKTOP_ISSUER"):
+        handoff.desktop_account(profile, {"chain": chain}, {"account_email": account["email"]})
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+def test_production_issuer_admits_owner_and_vault_checks(monkeypatch, tmp_path, chain):
+    from harness import recovered_handoff as handoff
+
+    network = tmp_path / chain
+    network.mkdir(mode=0o700)
+    route = {"chain": chain, "owner_user_id": 4, "cube_id": 7,
+             "cube_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "cube_name": "QA restored Cube"}
+    account = {"email": "fixture@example.test", "device_id": "test-device", "api_base_url": handoff.REST,
+               "tokens": {"access_token": "fixture"}}
+    atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
+    cube = {"id": 7, "uuid": route["cube_uuid"], "userId": 4, "name": route["cube_name"],
+            "network": chain, "status": "active"}
+    replies = [
+        ("/api/v1/user", {"id": 4}),
+        ("/api/v1/connect/cubes", {"success": True, "data": [cube]}),
+        ("/api/v1/connect/cubes/shared-with-me", {"success": True, "data": []}),
+    ]
+
+    def http(url, *, headers):
+        endpoint, reply = replies.pop(0)
+        assert url == handoff.REST + endpoint
+        assert headers == {"Authorization": "Bearer fixture"}
+        return json.dumps(reply).encode()
+
+    monkeypatch.setattr(handoff, "http", http)
+    assert handoff.desktop_account(tmp_path, route, {"account_email": account["email"]}) == (
+        handoff.digest({"email": account["email"], "user_id": 4}), handoff.digest(account["device_id"]),
+    )
+    assert not replies

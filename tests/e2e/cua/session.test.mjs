@@ -1,8 +1,11 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {canonical,encode,decode,AX_MAPPINGS_READY,RUNNER_ENV,startupWatchdogDelay,stopOwned} from './session.mjs';
+import {canonical,encode,decode,AX_MAPPINGS_READY,RUNNER_ENV,recoveryArguments,startupWatchdogDelay,stopOwned} from './session.mjs';
 const key=Buffer.from('unit-test-only-authentication-key!');
 test('canonical authenticated frame and cross-key/sequence refusal',()=>{
  const raw=encode(key,1,'connect',{nonce:'public'}).trimEnd();
@@ -89,4 +92,24 @@ test('the startup window covers bootstrap and keeps the cleanup reserve', () => 
   assert.throws(() => startupWatchdogDelay(22999.99), /gui_session_refused/);
   assert.equal(startupWatchdogDelay(23000), 13000);
   assert.equal(startupWatchdogDelay(45000), 35000);
+});
+
+test('recovered launcher passes only the approved private aggregate arguments', async () => {
+ const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'coincube-cua-args-'));
+ try {
+  const gui = path.join(root, 'gui'), mobile = path.join(root, 'mobile');
+  const config = path.join(root, 'mobile.json'), nodes = path.join(root, 'nodes.json');
+  for (const file of [config, nodes]) await fs.writeFile(file, '{}', {mode:0o600});
+  const options = {confirm:true, mobile_config:config, mobile_directory:mobile, nodes_config:nodes};
+  assert.deepEqual(await recoveryArguments(root, '/gui.json', gui, options),
+   [path.join(root, 'tests/e2e/run'), '--qa-flow', '--qa-gui-config', '/gui.json',
+    '--qa-gui-run-dir', gui, '--qa-config', config, '--qa-run-dir', mobile,
+    '--qa-recovered-nodes', nodes, '--qa-confirm']);
+  await assert.rejects(recoveryArguments(root, '/gui.json', gui, {...options, mobile_directory:gui}));
+  await assert.rejects(recoveryArguments(root, '/gui.json', gui, {...options, confirm:false}));
+  await fs.chmod(nodes, 0o644);
+  await assert.rejects(recoveryArguments(root, '/gui.json', gui, options));
+ } finally {
+  await fs.rm(root, {recursive:true, force:true});
+ }
 });
