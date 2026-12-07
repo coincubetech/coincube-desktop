@@ -18,6 +18,15 @@ pub(crate) const CONNECT_KEYRING_SERVICE: &str = "dev.coincube.Connect.unit-test
 
 pub(crate) const CONNECT_KEYRING_USER: &str = "global_session";
 
+#[cfg(not(test))]
+fn connect_keyring_service() -> &'static str {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    if let Some(service) = crate::qa_recovery_controls::connect_service() {
+        return service;
+    }
+    CONNECT_KEYRING_SERVICE
+}
+
 // ── Process-wide Connect-secret cache ───────────────────────────────────────
 //
 // Each tab owns its own `ConnectAccountPanel`, and each panel reads the OS
@@ -51,7 +60,7 @@ pub(crate) fn read_connect_secret(user_key: &str) -> Option<Vec<u8>> {
     {
         return Some(bytes);
     }
-    let entry = keyring::Entry::new(CONNECT_KEYRING_SERVICE, user_key).ok()?;
+    let entry = keyring::Entry::new(connect_keyring_service(), user_key).ok()?;
     let bytes = entry.get_secret().ok()?;
     connect_secret_cache()
         .lock()
@@ -73,7 +82,7 @@ pub(crate) fn write_connect_secret(user_key: &str, bytes: &[u8]) -> Result<(), k
             return Ok(());
         }
     }
-    let entry = keyring::Entry::new(CONNECT_KEYRING_SERVICE, user_key)?;
+    let entry = keyring::Entry::new(connect_keyring_service(), user_key)?;
     // `set_secret` overwrites an existing item via the keyring crate's
     // upsert path. The previous `delete_credential` pre-step requested
     // delete ACL on an existing item, which macOS treats as a separate
@@ -89,7 +98,7 @@ pub(crate) fn write_connect_secret(user_key: &str, bytes: &[u8]) -> Result<(), k
 /// Delete a Connect keyring secret and drop the cached copy.
 #[cfg(not(test))]
 pub(crate) fn delete_connect_secret(user_key: &str) {
-    if let Ok(entry) = keyring::Entry::new(CONNECT_KEYRING_SERVICE, user_key) {
+    if let Ok(entry) = keyring::Entry::new(connect_keyring_service(), user_key) {
         let _ = entry.delete_credential();
     }
     connect_secret_cache().lock().unwrap().remove(user_key);

@@ -1014,6 +1014,10 @@ pub enum Key {
 pub enum Message {
     CtrlC,
     Tick,
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    QaRecoveryProbe,
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    QaRecoveryLayout(crate::qa_recovery_controls::Layout),
     FontLoaded(Result<(), iced::font::Error>),
     Pane(pane_grid::Pane, pane::Message),
     KeyPressed(Key),
@@ -4372,6 +4376,19 @@ impl GUI {
             }
             Message::ConnectSheet(message) => self.connect_sheet_message(message),
             Message::Tick => self.handle_tick(),
+            #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+            Message::QaRecoveryProbe => crate::qa_recovery_controls::collect(
+                self.qa_public_recovery_stage(),
+                self.scale_factor(),
+            )
+            .map(Message::QaRecoveryLayout),
+            #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+            Message::QaRecoveryLayout(layout) => {
+                if let Err(error) = crate::qa_recovery_controls::publish(layout) {
+                    tracing::warn!(%error, "Could not publish public QA control layout");
+                }
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -4410,6 +4427,13 @@ impl GUI {
                 }
             }),
         ];
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if crate::qa_recovery_controls::active() {
+            vec.push(
+                iced::time::every(crate::qa_recovery_controls::INTERVAL)
+                    .map(|_| Message::QaRecoveryProbe),
+            );
+        }
         let visible_pane = self
             .panes
             .iter()
@@ -4433,7 +4457,35 @@ impl GUI {
             Some(until) if Instant::now() < until => zoom_pill(self.current_zoom()),
             _ => iced::widget::Space::new().into(),
         };
-        iced::widget::stack![self.screen(), pill].into()
+        let screen = iced::widget::stack![self.screen(), pill].into();
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if crate::qa_recovery_controls::active() {
+            return crate::qa_recovery_controls::view(screen);
+        }
+        screen
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_public_recovery_stage(&self) -> crate::qa_recovery_controls::Stage {
+        use crate::qa_recovery_controls::Stage;
+        if self.connect_sheet.is_some() {
+            return Stage::Unavailable;
+        }
+        if let Some(sheet) = &self.preferences_sheet {
+            if self.overlay_origin_is_current(&sheet.origin) {
+                return Stage::Preferences;
+            }
+        }
+        let tab = self
+            .panes
+            .iter()
+            .find(|(id, _)| Some(**id) == self.focus)
+            .or_else(|| self.panes.iter().next())
+            .and_then(|(_, pane)| pane.tabs.get(pane.focused_tab));
+        match tab.map(|tab| &tab.state) {
+            Some(tab::State::Home(home)) => home.qa_public_recovery_stage(),
+            _ => Stage::Unavailable,
+        }
     }
 
     fn screen(&self) -> Element<Message> {
