@@ -216,24 +216,6 @@ fn duress_wipe_targets_with(
     root: &std::path::Path,
     mut list_dir: impl FnMut(&std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>>,
 ) -> WipeTargetDiscovery {
-    const CUBE_MATERIAL_DIRS: &[&str] = &[
-        "data",
-        "mnemonics",
-        "imported-local-keys",
-        "imports",
-        "mcp-pairings",
-    ];
-    // Standalone per-network files. Each gets its `.wiping` companion checked
-    // too so a crash after `zero_and_remove_file` renames `foo` -> `foo.wiping`
-    // is still cleaned up on launch-time recovery even when `foo` is gone.
-    const CUBE_MATERIAL_FILES: &[&str] = &[
-        "settings.json",
-        "connect_transport_key",
-        "coincubed.sqlite3",
-        "coincubed.sqlite3-wal",
-        "coincubed.sqlite3-shm",
-        "daemon.toml",
-    ];
     // Root-level Cube / local-signer / log sensitive material (Spark SDK
     // working dirs, legacy Liquid `breez/` working dirs, app `logs/`, desktop
     // local-signer TLS keypairs, paired-phone bindings, and in-flight pairing
@@ -253,43 +235,6 @@ fn duress_wipe_targets_with(
         "pairing-transactions.json.tmp",
     ];
     let mut targets = Vec::new();
-    let mut incomplete = false;
-
-    fn push_file_and_wiping(targets: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
-        let wiping = crate::services::duress::wipe::wiping_companion_path(&path);
-        if exists_or_target_on_doubt(&path) && !targets.contains(&path) {
-            targets.push(path);
-        }
-        // `zero_and_remove_file` renames standalone files to
-        // `wiping_companion_path(&path)` (appending `.wiping` to the full
-        // filename) before zero-overwriting and unlinking. Probe the companion
-        // even when the original filename is absent so an interrupted wipe
-        // cannot clear the journal while leaving a renamed private key behind.
-        if exists_or_target_on_doubt(&wiping) && !targets.contains(&wiping) {
-            targets.push(wiping);
-        }
-    }
-
-    fn push_network_dir_targets(targets: &mut Vec<std::path::PathBuf>, net_dir: &std::path::Path) {
-        for name in CUBE_MATERIAL_DIRS {
-            let p = net_dir.join(name);
-            if exists_or_target_on_doubt(&p) && !targets.contains(&p) {
-                targets.push(p);
-            }
-        }
-        for name in CUBE_MATERIAL_FILES {
-            push_file_and_wiping(targets, net_dir.join(name));
-        }
-        // Pre-Layer-0 builds created `settings.wiping` via `with_extension("wiping")`
-        // on `settings.json`. Probe it explicitly so an interrupted upgrade-era
-        // wipe cannot strand `settings.wiping` even when `settings.json` is absent.
-        let legacy_settings_wiping = net_dir.join("settings.wiping");
-        if exists_or_target_on_doubt(&legacy_settings_wiping)
-            && !targets.contains(&legacy_settings_wiping)
-        {
-            targets.push(legacy_settings_wiping);
-        }
-    }
 
     // A duress wipe must never leave seeds or PIN hashes behind because a virus
     // scanner briefly locked a directory (a real transient on Windows). The
@@ -300,7 +245,7 @@ fn duress_wipe_targets_with(
     // network enumeration itself can't be read, mark `incomplete = true` so
     // callers keep recovery markers armed AND still append best-effort fallback
     // targets for every known chain directory.
-    match list_dir(root) {
+    let incomplete = match list_dir(root) {
         Ok(entries) => {
             for net_dir in entries {
                 if !is_dir_or_unknown(&net_dir) {
@@ -308,9 +253,9 @@ fn duress_wipe_targets_with(
                 }
                 push_network_dir_targets(&mut targets, &net_dir);
             }
+            false
         }
         Err(e) => {
-            incomplete = true;
             error!(
                 "duress: could not list networks under {} to wipe ({e}); falling back to \
                  known chain directories and keeping recovery markers pending",
@@ -319,8 +264,9 @@ fn duress_wipe_targets_with(
             for chain in crate::chain::ChainId::ALL {
                 push_network_dir_targets(&mut targets, &root.join(chain.dir_name()));
             }
+            true
         }
-    }
+    };
     for name in ROOT_SENSITIVE_DIRS {
         let p = root.join(name);
         if exists_or_target_on_doubt(&p) && !targets.contains(&p) {
@@ -330,53 +276,7 @@ fn duress_wipe_targets_with(
     for name in ROOT_SENSITIVE_FILES {
         push_file_and_wiping(&mut targets, root.join(name));
     }
-    // Managed node debug logs (`debug.log` and `.wiping` companions) across
-    // every chain family (`bitcoind`, `bitcoind-blake2b`), at the family root,
-    // one-level `<net>` / `datadir` subdirectories, and `datadir/<net>`.
-    // Blockchain data (`blocks/`, `chainstate/`) is preserved.
-    let coincube_datadir = CoincubeDirectory::new(root.to_path_buf());
-    for family in crate::node::bitcoind::NodeChainFamily::ALL {
-        let family_root =
-            crate::node::bitcoind::internal_bitcoind_directory_for(&coincube_datadir, family);
-        let family_datadir =
-            crate::node::bitcoind::internal_bitcoind_datadir_for(&coincube_datadir, family);
-        let mut log_dirs = Vec::new();
-        for base in [&family_root, &family_datadir] {
-            match list_dir(base) {
-                Ok(entries) => {
-                    for entry in entries {
-                        if is_dir_or_unknown(&entry) && !log_dirs.contains(&entry) {
-                            log_dirs.push(entry);
-                        }
-                    }
-                    if !log_dirs.contains(base) {
-                        log_dirs.push(base.clone());
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    // Non-NotFound read_dir error: probe every known Bitcoin
-                    // Core / Knots network subdir so debug logs are not
-                    // silently spared.
-                    if !log_dirs.contains(base) {
-                        log_dirs.push(base.clone());
-                    }
-                    for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
-                        let candidate = base.join(net);
-                        if !log_dirs.contains(&candidate) {
-                            log_dirs.push(candidate);
-                        }
-                    }
-                    if base == &family_root && !log_dirs.contains(&family_datadir) {
-                        log_dirs.push(family_datadir.clone());
-                    }
-                }
-            }
-        }
-        for dir in log_dirs {
-            push_file_and_wiping(&mut targets, dir.join("debug.log"));
-        }
-    }
+    push_managed_node_log_targets(root, &mut targets, &mut list_dir);
     // Identifying material from inbound-over-Tor: the managed Tor data directory
     // and bitcoind's onion-service key(s). These live under `<root>/bitcoind`,
     // which the loop above deliberately preserves (the blockchain is expensive
@@ -387,6 +287,137 @@ fn duress_wipe_targets_with(
     WipeTargetDiscovery {
         targets,
         incomplete,
+    }
+}
+
+fn push_network_dir_targets(targets: &mut Vec<std::path::PathBuf>, net_dir: &std::path::Path) {
+    const CUBE_MATERIAL_DIRS: &[&str] = &[
+        "data",
+        "mnemonics",
+        "imported-local-keys",
+        "imports",
+        "mcp-pairings",
+    ];
+    // Standalone per-network files. Each gets its `.wiping` companion checked
+    // too so a crash after `zero_and_remove_file` renames `foo` -> `foo.wiping`
+    // is still cleaned up on launch-time recovery even when `foo` is gone.
+    const CUBE_MATERIAL_FILES: &[&str] = &[
+        "settings.json",
+        "connect_transport_key",
+        "coincubed.sqlite3",
+        "coincubed.sqlite3-wal",
+        "coincubed.sqlite3-shm",
+        "daemon.toml",
+    ];
+    for name in CUBE_MATERIAL_DIRS {
+        let p = net_dir.join(name);
+        if exists_or_target_on_doubt(&p) && !targets.contains(&p) {
+            targets.push(p);
+        }
+    }
+    for name in CUBE_MATERIAL_FILES {
+        push_file_and_wiping(targets, net_dir.join(name));
+    }
+    // Pre-Layer-0 builds created `settings.wiping` via `with_extension("wiping")`
+    // on `settings.json`. Probe it explicitly so an interrupted upgrade-era
+    // wipe cannot strand `settings.wiping` even when `settings.json` is absent.
+    let legacy_settings_wiping = net_dir.join("settings.wiping");
+    if exists_or_target_on_doubt(&legacy_settings_wiping)
+        && !targets.contains(&legacy_settings_wiping)
+    {
+        targets.push(legacy_settings_wiping);
+    }
+}
+
+fn push_file_and_wiping(targets: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+    let wiping = crate::services::duress::wipe::wiping_companion_path(&path);
+    if exists_or_target_on_doubt(&path) && !targets.contains(&path) {
+        targets.push(path);
+    }
+    // `zero_and_remove_file` renames standalone files to
+    // `wiping_companion_path(&path)` (appending `.wiping` to the full
+    // filename) before zero-overwriting and unlinking. Probe the companion
+    // even when the original filename is absent so an interrupted wipe
+    // cannot clear the journal while leaving a renamed private key behind.
+    if exists_or_target_on_doubt(&wiping) && !targets.contains(&wiping) {
+        targets.push(wiping);
+    }
+}
+
+/// Managed node debug logs (`debug.log` and `.wiping` companions) across
+/// every chain family (`bitcoind`, `bitcoind-blake2b`), at the family root,
+/// one-level `<net>` / `datadir` subdirectories, and `datadir/<net>`.
+/// Blockchain data (`blocks/`, `chainstate/`) is preserved.
+fn push_managed_node_log_targets(
+    root: &std::path::Path,
+    targets: &mut Vec<std::path::PathBuf>,
+    list_dir: &mut impl FnMut(&std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>>,
+) {
+    let coincube_datadir = CoincubeDirectory::new(root.to_path_buf());
+    for family in crate::node::bitcoind::NodeChainFamily::ALL {
+        let family_root =
+            crate::node::bitcoind::internal_bitcoind_directory_for(&coincube_datadir, family);
+        let family_datadir =
+            crate::node::bitcoind::internal_bitcoind_datadir_for(&coincube_datadir, family);
+        let mut log_dirs = Vec::new();
+        for base in [&family_root, &family_datadir] {
+            push_managed_node_log_dirs(
+                &mut log_dirs,
+                base,
+                &family_root,
+                &family_datadir,
+                list_dir,
+            );
+        }
+        for dir in log_dirs {
+            push_file_and_wiping(targets, dir.join("debug.log"));
+        }
+    }
+}
+
+fn push_managed_node_log_dirs(
+    log_dirs: &mut Vec<std::path::PathBuf>,
+    base: &std::path::Path,
+    family_root: &std::path::Path,
+    family_datadir: &std::path::Path,
+    list_dir: &mut impl FnMut(&std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>>,
+) {
+    match list_dir(base) {
+        Ok(entries) => {
+            for entry in entries {
+                if is_dir_or_unknown(&entry) && !log_dirs.contains(&entry) {
+                    log_dirs.push(entry);
+                }
+            }
+            if !log_dirs.iter().any(|dir| dir == base) {
+                log_dirs.push(base.to_path_buf());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => extend_fallback_node_log_dirs(log_dirs, base, family_root, family_datadir),
+    }
+}
+
+fn extend_fallback_node_log_dirs(
+    log_dirs: &mut Vec<std::path::PathBuf>,
+    base: &std::path::Path,
+    family_root: &std::path::Path,
+    family_datadir: &std::path::Path,
+) {
+    // Non-NotFound read_dir error: probe every known Bitcoin
+    // Core / Knots network subdir so debug logs are not
+    // silently spared.
+    if !log_dirs.iter().any(|dir| dir == base) {
+        log_dirs.push(base.to_path_buf());
+    }
+    for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
+        let candidate = base.join(net);
+        if !log_dirs.contains(&candidate) {
+            log_dirs.push(candidate);
+        }
+    }
+    if base == family_root && !log_dirs.iter().any(|dir| dir == family_datadir) {
+        log_dirs.push(family_datadir.to_path_buf());
     }
 }
 
@@ -683,6 +714,34 @@ fn complete_pending_wipe_with(
     let subprocesses_stopped_before = !any_duress_subprocess_stopping(root)
         && tracked_reaped
         && !managed_bitcoind_has_live_owners(root);
+    shred_cubes_for_pending_wipe(root);
+    let discovery = duress_wipe_targets_with(root, list_dir);
+    let wiper = CubeWiper::new(discovery.targets, journal.clone());
+    let wipe_ok = match wiper.execute_with_journal_policy(false) {
+        Ok(()) => true,
+        Err(e) => {
+            error!("duress: failed to complete interrupted wipe on launch: {e}");
+            false
+        }
+    };
+    let subprocesses_stopped = subprocesses_stopped_before
+        && !any_duress_subprocess_stopping(root)
+        && !managed_bitcoind_has_live_owners(root);
+    if wipe_ok
+        && !discovery.incomplete
+        && subprocesses_stopped
+        && (lock_persisted || persist_pending_wipe_lock(root, journal, None))
+    {
+        if journal.is_pending() {
+            if let Err(e) = journal.clear() {
+                error!("duress: failed to clear wipe journal after recovery wipe: {e}");
+            }
+        }
+        clear_state_wipe_pending(root);
+    }
+}
+
+fn shred_cubes_for_pending_wipe(root: &std::path::Path) {
     // Best-effort instant crypto-shred before file deletion so a crash during
     // shutdown waits (before `DuressOrchestrator` ran) still deletes real
     // Cubes' OS keystore secrets while preserving any configured Decoy Cube.
@@ -708,33 +767,6 @@ fn complete_pending_wipe_with(
                 report.failed_cube_ids.len()
             );
         }
-    }
-    let discovery = duress_wipe_targets_with(root, list_dir);
-    let wiper = CubeWiper::new(discovery.targets, journal.clone());
-    let wipe_ok = match wiper.execute_with_journal_policy(false) {
-        Ok(()) => true,
-        Err(e) => {
-            error!("duress: failed to complete interrupted wipe on launch: {e}");
-            false
-        }
-    };
-    let subprocesses_stopped = subprocesses_stopped_before
-        && !any_duress_subprocess_stopping(root)
-        && !managed_bitcoind_has_live_owners(root);
-    let finalized_lock = if lock_persisted {
-        true
-    } else if wipe_ok && !discovery.incomplete && subprocesses_stopped {
-        persist_pending_wipe_lock(root, journal, None)
-    } else {
-        false
-    };
-    if wipe_ok && !discovery.incomplete && subprocesses_stopped && finalized_lock {
-        if journal.is_pending() {
-            if let Err(e) = journal.clear() {
-                error!("duress: failed to clear wipe journal after recovery wipe: {e}");
-            }
-        }
-        clear_state_wipe_pending(root);
     }
 }
 
