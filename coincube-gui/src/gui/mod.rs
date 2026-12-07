@@ -1434,6 +1434,10 @@ impl GUI {
     }
 
     pub fn title(&self) -> String {
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if let Some(title) = crate::qa_recovery_controls::title() {
+            return title.to_owned();
+        }
         match cfg!(debug_assertions) {
             true => format!("COINCUBE v{} (development)", env!("CARGO_PKG_VERSION")),
             false => format!("COINCUBE v{}", env!("CARGO_PKG_VERSION")),
@@ -4377,11 +4381,17 @@ impl GUI {
             Message::ConnectSheet(message) => self.connect_sheet_message(message),
             Message::Tick => self.handle_tick(),
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
-            Message::QaRecoveryProbe => crate::qa_recovery_controls::collect(
-                self.qa_public_recovery_stage(),
-                self.scale_factor(),
-            )
-            .map(Message::QaRecoveryLayout),
+            Message::QaRecoveryProbe => {
+                let (stage, chain) = self.qa_public_recovery_view();
+                let preferences = self.preferences.accepted().map(|accepted| {
+                    (
+                        accepted.preferences.developer_mode,
+                        accepted.preferences.bitcoin_blake2b_beta,
+                    )
+                });
+                crate::qa_recovery_controls::collect(stage, self.scale_factor(), preferences, chain)
+                    .map(Message::QaRecoveryLayout)
+            }
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
             Message::QaRecoveryLayout(layout) => {
                 if let Err(error) = crate::qa_recovery_controls::publish(layout) {
@@ -4466,14 +4476,16 @@ impl GUI {
     }
 
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
-    fn qa_public_recovery_stage(&self) -> crate::qa_recovery_controls::Stage {
+    fn qa_public_recovery_view(
+        &self,
+    ) -> (crate::qa_recovery_controls::Stage, Option<&'static str>) {
         use crate::qa_recovery_controls::Stage;
         if self.connect_sheet.is_some() {
-            return Stage::Unavailable;
+            return (Stage::Unavailable, None);
         }
         if let Some(sheet) = &self.preferences_sheet {
             if self.overlay_origin_is_current(&sheet.origin) {
-                return Stage::Preferences;
+                return (Stage::Preferences, None);
             }
         }
         let tab = self
@@ -4483,8 +4495,11 @@ impl GUI {
             .or_else(|| self.panes.iter().next())
             .and_then(|(_, pane)| pane.tabs.get(pane.focused_tab));
         match tab.map(|tab| &tab.state) {
-            Some(tab::State::Home(home)) => home.qa_public_recovery_stage(),
-            _ => Stage::Unavailable,
+            Some(tab::State::Home(home)) => (
+                home.qa_public_recovery_stage(),
+                home.qa_public_recovery_chain(),
+            ),
+            _ => (Stage::Unavailable, None),
         }
     }
 

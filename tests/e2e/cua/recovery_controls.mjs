@@ -1,34 +1,51 @@
-/** Navigation smoke for the isolated QA GUI. Only declared public controls can receive keys. */
+/** Navigation smoke for the isolated QA GUI. Only declared public controls can receive input. */
 import { Buffer } from 'node:buffer';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 
 const MAX_RECEIPT_BYTES = 4096;
 const MAX_RECEIPT_AGE_MS = 2000;
 const MAX_FOCUS_STEPS = 24;
 const MAX_ADVISORY_SCROLLS = 6;
-const OBSERVATION_ATTEMPTS = 15;
+const OBSERVATION_ATTEMPTS = 25;
 const NAVIGATION = Object.freeze({
   acknowledge_first_advisory: { from: 'coldcard_advisory', to: 'bitbox_advisory', target: 'acknowledge_advisory' },
   acknowledge_second_advisory: { from: 'bitbox_advisory', to: 'choose_testnet', target: 'acknowledge_advisory' },
   open_preferences: { from: 'choose_testnet', to: 'preferences' },
   close_preferences: { from: 'preferences', to: 'choose_testnet' },
   developer_section: { from: 'preferences', to: 'preferences', reveals: 'developer_mode' },
-  developer_mode: { from: 'preferences', to: 'preferences' },
-  blake2b_beta: { from: 'preferences', to: 'preferences' },
+  developer_mode: { from: 'preferences', to: 'preferences', enables: 'developer_mode' },
+  blake2b_beta: { from: 'preferences', to: 'preferences', enables: 'blake2b_beta' },
   open_network_menu: { from: 'choose_testnet', to: 'network_menu' },
-  select_testnet4: { from: 'network_menu', to: 'launcher' },
-  select_blake2b_testnet4: { from: 'network_menu', to: 'launcher' },
+  select_testnet4: { from: 'network_menu', to: 'launcher', chain: 'testnet4' },
+  select_blake2b_testnet4: { from: 'network_menu', to: 'launcher', chain: 'bitcoin_blake2b_testnet4' },
   create_cube: { from: 'launcher', to: 'create_form' },
   close_create: { from: 'create_form', to: 'launcher' },
   open_restore: { from: 'launcher', to: 'restore_hub' },
 });
+const execute = promisify(execFile);
 
 function requireControl(valid) {
   if (!valid) throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_UNVERIFIED');
+}
+
+async function publicCommand(executable, args) {
+  const { stdout } = await execute(executable, args, { timeout: 1800, maxBuffer: 4096 });
+  return stdout.trim();
+}
+
+export function validReceipt(receipt, pid, now) {
+  const age = now - receipt?.written_unix_ms;
+  return receipt?.version === 1 && receipt.pid === pid &&
+    Number.isSafeInteger(receipt.sequence) && receipt.sequence >= 0 &&
+    Number.isSafeInteger(receipt.written_unix_ms) && age >= 0 && age <= MAX_RECEIPT_AGE_MS &&
+    receipt.layout?.ambiguous === false && Boolean(receipt.layout.controls && receipt.layout.bounds);
 }
 
 async function observe(profile, pid) {
@@ -41,71 +58,149 @@ async function observe(profile, pid) {
     const bytes = Buffer.alloc(stat.size + 1);
     const { bytesRead } = await handle.read(bytes);
     requireControl(bytesRead === stat.size);
-    const {version, pid: observedPid, sequence, written_unix_ms: written, layout} =
-      JSON.parse(bytes.subarray(0, bytesRead).toString('utf8'));
-    const age = Date.now() - written;
-    requireControl(version === 1 && observedPid === pid && Number.isSafeInteger(sequence) && sequence >= 0 &&
-      Number.isSafeInteger(written) && age >= 0 && age <= MAX_RECEIPT_AGE_MS &&
-      layout?.ambiguous === false && layout.controls && layout.bounds);
-    return {sequence, layout};
+    const receipt = JSON.parse(bytes.subarray(0, bytesRead).toString('utf8'));
+    requireControl(validReceipt(receipt, pid, Date.now()));
+    return {sequence: receipt.sequence, layout: receipt.layout};
   } finally {
     await handle.close();
   }
 }
 
-/**
- * The caller must have verified the isolated app identity and its process.
- * Labels and wallet data in AX output are neither used nor returned.
- */
-export async function pressPublicRecoveryControl({app, profile, pid, role}) {
-  requireControl(Object.hasOwn(NAVIGATION, role) && path.isAbsolute(profile) &&
-    await fs.realpath(profile) === profile && Number.isSafeInteger(pid) && pid > 0);
-  const directory = await fs.lstat(profile);
-  requireControl(directory.isDirectory() && directory.uid === userInfo().uid &&
-    (directory.mode & 0o777) === 0o700);
-  const transition = NAVIGATION[role];
-  let current = await observe(profile, pid);
-  async function interact(action) {
-    await action();
-    await app.getAXState({emit: false});
-    for (let attempt = 0; attempt < OBSERVATION_ATTEMPTS; attempt++) {
-      const next = await observe(profile, pid);
-      if (next.sequence > current.sequence) {
-        current = next;
-        return;
+export function observedTransition(role, before, after) {
+  const transition = Object.hasOwn(NAVIGATION, role) && NAVIGATION[role];
+  return Boolean(transition && before.stage === transition.from && after.stage === transition.to &&
+    (!transition.chain || after.chain === transition.chain) &&
+    (!transition.enables || (before[transition.enables] === false && after[transition.enables] === true)) &&
+    (!transition.reveals || (!before.controls[transition.reveals] && after.controls[transition.reveals])));
+}
+
+async function currentFrontPid() {
+  const front = await publicCommand('/usr/bin/lsappinfo', ['front']);
+  requireControl(/^ASN:0x[0-9a-f]+-0x[0-9a-f]+:$/i.test(front));
+  const pidText = await publicCommand('/usr/bin/lsappinfo', ['info', '-only', 'pid', front]);
+  return Number(/^"pid"=(\d+)$/.exec(pidText)?.[1]);
+}
+
+async function assertDirectory(directory) {
+  const stat = await fs.lstat(directory);
+  requireControl(await fs.realpath(directory) === directory &&
+    stat.isDirectory() && stat.uid === userInfo().uid && (stat.mode & 0o777) === 0o700);
+}
+
+function advisoryCenter(layout) {
+  const {advisory_viewport: viewport, bounds: window, scale} = layout;
+  requireControl(viewport && window && Number.isFinite(scale) && scale > 0 && scale <= 4 &&
+    [viewport.x, viewport.y, viewport.width, viewport.height, window.x, window.y].every(Number.isFinite) &&
+    viewport.width > 0 && viewport.height > 0 &&
+    viewport.x >= window.x && viewport.y >= window.y &&
+    viewport.x + viewport.width <= window.x + window.width &&
+    viewport.y + viewport.height <= window.y + window.height);
+  return [
+    (viewport.x - window.x + viewport.width / 2) * scale,
+    (viewport.y - window.y + viewport.height / 2) * scale,
+  ];
+}
+
+/** Bind only the original live process in a private QA run root. */
+export async function bindPublicRecoveryControls({cua, profile, pid}) {
+  requireControl(typeof cua?.getApp === 'function' && path.isAbsolute(profile) && Number.isSafeInteger(pid) && pid > 0);
+  const root = path.dirname(profile);
+  await assertDirectory(root);
+  await assertDirectory(profile);
+  const bundle = path.join(root, 'COINCUBE QA Controls.app');
+  requireControl(await fs.realpath(bundle) === bundle);
+  const image = path.join(bundle, 'Contents/MacOS/qa-coincube-controls');
+  requireControl(await fs.realpath(image) === image);
+  const scope = createHash('sha256').update(profile).digest('hex').slice(0, 16);
+  const bundleId = `io.coincube.desktop.qa.controls.${scope}`;
+  const title = `COINCUBE QA Recovery ${scope}`;
+  const manifestId = await publicCommand('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleIdentifier', path.join(bundle, 'Contents/Info.plist')]);
+  requireControl(manifestId === bundleId);
+  await publicCommand('/usr/bin/codesign', ['--verify', '--strict', bundle]);
+
+  const readProcess = field => publicCommand('/bin/ps', ['-ww', '-p', String(pid), '-o', `${field}=`]);
+  const started = await readProcess('lstart');
+  async function assertProcess() {
+    requireControl(started && await readProcess('lstart') === started &&
+      await readProcess('comm') === image &&
+      await readProcess('command') === `${image} --datadir ${profile} --testnet4`);
+  }
+  await assertProcess();
+  await observe(profile, pid);
+  const app = await cua.getApp(bundleId);
+
+  async function assertWindow() {
+    const ax = await app.getAXState({emit: false, disableDiffing: true});
+    requireControl(ax.includes(`Window: "${title}", App: `) &&
+      ax.split('\n').filter(line => line.startsWith('Window: ')).length === 1);
+    const window = ax.split('\n').find(line => line.includes(`standard window ${title}, Secondary Actions: Raise`));
+    requireControl(window);
+    const index = Number(/^\s*(\d+)\s/.exec(window)?.[1]);
+    requireControl(Number.isSafeInteger(index));
+    return index;
+  }
+
+  async function ensureReceivingWindow() {
+    await assertProcess();
+    const window = await assertWindow();
+    if (await currentFrontPid() !== pid) {
+      await app.performSecondaryAction(window, 'Raise');
+      await assertWindow();
+    }
+    requireControl(await currentFrontPid() === pid);
+  }
+
+  let inUse = false;
+  return async role => {
+    requireControl(!inUse && Object.hasOwn(NAVIGATION, role));
+    inUse = true;
+    try {
+      const transition = NAVIGATION[role];
+      const control = transition.target ?? role;
+      const sample = () => observe(profile, pid);
+      async function interact(action, beforePress, afterPress = () => true) {
+        await ensureReceivingWindow();
+        const before = await sample();
+        requireControl(before.layout.stage === transition.from && beforePress(before.layout));
+        requireControl(await currentFrontPid() === pid);
+        await action(before.layout);
+        await app.getAXState({emit: false});
+        for (let attempt = 0; attempt < OBSERVATION_ATTEMPTS; attempt++) {
+          const next = await sample();
+          if (next.sequence > before.sequence && afterPress(before.layout, next.layout)) return next.layout;
+          await delay(40);
+        }
+        throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_OBSERVATION_STALLED');
       }
-      await delay(40);
+      let { layout } = await sample();
+      if (control === 'acknowledge_advisory') {
+        for (let page = 0; !layout.controls[control] && page < MAX_ADVISORY_SCROLLS; page++) {
+          layout = await interact(
+            before => app.scroll(advisoryCenter(before), 'down', 1),
+            before => !before.controls[control],
+          );
+        }
+      }
+      for (let steps = 0; steps < MAX_FOCUS_STEPS; steps++) {
+        requireControl(layout.stage === transition.from && typeof layout.controls[control]?.focused === 'boolean');
+        if (layout.controls[control].focused) {
+          await interact(
+            () => app.pressKey('Return'),
+            before => before.controls[control]?.focused === true &&
+              (!transition.enables || before[transition.enables] === false) &&
+              (!transition.reveals || !before.controls[transition.reveals]),
+            (before, after) => observedTransition(role, before, after),
+          );
+          return Object.freeze({role, from: transition.from, to: transition.to});
+        }
+        layout = await interact(
+          () => app.pressKey('Tab'),
+          before => before.controls[control]?.focused === false,
+        );
+      }
+      throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_FOCUS_UNREACHABLE');
+    } finally {
+      inUse = false;
     }
-    throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_OBSERVATION_STALLED');
-  }
-  const controlName = transition.target ?? role;
-  if (controlName === 'acknowledge_advisory') {
-    for (let page = 0; !current.layout.controls[controlName] && page < MAX_ADVISORY_SCROLLS; page++) {
-      requireControl(current.layout.stage === transition.from);
-      const {advisory_viewport: viewport, bounds: window, scale} = current.layout;
-      requireControl(viewport && window && Number.isFinite(scale) && scale > 0 && scale <= 4 &&
-        [viewport.x, viewport.y, viewport.width, viewport.height, window.x, window.y].every(Number.isFinite) &&
-        viewport.width > 0 && viewport.height > 0 &&
-        viewport.x >= window.x && viewport.y >= window.y &&
-        viewport.x + viewport.width <= window.x + window.width &&
-        viewport.y + viewport.height <= window.y + window.height);
-      const center = [
-        (viewport.x - window.x + viewport.width / 2) * scale,
-        (viewport.y - window.y + viewport.height / 2) * scale,
-      ];
-      await interact(() => app.scroll(center, 'down', 1));
-    }
-  }
-  for (let steps = 0; steps < MAX_FOCUS_STEPS; steps++) {
-    const control = current.layout.controls[controlName];
-    requireControl(current.layout.stage === transition.from && typeof control?.focused === 'boolean');
-    if (control.focused) {
-      await interact(() => app.pressKey('Return'));
-      requireControl(current.layout.stage === transition.to &&
-        (!transition.reveals || current.layout.controls[transition.reveals]));
-      return Object.freeze({role, from: transition.from, to: transition.to});
-    }
-    await interact(() => app.pressKey('Tab'));
-  }
-  throw new Error('GUI_RECOVERY_PUBLIC_CONTROL_FOCUS_UNREACHABLE');
+  };
 }

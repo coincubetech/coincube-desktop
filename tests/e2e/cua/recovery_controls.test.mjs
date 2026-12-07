@@ -1,81 +1,55 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
 
-import { pressPublicRecoveryControl } from './recovery_controls.mjs';
+import { observedTransition, validReceipt } from './recovery_controls.mjs';
 
-async function fixture(t) {
-  const profile = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'recovery-control-')));
-  t.after(() => fs.rm(profile, {recursive: true}));
-  const file = path.join(profile, 'qa-public-recovery-controls.json');
-  const pid = 123;
-  let sequence = 0;
-  async function snapshot({
-    stage = 'launcher', focus = false, now = Date.now(), observed = pid,
-    controls = stage === 'launcher' ? {open_restore: {focused: focus}} : {},
-    viewport = null,
-  } = {}) {
-    const layout = {
-      stage, ambiguous: false, controls, scale: 1,
-      bounds: {x: 0, y: 0, width: 1024, height: 768},
-      advisory_viewport: viewport,
-    };
-    const receipt = {version: 1, pid: observed, sequence: sequence++, written_unix_ms: now, layout};
-    await fs.writeFile(file, JSON.stringify(receipt), {mode: 0o600});
+test('requires fresh, scoped and unambiguous receipt data', () => {
+  const now = 10_000;
+  const receipt = {
+    version: 1, pid: 321, sequence: 10, written_unix_ms: now - 100,
+    layout: {ambiguous: false, controls: {}, bounds: {}},
+  };
+  assert.equal(validReceipt(receipt, 321, now), true);
+  assert.equal(validReceipt(receipt, 322, now), false);
+  assert.equal(validReceipt(receipt, 321, now + 3000), false);
+  assert.equal(validReceipt(receipt, 321, now - 200), false);
+  assert.equal(validReceipt({...receipt, layout: {...receipt.layout, ambiguous: true}}, 321, now), false);
+});
+
+test('only a real false-to-true preference change proves each toggle', () => {
+  for (const role of ['developer_mode', 'blake2b_beta']) {
+    const off = {stage: 'preferences', [role]: false};
+    const on = {stage: 'preferences', [role]: true};
+    assert.equal(observedTransition(role, off, on), true);
+    assert.equal(observedTransition(role, off, off), false);
+    assert.equal(observedTransition(role, on, on), false);
+    assert.equal(observedTransition(role, on, off), false);
+    assert.equal(observedTransition(role, {stage: 'preferences'}, on), false);
   }
-  return {snapshot, profile, pid};
-}
-
-test('selects public Restore only after matching live focus and proves the next view', async t => {
-  const {snapshot, profile, pid} = await fixture(t);
-  await snapshot();
-  const keys = [];
-  const app = {
-    async pressKey(key) {
-      keys.push(key);
-      await snapshot(key === 'Tab' ? {focus: true} : {stage: 'restore_hub'});
-    },
-    async getAXState(options) { assert.deepEqual(options, {emit: false}); },
-  };
-  const result = await pressPublicRecoveryControl({app, profile, pid, role: 'open_restore'});
-  assert.deepEqual(keys, ['Tab', 'Return']);
-  assert.deepEqual(result, {role: 'open_restore', from: 'launcher', to: 'restore_hub'});
 });
 
-test('stale, mismatched, and unrecognized controls send no keys', async t => {
-  const {snapshot, profile, pid} = await fixture(t);
-  const app = {pressKey() { assert.fail('an unverified layout sent a key'); }};
-  const attempt = role => pressPublicRecoveryControl({app, profile, pid, role});
-  await snapshot({now: Date.now() - 10_000});
-  await assert.rejects(attempt('open_restore'), /PUBLIC_CONTROL_UNVERIFIED/);
-  await snapshot({observed: pid + 1});
-  await assert.rejects(attempt('open_restore'), /PUBLIC_CONTROL_UNVERIFIED/);
-  await snapshot({stage: 'restore_hub'});
-  await assert.rejects(attempt('open_restore'), /PUBLIC_CONTROL_UNVERIFIED/);
-  await assert.rejects(attempt('restore_password'), /PUBLIC_CONTROL_UNVERIFIED/);
+test('requires visibility of the newly displayed Developer navigation controls', () => {
+  const appearance = {stage: 'preferences', controls: {}};
+  const developer = {stage: 'preferences', controls: {developer_mode: {focused: false}}};
+  assert.equal(observedTransition('developer_section', appearance, developer), true);
+  assert.equal(observedTransition('developer_section', appearance, appearance), false);
 });
 
+test('allows transition only from the designated view to its expected result', () => {
+  const launcher = {stage: 'launcher'};
+  const restore = {stage: 'restore_hub'};
+  assert.equal(observedTransition('open_restore', launcher, restore), true);
+  assert.equal(observedTransition('open_restore', launcher, launcher), false);
+  assert.equal(observedTransition('open_restore', restore, restore), false);
+  assert.equal(observedTransition('restore_password', launcher, restore), false);
+});
 
-test('scrolls a public advisory viewport before activating a previously clipped button', async t => {
-  const {snapshot, profile, pid} = await fixture(t);
-  await snapshot({stage: 'bitbox_advisory', viewport: {x: 10, y: 20, width: 80, height: 130}});
-  const events = [];
-  const app = {
-    async scroll(point, direction, pages) {
-      events.push([point, direction, pages]);
-      await snapshot({
-        stage: 'bitbox_advisory',
-        controls: {acknowledge_advisory: {focused: true}},
-      });
-    },
-    async pressKey(key) {
-      events.push(key);
-      await snapshot({stage: 'choose_testnet'});
-    },
-    async getAXState() {},
-  };
-  await pressPublicRecoveryControl({app, profile, pid, role: 'acknowledge_second_advisory'});
-  assert.deepEqual(events, [[[50, 85], 'down', 1], 'Return']);
+test('requires the selected chain to match the native Testnet choice', () => {
+  const networkMenu = {stage: 'network_menu'};
+  const ordinary = {stage: 'launcher', chain: 'testnet4'};
+  const blake = {stage: 'launcher', chain: 'bitcoin_blake2b_testnet4'};
+  assert.equal(observedTransition('select_testnet4', networkMenu, ordinary), true);
+  assert.equal(observedTransition('select_testnet4', networkMenu, blake), false);
+  assert.equal(observedTransition('select_blake2b_testnet4', networkMenu, ordinary), false);
+  assert.equal(observedTransition('select_blake2b_testnet4', networkMenu, blake), true);
 });

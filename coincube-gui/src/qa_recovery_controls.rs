@@ -22,14 +22,17 @@ static SESSION: OnceLock<Session> = OnceLock::new();
 struct Session {
     profile: PathBuf,
     connect_service: String,
+    title: String,
 }
 
 impl Session {
     fn new(profile: &Path, root: &Path) -> Self {
         let scope = sha256::Hash::hash(root.as_os_str().as_bytes());
+        let profile_scope = sha256::Hash::hash(profile.as_os_str().as_bytes()).to_string();
         Self {
             profile: profile.to_owned(),
             connect_service: format!("io.coincube.desktop.qa.connect.{scope}"),
+            title: format!("COINCUBE QA Recovery {}", &profile_scope[..16]),
         }
     }
 }
@@ -150,6 +153,10 @@ pub(crate) fn active() -> bool {
     SESSION.get().is_some()
 }
 
+pub(crate) fn title() -> Option<&'static str> {
+    SESSION.get().map(|session| session.title.as_str())
+}
+
 #[cfg(not(test))]
 pub(crate) fn connect_service() -> Option<&'static str> {
     SESSION
@@ -197,6 +204,9 @@ pub struct Layout {
     bounds: Option<Bounds>,
     advisory_viewport: Option<Bounds>,
     controls: BTreeMap<&'static str, Control>,
+    developer_mode: Option<bool>,
+    blake2b_beta: Option<bool>,
+    chain: Option<&'static str>,
     ambiguous: bool,
 }
 
@@ -208,7 +218,12 @@ struct Collect {
 }
 
 impl Collect {
-    fn new(stage: Stage, scale: f32) -> Self {
+    fn new(
+        stage: Stage,
+        scale: f32,
+        preferences: Option<(bool, bool)>,
+        chain: Option<&'static str>,
+    ) -> Self {
         Self {
             layout: Layout {
                 stage,
@@ -216,6 +231,9 @@ impl Collect {
                 bounds: None,
                 advisory_viewport: None,
                 controls: BTreeMap::new(),
+                developer_mode: preferences.map(|value| value.0),
+                blake2b_beta: preferences.map(|value| value.1),
+                chain,
                 ambiguous: false,
             },
             offset: Vector::ZERO,
@@ -301,8 +319,13 @@ impl Operation<Layout> for Collect {
     }
 }
 
-pub(crate) fn collect(stage: Stage, scale: f32) -> Task<Layout> {
-    iced_runtime::task::widget(Collect::new(stage, scale))
+pub(crate) fn collect(
+    stage: Stage,
+    scale: f32,
+    preferences: Option<(bool, bool)>,
+    chain: Option<&'static str>,
+) -> Task<Layout> {
+    iced_runtime::task::widget(Collect::new(stage, scale, preferences, chain))
 }
 
 pub(crate) fn publish(layout: Layout) -> std::io::Result<()> {
@@ -354,7 +377,7 @@ pub(crate) async fn mapped_roles<M>(stage: Stage, element: Element<'_, M>) -> Ve
         &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1024.0, 768.0)),
     );
     let (sender, receiver) = std::sync::mpsc::channel();
-    let mut collect = operation::map(Collect::new(stage, 1.0), move |layout| {
+    let mut collect = operation::map(Collect::new(stage, 1.0, None, None), move |layout| {
         sender.send(layout).expect("layout receiver");
     });
     element

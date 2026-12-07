@@ -6182,6 +6182,15 @@ impl Home {
     }
 
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_public_recovery_chain(&self) -> Option<&'static str> {
+        match self.network {
+            ChainId::Testnet4 => Some("testnet4"),
+            ChainId::BitcoinBlake2bTestnet4 => Some("bitcoin_blake2b_testnet4"),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     pub(crate) fn qa_public_recovery_stage(&self) -> crate::qa_recovery_controls::Stage {
         use crate::qa_recovery_controls::Stage;
         if self.passkey_ceremony.is_some()
