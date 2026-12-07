@@ -120,6 +120,19 @@ pub mod integration {
         }
 
         #[test]
+        fn ordinary_recovery_uses_an_independent_fallback_without_credentials() {
+            let config = recovery_esplora_config(ChainId::Testnet4, "synthetic-token");
+            assert_eq!(config.addr, "https://mempool.space/testnet4/api");
+            assert_eq!(
+                config.fallback_addr.as_deref(),
+                Some("https://blockstream.info/testnet4/api")
+            );
+            assert!(config.token.is_none() && config.fallback_token.is_none());
+            assert!(config.secondary_fallback_addr.is_none());
+            assert!(config.secondary_fallback_token.is_none());
+        }
+
+        #[test]
         fn public_and_blake2b_defaults_are_unchanged() {
             for chain in [
                 ChainId::Bitcoin,
@@ -337,16 +350,13 @@ pub(crate) fn public_esplora_url(network: bitcoin::Network) -> String {
 /// endpoint is also throttled.
 ///
 /// Returns `None` for networks where blockstream doesn't publish a
-/// public Esplora (signet, testnet4, regtest); those flows just skip
+/// public Esplora (signet, regtest); those flows just skip
 /// straight from mempool to the Connect backstop.
 pub(crate) fn public_esplora_fallback_url(network: bitcoin::Network) -> Option<String> {
     match network {
         bitcoin::Network::Bitcoin => Some("https://blockstream.info/api".to_string()),
         bitcoin::Network::Testnet => Some("https://blockstream.info/testnet/api".to_string()),
-        // Blockstream doesn't host signet / testnet4 / regtest. Returning
-        // None means the daemon's provider chain shrinks to
-        // mempool → Connect for these networks, which matches the
-        // previous behaviour exactly.
+        bitcoin::Network::Testnet4 => Some("https://blockstream.info/testnet4/api".to_string()),
         _ => None,
     }
 }
@@ -4629,7 +4639,7 @@ mod chain_provider_tests {
     }
 
     #[test]
-    fn the_bitcoin_family_provider_chains_are_unchanged() {
+    fn bitcoin_family_provider_chains_have_independent_fallbacks() {
         // Mainnet: Connect primary, public fallbacks.
         let main = connect_esplora_config(ChainId::Bitcoin, "jwt");
         assert_eq!(main.addr, connect_url(ChainId::Bitcoin));
@@ -4642,11 +4652,17 @@ mod chain_provider_tests {
             Some("https://blockstream.info/api")
         );
         assert!(connect_esplora_config(bitcoin::Network::Bitcoin, "jwt") == main);
-        // A test network: public primary, Connect backstop.
+        // Testnet4: public providers first. Authenticate only to Connect.
         let t4 = connect_esplora_config(ChainId::Testnet4, "jwt");
         assert_eq!(t4.addr, "https://mempool.space/testnet4/api");
         assert_eq!(
             t4.fallback_addr.as_deref(),
+            Some("https://blockstream.info/testnet4/api")
+        );
+        assert!(t4.token.is_none() && t4.fallback_token.is_none());
+        assert_eq!(t4.secondary_fallback_token.as_deref(), Some("jwt"));
+        assert_eq!(
+            t4.secondary_fallback_addr.as_deref(),
             Some(connect_url(ChainId::Testnet4).as_str())
         );
     }
