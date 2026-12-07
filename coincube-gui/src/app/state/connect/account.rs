@@ -8055,45 +8055,9 @@ impl ConnectAccountPanel {
         if gen != self.session_generation {
             return iced::Task::none();
         }
-        // An orphan cleanup is not the disable a dialog is waiting on: it
-        // leaves an open dialog alone, on success and on failure.
-        let had_dialog = !orphan_only && self.duress_disable.is_some();
+        // Orphan cleanup leaves an open disable dialog alone on either outcome.
         match res {
-            Ok(changed) => {
-                if changed {
-                    // This device is no longer armed.
-                    self.duress_arm_status = crate::app::LocalDuressArmStatus::Unarmed;
-                    self.duress_mode_summary = None;
-                    self.clear_duress_local_arm();
-                }
-                if changed && !orphan_only {
-                    // Duress is off for the account: reflect that in the
-                    // panel immediately. A server read still in flight
-                    // predates this: drop it. An orphan cleanup changes
-                    // neither, so what the server says about the account
-                    // stays, and a read in flight is still true.
-                    self.duress_state_seq += 1;
-                    if let Some(s) = &mut self.duress_state {
-                        s.enrolled = false;
-                        s.active = false;
-                        s.this_device_registered = false;
-                    }
-                }
-                if !orphan_only {
-                    if let Some(mut d) = self.duress_disable.take() {
-                        d.cancel_passkey_step_up();
-                        d.zeroize_secrets();
-                    }
-                }
-                // Confirmation toast only for the explicit, user-driven
-                // disable (a dialog was open). The cross-device event and
-                // launch reconcile disarm silently.
-                if changed && had_dialog {
-                    return iced::Task::done(Message::View(view::Message::ShowSuccess(
-                        "Duress mode disabled.".to_string(),
-                    )));
-                }
-            }
+            Ok(changed) => self.apply_successful_duress_disarm(changed, orphan_only),
             Err(e) => {
                 // Built once, logged once, rendered in whichever of the
                 // two places is on screen. The dialog branch used to
@@ -8117,7 +8081,49 @@ impl ConnectAccountPanel {
                     // to re-run.
                     _ => self.error = Some(PanelError::settled(user)),
                 }
+                iced::Task::none()
             }
+        }
+    }
+
+    fn apply_successful_duress_disarm(
+        &mut self,
+        changed: bool,
+        orphan_only: bool,
+    ) -> iced::Task<Message> {
+        let had_dialog = !orphan_only && self.duress_disable.is_some();
+        if changed {
+            // This device is no longer armed.
+            self.duress_arm_status = crate::app::LocalDuressArmStatus::Unarmed;
+            self.duress_mode_summary = None;
+            self.clear_duress_local_arm();
+        }
+        if changed && !orphan_only {
+            // Duress is off for the account: reflect that in the
+            // panel immediately. A server read still in flight
+            // predates this: drop it. An orphan cleanup changes
+            // neither, so what the server says about the account
+            // stays, and a read in flight is still true.
+            self.duress_state_seq += 1;
+            if let Some(s) = &mut self.duress_state {
+                s.enrolled = false;
+                s.active = false;
+                s.this_device_registered = false;
+            }
+        }
+        if !orphan_only {
+            if let Some(mut d) = self.duress_disable.take() {
+                d.cancel_passkey_step_up();
+                d.zeroize_secrets();
+            }
+        }
+        // Confirmation toast only for the explicit, user-driven
+        // disable (a dialog was open). The cross-device event and
+        // launch reconcile disarm silently.
+        if changed && had_dialog {
+            return iced::Task::done(Message::View(view::Message::ShowSuccess(
+                "Duress mode disabled.".to_string(),
+            )));
         }
         iced::Task::none()
     }

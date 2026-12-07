@@ -129,51 +129,36 @@ pub(super) fn obliterate(path: &Path) -> io::Result<()> {
     };
 
     if meta.file_type().is_dir() {
-        clear_readonly_best_effort(path);
-        // Recurse into every child even if one fails so a single locked or
-        // unreadable file cannot spare sibling seeds or databases.
-        let mut first_err: Option<io::Error> = None;
-        match std::fs::read_dir(path) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) => {
-                            if let Err(e) = obliterate(&entry.path()) {
-                                if first_err.is_none() {
-                                    first_err = Some(e);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        }
-        match std::fs::remove_dir(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        obliterate_directory(path)
     } else if meta.file_type().is_symlink() {
         // Never follow a symlink out of the Cube tree; just unlink it.
         remove_file_idempotent(path)
     } else {
         zero_and_remove_file(path, meta.len())
     }
+}
+
+fn obliterate_directory(path: &Path) -> io::Result<()> {
+    clear_readonly_best_effort(path);
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // Recurse into every child even if one fails so a single locked or
+    // unreadable file cannot spare sibling seeds or databases.
+    let mut first_err = None;
+    for entry in entries {
+        if let Err(e) = entry.and_then(|entry| obliterate(&entry.path())) {
+            first_err.get_or_insert(e);
+        }
+    }
+    if let Err(e) = std::fs::remove_dir(path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            first_err.get_or_insert(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
 }
 
 /// Clears the read-only attribute (and ensures owner write permission on Unix)
