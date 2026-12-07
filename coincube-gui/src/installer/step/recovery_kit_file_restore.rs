@@ -544,6 +544,7 @@ impl Step for RecoveryKitFileRestoreStep {
             self.ui_instance,
             &header.cube_id,
             Some(sha256::Hash::hash(&self.kit.bytes).to_string()),
+            None,
             input,
         )
     }

@@ -9,6 +9,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { scopedRecoveryCredentials } from './recovery_credentials.mjs';
 
 const BOOT_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 const MAX_RECEIPT_BYTES = 4096;
@@ -98,8 +99,11 @@ export function sameProtectedKit(layout, fixture, instance) {
     (instance === undefined || kit.instance === instance) &&
     kit.cube_sha256 === createHash('sha256').update(fixture.cubeId).digest('hex') &&
     (fixture.chain === 'testnet4'
-      ? SHA256.test(fixture.fileSha256) && kit.file_sha256 === fixture.fileSha256
-      : fixture.fileSha256 === null && kit.file_sha256 === null));
+      ? SHA256.test(fixture.fileSha256) && kit.file_sha256 === fixture.fileSha256 &&
+        kit.connect_kit_sha256 === null
+      : fixture.fileSha256 === null && kit.file_sha256 === null &&
+        SHA256.test(fixture.connectKitSha256) &&
+        kit.connect_kit_sha256 === (layout.stage === 'restore_kit_opened' ? fixture.connectKitSha256 : null)));
 }
 
 function atTransitionStart(transition, layout) {
@@ -235,10 +239,11 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
 
   let inUse = false;
   let protectedAttempted = false;
-  async function openProtectedKit(fixture, readCredential) {
+  async function openProtectedKit(fixture, credentials) {
     requireControl(fixture && ['testnet4', 'bitcoin-blake2b-testnet4'].includes(fixture.chain));
-    fixture = Object.freeze({chain: fixture.chain, cubeId: fixture.cubeId, fileSha256: fixture.fileSha256});
-    requireControl(!inUse && !protectedAttempted && typeof readCredential === 'function' &&
+    fixture = Object.freeze({chain: fixture.chain, cubeId: fixture.cubeId,
+      fileSha256: fixture.fileSha256, connectKitSha256: fixture.connectKitSha256});
+    requireControl(!inUse && !protectedAttempted && scopedRecoveryCredentials(credentials, fixture.chain, root) &&
       path.basename(profile) === 'restored' && path.basename(root) === fixture.chain);
     inUse = true;
     let password;
@@ -267,7 +272,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       }
       requireControl(passwordLayout(await ensureReceivingWindow(), true).controls[field].focused);
       protectedAttempted = true;
-      password = await readCredential();
+      password = await credentials.read('recovery_password');
       requireControl(Buffer.isBuffer(password) && password.length >= 16 && password.length <= 128 &&
         password.every(byte => byte >= 0x21 && byte <= 0x7e));
 
@@ -290,7 +295,8 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
         const result = await sample();
         if (observedAfterAction(result, entered, submittedAt) && result.layout.stage === 'restore_kit_opened') {
           requireControl(sameProtectedKit(result.layout, fixture, instance));
-          return Object.freeze({chain: fixture.chain, kit_opened: true});
+          return Object.freeze({chain: fixture.chain, kit_opened: true,
+            connect_kit_sha256: result.layout.kit_restore.connect_kit_sha256});
         }
         if (result.layout.kit_restore && !sameProtectedKit(result.layout, fixture, instance)) {
           requireControl(false);

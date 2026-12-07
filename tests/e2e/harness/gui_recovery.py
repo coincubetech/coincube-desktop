@@ -31,7 +31,7 @@ REPLY_FIELDS = {
     "backup": {"product_flow", "has_encrypted_seed", "has_encrypted_descriptor", "identity_sha256"},
     "exit_original": {"process", "exited_normally", "process_absent", "hot_cache_absent"},
     "exclude_original_cache": {"method", "service", "account", "original_record_absent", "other_records_unchanged", "fixture_owned", "funded", "full_kit_sha256", "isolation_receipt_sha256"},
-    "restore": {"new_pin_distinct", "full_kit_sha256", "cube_open", "vault_open", "original_process_absent", "process"},
+    "restore": {"new_pin_distinct", "full_kit_sha256", "cube_open", "vault_open", "original_process_absent", "process", "connect_kit_sha256"},
     "restart": {"process", "previous_process_absent", "exited_normally", "locked_cube_visible"},
     "wrong_pin": {"wrong_pin_refused", "cube_open", "fixture_unchanged", "process"},
     "unlock": {"process", "new_pin_used", "cube_open", "vault_open"},
@@ -263,6 +263,10 @@ class GuiRecovery:
             require(len(envelope) >= 52 and envelope[0] in (1, 2) and envelope[1] == 1, "FULL_KIT")
         require(kit["encrypted_seed"] != kit["encrypted_descriptor"], "FULL_KIT")
         self.save(chain, "kit_sha256", digest(kit))
+        if chain == "bitcoin-blake2b-testnet4":
+            # Match the native download proof over both authenticated wire fields.
+            ciphertext_pair = "\0".join((kit["encrypted_seed"], kit["encrypted_descriptor"]))
+            self.save(chain, "connect_kit_sha256", hashlib.sha256(ciphertext_pair.encode("ascii")).hexdigest())
 
     def stage_exit_original(self, chain):
         reply = self.request(chain, "exit_original")
@@ -296,6 +300,9 @@ class GuiRecovery:
         require(self.state(chain).get("cache_isolation", {}).get("original_record_absent") is True, "CACHE_ISOLATION")
         require(not (self.directory(chain) / "restored").exists(), "RESTORE_NOT_ABSENT")
         reply = self.request(chain, "restore"); directory = self.directory(chain)
+        if chain == "bitcoin-blake2b-testnet4":
+            expected = self.state(chain).get("connect_kit_sha256")
+            require(expected is not None and reply.get("connect_kit_sha256") == expected, "CONNECT_BACKUP_IDENTITY")
         identity = read_identity(directory / "restored-identity.json", chain)
         require(identity == self.state(chain)["identity"] and reply.get("new_pin_distinct") is True
                 and reply.get("full_kit_sha256") == self.state(chain)["kit_sha256"]

@@ -156,6 +156,7 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
   need(['git@github.com:coincubetech/coincube-desktop.git','https://github.com/coincubetech/coincube-desktop.git'].includes((await git(['remote','get-url','origin'])).trim()));
   need(fileURLToPath(import.meta.url) === path.join(checkout,'tests/e2e/cua/session.mjs'));
   const sources = ['tests/e2e/cua/session.mjs', 'tests/e2e/cua/clock.mjs', 'tests/e2e/cua/gate.mjs',
+    'tests/e2e/cua/recovery_controls.mjs', 'tests/e2e/cua/recovery_credentials.mjs',
     'tests/e2e/harness/gui_session.py', 'tests/e2e/harness/gui_recovery.py', 'tests/e2e/run'];
   if (recovered !== undefined) sources.push('tests/e2e/harness/recovered_handoff.py',
     'tests/e2e/harness/recovered_route.py', 'tests/e2e/harness/gui_verify.py');

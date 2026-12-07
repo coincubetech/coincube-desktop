@@ -230,7 +230,12 @@ class OfflineWorker:
         elif stage == 'restore':
             Path(request['restored_profile']).mkdir(mode=0o700)
             atomic_write(root / 'restored-identity.json', json.dumps(identity).encode())
-            reply.update(new_pin_distinct=True, full_kit_sha256=digest(json.loads(private_read(root / 'encrypted-kit.json'))), cube_open=True, vault_open=True, original_process_absent=True, process=proc('restore'))
+            kit = json.loads(private_read(root / 'encrypted-kit.json'))
+            reply.update(new_pin_distinct=True, full_kit_sha256=digest(kit), cube_open=True, vault_open=True,
+                         original_process_absent=True, process=proc('restore'))
+            if chain == 'bitcoin-blake2b-testnet4':
+                pair = "\0".join((kit['encrypted_seed'], kit['encrypted_descriptor']))
+                reply['connect_kit_sha256'] = hashlib.sha256(pair.encode("ascii")).hexdigest()
         elif stage == 'restart': reply.update(process=proc('restart'), previous_process_absent=True, exited_normally=True, locked_cube_visible=True)
         elif stage == 'wrong_pin': reply.update(wrong_pin_refused=True, cube_open=False, fixture_unchanged=True, process=proc('restart'))
         elif stage == 'unlock':
@@ -565,3 +570,22 @@ def test_restored_issuer_receipt_binds_the_exact_bearer_before_rest(monkeypatch,
     expected = SentToProduction if tamper is None else Failed
     with pytest.raises(expected):
         handoff.desktop_account(profile, {"chain": chain}, {"account_email": account["email"]}, proof)
+
+
+@pytest.mark.parametrize("download_digest", [None, "0" * 64])
+def test_blake2b_restore_requires_a_proof_of_both_original_ciphertexts(config, tmp_path, download_digest):
+    chain = "bitcoin-blake2b-testnet4"
+
+    def mutate(request, reply):
+        if request["stage"] == "restore":
+            reply["connect_kit_sha256"] = download_digest
+
+    runner = gui.GuiRecovery(config, tmp_path / "run", worker=OfflineWorker(mutate), offline=True)
+    try:
+        for stage in gui.STAGES[:gui.STAGES.index("restore")]:
+            runner.run(chain, stage)
+        with pytest.raises(Failed, match="CONNECT_BACKUP_IDENTITY"):
+            runner.run(chain, "restore")
+        assert "restore" not in runner.completed[chain]
+    finally:
+        runner.close()

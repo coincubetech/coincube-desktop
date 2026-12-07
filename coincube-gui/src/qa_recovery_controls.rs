@@ -479,6 +479,7 @@ pub struct KitRestore {
     instance: u64,
     cube_sha256: String,
     file_sha256: Option<String>,
+    connect_kit_sha256: Option<String>,
     password_empty: Option<bool>,
     #[serde(skip)]
     input: Option<Id>,
@@ -489,6 +490,7 @@ impl KitRestore {
         instance: u64,
         cube: &str,
         file_sha256: Option<String>,
+        connect_kit_sha256: Option<String>,
         input: Option<(String, bool)>,
     ) -> Option<Self> {
         let uuid = uuid::Uuid::parse_str(cube).ok()?;
@@ -503,6 +505,7 @@ impl KitRestore {
             instance,
             cube_sha256: sha256::Hash::hash(cube.as_bytes()).to_string(),
             file_sha256,
+            connect_kit_sha256,
             password_empty,
             input,
         })

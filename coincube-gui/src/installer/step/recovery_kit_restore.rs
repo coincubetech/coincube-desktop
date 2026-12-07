@@ -286,6 +286,8 @@ pub struct RecoveryKitRestoreStep {
     preselect_uuid: Option<String>,
     client: CoincubeClient,
     phase: Phase,
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    qa_connect_kit_sha256: Option<String>,
     /// Bumped every time a Cube list is loaded or the flow restarts. A
     /// row retry carries the value it started under, so a reply that
     /// lands after the list was reloaded (or the user left the picker
@@ -323,6 +325,8 @@ impl RecoveryKitRestoreStep {
             preselect_uuid,
             client: CoincubeClient::new(),
             phase: Phase::Email,
+            #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+            qa_connect_kit_sha256: None,
             picker_load: 0,
             error_stage: crate::installer::RestoreStage::SignIn,
             email: form::Value {
@@ -363,6 +367,10 @@ impl RecoveryKitRestoreStep {
             self.error_stage = self.stage();
         }
         self.phase = phase;
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        {
+            self.qa_connect_kit_sha256 = None;
+        }
         self.error = None;
     }
 
@@ -458,9 +466,7 @@ impl RecoveryKitRestoreStep {
                 // variants like `RateLimited` / `Api` / `NotFound` /
                 // `BlobParse`. Stringifying here would collapse them
                 // into an untyped bag and force the wrong UX.
-                fetch_and_decrypt_wallet_kit(&client, cube_id, &password)
-                    .await
-                    .map(|RecoveredKit { seed, wallet }| (seed, wallet))
+                fetch_and_decrypt_wallet_kit(&client, cube_id, &password).await
             },
             |res| Message::RecoveryKitRestore(RecoveryKitRestoreMsg::DecryptResult(res)),
         )
@@ -618,10 +624,7 @@ impl RecoveryKitRestoreStep {
         self.decrypt_task(cube_id)
     }
 
-    fn handle_decrypt_result(
-        &mut self,
-        res: Result<(Option<SeedBlob>, Option<RecoveredWalletBlob>), RestoreError>,
-    ) -> Task<Message> {
+    fn handle_decrypt_result(&mut self, res: Result<RecoveredKit, RestoreError>) -> Task<Message> {
         self.processing = false;
         let Phase::Decrypting { selected } = &self.phase else {
             // Message arrived after the user navigated away —
@@ -630,7 +633,12 @@ impl RecoveryKitRestoreStep {
         };
         let selected = selected.clone();
         match res {
-            Ok((seed, descriptor)) => {
+            Ok(RecoveredKit {
+                seed,
+                wallet: descriptor,
+                #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+                qa_connect_kit_sha256,
+            }) => {
                 // Validate we actually got the half we need.
                 let missing_half = match self.scope {
                     RestoreScope::Full => seed.is_none(),
@@ -667,6 +675,10 @@ impl RecoveryKitRestoreStep {
                     seed,
                     descriptor,
                 });
+                #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+                {
+                    self.qa_connect_kit_sha256 = qa_connect_kit_sha256;
+                }
                 // Let the user review the matched Cube and network
                 // before the installer's Next action applies the kit.
                 Task::none()
@@ -1146,7 +1158,7 @@ impl Step for RecoveryKitRestoreStep {
         {
             return None;
         }
-        let (selected, input) = match &self.phase {
+        let (selected, input, connect_kit_sha256) = match &self.phase {
             Phase::PasswordEntry {
                 selected,
                 attempts: 0,
@@ -1159,18 +1171,25 @@ impl Step for RecoveryKitRestoreStep {
                     ),
                     self.password.is_empty(),
                 )),
+                None,
             ),
             Phase::Ready {
                 selected,
                 seed: Some(_),
                 descriptor: Some(RecoveredWalletBlob::Vault(_)),
-            } => (selected, None),
+            } => (selected, None, Some(self.qa_connect_kit_sha256.clone()?)),
             _ => return None,
         };
         if selected.network != self.network_filter {
             return None;
         }
-        crate::qa_recovery_controls::KitRestore::new(self.ui_instance, &selected.uuid, None, input)
+        crate::qa_recovery_controls::KitRestore::new(
+            self.ui_instance,
+            &selected.uuid,
+            None,
+            connect_kit_sha256,
+            input,
+        )
     }
 
     fn restore_stage(&self) -> Option<crate::installer::RestoreStage> {
@@ -2981,10 +3000,12 @@ pub(crate) mod tests {
 
         let task = step.update(
             &mut hws,
-            Message::RecoveryKitRestore(RecoveryKitRestoreMsg::DecryptResult(Ok((
-                Some(seed),
-                None,
-            )))),
+            Message::RecoveryKitRestore(RecoveryKitRestoreMsg::DecryptResult(Ok(RecoveredKit {
+                seed: Some(seed),
+                wallet: None,
+                #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+                qa_connect_kit_sha256: None,
+            }))),
         );
         assert!(iced_runtime::task::into_stream(task).is_none());
         assert!(

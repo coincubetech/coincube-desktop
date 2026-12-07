@@ -154,12 +154,17 @@ the signed restored profile, focused field, expected Cube and chain match.
 For a local kit it also checks the hash of the selected encrypted file. The
 driver clears its buffer after typing and requires the app to show that the
 selected Cube's full kit opened. The observation exposes no AX contents or
-credential bytes. Live Blake2b acceptance still needs to bind the downloaded
-encrypted kit bytes to the original backup.
+credential bytes. For Blake2b, the native restore reports a SHA-256 digest of
+the encrypted seed and descriptor exactly as downloaded, in that order with a
+NUL delimiter. The strict runner compares the digest to the ciphertext pair
+captured during the original backup.
 
-A source-owned Keychain provider and the remaining create, factor isolation,
-PIN, installer and signed-export actions still need to be connected to the
-authenticated session. The current session stays closed to live acceptance.
+The protected password action accepts only the disposable credential provider
+for that chain's case directory. It uses the existing source-pinned, team-signed
+native companion and macOS Data Protection Keychain. Credentials and the
+session capability travel over bounded anonymous pipes. The authenticated
+session still needs the create, factor isolation, PIN, installer and
+signed-export actions before it can accept a live run.
 The protected export reply can carry a digest of the app's production issuer
 receipt. Both handoff consumers check that receipt against the current bearer
 and chain before making authenticated requests.

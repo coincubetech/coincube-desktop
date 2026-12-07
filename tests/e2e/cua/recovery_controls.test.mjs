@@ -191,15 +191,31 @@ test('binds protected input to the exact Cube, chain, file and installer instanc
   const fileSha256 = 'a'.repeat(64);
   const fixture = {chain: 'testnet4', cubeId, fileSha256};
   const kit = {instance: 4, cube_sha256: createHash('sha256').update(cubeId).digest('hex'),
-    file_sha256: fileSha256, password_empty: true};
+    file_sha256: fileSha256, password_empty: true, connect_kit_sha256: null};
   const state = {chain: 'testnet4', kit_restore: kit};
   assert.equal(sameProtectedKit(state, fixture, 4), true);
   assert.equal(sameProtectedKit(state, fixture, 5), false);
   assert.equal(sameProtectedKit(state, {...fixture, fileSha256: 'b'.repeat(64)}), false);
   assert.equal(sameProtectedKit(state, {...fixture, cubeId: '00cd8c28-535a-46f6-be4f-7ed21da36c2d'}), false);
   const cloudState = {chain: 'bitcoin_blake2b_testnet4', kit_restore: {...kit, file_sha256: null}};
-  const cloud = {...fixture, chain: 'bitcoin-blake2b-testnet4', fileSha256: null};
+  const cloud = {...fixture, chain: 'bitcoin-blake2b-testnet4', fileSha256: null,
+    connectKitSha256: 'd'.repeat(64)};
   assert.equal(sameProtectedKit(cloudState, cloud, 4), true);
   assert.equal(sameProtectedKit(cloudState, fixture, 4), false);
   assert.equal(sameProtectedKit(cloudState, {...cloud, fileSha256}, 4), false);
+});
+
+test('refuses a different encrypted Blake2b backup for the same Cube', () => {
+  const cubeId = '150dbca2-551d-4828-8d93-664857c1a750';
+  const connectKitSha256 = 'd'.repeat(64);
+  const fixture = {chain: 'bitcoin-blake2b-testnet4', cubeId, fileSha256: null, connectKitSha256};
+  const layout = {chain: 'bitcoin_blake2b_testnet4', stage: 'restore_kit_opened',
+    kit_restore: {instance: 4, cube_sha256: createHash('sha256').update(cubeId).digest('hex'),
+      file_sha256: null, password_empty: null, connect_kit_sha256: connectKitSha256}};
+  assert.equal(sameProtectedKit(layout, fixture, 4), true);
+  assert.equal(sameProtectedKit({...layout, kit_restore: {...layout.kit_restore,
+    connect_kit_sha256: 'e'.repeat(64)}}, fixture, 4), false);
+  assert.equal(sameProtectedKit({...layout, kit_restore: {...layout.kit_restore,
+    connect_kit_sha256: null}}, fixture, 4), false);
+  assert.equal(sameProtectedKit(layout, {...fixture, connectKitSha256: null}, 4), false);
 });
