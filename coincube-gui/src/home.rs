@@ -6218,10 +6218,13 @@ impl Home {
         if self.showing_create_journey() && testnet {
             if self.restore_hub
                 && !self.restore_phone
-                && self.restore_kit_file.is_none()
                 && !matches!(self.state, State::CreationBackup(_))
             {
-                return Stage::RestoreHub;
+                return match (self.network, self.restore_kit_file.is_some()) {
+                    (_, false) => Stage::RestoreHub,
+                    (ChainId::Testnet4, true) => Stage::RestoreKitFile,
+                    _ => Stage::Unavailable,
+                };
             }
             if matches!(
                 self.state,
@@ -11401,6 +11404,25 @@ mod tests {
         let hub = mapped_roles(home.qa_public_recovery_stage(), home.view()).await;
         assert!(hub.contains(&"restore_kit_file"), "{:?}", hub);
         assert!(!hub.contains(&"create_cube"));
+        drop(home.update(Message::View(ViewMessage::RestoreKitFile(
+            KitFileMessage::Show,
+        ))));
+        assert!(matches!(
+            home.qa_public_recovery_stage(),
+            crate::qa_recovery_controls::Stage::RestoreKitFile
+        ));
+
+        // Blake2b's ordinary file row is disabled in the native view. Only
+        // the Connect entry can start a Recovery Kit restore on that chain.
+        home.network = ChainId::BitcoinBlake2bTestnet4;
+        home.restore_kit_file = None;
+        let blake2b_hub = mapped_roles(home.qa_public_recovery_stage(), home.view()).await;
+        assert!(
+            blake2b_hub.contains(&"restore_kit_connect"),
+            "{:?}",
+            blake2b_hub
+        );
+        assert!(!blake2b_hub.contains(&"restore_kit_file"));
 
         home.network = ChainId::Bitcoin;
         assert!(mapped_roles(home.qa_public_recovery_stage(), home.view())

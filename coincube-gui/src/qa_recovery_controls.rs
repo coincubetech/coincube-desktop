@@ -200,6 +200,9 @@ pub enum Stage {
     NetworkMenu,
     Preferences,
     RestoreHub,
+    RestoreKitFile,
+    RestoreConnectSignIn,
+    RestoreConnectKit,
     CreateForm,
     CreateBackupChoice,
 }
@@ -207,7 +210,10 @@ pub enum Stage {
 impl Stage {
     fn selectors(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Unavailable => &[],
+            Self::Unavailable
+            | Self::RestoreKitFile
+            | Self::RestoreConnectSignIn
+            | Self::RestoreConnectKit => &[],
             Self::ColdcardAdvisory | Self::BitboxAdvisory => &[(
                 "tenshu.launcher.advisory.acknowledge",
                 "acknowledge_advisory",
@@ -241,6 +247,7 @@ impl Stage {
             ],
             Self::RestoreHub => &[
                 ("tenshu.restore:start:kit-file", "restore_kit_file"),
+                ("tenshu.restore:start:kit", "restore_kit_connect"),
                 ("tenshu.restore:advanced", "advanced_restore"),
             ],
             Self::CreateForm => &[

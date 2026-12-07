@@ -168,3 +168,19 @@ test('a later sequence cannot report a state captured before the input completes
   assert.equal(observedAfterAction({sequence: 10, captured_unix_ms: 1201, written_unix_ms: 1201}, before, completed), false);
   assert.equal(observedAfterAction({sequence: 12, captured_unix_ms: 1201, written_unix_ms: 1201}, before, completed), true);
 });
+
+
+test('restore entry is verified on the selected chain using that chain’s actual path', () => {
+  const bitcoin = {stage: 'restore_hub', chain: 'testnet4'};
+  const blake2b = {stage: 'restore_hub', chain: 'bitcoin_blake2b_testnet4'};
+  const file = {...bitcoin, stage: 'restore_kit_file'};
+  const signIn = {...blake2b, stage: 'restore_connect_sign_in'};
+  const connect = {...blake2b, stage: 'restore_connect_kit'};
+  assert.equal(observedTransition('open_testnet4_kit_file', bitcoin, file), true);
+  assert.equal(observedTransition('open_testnet4_kit_file', blake2b, file), false);
+  assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, signIn), true);
+  assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, connect), true);
+  assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, file), false);
+  assert.equal(observedTransition('open_blake2b_connect_kit', bitcoin, connect), false);
+  assert.equal(observedTransition('open_blake2b_connect_kit', blake2b, {...connect, chain: bitcoin.chain}), false);
+});

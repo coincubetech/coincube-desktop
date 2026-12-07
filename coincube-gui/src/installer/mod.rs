@@ -784,6 +784,22 @@ pub struct Installer {
 }
 
 impl Installer {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_blake2b_connect_kit_open(&self) -> bool {
+        matches!(
+            self.restore,
+            Some((
+                RestorePath::Kit,
+                crate::chain::ChainId::BitcoinBlake2bTestnet4
+            ))
+        ) && self.steps.get(self.current).is_some_and(|step| {
+            matches!(
+                step.restore_stage(),
+                Some(RestoreStage::SignIn | RestoreStage::Cube | RestoreStage::Password)
+            )
+        })
+    }
+
     fn previous(&mut self) -> Task<Message> {
         #[cfg(feature = "mcp-proposals")]
         if let Some(session) = &self.context.mcp_proposal {

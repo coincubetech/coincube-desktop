@@ -4491,7 +4491,21 @@ impl GUI {
         &self,
     ) -> (crate::qa_recovery_controls::Stage, Option<&'static str>) {
         use crate::qa_recovery_controls::Stage;
-        if self.connect_sheet.is_some() {
+        let tab = self
+            .visible_pane()
+            .and_then(|(_, pane)| pane.tabs.get(pane.focused_tab));
+        if let Some(sheet) = &self.connect_sheet {
+            if self.overlay_origin_is_current(&sheet.origin)
+                && matches!(tab.map(|tab| &tab.state), Some(tab::State::Home(home))
+                    if matches!(home.qa_public_recovery_stage(), Stage::RestoreHub)
+                        && home.qa_public_recovery_chain() == Some("bitcoin_blake2b_testnet4")
+                        && !home.connect_account.is_authenticated())
+            {
+                return (
+                    Stage::RestoreConnectSignIn,
+                    Some("bitcoin_blake2b_testnet4"),
+                );
+            }
             return (Stage::Unavailable, None);
         }
         if let Some(sheet) = &self.preferences_sheet {
@@ -4499,17 +4513,14 @@ impl GUI {
                 return (Stage::Preferences, None);
             }
         }
-        let tab = self
-            .panes
-            .iter()
-            .find(|(id, _)| Some(**id) == self.focus)
-            .or_else(|| self.panes.iter().next())
-            .and_then(|(_, pane)| pane.tabs.get(pane.focused_tab));
         match tab.map(|tab| &tab.state) {
             Some(tab::State::Home(home)) => (
                 home.qa_public_recovery_stage(),
                 home.qa_public_recovery_chain(),
             ),
+            Some(tab::State::Installer(installer)) if installer.qa_blake2b_connect_kit_open() => {
+                (Stage::RestoreConnectKit, Some("bitcoin_blake2b_testnet4"))
+            }
             _ => (Stage::Unavailable, None),
         }
     }

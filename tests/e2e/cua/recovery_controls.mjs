@@ -35,6 +35,15 @@ const NAVIGATION = Object.freeze({
   create_cube: { from: 'launcher', to: 'create_form' },
   close_create: { from: 'create_form', to: 'launcher' },
   open_restore: { from: 'launcher', to: 'restore_hub' },
+  open_testnet4_kit_file: {
+    from: 'restore_hub', fromChain: 'testnet4', to: 'restore_kit_file', chain: 'testnet4',
+    target: 'restore_kit_file',
+  },
+  open_blake2b_connect_kit: {
+    from: 'restore_hub', fromChain: 'bitcoin_blake2b_testnet4',
+    to: ['restore_connect_sign_in', 'restore_connect_kit'], chain: 'bitcoin_blake2b_testnet4',
+    target: 'restore_kit_connect',
+  },
 });
 const execute = promisify(execFile);
 
@@ -77,10 +86,14 @@ async function observe(profile, pid) {
   }
 }
 
+function atTransitionStart(transition, layout) {
+  return layout.stage === transition.from && (!transition.fromChain || layout.chain === transition.fromChain);
+}
+
 export function observedTransition(role, before, after) {
   const transition = Object.hasOwn(NAVIGATION, role) && NAVIGATION[role];
-  return Boolean(transition && before.stage === transition.from && after.stage === transition.to &&
-    (!transition.chain || after.chain === transition.chain) &&
+  return Boolean(transition && atTransitionStart(transition, before) &&
+    [transition.to].flat().includes(after.stage) && (!transition.chain || after.chain === transition.chain) &&
     (!transition.enables || (before[transition.enables] === false && after[transition.enables] === true)) &&
     (!transition.reveals || (!before.controls[transition.reveals] && after.controls[transition.reveals])));
 }
@@ -213,7 +226,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       const control = transition.target ?? role;
       async function interact(action, beforePress, afterPress = () => true) {
         const before = await ensureReceivingWindow();
-        requireControl(before.layout.stage === transition.from && beforePress(before.layout));
+        requireControl(atTransitionStart(transition, before.layout) && beforePress(before.layout));
         await action(before.layout);
         const completedAt = Date.now();
         await app.getAXState({emit: false});
@@ -236,16 +249,16 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
         }
       }
       for (let steps = 0; steps < MAX_FOCUS_STEPS; steps++) {
-        requireControl(layout.stage === transition.from && typeof layout.controls[control]?.focused === 'boolean');
+        requireControl(atTransitionStart(transition, layout) && typeof layout.controls[control]?.focused === 'boolean');
         if (layout.controls[control].focused) {
-          await interact(
+          const observed = await interact(
             () => app.pressKey('Return'),
             before => before.controls[control]?.focused === true &&
               (!transition.enables || before[transition.enables] === false) &&
               (!transition.reveals || !before.controls[transition.reveals]),
             (before, after) => observedTransition(role, before, after),
           );
-          return Object.freeze({role, from: transition.from, to: transition.to});
+          return Object.freeze({role, from: transition.from, to: observed.stage});
         }
         layout = await interact(
           () => app.pressKey('Tab'),
