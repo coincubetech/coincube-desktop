@@ -3,9 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {execFile, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {canonical,encode,decode,AX_MAPPINGS_READY,RUNNER_ENV,recoveryArguments,startupWatchdogDelay,stopOwned} from './session.mjs';
+import {fileURLToPath, pathToFileURL} from 'node:url';
+import {promisify} from 'node:util';
+import {canonical,encode,decode,AX_MAPPINGS_READY,RUNNER_ENV,pinnedSources,recoveryArguments,startupWatchdogDelay,stopOwned} from './session.mjs';
 const key=Buffer.from('unit-test-only-authentication-key!');
 test('canonical authenticated frame and cross-key/sequence refusal',()=>{
  const raw=encode(key,1,'connect',{nonce:'public'}).trimEnd();
@@ -109,6 +111,74 @@ test('recovered launcher passes only the approved private aggregate arguments', 
   await assert.rejects(recoveryArguments(root, '/gui.json', gui, {...options, confirm:false}));
   await fs.chmod(nodes, 0o644);
   await assert.rejects(recoveryArguments(root, '/gui.json', gui, options));
+ } finally {
+  await fs.rm(root, {recursive:true, force:true});
+ }
+});
+
+test('recovered launcher pins broadcast, client, and USB lease modules and refuses skip-worktree edits', async () => {
+ const extra = [
+  'tests/e2e/harness/two_chain_broadcast.py',
+  'tests/e2e/harness/clients.py',
+  'tests/e2e/harness/android_phone.py',
+ ];
+ const base = pinnedSources(undefined);
+ const recovered = pinnedSources({confirm:true, mobile_config:'/m.json', mobile_directory:'/m', nodes_config:'/n.json'});
+ for (const relative of extra) {
+  assert.ok(!base.includes(relative), `base pin unexpectedly included ${relative}`);
+  assert.ok(recovered.includes(relative), `recovered pin missing ${relative}`);
+ }
+
+ const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'coincube-cua-pin-'));
+ try {
+  const repo = path.join(root, 'repo');
+  const cuaDir = path.dirname(fileURLToPath(import.meta.url));
+  const git = args => promisify(execFile)('/usr/bin/git', args, {cwd:repo});
+  await fs.mkdir(path.join(repo, 'tests/e2e/cua'), {recursive:true});
+  await fs.mkdir(path.join(repo, 'tests/e2e/harness'), {recursive:true});
+  for (const name of ['session.mjs', 'clock.mjs', 'gate.mjs']) {
+   await fs.copyFile(path.join(cuaDir, name), path.join(repo, 'tests/e2e/cua', name));
+  }
+  for (const relative of recovered) {
+   if (relative.startsWith('tests/e2e/cua/')) continue;
+   await fs.writeFile(path.join(repo, relative), `# fixture ${relative}\n`);
+  }
+  await git(['init']);
+  await git(['config', 'user.name', 'Test']);
+  await git(['config', 'user.email', 'test@example.test']);
+  await git(['remote', 'add', 'origin', 'https://github.com/coincubetech/coincube-desktop.git']);
+  await git(['add', '.']);
+  await git(['commit', '-m', 'fixture']);
+  const revision = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+
+  const configPath = path.join(root, 'gui.json');
+  await fs.writeFile(configPath, '{not-json', {mode:0o600});
+  const {startSession} = await import(pathToFileURL(path.join(repo, 'tests/e2e/cua/session.mjs')).href);
+  const args = {
+   cua: {getApp() {}},
+   checkout: repo,
+   configPath,
+   runDirectory: path.join(root, 'run'),
+   permit: {
+    duration_ms: 60000,
+    end_wall_ms: Date.now() + 60000,
+    end_CLOCK_MONOTONIC_ms: 60000,
+    revision,
+   },
+   recovered: {confirm:true, mobile_config:'/m.json', mobile_directory:'/m', nodes_config:'/n.json'},
+  };
+  await assert.rejects(startSession(args), SyntaxError);
+
+  for (const relative of extra) {
+   const target = path.join(repo, relative);
+   const original = await fs.readFile(target, 'utf8');
+   await git(['update-index', '--skip-worktree', relative]);
+   await fs.writeFile(target, original + '# tampered\n');
+   assert.equal((await git(['status', '--porcelain'])).stdout.trim(), '');
+   await assert.rejects(startSession(args), /gui_session_refused/);
+   await fs.writeFile(target, original);
+   await git(['update-index', '--no-skip-worktree', relative]);
+  }
  } finally {
   await fs.rm(root, {recursive:true, force:true});
  }
