@@ -200,6 +200,17 @@ impl std::fmt::Debug for VerifiedDecoyUnlock {
 }
 
 impl VerifiedDecoyUnlock {
+    pub(crate) fn from_verified_decoy(
+        root: std::path::PathBuf,
+        cube_id: String,
+        chain: crate::chain::ChainId,
+        decoy_cube_id: String,
+        account_id: Option<String>,
+        signer: Box<coincube_core::signer::MasterSigner>,
+    ) -> Self {
+        Self::from_classification(root, cube_id, chain, decoy_cube_id, account_id, signer)
+    }
+
     fn from_classification(
         root: std::path::PathBuf,
         cube_id: String,
@@ -351,6 +362,12 @@ impl PinEntry {
 
     pub fn cube(&self) -> &CubeSettings {
         &self.cube
+    }
+
+    /// Keeps the unlock spinner active while Stealth Decoy Session activation
+    /// finishes selective real-Cube teardown and opens the Decoy Cube directly.
+    pub(crate) fn keep_loading(&mut self) {
+        self.loading = true;
     }
 
     /// The loading view a submitted PIN puts up, without classifying one.

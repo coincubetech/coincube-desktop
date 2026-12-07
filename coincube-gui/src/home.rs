@@ -4630,6 +4630,16 @@ impl Home {
     fn show_delete_modal(&mut self, i: usize) -> Task<Message> {
         if let State::Cubes { cubes, .. } = &self.state {
             if let Some(cube) = cubes.get(i) {
+                if crate::services::duress::decoy::active_decoy_cube_id(self.datadir_path.path())
+                    .as_deref()
+                    == Some(cube.id.as_str())
+                {
+                    self.error = Some(
+                        "This Cube is currently busy and can't be removed right now. Try again later."
+                            .to_string(),
+                    );
+                    return Task::none();
+                }
                 let wallet_datadir = self.datadir_path.network_directory(cube.network);
                 let config_path = wallet_datadir.path().join(app::config::DEFAULT_FILE_NAME);
 
@@ -10212,6 +10222,17 @@ impl DeleteCubeModal {
     /// The confirmed delete, once the PIN or passkey is accepted and no daemon
     /// of this Cube is still stopping.
     fn delete(&mut self) -> Task<Message> {
+        // Protect an active Decoy Cube from deletion so a Stealth Decoy Session
+        // cannot strand itself in `State::NoCube`, using mundane copy with zero
+        // duress telltales.
+        if crate::services::duress::decoy::active_decoy_cube_id(&self.datadir_root).as_deref()
+            == Some(self.cube.id.as_str())
+        {
+            self.warning = Some(DeleteError::Io(std::io::Error::other(
+                "This Cube is currently busy and can't be removed right now. Try again later.",
+            )));
+            return Task::none();
+        }
         // Never remove a directory a daemon may still write to, and never wait
         // for one here on the UI thread.
         if crate::daemon::stopping::any_stopping(&self.daemon_directories()) {
@@ -21082,5 +21103,80 @@ mod chain_identity_open_tests {
         assert!(acct.tokens.access_token.is_empty());
         assert!(acct.tokens.refresh_token.is_empty());
         assert_eq!(acct.tokens.expires_at, 0);
+    }
+
+    #[test]
+    fn delete_cube_modal_blocks_deleting_active_decoy_cube_with_mundane_copy() {
+        use crate::app::settings::CubeSettings;
+        use crate::chain::ChainId;
+        use crate::services::duress::DuressLocalState;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_session_active: true,
+            decoy_cube_id: Some("decoy-cube-protected".into()),
+            ..Default::default()
+        }
+        .save(root.path())
+        .unwrap();
+
+        let decoy_cube = CubeSettings::new_with_raw_id(
+            "decoy-cube-protected".into(),
+            "Spending".into(),
+            ChainId::Bitcoin,
+        );
+        let (mut home, _) = Home::new(
+            datadir.clone(),
+            Some(coincube_core::miniscript::bitcoin::Network::Bitcoin),
+        );
+        home.state = State::Cubes {
+            cubes: vec![decoy_cube.clone()],
+            create_cube: false,
+            source: ChainId::Bitcoin,
+        };
+
+        // 1. `show_delete_modal` blocks opening the delete modal for the active Decoy Cube.
+        let _ = home.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ShowModal(0),
+        )));
+        assert!(
+            home.delete_cube_modal.is_none(),
+            "active Decoy Cube must not open delete modal"
+        );
+        let err = home
+            .error
+            .as_deref()
+            .expect("mundane error should be surfaced");
+        assert!(
+            !err.to_ascii_lowercase().contains("duress")
+                && !err.to_ascii_lowercase().contains("decoy"),
+            "error copy must contain zero duress/decoy telltales: {}",
+            err
+        );
+
+        // 2. Direct `DeleteCubeModal::delete` also refuses defensively.
+        let mut modal = DeleteCubeModal::new(
+            decoy_cube,
+            datadir.network_directory(ChainId::Bitcoin),
+            root.path().to_path_buf(),
+            None,
+            Some(false),
+            false,
+        );
+        let _ = modal.delete();
+        let modal_err = modal
+            .warning
+            .as_ref()
+            .expect("DeleteCubeModal::delete must refuse active Decoy Cube")
+            .to_string();
+        assert!(
+            !modal_err.to_ascii_lowercase().contains("duress")
+                && !modal_err.to_ascii_lowercase().contains("decoy"),
+            "modal error copy must contain zero duress/decoy telltales: {}",
+            modal_err
+        );
     }
 }

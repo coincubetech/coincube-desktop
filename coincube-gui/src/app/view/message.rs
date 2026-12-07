@@ -280,6 +280,10 @@ pub enum Message {
     /// checks the originating App/Cube before invoking the same local wipe
     /// orchestrator used by ordinary PIN unlock; no seed travels in this event.
     DuressActivateLocal(crate::services::unlock::throttle::VerifiedSeedExportDuress),
+    /// A settings or cross-Cube transfer PIN trial opened a Duress v2 Decoy
+    /// slot (`CCDC1\0`). The GUI intercepts this and enters Stealth Decoy
+    /// Session Mode — NEVER loud wipe / `State::DuressActive`.
+    DuressActivateDecoy(crate::pin_entry::VerifiedDecoyUnlock),
     /// Vault creation's "Update your Recovery Kit" step (CDSK-34).
     VaultKit(crate::app::vault_kit::VaultKitMessage),
     ToggleTheme,

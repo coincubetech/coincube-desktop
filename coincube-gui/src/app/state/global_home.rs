@@ -3024,6 +3024,17 @@ impl GlobalHome {
         // Launcher, whatever changed meanwhile: lock the other
         // Cube, leave the flow and hand the one-use proof to
         // the tab, which runs the existing duress activation.
+        if let Some(proof) = check.decoy_proof() {
+            let reset = self.update(
+                daemon.clone(),
+                cache,
+                Message::View(view::Message::Home(HomeMessage::BackToHome)),
+            );
+            return Task::batch([
+                reset,
+                Task::done(Message::View(view::Message::DuressActivateDecoy(proof))),
+            ]);
+        }
         if let Some(proof) = check.duress_proof() {
             let reset = self.update(
                 daemon.clone(),
