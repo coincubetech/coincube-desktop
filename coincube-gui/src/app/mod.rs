@@ -2211,6 +2211,229 @@ pub(crate) async fn arm_local_cubes_for_duress_in_session(
     .await
 }
 
+fn check_local_duress_arming(
+    root: &std::path::Path,
+    inventory: &[DuressCubeDir],
+    duress_pin: &str,
+    code_update: &DuressStateCodeUpdate<'_>,
+) -> Result<(), String> {
+    let DuressStateCodeUpdate::LocalArm {
+        duress_code,
+        account_id,
+    } = code_update
+    else {
+        return Ok(());
+    };
+    let existing_st = {
+        let _file = crate::services::duress::lock_state_file();
+        crate::services::duress::DuressLocalState::load(root)
+            .map_err(|e| format!("Couldn't read existing duress state: {e}"))?
+    };
+    let supplied_code = duress_code.is_some_and(|c| !c.is_empty());
+    let existing_matches_account = existing_st.duress_code.is_some()
+        && account_id
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .is_none_or(|acct| existing_st.account_id.as_deref() == Some(acct));
+    if !supplied_code && !existing_matches_account {
+        return Err(
+            "This device isn't registered with COINCUBE Connect for Duress Mode yet. \
+             Sign in to Connect and try again so your account can lock down remotely \
+             when duress is triggered."
+                .to_string(),
+        );
+    }
+    if existing_st.is_locally_armed() && !existing_st.armed_cube_ids.is_empty() {
+        verify_existing_duress_pin(root, inventory, &existing_st.armed_cube_ids, duress_pin)?;
+    }
+    Ok(())
+}
+
+fn verify_existing_duress_pin(
+    root: &std::path::Path,
+    inventory: &[DuressCubeDir],
+    armed_cube_ids: &[String],
+    duress_pin: &str,
+) -> Result<(), String> {
+    let mut checked_any = false;
+    for cube in inventory.iter().flat_map(|entry| &entry.settings.cubes) {
+        if !armed_cube_ids.contains(&cube.id) || !is_pin_armable_cube(root, cube) {
+            continue;
+        }
+        let Some(slot) = cube.duress_slot_file.as_deref() else {
+            continue;
+        };
+        if !crate::services::unlock::marker::exists(root, cube.network, Some(slot)) {
+            continue;
+        }
+        checked_any = true;
+        let secret = crate::services::unlock::device_secret::load_optional(&cube.id).map_err(|e| {
+            format!(
+                "Couldn't reach your system keychain to verify your existing duress PIN on Cube '{}': {e}",
+                cube.name
+            )
+        })?;
+        if crate::services::unlock::marker::open(
+            root,
+            cube.network,
+            &cube.id,
+            Some(slot),
+            duress_pin,
+            secret.as_ref(),
+        )
+        .is_some()
+        {
+            return Ok(());
+        }
+    }
+    if checked_any {
+        return Err(
+            "That PIN doesn't match the duress PIN already armed on this device. \
+             Enter your existing duress PIN to arm new Cubes, or disable and \
+             re-enable Duress Mode to set a new PIN."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn begin_duress_arming(
+    root: &std::path::Path,
+    session_ended: impl FnOnce() -> bool,
+) -> Result<Option<bool>, String> {
+    let _file = crate::services::duress::lock_state_file();
+    // The preflight above took its time. Nothing is written yet, so a
+    // session that ended during it still costs nothing to drop.
+    if session_ended() {
+        return Ok(None);
+    }
+    let mut st = crate::services::duress::DuressLocalState::load(root)
+        .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
+    let was_enrolled = st.is_locally_armed();
+    st.arming = true;
+    st.save(root).map_err(|e| e.to_string())?;
+    Ok(Some(was_enrolled))
+}
+
+fn set_duress_arming_best_effort(root: &std::path::Path, arming: bool) {
+    let _file = crate::services::duress::lock_state_file();
+    if let Ok(mut st) = crate::services::duress::DuressLocalState::load(root) {
+        st.arming = arming;
+        let _ = st.save(root);
+    }
+}
+
+fn rollback_duress_arming_error(
+    message: String,
+    was_enrolled: bool,
+    armed_cubes: &[ArmedMarker],
+    disarmed_decoy_reused: Option<String>,
+) -> String {
+    let mut lost = prior_pin_deactivated(was_enrolled, armed_cubes);
+    if let Some(name) = disarmed_decoy_reused {
+        lost.push(name);
+    }
+    let still_armed = rollback_duress_markers(armed_cubes);
+    describe_rollback(message, still_armed, lost)
+}
+
+fn arm_duress_cubes(
+    root: &std::path::Path,
+    prior_settings: &[settings::Settings],
+    duress_pin: &str,
+    decoy_slot_arg: Option<(&str, &str)>,
+    was_enrolled: bool,
+) -> Result<(Vec<ArmedMarker>, Option<String>), String> {
+    let mut armed_cubes = Vec::new();
+    let mut decoy_cube_to_disarm = None;
+    let decoy_cube_id = decoy_slot_arg.map(|(id, _)| id);
+    for cube in prior_settings.iter().flat_map(|settings| &settings.cubes) {
+        if decoy_cube_id == Some(cube.id.as_str()) {
+            // Never arm the Decoy Cube to trigger duress against itself.
+            decoy_cube_to_disarm = Some(cube);
+            continue;
+        }
+        if !is_pin_armable_cube(root, cube) {
+            // A passkey-only or no-local-seed Cube must never get a duress
+            // slot, which would leak a lone blob or falsely claim Armed.
+            continue;
+        }
+        match arm_duress_slot(root, cube, duress_pin, decoy_slot_arg) {
+            Ok(marker) => armed_cubes.push(marker),
+            Err(error) => {
+                return Err(rollback_duress_arming_error(
+                    error,
+                    was_enrolled,
+                    &armed_cubes,
+                    None,
+                ));
+            }
+        }
+    }
+
+    // Settings files were present but held no Real Cubes — no marker was
+    // written anywhere. Clear the breadcrumb instead of claiming armed.
+    if armed_cubes.is_empty() {
+        set_duress_arming_best_effort(root, false);
+        return Err(DURESS_NO_CUBES_MSG.to_string());
+    }
+
+    // An existing slot on the Decoy Cube must be made inert. Report the lost
+    // prior PIN if a later step fails after overwriting an enrolled slot.
+    let mut disarmed_decoy_reused = None;
+    if let Some(decoy_cube) = decoy_cube_to_disarm {
+        disarm_decoy_cube_slot(root, decoy_cube).map_err(|error| {
+            rollback_duress_arming_error(error, was_enrolled, &armed_cubes, None)
+        })?;
+        if was_enrolled && decoy_cube.duress_slot_file.is_some() {
+            disarmed_decoy_reused = Some(decoy_cube.name.clone());
+        }
+    }
+
+    Ok((armed_cubes, disarmed_decoy_reused))
+}
+
+/// Check whether a state write that reported failure actually published the
+/// requested enrollment. Rolling back published state would leave the UI
+/// claiming armed Cubes while every slot holds an inert decoy.
+fn confirm_published_duress_state(
+    root: &std::path::Path,
+    armed_cube_ids: &[String],
+    expected_decoy_cube_id: Option<&str>,
+    expected_scrub: bool,
+    error: &str,
+) -> Result<bool, String> {
+    let already_published = {
+        let _file = crate::services::duress::lock_state_file();
+        matches!(
+            crate::services::duress::DuressLocalState::load(root),
+            Ok(st)
+                if st.enrolled
+                    && !st.arming
+                    && st.locally_armed == Some(true)
+                    && st.armed_cube_ids == armed_cube_ids
+                    && st.decoy_cube_id.as_deref() == expected_decoy_cube_id
+                    && st.scrub_real_vaults_on_decoy == expected_scrub
+        )
+    };
+    if !already_published {
+        return Ok(false);
+    }
+    if crate::services::duress::sync_path_and_parent(
+        &crate::services::duress::DuressLocalState::path(root),
+    )
+    .is_ok()
+    {
+        return Ok(true);
+    }
+    // State was published on disk but syncing failed: leave markers intact
+    // and mark arming so status reports Unknown.
+    set_duress_arming_best_effort(root, true);
+    Err(format!(
+        "Duress PIN was written, but confirming state durability on disk failed ({error})."
+    ))
+}
+
 async fn arm_and_persist_duress_in_session(
     datadir: CoincubeDirectory,
     duress_pin: zeroize::Zeroizing<String>,
@@ -2227,107 +2450,21 @@ async fn arm_and_persist_duress_in_session(
     if session_ended() {
         return Ok(false);
     }
-    // A duress activation covers every PIN-armable Real Cube on EVERY network
-    // under the datadir, so the duress PIN must trip from any of them — set it
-    // (and verify against it) on all per-network settings, not just the active
-    // one.
+
+    // Preflight every network and Cube before writing anything. The duress
+    // PIN must work on any PIN-armable Real Cube, wherever it is stored.
     let root = datadir.path().to_path_buf();
-    // Whole-operation preflight: every directory's identity and every Cube's
-    // chain are validated before a single byte is written (see
-    // `duress_cube_inventory`). No per-network settings.json found — there are
-    // no Cubes to arm (or the data directory couldn't be read). Fail loud
-    // instead of marking duress "enabled" with no duress PIN written anywhere.
     let inventory = duress_cube_inventory(&root)?;
     ensure_import_duress_compatibility(&inventory)?;
     if inventory.is_empty() {
         return Err(DURESS_NO_CUBES_MSG.to_string());
     }
+    // Local re-arming requires a registered device code and may not silently
+    // rotate an existing duress PIN on this device.
+    check_local_duress_arming(&root, &inventory, &duress_pin, &code_update)?;
 
-    // 0. Local-arming preflight invariants BEFORE touching `arming = true` or
-    //    any slot file on disk:
-    //    (a) Connect device duress code MUST be present (either freshly
-    //        registered in `code_update` or already persisted in local state).
-    //    (b) On an already-armed device, verify that `duress_pin` matches the
-    //        duress PIN already armed on at least one existing local Real Cube
-    //        so re-arming new Cubes never silently rotates the duress PIN.
-    if let DuressStateCodeUpdate::LocalArm {
-        duress_code,
-        account_id,
-    } = &code_update
-    {
-        let existing_st = {
-            let _file = crate::services::duress::lock_state_file();
-            crate::services::duress::DuressLocalState::load(&root)
-                .map_err(|e| format!("Couldn't read existing duress state: {e}"))?
-        };
-        let supplied_code = duress_code.is_some_and(|c| !c.is_empty());
-        let existing_matches_account = existing_st.duress_code.is_some()
-            && account_id
-                .as_deref()
-                .filter(|a| !a.is_empty())
-                .is_none_or(|acct| existing_st.account_id.as_deref() == Some(acct));
-        if !supplied_code && !existing_matches_account {
-            return Err(
-                "This device isn't registered with COINCUBE Connect for Duress Mode yet. \
-                 Sign in to Connect and try again so your account can lock down remotely \
-                 when duress is triggered."
-                    .to_string(),
-            );
-        }
-        if existing_st.is_locally_armed() && !existing_st.armed_cube_ids.is_empty() {
-            let mut checked_any = false;
-            let mut matched_existing = false;
-            'verify_existing: for entry in &inventory {
-                for cube in &entry.settings.cubes {
-                    if !existing_st.armed_cube_ids.iter().any(|id| id == &cube.id) {
-                        continue;
-                    }
-                    if !is_pin_armable_cube(&root, cube) {
-                        continue;
-                    }
-                    let Some(slot) = cube.duress_slot_file.as_deref() else {
-                        continue;
-                    };
-                    if !crate::services::unlock::marker::exists(&root, cube.network, Some(slot)) {
-                        continue;
-                    }
-                    checked_any = true;
-                    let secret = crate::services::unlock::device_secret::load_optional(&cube.id)
-                        .map_err(|e| {
-                            format!(
-                                "Couldn't reach your system keychain to verify your existing \
-                                 duress PIN on Cube '{}': {e}",
-                                cube.name
-                            )
-                        })?;
-                    if crate::services::unlock::marker::open(
-                        &root,
-                        cube.network,
-                        &cube.id,
-                        Some(slot),
-                        &duress_pin,
-                        secret.as_ref(),
-                    )
-                    .is_some()
-                    {
-                        matched_existing = true;
-                        break 'verify_existing;
-                    }
-                }
-            }
-            if checked_any && !matched_existing {
-                return Err(
-                    "That PIN doesn't match the duress PIN already armed on this device. \
-                     Enter your existing duress PIN to arm new Cubes, or disable and \
-                     re-enable Duress Mode to set a new PIN."
-                        .to_string(),
-                );
-            }
-        }
-    }
-
-    // 0a. In Duress v2 Decoy Mode, unlock and extract the Decoy Cube's mnemonic
-    //     BEFORE setting `arming = true` or writing any slot files.
+    // Unlock the Decoy Cube before setting the arming breadcrumb or touching
+    // any slots. Hold its mnemonic in zeroizing storage through arming.
     let resolved_decoy: Option<(String, zeroize::Zeroizing<String>, bool)> = match decoy {
         Some(cfg) => {
             let mnemonic = resolve_decoy_mnemonic_blocking(
@@ -2340,188 +2477,76 @@ async fn arm_and_persist_duress_in_session(
         }
         None => None,
     };
-
-    // 0b. Guard against a duress PIN that collides with ANY Cube's real unlock
-    //     PIN (including the Decoy Cube), and against having no Cubes to arm,
-    //     BEFORE writing anything.
     duress_pin_collision_check_blocking(&root, &duress_pin)?;
 
-    // The pre-write state of every network, so a later step can roll back —
-    // read once by the preflight, which also validated the set.
+    // The pre-write state of every network, captured by the inventory.
     let network_dirs: Vec<crate::dir::NetworkDirectory> =
         inventory.iter().map(|e| e.dir.clone()).collect();
-    let prior_settings: Vec<crate::app::settings::Settings> =
+    let prior_settings: Vec<settings::Settings> =
         inventory.into_iter().map(|e| e.settings).collect();
 
     #[cfg(test)]
     persist_seam::pause(&root, persist_seam::At::Preflighted).await;
 
-    let was_enrolled = match (|| -> Result<Option<bool>, String> {
-        let _file = crate::services::duress::lock_state_file();
-        // The preflight above took its time. Nothing is written yet, so a
-        // session that ended during it still costs nothing to drop.
-        if session_ended() {
-            return Ok(None);
-        }
-        let mut st = crate::services::duress::DuressLocalState::load(&root)
-            .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
-        let was_enrolled = st.is_locally_armed();
-        st.arming = true;
-        st.save(&root).map_err(|e| e.to_string())?;
-        Ok(Some(was_enrolled))
-    })() {
-        Ok(Some(v)) => v,
-        Ok(None) => return Ok(false),
-        Err(e) => return Err(format!("{e} No changes were kept.")),
+    let Some(was_enrolled) = begin_duress_arming(&root, session_ended)
+        .map_err(|e| format!("{e} No changes were kept."))?
+    else {
+        return Ok(false);
     };
 
-    let expected_decoy_cube_id: Option<String> =
-        resolved_decoy.as_ref().map(|(id, _, _)| id.clone());
-    let expected_scrub: bool = resolved_decoy.as_ref().is_some_and(|(_, _, scrub)| *scrub);
-    let decoy_slot_arg: Option<(&str, &str)> = resolved_decoy
+    let expected_decoy_cube_id = resolved_decoy.as_ref().map(|(id, _, _)| id.clone());
+    let expected_scrub = resolved_decoy.as_ref().is_some_and(|(_, _, scrub)| *scrub);
+    let decoy_slot_arg = resolved_decoy
         .as_ref()
         .map(|(id, mnemonic, _)| (id.as_str(), mnemonic.as_str()));
-
-    let mut armed_cubes: Vec<ArmedMarker> = Vec::new();
-    let mut decoy_cube_to_disarm: Option<&settings::CubeSettings> = None;
-    let mut arm_failure: Option<String> = None;
-
-    'arming: for settings in &prior_settings {
-        for cube in &settings.cubes {
-            if expected_decoy_cube_id.as_deref() == Some(cube.id.as_str()) {
-                // Never arm the Decoy Cube to trigger duress against itself.
-                decoy_cube_to_disarm = Some(cube);
-                continue;
-            }
-            if !is_pin_armable_cube(&root, cube) {
-                // Never write a duress slot onto a passkey-only or
-                // no-local-seed Cube (avoids lone-blob leaks and false Armed
-                // claims).
-                continue;
-            }
-            match arm_duress_slot(&root, cube, &duress_pin, decoy_slot_arg) {
-                Ok(marker) => armed_cubes.push(marker),
-                Err(err) => {
-                    arm_failure = Some(err);
-                    break 'arming;
-                }
-            }
-        }
-    }
-
-    if let Some(msg) = arm_failure {
-        let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
-        let still_armed = rollback_duress_markers(&armed_cubes);
-        return Err(describe_rollback(msg, still_armed, lost));
-    }
-
-    // Settings files were present but held no Real Cubes — no marker was
-    // written anywhere. Clear the `arming` breadcrumb and abort rather than
-    // marking duress enabled with nothing that can trigger it.
-    if armed_cubes.is_empty() {
-        {
-            let _file = crate::services::duress::lock_state_file();
-            if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&root) {
-                st.arming = false;
-                let _ = st.save(&root);
-            }
-        }
-        return Err(DURESS_NO_CUBES_MSG.to_string());
-    }
-
-    // If the Decoy Cube already had a `duress_slot_file` (e.g. from a prior
-    // legacy enrollment), overwrite it with an inert decoy so entering the
-    // duress PIN on the Decoy Cube itself cannot trigger duress. Track its
-    // name if a prior enrolled slot was overwritten so any subsequent rollback
-    // reports the deactivated prior PIN honestly.
-    let mut disarmed_decoy_reused: Option<String> = None;
-    if let Some(decoy_cube) = decoy_cube_to_disarm {
-        if let Err(err) = disarm_decoy_cube_slot(&root, decoy_cube) {
-            let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
-            let still_armed = rollback_duress_markers(&armed_cubes);
-            return Err(describe_rollback(err, still_armed, lost));
-        }
-        if was_enrolled && decoy_cube.duress_slot_file.is_some() {
-            disarmed_decoy_reused = Some(decoy_cube.name.clone());
-        }
-    }
+    let (armed_cubes, disarmed_decoy_reused) = arm_duress_cubes(
+        &root,
+        &prior_settings,
+        &duress_pin,
+        decoy_slot_arg,
+        was_enrolled,
+    )?;
 
     #[cfg(test)]
     persist_seam::pause(&root, persist_seam::At::Armed).await;
 
-    // 1b. Record each armed Real Cube's slot file name in `settings.json`.
     if let Err(error) =
         persist_duress_marker_names(&network_dirs, &prior_settings, &armed_cubes).await
     {
-        let mut lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
-        if let Some(name) = disarmed_decoy_reused {
-            lost.push(name);
-        }
-        let still_armed = rollback_duress_markers(&armed_cubes);
-        return Err(describe_rollback(error, still_armed, lost));
+        return Err(rollback_duress_arming_error(
+            error,
+            was_enrolled,
+            &armed_cubes,
+            disarmed_decoy_reused,
+        ));
     }
 
-    // 2. Persist DuressLocalState (including decoy_cube_id,
-    //    scrub_real_vaults_on_decoy, armed_cube_ids = Real Cube IDs only).
     let armed_cube_ids: Vec<String> = armed_cubes.iter().map(|m| m.cube_id.clone()).collect();
-    if let Err(e) = persist_duress_local_state(
+    if let Err(error) = persist_duress_local_state(
         &root,
         code_update,
         armed_cube_ids.clone(),
         expected_decoy_cube_id.clone(),
         expected_scrub,
     ) {
-        // Guard against `write_bytes_atomic` failing AFTER `std::fs::rename`
-        // already published the new state (e.g. parent-directory `sync_all`
-        // failed): blindly rolling back Cube markers when `DURESS_STATE_FILE`
-        // already records the new state would leave the UI claiming armed Cubes
-        // while every slot holds an inert decoy.
-        let already_published = {
-            let _file = crate::services::duress::lock_state_file();
-            matches!(
-                crate::services::duress::DuressLocalState::load(&root),
-                Ok(st)
-                    if st.enrolled
-                        && !st.arming
-                        && st.locally_armed == Some(true)
-                        && st.armed_cube_ids == armed_cube_ids
-                        && st.decoy_cube_id == expected_decoy_cube_id
-                        && st.scrub_real_vaults_on_decoy == expected_scrub
-            )
-        };
-        if already_published {
-            if crate::services::duress::sync_path_and_parent(
-                &crate::services::duress::DuressLocalState::path(&root),
-            )
-            .is_ok()
-            {
-                crate::services::duress::enrollment_changed(&root);
-                return Ok(true);
-            }
-            // State was published on disk but syncing failed: leave markers
-            // intact and mark `arming = true` (best-effort) so status reports
-            // `Unknown` rather than falsely claiming armed Cubes with decoys.
-            {
-                let _file = crate::services::duress::lock_state_file();
-                if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&root) {
-                    st.arming = true;
-                    let _ = st.save(&root);
-                }
-            }
-            return Err(format!(
-                "Duress PIN was written, but confirming state durability on disk failed ({e})."
+        let published = confirm_published_duress_state(
+            &root,
+            &armed_cube_ids,
+            expected_decoy_cube_id.as_deref(),
+            expected_scrub,
+            &error,
+        )?;
+        if !published {
+            return Err(rollback_duress_arming_error(
+                error,
+                was_enrolled,
+                &armed_cubes,
+                disarmed_decoy_reused,
             ));
         }
-        let mut lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
-        if let Some(name) = disarmed_decoy_reused {
-            lost.push(name);
-        }
-        let still_armed = rollback_duress_markers(&armed_cubes);
-        return Err(describe_rollback(e, still_armed, lost));
     }
-    // Only now, with the enrollment recorded: a server answer read before
-    // this is older than it. A persist that failed above recorded none, so it
-    // leaves the revision alone and a disable still due is not skipped.
+    // A server answer read before this successfully recorded enrollment is
+    // older than it. Failures above do not advance the enrollment revision.
     crate::services::duress::enrollment_changed(&root);
     Ok(true)
 }
