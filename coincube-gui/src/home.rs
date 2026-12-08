@@ -2701,11 +2701,6 @@ impl Home {
         let deliberate_sign_out = matches!(&msg, ConnectAccountMessage::LogOut);
         let explicit_logout =
             deliberate_sign_out || matches!(&msg, ConnectAccountMessage::SessionRevokedLogOut);
-        let session_end_mode = if deliberate_sign_out {
-            app::state::connect::ConnectSessionEndMode::DeliberateSignOut
-        } else {
-            app::state::connect::ConnectSessionEndMode::SessionEnded
-        };
         let email_before = self.connect_account.session_email();
         let (ending_access_token, ending_refresh_token) =
             self.connect_account.ending_session_tokens();
@@ -2718,6 +2713,17 @@ impl Home {
         let was_authenticated = self.connect_account.is_authenticated();
         let account_before = self.launcher_account_key();
         let task = map_connect_task(self.connect_account.update_message(msg));
+        // `clear_session` records the mode it actually applied. A message that
+        // does not tear the session down leaves this empty, and the message
+        // inference below is the same fallback Home used before.
+        let session_end_mode =
+            self.connect_account
+                .take_session_end_mode()
+                .unwrap_or(if deliberate_sign_out {
+                    app::state::connect::ConnectSessionEndMode::DeliberateSignOut
+                } else {
+                    app::state::connect::ConnectSessionEndMode::SessionEnded
+                });
         let now_authenticated = self.connect_account.is_authenticated();
         let panel_session_cleared = self.connect_account.session_generation() != gen_before
             && self.connect_account.session_email().is_none()
@@ -18462,5 +18468,65 @@ mod chain_identity_open_tests {
         assert!(acct.tokens.access_token.is_empty());
         assert!(acct.tokens.refresh_token.is_empty());
         assert_eq!(acct.tokens.expires_at, 0);
+    }
+
+    /// An admitted Home refuses a replacement login with `PreserveSavedSession`.
+    /// That clear must not scrub a `connect.json` whose tokens match the panel.
+    #[tokio::test]
+    async fn admitted_home_preserves_matching_connect_cache_on_replacement_refusal() {
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{update_connect_cache, CacheAccountAction, ConnectCache},
+        };
+        use iced::futures::StreamExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let btc_dir = datadir.network_directory(crate::chain::ChainId::Bitcoin);
+        std::fs::create_dir_all(btc_dir.path()).unwrap();
+
+        let seeded = AccessTokenResponse {
+            access_token: format!("tok-{}", uuid::Uuid::new_v4()),
+            refresh_token: format!("ref-{}", uuid::Uuid::new_v4()),
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+        };
+        update_connect_cache(
+            &btc_dir,
+            &seeded,
+            "admitted@example.invalid",
+            CacheAccountAction::NewLogin,
+        )
+        .await
+        .unwrap();
+
+        let (mut home, _) = Home::new(datadir, None);
+        let mut client = CoincubeClient::new();
+        client.set_token(&seeded.access_token);
+        home.connect_account.install_admitted_client(client);
+
+        let task = home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::RefreshSession {
+                refresh_token: seeded.refresh_token.clone(),
+            },
+        )));
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+
+        assert!(home.connect_account.client.token().is_none());
+        assert!(home.connect_account.requires_authenticated_reopen());
+        let after = ConnectCache::from_file(&btc_dir).unwrap();
+        let acct = after
+            .accounts
+            .iter()
+            .find(|a| a.email == "admitted@example.invalid")
+            .unwrap();
+        assert_eq!(acct.tokens.access_token, seeded.access_token);
+        assert_eq!(acct.tokens.refresh_token, seeded.refresh_token);
+        assert_eq!(acct.tokens.expires_at, seeded.expires_at);
+        assert_eq!(
+            after.active_email.as_deref(),
+            Some("admitted@example.invalid")
+        );
     }
 }
