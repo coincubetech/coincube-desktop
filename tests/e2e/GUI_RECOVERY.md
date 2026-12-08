@@ -4,9 +4,12 @@ This is a separate pre-broadcast suite for Bitcoin Testnet4 and Bitcoin Blake2b
 Testnet4. The pinned recovery prerequisite is present on Desktop master.
 The reviewed startup path uses the `coincube-desktop` origin and an
 authenticated connection to the original CUA parent. The current parent
-refuses startup with `GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE` because the live stage
-mappings and fixture-only Keychain isolator have yet to be connected. Offline
-self-tests never establish GUI acceptance.
+refuses startup with `GUI_RECOVERY_SIGNATURE_UNAVAILABLE` when the runtime
+cannot verify Apple's system signing probe. A passing probe leaves the actual
+QA bundle's signature checks in place. Until live stage dispatch and the
+fixture Keychain isolator are connected, preflight reports
+`GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE`. Offline self-tests do not establish
+GUI acceptance.
 
 The product MCP interface does not provide this full GUI lifecycle. Native
 proposal execution, synthetic wallet UTXOs and direct signer calls cannot replace
@@ -151,8 +154,10 @@ they are neither imported nor counted as a fresh two-chain GUI acceptance run.
 The real CUA runtime has passed a public-probe test with a private inherited
 child pipe. The scoped password action accepts a credential buffer only after
 the signed restored profile, focused field, expected Cube and chain match.
-For a local kit it also checks the hash of the selected encrypted file. The
-driver clears its buffer after typing and requires the app to show that the
+For Bitcoin Testnet4 it can open the native picker from the file-restore
+screen, select the case's owner-only `gui-full.cubekit`, and compare the
+selected file's hash and the loaded Cube before typing the password. Seed-only
+kits do not provide the full-kit observation. The driver clears its buffer after typing and requires the app to show that the
 selected Cube's full kit opened. The observation exposes no AX contents or
 credential bytes. For Blake2b, the native restore reports a SHA-256 digest of
 the encrypted seed and descriptor exactly as downloaded, in that order with a

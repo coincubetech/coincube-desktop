@@ -343,7 +343,6 @@ impl Stage {
     fn selectors(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Unavailable
-            | Self::RestoreKitFile
             | Self::RestoreConnectSignIn
             | Self::RestoreConnectKit
             | Self::RestoreKitPassword
@@ -384,6 +383,10 @@ impl Stage {
                 ("tenshu.preferences.developer-mode", "developer_mode"),
                 ("tenshu.preferences.bitcoin-blake2b-beta", "blake2b_beta"),
             ],
+            Self::RestoreKitFile => &[(
+                crate::home::QA_RESTORE_KIT_FILE_CHOOSE_ID,
+                "choose_kit_file",
+            )],
             Self::RestoreHub => &[
                 ("tenshu.restore:start:kit-file", "restore_kit_file"),
                 ("tenshu.restore:start:kit", "restore_kit_connect"),

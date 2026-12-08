@@ -8,6 +8,7 @@ import { userInfo } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { scopedRecoveryCredentials } from './recovery_credentials.mjs';
 
@@ -24,6 +25,7 @@ const KIT_OPEN_WAIT_MS = 30000;
 const SHA256 = /^[a-f0-9]{64}$/;
 const CUBE_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SIGNED_QA_TEAM = '=anchor apple generic and certificate leaf[subject.OU] = "8UVR249AD5"';
+const SIGNED_QA_APP = '=anchor apple generic and identifier "io.coincube.desktop" and certificate leaf[subject.OU] = "8UVR249AD5"';
 const MAX_ADVISORY_SCROLLS = 6;
 const OBSERVATION_ATTEMPTS = 25;
 const NAVIGATION = Object.freeze({
@@ -136,6 +138,34 @@ export function nativeSavePanel(ax) {
   return index;
 }
 
+export function nativeOpenSelection(ax, file) {
+  requireControl(nativeExportControl(ax, 'open-panel', ['standard window', 'sheet']) === 0);
+  const lines = ax.split('\n');
+  const root = lines.findIndex(line => /^0 (?:sheet|standard window)\b/.test(line) && line.includes('ID: open-panel'));
+  requireControl(root > 0 && lines[root - 1].startsWith('Window: '));
+  let end = root + 1;
+  while (end < lines.length && /^\s+\d+ /.test(lines[end])) end++;
+  const rows = lines.slice(root + 1, end).filter(line => /^\s+\d+ text field \(selected(?:, settable)?\)/.test(line));
+  const match = rows[0]?.match(/\) URL: ([^,]+)(?:,|$)/);
+  requireControl(rows.length === 1 && match?.[1] === pathToFileURL(file).href);
+  return nativeExportControl([lines[root - 1], ...lines.slice(root, end)].join('\n'), 'OKButton', 'button');
+}
+
+async function boundKitHash(file) {
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    requireControl(info.isFile() && info.uid === userInfo().uid && info.nlink === 1 &&
+      (info.mode & 0o777) === 0o600 && info.size > 0 && info.size <= 1048576);
+    const bytes = Buffer.alloc(info.size + 1);
+    const {bytesRead} = await handle.read(bytes);
+    requireControl(bytesRead === info.size);
+    return createHash('sha256').update(bytes.subarray(0, bytesRead)).digest('hex');
+  } finally {
+    await handle.close();
+  }
+}
+
 function atTransitionStart(transition, layout) {
   return layout.stage === transition.from && (!transition.fromChain || layout.chain === transition.fromChain);
 }
@@ -245,7 +275,12 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   await publicCommand('/usr/bin/codesign', ['--verify', '--strict', bundle]);
   const signature = await execute('/usr/bin/codesign', ['-d', '--verbose=2', bundle],
     {timeout: SIGNATURE_COMMAND_TIMEOUT_MS, maxBuffer: 4096});
-  requireControl(signature.stderr.split('\n').includes(`Identifier=${bundleId}`));
+  const identifier = signature.stderr.split('\n').find(line => line.startsWith('Identifier='));
+  if (identifier === 'Identifier=io.coincube.desktop') {
+    await publicCommand('/usr/bin/codesign', ['--verify', '--strict', '-R', SIGNED_QA_APP, bundle]);
+  } else {
+    requireControl(identifier === `Identifier=${bundleId}`);
+  }
   const bootId = (await observe(profile, pid)).boot_id;
   async function sample() {
     const receipt = await observe(profile, pid);
@@ -268,6 +303,66 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   }
 
   let inUse = false;
+  let fileSelectionAttempted = false;
+  async function chooseProtectedKitFile(fixture) {
+    requireControl(!inUse && !fileSelectionAttempted && fixture?.chain === 'testnet4' &&
+      CUBE_UUID.test(fixture.cubeId) && SHA256.test(fixture.fileSha256) &&
+      path.basename(profile) === 'restored' && path.basename(root) === fixture.chain);
+    const expected = {chain: fixture.chain, cubeId: fixture.cubeId,
+      fileSha256: fixture.fileSha256, connectKitSha256: null};
+    inUse = true;
+    const file = path.join(root, 'gui-full.cubekit');
+    const role = 'choose_kit_file';
+    async function picker() {
+      const ax = await app.getAXState({emit: false, disableDiffing: true});
+      const receipt = await sample();
+      requireControl(receipt.owns_foreground && Date.now() - receipt.captured_unix_ms <= MAX_ACTION_SAMPLE_AGE_MS &&
+        receipt.layout.stage === 'restore_kit_file' && receipt.layout.chain === 'testnet4');
+      return ax;
+    }
+    try {
+      await publicCommand('/usr/bin/codesign', ['--verify', '--strict', '-R', SIGNED_QA_APP, bundle]);
+      requireControl(await boundKitHash(file) === expected.fileSha256);
+      let before;
+      for (let i = 0; i < MAX_FOCUS_STEPS; i++) {
+        before = await ensureReceivingWindow();
+        const {layout} = before;
+        requireControl(layout.stage === 'restore_kit_file' && layout.chain === 'testnet4' &&
+          typeof layout.controls[role]?.focused === 'boolean');
+        if (layout.controls[role].focused) break;
+        await app.pressKey('Tab');
+        await app.getAXState({emit: false});
+      }
+      requireControl(before?.layout.controls[role]?.focused === true);
+      fileSelectionAttempted = true;
+      await app.pressKey('Return');
+      requireControl(nativeExportControl(await picker(), 'open-panel', ['sheet', 'standard window']) === 0);
+      await app.pressKey('super+shift+g');
+      let ax = await picker();
+      nativeExportControl(ax, 'GoToWindow', 'sheet');
+      await app.setValue(nativeExportControl(ax, 'PathTextField', 'text field'), file);
+      ax = await picker();
+      requireControl(ax.split('\n').some(line => line.includes('ID: PathTextField') && line.includes(file)));
+      await app.pressKey('Return');
+      requireControl(await boundKitHash(file) === expected.fileSha256);
+      await app.click(nativeOpenSelection(await picker(), file));
+      const completedAt = Date.now();
+      await app.getAXState({emit: false});
+      const deadline = performance.now() + KIT_OPEN_WAIT_MS;
+      while (performance.now() < deadline) {
+        const receipt = await sample();
+        if (observedAfterAction(receipt, before, completedAt) && receipt.layout.stage === 'restore_kit_password') {
+          requireControl(sameProtectedKit(receipt.layout, expected) && receipt.layout.kit_restore.password_empty === true);
+          return Object.freeze({chain: expected.chain, local_kit_selected: true, file_sha256: expected.fileSha256});
+        }
+        await delay(OBSERVATION_POLL_MS);
+      }
+      requireControl(false);
+    } finally {
+      inUse = false;
+    }
+  }
+
   let protectedAttempted = false;
   let openedKit;
   async function openProtectedKit(fixture, credentials) {
@@ -276,6 +371,10 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       fileSha256: fixture.fileSha256, connectKitSha256: fixture.connectKitSha256});
     requireControl(!inUse && !protectedAttempted && scopedRecoveryCredentials(credentials, fixture.chain, root) &&
       path.basename(profile) === 'restored' && path.basename(root) === fixture.chain);
+    if (fixture.chain === 'testnet4' && (await sample()).layout.stage === 'restore_kit_file') {
+      await chooseProtectedKitFile(fixture);
+    }
+    requireControl(!inUse && !protectedAttempted);
     inUse = true;
     let password;
     try {

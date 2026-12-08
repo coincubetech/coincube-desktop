@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { freshForeground, matchesProtectedSpend, nativeExportControl, nativeSavePanel, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
+import { freshForeground, matchesProtectedSpend, nativeExportControl, nativeOpenSelection, nativeSavePanel, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -258,4 +258,19 @@ test('identifies the native Save panel as a window or an attached sheet', () => 
   const ambiguous = unrelated + '\n1 sheet ID: save-panel\n2 standard window ID: save-panel';
   assert.throws(() => nativeSavePanel(ambiguous));
   assert.throws(() => nativeSavePanel(unrelated + '\n1 sheet ID: save-panel'));
+});
+
+
+test('requires the exact selected file in the native Open sheet', () => {
+  const kit = '/private/tmp/testnet4/gui-full.cubekit';
+  const row = '  37 text field (selected, settable) URL: file://' + kit + ', Value: gui-full.cubekit';
+  const ax = ['Window: "Open", App: COINCUBE QA.', '0 sheet ID: open-panel', row, '  78 button Open, ID: OKButton'].join('\n');
+  assert.equal(nativeOpenSelection(ax, kit), 78);
+  assert.throws(() => nativeOpenSelection(ax, '/private/tmp/other/gui-full.cubekit'));
+  assert.throws(() => nativeOpenSelection(ax.replace('(selected, settable)', '(settable)'), kit));
+  assert.throws(() => nativeOpenSelection(ax.replace('ID: open-panel', 'ID: save-panel'), kit));
+  assert.throws(() => nativeOpenSelection(ax + '\n' + row, kit));
+  assert.throws(() => nativeOpenSelection(ax.replace('  78 button', '78 button'), kit));
+  assert.throws(() => nativeOpenSelection(ax.replace(' URL: ', ' Description: URL: '), kit));
+
 });

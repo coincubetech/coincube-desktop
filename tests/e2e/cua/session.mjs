@@ -16,6 +16,10 @@ import {ProtocolGate} from './gate.mjs';
 const MAX = 65536;
 const CLEANUP_RESERVE_MS = 10000;
 const HANDSHAKE_MS = 10000;
+const SIGNATURE_PROBE_MS = 4000;
+const SIGNATURE_UNAVAILABLE = 'GUI_RECOVERY_SIGNATURE_UNAVAILABLE';
+const MAPPINGS_UNAVAILABLE = 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE';
+
 // The Python worker has three seconds for FD 3 followed by its handshake.
 const MIN_BOOTSTRAP_MS = 3000 + HANDSHAKE_MS;
 export const AX_MAPPINGS_READY = false;
@@ -140,6 +144,21 @@ export async function stopOwned(child, remaining) {
     need(!childRunning(child));
   }
 }
+/** Check whether the runtime can verify even a known system signature.
+ * Success here does not verify the configured QA app or authorize input.
+ */
+export async function recoveryPreflightRefusal(workRemaining, run = promisify(execFile)) {
+  const timeout = Math.min(SIGNATURE_PROBE_MS, Math.floor(workRemaining()));
+  need(timeout > 0);
+  try {
+    await run('/usr/bin/codesign', ['--verify', '--strict', '-R', '=anchor apple', '/usr/bin/true'],
+      {timeout, maxBuffer: 4096});
+  } catch {
+    return SIGNATURE_UNAVAILABLE;
+  }
+  return MAPPINGS_UNAVAILABLE;
+}
+
 /** Called only by Root inside the actual CUA runtime. Never selects/launches a GUI app. */
 export async function startSession({cua, checkout, configPath, runDirectory, permit, recovered}) {
   need(cua && typeof cua.getApp === 'function');
@@ -208,9 +227,10 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
       need(request.operation === 'connect');
       used = true;
       await shortenClock();
-      need(!failed);
+      const code = await recoveryPreflightRefusal(workRemaining);
+      need(!failed && workRemaining() > 0);
       // No synthetic hello, observations, or stage receipts are emitted.
-      transport.end(encode(key, 1, request.operation, {ok:false,code:'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'}));
+      transport.end(encode(key, 1, request.operation, {ok: false, code}));
       gate.refuse();
     } catch {gate.refuse(); closeTransport();}
   }
