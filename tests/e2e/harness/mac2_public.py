@@ -27,6 +27,10 @@ class Blocked(RuntimeError):
     pass
 
 
+class CleanupUncertain(Blocked):
+    pass
+
+
 def verify_bundle(bundle):
     if bundle != bundle.resolve(strict=True) or bundle.suffix != ".app":
         raise Blocked("Use the canonical path to a signed QA bundle.")
@@ -109,32 +113,37 @@ class PublicDriver:
         if len(windows) != 1 or windows[0].get("title") != self.title:
             raise Blocked("The bound QA window is unavailable or ambiguous.")
 
-    def verify_process(self, receipt):
-        pid = receipt["pid"]
+    def process_birth(self, pid):
         if type(pid) is not int or pid <= 1:
             raise Blocked("Invalid QA process ID.")
-        command = subprocess.check_output(
-            ["/bin/ps", "-p", str(pid), "-o", "command="], text=True, timeout=3,
-        ).strip()
-        if command != self.expected_command:
-            raise Blocked("The QA receipt does not identify the launched fixture.")
-        identity = (pid, receipt["boot_id"])
+        fields = subprocess.check_output(
+            ["/bin/ps", "-p", str(pid), "-o", "lstart=", "-o", "command="], text=True, timeout=3,
+        ).split(maxsplit=5)
+        if len(fields) != 6 or fields[5].strip() != self.expected_command:
+            raise Blocked("The process does not identify the launched QA fixture.")
+        return tuple(fields[:5])
+
+    def verify_process(self, receipt):
+        pid = receipt["pid"]
+        identity = (pid, receipt["boot_id"], self.process_birth(pid))
         if self.binding is not None and identity != self.binding:
             raise Blocked("The bound QA process changed.")
         return identity
 
-    def observe(self, sequence=-1, *, captured_after_ms=0):
+    def observe(self, sequence=-1, *, captured_after_ms=0, dispatch=False):
         deadline = time.monotonic() + 12
         reactivate_at = time.monotonic() + 2
         activations = 0
         while time.monotonic() < deadline:
             receipt = read_observation(self.profile)
             if receipt is not None:
-                if self.binding is not None and (receipt["pid"], receipt["boot_id"]) != self.binding:
+                if self.binding is not None and (receipt["pid"], receipt["boot_id"]) != self.binding[:2]:
                     raise Blocked("The bound QA process changed.")
                 self.last_receipt = receipt
-                if observation_ready(receipt, sequence, captured_after_ms, time.time() * 1000):
-                    return receipt
+                now_ms = time.time() * 1000
+                if observation_ready(receipt, sequence, captured_after_ms, now_ms):
+                    if not dispatch or now_ms - receipt["captured_unix_ms"] <= 160:
+                        return receipt
             if self.last_receipt is not None and activations < 2 and time.monotonic() >= reactivate_at:
                 self.verify_process(self.last_receipt)
                 self.verify_window()
@@ -173,8 +182,10 @@ class PublicDriver:
         self.element = element
 
     def public_action(self, role, stage, result, predicate=lambda _: True):
-        current = self.observe()
         for _ in range(24):
+            self.verify_process(self.last_receipt)
+            self.verify_window()
+            current = self.observe(captured_after_ms=time.time() * 1000, dispatch=True)
             layout = current["layout"]
             if layout["stage"] != stage:
                 raise Blocked(f"Unexpected screen for public action {role}.")
@@ -206,28 +217,41 @@ class PublicDriver:
             current = self.observe(current["sequence"], captured_after_ms=time.time() * 1000)
         raise Blocked(f"The result of public action {role} was not observed.")
 
+    def owned_pids(self):
+        listing = subprocess.check_output(
+            ["/bin/ps", "-axo", "pid=,uid=,command="], text=True, timeout=3,
+        )
+        owned = []
+        for line in listing.splitlines():
+            fields = line.split(maxsplit=2)
+            if len(fields) == 3 and fields[1] == str(os.getuid()) and fields[2] == self.expected_command:
+                owned.append(int(fields[0]))
+        return owned
+
     def close(self):
         try:
             if self.session is not None:
                 self.request(f"/session/{self.session}", "DELETE", timeout=4)
         finally:
-            listing = subprocess.check_output(
-                ["/bin/ps", "-axo", "pid=,uid=,command="], text=True, timeout=3,
-            )
-            owned = []
-            for line in listing.splitlines():
-                fields = line.split(maxsplit=2)
-                if len(fields) == 3 and fields[1] == str(os.getuid()) and fields[2] == self.expected_command:
-                    owned.append(int(fields[0]))
+            owned = self.owned_pids()
             if len(owned) > 1:
                 raise Blocked("Multiple processes match this fixture. Retain its run directory.")
             if owned:
                 pid = owned[0]
                 try:
-                    self.verify_process({"pid": pid, "boot_id": self.binding[1] if self.binding else None})
+                    birth = self.process_birth(pid)
+                    if self.binding is not None and (pid, birth) != (self.binding[0], self.binding[2]):
+                        raise CleanupUncertain("The fixture process identity changed before teardown.")
+                    if self.process_birth(pid) != birth:
+                        raise CleanupUncertain("The fixture process changed during teardown.")
                     os.kill(pid, signal.SIGTERM)
                 except (ProcessLookupError, subprocess.CalledProcessError):
                     pass
+            deadline = time.monotonic() + 5
+            while self.owned_pids():
+                if time.monotonic() >= deadline:
+                    raise CleanupUncertain("The disposable QA app did not exit.")
+                time.sleep(0.1)
 
 
 def restore_entry(driver, chain):
@@ -276,7 +300,12 @@ def launch_case(bundle, executable, appium, appium_home, run_root, chain):
                 if server.poll() is not None:
                     raise Blocked("The isolated Appium process exited early.")
                 try:
-                    if driver.request("/status", timeout=1)["ready"]:
+                    listener = subprocess.run(
+                        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(server.pid), f"-iTCP:{port}",
+                         "-sTCP:LISTEN", "-t"],
+                        text=True, capture_output=True, timeout=3, check=False,
+                    )
+                    if listener.stdout.strip() == str(server.pid) and driver.request("/status", timeout=1)["ready"]:
                         break
                 except OSError:
                     time.sleep(0.2)
@@ -286,11 +315,19 @@ def launch_case(bundle, executable, appium, appium_home, run_root, chain):
             restore_entry(driver, chain)
         finally:
             try:
-                driver.close()
-            finally:
-                if server.poll() is None:
-                    os.killpg(server.pid, signal.SIGTERM)
-                    server.wait(timeout=10)
+                try:
+                    driver.close()
+                finally:
+                    if server.poll() is None:
+                        os.killpg(server.pid, signal.SIGTERM)
+                        server.wait(timeout=10)
+                for listener in (port, wda_port):
+                    with socket.socket() as check:
+                        check.settimeout(1)
+                        if check.connect_ex(("127.0.0.1", listener)) == 0:
+                            raise CleanupUncertain("An owned test listener is still running.")
+            except (Blocked, OSError, ValueError, subprocess.SubprocessError) as error:
+                raise CleanupUncertain("Could not verify disposal of the previous Mac2 fixture.") from error
 
 
 def main(argv):
@@ -328,5 +365,7 @@ def main(argv):
             print(f"{chain} blocked {type(error).__name__}", flush=True)
             if isinstance(error, Blocked):
                 print(str(error), flush=True)
+            if isinstance(error, CleanupUncertain):
+                break
     print("scope public_restore_entry")
     return 2 if failures else 0
