@@ -542,6 +542,19 @@ impl Drop for InFlightLocalActivationGuard {
     }
 }
 
+/// Number of local duress activation tasks in flight for `root`, counting
+/// every [`InFlightLocalActivationGuard`] held for it (the caller's own
+/// included, when it holds one).
+fn local_activations_in_flight(root: &std::path::Path) -> usize {
+    let root_key = crate::chain::normalized_path(root);
+    in_flight_local_activations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|p| *p == &root_key)
+        .count()
+}
+
 fn local_activation_in_flight(root: &std::path::Path) -> bool {
     let root_key = crate::chain::normalized_path(root);
     in_flight_local_activations()
@@ -831,20 +844,43 @@ fn persist_activation_intent(root: &std::path::Path, account_id: Option<&str>) -
 /// account, pre-enqueues the silent Connect activation POST, and marks
 /// [`WipeJournal`] when `scrub_real_vaults_on_decoy == true`.
 ///
-/// Returns `(scrub_real_vaults_on_decoy, extra_known_cube_ids)`.
+/// The Decoy Session is recorded in memory first
+/// ([`crate::services::duress::note_decoy_session_admitted`]), so the live
+/// session keeps the Decoy Cube restriction even when the state file cannot
+/// be read or saved. A read error never falls back to defaults that a save
+/// would write over the enrollment: the state is left as it is, and nothing
+/// is scrubbed, because the saved scrub policy is unknown.
 fn persist_decoy_activation_intent(
     root: &std::path::Path,
     decoy_cube_id: &str,
     account_id: Option<&str>,
-) -> (bool, Vec<String>) {
+) -> DecoyActivationIntent {
+    crate::services::duress::note_decoy_session_admitted(root, decoy_cube_id);
     let (scrub_real_vaults, extra_known_cube_ids, effective_account, connect_payload, state_saved) = {
         let _file = crate::services::duress::lock_state_file();
-        let mut st = crate::services::duress::DuressLocalState::load(root).unwrap_or_else(|e| {
-            error!(
-                "duress: failed reading state before decoy session activation; proceeding with defaults: {e}"
-            );
-            crate::services::duress::DuressLocalState::default()
-        });
+        // `load` maps an absent file to defaults; any error is a real read
+        // failure. Retry it, and never replace unreadable state with defaults.
+        let mut loaded = crate::services::duress::DuressLocalState::load(root);
+        for _ in 1..3 {
+            if loaded.is_ok() {
+                break;
+            }
+            loaded = crate::services::duress::DuressLocalState::load(root);
+        }
+        let mut st = match loaded {
+            Ok(st) => st,
+            Err(e) => {
+                error!(
+                    "duress: failed reading state before decoy session activation; \
+                     keeping the session in memory without overwriting state: {e}"
+                );
+                return DecoyActivationIntent {
+                    scrub_real_vaults: false,
+                    extra_known_cube_ids: Vec::new(),
+                    state_saved: false,
+                };
+            }
+        };
         let scrub = st.scrub_real_vaults_on_decoy;
         let armed = st.armed_cube_ids.clone();
         let effective_account = account_id
@@ -902,7 +938,24 @@ fn persist_decoy_activation_intent(
         }
     }
 
-    (scrub_real_vaults, extra_known_cube_ids)
+    DecoyActivationIntent {
+        scrub_real_vaults,
+        extra_known_cube_ids,
+        state_saved,
+    }
+}
+
+/// What [`persist_decoy_activation_intent`] recorded.
+struct DecoyActivationIntent {
+    /// The saved `scrub_real_vaults_on_decoy` policy (false when unreadable).
+    scrub_real_vaults: bool,
+    /// Armed Cube IDs to include in the keystore shred.
+    extra_known_cube_ids: Vec<String>,
+    /// Whether `decoy_session_active = true` reached disk. When false, the
+    /// session's cover lives only in memory and nothing about it survives a
+    /// restart: the wipe journal is not written, so a selective scrub run
+    /// now is best-effort and not resumable.
+    state_saved: bool,
 }
 
 /// Completes a pending selective real-Cube scrub during a Stealth Decoy
@@ -970,11 +1023,29 @@ fn silent_decoy_duress_check_task(
     let result_dir = datadir.clone();
     Task::perform(
         async move {
+            // The launch drain posts any queued activation alongside this
+            // check. An inactive answer to a status request that Connect
+            // handled before it accepted that activation would clear the
+            // Decoy Session while the server records duress. So ask only once
+            // the queue is empty, which the drain reaches after Connect
+            // accepts the post; if it never empties, don't ask at all.
+            let mut waited = 0u32;
+            while activation_still_queued(datadir.path()) {
+                if waited >= SILENT_CHECK_DRAIN_WAIT_SECS {
+                    return None;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                waited += 1;
+            }
             duress_still_active_persisting_keyring(&datadir, network, keyring, &api_base_url).await
         },
         move |active: Option<bool>| Message::SilentDecoyDuressChecked(result_dir, active),
     )
 }
+
+/// How long the launch-time silent clear check waits for a queued activation
+/// to drain before giving up on clearing for this launch.
+const SILENT_CHECK_DRAIN_WAIT_SECS: u32 = 120;
 
 /// Builds the Phase 4 activation-queue drainer, or `None` when there's nothing
 /// to drain (empty queue) or the device key can't be loaded. The drainer fires
@@ -1364,6 +1435,10 @@ pub enum Message {
         datadir: CoincubeDirectory,
         chain: crate::chain::ChainId,
         decoy_cube_id: String,
+        /// Which activation's stashed signer this completion may open.
+        activation: u64,
+        /// The required teardown and selective scrub both succeeded.
+        ready: bool,
     },
     /// Local duress activation finished (orchestrator returned): lock into the
     /// cryptic screen. The wipe has already run inside the activation task, so
@@ -2438,7 +2513,10 @@ pub struct Tab {
     /// Decrypted Decoy Cube signer stashed briefly while pre-launch selective
     /// real-Cube teardown/scrub completes before launching the Decoy Cube
     /// directly via [`Message::DecoyScrubComplete`].
-    pending_decoy_signer: Option<(String, Box<coincube_core::signer::MasterSigner>)>,
+    pending_decoy_signer: Option<(u64, String, Box<coincube_core::signer::MasterSigner>)>,
+    /// Counter for Decoy Session activations on this tab, identifying each
+    /// stashed signer.
+    decoy_activation_seq: u64,
 }
 
 type TabDispatchResult = std::ops::ControlFlow<Task<Message>, Task<Message>>;
@@ -2502,6 +2580,7 @@ impl Tab {
             next_fork_task: 0,
             pending_recovery_route: None,
             pending_decoy_signer: None,
+            decoy_activation_seq: 0,
         }
     }
 
@@ -3548,6 +3627,12 @@ impl Tab {
         &mut self,
         proof: crate::pin_entry::VerifiedDecoyUnlock,
     ) -> (bool, Task<Message>) {
+        // A decoy activation already waiting on its scrub owns this tab's
+        // stash; a second admission would replace its signer and overlap the
+        // teardown with a new decoy session.
+        if self.pending_decoy_signer.is_some() {
+            return (false, Task::none());
+        }
         let Some((root, cube_id, chain, decoy_cube_id, account_id, signer)) = proof.claim() else {
             return (false, Task::none());
         };
@@ -3591,8 +3676,17 @@ impl Tab {
         };
         // 1. Durably persist Stealth Decoy Session activation intent BEFORE
         //    shredding, stopping daemons, or transitioning UI.
-        let (scrub_real_vaults, extra_known_cube_ids) =
-            persist_decoy_activation_intent(&root, &decoy_cube_id, account_id.as_deref());
+        let intent = persist_decoy_activation_intent(&root, &decoy_cube_id, account_id.as_deref());
+        if !intent.state_saved {
+            warn!(
+                "duress: decoy session state not saved; keeping its cover in memory for this session"
+            );
+        }
+        let DecoyActivationIntent {
+            scrub_real_vaults,
+            extra_known_cube_ids,
+            ..
+        } = intent;
 
         // 2. When `scrub_real_vaults_on_decoy == true`, crypto-shred all Real
         //    Cubes' seed material IMMEDIATELY (milliseconds, before any
@@ -3664,8 +3758,11 @@ impl Tab {
         }
 
         // Stash the decrypted decoy signer until pre-launch selective scrub
-        // finishes and emits `Message::DecoyScrubComplete`.
-        self.pending_decoy_signer = Some((decoy_cube_id.clone(), signer));
+        // finishes and emits `Message::DecoyScrubComplete`. The activation
+        // id ties the completion to this stash and no other.
+        self.decoy_activation_seq = self.decoy_activation_seq.wrapping_add(1);
+        let activation = self.decoy_activation_seq;
+        self.pending_decoy_signer = Some((activation, decoy_cube_id.clone(), signer));
         let done_datadir = datadir.clone();
         let done_decoy_id = decoy_cube_id.clone();
         Task::perform(
@@ -3752,28 +3849,43 @@ impl Tab {
                 })
                 .await;
 
-                if let Ok(report) = report {
-                    if report.is_clean()
-                        && subprocesses_stopped
-                        && !any_duress_subprocess_stopping(&root)
-                        && !managed_bitcoind_has_live_owners(&root)
-                    {
-                        let journal = crate::services::duress::journal::WipeJournal::new(&root);
-                        if journal.is_pending() {
-                            if let Err(e) = journal.clear() {
-                                error!(
-                                    "duress: failed to clear wipe journal after decoy scrub: {e}"
-                                );
-                            }
-                        }
-                        clear_state_wipe_pending(&root);
+                // This task still holds its own activation guard, so only
+                // other activations count here: `any_duress_subprocess_stopping`
+                // would always see this one and keep the markers forever.
+                let ready = match report {
+                    Ok(report) => {
+                        report.is_clean()
+                            && subprocesses_stopped
+                            && !any_background_subprocess_stopping(&root)
+                            && local_activations_in_flight(&root) <= 1
+                            && !managed_bitcoind_has_live_owners(&root)
                     }
+                    Err(e) => {
+                        error!("duress: decoy selective scrub worker failed: {e}");
+                        false
+                    }
+                };
+                if ready {
+                    let journal = crate::services::duress::journal::WipeJournal::new(&root);
+                    if journal.is_pending() {
+                        if let Err(e) = journal.clear() {
+                            error!("duress: failed to clear wipe journal after decoy scrub: {e}");
+                        }
+                    }
+                    clear_state_wipe_pending(&root);
+                } else {
+                    warn!(
+                        "duress: decoy teardown or selective scrub incomplete; retaining recovery markers"
+                    );
                 }
+                ready
             },
-            move |()| Message::DecoyScrubComplete {
+            move |ready| Message::DecoyScrubComplete {
                 datadir: done_datadir,
                 chain,
                 decoy_cube_id: done_decoy_id,
+                activation,
+                ready,
             },
         )
     }
@@ -3783,11 +3895,21 @@ impl Tab {
         datadir: CoincubeDirectory,
         chain: crate::chain::ChainId,
         decoy_cube_id: String,
+        activation: u64,
+        ready: bool,
     ) -> Task<Message> {
-        let Some((stashed_id, signer)) = self.pending_decoy_signer.take() else {
-            return self.fallback_decoy_home(datadir, chain);
+        // A completion for an activation other than the stashed one opens
+        // nothing: its signer is not this stash's.
+        if !matches!(&self.pending_decoy_signer, Some((id, _, _)) if *id == activation) {
+            return Task::none();
+        }
+        let Some((_, stashed_id, signer)) = self.pending_decoy_signer.take() else {
+            return Task::none();
         };
-        if stashed_id != decoy_cube_id {
+        // Admit the Decoy Cube only after its teardown and scrub succeeded.
+        // Otherwise stay on the neutral, decoy-filtered Home; the retained
+        // recovery markers finish the scrub on a later pass.
+        if !ready || stashed_id != decoy_cube_id {
             drop(signer);
             return self.fallback_decoy_home(datadir, chain);
         }
@@ -3829,6 +3951,12 @@ impl Tab {
         }
 
         let decoy_network = decoy_chain.bitcoin_network();
+        // The slot is decoded with the Real Cube's network, which may differ
+        // from the Decoy Cube's (a Bitcoin Real Cube with a Regtest Decoy).
+        // Store the signer under the Decoy Cube's own network, as a regular
+        // unlock of that Cube would.
+        let mut signer = signer;
+        signer.set_network(decoy_network);
         let mut cfg_path = datadir.network_directory(decoy_chain).path().to_path_buf();
         cfg_path.push(app::config::DEFAULT_FILE_NAME);
         let config = app::Config::from_file(&cfg_path).unwrap_or_else(|_| app::Config::new(false));
@@ -7293,8 +7421,16 @@ impl Tab {
                     datadir,
                     chain,
                     decoy_cube_id,
+                    activation,
+                    ready,
                 },
-            ) => Continue(self.on_decoy_scrub_complete(datadir, chain, decoy_cube_id)),
+            ) => Continue(self.on_decoy_scrub_complete(
+                datadir,
+                chain,
+                decoy_cube_id,
+                activation,
+                ready,
+            )),
             (
                 _,
                 Message::DuressActivated {
@@ -10020,17 +10156,31 @@ mod duress_wipe_target_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        // Place a directory at `.app-meta.bin` so `DuressLocalState::save` fails.
+        // Readable state that enables selective scrub, so the journal branch
+        // would run if it stopped checking `state_saved`. Only the save fails.
+        crate::services::duress::DuressLocalState {
+            enrolled: true,
+            decoy_cube_id: Some("decoy-safe".to_string()),
+            scrub_real_vaults_on_decoy: true,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+        crate::services::duress::save_failure_seam::fail_saves(&root, true);
+
         // Without durable `decoy_session_active = true`, writing `WipeJournal`
         // would cause relaunch to wipe the Decoy Cube via `complete_pending_wipe`.
-        std::fs::create_dir_all(root.join(DURESS_STATE_FILE)).unwrap();
-
-        let _ = super::persist_decoy_activation_intent(&root, "decoy-safe", None);
+        let intent = super::persist_decoy_activation_intent(&root, "decoy-safe", None);
+        crate::services::duress::save_failure_seam::fail_saves(&root, false);
+        assert!(intent.scrub_real_vaults, "the saved scrub policy was read");
+        assert!(!intent.state_saved);
         assert!(
             !WipeJournal::new(&root).is_pending(),
             "WipeJournal must NOT be written when DuressLocalState::save failed"
         );
+        assert!(root.join(DURESS_STATE_FILE).is_file());
 
+        crate::services::duress::note_decoy_session_ended(&root);
         let _ = std::fs::remove_dir_all(&root);
     }
 

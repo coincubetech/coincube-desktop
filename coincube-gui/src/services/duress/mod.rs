@@ -407,6 +407,10 @@ impl DuressLocalState {
             || self.scrub_real_vaults_on_decoy
             || self.decoy_session_active;
         let bytes = cipher::seal_json(coincube_dir, &json, sensitive)?;
+        #[cfg(test)]
+        if save_failure_seam::should_fail(coincube_dir) {
+            return Err(io::Error::other("injected state save failure"));
+        }
         write_bytes_atomic(&Self::path(coincube_dir), &bytes)?;
         // Mirror the durable decoy-session flag in memory only after the
         // write lands: a failed save leaves any admitted session's record in
@@ -637,6 +641,34 @@ pub(crate) fn sync_path_and_parent(path: &Path) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()?;
     sync_parent_dir(path)?;
     Ok(())
+}
+
+/// Test seam: make `DuressLocalState::save` fail for one root while `load`
+/// keeps working, which a filesystem fixture can't do without also breaking
+/// the read.
+#[cfg(test)]
+pub(crate) mod save_failure_seam {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FAILING_ROOTS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    pub(crate) fn fail_saves(root: &Path, fail: bool) {
+        let mut roots = FAILING_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if fail {
+            roots.insert(root.to_path_buf());
+        } else {
+            roots.remove(root);
+        }
+    }
+
+    pub(super) fn should_fail(root: &Path) -> bool {
+        FAILING_ROOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(root)
+    }
 }
 
 /// Writes `bytes` to `path` atomically: unique sibling `.{name}.{uuid}.tmp`

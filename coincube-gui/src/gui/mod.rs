@@ -292,6 +292,17 @@ mod seed_export_duress_gui_tests {
                         &gui.config.coincube_directory,
                     ),
                 });
+                // A current Connect Sheet too, so the assertion below fails
+                // if activation stops clearing it.
+                gui.connect_sheet = Some(ConnectSheet {
+                    origin: OverlayOrigin {
+                        pane: pane_id,
+                        tab_id: 1,
+                        source: tab::PreferencesSource::Home,
+                        focus: None,
+                    },
+                    page: ConnectSheetPage::Sections(ConnectSheetSection::Account),
+                });
                 let real_pin = format!("{:06}", (std::process::id() % 899_999) + 100_000);
                 crate::app::session::open(
                     "foreground-seed-reveal",
@@ -1490,7 +1501,20 @@ impl GUI {
             .find(|tab| tab.id == target_tab)
             .unwrap()
             .activate_verified_decoy_unlock(proof);
+        let mut target_tab = target_tab;
         if admitted {
+            // The window-hold tab ignores every close request. Once it hosts
+            // the Decoy Session it is an ordinary tab, so give it a normal ID
+            // and route its startup task there.
+            if target_tab == usize::MAX {
+                if let Some(id) = self
+                    .panes
+                    .get_mut(target_pane)
+                    .and_then(|pane| pane.renumber_tab(usize::MAX))
+                {
+                    target_tab = id;
+                }
+            }
             self.seal_decoy_session_surface(target_pane, target_tab);
         }
         task.map(move |message| Message::Pane(target_pane, pane::Message::tab(target_tab, message)))

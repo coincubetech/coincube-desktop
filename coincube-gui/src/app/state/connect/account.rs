@@ -1411,6 +1411,10 @@ pub struct DuressLocalArmState {
     pub scrub_real_vaults_on_decoy: bool,
     pub submitting: bool,
     pub error: Option<String>,
+    /// Which submission a Connect registration in flight belongs to. A reply
+    /// from an earlier submission (one sent before the form was reopened)
+    /// never changes this form.
+    pub attempt: u64,
 }
 
 impl std::fmt::Debug for DuressLocalArmState {
@@ -1829,6 +1833,9 @@ pub struct ConnectAccountPanel {
     /// (re-arming newly created Real Cubes or arming a 2nd desktop); `None`
     /// when closed.
     pub duress_local_arm: Option<DuressLocalArmState>,
+    /// Counter for local-arm submissions, identifying each one's Connect
+    /// registration reply.
+    duress_local_arm_attempts: u64,
     /// Whether the user dismissed the pre-expiry renewal banner this
     /// session (D1). Not persisted — re-shows on next launch while the
     /// plan is still within its renewal window.
@@ -1925,6 +1932,7 @@ impl ConnectAccountPanel {
             duress_arm_status: crate::app::LocalDuressArmStatus::Unarmed,
             duress_mode_summary: None,
             duress_local_arm: None,
+            duress_local_arm_attempts: 0,
             renewal_banner_dismissed: false,
             campaign_redeem: CampaignRedeemState::default(),
             register_campaign_code: String::new(),
@@ -2176,6 +2184,10 @@ impl ConnectAccountPanel {
             d.cancel_passkey_step_up();
             d.zeroize_secrets();
         }
+        // A local-arm in flight would have its completion dropped on the
+        // generation mismatch, leaving the form submitting with its PINs in
+        // memory for the replacement account.
+        self.clear_duress_local_arm();
         self.client = client;
         self.admitted_client = true;
         self.shared_client = false;
@@ -2448,11 +2460,16 @@ impl ConnectAccountPanel {
         self.delete_account.close();
         self.recovery_services = RecoveryServicesState::Loading;
         self.overview_seq = self.overview_seq.wrapping_add(1);
+        // A Stealth Decoy Session never asks Connect for the Cube list: its
+        // names would include the Real Cubes the session hides. This matches
+        // the remote-cube catalog's decoy policy on Home and does not rely on
+        // the server to withhold them.
         let counts = load_overview_counts(
             &self.client,
             self.session_generation,
             self.overview_seq,
             self.contacts_state.active_network.clone(),
+            !self.is_decoy_session_active(),
         );
         iced::Task::batch([counts, self.load_your_name()])
     }
@@ -4039,9 +4056,18 @@ impl ConnectAccountPanel {
             if contacts.is_some() {
                 self.overview_contact_count = contacts;
             }
-            if cubes.is_some() {
+            // A reply requested before a Decoy Session started may still
+            // carry Real Cube rows or their count; never store them in that
+            // state.
+            let decoy_session = self.is_decoy_session_active();
+            if cubes.is_some() && !decoy_session {
                 self.overview_cube_count = cubes;
             }
+            let recovery = if decoy_session {
+                Ok(Vec::new())
+            } else {
+                recovery
+            };
             self.recovery_services = match recovery {
                 Ok(cubes) => RecoveryServicesState::Ready(
                     cubes.into_iter().map(RecoveryServiceRow::from).collect(),
@@ -6757,7 +6783,7 @@ impl ConnectAccountPanel {
             | DuressMessage::LocalArmPinConfirmChanged(_)
             | DuressMessage::LocalArmScrubToggled(_)
             | DuressMessage::SubmitLocalArm
-            | DuressMessage::LocalArmCodeRegistered(_, _)
+            | DuressMessage::LocalArmCodeRegistered(_, _, _)
             | DuressMessage::LocalArmComplete(_, _)) => self.update_duress_local_arm(message),
             message @ (DuressMessage::CubesLoaded(_, _, _)
             | DuressMessage::StateLoaded(_, _, _)
@@ -6911,6 +6937,19 @@ impl ConnectAccountPanel {
             {
                 self.clear_duress_local_arm();
             }
+            // While a submission is in flight its completion commits what was
+            // submitted, so the arming fields do not change under it: an edit
+            // to the scrub choice, the Decoy Cube or either PIN is ignored.
+            DuressMessage::LocalArmDecoyCubeSelected(_)
+            | DuressMessage::LocalArmScrubToggled(_)
+                if self.duress_local_arm.as_ref().is_some_and(|a| a.submitting) => {}
+            DuressMessage::LocalArmDecoyPinChanged(mut v)
+            | DuressMessage::LocalArmPinChanged(mut v)
+            | DuressMessage::LocalArmPinConfirmChanged(mut v)
+                if self.duress_local_arm.as_ref().is_some_and(|a| a.submitting) =>
+            {
+                v.zeroize();
+            }
             DuressMessage::LocalArmDecoyCubeSelected(id) => {
                 if let Some(arm) = &mut self.duress_local_arm {
                     arm.decoy_cube_id = Some(id);
@@ -6948,8 +6987,8 @@ impl ConnectAccountPanel {
                 }
             }
             DuressMessage::SubmitLocalArm => return self.submit_duress_local_arm(),
-            DuressMessage::LocalArmCodeRegistered(res, gen) => {
-                return self.apply_duress_local_arm_code_registered(res, gen);
+            DuressMessage::LocalArmCodeRegistered(res, gen, attempt) => {
+                return self.apply_duress_local_arm_code_registered(res, gen, attempt);
             }
             DuressMessage::LocalArmComplete(res, gen) => {
                 return self.apply_duress_local_arm_complete(res, gen);
@@ -6997,6 +7036,7 @@ impl ConnectAccountPanel {
             scrub_real_vaults_on_decoy,
             submitting: false,
             error: None,
+            attempt: 0,
         });
         iced::Task::none()
     }
@@ -7063,6 +7103,9 @@ impl ConnectAccountPanel {
         arm.submitting = true;
         arm.error = None;
         let gen = self.session_generation;
+        self.duress_local_arm_attempts = self.duress_local_arm_attempts.wrapping_add(1);
+        let attempt = self.duress_local_arm_attempts;
+        arm.attempt = attempt;
 
         if has_matching_code {
             let payload = crate::app::message::DuressLocalArmPayload {
@@ -7108,7 +7151,9 @@ impl ConnectAccountPanel {
             },
             move |res| {
                 Message::View(view::Message::ConnectAccount(
-                    ConnectAccountMessage::Duress(DuressMessage::LocalArmCodeRegistered(res, gen)),
+                    ConnectAccountMessage::Duress(DuressMessage::LocalArmCodeRegistered(
+                        res, gen, attempt,
+                    )),
                 ))
             },
         )
@@ -7118,6 +7163,7 @@ impl ConnectAccountPanel {
         &mut self,
         res: Result<zeroize::Zeroizing<String>, String>,
         gen: u64,
+        attempt: u64,
     ) -> iced::Task<Message> {
         if gen != self.session_generation {
             return iced::Task::none();
@@ -7126,7 +7172,8 @@ impl ConnectAccountPanel {
         let Some(arm) = &mut self.duress_local_arm else {
             return iced::Task::none();
         };
-        if !arm.submitting {
+        // Only the submission that sent this registration may use its reply.
+        if !arm.submitting || arm.attempt != attempt {
             return iced::Task::none();
         }
         match res {
@@ -9273,11 +9320,15 @@ fn load_overview_counts(
     generation: u64,
     request_seq: u64,
     active_network: Option<String>,
+    request_cubes: bool,
 ) -> iced::Task<Message> {
     let client = client.clone();
     iced::Task::perform(
         async move {
             let contacts = client.get_contacts().await.ok().map(|c| c.len());
+            if !request_cubes {
+                return (contacts, None, Ok(Vec::new()));
+            }
             let recovery: Result<Vec<CubeResponse>, UserError> =
                 client.list_cubes().await.map_err(|error| (&error).into());
             let cubes = recovery.as_ref().ok().map(|cubes| {
@@ -11014,6 +11065,7 @@ mod duress_enroll_tests {
             scrub_real_vaults_on_decoy: false,
             submitting: false,
             error: None,
+            attempt: 0,
         };
         let arm_dbg = format!("{:?}", local_arm);
         assert!(!arm_dbg.contains(&secret_decoy));
@@ -11041,12 +11093,15 @@ mod duress_enroll_tests {
 
         for msg in [
             DuressMessage::DecoyPinChanged(secret_decoy.clone()),
-            DuressMessage::LocalArmDecoyPinChanged(secret_decoy.clone()),
-            DuressMessage::LocalArmPinChanged(secret_duress.clone()),
-            DuressMessage::LocalArmPinConfirmChanged(secret_duress.clone()),
+            DuressMessage::LocalArmDecoyPinChanged(zeroize::Zeroizing::new(secret_decoy.clone())),
+            DuressMessage::LocalArmPinChanged(zeroize::Zeroizing::new(secret_duress.clone())),
+            DuressMessage::LocalArmPinConfirmChanged(zeroize::Zeroizing::new(
+                secret_duress.clone(),
+            )),
             DuressMessage::LocalArmCodeRegistered(
                 Ok(zeroize::Zeroizing::new(secret_code.clone())),
                 7,
+                1,
             ),
         ] {
             let dbg = format!("{:?}", msg);
@@ -11087,6 +11142,7 @@ mod duress_enroll_tests {
             scrub_real_vaults_on_decoy: false,
             submitting: true,
             error: None,
+            attempt: 0,
         });
 
         let _ = panel.update_duress(DuressMessage::LocalArmComplete(
@@ -11179,6 +11235,7 @@ mod duress_enroll_tests {
             scrub_real_vaults_on_decoy: true,
             submitting: true,
             error: None,
+            attempt: 0,
         });
 
         let _ = panel.update_duress(DuressMessage::LocalArmComplete(Ok(()), gen));
@@ -18387,6 +18444,41 @@ mod logout_revocation_tests {
         use crate::services::duress::DuressLocalState;
 
         let dir = tempfile::tempdir().unwrap();
+        let mut panel = ConnectAccountPanel::new();
+        panel.duress_datadir_override = Some(dir.path().to_path_buf());
+        // Duress-entitled and enrolled, so the surface is visible until the
+        // Decoy Session starts: only the session guard can hide it below.
+        panel.plan = Some(crate::services::coincube::ConnectPlan {
+            plan: crate::services::coincube::PlanTier::Pro,
+            status: crate::services::coincube::PlanStatus::Active,
+            renewal_at: None,
+            entitlements: crate::services::coincube::PlanEntitlements {
+                duress: true,
+                ..Default::default()
+            },
+            billing_cycle: None,
+            plan_provenance: None,
+            pending_plan: None,
+            pending_plan_at: None,
+            pending_billing_cycle: None,
+            payment_method: None,
+            auto_renew: None,
+            next_charge_at: None,
+            next_charge_amount: None,
+            grace_ends_at: None,
+        });
+        panel.duress_state = Some(DuressState {
+            enrolled: true,
+            active: false,
+            unlock_at: None,
+            this_device_registered: true,
+        });
+        assert!(!panel.is_decoy_session_active());
+        assert!(
+            panel.show_duress(),
+            "an entitled, enrolled panel shows duress outside a Decoy Session"
+        );
+
         DuressLocalState {
             enrolled: true,
             active: true,
@@ -18396,9 +18488,6 @@ mod logout_revocation_tests {
         }
         .save(dir.path())
         .unwrap();
-
-        let mut panel = ConnectAccountPanel::new();
-        panel.duress_datadir_override = Some(dir.path().to_path_buf());
         panel.step = ConnectFlowStep::CheckingDuress {
             status: DuressGateStatus::Checking,
         };

@@ -831,7 +831,11 @@ pub(crate) fn local_arm_ux_inner(
         )
         .push(
             TextInput::new(localized_copy("Decoy Cube unlock PIN"), &state.decoy_pin)
-                .on_input(|v| msg(DuressMessage::LocalArmDecoyPinChanged(v)))
+                .on_input(|v| {
+                    msg(DuressMessage::LocalArmDecoyPinChanged(
+                        zeroize::Zeroizing::new(v),
+                    ))
+                })
                 .secure(true)
                 .padding(15),
         )
@@ -840,7 +844,11 @@ pub(crate) fn local_arm_ux_inner(
         )
         .push(
             TextInput::new(localized_copy("Duress PIN"), &state.duress_pin)
-                .on_input(|v| msg(DuressMessage::LocalArmPinChanged(v)))
+                .on_input(|v| {
+                    msg(DuressMessage::LocalArmPinChanged(zeroize::Zeroizing::new(
+                        v,
+                    )))
+                })
                 .secure(true)
                 .padding(15),
         )
@@ -850,7 +858,11 @@ pub(crate) fn local_arm_ux_inner(
                 localized_copy("Confirm duress PIN"),
                 &state.duress_pin_confirm,
             )
-            .on_input(|v| msg(DuressMessage::LocalArmPinConfirmChanged(v)))
+            .on_input(|v| {
+                msg(DuressMessage::LocalArmPinConfirmChanged(
+                    zeroize::Zeroizing::new(v),
+                ))
+            })
             .secure(true)
             .padding(15),
         );
@@ -1065,6 +1077,7 @@ mod presentation_tests {
                 scrub_real_vaults_on_decoy: false,
                 submitting: false,
                 error: None,
+                attempt: 0,
             };
             let expected_heading = if is_second_desktop {
                 "Arm this device"

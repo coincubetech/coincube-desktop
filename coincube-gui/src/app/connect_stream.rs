@@ -529,7 +529,12 @@ impl App {
                             "[CONNECT GRPC] reading duress state failed; \
                              not overwriting: {e}"
                         );
-                        return true;
+                        // Exception to the lock-on-read-error rule: a Decoy
+                        // Session admitted in this process keeps its cover.
+                        // The file that would say so is the one that failed
+                        // to load, so the in-memory record decides, and no
+                        // `DuressLockRemote` is raised over the Decoy Cube.
+                        return crate::services::duress::admitted_decoy_cube_id(&root).is_none();
                     }
                 };
                 // Stealth Decoy Session: never blow decoy cover on a remote

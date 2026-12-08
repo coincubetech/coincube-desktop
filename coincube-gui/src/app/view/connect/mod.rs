@@ -1680,21 +1680,31 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
             )
             .push(iced::widget::Space::new().height(Length::Fixed(6.0)))
             .push(
-                text::p2_regular(if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
-                    localized_copy(
-                        "Unlocking any one Cube with your duress PIN wipes every Cube on this \
+                // The hold only says whether setup is offered. An installed
+                // Decoy enrollment opens the Decoy Cube whatever the hold, so
+                // describe the saved mode when there is one.
+                text::p2_regular(
+                    if crate::services::duress::enroll::ENROLLMENT_ON_HOLD
+                        && !state
+                            .duress_mode_summary
+                            .as_ref()
+                            .is_some_and(|s| s.decoy_cube_id.is_some())
+                    {
+                        localized_copy(
+                            "Unlocking any one Cube with your duress PIN wipes every Cube on this \
                          device and signals Connect to lock your entire account — this locks all \
                          of your Cubes, not just the one you opened. The device then shows a \
                          dead-end screen until you clear duress from another trusted device.",
-                    )
-                } else {
-                    localized_copy(
+                        )
+                    } else {
+                        localized_copy(
                         "Unlocking any armed Real Cube with your duress PIN silently opens your \
                          Decoy Cube while signaling Connect to lock your account in the \
                          background. You can optionally scrub real Vaults on decoy unlock, and \
                          clear duress from another trusted device when you are safe.",
                     )
-                })
+                    },
+                )
                 .width(Length::Fill)
                 .style(theme::text::secondary),
             )
