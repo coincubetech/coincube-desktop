@@ -1850,12 +1850,28 @@ enum DuressStateCodeUpdate<'a> {
     },
     LocalArm {
         account_id: String,
+        registered_code: String,
     },
+}
+
+impl DuressStateCodeUpdate<'_> {
+    fn registration_matches(&self, st: &crate::services::duress::DuressLocalState) -> bool {
+        match self {
+            Self::Replace { .. } => true,
+            Self::LocalArm {
+                account_id,
+                registered_code,
+            } => {
+                st.has_registered_code(account_id)
+                    && st.duress_code.as_deref() == Some(registered_code.as_str())
+            }
+        }
+    }
 }
 
 fn persist_duress_local_state(
     root: &std::path::Path,
-    code_update: DuressStateCodeUpdate<'_>,
+    code_update: &DuressStateCodeUpdate<'_>,
     armed_cube_ids: Vec<String>,
     decoy_cube_id: Option<String>,
     scrub_real_vaults_on_decoy: bool,
@@ -1875,6 +1891,9 @@ fn persist_duress_local_state(
     {
         return Err("Duress Mode can't be set up right now. Try again later.".to_string());
     }
+    if !code_update.registration_matches(&st) {
+        return Err("Device registration changed during arming. Try again.".to_string());
+    }
     st.enrolled = true;
     st.locally_armed = Some(true);
     st.armed_cube_ids = armed_cube_ids;
@@ -1893,7 +1912,7 @@ fn persist_duress_local_state(
             duress_code,
             account_id,
         } => {
-            st.account_id = account_id;
+            st.account_id = account_id.clone();
             st.device_code_registered = st.account_id.is_some() && !duress_code.is_empty();
             if !duress_code.is_empty() {
                 let key = crate::services::duress::cipher::DeviceKey::load_or_create(root)
@@ -2099,13 +2118,17 @@ pub(crate) async fn arm_local_cubes_for_duress_in_session(
     duress_pin: zeroize::Zeroizing<String>,
     decoy: Option<message::DecoyEnrollmentConfig>,
     account_id: String,
+    registered_code: String,
     session: Option<crate::app::state::connect::account::SessionWatch>,
 ) -> Result<bool, String> {
     arm_and_persist_duress_in_session(
         datadir,
         duress_pin,
         decoy,
-        DuressStateCodeUpdate::LocalArm { account_id },
+        DuressStateCodeUpdate::LocalArm {
+            account_id,
+            registered_code,
+        },
         session,
     )
     .await
@@ -2117,7 +2140,7 @@ fn check_local_duress_arming(
     duress_pin: &str,
     code_update: &DuressStateCodeUpdate<'_>,
 ) -> Result<(), String> {
-    let DuressStateCodeUpdate::LocalArm { account_id } = code_update else {
+    let DuressStateCodeUpdate::LocalArm { .. } = code_update else {
         return Ok(());
     };
     let existing_st = {
@@ -2125,7 +2148,7 @@ fn check_local_duress_arming(
         crate::services::duress::DuressLocalState::load(root)
             .map_err(|e| format!("Couldn't read existing duress state: {e}"))?
     };
-    if !existing_st.has_registered_code(account_id) {
+    if !code_update.registration_matches(&existing_st) {
         return Err(
             "This device isn't registered with COINCUBE Connect for Duress Mode yet. \
              Sign in to Connect and try again so your account can lock down remotely \
@@ -2299,6 +2322,7 @@ struct ArmedCubes {
 /// claiming armed Cubes while every slot holds an inert decoy.
 fn confirm_published_duress_state(
     root: &std::path::Path,
+    code_update: &DuressStateCodeUpdate<'_>,
     armed_cube_ids: &[String],
     expected_decoy_cube_id: Option<&str>,
     expected_scrub: bool,
@@ -2310,6 +2334,7 @@ fn confirm_published_duress_state(
             crate::services::duress::DuressLocalState::load(root),
             Ok(st)
                 if st.enrolled
+                    && code_update.registration_matches(&st)
                     && !st.arming
                     && st.locally_armed == Some(true)
                     && st.armed_cube_ids == armed_cube_ids
@@ -2434,13 +2459,14 @@ async fn arm_and_persist_duress_in_session(
     let armed_cube_ids: Vec<String> = armed_cubes.iter().map(|m| m.cube_id.clone()).collect();
     if let Err(error) = persist_duress_local_state(
         &root,
-        code_update,
+        &code_update,
         armed_cube_ids.clone(),
         expected_decoy_cube_id.clone(),
         expected_scrub,
     ) {
         let published = confirm_published_duress_state(
             &root,
+            &code_update,
             &armed_cube_ids,
             expected_decoy_cube_id.as_deref(),
             expected_scrub,
@@ -9063,6 +9089,7 @@ impl App {
             duress_pin,
             decoy,
             account_id,
+            registered_code,
             gen,
             attempt,
         } = payload;
@@ -9074,6 +9101,7 @@ impl App {
                 duress_pin,
                 decoy,
                 account_id,
+                registered_code,
                 Some(session),
             ),
             |res| res,
@@ -17486,6 +17514,7 @@ mod duress_chain_identity_tests {
                 scrub_real_vaults_on_decoy: false,
             }),
             "acct-v2".to_string(),
+            st.duress_code.clone().unwrap(),
             None,
         ))
         .expect_err("re-arming with a different duress PIN must be rejected");
@@ -17519,6 +17548,7 @@ mod duress_chain_identity_tests {
                 scrub_real_vaults_on_decoy: false,
             }),
             "acct-v2".to_string(),
+            st.duress_code.clone().unwrap(),
             None,
         ))
         .expect("re-arming new Real Cube with existing duress PIN succeeds");
@@ -17604,6 +17634,7 @@ mod duress_chain_identity_tests {
                 scrub_real_vaults_on_decoy: false,
             }),
             "acct-2nd".to_string(),
+            encrypted_code.clone(),
             None,
         ))
         .expect_err("wrong decoy PIN must fail");
@@ -17624,6 +17655,7 @@ mod duress_chain_identity_tests {
                 scrub_real_vaults_on_decoy: false,
             }),
             "acct-2nd".to_string(),
+            encrypted_code.clone(),
             None,
         ))
         .expect("2nd desktop arming succeeds");
@@ -17691,6 +17723,7 @@ mod duress_chain_identity_tests {
                 scrub_real_vaults_on_decoy: false,
             }),
             "acct-fresh".to_string(),
+            state.duress_code.clone().unwrap(),
             None,
         ))
         .expect_err("2nd desktop arming without registered device duress code must fail");
@@ -17703,6 +17736,19 @@ mod duress_chain_identity_tests {
         // Connect confirms the same held code; arming preserves it.
         state.device_code_registered = true;
         state.save(&root).unwrap();
+        let stale_registration = DuressStateCodeUpdate::LocalArm {
+            account_id: "acct-fresh".into(),
+            registered_code: "previous encrypted code".into(),
+        };
+        assert!(persist_duress_local_state(
+            &root,
+            &stale_registration,
+            vec![real_cube.id.clone()],
+            Some(decoy_cube.id.clone()),
+            true
+        )
+        .is_err());
+        assert_eq!(DuressLocalState::load(&root).unwrap(), state);
         let armed = block_on(arm_local_cubes_for_duress_in_session(
             CoincubeDirectory::new(root.clone()),
             zeroize::Zeroizing::new(duress_pin.clone()),
@@ -17712,6 +17758,7 @@ mod duress_chain_identity_tests {
                 scrub_real_vaults_on_decoy: false,
             }),
             "acct-fresh".to_string(),
+            state.duress_code.clone().unwrap(),
             None,
         ))
         .expect("2nd desktop arming with registered code succeeds");

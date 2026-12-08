@@ -3758,12 +3758,16 @@ impl Tab {
             let shredder = crate::services::duress::shred::OsKeystoreShredder;
             #[cfg(test)]
             let shredder = crate::services::duress::shred::NoopShredder;
-            let _ = crate::services::duress::shred::crypto_shred_real_cubes(
+            if crate::services::duress::decoy::shred_for_decoy_scrub(
                 &root,
-                Some(&decoy_cube_id),
+                &decoy_cube_id,
                 &extra_known_cube_ids,
                 &shredder,
-            );
+            )
+            .is_err()
+            {
+                warn!("duress: deferring selective shred until the Decoy signers can be verified");
+            }
         }
 
         let activation_guard = InFlightLocalActivationGuard::enter(&root);

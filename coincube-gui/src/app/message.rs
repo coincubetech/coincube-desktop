@@ -633,6 +633,8 @@ pub struct DuressLocalArmPayload {
     pub duress_pin: Zeroizing<String>,
     pub decoy: Option<DecoyEnrollmentConfig>,
     pub account_id: String,
+    /// Ciphertext identity of the device code acknowledged by Connect.
+    pub registered_code: String,
     pub gen: u64,
     pub attempt: u64,
 }

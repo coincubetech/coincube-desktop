@@ -2567,6 +2567,7 @@ impl Home {
             duress_pin,
             decoy,
             account_id,
+            registered_code,
             gen,
             attempt,
         } = payload;
@@ -2577,6 +2578,7 @@ impl Home {
                 duress_pin,
                 decoy,
                 account_id,
+                registered_code,
                 Some(session),
             ),
             |res| res,

@@ -1913,7 +1913,7 @@ pub enum DuressMessage {
     /// prior to arming local Cubes on a second desktop.
     /// Carries `session_generation` and the submission attempt that sent it,
     /// so a reply applies only to the submission that produced it.
-    LocalArmCodeRegistered(Result<(), String>, u64, u64),
+    LocalArmCodeRegistered(Result<String, String>, u64, u64),
     LocalArmComplete(Result<(), String>, u64, u64),
     /// Mainnet cubes + per-cube recovery-kit status, loaded for the duress
     /// intro screen's "set up a Recovery Kit for each Cube" checklist.

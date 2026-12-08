@@ -5689,12 +5689,23 @@ impl ConnectAccountPanel {
         // activation. Fire-and-forget; idempotent (skips if this
         // device already holds a code).
         if needs_device_register {
-            if let Some(account_id) = self.user.as_ref().map(|u| u.id.to_string()) {
-                return iced::Task::batch([
-                    billing,
-                    register_device_duress_task(self.client.clone(), account_id),
-                ]);
-            }
+            let (Some(account_id), Some(seen), Some(root)) = (
+                self.user.as_ref().map(|u| u.id.to_string()),
+                seen,
+                self.duress_root(),
+            ) else {
+                return billing;
+            };
+            return iced::Task::batch([
+                billing,
+                register_device_duress_task(
+                    self.client.clone(),
+                    account_id,
+                    root,
+                    self.session_watch(),
+                    seen,
+                ),
+            ]);
         }
         // Launch reconcile (Issue 2, PR 4): bring this device's
         // local duress state in line with the server's, catching
@@ -7178,16 +7189,21 @@ impl ConnectAccountPanel {
             .duress_state
             .as_ref()
             .is_some_and(|s| s.this_device_registered);
-        if server_registered
-            && crate::services::duress::DuressLocalState::load(&root)
-                .is_ok_and(|st| st.has_registered_code(&account_id))
-        {
-            return self.apply_duress_local_arm_code_registered(Ok(()), gen, attempt);
+        if server_registered {
+            let confirmed = crate::services::duress::DuressLocalState::load(&root)
+                .ok()
+                .filter(|st| st.has_registered_code(&account_id))
+                .and_then(|st| st.duress_code);
+            if let Some(encrypted) = confirmed {
+                return self.apply_duress_local_arm_code_registered(Ok(encrypted), gen, attempt);
+            }
         }
-
         let client = self.client.clone();
+        let session = self.session_watch();
+        let origin =
+            DeviceRegistration::LocalArm(crate::services::duress::enrollment_revision(&root));
         iced::Task::perform(
-            async move { register_held_device_code(&client, &root, account_id).await },
+            async move { register_held_device_code(&client, &root, account_id, &session, origin).await },
             move |res| {
                 Message::View(view::Message::ConnectAccount(
                     ConnectAccountMessage::Duress(DuressMessage::LocalArmCodeRegistered(
@@ -7200,7 +7216,7 @@ impl ConnectAccountPanel {
 
     fn apply_duress_local_arm_code_registered(
         &mut self,
-        res: Result<(), String>,
+        res: Result<String, String>,
         gen: u64,
         attempt: u64,
     ) -> iced::Task<Message> {
@@ -7216,7 +7232,7 @@ impl ConnectAccountPanel {
             return iced::Task::none();
         }
         match res {
-            Ok(()) => {
+            Ok(registered_code) => {
                 let Some(account_id) = current_account_id else {
                     arm.submitting = false;
                     arm.error = Some("Sign in to Connect to register this device.".to_string());
@@ -7235,6 +7251,7 @@ impl ConnectAccountPanel {
                         scrub_real_vaults_on_decoy: arm.scrub_real_vaults_on_decoy,
                     }),
                     account_id,
+                    registered_code,
                     attempt,
                     gen,
                 };
@@ -9973,6 +9990,20 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
     )
 }
 
+#[derive(Clone, Copy)]
+enum DeviceRegistration {
+    SignIn(crate::services::duress::EnrollmentRevision),
+    LocalArm(crate::services::duress::EnrollmentRevision),
+}
+
+impl DeviceRegistration {
+    fn revision(self) -> crate::services::duress::EnrollmentRevision {
+        match self {
+            Self::SignIn(seen) | Self::LocalArm(seen) => seen,
+        }
+    }
+}
+
 /// The local half of [`register_device_duress_task`]: holds a duress code for
 /// `account_id` on this device (the one already held, else a fresh one) and
 /// records the enrollment, under the duress operation lock. Returns the
@@ -9981,11 +10012,18 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
 async fn hold_device_duress_code(
     root: &std::path::Path,
     account_id: String,
+    session: &SessionWatch,
+    origin: DeviceRegistration,
 ) -> Option<(String, String, String)> {
     use crate::services::duress::{cipher::DeviceKey, enroll, DuressLocalState};
     // Held until the code is saved, so no enrollment or disarm runs
     // between reading the held code and recording the one sent.
     let _operation = crate::services::duress::lock_operation().await;
+    if !session.is_current()
+        || crate::services::duress::enrollment_revision(root) != origin.revision()
+    {
+        return None;
+    }
     // Skip on a real read error (vs a missing file): registering off a
     // default would overwrite valid state (enrolled / account_id /
     // existing code) on the save below. Retry happens on the next check.
@@ -9999,6 +10037,13 @@ async fn hold_device_duress_code(
             return None;
         }
     };
+    let same_account = st.account_id.as_deref() == Some(account_id.as_str());
+    let switching_from_armed_account = !same_account && (st.is_locally_armed() || st.arming);
+    // Only sign-in reconciliation owns cross-account disarming. A local arm
+    // that finds an armed foreign enrollment cannot modify any of its slots.
+    if switching_from_armed_account && matches!(origin, DeviceRegistration::LocalArm(_)) {
+        return None;
+    }
     let fingerprint = match crate::services::duress::device_fingerprint(root) {
         Ok(f) => f,
         Err(e) => {
@@ -10017,9 +10062,9 @@ async fn hold_device_duress_code(
     // is already held, so a re-fire after a failed registration — or a
     // stale `this_device_registered` from the server — re-registers the
     // SAME code instead of churning it. Otherwise mint a fresh one.
-    let (enc, code_hash) = match st.duress_code.as_ref().and_then(|e| key.decrypt(e).ok()) {
-        Some(existing) => match enroll::hash_duress_secret(&existing) {
-            Ok(h) => (st.duress_code.clone().unwrap(), h),
+    let (enc, code_hash) = match st.duress_code.as_ref().filter(|_| same_account) {
+        Some(enc) => match enroll::hash_duress_secret(&key.decrypt(enc).ok()?) {
+            Ok(h) => (enc.clone(), h),
             Err(e) => {
                 log::warn!("[CONNECT] device duress register: hash error: {e}");
                 return None;
@@ -10051,8 +10096,7 @@ async fn hold_device_duress_code(
     // fails), `arming = true` stays persisted so `local_duress_arm_status`
     // reports `Unknown` instead of stale `Armed`, and a subsequent sign-in
     // retries disarming before recording `arming = false, locally_armed = false`.
-    let switching_from_armed_account = st.account_id.as_deref() != Some(account_id.as_str())
-        && (st.is_locally_armed() || st.arming);
+
     if switching_from_armed_account {
         {
             let _file = crate::services::duress::lock_state_file();
@@ -10066,6 +10110,9 @@ async fn hold_device_duress_code(
                     return None;
                 }
             };
+            if !session.is_current() {
+                return None;
+            }
             current.arming = true;
             current.armed_cube_ids.clear();
             if let Err(e) = current.save(root) {
@@ -10108,6 +10155,9 @@ async fn hold_device_duress_code(
     // holds for this account changes nothing about who is enrolled.
     // It must not move the revision: a disable of that enrollment,
     // waiting for this operation, would then be skipped as older.
+    if !session.is_current() {
+        return None;
+    }
     let newly_enrolled = !st.enrolled || st.account_id.as_deref() != Some(account_id.as_str());
     st.enrolled = true;
     if newly_enrolled {
@@ -10139,26 +10189,35 @@ async fn register_held_device_code(
     client: &CoincubeClient,
     root: &std::path::Path,
     account_id: String,
-) -> Result<(), String> {
-    let (fingerprint, code_hash, encrypted) = hold_device_duress_code(root, account_id.clone())
-        .await
-        .ok_or_else(|| "Couldn't prepare this device's Connect registration.".to_string())?;
+    session: &SessionWatch,
+    origin: DeviceRegistration,
+) -> Result<String, String> {
+    let (fingerprint, code_hash, encrypted) =
+        hold_device_duress_code(root, account_id.clone(), session, origin)
+            .await
+            .ok_or_else(|| "Couldn't prepare this device's Connect registration.".to_string())?;
+    if !session.is_current() {
+        return Err("The Connect session changed before registration.".into());
+    }
     client
         .register_device_duress_code(&fingerprint, &code_hash)
         .await
         .map_err(|e| format!("Couldn't register this device with COINCUBE Connect: {e}"))?;
-    confirm_device_code(root, &account_id, &encrypted)
+    confirm_device_code(root, &account_id, &encrypted, session)?;
+    Ok(encrypted)
 }
 
 fn confirm_device_code(
     root: &std::path::Path,
     account_id: &str,
     encrypted: &str,
+    session: &SessionWatch,
 ) -> Result<(), String> {
     let _file = crate::services::duress::lock_state_file();
     let mut state =
         crate::services::duress::DuressLocalState::load(root).map_err(|e| e.to_string())?;
-    if !state.enrolled
+    if !session.is_current()
+        || !state.enrolled
         || state.account_id.as_deref() != Some(account_id)
         || state.duress_code.as_deref() != Some(encrypted)
     {
@@ -10175,14 +10234,24 @@ fn confirm_device_code(
 /// account id into `DuressLocalState` so this device can fire
 /// `trigger-with-code` on its own activation. Per-device — codes are never
 /// shared. Best-effort and idempotent (skips when a code is already held).
-fn register_device_duress_task(client: CoincubeClient, account_id: String) -> iced::Task<Message> {
+fn register_device_duress_task(
+    client: CoincubeClient,
+    account_id: String,
+    root: std::path::PathBuf,
+    session: SessionWatch,
+    seen: crate::services::duress::EnrollmentRevision,
+) -> iced::Task<Message> {
     iced::Task::perform(
         async move {
-            let Ok(datadir) = crate::dir::CoincubeDirectory::active() else {
-                log::warn!("[CONNECT] device duress register skipped: no data directory");
-                return;
-            };
-            if let Err(e) = register_held_device_code(&client, datadir.path(), account_id).await {
+            if let Err(e) = register_held_device_code(
+                &client,
+                &root,
+                account_id,
+                &session,
+                DeviceRegistration::SignIn(seen),
+            )
+            .await
+            {
                 log::warn!("[CONNECT] register_device_duress_code failed: {e}");
             }
         },
@@ -10422,7 +10491,20 @@ mod session_watch_tests {
 
 #[cfg(test)]
 mod device_duress_code_tests {
-    use super::hold_device_duress_code;
+    use super::{DeviceRegistration, SessionWatch};
+
+    async fn hold_device_duress_code(
+        root: &std::path::Path,
+        account_id: String,
+    ) -> Option<(String, String, String)> {
+        super::hold_device_duress_code(
+            root,
+            account_id,
+            &SessionWatch::detached().0,
+            DeviceRegistration::SignIn(enrollment_revision(root)),
+        )
+        .await
+    }
     use crate::services::duress::clear_check::tests::TempRoot;
     use crate::services::duress::{enrollment_revision, DuressLocalState};
 
@@ -10454,10 +10536,13 @@ mod device_duress_code_tests {
         assert!(held.enrolled);
         assert_eq!(held.account_id.as_deref(), Some("7"));
         let encrypted = held.duress_code.as_deref().unwrap();
+        let session = SessionWatch::detached().0;
         assert!(!held.has_registered_code("7"));
-        assert!(super::confirm_device_code(&root.0, "7", "another-code").is_err());
-        assert!(super::confirm_device_code(&root.0, "another-account", encrypted).is_err());
-        super::confirm_device_code(&root.0, "7", encrypted)
+        assert!(super::confirm_device_code(&root.0, "7", "another-code", &session).is_err());
+        assert!(
+            super::confirm_device_code(&root.0, "another-account", encrypted, &session).is_err()
+        );
+        super::confirm_device_code(&root.0, "7", encrypted, &session)
             .expect("exact registration acknowledged");
         assert!(DuressLocalState::load(&root.0)
             .unwrap()
@@ -10494,9 +10579,15 @@ mod device_duress_code_tests {
     #[test]
     fn registering_for_another_account_moves_the_revision() {
         let root = TempRoot::new("device-code-other-account");
-        block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("a code is held");
+        let (_, _, first) =
+            block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("a code is held");
         let seen = enrollment_revision(&root.0);
-        block_on(hold_device_duress_code(&root.0, "8".to_string())).expect("a code is held");
+        let (_, _, second) =
+            block_on(hold_device_duress_code(&root.0, "8".to_string())).expect("a code is held");
+        let key = crate::services::duress::cipher::DeviceKey::load(&root.0)
+            .unwrap()
+            .unwrap();
+        assert!(key.decrypt(&first).unwrap().as_str() != key.decrypt(&second).unwrap().as_str());
         assert_ne!(enrollment_revision(&root.0), seen);
         assert_eq!(
             DuressLocalState::load(&root.0)
@@ -10753,8 +10844,36 @@ mod device_duress_code_tests {
             armed_cube_ids: vec![cube_id.to_string()],
             ..Default::default()
         };
+        let revision_before_switch = enrollment_revision(&root.0);
         armed.save(&root.0).unwrap();
-
+        crate::services::duress::enrollment_changed(&root.0);
+        let current_revision = enrollment_revision(&root.0);
+        let (stale, changes) = SessionWatch::detached();
+        changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let current = SessionWatch::detached().0;
+        for (session, origin) in [
+            (&stale, DeviceRegistration::SignIn(current_revision)),
+            (&stale, DeviceRegistration::LocalArm(revision_before_switch)),
+            (&current, DeviceRegistration::SignIn(revision_before_switch)),
+            (&current, DeviceRegistration::LocalArm(current_revision)),
+        ] {
+            assert!(block_on(super::hold_device_duress_code(
+                &root.0,
+                "9".into(),
+                session,
+                origin
+            ))
+            .is_none());
+            assert_eq!(DuressLocalState::load(&root.0).unwrap(), armed);
+            assert!(crate::services::unlock::marker::verify(
+                &root.0,
+                chain,
+                cube_id,
+                Some(slot),
+                &duress_pin,
+                None
+            ));
+        }
         // Sign in with another enrolled account "9".
         block_on(hold_device_duress_code(&root.0, "9".to_string()))
             .expect("account switch succeeds after disarming Cube markers");
@@ -11205,6 +11324,7 @@ mod duress_enroll_tests {
             duress_pin: zeroize::Zeroizing::new(secret_duress.clone()),
             decoy: Some(decoy_cfg),
             account_id: "acct-1".to_string(),
+            registered_code: secret_code.clone(),
             attempt: 1,
             gen: 7,
         };
@@ -11220,7 +11340,7 @@ mod duress_enroll_tests {
             DuressMessage::LocalArmPinConfirmChanged(zeroize::Zeroizing::new(
                 secret_duress.clone(),
             )),
-            DuressMessage::LocalArmCodeRegistered(Ok(()), 7, 1),
+            DuressMessage::LocalArmCodeRegistered(Ok(secret_code.clone()), 7, 1),
         ] {
             let dbg = format!("{:?}", msg);
             assert!(!dbg.contains(&secret_decoy));
