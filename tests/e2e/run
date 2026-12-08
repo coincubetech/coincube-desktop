@@ -136,9 +136,6 @@ if aggregate or readback:
     if recovered_nodes_flag not in args:
         if readback:
             raise SystemExit("--qa-recovered-readback requires the original --qa-recovered-nodes file.")
-        result = subprocess.run(gui_command)
-        if result.returncode:
-            raise SystemExit(result.returncode)
         print("GUI_RECOVERY_HANDOFF_UNAVAILABLE: Supply the two loopback Testnet4 observers for recovered-Vault signing.",
               file=sys.stderr)
         raise SystemExit(2)

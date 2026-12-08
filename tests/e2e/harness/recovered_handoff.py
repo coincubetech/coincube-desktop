@@ -184,7 +184,8 @@ def dispatch_case(stack, directory, config, node, case, gui_config, deadline):
     binaries = native_binaries(gui_config)
     issuer_receipt = manifest.get("connect_issuer_receipt_sha256")
     account, desktop = desktop_account(profile, route, config, issuer_receipt)
-    phone = stack.enter_context(attach_android(config["android"], strict, network=chain))
+    phone = stack.enter_context(attach_android(config["android"], strict, network=chain,
+                                               expected_device=route["target_usb_device"]))
     require(phone.device_digest == route["target_usb_device"], "PIXEL_DEVICE")
     strict.account(account)
     phone_dir = phone_state_root(config) / account

@@ -1,10 +1,12 @@
+import os
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 from xml.etree.ElementTree import Element
 
 import pytest
 
-from harness import android_usb
+from harness import android_phone, android_usb
 from harness.state import Blocked
 
 
@@ -14,6 +16,29 @@ def test_transport_requires_one_authorized_wired_device(monkeypatch):
 wired device usb:3-1 product:pixel transport_id:5
 """)
     assert android_usb.wired_transport("adb") == "5"
+
+
+def test_recovered_attach_refuses_other_pixel_before_binding(monkeypatch, tmp_path):
+    isolated_lock = tmp_path / "fixture.lock"
+    monkeypatch.setattr(android_phone, "os", SimpleNamespace(
+        O_CREAT=os.O_CREAT, O_RDWR=os.O_RDWR, O_NOFOLLOW=os.O_NOFOLLOW,
+        open=lambda _path, flags, mode: os.open(isolated_lock, flags, mode),
+        close=os.close, fstat=os.fstat, getuid=os.getuid,
+    ))
+    monkeypatch.setattr(android_phone, "_require_local_usb", lambda config: None)
+    ui = SimpleNamespace(identity=lambda: ("fixture-window", b"1234"))
+    monkeypatch.setattr(android_phone, "_approved_usb", lambda config: ({"build": 52}, ui))
+    monkeypatch.setattr(android_phone, "require_foreground_build", lambda *args: None)
+    monkeypatch.setattr(android_phone, "_usb_identity", lambda _: ("DIFFERENTPIXEL", "0"))
+    strict = SimpleNamespace(
+        pin=lambda *args: pytest.fail("A different Pixel must not pin the QA build."),
+        bind_phone=lambda *args: pytest.fail("A different Pixel must not pin the signing process."),
+    )
+    config = {"apk": "/fixture/app.apk", "sdk": "/fixture/sdk"}
+    with pytest.raises(Blocked) as error:
+        with android_phone.attach_android(config, strict, expected_device="a" * 64):
+            pytest.fail("A different Pixel must not reach the recovered signing body.")
+    assert error.value.code == "ANDROID_USB_CHANGED"
 
 
 @pytest.mark.parametrize(("devices", "code"), [

@@ -51,8 +51,8 @@ def launcher():
 
 
 @pytest.mark.parametrize("fresh_flags", [[], ["--qa-fresh"], ["--qa-fresh", "--qa-fresh"]])
-def test_flow_refuses_to_sign_a_fresh_vault_after_gui_recovery(launcher, tmp_path, fresh_flags, capsys):
-    invoke, events, script = launcher
+def test_flow_needs_recovered_nodes_before_starting_desktop(launcher, tmp_path, fresh_flags, capsys):
+    invoke, events, _ = launcher
     gui_options = ["--qa-gui-config", "gui.json", "--qa-gui-run-dir", str(tmp_path / "gui")]
     mobile_options = ["--qa-config", "mobile.json", "--qa-run-dir", str(tmp_path / "mobile"),
                       "--qa-confirm", "--qa-deadline", "60"]
@@ -60,7 +60,7 @@ def test_flow_refuses_to_sign_a_fresh_vault_after_gui_recovery(launcher, tmp_pat
         invoke(["--qa-flow", *fresh_flags, *gui_options, *mobile_options])
     assert stopped.value.code == 2
     assert "GUI_RECOVERY_HANDOFF_UNAVAILABLE" in capsys.readouterr().err
-    assert events == [("gui", ["/offline/python", str(script), "--qa-gui-recovery", *gui_options])]
+    assert not events
     assert not (tmp_path / "mobile").exists()
 
 
@@ -72,18 +72,6 @@ def test_direct_fresh_flow_still_selects_the_strict_mobile_suite(launcher, tmp_p
     assert events == [("exec", child)]
     assert child[:4] == ["/offline/python", "-m", "pytest", str(script.parent / "test_full_flow.py")]
     assert "--qa-fresh" not in child
-
-
-@pytest.mark.parametrize("gui_status", [1, 2])
-def test_flow_gui_failure_or_block_never_starts_mobile(launcher, tmp_path, gui_status):
-    invoke, events, _ = launcher
-    with pytest.raises(SystemExit) as stopped:
-        invoke(["--qa-flow", "--qa-fresh", "--qa-gui-config", "gui.json",
-                "--qa-gui-run-dir", str(tmp_path / "gui"), "--qa-config", "mobile.json",
-                "--qa-run-dir", str(tmp_path / "mobile")], gui_status=gui_status)
-    assert stopped.value.code == gui_status
-    assert [kind for kind, _ in events] == ["gui"]
-    assert not (tmp_path / "mobile").exists()
 
 
 @pytest.mark.parametrize("mode", ["--qa-compatibility", "--qa-preflight", "--self-test"])

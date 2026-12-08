@@ -379,7 +379,7 @@ def admit_android(config):
 
 
 @contextmanager
-def attach_android(config, strict, *, network="testnet4"):
+def attach_android(config, strict, *, network="testnet4", expected_device=None):
     if strict is None:
         raise Failed("ANDROID_CONFIG", "The isolated Android app requires strict acceptance.")
     _require_local_usb(config)
@@ -400,6 +400,8 @@ def attach_android(config, strict, *, network="testnet4"):
         require_foreground_build(config["apk"], config["sdk"], ui, identity, receipt)
         serial, user = _usb_identity(ui)
         phone = AndroidPhone(ui, identity, receipt["build"], serial, user, network=network)
+        if expected_device is not None and phone.device_digest != expected_device:
+            raise Blocked("ANDROID_USB_CHANGED", "The attached Pixel differs from the restored Vault's admitted signer.")
         strict.pin("qa_build", {"define": DEFINE, "platform": "android", "app": {
             "build": receipt["build"], "package": QA_PACKAGE, "apk_sha256": receipt["apk_sha256"]}})
         strict.bind_phone(phone)
