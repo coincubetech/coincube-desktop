@@ -112,18 +112,28 @@ fn contacts_list_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAc
     // Received invites section (invites addressed to this user).
     // Rendered above "Pending Invites" so a freshly-arrived invite is
     // the first thing the user sees on the Contacts surface. Backend
-    // pre-filters to pending + non-expired
-    // (`invite.go:374-429`), so no client-side filter pass.
+    // filters out expired invitations. Accept acts on every Cube in an invite,
+    // so the Decoy Session must filter whole invitations.
     let decoy_id = state.active_decoy_cube_id();
-    let received = cs.received_invites.as_deref().unwrap_or_default();
+    let received: Vec<_> = cs
+        .received_invites
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|invite| {
+            decoy_id
+                .as_deref()
+                .is_none_or(|id| invite.cubes.exclusively_targets(id))
+        })
+        .collect();
 
     if !received.is_empty() {
         col = col.push(group_title(localized_copy("Received invites")));
         col = col.push(iced::widget::Space::new().height(Length::Fixed(8.0)));
 
-        for invite in received {
+        for invite in &received {
             let accepting = cs.accepting_invite_ids.contains(&invite.id);
-            col = col.push(received_invite_card(invite, accepting, decoy_id.as_deref()));
+            col = col.push(received_invite_card(invite, accepting));
             col = col.push(iced::widget::Space::new().height(Length::Fixed(8.0)));
         }
         col = col.push(iced::widget::Space::new().height(Length::Fixed(12.0)));
@@ -270,7 +280,6 @@ fn invite_card<'a>(invite: &'a Invite) -> Element<'a, ConnectAccountMessage> {
 fn received_invite_card<'a>(
     invite: &'a ReceivedInvite,
     accepting: bool,
-    decoy_id: Option<&str>,
 ) -> Element<'a, ConnectAccountMessage> {
     let role_label = invite.role.to_string();
     let expiry_elem = expiry_element(&invite.expires_at);
@@ -289,16 +298,11 @@ fn received_invite_card<'a>(
     // it. The name identifies the Cube; the mark only decorates (master plan
     // invariant RM6), and the inviter's email stays in the row. An invite
     // with no Cubes (an older server or invitation) renders as before.
-    let mut visible_cubes = invite
-        .cubes
-        .iter()
-        .filter(|c| decoy_id.is_none_or(|id| Some(id) == c.cube_uuid.as_deref()))
-        .peekable();
-    let info = if visible_cubes.peek().is_none() {
+    let info = if invite.cubes.rows.is_empty() {
         info
     } else {
         let mut cubes = Column::new().spacing(6);
-        for cube in visible_cubes {
+        for cube in &invite.cubes.rows {
             cubes = cubes.push(received_invite_cube(cube));
         }
         Column::new()

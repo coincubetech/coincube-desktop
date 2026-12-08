@@ -31,7 +31,7 @@ fn received() -> ReceivedInvite {
         role: ContactRole::Keyholder,
         expires_at: "2099-01-01T00:00:00Z".into(),
         created_at: "2026-01-01T00:00:00Z".into(),
-        cubes: vec![],
+        cubes: Default::default(),
     }
 }
 
@@ -65,7 +65,7 @@ fn list_transitions_from_loading_to_empty_and_received_invites() {
 fn invite_accept_button_emits_one_id_and_disables_while_accepting() {
     let invite = received();
     let messages = capture::click_text(
-        received_invite_card(&invite, false, None),
+        received_invite_card(&invite, false),
         "Accept",
         0,
         (1024, 1000),
@@ -80,9 +80,9 @@ fn invite_accept_button_emits_one_id_and_disables_while_accepting() {
             .count(),
         1
     );
-    assert!(inspect(received_invite_card(&invite, true, None)).contains("Accepting…"));
+    assert!(inspect(received_invite_card(&invite, true)).contains("Accepting…"));
     assert!(capture::click_text(
-        received_invite_card(&invite, true, None),
+        received_invite_card(&invite, true),
         "Accepting…",
         0,
         (1024, 1000)
@@ -303,13 +303,13 @@ fn contact_detail_keeps_the_email_under_the_name() {
 fn a_received_invitation_names_the_sender_and_always_shows_their_email() {
     let mut invite = received();
     invite.owner_display_name = Some("Sam Example".into());
-    let view = inspect(received_invite_card(&invite, false, None));
+    let view = inspect(received_invite_card(&invite, false));
     assert!(view.contains("Sam Example"));
     assert!(view.contains("sender@example.invalid"));
     assert!(view.contains("Accept"));
     // Accepting is still one click on the same invite.
     let messages = capture::click_text(
-        received_invite_card(&invite, false, None),
+        received_invite_card(&invite, false),
         "Accept",
         0,
         (1024, 1000),
@@ -321,7 +321,7 @@ fn a_received_invitation_names_the_sender_and_always_shows_their_email() {
 
     for name in [None, Some(String::new())] {
         invite.owner_display_name = name;
-        let view = inspect(received_invite_card(&invite, false, None));
+        let view = inspect(received_invite_card(&invite, false));
         assert!(view.contains("sender@example.invalid"));
         assert!(!view.contains("Sam Example"));
     }
@@ -472,8 +472,8 @@ const UUID_B: &str = "6fa459ea-ee8a-4ca4-894e-db77e160355e";
 #[test]
 fn a_received_invitation_names_one_cube_with_its_mark_and_the_sender() {
     let mut invite = received();
-    invite.cubes = vec![invite_cube(4, "Family Cube", Some(UUID_A), 0)];
-    let view = inspect(received_invite_card(&invite, false, None));
+    invite.cubes.rows = vec![invite_cube(4, "Family Cube", Some(UUID_A), 0)];
+    let view = inspect(received_invite_card(&invite, false));
     assert!(view.contains("Family Cube"));
     assert!(
         view.contains("Bitcoin mainnet"),
@@ -481,8 +481,8 @@ fn a_received_invitation_names_one_cube_with_its_mark_and_the_sender() {
     );
     assert!(view.contains("sender@example.invalid"));
     assert!(view.contains("Accept"));
-    assert!(invite.cubes[0].has_mark());
-    assert_eq!(invite.cubes[0].mark_seed().as_deref(), Some(UUID_A));
+    assert!(invite.cubes.rows[0].has_mark());
+    assert_eq!(invite.cubes.rows[0].mark_seed().as_deref(), Some(UUID_A));
 }
 
 #[test]
@@ -490,21 +490,21 @@ fn a_received_invitation_names_two_cubes_each_with_its_own_mark() {
     let mut invite = received();
     let mut savings = invite_cube(5, "Savings Cube", Some(UUID_B), 0);
     savings.network = Some("testnet4".into());
-    invite.cubes = vec![invite_cube(4, "Family Cube", Some(UUID_A), 3), savings];
-    let view = inspect(received_invite_card(&invite, false, None));
+    invite.cubes.rows = vec![invite_cube(4, "Family Cube", Some(UUID_A), 3), savings];
+    let view = inspect(received_invite_card(&invite, false));
     assert!(view.contains("Family Cube"));
     assert!(view.contains("Bitcoin mainnet"));
     assert!(view.contains("Savings Cube"));
     assert!(view.contains("Bitcoin testnet4"));
     assert!(view.contains("sender@example.invalid"));
-    let seeds: Vec<Option<String>> = invite.cubes.iter().map(|c| c.mark_seed()).collect();
+    let seeds: Vec<Option<String>> = invite.cubes.rows.iter().map(|c| c.mark_seed()).collect();
     assert_eq!(
         seeds,
         vec![Some(format!("{}:3", UUID_A)), Some(UUID_B.to_string())]
     );
     // Accepting is unchanged.
     let messages = capture::click_text(
-        received_invite_card(&invite, false, None),
+        received_invite_card(&invite, false),
         "Accept",
         0,
         (1024, 1000),
@@ -520,17 +520,17 @@ fn a_received_invitation_names_two_cubes_each_with_its_own_mark() {
 #[test]
 fn a_received_invitation_without_cubes_renders_as_before() {
     let invite = received();
-    assert!(invite.cubes.is_empty());
-    let view = inspect(received_invite_card(&invite, false, None));
+    assert!(invite.cubes.rows.is_empty());
+    let view = inspect(received_invite_card(&invite, false));
     assert!(view.contains("sender@example.invalid"));
     assert!(view.contains("Keyholder"));
     assert!(view.contains("Accept"));
 
     let mut older = received();
-    older.cubes = vec![invite_cube(4, "Family Cube", None, 0)];
-    older.cubes[0].network = None;
-    assert!(!older.cubes[0].has_mark());
-    let view = inspect(received_invite_card(&older, false, None));
+    older.cubes.rows = vec![invite_cube(4, "Family Cube", None, 0)];
+    older.cubes.rows[0].network = None;
+    assert!(!older.cubes.rows[0].has_mark());
+    let view = inspect(received_invite_card(&older, false));
     assert!(view.contains("Family Cube"));
     assert!(view.contains("sender@example.invalid"));
     // No network: the line is the name alone.
@@ -635,4 +635,64 @@ fn contacts_use_the_current_decoy_for_cached_and_late_cube_rows() {
         detail.contains("Associated Real picker row")
             && detail.contains("Real picker row (bitcoin)")
     );
+}
+
+#[test]
+fn decoy_session_can_accept_only_known_exclusively_decoy_invitations() {
+    use crate::services::duress::DuressLocalState;
+    let root = tempfile::tempdir().unwrap();
+    let mut panel = ConnectAccountPanel::new();
+    panel.duress_datadir_override = Some(root.path().to_owned());
+    let mut local = DuressLocalState {
+        enrolled: true,
+        active: true,
+        decoy_session_active: true,
+        decoy_cube_id: Some(UUID_A.into()),
+        ..Default::default()
+    };
+    local.save(root.path()).unwrap();
+
+    let decoy = serde_json::json!({"cubeId": 1, "cubeUuid": UUID_A, "cubeName": "Everyday"});
+    let real = serde_json::json!({"cubeId": 2, "cubeUuid": UUID_B, "cubeName": "Savings"});
+    let unknown = serde_json::json!({"cubeId": 3, "cubeName": "Unknown"});
+    let mut invites = Vec::new();
+    for (id, cubes) in [
+        (1, vec![decoy.clone()]),
+        (2, vec![real.clone()]),
+        (3, vec![real, decoy.clone()]),
+        (4, vec![decoy.clone(), unknown]),
+        (5, vec![]),
+        (6, vec![decoy, serde_json::Value::Null]),
+    ] {
+        invites.push(serde_json::from_value(serde_json::json!({
+            "id": id, "ownerEmail": format!("sender{id}@example.invalid"),
+            "role":"keyholder", "expiresAt":"2099-01-01", "createdAt":"2026-01-01", "cubes": cubes
+        })).unwrap());
+    }
+    panel.contacts_state.received_invites = Some(invites);
+    let view = inspect(contacts_ux(&panel));
+    assert!(view.contains("sender1@example.invalid"));
+    for id in 2..=7 {
+        assert!(!view.contains(&format!("sender{id}@example.invalid")));
+        let _ = panel.update_message(ConnectAccountMessage::Contacts(
+            ContactsMessage::AcceptReceivedInvite(id),
+        ));
+        assert!(panel.contacts_state.accepting_invite_ids.is_empty());
+    }
+    let accept = ConnectAccountMessage::Contacts(ContactsMessage::AcceptReceivedInvite(1));
+    let _ = panel.update_message(accept.clone());
+    assert!(panel.contacts_state.accepting_invite_ids.remove(&1));
+    let cached = panel.contacts_state.received_invites.take();
+    let _ = panel.update_message(accept);
+    assert!(panel.contacts_state.accepting_invite_ids.is_empty());
+
+    local.clear_lock();
+    local.save(root.path()).unwrap();
+    panel.contacts_state.received_invites = cached;
+    let ordinary = inspect(contacts_ux(&panel));
+    assert!(ordinary.contains("sender5@example.invalid"));
+    let _ = panel.update_message(ConnectAccountMessage::Contacts(
+        ContactsMessage::AcceptReceivedInvite(5),
+    ));
+    assert!(panel.contacts_state.accepting_invite_ids.contains(&5));
 }

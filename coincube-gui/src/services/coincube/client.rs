@@ -3751,7 +3751,7 @@ mod cube_member_tests {
         assert_eq!(received[0].id, 42);
         assert_eq!(received[0].owner_email, "alice@example.com");
         // A server without `cubes[]` gives an invitation with no Cube.
-        assert!(received[0].cubes.is_empty());
+        assert!(received[0].cubes.rows.is_empty());
     }
 
     /// The list as API CA1a sends it (coincube-api#552): each invite's
@@ -3819,7 +3819,7 @@ mod cube_member_tests {
         mock.assert();
 
         assert_eq!(received.len(), 2);
-        let cubes = &received[0].cubes;
+        let cubes = &received[0].cubes.rows;
         assert_eq!(cubes.len(), 2, "the unreadable entry is dropped");
         assert_eq!(
             (cubes[0].cube_id, cubes[0].cube_name.as_str()),
@@ -3846,7 +3846,7 @@ mod cube_member_tests {
             cubes[1].mark_seed().as_deref(),
             Some("6fa459ea-ee8a-4ca4-894e-db77e160355e")
         );
-        assert!(received[1].cubes.is_empty());
+        assert!(received[1].cubes.rows.is_empty());
     }
 
     #[tokio::test]

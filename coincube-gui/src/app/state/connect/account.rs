@@ -8581,6 +8581,20 @@ impl ConnectAccountPanel {
     }
 
     fn accept_received_invite(&mut self, invite_id: u64) -> iced::Task<Message> {
+        // A click from a prior render may arrive after Decoy admission or a
+        // Contacts reload. Resolve the whole invitation against the current list.
+        if let Some(decoy_id) = self.active_decoy_cube_id() {
+            let invite = self
+                .contacts_state
+                .received_invites
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|invite| invite.id == invite_id);
+            if !invite.is_some_and(|invite| invite.cubes.exclusively_targets(&decoy_id)) {
+                return iced::Task::none();
+            }
+        }
         // Guard against double-tap. The button is disabled
         // while the id is in-flight, but the message can still
         // arrive twice via keyboard activation; we drop the
