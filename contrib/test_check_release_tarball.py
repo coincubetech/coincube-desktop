@@ -45,8 +45,17 @@ class ReleaseTarballTests(unittest.TestCase):
         result, ran = self.run_check(f"#!/bin/sh\ntouch 'MARKER'\necho {secret} >&2\nexit 1\n")
         self.assertTrue(ran, "the extracted adapter did not run")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("check failed", result.stdout + result.stderr)
-        self.assertNotIn(secret, result.stdout + result.stderr)
+        output = result.stdout + result.stderr
+        self.assertIn("check failed", output)
+        # The stub exits immediately, so send() may raise BrokenPipeError or
+        # receive() may raise RuntimeError. Either traceback is the diagnosis.
+        self.assertIn("Traceback (most recent call last):", output)
+        self.assertTrue(
+            "BrokenPipeError" in output
+            or "RuntimeError: invalid adapter protocol frame" in output,
+            output,
+        )
+        self.assertNotIn(secret, output)
 
 
 if __name__ == "__main__":
