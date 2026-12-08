@@ -1,5 +1,6 @@
 """Run only public Desktop navigation through a private, trusted Mac2 server."""
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -117,7 +118,7 @@ class PublicDriver:
         if type(pid) is not int or pid <= 1:
             raise Blocked("Invalid QA process ID.")
         fields = subprocess.check_output(
-            ["/bin/ps", "-p", str(pid), "-o", "lstart=", "-o", "command="], text=True, timeout=3,
+            ["/bin/ps", "-ww", "-p", str(pid), "-o", "lstart=", "-o", "command="], text=True, timeout=3,
         ).split(maxsplit=5)
         if len(fields) != 6 or fields[5].strip() != self.expected_command:
             raise Blocked("The process does not identify the launched QA fixture.")
@@ -219,7 +220,7 @@ class PublicDriver:
 
     def owned_pids(self):
         listing = subprocess.check_output(
-            ["/bin/ps", "-axo", "pid=,uid=,command="], text=True, timeout=3,
+            ["/bin/ps", "-ww", "-axo", "pid=,uid=,command="], text=True, timeout=3,
         )
         owned = []
         for line in listing.splitlines():
@@ -281,6 +282,24 @@ def restore_entry(driver, chain):
         print(f"{chain} {action[0]} {reached}", flush=True)
 
 
+def wait_for_appium(driver, server, port):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            raise Blocked("The isolated Appium process exited early.")
+        listener = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-a", "-p", str(server.pid), f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            text=True, capture_output=True, timeout=3, check=False,
+        )
+        try:
+            if listener.stdout.strip() == str(server.pid) and driver.request("/status", timeout=1)["ready"]:
+                return
+        except OSError:
+            pass
+        time.sleep(0.2)
+    raise Blocked("The isolated Appium process did not become ready.")
+
+
 def launch_case(bundle, executable, appium, appium_home, run_root, chain):
     profile = Path(tempfile.mkdtemp(prefix=chain + ".", dir=run_root))
     with socket.socket() as appium_socket, socket.socket() as wda_socket:
@@ -296,21 +315,7 @@ def launch_case(bundle, executable, appium, appium_home, run_root, chain):
             stdout=log, stderr=log, start_new_session=True,
         )
         try:
-            for _ in range(35):
-                if server.poll() is not None:
-                    raise Blocked("The isolated Appium process exited early.")
-                try:
-                    listener = subprocess.run(
-                        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(server.pid), f"-iTCP:{port}",
-                         "-sTCP:LISTEN", "-t"],
-                        text=True, capture_output=True, timeout=3, check=False,
-                    )
-                    if listener.stdout.strip() == str(server.pid) and driver.request("/status", timeout=1)["ready"]:
-                        break
-                except OSError:
-                    time.sleep(0.2)
-            else:
-                raise Blocked("The isolated Appium process did not become ready.")
+            wait_for_appium(driver, server, port)
             driver.launch(wda_port)
             restore_entry(driver, chain)
         finally:
@@ -324,8 +329,8 @@ def launch_case(bundle, executable, appium, appium_home, run_root, chain):
                 for listener in (port, wda_port):
                     with socket.socket() as check:
                         check.settimeout(1)
-                        if check.connect_ex(("127.0.0.1", listener)) == 0:
-                            raise CleanupUncertain("An owned test listener is still running.")
+                        if check.connect_ex(("127.0.0.1", listener)) != errno.ECONNREFUSED:
+                            raise CleanupUncertain("An owned test listener may still be running.")
             except (Blocked, OSError, ValueError, subprocess.SubprocessError) as error:
                 raise CleanupUncertain("Could not verify disposal of the previous Mac2 fixture.") from error
 
