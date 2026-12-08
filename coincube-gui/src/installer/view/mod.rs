@@ -3506,15 +3506,76 @@ mod tests {
     }
 
     #[derive(Debug, Default)]
-    struct RestoreLabels(Vec<(String, iced::Rectangle)>);
+    struct WidgetLabels(Vec<(String, iced::Rectangle)>);
 
-    impl Operation for RestoreLabels {
+    impl Operation for WidgetLabels {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
             operate(self);
         }
 
         fn text(&mut self, _: Option<&Id>, bounds: iced::Rectangle, value: &str) {
             self.0.push((value.to_owned(), bounds));
+        }
+    }
+
+    #[tokio::test]
+    async fn vault_creation_templates_have_no_descriptor_type_selector() {
+        use crate::{
+            dir::CoincubeDirectory,
+            hw::HardwareWallets,
+            installer::{
+                context::{Context, DescriptorTemplate},
+                step::{DefineDescriptor, Step},
+            },
+            signer::Signer,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let network = bitcoin::Network::Bitcoin;
+        let dir = CoincubeDirectory::new(std::env::temp_dir());
+        let mut ctx = Context::new(network, dir.clone(), None, None);
+        let hws = HardwareWallets::new(dir, network);
+        let signer = Arc::new(Mutex::new(Signer::generate(network).unwrap()));
+        let renderer = <iced::Renderer as Headless>::new(
+            coincube_ui::font::REGULAR,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        )
+        .await
+        .unwrap();
+        for template in [
+            DescriptorTemplate::SimpleInheritance,
+            DescriptorTemplate::Custom,
+            DescriptorTemplate::MultisigSecurity,
+            DescriptorTemplate::TwoOfThreeInheritance,
+            DescriptorTemplate::MultisigInheritanceRecovery,
+            DescriptorTemplate::ExpandingMultisigInheritanceRecovery,
+        ] {
+            ctx.descriptor_template = template;
+            let mut step = DefineDescriptor::new(network, signer.clone());
+            step.load_context(&ctx);
+            let mut element = step.view(&hws, (1, 2));
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1024.0, 768.0)),
+            );
+            let mut labels = WidgetLabels::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
+            assert!(
+                labels.0.iter().any(|(text, _)| text == "Set keys"),
+                "{template:?}"
+            );
+            assert!(
+                !labels.0.iter().any(|(text, _)| matches!(
+                    text.as_str(),
+                    "Advanced settings" | "Descriptor type" | "Taproot"
+                )),
+                "{template:?}"
+            );
         }
     }
 
@@ -3579,7 +3640,7 @@ mod tests {
                 &renderer,
                 &layout::Limits::new(iced::Size::ZERO, size),
             );
-            let mut labels = RestoreLabels::default();
+            let mut labels = WidgetLabels::default();
             element
                 .as_widget_mut()
                 .operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
