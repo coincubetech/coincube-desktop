@@ -283,6 +283,12 @@ pub enum Message {
     /// A settings or cross-Cube transfer PIN trial opened a Duress v2 Decoy
     /// slot (`CCDC1\0`). The GUI intercepts this and enters Stealth Decoy
     /// Session Mode — NEVER loud wipe / `State::DuressActive`.
+    ///
+    /// Intended: this event, like `DuressActivateLocal`, carries no PIN
+    /// attempt id, and a verified proof activates even if the user has since
+    /// dismissed or replaced the prompt that produced it. A coerced user
+    /// must not be able to cancel duress by closing the dialog, so a valid
+    /// duress or decoy proof always wins (Robert's decision, Dec 8).
     DuressActivateDecoy(crate::pin_entry::VerifiedDecoyUnlock),
     /// Vault creation's "Update your Recovery Kit" step (CDSK-34).
     VaultKit(crate::app::vault_kit::VaultKitMessage),
