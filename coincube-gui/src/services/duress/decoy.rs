@@ -314,19 +314,7 @@ pub fn scrub_real_cubes_preserving_decoy(
     obliterate_if_present(&decoy_chain_dir.join("settings.wiping"), &mut report);
 
     // 5. Scrub every OTHER chain directory completely (leaving connect.json intact).
-    let other_chain_dirs = discover_other_chain_dirs(root, decoy_chain, &mut report);
-    for net_dir in other_chain_dirs {
-        for dir_name in OTHER_CHAIN_DIRS {
-            obliterate_if_present(&net_dir.join(dir_name), &mut report);
-        }
-        if !keep_cube_catalogs {
-            obliterate_file_and_wiping(&net_dir.join(SETTINGS_FILE_NAME), &mut report);
-        }
-        obliterate_if_present(&net_dir.join("settings.wiping"), &mut report);
-        for file_name in CHAIN_NON_DECOY_FILES {
-            obliterate_file_and_wiping(&net_dir.join(file_name), &mut report);
-        }
-    }
+    scrub_other_chains(root, decoy_chain, keep_cube_catalogs, &mut report);
 
     // 6. Selectively scrub <root>/spark/ preserving ONLY the Decoy Cube's Spark dir.
     scrub_spark_dir(
@@ -576,48 +564,34 @@ fn scrub_spark_dir(
     }
 }
 
+fn scrub_other_chains(
+    root: &Path,
+    decoy_chain: ChainId,
+    keep_cube_catalogs: bool,
+    report: &mut SelectiveScrubReport,
+) {
+    let other_chain_dirs = discover_other_chain_dirs(root, decoy_chain, report);
+    for net_dir in other_chain_dirs {
+        for dir_name in OTHER_CHAIN_DIRS {
+            obliterate_if_present(&net_dir.join(dir_name), report);
+        }
+        if !keep_cube_catalogs {
+            obliterate_file_and_wiping(&net_dir.join(SETTINGS_FILE_NAME), report);
+        }
+        obliterate_if_present(&net_dir.join("settings.wiping"), report);
+        for file_name in CHAIN_NON_DECOY_FILES {
+            obliterate_file_and_wiping(&net_dir.join(file_name), report);
+        }
+    }
+}
+
 fn discover_other_chain_dirs(
     root: &Path,
     decoy_chain: ChainId,
     report: &mut SelectiveScrubReport,
 ) -> Vec<PathBuf> {
     let decoy_dir_name = decoy_chain.dir_name();
-    let mut dirs = Vec::new();
-    let mut seen = HashSet::new();
-
-    match std::fs::read_dir(root) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        report.incomplete = true;
-                        report
-                            .errors
-                            .push(format!("failed reading root dir entry: {e}"));
-                        continue;
-                    }
-                };
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name == decoy_dir_name || NON_CHAIN_ROOT_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                if seen.insert(name) {
-                    dirs.push(path);
-                }
-            }
-        }
-        Err(e) => {
-            report.incomplete = true;
-            report
-                .errors
-                .push(format!("failed listing {}: {e}", root.display()));
-        }
-    }
+    let (mut dirs, mut seen) = list_other_chain_dirs(root, decoy_dir_name, report);
 
     // Always include every known non-decoy chain directory as fallback.
     for chain in ChainId::ALL {
@@ -653,6 +627,49 @@ fn discover_other_chain_dirs(
     dirs
 }
 
+fn list_other_chain_dirs(
+    root: &Path,
+    decoy_dir_name: &str,
+    report: &mut SelectiveScrubReport,
+) -> (Vec<PathBuf>, HashSet<String>) {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => {
+            report.incomplete = true;
+            report
+                .errors
+                .push(format!("failed listing {}: {e}", root.display()));
+            return (dirs, seen);
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                report.incomplete = true;
+                report
+                    .errors
+                    .push(format!("failed reading root dir entry: {e}"));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == decoy_dir_name || NON_CHAIN_ROOT_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        if seen.insert(name) {
+            dirs.push(path);
+        }
+    }
+    (dirs, seen)
+}
+
 fn scrub_managed_node_debug_logs(root: &Path, report: &mut SelectiveScrubReport) {
     let coincube_datadir = CoincubeDirectory::new(root.to_path_buf());
     for family in crate::node::bitcoind::NodeChainFamily::ALL {
@@ -662,59 +679,66 @@ fn scrub_managed_node_debug_logs(root: &Path, report: &mut SelectiveScrubReport)
             crate::node::bitcoind::internal_bitcoind_datadir_for(&coincube_datadir, family);
         let mut log_dirs = Vec::new();
         for base in [&family_root, &family_datadir] {
-            match std::fs::read_dir(base) {
-                Ok(entries) => {
-                    let mut partial = false;
-                    for entry in entries {
-                        let entry = match entry {
-                            Ok(entry) => entry,
-                            Err(e) => {
-                                // A skipped entry may hold a debug.log, so
-                                // the pass can't call itself clean.
-                                partial = true;
-                                report.incomplete = true;
-                                report.errors.push(format!(
-                                    "failed reading an entry of {}: {e}",
-                                    base.display()
-                                ));
-                                continue;
-                            }
-                        };
-                        let p = entry.path();
-                        if p.is_dir() && !log_dirs.contains(&p) {
-                            log_dirs.push(p);
-                        }
-                    }
-                    if !log_dirs.contains(base) {
-                        log_dirs.push(base.clone());
-                    }
-                    if partial {
-                        for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
-                            let candidate = base.join(net);
-                            if !log_dirs.contains(&candidate) {
-                                log_dirs.push(candidate);
-                            }
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    if !log_dirs.contains(base) {
-                        log_dirs.push(base.clone());
-                    }
-                    for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
-                        let candidate = base.join(net);
-                        if !log_dirs.contains(&candidate) {
-                            log_dirs.push(candidate);
-                        }
-                    }
-                }
-            }
+            collect_managed_node_log_dirs(base, &mut log_dirs, report);
         }
         for dir in log_dirs {
             obliterate_file_and_wiping(&dir.join("debug.log"), report);
         }
     }
+}
+
+fn collect_managed_node_log_dirs(
+    base: &Path,
+    log_dirs: &mut Vec<PathBuf>,
+    report: &mut SelectiveScrubReport,
+) {
+    let needs_fallback = match std::fs::read_dir(base) {
+        Ok(entries) => collect_existing_node_log_dirs(entries, base, log_dirs, report),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => true,
+    };
+    if !log_dirs.iter().any(|p| p == base) {
+        log_dirs.push(base.to_path_buf());
+    }
+    if needs_fallback {
+        for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
+            let candidate = base.join(net);
+            if !log_dirs.contains(&candidate) {
+                log_dirs.push(candidate);
+            }
+        }
+    }
+}
+
+/// Returns true if a directory entry could not be read.
+fn collect_existing_node_log_dirs(
+    entries: std::fs::ReadDir,
+    base: &Path,
+    log_dirs: &mut Vec<PathBuf>,
+    report: &mut SelectiveScrubReport,
+) -> bool {
+    let mut partial = false;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                // A skipped entry may hold a debug.log, so
+                // the pass can't call itself clean.
+                partial = true;
+                report.incomplete = true;
+                report.errors.push(format!(
+                    "failed reading an entry of {}: {e}",
+                    base.display()
+                ));
+                continue;
+            }
+        };
+        let p = entry.path();
+        if p.is_dir() && !log_dirs.contains(&p) {
+            log_dirs.push(p);
+        }
+    }
+    partial
 }
 
 fn obliterate_file_and_wiping(path: &Path, report: &mut SelectiveScrubReport) {

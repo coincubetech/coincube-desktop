@@ -174,58 +174,71 @@ where
     let mut seen = HashSet::new();
 
     for entry_path in candidate_dirs {
-        match path_kind(&entry_path) {
-            Ok(PathKind::Dir) => {}
-            Ok(PathKind::File | PathKind::Other) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                incomplete = true;
-                log::warn!(
-                    "duress: failed to inspect a chain directory while discovering Cube IDs"
-                );
-                continue;
-            }
-        }
-
-        let settings_path = entry_path.join(SETTINGS_FILE_NAME);
-        match path_kind(&settings_path) {
-            Ok(PathKind::File) => {}
-            Ok(PathKind::Dir | PathKind::Other) => {
-                incomplete = true;
-                log::warn!("duress: expected a regular Cube settings file");
-                continue;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                incomplete = true;
-                log::warn!("duress: failed to inspect Cube settings");
-                continue;
-            }
-        }
-
-        match read_file(&settings_path) {
-            Ok(bytes) => match serde_json::from_slice::<MinimalSettings>(&bytes) {
-                Ok(parsed) => {
-                    for cube in parsed.cubes {
-                        if !cube.id.is_empty() && seen.insert(cube.id.clone()) {
-                            cube_ids.push(cube.id);
-                        }
-                    }
-                }
-                Err(_) => {
-                    incomplete = true;
-                    log::warn!("duress: failed to parse Cube settings");
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                incomplete = true;
-                log::warn!("duress: failed to read Cube settings");
+        let Some(settings) =
+            read_chain_cube_settings(&entry_path, &mut path_kind, &mut read_file, &mut incomplete)
+        else {
+            continue;
+        };
+        for cube in settings.cubes {
+            if !cube.id.is_empty() && seen.insert(cube.id.clone()) {
+                cube_ids.push(cube.id);
             }
         }
     }
 
     (cube_ids, incomplete)
+}
+
+fn read_chain_cube_settings(
+    entry_path: &Path,
+    path_kind: &mut impl FnMut(&Path) -> io::Result<PathKind>,
+    read_file: &mut impl FnMut(&Path) -> io::Result<Vec<u8>>,
+    incomplete: &mut bool,
+) -> Option<MinimalSettings> {
+    match path_kind(entry_path) {
+        Ok(PathKind::Dir) => {}
+        Ok(PathKind::File | PathKind::Other) => return None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            *incomplete = true;
+            log::warn!("duress: failed to inspect a chain directory while discovering Cube IDs");
+            return None;
+        }
+    }
+
+    let settings_path = entry_path.join(SETTINGS_FILE_NAME);
+    match path_kind(&settings_path) {
+        Ok(PathKind::File) => {}
+        Ok(PathKind::Dir | PathKind::Other) => {
+            *incomplete = true;
+            log::warn!("duress: expected a regular Cube settings file");
+            return None;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            *incomplete = true;
+            log::warn!("duress: failed to inspect Cube settings");
+            return None;
+        }
+    }
+
+    let bytes = match read_file(&settings_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            *incomplete = true;
+            log::warn!("duress: failed to read Cube settings");
+            return None;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(parsed) => Some(parsed),
+        Err(_) => {
+            *incomplete = true;
+            log::warn!("duress: failed to parse Cube settings");
+            None
+        }
+    }
 }
 
 /// Best-effort crypto-shred across `cube_ids`, strictly preserving
