@@ -11,10 +11,33 @@ fixture Keychain isolator are connected, preflight reports
 `GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE`. Offline self-tests do not establish
 GUI acceptance.
 
-The product MCP interface does not provide this full GUI lifecycle. Native
-proposal execution, synthetic wallet UTXOs and direct signer calls cannot replace
-GUI actions. All future desktop UI interaction must use the supported CUA
-session API; this suite does not authorize AppleScript or CGEvent substitutes.
+The product MCP interface does not provide this full GUI lifecycle. The full
+runner still requires the authenticated CUA session. The Mac2 host preflight
+below can exercise the public navigation independently of that session.
+
+## Trusted-host Mac2 preflight
+
+Use the signed Desktop QA application built with `integration-tests` and
+`COINCUBE_QA_PUBLIC_CONTROL_BUILD=1`. Use an isolated Appium 3 installation
+with Mac2 4.6.1 and Xcode. Run the command on the signed build host with access
+to Apple's trust service, using a new path inside a private directory.
+
+```sh
+tests/e2e/run --qa-gui-mac2-preflight \
+  --bundle /private/qa/GUIRecovery.app \
+  --appium /opt/homebrew/bin/appium \
+  --appium-home /private/qa/appium \
+  --run-root /private/qa/new-run
+```
+
+The command verifies the Developer ID signature, launches a fresh profile for
+each chain, and checks the visible Recovery Kit entry from the running Desktop
+app. It disables Appium screenshots and screen recordings and sends only
+public navigation inputs. After a stale observation it can activate the exact
+bound window, then waits for a new native receipt before sending more input.
+Its result covers public Restore from File and Restore from Connect entry.
+The live restore, funding, Pixel signing, broadcast and txid checks still
+require `--qa-flow` and a complete protected session.
 
 ## Intended invocation and gates
 
