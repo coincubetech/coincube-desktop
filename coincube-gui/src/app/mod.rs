@@ -9701,6 +9701,9 @@ impl App {
             Message::ConnectStream(event) => {
                 return self.handle_connect_stream(event);
             }
+            Message::ConnectDeviceRevocationRead(id) => {
+                return self.handle_device_revocation_read(id);
+            }
             Message::InAppConnectAuthReady {
                 login,
                 epoch,

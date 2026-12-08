@@ -8921,6 +8921,7 @@ mod stale_session_compare_and_clear_tests {
                     {
                         if let iced_runtime::Action::Output(
                             message @ (AppMessage::ConnectStream(_)
+                            | AppMessage::ConnectDeviceRevocationRead(_)
                             | AppMessage::View(crate::app::view::Message::ConnectAccount(
                                 ConnectAccountMessage::SessionRevokedLogOut,
                             ))),
@@ -8941,10 +8942,120 @@ mod stale_session_compare_and_clear_tests {
         });
     }
 
+    /// A removal waiting on stream A's token lock, then a replacement stream B
+    /// in the same App that is removed too: B's own refusal must end B whether
+    /// it arrives before A's wait finishes or after A's re-delivery is ready.
+    #[test]
+    fn a_replacement_streams_own_removal_is_not_mistaken_for_a_waiting_one() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                for capture_first in [false, true] {
+                    let root = tempfile::tempdir().unwrap();
+                    seed_caches(root.path());
+                    store_saved_session();
+                    let (mut app, _) = app::shell_tests::bitcoin_app(root.path());
+                    let stream_a = app::shell_tests::set_startup_connect_stream_for_shell(
+                        &mut app,
+                        EMAIL,
+                        STALE_ACCESS,
+                        "stale-refresh",
+                    );
+                    let persisting = stream_a.write().await;
+                    let deferred = app.update(AppMessage::ConnectStream(
+                        crate::services::connect::grpc::ConnectStreamMessage::Refused(
+                            crate::services::connect::grpc::trouble::Refusal::DeviceRevoked,
+                        ),
+                    ));
+                    let _stream_b = app::shell_tests::set_startup_connect_stream_for_shell(
+                        &mut app,
+                        EMAIL,
+                        NEW_ACCESS,
+                        NEW_REFRESH,
+                    );
+                    let mut deferred = iced_runtime::task::into_stream(deferred);
+                    let mut held_replay = None;
+                    if capture_first {
+                        drop(persisting);
+                        while let Some(action) = deferred.as_mut().unwrap().next().await {
+                            if let iced_runtime::Action::Output(message) = action {
+                                held_replay = Some(message);
+                                break;
+                            }
+                        }
+                        assert!(held_replay.is_some(), "the wait re-delivers once");
+                        drain_removal(
+                            &mut app,
+                            AppMessage::ConnectStream(
+                                crate::services::connect::grpc::ConnectStreamMessage::Refused(
+                                    crate::services::connect::grpc::trouble::Refusal::DeviceRevoked,
+                                ),
+                            ),
+                        )
+                        .await;
+                        drain_removal(&mut app, held_replay.take().unwrap()).await;
+                    } else {
+                        drain_removal(
+                            &mut app,
+                            AppMessage::ConnectStream(
+                                crate::services::connect::grpc::ConnectStreamMessage::Refused(
+                                    crate::services::connect::grpc::trouble::Refusal::DeviceRevoked,
+                                ),
+                            ),
+                        )
+                        .await;
+                        drop(persisting);
+                        if let Some(mut stream) = deferred.take() {
+                            while let Some(action) = stream.next().await {
+                                if let iced_runtime::Action::Output(message) = action {
+                                    drain_removal(&mut app, message).await;
+                                }
+                            }
+                        }
+                    }
+                    assert!(
+                        !saved_session_is_present(),
+                        "capture_first={}",
+                        capture_first
+                    );
+                    assert_caches(root.path(), false);
+                    drop(app);
+                }
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
+    }
+
+    async fn drain_removal(app: &mut app::App, message: AppMessage) {
+        let mut pending = vec![app.update(message)];
+        while let Some(task) = pending.pop() {
+            let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Ok(Some(action)) =
+                tokio::time::timeout(std::time::Duration::from_secs(20), stream.next()).await
+            {
+                if let iced_runtime::Action::Output(
+                    message @ (AppMessage::ConnectStream(_)
+                    | AppMessage::ConnectDeviceRevocationRead(_)
+                    | AppMessage::View(crate::app::view::Message::ConnectAccount(
+                        ConnectAccountMessage::SessionRevokedLogOut,
+                    ))),
+                ) = action
+                {
+                    pending.push(app.update(message));
+                }
+            }
+        }
+    }
     fn reviewer_is_stream_message(message: &Message) -> bool {
         matches!(message, Message::Pane(_, pane::Message::Tab(_, inner))
-            if matches!(GUI::reviewer_unwrap_guarded_message(inner),
-                tab::Message::Run(AppMessage::ConnectStream(_))))
+        if matches!(GUI::reviewer_unwrap_guarded_message(inner),
+            tab::Message::Run(
+                AppMessage::ConnectStream(_) | AppMessage::ConnectDeviceRevocationRead(_)
+            )))
     }
 
     #[test]
