@@ -103,6 +103,10 @@ fn set_synthetic_duress_dialogs(gui: &mut GUI, pane_id: pane_grid::Pane, submitt
     };
     home.connect_account.duress_enroll = Some(app::state::connect::DuressEnrollState {
         step: app::state::connect::DuressEnrollStep::SetDuressPin,
+        decoy_candidates: Vec::new(),
+        decoy_cube_id: None,
+        decoy_pin: String::new(),
+        scrub_real_vaults_on_decoy: false,
         duress_pin: "test-pin".into(),
         duress_pin_confirm: "test-pin".into(),
         all_clear: "test-all-clear".into(),

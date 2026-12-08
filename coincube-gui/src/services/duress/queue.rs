@@ -6,7 +6,7 @@
 //! queue + journal together drive both the POST and the wipe to completion on
 //! next launch.
 //!
-//! It lives at `duress-queue.json` in the data-directory root and is **never**
+//! It lives at [`DURESS_QUEUE_FILE`] in the data-directory root and is **never**
 //! touched by [`CubeWiper`](super::wipe::CubeWiper).
 //!
 //! Phase 4 adds the background drain loop (exponential backoff on launch and
@@ -85,23 +85,25 @@ impl DuressQueue {
     }
 
     fn read_locked(&self) -> io::Result<Vec<PendingActivation>> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        super::migrate_legacy_root_files(dir);
         let bytes = match std::fs::read(self.path.as_path()) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let plain = super::cipher::open_json(dir, &bytes)?;
         serde_json::from_slice(&plain).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     fn write_locked(&self, items: &[PendingActivation]) -> io::Result<()> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        super::migrate_legacy_root_files(dir);
         let json = serde_json::to_string_pretty(items)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         // A nonempty queue creates the device key. An empty queue does not,
         // so saving "nothing pending" on a fresh install does not plant
-        // `duress.key`.
+        // `DEVICE_KEY_FILE`.
         let bytes = super::cipher::seal_json(dir, &json, !items.is_empty())?;
         super::write_bytes_atomic(self.path.as_path(), &bytes)
     }

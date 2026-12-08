@@ -280,6 +280,10 @@ pub enum Message {
     /// checks the originating App/Cube before invoking the same local wipe
     /// orchestrator used by ordinary PIN unlock; no seed travels in this event.
     DuressActivateLocal(crate::services::unlock::throttle::VerifiedSeedExportDuress),
+    /// A settings or cross-Cube transfer PIN trial opened a Duress v2 Decoy
+    /// slot (`CCDC1\0`). The GUI intercepts this and enters Stealth Decoy
+    /// Session Mode — NEVER loud wipe / `State::DuressActive`.
+    DuressActivateDecoy(crate::pin_entry::VerifiedDecoyUnlock),
     /// Vault creation's "Update your Recovery Kit" step (CDSK-34).
     VaultKit(crate::app::vault_kit::VaultKitMessage),
     ToggleTheme,
@@ -1872,6 +1876,9 @@ pub enum DuressMessage {
     CancelEnrollment,
     EnrollBack,
     EnrollNext,
+    DecoyCubeSelected(String),
+    DecoyPinChanged(String),
+    ScrubRealVaultsToggled(bool),
     DuressPinChanged(String),
     DuressPinConfirmChanged(String),
     AllClearChanged(String),
@@ -1884,6 +1891,19 @@ pub enum DuressMessage {
     /// the server enrollment; `Err` shows the message and stops.
     EnrollPreflightDone(Result<(), String>, u64),
     EnrollResult(Result<(), String>, u64),
+    // ── Local arming (re-arming new Real Cubes or arming a 2nd desktop) ──
+    StartLocalArm,
+    CancelLocalArm,
+    LocalArmDecoyCubeSelected(String),
+    LocalArmDecoyPinChanged(String),
+    LocalArmPinChanged(String),
+    LocalArmPinConfirmChanged(String),
+    LocalArmScrubToggled(bool),
+    SubmitLocalArm,
+    /// Result of registering this desktop's per-device duress code with Connect
+    /// prior to arming local Cubes on a second desktop.
+    LocalArmCodeRegistered(Result<zeroize::Zeroizing<String>, String>, u64),
+    LocalArmComplete(Result<(), String>, u64),
     /// Mainnet cubes + per-cube recovery-kit status, loaded for the duress
     /// intro screen's "set up a Recovery Kit for each Cube" checklist.
     /// `None` when the fetch failed, so a transient error doesn't blank a
@@ -1970,10 +1990,14 @@ impl std::fmt::Debug for DuressMessage {
         match self {
             // Sensitive — never print the typed secret.
             RecoveryPassphraseChanged(_) => write!(f, "RecoveryPassphraseChanged(<redacted>)"),
+            DecoyPinChanged(_) => write!(f, "DecoyPinChanged(<redacted>)"),
             DuressPinChanged(_) => write!(f, "DuressPinChanged(<redacted>)"),
             DuressPinConfirmChanged(_) => write!(f, "DuressPinConfirmChanged(<redacted>)"),
             AllClearChanged(_) => write!(f, "AllClearChanged(<redacted>)"),
             DisablePinChanged(_) => write!(f, "DisablePinChanged(<redacted>)"),
+            LocalArmDecoyPinChanged(_) => write!(f, "LocalArmDecoyPinChanged(<redacted>)"),
+            LocalArmPinChanged(_) => write!(f, "LocalArmPinChanged(<redacted>)"),
+            LocalArmPinConfirmChanged(_) => write!(f, "LocalArmPinConfirmChanged(<redacted>)"),
             // Non-sensitive — `ClearResult`/`EnrollResult` carry only an error
             // string (no secret), so they format normally.
             SubmitClear => write!(f, "SubmitClear"),
@@ -1984,6 +2008,8 @@ impl std::fmt::Debug for DuressMessage {
             CancelEnrollment => write!(f, "CancelEnrollment"),
             EnrollBack => write!(f, "EnrollBack"),
             EnrollNext => write!(f, "EnrollNext"),
+            DecoyCubeSelected(id) => write!(f, "DecoyCubeSelected({:?})", id),
+            ScrubRealVaultsToggled(b) => write!(f, "ScrubRealVaultsToggled({})", b),
             DelaySelected(d) => write!(f, "DelaySelected({:?})", d),
             MemorizedToggled(b) => write!(f, "MemorizedToggled({})", b),
             SubmitEnrollment => write!(f, "SubmitEnrollment"),
@@ -1991,6 +2017,18 @@ impl std::fmt::Debug for DuressMessage {
                 write!(f, "EnrollPreflightDone({:?}, {})", res, gen)
             }
             EnrollResult(res, gen) => write!(f, "EnrollResult({:?}, {})", res, gen),
+            StartLocalArm => write!(f, "StartLocalArm"),
+            CancelLocalArm => write!(f, "CancelLocalArm"),
+            LocalArmDecoyCubeSelected(id) => write!(f, "LocalArmDecoyCubeSelected({:?})", id),
+            LocalArmScrubToggled(b) => write!(f, "LocalArmScrubToggled({})", b),
+            SubmitLocalArm => write!(f, "SubmitLocalArm"),
+            LocalArmCodeRegistered(Ok(_), gen) => {
+                write!(f, "LocalArmCodeRegistered(Ok(<redacted>), {})", gen)
+            }
+            LocalArmCodeRegistered(Err(e), gen) => {
+                write!(f, "LocalArmCodeRegistered(Err({:?}), {})", e, gen)
+            }
+            LocalArmComplete(res, gen) => write!(f, "LocalArmComplete({:?}, {})", res, gen),
             CubesLoaded(cubes, gen, seq) => write!(
                 f,
                 "CubesLoaded({}, {}, {})",

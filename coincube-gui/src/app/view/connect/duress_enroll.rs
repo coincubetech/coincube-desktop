@@ -16,7 +16,9 @@ use coincube_ui::{
 };
 use iced::Length;
 
-use crate::app::state::connect::{DuressDisableState, DuressEnrollState, DuressEnrollStep};
+use crate::app::state::connect::{
+    DecoyCandidate, DuressDisableState, DuressEnrollState, DuressEnrollStep, DuressLocalArmState,
+};
 use crate::app::view::{ConnectAccountMessage, DuressMessage};
 use crate::services::duress::enroll::{DuressDelay, MIN_ALL_CLEAR_LEN};
 
@@ -305,15 +307,24 @@ pub fn on_hold_ux<'a>() -> Element<'a, ConnectAccountMessage> {
         .into()
 }
 
-/// The multi-step enrollment wizard: duress PIN → all-clear passphrase →
-/// unlock delay → confirm. Single path — duress is a paid feature behind the
-/// hard, server-verified Recovery-Kit gate.
+/// The multi-step Duress v2 enrollment wizard: pick Decoy Cube → duress PIN →
+/// all-clear passphrase → unlock delay → confirm. Single path — duress is a
+/// paid feature behind the hard, server-verified Recovery-Kit gate.
 pub fn enroll_ux(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
-    // CDSK-4: keep legacy steps unreachable, including from a stale wizard.
+    // CDSK-4: keep setup steps unreachable while enrollment is on hold,
+    // including from a stale wizard.
     if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
         return on_hold_ux();
     }
+    enroll_ux_inner(state)
+}
+
+/// Inner renderer for the 5-step Duress v2 enrollment wizard (called by
+/// [`enroll_ux`] after the `ENROLLMENT_ON_HOLD` gate, and directly testable in
+/// unit presentation tests).
+pub(crate) fn enroll_ux_inner(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
     let body = match state.step {
+        DuressEnrollStep::PickDecoy => pick_decoy_step(state),
         DuressEnrollStep::SetDuressPin => duress_pin_step(state),
         DuressEnrollStep::SetAllClear => all_clear_step(state),
         DuressEnrollStep::PickDelay => delay_step(state),
@@ -362,7 +373,7 @@ pub fn enroll_ux(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage
                 button::secondary(None, localized_copy("Back"))
                     .width(Length::Fixed(120.0))
                     .on_press_maybe(
-                        (!matches!(state.step, DuressEnrollStep::SetDuressPin))
+                        (!matches!(state.step, DuressEnrollStep::PickDecoy))
                             .then(|| msg(DuressMessage::EnrollBack)),
                     ),
             )
@@ -380,11 +391,12 @@ pub fn enroll_ux(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage
     col.width(Length::Fill).into()
 }
 
-/// Keep the four steps visible without exposing any entered credential. The
+/// Keep the five steps visible without exposing any entered credential. The
 /// current step is named in text as well as color for keyboard and low-vision
 /// users. A compact row fits within the Connect panel at its 1024px minimum.
 fn enrollment_progress(step: DuressEnrollStep) -> Element<'static, ConnectAccountMessage> {
     let steps = [
+        (DuressEnrollStep::PickDecoy, "Decoy"),
         (DuressEnrollStep::SetDuressPin, "PIN"),
         (DuressEnrollStep::SetAllClear, "All-clear"),
         (DuressEnrollStep::PickDelay, "Delay"),
@@ -410,6 +422,21 @@ fn enrollment_progress(step: DuressEnrollStep) -> Element<'static, ConnectAccoun
 
 fn enrollment_step_ready(state: &DuressEnrollState) -> bool {
     match state.step {
+        DuressEnrollStep::PickDecoy => {
+            let selected_eligible = state.decoy_cube_id.as_deref().is_some_and(|id| {
+                state
+                    .decoy_candidates
+                    .iter()
+                    .any(|c| c.cube_id == id && c.is_eligible())
+                    && state
+                        .decoy_candidates
+                        .iter()
+                        .any(|c| c.cube_id != id && c.is_eligible())
+            });
+            selected_eligible
+                && state.decoy_pin.len() == 4
+                && state.decoy_pin.chars().all(|c| c.is_ascii_digit())
+        }
         DuressEnrollStep::SetDuressPin => {
             state.duress_pin.len() == 4 && state.duress_pin == state.duress_pin_confirm
         }
@@ -417,6 +444,125 @@ fn enrollment_step_ready(state: &DuressEnrollState) -> bool {
         DuressEnrollStep::PickDelay => true,
         DuressEnrollStep::Confirm => false,
     }
+}
+
+fn decoy_candidate_list<'a>(
+    candidates: &'a [DecoyCandidate],
+    selected_id: Option<&'a str>,
+    on_select: impl Fn(String) -> DuressMessage + 'a,
+) -> Column<'a, ConnectAccountMessage> {
+    let mut list = Column::new().spacing(8);
+    let eligible_count = candidates.iter().filter(|c| c.is_eligible()).count();
+    if eligible_count < 2 {
+        list = list.push(
+            text::p2_regular(localized_copy(
+                "Create at least two PIN-protected local Cubes on this device (one Decoy Cube and \
+                 at least one Real Cube to protect) before setting up Duress Mode.",
+            ))
+            .style(theme::text::warning),
+        );
+    }
+    for candidate in candidates {
+        let selected = selected_id == Some(candidate.cube_id.as_str());
+        let label = if candidate.is_recommended() {
+            format!("{} — Recommended", candidate.name)
+        } else if candidate.is_passkey {
+            format!("{} — Passkey (ineligible)", candidate.name)
+        } else if !candidate.pin_protected {
+            format!("{} — No local PIN seed", candidate.name)
+        } else {
+            candidate.name.clone()
+        };
+        let mut btn = Button::new(text::p2_regular(label))
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(if selected {
+                selected_delay_style
+            } else {
+                theme::button::secondary
+            });
+        if candidate.is_eligible() {
+            let id = candidate.cube_id.clone();
+            btn = btn.on_press(msg(on_select(id)));
+        }
+        list = list.push(btn);
+    }
+    list
+}
+
+fn pick_decoy_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
+    let pin_valid =
+        state.decoy_pin.len() == 4 && state.decoy_pin.chars().all(|c| c.is_ascii_digit());
+    let hint_color = if state.decoy_pin.is_empty() {
+        color::GREY_3
+    } else if pin_valid {
+        color::GREEN
+    } else {
+        color::RED
+    };
+
+    let col = Column::new()
+        .push(text::p1_bold(localized_copy("Pick your Decoy Cube")).style(theme::text::primary))
+        .push(
+            text::p2_regular(localized_copy(
+                "When you enter your duress PIN on any Real Cube, COINCUBE silently opens this \
+                 Decoy Cube instead while locking down your Connect account in the background. \
+                 Fund this Cube with a small believable balance and use it occasionally so it \
+                 looks active.",
+            ))
+            .style(theme::text::secondary),
+        )
+        .push(decoy_candidate_list(
+            &state.decoy_candidates,
+            state.decoy_cube_id.as_deref(),
+            DuressMessage::DecoyCubeSelected,
+        ))
+        .push(iced::widget::Space::new().height(Length::Fixed(4.0)))
+        .push(
+            text::p2_regular(localized_copy("Decoy Cube unlock PIN (4 digits)"))
+                .style(theme::text::secondary),
+        )
+        .push(
+            text::caption(localized_copy(
+                "Used once locally to seal your Decoy Cube into your Real Cubes' decoy slots. \
+                 Never stored on disk.",
+            ))
+            .style(theme::text::secondary),
+        )
+        .push(
+            TextInput::new(localized_copy("Decoy Cube unlock PIN"), &state.decoy_pin)
+                .on_input(|v| msg(DuressMessage::DecoyPinChanged(v)))
+                .secure(true)
+                .padding(15),
+        )
+        .push(
+            text::caption(localized_copy("Must be exactly 4 digits."))
+                .style(theme::text::adaptive(hint_color)),
+        )
+        .push(iced::widget::Space::new().height(Length::Fixed(4.0)))
+        .push(
+            CheckBox::new(state.scrub_real_vaults_on_decoy)
+                .label(localized_copy("Scrub real Vaults on decoy unlock"))
+                .on_toggle(|v| msg(DuressMessage::ScrubRealVaultsToggled(v)))
+                .style(theme::checkbox::primary),
+        )
+        .push(
+            text::caption(if state.scrub_real_vaults_on_decoy {
+                localized_copy(
+                    "Enabled: decoy unlock immediately crypto-shreds Real Cubes' OS keychain \
+                     secrets and unlinks Real Cube data in the background while keeping your \
+                     Decoy Cube intact.",
+                )
+            } else {
+                localized_copy(
+                    "Off (default): decoy unlock hides Real Cubes silently in a Stealth Decoy \
+                     Session without deleting local Real Cube files.",
+                )
+            })
+            .style(theme::text::secondary),
+        );
+
+    card(col)
 }
 
 fn duress_pin_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
@@ -432,16 +578,24 @@ fn duress_pin_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessa
         color::RED
     };
 
+    let decoy_label = state.selected_decoy_name().unwrap_or("your Decoy Cube");
+    let description = if state.scrub_real_vaults_on_decoy {
+        format!(
+            "Choose a PIN you don't use to unlock any Cube (including {decoy_label}). Entering \
+             this PIN on any Real Cube opens {decoy_label}, silently locks down your Connect \
+             account, and crypto-shreds your Real Cubes on this device."
+        )
+    } else {
+        format!(
+            "Choose a PIN you don't use to unlock any Cube (including {decoy_label}). Entering \
+             this PIN on any Real Cube opens {decoy_label} and hides your Real Cubes while \
+             silently locking down your Connect account."
+        )
+    };
+
     let mut col = Column::new()
         .push(text::p1_bold(localized_copy("Set your duress PIN")).style(theme::text::primary))
-        .push(
-            text::p2_regular(localized_copy(
-                "Choose a PIN you don't use to unlock any of your Cubes. Entering it at any \
-                 Cube's unlock screen triggers a duress wipe, so it can't be one of your real \
-                 unlock PINs.",
-            ))
-            .style(theme::text::secondary),
-        )
+        .push(text::p2_regular(description).style(theme::text::secondary))
         .push(
             text::p2_regular(localized_copy("Duress PIN (4 digits)")).style(theme::text::secondary),
         )
@@ -560,8 +714,25 @@ fn selected_delay_style(
 }
 
 fn confirm_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
-    // The single enrollment path collects the duress PIN and the all-clear
-    // passphrase.
+    let decoy_name = state.selected_decoy_name().unwrap_or("Not selected");
+    let decoy_behavior = if state.scrub_real_vaults_on_decoy {
+        "Crypto-shred & unlink Real Cubes on decoy unlock"
+    } else {
+        "Hide Real Cubes silently in Stealth Decoy Session"
+    };
+
+    let summary = Column::new()
+        .spacing(4)
+        .push(text::p2_regular(format!("• Decoy Cube: {decoy_name}")).style(theme::text::secondary))
+        .push(
+            text::p2_regular(format!("• Real Cubes behavior: {decoy_behavior}"))
+                .style(theme::text::secondary),
+        )
+        .push(
+            text::p2_regular(format!("• Unlock delay: {}", state.delay.label()))
+                .style(theme::text::secondary),
+        );
+
     let creds = Column::new()
         .spacing(4)
         .push(text::p2_regular(localized_copy("• Duress PIN")).style(theme::text::secondary))
@@ -576,6 +747,8 @@ fn confirm_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage>
                 text::p1_bold(localized_copy("Memorize your credentials"))
                     .style(theme::text::primary),
             )
+            .push(summary)
+            .push(iced::widget::Space::new().height(Length::Fixed(6.0)))
             .push(
                 text::p2_regular(localized_copy(
                     "Make sure you have memorized the following. They are never shown again.",
@@ -593,29 +766,208 @@ fn confirm_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage>
     )
 }
 
+/// Honest local-arming form for an already-enrolled Connect account: re-arms
+/// newly created Real Cubes on an armed desktop OR arms a second desktop
+/// without re-enrolling on the server.
+pub fn local_arm_ux(state: &DuressLocalArmState) -> Element<'_, ConnectAccountMessage> {
+    if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+        return on_hold_ux();
+    }
+    local_arm_ux_inner(state)
+}
+
+/// Inner renderer for [`local_arm_ux`], directly testable in unit presentation
+/// tests.
+pub(crate) fn local_arm_ux_inner(
+    state: &DuressLocalArmState,
+) -> Element<'_, ConnectAccountMessage> {
+    let title = if state.is_second_desktop {
+        localized_copy("Arm this device")
+    } else {
+        localized_copy("Arm new Cubes on this device")
+    };
+    let subtitle = if state.is_second_desktop {
+        localized_copy(
+            "Duress Mode is already enabled on your Connect account, but this computer isn't \
+             armed yet. Pick a local Decoy Cube (fund it with a small believable balance and use \
+             it occasionally so it looks active) and enter your duress PIN to arm every Real Cube \
+             here without changing your Connect enrollment.",
+        )
+    } else {
+        localized_copy(
+            "One or more Real Cubes created after enrollment aren't armed yet. Confirm your \
+             Decoy Cube and existing duress PIN to seal decoy slots onto every Real Cube on this \
+             device.",
+        )
+    };
+
+    let selected_eligible = state.decoy_cube_id.as_deref().is_some_and(|id| {
+        state
+            .decoy_candidates
+            .iter()
+            .any(|c| c.cube_id == id && c.is_eligible())
+            && state
+                .decoy_candidates
+                .iter()
+                .any(|c| c.cube_id != id && c.is_eligible())
+    });
+    let form_ready = selected_eligible
+        && state.decoy_pin.len() == 4
+        && state.decoy_pin.chars().all(|c| c.is_ascii_digit())
+        && state.duress_pin.len() == 4
+        && state.duress_pin.chars().all(|c| c.is_ascii_digit())
+        && state.duress_pin == state.duress_pin_confirm;
+
+    let mut form = Column::new()
+        .push(text::p2_regular(subtitle).style(theme::text::secondary))
+        .push(decoy_candidate_list(
+            &state.decoy_candidates,
+            state.decoy_cube_id.as_deref(),
+            DuressMessage::LocalArmDecoyCubeSelected,
+        ))
+        .push(
+            text::p2_regular(localized_copy("Decoy Cube unlock PIN (4 digits)"))
+                .style(theme::text::secondary),
+        )
+        .push(
+            TextInput::new(localized_copy("Decoy Cube unlock PIN"), &state.decoy_pin)
+                .on_input(|v| msg(DuressMessage::LocalArmDecoyPinChanged(v)))
+                .secure(true)
+                .padding(15),
+        )
+        .push(
+            text::p2_regular(localized_copy("Duress PIN (4 digits)")).style(theme::text::secondary),
+        )
+        .push(
+            TextInput::new(localized_copy("Duress PIN"), &state.duress_pin)
+                .on_input(|v| msg(DuressMessage::LocalArmPinChanged(v)))
+                .secure(true)
+                .padding(15),
+        )
+        .push(text::p2_regular(localized_copy("Confirm duress PIN")).style(theme::text::secondary))
+        .push(
+            TextInput::new(
+                localized_copy("Confirm duress PIN"),
+                &state.duress_pin_confirm,
+            )
+            .on_input(|v| msg(DuressMessage::LocalArmPinConfirmChanged(v)))
+            .secure(true)
+            .padding(15),
+        );
+
+    if !state.duress_pin_confirm.is_empty() && state.duress_pin != state.duress_pin_confirm {
+        form = form.push(
+            text::caption(localized_copy("PINs do not match."))
+                .style(theme::text::adaptive(color::RED)),
+        );
+    }
+
+    form = form.push(
+        CheckBox::new(state.scrub_real_vaults_on_decoy)
+            .label(localized_copy("Scrub real Vaults on decoy unlock"))
+            .on_toggle(|v| msg(DuressMessage::LocalArmScrubToggled(v)))
+            .style(theme::checkbox::primary),
+    );
+
+    let mut col = Column::new()
+        .spacing(16)
+        .max_width(640)
+        .push(text::h4_bold(title).style(theme::text::primary))
+        .push(card(form));
+
+    if let Some(err) = &state.error {
+        col =
+            col.push(text::p2_regular(coincube_ui::locale::notice(err.clone())).color(color::RED));
+    }
+
+    let submit_label = if state.submitting {
+        localized_copy("Arming…")
+    } else if state.is_second_desktop {
+        localized_copy("Arm this device")
+    } else {
+        localized_copy("Arm new Cubes")
+    };
+    let submit_btn = if state.submitting {
+        button::primary(None, submit_label).width(Length::Fixed(180.0))
+    } else {
+        button::primary(None, submit_label)
+            .width(Length::Fixed(180.0))
+            .on_press_maybe(form_ready.then(|| msg(DuressMessage::SubmitLocalArm)))
+    };
+
+    col = col.push(
+        Row::new()
+            .spacing(12)
+            .push(iced::widget::Space::new().width(Length::Fill))
+            .push(
+                button::transparent(None, localized_copy("Cancel")).on_press_maybe(
+                    (!state.submitting).then(|| msg(DuressMessage::CancelLocalArm)),
+                ),
+            )
+            .push(submit_btn),
+    );
+
+    col.width(Length::Fill).into()
+}
+
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
     use crate::app::view::shared::landing::capture;
 
-    #[test]
-    fn enrollment_hold_hides_every_wizard_step_in_both_themes() {
-        let mut state = DuressEnrollState {
-            step: DuressEnrollStep::SetDuressPin,
-            duress_pin: "1234".to_string(),
-            duress_pin_confirm: "1234".to_string(),
-            all_clear: "synthetic all clear phrase".to_string(),
+    fn sample_candidates() -> Vec<DecoyCandidate> {
+        vec![
+            DecoyCandidate {
+                cube_id: "decoy-spark".to_string(),
+                name: "Everyday Spark".to_string(),
+                has_vault: false,
+                is_passkey: false,
+                pin_protected: true,
+            },
+            DecoyCandidate {
+                cube_id: "real-vault".to_string(),
+                name: "Savings Vault".to_string(),
+                has_vault: true,
+                is_passkey: false,
+                pin_protected: true,
+            },
+            DecoyCandidate {
+                cube_id: "passkey-cube".to_string(),
+                name: "Passkey Cube".to_string(),
+                has_vault: false,
+                is_passkey: true,
+                pin_protected: false,
+            },
+        ]
+    }
+
+    fn sample_enroll_state(step: DuressEnrollStep) -> DuressEnrollState {
+        DuressEnrollState {
+            step,
+            decoy_candidates: sample_candidates(),
+            decoy_cube_id: Some("decoy-spark".to_string()),
+            decoy_pin: String::new(),
+            scrub_real_vaults_on_decoy: false,
+            duress_pin: String::new(),
+            duress_pin_confirm: String::new(),
+            all_clear: String::new(),
             delay: DuressDelay::default(),
             memorized: true,
             submitting: false,
             error: None,
             pending_code: None,
-        };
+        }
+    }
+
+    #[test]
+    fn enrollment_hold_hides_every_wizard_step_in_both_themes() {
+        let mut state = sample_enroll_state(DuressEnrollStep::PickDecoy);
         for (appearance, theme) in [
             ("dark", theme::Theme::dark()),
             ("light", theme::Theme::light()),
         ] {
             for (step, label, scenario) in [
+                (DuressEnrollStep::PickDecoy, "Pick your Decoy Cube", "decoy"),
                 (DuressEnrollStep::SetDuressPin, "Set your duress PIN", "pin"),
                 (
                     DuressEnrollStep::SetAllClear,
@@ -642,6 +994,113 @@ mod presentation_tests {
                 assert!(!inspection.contains(label), "{} must be hidden", scenario);
                 assert!(!inspection.contains("Next"));
                 assert!(!inspection.contains("Complete enrollment"));
+            }
+        }
+    }
+
+    #[test]
+    fn v2_wizard_inner_renders_all_five_steps_in_both_themes() {
+        let mut state = sample_enroll_state(DuressEnrollStep::PickDecoy);
+        for (appearance, theme) in [
+            ("dark", theme::Theme::dark()),
+            ("light", theme::Theme::light()),
+        ] {
+            for (step, expected_phrase, scenario) in [
+                (
+                    DuressEnrollStep::PickDecoy,
+                    "Fund this Cube with a small believable balance",
+                    "v2-decoy",
+                ),
+                (
+                    DuressEnrollStep::SetDuressPin,
+                    "Set your duress PIN",
+                    "v2-pin",
+                ),
+                (
+                    DuressEnrollStep::SetAllClear,
+                    "Set your all-clear passphrase",
+                    "v2-all-clear",
+                ),
+                (
+                    DuressEnrollStep::PickDelay,
+                    "Pick an unlock delay",
+                    "v2-delay",
+                ),
+                (
+                    DuressEnrollStep::Confirm,
+                    "Decoy Cube: Everyday Spark",
+                    "v2-confirm",
+                ),
+            ] {
+                state.step = step;
+                let inspection = capture::inspect_wide_content(
+                    &format!("duress-enroll-{scenario}"),
+                    enroll_ux_inner(&state),
+                    (1024, 768),
+                    appearance,
+                    theme,
+                    640,
+                );
+                assert!(
+                    inspection.contains(expected_phrase),
+                    "{} ({}) missing expected copy: {}",
+                    scenario,
+                    appearance,
+                    expected_phrase
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_arm_ux_renders_for_new_cubes_and_second_desktop_in_both_themes() {
+        for is_second_desktop in [false, true] {
+            let state = DuressLocalArmState {
+                is_second_desktop,
+                decoy_candidates: sample_candidates(),
+                decoy_cube_id: Some("decoy-spark".to_string()),
+                decoy_pin: String::new(),
+                duress_pin: String::new(),
+                duress_pin_confirm: String::new(),
+                scrub_real_vaults_on_decoy: false,
+                submitting: false,
+                error: None,
+            };
+            let expected_heading = if is_second_desktop {
+                "Arm this device"
+            } else {
+                "Arm new Cubes on this device"
+            };
+            for (appearance, theme) in [
+                ("dark", theme::Theme::dark()),
+                ("light", theme::Theme::light()),
+            ] {
+                let held = capture::inspect_wide_content(
+                    "duress-local-arm-held",
+                    local_arm_ux(&state),
+                    (1024, 768),
+                    appearance,
+                    theme,
+                    640,
+                );
+                assert!(held.contains("on hold"));
+
+                let inner = capture::inspect_wide_content(
+                    "duress-local-arm-inner",
+                    local_arm_ux_inner(&state),
+                    (1024, 768),
+                    appearance,
+                    theme,
+                    640,
+                );
+                assert!(
+                    inner.contains(expected_heading),
+                    "missing heading {} in {}",
+                    expected_heading,
+                    appearance
+                );
+                assert!(inner.contains("Everyday Spark — Recommended"));
+                assert!(inner.contains("Scrub real Vaults on decoy unlock"));
             }
         }
     }

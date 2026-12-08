@@ -163,10 +163,16 @@ impl CubeChoice {
 }
 
 /// Every other local Cube on the source's chain; other networks can't receive.
+/// During an active Stealth Decoy Session, filters through
+/// [`crate::services::duress::decoy::filter_visible_cubes`] so Real Cubes are
+/// never exposed in the cross-Cube transfer "To" menu.
 pub(crate) fn other_cubes(root: &CoincubeDirectory, source: &Source) -> Vec<CubeChoice> {
-    let mut choices: Vec<CubeChoice> = Settings::from_file(&root.network_directory(source.chain))
+    let raw_cubes = Settings::from_file(&root.network_directory(source.chain))
         .map(|settings| settings.cubes)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let visible_cubes =
+        crate::services::duress::decoy::filter_visible_cubes(root.path(), raw_cubes);
+    let mut choices: Vec<CubeChoice> = visible_cubes
         .into_iter()
         .filter(|cube| cube.id != source.cube_id && cube.network == source.chain)
         .map(|cube| {
@@ -365,7 +371,10 @@ impl ScopedDestination {
     pub(crate) fn accept_pin(&mut self, source: &Source, result: PinCheck) -> Result<(), Refusal> {
         // Duress remains an emergency signal if the source locked or switched
         // during Argon2. The caller must activate the existing orchestrator.
-        if matches!(&result.verdict, Ok(PinVerdict::Duress)) {
+        if matches!(
+            &result.verdict,
+            Ok(PinVerdict::Duress | PinVerdict::DecoyUnlock)
+        ) {
             self.revoke();
             return Err(Refusal::Duress);
         }
@@ -380,7 +389,7 @@ impl ScopedDestination {
         match result.verdict? {
             PinVerdict::Locked(remaining) => Err(Refusal::Locked(remaining)),
             PinVerdict::Wrong => Err(Refusal::WrongCredential),
-            PinVerdict::Duress => {
+            PinVerdict::Duress | PinVerdict::DecoyUnlock => {
                 self.revoke();
                 Err(Refusal::Duress)
             }
@@ -592,17 +601,25 @@ impl ScopedDestination {
 pub struct PinCheck {
     generation: AppGeneration,
     verdict: Result<PinVerdict, Refusal>,
-    /// Present only for a duress match: the one-use activation proof.
+    /// Present only for a legacy duress match: the one-use activation proof.
     duress: Option<crate::services::unlock::throttle::VerifiedSeedExportDuress>,
+    /// Present only for a Duress v2 decoy-slot match: the one-use decoy proof.
+    decoy: Option<crate::pin_entry::VerifiedDecoyUnlock>,
 }
 
 impl PinCheck {
-    /// A duress PIN for the destination Cube. The caller must hand this to
-    /// the tab (`DuressActivateLocal`) whatever else has changed.
+    /// A legacy duress PIN for the destination Cube. The caller must hand this
+    /// to the tab (`DuressActivateLocal`) whatever else has changed.
     pub(crate) fn duress_proof(
         &self,
     ) -> Option<crate::services::unlock::throttle::VerifiedSeedExportDuress> {
         self.duress.clone()
+    }
+
+    /// A Duress v2 decoy PIN for the destination Cube. The caller must hand
+    /// this to the GUI (`DuressActivateDecoy`) whatever else has changed.
+    pub(crate) fn decoy_proof(&self) -> Option<crate::pin_entry::VerifiedDecoyUnlock> {
+        self.decoy.clone()
     }
 }
 
@@ -610,6 +627,7 @@ impl PinCheck {
 enum PinVerdict {
     Unlock,
     Duress,
+    DecoyUnlock,
     Wrong,
     Locked(Duration),
 }
@@ -638,11 +656,13 @@ impl PinRequest {
                 generation,
                 verdict: Err(Refusal::BackendUnavailable),
                 duress: None,
+                decoy: None,
             })
     }
 
     pub(crate) fn run(self) -> PinCheck {
         let mut duress = None;
+        let mut decoy = None;
         let verdict = if self.cancelled.load(Ordering::Acquire) {
             Err(Refusal::Stale)
         } else {
@@ -690,6 +710,19 @@ impl PinRequest {
                     ));
                     Ok(PinVerdict::Duress)
                 }
+                Ok(PinAttempt::Classified(PinOutcome::DecoyUnlock {
+                    decoy_cube_id,
+                    signer,
+                })) => {
+                    decoy = Some(unlock::throttle::destination_unlock_decoy(
+                        self.root.path(),
+                        &self.origin.cube_id,
+                        self.origin.chain,
+                        decoy_cube_id,
+                        signer,
+                    ));
+                    Ok(PinVerdict::DecoyUnlock)
+                }
                 Ok(PinAttempt::Classified(PinOutcome::Unlock(signer))) => {
                     match self.signer_slot.lock() {
                         Ok(mut slot) if !self.cancelled.load(Ordering::Acquire) => {
@@ -707,6 +740,7 @@ impl PinRequest {
             generation: self.generation,
             verdict,
             duress,
+            decoy,
         }
     }
 }
@@ -1883,6 +1917,7 @@ mod tests {
             generation: AppGeneration::next(),
             verdict: Ok(PinVerdict::Duress),
             duress: None,
+            decoy: None,
         };
         assert_eq!(owner.accept_pin(&changed, result), Err(Refusal::Duress));
         assert!(cancelled.load(Ordering::Acquire));
@@ -2033,9 +2068,172 @@ mod tests {
             generation: AppGeneration::next(),
             verdict: Ok(PinVerdict::Unlock),
             duress: None,
+            decoy: None,
         };
         assert_eq!(owner.accept_pin(&original, old), Err(Refusal::Stale));
         assert_eq!(owner.pin_attempt, Some(newer));
         assert!(!owner.verified);
+    }
+
+    #[test]
+    fn other_cubes_hides_real_cubes_during_active_decoy_session() {
+        use crate::app::settings::{Settings, SETTINGS_FILE_NAME};
+        use crate::services::duress::DuressLocalState;
+
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-transfer-decoy-filter-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("bitcoin")).unwrap();
+
+        let mut real_a =
+            CubeSettings::new_with_raw_id("real-a".into(), "Real A".into(), ChainId::Bitcoin);
+        real_a.master_signer_fingerprint = Some(
+            coincube_core::miniscript::bitcoin::bip32::Fingerprint::from([0x11, 0x22, 0x33, 0x44]),
+        );
+        let mut real_b =
+            CubeSettings::new_with_raw_id("real-b".into(), "Real B".into(), ChainId::Bitcoin);
+        real_b.master_signer_fingerprint = Some(
+            coincube_core::miniscript::bitcoin::bip32::Fingerprint::from([0x22, 0x33, 0x44, 0x55]),
+        );
+        let mut decoy =
+            CubeSettings::new_with_raw_id("decoy-1".into(), "Spending".into(), ChainId::Bitcoin);
+        decoy.master_signer_fingerprint = Some(
+            coincube_core::miniscript::bitcoin::bip32::Fingerprint::from([0xaa, 0xbb, 0xcc, 0xdd]),
+        );
+        let settings = Settings {
+            cubes: vec![real_a.clone(), real_b.clone(), decoy.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join("bitcoin").join(SETTINGS_FILE_NAME),
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+
+        // Hide-only Decoy Session (`scrub_real_vaults_on_decoy == false`):
+        // Real Cubes remain in settings.json on disk, so `other_cubes` MUST
+        // filter them out so the Transfer "To" picker never leaks Real Cubes.
+        DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_session_active: true,
+            decoy_cube_id: Some("decoy-1".into()),
+            scrub_real_vaults_on_decoy: false,
+            ..Default::default()
+        }
+        .save(&dir)
+        .unwrap();
+
+        let root = CoincubeDirectory::new(dir.clone());
+        let from_decoy = Source {
+            cube_id: "decoy-1".into(),
+            ..source()
+        };
+        let choices_from_decoy = other_cubes(&root, &from_decoy);
+        assert!(
+            choices_from_decoy.is_empty(),
+            "Real Cubes must not leak into Transfer destination menu during Decoy Session: {:?}",
+            choices_from_decoy
+        );
+        let from_other = Source {
+            cube_id: "real-a".into(),
+            ..source()
+        };
+        let choices_from_other = other_cubes(&root, &from_other);
+        assert_eq!(choices_from_other.len(), 1);
+        assert_eq!(choices_from_other[0].cube_id, "decoy-1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_request_routes_decoy_slot_to_decoy_proof_not_loud_duress() {
+        use crate::app::settings::{Settings, SETTINGS_FILE_NAME};
+        use coincube_core::miniscript::bitcoin::{secp256k1::Secp256k1, Network};
+        use coincube_core::signer::{MasterSigner, MASTER_SEED_LABEL};
+
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-transfer-decoy-pin-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("bitcoin")).unwrap();
+
+        let real_signer = MasterSigner::generate(Network::Bitcoin).unwrap();
+        let real_fp = real_signer.fingerprint(&Secp256k1::signing_only());
+        let real_pin = format!("{:06}", (std::process::id() % 400_000) + 100_000);
+        let duress_pin = format!("{:06}", (std::process::id() % 400_000) + 500_001);
+
+        let mut dest =
+            CubeSettings::new_with_raw_id("dest-real".into(), "Dest".into(), ChainId::Bitcoin);
+        dest.master_signer_fingerprint = Some(real_fp);
+        let seed_folder = crate::services::unlock::seed_folder(&dir, ChainId::Bitcoin);
+        std::fs::create_dir_all(&seed_folder).unwrap();
+        let real_mnemonic = zeroize::Zeroizing::new(real_signer.words().join(" "));
+        let real_blob =
+            coincube_core::seed_crypt::encrypt(real_mnemonic.as_bytes(), &real_pin, &dest.id, None)
+                .unwrap();
+        std::fs::write(
+            seed_folder.join(format!(
+                "mnemonic-{}-{}{}-{}.txt",
+                real_fp, MASTER_SEED_LABEL, dest.created_at, dest.created_at
+            )),
+            real_blob,
+        )
+        .unwrap();
+
+        let decoy_signer = MasterSigner::generate(Network::Bitcoin).unwrap();
+        let decoy_mnemonic = zeroize::Zeroizing::new(decoy_signer.words().join(" "));
+        let slot_file = crate::services::unlock::marker::new_file_name(dest.created_at);
+        crate::services::unlock::marker::write_decoy_slot(
+            &dir,
+            ChainId::Bitcoin,
+            &dest.id,
+            &slot_file,
+            &duress_pin,
+            None,
+            "decoy-dest",
+            &decoy_mnemonic,
+        )
+        .unwrap();
+        dest.duress_slot_file = Some(slot_file);
+
+        let settings = Settings {
+            cubes: vec![dest.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join("bitcoin").join(SETTINGS_FILE_NAME),
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+
+        let req = PinRequest {
+            root: CoincubeDirectory::new(dir.clone()),
+            origin: source(),
+            cube: dest,
+            wallet_id: None,
+            pin: zeroize::Zeroizing::new(duress_pin),
+            generation: AppGeneration::next(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(true)),
+            signer_slot: Arc::new(Mutex::new(None)),
+        };
+        let check = req.run();
+        assert!(
+            matches!(check.verdict, Ok(PinVerdict::DecoyUnlock)),
+            "expected Ok(PinVerdict::DecoyUnlock)"
+        );
+        assert!(
+            check.duress_proof().is_none(),
+            "decoy slot must NEVER emit loud Duress proof"
+        );
+        let proof = check
+            .decoy_proof()
+            .expect("decoy slot must emit VerifiedDecoyUnlock proof");
+        let (_, _, _, decoy_id, _, _) = proof.claim().expect("fresh proof claims cleanly");
+        assert_eq!(decoy_id, "decoy-dest");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

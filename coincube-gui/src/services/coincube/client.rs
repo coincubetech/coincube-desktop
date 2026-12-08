@@ -1655,12 +1655,101 @@ impl CoincubeClient {
         Ok(())
     }
 
+    /// Returns an HTTP client guaranteed not to attach an `Authorization`
+    /// header, even if [`Self::set_token`] was called on this `CoincubeClient`.
+    fn unauthenticated_http_client(&self) -> Result<Client, CoincubeError> {
+        if self.token.is_none() {
+            return Ok(self.client.clone());
+        }
+        Self::client_builder(
+            &self.base_url,
+            &self.identity_headers,
+            None,
+            Duration::from_secs(20),
+        )?
+        .build()
+        .map_err(CoincubeError::from)
+    }
+
+    /// Detects HTML error pages (e.g. Wi-Fi captive portals or generic reverse
+    /// proxies) so an HTML `404`/`405` does not cause fallback onto the legacy
+    /// `/duress/trigger-with-code` route.
+    fn looks_like_html_body(body: &str) -> bool {
+        let lower = body.trim_start().to_ascii_lowercase();
+        lower.starts_with("<!doctype") || lower.starts_with("<html") || lower.contains("<html")
+    }
+
+    /// `POST /api/v1/connect/client/sync-status` (UNAUTHENTICATED).
+    ///
+    /// Disguised Duress Mode v2 Layer 1 cold-activation path. Sends the account
+    /// reference and per-device duress code under neutral field names and
+    /// expects a uniform `200 {"success": true, "data": {"ok": true}}` envelope
+    /// (verifying both `success` and `data.ok` so captive-portal HTML or
+    /// malformed 200 responses cannot falsely dequeue a pending activation).
+    pub async fn send_silent_sync_status(
+        &self,
+        account_id: &str,
+        duress_code: &str,
+    ) -> Result<(), CoincubeError> {
+        #[derive(Deserialize)]
+        struct SilentSyncEnvelope {
+            #[serde(default)]
+            success: bool,
+            data: super::SilentSyncStatusResponse,
+        }
+
+        let url = format!("{}/api/v1/connect/client/sync-status", self.base_url);
+        let req = super::SilentSyncStatusRequest {
+            client_ref: account_id.to_string(),
+            sync_token: duress_code.to_string(),
+        };
+        let http = self.unauthenticated_http_client()?;
+        let res = http.post(&url).json(&req).send().await?;
+        let res = res.check_success().await?;
+        let body = res.text().await?;
+        let resp: SilentSyncEnvelope = serde_json::from_str(&body).map_err(CoincubeError::Parse)?;
+        if !resp.success || !resp.data.ok {
+            return Err(CoincubeError::Api(
+                "client sync-status returned non-ok payload".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Cold-activation helper for [`crate::services::duress::orchestrator::DuressTrigger`]:
+    /// prefers the neutral `POST /api/v1/connect/client/sync-status` route and
+    /// falls back to legacy `POST /api/v1/connect/duress/trigger-with-code`
+    /// ONLY when the server responds with a non-HTML `404` or `405` (indicating
+    /// an older `gorilla/mux` API replica that does not mount
+    /// `/connect/client/sync-status` yet).
+    ///
+    /// Transient failures (`Network`, `3xx`, `408`, `429`, `5xx`, HTML `404`/
+    /// `405` from captive portals/proxies, or malformed `200` responses) are
+    /// returned directly without falling back so we never double-hit rate
+    /// limits or leak the legacy duress URL during transient outages.
+    pub async fn trigger_duress_silent_or_fallback(
+        &self,
+        account_id: &str,
+        duress_code: &str,
+    ) -> Result<(), CoincubeError> {
+        match self.send_silent_sync_status(account_id, duress_code).await {
+            Ok(()) => Ok(()),
+            Err(CoincubeError::Unsuccessful(ref info))
+                if matches!(info.status_code, 404 | 405)
+                    && !Self::looks_like_html_body(&info.text) =>
+            {
+                self.trigger_duress_with_code(account_id, duress_code)
+                    .await
+                    .map(|_| ())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// `POST /api/v1/connect/duress/trigger-with-code` (UNAUTHENTICATED).
     ///
-    /// The desktop's primary activation path: the Cube-unlock surface may be
-    /// reached without a live Connect session, and we don't want activation to
-    /// depend on session validity at the moment of coercion. The server matches
-    /// the submitted code against all of the account's active per-device hashes.
+    /// Legacy cold-activation path retained as the `404`/`405` fallback for
+    /// [`Self::trigger_duress_silent_or_fallback`] during API rollout.
     pub async fn trigger_duress_with_code(
         &self,
         account_id: &str,
@@ -1671,7 +1760,8 @@ impl CoincubeClient {
             account_id: account_id.to_string(),
             duress_code: duress_code.to_string(),
         };
-        let res = self.client.post(&url).json(&req).send().await?;
+        let http = self.unauthenticated_http_client()?;
+        let res = http.post(&url).json(&req).send().await?;
         let res = res.check_success().await?;
         let resp: ApiResponse<super::DuressUnlockAt> = res.json().await?;
         Ok(resp.data)
@@ -3988,6 +4078,328 @@ mod duress_tests {
             .expect("trigger should succeed");
         mock.assert();
         assert_eq!(out.unlock_at.to_rfc3339(), "2026-06-09T12:00:00+00:00");
+    }
+
+    #[tokio::test]
+    async fn silent_sync_primary_path_succeeds_without_calling_legacy_route() {
+        use crate::services::duress::orchestrator::DuressTrigger;
+
+        let server = MockServer::start();
+        let token = format!("tok-{}", uuid::Uuid::new_v4());
+        let silent = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/connect/client/sync-status")
+                .json_body(json!({
+                    "clientRef": "42",
+                    "syncToken": token,
+                }));
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "success": true,
+                    "data": { "ok": true },
+                    "error": null
+                }));
+        });
+        let legacy = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/connect/duress/trigger-with-code");
+            then.status(200);
+        });
+
+        let client = CoincubeClient::for_test(server.base_url());
+        client
+            .trigger("42", &token)
+            .await
+            .expect("silent sync should succeed");
+        silent.assert_hits(1);
+        legacy.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn silent_sync_falls_back_to_legacy_only_on_404_or_405() {
+        use crate::services::duress::orchestrator::{DuressTrigger, TriggerError};
+
+        for status in [404u16, 405u16] {
+            let server = MockServer::start();
+            let token = format!("tok-{}", uuid::Uuid::new_v4());
+            let silent = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/client/sync-status");
+                then.status(status);
+            });
+            let legacy = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/duress/trigger-with-code")
+                    .json_body(json!({
+                        "accountId": "42",
+                        "duressCode": token,
+                    }));
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body(json!({
+                        "success": true,
+                        "data": { "unlockAt": "2026-06-09T12:00:00Z" }
+                    }));
+            });
+
+            let client = CoincubeClient::for_test(server.base_url());
+            client
+                .trigger("42", &token)
+                .await
+                .expect("fallback should succeed");
+            silent.assert_hits(1);
+            legacy.assert_hits(1);
+        }
+
+        // Legacy fallback returning 401 maps to Terminal.
+        let server = MockServer::start();
+        let token = format!("tok-{}", uuid::Uuid::new_v4());
+        let silent = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/connect/client/sync-status");
+            then.status(404);
+        });
+        let legacy = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/connect/duress/trigger-with-code");
+            then.status(401)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "success": false,
+                    "error": { "code": "DURESS_CODE_INVALID", "message": "invalid" }
+                }));
+        });
+        let client = CoincubeClient::for_test(server.base_url());
+        assert_eq!(
+            client.trigger("42", &token).await,
+            Err(TriggerError::Terminal)
+        );
+        silent.assert_hits(1);
+        legacy.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn silent_sync_429_and_500_are_retriable_without_fallback() {
+        use crate::services::duress::orchestrator::{DuressTrigger, TriggerError};
+
+        for status in [429u16, 500u16, 503u16] {
+            let server = MockServer::start();
+            let token = format!("tok-{}", uuid::Uuid::new_v4());
+            let silent = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/client/sync-status");
+                then.status(status);
+            });
+            let legacy = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/duress/trigger-with-code");
+                then.status(200);
+            });
+
+            let client = CoincubeClient::for_test(server.base_url());
+            assert_eq!(
+                client.trigger("42", &token).await,
+                Err(TriggerError::Retriable),
+                "status {status} must remain retriable"
+            );
+            silent.assert_hits(1);
+            legacy.assert_hits(0);
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_sync_captive_portal_or_non_ok_200_is_retriable_without_fallback() {
+        use crate::services::duress::orchestrator::{DuressTrigger, TriggerError};
+
+        for (content_type, body) in [
+            ("text/html", "<html><body>Sign in to Wi-Fi</body></html>"),
+            (
+                "application/json",
+                r#"{"success":true,"data":{"ok":false},"error":null}"#,
+            ),
+            (
+                "application/json",
+                r#"{"success":false,"data":{"ok":true},"error":null}"#,
+            ),
+        ] {
+            let server = MockServer::start();
+            let token = format!("tok-{}", uuid::Uuid::new_v4());
+            let silent = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/client/sync-status");
+                then.status(200)
+                    .header("content-type", content_type)
+                    .body(body);
+            });
+            let legacy = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/duress/trigger-with-code");
+                then.status(200);
+            });
+
+            let client = CoincubeClient::for_test(server.base_url());
+            assert_eq!(
+                client.trigger("42", &token).await,
+                Err(TriggerError::Retriable),
+                "unexpected 200 payload ({body}) must not drop queued trigger"
+            );
+            silent.assert_hits(1);
+            legacy.assert_hits(0);
+        }
+    }
+
+    #[test]
+    fn cold_activation_requests_redact_secrets_in_debug() {
+        let token = format!("secret-tok-{}", uuid::Uuid::new_v4());
+        let silent_dbg = format!(
+            "{:?}",
+            super::super::SilentSyncStatusRequest {
+                client_ref: "42".to_string(),
+                sync_token: token.clone(),
+            }
+        );
+        assert!(!silent_dbg.contains(&token));
+        assert!(silent_dbg.contains("<redacted>"));
+
+        let legacy_dbg = format!(
+            "{:?}",
+            super::super::TriggerWithCodeRequest {
+                account_id: "42".to_string(),
+                duress_code: token.clone(),
+            }
+        );
+        assert!(!legacy_dbg.contains(&token));
+        assert!(legacy_dbg.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn silent_sync_redirects_408_html_404_and_proxy_404_stay_retriable_without_leaking_legacy(
+    ) {
+        use crate::services::duress::orchestrator::{DuressTrigger, TriggerError};
+
+        // 302/307 captive-portal redirects and 408 timeout must be Retriable
+        // and must NOT fall back to `/duress/trigger-with-code`.
+        for status in [302u16, 307u16, 408u16] {
+            let server = MockServer::start();
+            let token = format!("tok-{}", uuid::Uuid::new_v4());
+            let silent = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/client/sync-status");
+                then.status(status)
+                    .header("location", "https://portal.example/login");
+            });
+            let legacy = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/duress/trigger-with-code");
+                then.status(200);
+            });
+            let client = CoincubeClient::for_test(server.base_url());
+            assert_eq!(
+                client.trigger("42", &token).await,
+                Err(TriggerError::Retriable),
+                "status {status} must be retriable"
+            );
+            silent.assert_hits(1);
+            legacy.assert_hits(0);
+        }
+
+        // HTML 404/405 (captive portal or reverse-proxy error page) must NOT
+        // trigger fallback to `/duress/trigger-with-code` and must be Retriable.
+        for status in [404u16, 405u16] {
+            let server = MockServer::start();
+            let token = format!("tok-{}", uuid::Uuid::new_v4());
+            let silent = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/client/sync-status");
+                then.status(status)
+                    .header("content-type", "text/html")
+                    .body("<!DOCTYPE html><html><body>Not Found</body></html>");
+            });
+            let legacy = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/duress/trigger-with-code");
+                then.status(200);
+            });
+            let client = CoincubeClient::for_test(server.base_url());
+            assert_eq!(
+                client.trigger("42", &token).await,
+                Err(TriggerError::Retriable),
+                "HTML {status} must remain retriable without fallback"
+            );
+            silent.assert_hits(1);
+            legacy.assert_hits(0);
+        }
+
+        // Plain-text 404 on BOTH silent and legacy routes (misrouted proxy)
+        // stays Retriable rather than dropping the queued trigger as Terminal.
+        let server = MockServer::start();
+        let token = format!("tok-{}", uuid::Uuid::new_v4());
+        let silent = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/connect/client/sync-status");
+            then.status(404).body("404 page not found\n");
+        });
+        let legacy = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/connect/duress/trigger-with-code");
+            then.status(404).body("404 page not found\n");
+        });
+        let client = CoincubeClient::for_test(server.base_url());
+        assert_eq!(
+            client.trigger("42", &token).await,
+            Err(TriggerError::Retriable)
+        );
+        silent.assert_hits(1);
+        legacy.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn cold_activation_methods_strip_authorization_header_even_when_token_is_set() {
+        use crate::services::duress::orchestrator::DuressTrigger;
+
+        let server = MockServer::start();
+        let token = format!("tok-{}", uuid::Uuid::new_v4());
+        let jwt = format!("jwt-{}", uuid::Uuid::new_v4());
+
+        // Silent route asserts Authorization header is NOT present; returns 404
+        // so we also verify the legacy fallback strips Authorization too.
+        let silent = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/connect/client/sync-status")
+                .matches(|req| {
+                    req.headers.as_ref().is_none_or(|hs| {
+                        !hs.iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    })
+                });
+            then.status(404).body("404 page not found\n");
+        });
+        let legacy = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/connect/duress/trigger-with-code")
+                .matches(|req| {
+                    req.headers.as_ref().is_none_or(|hs| {
+                        !hs.iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    })
+                });
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({
+                    "success": true,
+                    "data": { "unlockAt": "2026-06-09T12:00:00Z" }
+                }));
+        });
+
+        let mut client = CoincubeClient::for_test(server.base_url());
+        client.set_token(&jwt);
+        client
+            .trigger("42", &token)
+            .await
+            .expect("unauthenticated cold activation should succeed without Authorization header");
+        silent.assert_hits(1);
+        legacy.assert_hits(1);
     }
 
     #[tokio::test]

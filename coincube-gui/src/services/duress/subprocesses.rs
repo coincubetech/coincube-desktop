@@ -8,8 +8,8 @@
 //! `<root>/.runtime-subprocesses.json` lets `activate_local_duress` and
 //! `complete_pending_wipe` verify identity against the OS executable name
 //! (preventing PID-reuse accidents), terminate any still-live Cube writer, and
-//! keep `duress-wipe.journal` / `wipe_pending` armed until every tracked writer
-//! has actually exited.
+//! keep [`WIPE_JOURNAL_FILE`](super::journal::WIPE_JOURNAL_FILE) /
+//! `wipe_pending` armed until every tracked writer has actually exited.
 
 use serde::{Deserialize, Serialize};
 use std::convert::TryFrom;
@@ -102,6 +102,7 @@ pub fn tracker_path(root: &Path) -> PathBuf {
 }
 
 fn load_entries_locked(root: &Path) -> io::Result<Option<Vec<TrackedSubprocess>>> {
+    super::migrate_legacy_root_files(root);
     match std::fs::read(tracker_path(root)) {
         Ok(bytes) => {
             let entries: Vec<TrackedSubprocess> = serde_json::from_slice(&bytes)
@@ -114,6 +115,7 @@ fn load_entries_locked(root: &Path) -> io::Result<Option<Vec<TrackedSubprocess>>
 }
 
 fn save_entries_locked(root: &Path, entries: &[TrackedSubprocess]) -> io::Result<()> {
+    super::migrate_legacy_root_files(root);
     let path = tracker_path(root);
     if entries.is_empty() {
         match std::fs::remove_file(&path) {
@@ -500,11 +502,10 @@ fn terminate_and_wait(pid: u32, kind: &TrackedSubprocessKind, timeout: Duration)
         OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
 
-    if inspect_process(pid, kind) != ProcessState::AliveMatching {
-        return matches!(
-            inspect_process(pid, kind),
-            ProcessState::Dead | ProcessState::Mismatched
-        );
+    match inspect_process(pid, kind) {
+        ProcessState::AliveMatching => {}
+        ProcessState::Dead | ProcessState::Mismatched => return true,
+        ProcessState::Unknown => return false,
     }
     // SAFETY: Caller verified executable identity matches `kind`.
     let handle = match unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) } {
