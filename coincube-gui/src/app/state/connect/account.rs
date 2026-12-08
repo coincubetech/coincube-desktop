@@ -10184,6 +10184,7 @@ async fn hold_device_duress_code(
         // existing local-arming state.
         st.arming = false;
         st.locally_armed = Some(false);
+        st.slot_enrollment = None;
         st.armed_cube_ids.clear();
     }
     st.account_id = Some(account_id);

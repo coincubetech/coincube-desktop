@@ -241,3 +241,17 @@ contributors over the years.
 
 Note you necessarily won't be able to reproduce codesigned binaries. We may provide detached
 signatures in the future.
+
+## Recover an interrupted legacy full wipe
+
+An older desktop build could stop after recording a pending cleanup but before saving its type. The same journal format was used for full wipes and selective Decoy scrubs. If Desktop cannot distinguish them, it keeps the device locked and preserves the files.
+
+Use this recovery **only if you want to erase all Cubes in that data directory**. Quit every instance of COINCUBE Desktop using that folder. Identify the data folder and the ID of a remaining PIN-protected Real Cube that was armed for a full wipe. With Python 3 and the desktop executable on your path, run the command below, substituting your folder and Cube ID. The PIN prompt hides your input and passes it through standard input. Keep the PIN out of command-line arguments.
+
+```sh
+python3 -c 'import getpass,sys; sys.stdout.write(getpass.getpass("Full-wipe duress PIN: ")+"\n")' | coincube --resume-legacy-full-wipe "/path/to/data" "cube-id"
+```
+
+Only the Cube's full-wipe duress PIN authorizes this operation. Regular unlock and Decoy PINs leave the journal untouched. Desktop applies its usual PIN throttle. A successful command writes a typed full-wipe journal. Start Desktop on that same folder to complete deletion. Connect still controls release of the account lock.
+
+If no intact Cube can verify the original full-wipe PIN, or the installation had a Decoy configured, leave its data folder intact. Restore from your Recovery Kit into a separate, empty data folder on a trusted device. Contact support for help identifying the data folder or Cube ID.

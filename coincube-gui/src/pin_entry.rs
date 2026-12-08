@@ -13,7 +13,7 @@ use coincube_ui::{
 
 use crate::app::settings::CubeSettings;
 use crate::pin_input;
-use crate::services::unlock::{self, PinOutcome};
+use crate::services::unlock::{self, DecoyScrubPolicy, PinOutcome};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -189,7 +189,7 @@ pub struct VerifiedDecoyUnlock {
     chain: crate::chain::ChainId,
     decoy_cube_id: String,
     account_id: Option<String>,
-    scrub: bool,
+    scrub: DecoyScrubPolicy,
     signer: Arc<std::sync::Mutex<Option<Box<coincube_core::signer::MasterSigner>>>>,
     claimed: Arc<AtomicBool>,
 }
@@ -207,7 +207,7 @@ impl VerifiedDecoyUnlock {
         chain: crate::chain::ChainId,
         decoy_cube_id: String,
         account_id: Option<String>,
-        scrub: bool,
+        scrub: DecoyScrubPolicy,
         signer: Box<coincube_core::signer::MasterSigner>,
     ) -> Self {
         Self::from_classification(
@@ -227,7 +227,7 @@ impl VerifiedDecoyUnlock {
         chain: crate::chain::ChainId,
         decoy_cube_id: String,
         account_id: Option<String>,
-        scrub: bool,
+        scrub: DecoyScrubPolicy,
         signer: Box<coincube_core::signer::MasterSigner>,
     ) -> Self {
         Self {
@@ -255,7 +255,7 @@ impl VerifiedDecoyUnlock {
         crate::chain::ChainId,
         String,
         Option<String>,
-        bool,
+        DecoyScrubPolicy,
         Box<coincube_core::signer::MasterSigner>,
     )> {
         if self.claimed.swap(true, Ordering::AcqRel) {
@@ -284,7 +284,7 @@ impl VerifiedDecoyUnlock {
         chain: crate::chain::ChainId,
         decoy_cube_id: String,
         account_id: Option<String>,
-        scrub: bool,
+        scrub: DecoyScrubPolicy,
         signer: Box<coincube_core::signer::MasterSigner>,
     ) -> Self {
         Self::from_classification(

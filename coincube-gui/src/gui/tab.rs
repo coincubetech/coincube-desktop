@@ -1,6 +1,7 @@
 use coincube_ui::locale::copy as localized_copy;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
+use crate::services::unlock::DecoyScrubPolicy;
 use iced::{Subscription, Task};
 use tracing::{error, info, warn};
 extern crate serde;
@@ -871,13 +872,13 @@ fn persist_activation_intent(root: &std::path::Path, account_id: Option<&str>) -
 /// ([`crate::services::duress::note_decoy_session_admitted`]), so the live
 /// session keeps the Decoy Cube restriction even when the state file cannot
 /// be read or saved. A read error never falls back to defaults that a save
-/// would write over the enrollment: the state is left as it is, and nothing
-/// is scrubbed, because the saved scrub policy is unknown.
+/// would write over the enrollment. A proof with a resolved scrub policy can
+/// still authorize live selective scrubbing without a durable recovery intent.
 fn persist_decoy_activation_intent(
     root: &std::path::Path,
     decoy_cube_id: &str,
     account_id: Option<&str>,
-    scrub: bool,
+    scrub: DecoyScrubPolicy,
 ) -> DecoyActivationIntent {
     let (scrub_real_vaults, extra_known_cube_ids, effective_account, connect_payload, state_saved) = {
         let _file = crate::services::duress::lock_state_file();
@@ -899,12 +900,13 @@ fn persist_decoy_activation_intent(
                      keeping the session in memory without overwriting state: {e}"
                 );
                 return DecoyActivationIntent {
-                    scrub_real_vaults: false,
+                    scrub_real_vaults: scrub.should_scrub(root, None, decoy_cube_id),
                     extra_known_cube_ids: Vec::new(),
                     state_saved: false,
                 };
             }
         };
+        let scrub = scrub.should_scrub(root, Some(&st), decoy_cube_id);
         st.scrub_real_vaults_on_decoy = scrub;
         let armed = st.armed_cube_ids.clone();
         let effective_account = account_id
@@ -970,7 +972,7 @@ fn persist_decoy_activation_intent(
 
 /// What [`persist_decoy_activation_intent`] recorded.
 struct DecoyActivationIntent {
-    /// The saved `scrub_real_vaults_on_decoy` policy (false when unreadable).
+    /// Whether the opened slot or its matching legacy enrollment authorizes a scrub.
     scrub_real_vaults: bool,
     /// Armed Cube IDs to include in the keystore shred.
     extra_known_cube_ids: Vec<String>,
@@ -2439,6 +2441,17 @@ async fn migrate_seed_files_on_unlock_now(
             // there was an enrolment to lose. This branch is where one
             // demonstrably was.
             if st.enrolled || st.arming {
+                if let Err(e) = crate::services::duress::revoke_slot_enrollment(&root) {
+                    st.arming = true;
+                    if let Err(save_error) = st.save(&root) {
+                        error!(
+                            "migration: could not record incomplete duress disarm: {save_error}"
+                        );
+                    }
+                    return Ok(Err(crate::services::unlock::UnlockError::Io(format!(
+                        "Could not finish disabling duress after the Cube upgrade: {e}. Disable duress again to finish."
+                    ))));
+                }
                 st.disarm();
                 // Saved with the disarm, so the warning survives a Cancel
                 // that drops the unlock before it can show one.
@@ -3726,7 +3739,7 @@ impl Tab {
         decoy_cube_id: String,
         signer: Box<coincube_core::signer::MasterSigner>,
         account_id: Option<String>,
-        scrub: bool,
+        scrub: DecoyScrubPolicy,
     ) -> Task<Message> {
         let datadir = CoincubeDirectory::new(root.clone());
         let spark_backend = match &self.state {
@@ -3747,7 +3760,7 @@ impl Tab {
         let DecoyActivationIntent {
             scrub_real_vaults,
             extra_known_cube_ids,
-            ..
+            state_saved,
         } = intent;
 
         // 2. When `scrub_real_vaults_on_decoy == true`, crypto-shred all Real
@@ -3925,7 +3938,7 @@ impl Tab {
                         false
                     }
                 };
-                if ready {
+                if ready && state_saved {
                     let journal = crate::services::duress::journal::WipeJournal::new(&root);
                     if journal.is_pending() {
                         if let Err(e) = journal.clear() {
@@ -3933,7 +3946,7 @@ impl Tab {
                         }
                     }
                     clear_state_wipe_pending(&root);
-                } else {
+                } else if !ready {
                     warn!(
                         "duress: decoy teardown or selective scrub incomplete; retaining recovery markers"
                     );
@@ -8987,6 +9000,23 @@ mod duress_wipe_target_tests {
     }
 
     #[test]
+    fn a_typed_full_wipe_resumes_after_the_metadata_key_is_lost() {
+        use crate::services::duress::{cipher, journal::WipeJournal, DuressLocalState};
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        cipher::DeviceKey::load_or_create(root).unwrap();
+        let journal = WipeJournal::new(root);
+        journal.mark_pending_activation("test-account").unwrap();
+        // Simulate the cut before active/wipe_pending was written.
+        std::fs::remove_file(root.join(cipher::DEVICE_KEY_FILE)).unwrap();
+        let leftover = root.join("bitcoin/mnemonics/seed.enc");
+        touch(&leftover);
+        super::complete_pending_wipe(root, &journal);
+        assert!(!leftover.exists() && !journal.is_pending());
+        assert!(DuressLocalState::load(root).unwrap().active);
+    }
+
+    #[test]
     fn complete_pending_wipe_preserves_unreadable_duress_state_and_retains_journal() {
         use crate::services::duress::{journal::WipeJournal, DuressLocalState};
 
@@ -10056,7 +10086,7 @@ mod duress_wipe_target_tests {
             ChainId::Bitcoin,
             "decoy-cube-1".to_string(),
             Some("acct_decoy_1".to_string()),
-            false,
+            crate::services::unlock::DecoyScrubPolicy::Hide,
             signer,
         );
 
@@ -10183,7 +10213,7 @@ mod duress_wipe_target_tests {
             ChainId::Bitcoin,
             "decoy-cube-scrub".to_string(),
             None,
-            true,
+            crate::services::unlock::DecoyScrubPolicy::Scrub,
             signer,
         );
 
@@ -10249,6 +10279,144 @@ mod duress_wipe_target_tests {
     }
 
     #[test]
+    fn legacy_decoy_slot_retries_unreadable_policy_at_activation() {
+        use crate::app::settings::CubeSettings;
+        use crate::chain::ChainId;
+        use crate::services::duress::{journal::WipeJournal, DuressLocalState, DURESS_STATE_FILE};
+        use crate::services::unlock::{self, DecoyScrubPolicy, PinOutcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut real = CubeSettings::new("Real".into(), ChainId::Bitcoin);
+        let slot = unlock::marker::new_file_name(real.created_at);
+        let pin = zeroize::Zeroizing::new(format!("{:06}", rand::random::<u32>() % 1_000_000));
+        // The original CCDC1 wire format contains only an ID and BIP-39 entropy.
+        let mut payload = zeroize::Zeroizing::new(b"CCDC1\0\x05decoy\x10".to_vec());
+        payload.extend_from_slice(&rand::random::<[u8; 16]>());
+        let blob = coincube_core::seed_crypt::encrypt(&payload, &pin, &real.id, None).unwrap();
+        let folder = unlock::seed_folder(root, ChainId::Bitcoin);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(&slot), blob).unwrap();
+        real.duress_slot_file = Some(slot);
+        std::fs::write(root.join(DURESS_STATE_FILE), b"unreadable enrollment").unwrap();
+
+        let loc = unlock::CubeLocation::new(root, &real);
+        let PinOutcome::DecoyUnlock {
+            decoy_cube_id,
+            scrub,
+            ..
+        } = unlock::unlock_blocking(&loc, &pin).unwrap()
+        else {
+            panic!("expected an opened legacy Decoy slot");
+        };
+        assert_eq!(scrub, DecoyScrubPolicy::UnresolvedLegacy);
+        DuressLocalState {
+            enrolled: true,
+            decoy_cube_id: Some(decoy_cube_id.clone()),
+            scrub_real_vaults_on_decoy: true,
+            ..Default::default()
+        }
+        .save(root)
+        .unwrap();
+
+        let intent = super::persist_decoy_activation_intent(root, &decoy_cube_id, None, scrub);
+        assert!(intent.scrub_real_vaults);
+        assert!(intent.state_saved);
+        let saved = DuressLocalState::load(root).unwrap();
+        assert!(saved.scrub_real_vaults_on_decoy && saved.wipe_pending);
+        assert!(WipeJournal::new(root).is_pending());
+        crate::services::duress::note_decoy_session_ended(root);
+    }
+
+    #[test]
+    fn delayed_scrub_proofs_cannot_outlive_or_anticipate_enrollment_commit() {
+        use crate::app::settings::CubeSettings;
+        use crate::chain::ChainId;
+        use crate::services::duress::{
+            commit_slot_enrollment, journal::WipeJournal, DURESS_STATE_FILE,
+        };
+        use crate::services::unlock::{self, DecoyScrubPolicy, PinOutcome};
+        use coincube_core::{miniscript::bitcoin::Network, signer::MasterSigner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut real = CubeSettings::new("Real".into(), ChainId::Bitcoin);
+        let slot = unlock::marker::new_file_name(real.created_at);
+        let pin = zeroize::Zeroizing::new(format!("{:06}", rand::random::<u32>() % 1_000_000));
+        let generation = uuid::Uuid::new_v4();
+        let signer = MasterSigner::generate(Network::Bitcoin).unwrap();
+        unlock::marker::write_decoy_slot(
+            root,
+            ChainId::Bitcoin,
+            &real.id,
+            &slot,
+            &pin,
+            None,
+            "decoy",
+            &signer.mnemonic_str(),
+            Some(generation),
+        )
+        .unwrap();
+        real.duress_slot_file = Some(slot);
+        let loc = unlock::CubeLocation::new(root, &real);
+        let classify = || {
+            let PinOutcome::DecoyUnlock { scrub, .. } =
+                unlock::unlock_blocking(&loc, &pin).unwrap()
+            else {
+                panic!("expected a verified Decoy unlock");
+            };
+            scrub
+        };
+        let staged = classify();
+        assert_eq!(staged, DecoyScrubPolicy::Hide);
+        commit_slot_enrollment(root, generation).unwrap();
+        let committed = classify();
+        assert_eq!(committed, DecoyScrubPolicy::CommittedScrub(generation));
+
+        let path = root.join(DURESS_STATE_FILE);
+        std::fs::write(&path, b"unreadable enrollment").unwrap();
+        let activate = |policy| super::persist_decoy_activation_intent(root, "decoy", None, policy);
+        assert!(!activate(staged).scrub_real_vaults);
+        let current = activate(committed);
+        assert!(current.scrub_real_vaults && !current.state_saved);
+
+        commit_slot_enrollment(root, uuid::Uuid::new_v4()).unwrap();
+        let retired = activate(committed);
+        assert!(!retired.scrub_real_vaults && !retired.state_saved);
+        assert_eq!(std::fs::read(path).unwrap(), b"unreadable enrollment");
+        assert!(!WipeJournal::new(root).is_pending());
+        crate::services::duress::note_decoy_session_ended(root);
+    }
+
+    #[test]
+    fn unreadable_activation_state_keeps_slot_policy_and_only_in_memory_cover() {
+        use crate::services::duress::{
+            admitted_decoy_cube_id, journal::WipeJournal, DURESS_STATE_FILE,
+        };
+        use crate::services::unlock::DecoyScrubPolicy;
+
+        for (policy, expected_scrub) in [
+            (DecoyScrubPolicy::Scrub, true),
+            (DecoyScrubPolicy::Hide, false),
+            (DecoyScrubPolicy::UnresolvedLegacy, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = root.join(DURESS_STATE_FILE);
+            std::fs::write(&path, b"unreadable enrollment").unwrap();
+            let intent = super::persist_decoy_activation_intent(root, "decoy", None, policy);
+
+            assert_eq!(intent.scrub_real_vaults, expected_scrub);
+            assert!(!intent.state_saved);
+            assert!(intent.extra_known_cube_ids.is_empty());
+            assert_eq!(admitted_decoy_cube_id(root).as_deref(), Some("decoy"));
+            assert_eq!(std::fs::read(path).unwrap(), b"unreadable enrollment");
+            assert!(!WipeJournal::new(root).is_pending());
+            crate::services::duress::note_decoy_session_ended(root);
+        }
+    }
+
+    #[test]
     fn persist_decoy_activation_intent_skips_wipe_journal_when_state_save_fails() {
         use crate::services::duress::{journal::WipeJournal, DURESS_STATE_FILE};
 
@@ -10275,7 +10443,12 @@ mod duress_wipe_target_tests {
 
         // Without durable `decoy_session_active = true`, writing `WipeJournal`
         // would cause relaunch to wipe the Decoy Cube via `complete_pending_wipe`.
-        let intent = super::persist_decoy_activation_intent(&root, "decoy-safe", None, true);
+        let intent = super::persist_decoy_activation_intent(
+            &root,
+            "decoy-safe",
+            None,
+            super::DecoyScrubPolicy::Scrub,
+        );
         crate::services::duress::save_failure_seam::fail_saves(&root, false);
         assert!(intent.scrub_real_vaults, "the saved scrub policy was read");
         assert!(!intent.state_saved);
@@ -13589,6 +13762,70 @@ mod opening_tests {
         .await
         .unwrap();
         (cube, network_dir)
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_full_wipe_slot_can_resume_the_original_legacy_journal() {
+        use crate::services::duress::{
+            journal::{resume_legacy_full_wipe, WipeJournal, WipeKind, WIPE_JOURNAL_FILE},
+            DuressLocalState,
+        };
+        use crate::services::unlock::marker;
+        let root = datadir();
+        let slot = marker::new_file_name(1000);
+        let (cube, _) = cube_on_disk(&root, Some(slot.clone())).await;
+        marker::write(&root, ChainId::Bitcoin, &cube.id, &slot, "8765", None).unwrap();
+        let journal = WipeJournal::new(&root);
+        let path = root.join(WIPE_JOURNAL_FILE);
+        // Old keyless builds emitted an empty journal before setting wipe_pending.
+        std::fs::write(&path, []).unwrap();
+        super::complete_pending_wipe(&root, &journal);
+        assert!(journal.is_pending());
+        let resume = |pin: &str| {
+            resume_legacy_full_wipe(&root, &cube.id, || {
+                Ok(zeroize::Zeroizing::new(pin.to_owned()))
+            })
+        };
+        assert!(
+            resume("1234").is_err(),
+            "regular PIN cannot authorize deletion"
+        );
+        assert!(
+            resume("8888").is_err(),
+            "wrong PIN cannot authorize deletion"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), Vec::<u8>::new());
+
+        // Even replacement with identical legacy bytes invalidates a delayed proof.
+        assert!(resume_legacy_full_wipe(&root, &cube.id, || {
+            crate::services::duress::write_bytes_atomic(&path, &[])?;
+            Ok(zeroize::Zeroizing::new("8765".into()))
+        })
+        .is_err());
+        assert!(resume_legacy_full_wipe(&root, &cube.id, || {
+            journal.mark_pending_selective("")?;
+            Ok(zeroize::Zeroizing::new("8765".into()))
+        })
+        .is_err());
+        assert_eq!(journal.pending_kind(), Some(WipeKind::Selective));
+
+        std::fs::write(&path, []).unwrap();
+        let prior = DuressLocalState {
+            decoy_cube_id: Some("separate-cube".into()),
+            ..Default::default()
+        };
+        prior.save(&root).unwrap();
+        assert!(
+            resume("8765").is_err(),
+            "existing Decoy enrollment takes precedence"
+        );
+        DuressLocalState::default().save(&root).unwrap();
+        resume("8765").unwrap();
+        assert_eq!(journal.pending_kind(), Some(WipeKind::Full));
+        super::complete_pending_wipe(&root, &journal);
+        assert!(!journal.is_pending());
+        assert!(DuressLocalState::load(&root).unwrap().active);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Start the unlock's seed-file step, poll it once so the work has

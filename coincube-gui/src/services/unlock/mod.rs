@@ -88,6 +88,59 @@ use zeroize::Zeroizing;
 use crate::app::settings::CubeSettings;
 use crate::chain::{ChainId, ChainIdExt, RuntimeSupport};
 
+/// Selective scrub authority carried by a successfully opened Decoy slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoyScrubPolicy {
+    Hide,
+    Scrub,
+    /// A generation-bound slot can only scrub while its enrollment remains committed.
+    CommittedScrub(uuid::Uuid),
+    /// A legacy slot has no policy and its enrollment could not be read
+    /// during the PIN trial. Activation may retry the matching enrollment.
+    UnresolvedLegacy,
+}
+
+impl DecoyScrubPolicy {
+    fn for_slot(
+        scrub: Option<bool>,
+        scrub_enrollment: Option<uuid::Uuid>,
+        enrollment: Option<&crate::services::duress::DuressLocalState>,
+        decoy_cube_id: &str,
+    ) -> Self {
+        let resolved = scrub.or_else(|| {
+            enrollment.map(|st| {
+                st.is_locally_armed()
+                    && !st.arming
+                    && st.decoy_cube_id.as_deref() == Some(decoy_cube_id)
+                    && st.scrub_real_vaults_on_decoy
+            })
+        });
+        match resolved {
+            Some(true) => scrub_enrollment.map_or(Self::Scrub, Self::CommittedScrub),
+            Some(false) => Self::Hide,
+            None => Self::UnresolvedLegacy,
+        }
+    }
+
+    pub(crate) fn should_scrub(
+        self,
+        root: &Path,
+        enrollment: Option<&crate::services::duress::DuressLocalState>,
+        decoy_cube_id: &str,
+    ) -> bool {
+        match self {
+            Self::UnresolvedLegacy => {
+                Self::for_slot(None, None, enrollment, decoy_cube_id) == Self::Scrub
+            }
+            Self::Hide => false,
+            Self::Scrub => true,
+            Self::CommittedScrub(id) => {
+                crate::services::duress::slot_enrollment_committed(root, id)
+            }
+        }
+    }
+}
+
 /// Classification of a submitted PIN at Cube unlock.
 pub enum PinOutcome {
     /// Correct. Carries the signer that verifying the PIN already produced —
@@ -101,7 +154,7 @@ pub enum PinOutcome {
     /// Session Mode without ever showing a duress screen.
     DecoyUnlock {
         decoy_cube_id: String,
-        scrub: bool,
+        scrub: DecoyScrubPolicy,
         signer: Box<MasterSigner>,
     },
     /// Neither.
@@ -533,14 +586,15 @@ pub fn unlock_blocking(loc: &CubeLocation, pin: &str) -> Result<PinOutcome, Unlo
         Some(marker::MarkerMatch::Decoy {
             decoy_cube_id,
             scrub,
+            scrub_enrollment,
             signer,
         }) => {
-            let scrub = scrub.unwrap_or_else(|| {
-                legacy_policy.is_some_and(|st| {
-                    st.decoy_cube_id.as_deref() == Some(decoy_cube_id.as_str())
-                        && st.scrub_real_vaults_on_decoy
-                })
-            });
+            let scrub = DecoyScrubPolicy::for_slot(
+                scrub,
+                scrub_enrollment,
+                legacy_policy.as_ref(),
+                &decoy_cube_id,
+            );
             return Ok(PinOutcome::DecoyUnlock {
                 decoy_cube_id,
                 scrub,
@@ -3528,6 +3582,29 @@ mod chain_identity_tests {
     }
 
     #[test]
+    fn unresolved_legacy_scrub_requires_matching_completed_local_enrollment() {
+        let mut st = crate::services::duress::DuressLocalState {
+            enrolled: true,
+            decoy_cube_id: Some("decoy".into()),
+            scrub_real_vaults_on_decoy: true,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = DecoyScrubPolicy::UnresolvedLegacy;
+        assert!(legacy.should_scrub(dir.path(), Some(&st), "decoy"));
+        assert!(!legacy.should_scrub(dir.path(), Some(&st), "other"));
+        assert_eq!(
+            DecoyScrubPolicy::for_slot(Some(false), None, Some(&st), "decoy"),
+            DecoyScrubPolicy::Hide
+        );
+        st.arming = true;
+        assert!(!legacy.should_scrub(dir.path(), Some(&st), "decoy"));
+        st.arming = false;
+        st.locally_armed = Some(false);
+        assert!(!legacy.should_scrub(dir.path(), Some(&st), "decoy"));
+    }
+
+    #[test]
     fn unlock_blocking_and_throttle_classify_dual_slot_decoy_unlock() {
         let dir = std::env::temp_dir().join(format!(
             "coincube-unlock-decoy-slot-{}-{:?}",
@@ -3576,7 +3653,7 @@ mod chain_identity_tests {
             None,
             decoy_id,
             &decoy_mnemonic,
-            false,
+            None,
         )
         .unwrap();
 
@@ -3600,7 +3677,7 @@ mod chain_identity_tests {
                 scrub,
                 signer,
             } => {
-                assert!(!scrub);
+                assert_eq!(scrub, DecoyScrubPolicy::Hide);
                 assert_eq!(decoy_cube_id, decoy_id);
                 assert_eq!(signer.fingerprint(&secp), decoy_fp);
             }
@@ -3635,7 +3712,7 @@ mod chain_identity_tests {
                 scrub,
                 signer,
             }) => {
-                assert!(!scrub);
+                assert_eq!(scrub, DecoyScrubPolicy::Hide);
                 assert_eq!(decoy_cube_id, decoy_id);
                 assert_eq!(signer.fingerprint(&secp), decoy_fp);
             }

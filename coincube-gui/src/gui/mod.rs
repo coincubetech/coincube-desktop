@@ -315,7 +315,7 @@ mod seed_export_duress_gui_tests {
                     chain,
                     "decoy-seal-cube".into(),
                     None,
-                    false,
+                    crate::services::unlock::DecoyScrubPolicy::Hide,
                     decoy_signer,
                 );
                 let pending = gui.update(Message::Pane(

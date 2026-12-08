@@ -116,22 +116,7 @@ impl DeviceKey {
 
     /// Reverses [`encrypt`](Self::encrypt), returning a zeroizing plaintext buffer.
     pub fn decrypt(&self, envelope_b64: &str) -> io::Result<Zeroizing<String>> {
-        let blob = Zeroizing::new(
-            base64::engine::general_purpose::STANDARD
-                .decode(envelope_b64)
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("duress decrypt b64: {e}"),
-                    )
-                })?,
-        );
-        if blob.len() < NONCE_LEN + 16 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "duress envelope too short",
-            ));
-        }
+        let blob = decode_envelope(envelope_b64.as_bytes())?;
         let cipher = ChaCha20Poly1305::new((&self.key).into());
         let nonce = Nonce::from_slice(&blob[..NONCE_LEN]);
         let plaintext = Zeroizing::new(cipher.decrypt(nonce, &blob[NONCE_LEN..]).map_err(|e| {
@@ -145,6 +130,27 @@ impl DeviceKey {
         })?;
         Ok(Zeroizing::new(text.to_owned()))
     }
+}
+
+/// Checks the key-independent encoding and nonce/tag bounds of a sealed value.
+pub(super) fn decode_envelope(bytes: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    let blob = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(bytes)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duress decrypt b64: {e}"),
+                )
+            })?,
+    );
+    if blob.len() < NONCE_LEN + 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duress envelope too short",
+        ));
+    }
+    Ok(blob)
 }
 
 /// Seals a JSON document for [`DURESS_STATE_FILE`](super::DURESS_STATE_FILE),
@@ -328,6 +334,7 @@ mod tests {
             super::super::DURESS_STATE_FILE,
             super::super::DURESS_QUEUE_FILE,
             super::super::journal::WIPE_JOURNAL_FILE,
+            ".cleanup-coordination",
             super::super::DEVICE_FINGERPRINT_FILE,
         ] {
             let mode = std::fs::metadata(dir.join(name))

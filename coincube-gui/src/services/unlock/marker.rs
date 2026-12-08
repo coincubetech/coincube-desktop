@@ -104,6 +104,7 @@ use super::UnlockError;
 const DECOY_SLOT_MAGIC: &[u8; 6] = b"CCDC1\0";
 const HIDE_ONLY_SLOT_MAGIC: &[u8; 6] = b"CCDC2H";
 const SCRUB_SLOT_MAGIC: &[u8; 6] = b"CCDC2S";
+const COMMITTED_SCRUB_SLOT_MAGIC: &[u8; 6] = b"CCDC3S";
 
 /// Maximum UTF-8 byte length of a Decoy Cube ID stored in a dual-slot payload.
 const MAX_DECOY_CUBE_ID_LEN: usize = 128;
@@ -118,6 +119,8 @@ pub enum MarkerMatch {
     Decoy {
         decoy_cube_id: String,
         scrub: Option<bool>,
+        /// Only a PIN verified against the currently committed enrollment carries this proof.
+        scrub_enrollment: Option<uuid::Uuid>,
         signer: Box<MasterSigner>,
     },
 }
@@ -334,8 +337,8 @@ pub fn write<C: Into<ChainId>>(
 }
 
 /// Arm Duress v2 Decoy Mode on this Cube by sealing a compact Decoy Cube
-/// payload (`CCDC1\0` + `decoy_cube_id` + BIP-39 entropy) into the Cube's
-/// existing second slot (`duress_slot_file`).
+/// payload (policy header, Cube ID, BIP-39 entropy, and a commit identifier
+/// for scrub-enabled slots) into the existing second slot (`duress_slot_file`).
 ///
 /// Uses the exact same `seed_crypt::encrypt`, atomic write, `sync_all`,
 /// `0o400` permissions, and `match_seed_mtime` path as [`write`] so the
@@ -351,9 +354,9 @@ pub fn write_decoy_slot<C: Into<ChainId>>(
     device_secret: Option<&DeviceSecret>,
     decoy_cube_id: &str,
     decoy_mnemonic: &str,
-    scrub: bool,
+    scrub_enrollment: Option<uuid::Uuid>,
 ) -> Result<(), UnlockError> {
-    let payload = encode_decoy_payload(decoy_cube_id, decoy_mnemonic, scrub)?;
+    let payload = encode_decoy_payload(decoy_cube_id, decoy_mnemonic, scrub_enrollment)?;
     write_slot_payload(
         datadir_root,
         chain.into(),
@@ -368,7 +371,7 @@ pub fn write_decoy_slot<C: Into<ChainId>>(
 fn encode_decoy_payload(
     decoy_cube_id: &str,
     decoy_mnemonic: &str,
-    scrub: bool,
+    scrub_enrollment: Option<uuid::Uuid>,
 ) -> Result<Zeroizing<Vec<u8>>, UnlockError> {
     let id_bytes = decoy_cube_id.as_bytes();
     if id_bytes.is_empty() || id_bytes.len() > MAX_DECOY_CUBE_ID_LEN {
@@ -387,7 +390,12 @@ fn encode_decoy_payload(
             entropy.len()
         )));
     }
-    let total_len = DECOY_SLOT_MAGIC.len() + 1 + id_bytes.len() + 1 + entropy.len();
+    let total_len = DECOY_SLOT_MAGIC.len()
+        + 1
+        + id_bytes.len()
+        + 1
+        + entropy.len()
+        + scrub_enrollment.map_or(0, |_| 16);
     if total_len > seed_crypt::MAX_PADDED_PAYLOAD {
         return Err(UnlockError::Io(format!(
             "decoy slot payload ({total_len} bytes) exceeds fixed envelope limit ({})",
@@ -395,8 +403,8 @@ fn encode_decoy_payload(
         )));
     }
     let mut payload = Zeroizing::new(Vec::with_capacity(total_len));
-    payload.extend_from_slice(if scrub {
-        SCRUB_SLOT_MAGIC
+    payload.extend_from_slice(if scrub_enrollment.is_some() {
+        COMMITTED_SCRUB_SLOT_MAGIC
     } else {
         HIDE_ONLY_SLOT_MAGIC
     });
@@ -404,12 +412,16 @@ fn encode_decoy_payload(
     payload.extend_from_slice(id_bytes);
     payload.push(entropy.len() as u8);
     payload.extend_from_slice(entropy.as_slice());
+    if let Some(id) = scrub_enrollment {
+        payload.extend_from_slice(id.as_bytes());
+    }
     Ok(payload)
 }
 
 fn decode_slot_payload(
     plaintext: &[u8],
     network: coincube_core::miniscript::bitcoin::Network,
+    scrub_committed: impl FnOnce(uuid::Uuid) -> bool,
 ) -> Option<MarkerMatch> {
     if plaintext == MARKER_PLAINTEXT {
         return Some(MarkerMatch::LegacyMarker);
@@ -418,15 +430,6 @@ fn decode_slot_payload(
         return None;
     }
     let header = &plaintext[..DECOY_SLOT_MAGIC.len()];
-    let scrub = if header == SCRUB_SLOT_MAGIC {
-        Some(true)
-    } else if header == HIDE_ONLY_SLOT_MAGIC {
-        Some(false)
-    } else if header == DECOY_SLOT_MAGIC {
-        None
-    } else {
-        return None;
-    };
     let id_len = plaintext[DECOY_SLOT_MAGIC.len()] as usize;
     if id_len == 0 || id_len > MAX_DECOY_CUBE_ID_LEN {
         return None;
@@ -445,16 +448,33 @@ fn decode_slot_payload(
         return None;
     }
     let entropy_start = entropy_len_idx + 1;
-    if plaintext.len() != entropy_start + entropy_len {
+    let entropy_end = entropy_start + entropy_len;
+    let suffix = plaintext.get(entropy_end..)?;
+    let (scrub, scrub_enrollment) = if header == COMMITTED_SCRUB_SLOT_MAGIC {
+        let id = uuid::Uuid::from_slice(suffix).ok()?;
+        let committed = scrub_committed(id);
+        (Some(committed), committed.then_some(id))
+    } else if !suffix.is_empty() {
         return None;
-    }
-    let entropy = Zeroizing::new(plaintext[entropy_start..].to_vec());
+    } else if header == SCRUB_SLOT_MAGIC {
+        // Existing explicit-policy slots predate the commit record. New
+        // enrollments never stage this format.
+        (Some(true), None)
+    } else if header == HIDE_ONLY_SLOT_MAGIC {
+        (Some(false), None)
+    } else if header == DECOY_SLOT_MAGIC {
+        (None, None)
+    } else {
+        return None;
+    };
+    let entropy = Zeroizing::new(plaintext[entropy_start..entropy_end].to_vec());
     let mnemonic = bip39::Mnemonic::from_entropy(&entropy).ok()?;
     let words = Zeroizing::new(mnemonic.to_string());
     let signer = MasterSigner::from_str(network, &words).ok()?;
     Some(MarkerMatch::Decoy {
         decoy_cube_id,
         scrub,
+        scrub_enrollment,
         signer: Box::new(signer),
     })
 }
@@ -513,7 +533,8 @@ pub(crate) fn replace_slot_bytes(
     // the rename rather than on the temp file, so the rename's source is never
     // read-only either — see the matching note in `rewrite_file`.
     super::allow_overwrite(&target);
-    std::fs::rename(&tmp, &target).map_err(|e| UnlockError::Io(e.to_string()))?;
+    crate::services::duress::replace_file(&tmp, &target)
+        .map_err(|e| UnlockError::Io(e.to_string()))?;
     super::restrict_permissions(&target);
     match_seed_mtime(&folder, &target);
     Ok(())
@@ -592,7 +613,9 @@ pub fn open<C: Into<ChainId>>(
     let target = path(datadir_root, chain, file_name);
     let blob = std::fs::read(&target).ok()?;
     let plaintext = seed_crypt::decrypt_with(&blob, pin, cube_id, device_secret).ok()?;
-    decode_slot_payload(plaintext.as_slice(), chain.bitcoin_network())
+    decode_slot_payload(plaintext.as_slice(), chain.bitcoin_network(), |id| {
+        crate::services::duress::slot_enrollment_committed(datadir_root, id)
+    })
 }
 
 /// Does `pin` open this Cube's duress marker (either legacy v1 marker or v2
@@ -1341,10 +1364,10 @@ mod tests {
     #[test]
     fn legacy_decoy_payload_leaves_scrub_policy_to_its_saved_enrollment() {
         let mnemonic = MasterSigner::generate(NET).unwrap().mnemonic_str();
-        let mut payload = encode_decoy_payload("legacy", &mnemonic, true).unwrap();
+        let mut payload = encode_decoy_payload("legacy", &mnemonic, None).unwrap();
         payload[..DECOY_SLOT_MAGIC.len()].copy_from_slice(DECOY_SLOT_MAGIC);
         assert!(matches!(
-            decode_slot_payload(&payload, NET),
+            decode_slot_payload(&payload, NET, |_| false),
             Some(MarkerMatch::Decoy { scrub: None, .. })
         ));
     }
@@ -1372,6 +1395,7 @@ mod tests {
             let expected_fp = expected_signer.fingerprint(&secp);
 
             let slot = new_file_name(TS);
+            let enrollment = (entropy_len == 32).then(uuid::Uuid::new_v4);
             write_decoy_slot(
                 &dir,
                 NET,
@@ -1381,9 +1405,40 @@ mod tests {
                 None,
                 decoy_id,
                 &mnemonic_str,
-                entropy_len == 32,
+                enrollment,
             )
             .unwrap();
+
+            if let Some(id) = enrollment {
+                // An older commit, even one for the same Cube and PIN, must
+                // not enable the new scrub slot after a restart.
+                crate::services::duress::commit_slot_enrollment(&dir, uuid::Uuid::new_v4())
+                    .unwrap();
+                assert!(matches!(
+                    open(&dir, NET, "cube-real", Some(&slot), &duress_pin, None),
+                    Some(MarkerMatch::Decoy {
+                        scrub: Some(false),
+                        scrub_enrollment: None,
+                        ..
+                    })
+                ));
+                // Corrupt unrelated state does not turn a staged slot into a
+                // committed one, or disable an already committed one.
+                std::fs::write(
+                    crate::services::duress::DuressLocalState::path(&dir),
+                    b"unreadable",
+                )
+                .unwrap();
+                assert!(matches!(
+                    open(&dir, NET, "cube-real", Some(&slot), &duress_pin, None),
+                    Some(MarkerMatch::Decoy {
+                        scrub: Some(false),
+                        scrub_enrollment: None,
+                        ..
+                    })
+                ));
+                crate::services::duress::commit_slot_enrollment(&dir, id).unwrap();
+            }
 
             let blob_len = std::fs::read(path(&dir, NET, &slot)).unwrap().len();
             assert_eq!(
@@ -1417,7 +1472,9 @@ mod tests {
                     decoy_cube_id,
                     signer,
                     scrub,
+                    scrub_enrollment,
                 }) => {
+                    assert_eq!(scrub_enrollment, enrollment);
                     assert_eq!(scrub, Some(entropy_len == 32));
                     assert_eq!(decoy_cube_id, decoy_id);
                     assert_eq!(signer.fingerprint(&secp), expected_fp);
@@ -1445,7 +1502,7 @@ mod tests {
             None,
             "",
             &valid_mnemonic,
-            false
+            None
         )
         .is_err());
         let too_long_id = "x".repeat(MAX_DECOY_CUBE_ID_LEN + 1);
@@ -1458,7 +1515,7 @@ mod tests {
             None,
             &too_long_id,
             &valid_mnemonic,
-            false
+            None
         )
         .is_err());
         assert!(write_decoy_slot(
@@ -1470,7 +1527,7 @@ mod tests {
             None,
             "decoy-ok",
             "not a valid mnemonic",
-            false
+            None
         )
         .is_err());
 

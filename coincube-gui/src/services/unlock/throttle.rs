@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 use coincube_core::signer::SignerError;
 
-use super::{CubeLocation, PinOutcome, UnlockError};
+use super::{CubeLocation, DecoyScrubPolicy, PinOutcome, UnlockError};
 
 const FILE_NAME: &str = "unlock-throttle.json";
 const LOCK_NAME: &str = "unlock-throttle.lock";
@@ -59,7 +59,7 @@ pub enum SeedExportAttempt {
     Duress,
     DecoyUnlock {
         decoy_cube_id: String,
-        scrub: bool,
+        scrub: DecoyScrubPolicy,
         signer: Box<coincube_core::signer::MasterSigner>,
     },
     Wrong(Duration),
@@ -148,7 +148,7 @@ pub(crate) fn destination_unlock_decoy(
     cube_id: &str,
     chain: crate::chain::ChainId,
     decoy_cube_id: String,
-    scrub: bool,
+    scrub: DecoyScrubPolicy,
     signer: Box<coincube_core::signer::MasterSigner>,
 ) -> crate::pin_entry::VerifiedDecoyUnlock {
     let account_id = crate::services::duress::DuressLocalState::load(root)
@@ -823,7 +823,7 @@ mod tests {
             None,
             "decoy-cube-slot-1",
             &decoy_mnemonic,
-            false,
+            None,
         )
         .unwrap();
         cube.duress_slot_file = Some(marker);

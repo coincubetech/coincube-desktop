@@ -339,6 +339,10 @@ pub struct DuressLocalState {
     /// addition to instant crypto-shredding of real Cubes' device secrets.
     #[serde(default)]
     pub scrub_real_vaults_on_decoy: bool,
+    /// Identifier of the last prepared local enrollment. It becomes effective
+    /// only after the independent slot commit record durably matches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_enrollment: Option<uuid::Uuid>,
     /// Whether this desktop is currently inside an active Decoy Mode session.
     /// Cleared alongside the lock by [`Self::clear_lock`].
     #[serde(default)]
@@ -427,6 +431,7 @@ impl DuressLocalState {
             || self.unlock_at.is_some()
             || self.last_activation_attempt.is_some()
             || self.decoy_cube_id.is_some()
+            || self.slot_enrollment.is_some()
             || self.scrub_real_vaults_on_decoy
             || self.decoy_session_active;
         let bytes = cipher::seal_json(coincube_dir, &json, sensitive)?;
@@ -609,7 +614,7 @@ fn allow_overwrite(path: &Path) {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         let dir = if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -622,7 +627,61 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Windows has no Unix-style directory fsync. Request a write-through move
+/// when replacing the file instead; the source and destination are siblings.
+#[cfg(windows)]
+pub(crate) fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+    use windows::{
+        core::HSTRING,
+        Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        },
+    };
+    // SAFETY: Both paths are valid, NUL-terminated UTF-16 strings for the call.
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(source),
+            &HSTRING::from(target),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(io::Error::from)
+}
+
+#[cfg(not(windows))]
+pub(crate) use std::fs::rename as replace_file;
+
+/// Opaque transaction identifier only. Reading it does not require the device
+/// key, and its bytes contain no policy, Cube identifiers or PIN verifier.
+pub(crate) const SLOT_ENROLLMENT_FILE: &str = ".app-revision.bin";
+
+pub(crate) fn commit_slot_enrollment(root: &Path, enrollment: uuid::Uuid) -> io::Result<()> {
+    let path = root.join(SLOT_ENROLLMENT_FILE);
+    write_bytes_atomic(&path, enrollment.as_bytes()).or_else(|error| {
+        if slot_enrollment_committed(root, enrollment) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })
+}
+
+pub(crate) fn slot_enrollment_committed(root: &Path, enrollment: uuid::Uuid) -> bool {
+    let path = root.join(SLOT_ENROLLMENT_FILE);
+    std::fs::read(&path).is_ok_and(|bytes| bytes.as_slice() == enrollment.as_bytes())
+        && sync_path_and_parent(&path).is_ok()
+}
+
+/// Call under the state file lock before disarming. A PIN proof captured
+/// before the disarm must lose authority even if it is claimed afterwards.
+pub(crate) fn revoke_slot_enrollment(root: &Path) -> io::Result<()> {
+    if root.join(SLOT_ENROLLMENT_FILE).try_exists()? {
+        commit_slot_enrollment(root, uuid::Uuid::new_v4())?;
+    }
     Ok(())
 }
 
@@ -725,7 +784,7 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(err);
     }
     allow_overwrite(path);
-    if let Err(err) = std::fs::rename(&tmp, path) {
+    if let Err(err) = replace_file(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
@@ -955,6 +1014,7 @@ mod tests {
             wipe_pending: false,
             decoy_cube_id: None,
             scrub_real_vaults_on_decoy: false,
+            slot_enrollment: None,
             decoy_session_active: false,
         }
     }

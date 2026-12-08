@@ -2187,6 +2187,7 @@ mod tests {
         let decoy_signer = MasterSigner::generate(Network::Bitcoin).unwrap();
         let decoy_mnemonic = zeroize::Zeroizing::new(decoy_signer.words().join(" "));
         let slot_file = crate::services::unlock::marker::new_file_name(dest.created_at);
+        let enrollment_id = uuid::Uuid::new_v4();
         crate::services::unlock::marker::write_decoy_slot(
             &dir,
             ChainId::Bitcoin,
@@ -2196,9 +2197,10 @@ mod tests {
             None,
             "decoy-dest",
             &decoy_mnemonic,
-            false,
+            Some(enrollment_id),
         )
         .unwrap();
+        crate::services::duress::commit_slot_enrollment(&dir, enrollment_id).unwrap();
         dest.duress_slot_file = Some(slot_file);
 
         let settings = Settings {
@@ -2234,7 +2236,11 @@ mod tests {
         let proof = check
             .decoy_proof()
             .expect("decoy slot must emit VerifiedDecoyUnlock proof");
-        let (_, _, _, decoy_id, _, _, _) = proof.claim().expect("fresh proof claims cleanly");
+        let (_, _, _, decoy_id, _, scrub, _) = proof.claim().expect("fresh proof claims cleanly");
+        assert_eq!(
+            scrub,
+            crate::services::unlock::DecoyScrubPolicy::CommittedScrub(enrollment_id)
+        );
         assert_eq!(decoy_id, "decoy-dest");
 
         let _ = std::fs::remove_dir_all(&dir);
