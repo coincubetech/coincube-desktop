@@ -47,8 +47,14 @@ class ReleaseTarballTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         output = result.stdout + result.stderr
         self.assertIn("check failed", output)
+        # The stub exits immediately, so send() may raise BrokenPipeError or
+        # receive() may raise RuntimeError. Either traceback is the diagnosis.
         self.assertIn("Traceback (most recent call last):", output)
-        self.assertIn("RuntimeError: invalid adapter protocol frame", output)
+        self.assertTrue(
+            "BrokenPipeError" in output
+            or "RuntimeError: invalid adapter protocol frame" in output,
+            output,
+        )
         self.assertNotIn(secret, output)
 
 
