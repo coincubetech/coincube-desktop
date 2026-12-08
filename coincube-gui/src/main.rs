@@ -41,6 +41,9 @@ Options:
     --datadir <PATH>    Path of coincube datadir
     -v, --version       Display coincube-gui version
     -h, --help          Print help
+    --resume-legacy-full-wipe <DATADIR> <CUBE-ID>
+                        Reauthorize an interrupted legacy FULL wipe using its full-wipe duress PIN
+                        on standard input. See docs/USAGE.md before using this command.
     --bitcoin           Use bitcoin network
     --testnet           Use testnet network
     --signet            Use signet network
@@ -93,7 +96,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "linux")]
     coincube_gui::linux_backend::prefer_x11_over_wayland();
 
-    let args = parse_args(std::env::args().collect())?;
+    let argv: Vec<_> = std::env::args().collect();
+    if argv
+        .get(1)
+        .is_some_and(|arg| arg == "--resume-legacy-full-wipe")
+    {
+        use std::io::{IsTerminal, Read};
+        let [_, _, root, cube_id] = argv.as_slice() else {
+            return Err("Expected --resume-legacy-full-wipe <DATADIR> <CUBE-ID>.".into());
+        };
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            return Err(
+                "Use a hidden PIN prompt piped to standard input as described in docs/USAGE.md."
+                    .into(),
+            );
+        }
+        let root = std::path::Path::new(root);
+        if !std::fs::symlink_metadata(root)?.is_dir() {
+            return Err("Expected the existing COINCUBE data directory.".into());
+        }
+        coincube_gui::services::duress::journal::resume_legacy_full_wipe(root, cube_id, || {
+            let mut input = zeroize::Zeroizing::new(String::with_capacity(7));
+            stdin.lock().take(7).read_to_string(&mut input)?;
+            let len = input.trim_end_matches(['\r', '\n']).len();
+            input.truncate(len);
+            Ok(input)
+        })?;
+        eprintln!("Full-wipe intent confirmed. Start COINCUBE Desktop with this data folder to complete the wipe.");
+        return Ok(());
+    }
+    let args = parse_args(argv)?;
     let config = match args.as_slice() {
         [] => {
             let datadir_path = CoincubeDirectory::new_default().unwrap();

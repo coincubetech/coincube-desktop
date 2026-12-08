@@ -1553,6 +1553,9 @@ impl GeneralSettingsState {
                     Ok(unlock::throttle::SeedExportCubeAttempt::Duress(proof)) => {
                         return Message::View(view::Message::DuressActivateLocal(proof));
                     }
+                    Ok(unlock::throttle::SeedExportCubeAttempt::DecoyUnlock(proof)) => {
+                        return Message::View(view::Message::DuressActivateDecoy(proof));
+                    }
                     Ok(unlock::throttle::SeedExportCubeAttempt::Wrong(penalty)) => {
                         BackupWalletMessage::PinVerifiedAttempt(
                             attempt,

@@ -2429,7 +2429,27 @@ pub struct ReceivedInvite {
     /// the inviter, as it did before. An entry that cannot be read is
     /// dropped rather than failing the whole list.
     #[serde(default, deserialize_with = "deserialize_received_invite_cubes")]
-    pub cubes: Vec<ReceivedInviteCube>,
+    pub cubes: ReceivedInviteCubes,
+}
+
+/// The readable rows remain available to ordinary sessions even when an older
+/// or malformed response cannot establish the full set of invitation targets.
+#[derive(Debug, Clone, Default)]
+pub struct ReceivedInviteCubes {
+    pub rows: Vec<ReceivedInviteCube>,
+    has_unreadable_row: bool,
+}
+
+impl ReceivedInviteCubes {
+    pub fn exclusively_targets(&self, cube_id: &str) -> bool {
+        !self.has_unreadable_row
+            && !self.rows.is_empty()
+            && self.rows.iter().all(|row| {
+                row.cube_uuid
+                    .as_deref()
+                    .is_some_and(|uuid| uuid.eq_ignore_ascii_case(cube_id))
+            })
+    }
 }
 
 /// One Cube named by a [`ReceivedInvite`]. The name identifies the Cube;
@@ -2502,24 +2522,24 @@ where
 /// invitation.
 fn deserialize_received_invite_cubes<'de, D>(
     deserializer: D,
-) -> Result<Vec<ReceivedInviteCube>, D::Error>
+) -> Result<ReceivedInviteCubes, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(match value {
-        serde_json::Value::Array(entries) => entries
-            .into_iter()
-            .filter_map(|entry| match serde_json::from_value(entry) {
-                Ok(cube) => Some(cube),
+    let mut cubes = ReceivedInviteCubes::default();
+    if let serde_json::Value::Array(entries) = value {
+        for entry in entries {
+            match serde_json::from_value(entry) {
+                Ok(cube) => cubes.rows.push(cube),
                 Err(e) => {
                     log::warn!("[CONTACTS] Skipping an unreadable Cube on an invite: {}", e);
-                    None
+                    cubes.has_unreadable_row = true;
                 }
-            })
-            .collect(),
-        _ => Vec::new(),
-    })
+            }
+        }
+    }
+    Ok(cubes)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3524,11 +3544,47 @@ pub struct RegisterDeviceDuressCodeRequest {
 }
 
 /// Body for `POST /api/v1/connect/duress/trigger-with-code` (UNAUTHENTICATED).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggerWithCodeRequest {
     pub account_id: String,
     pub duress_code: String,
+}
+
+impl std::fmt::Debug for TriggerWithCodeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TriggerWithCodeRequest")
+            .field("account_id", &self.account_id)
+            .field("duress_code", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Body for `POST /api/v1/connect/client/sync-status` (UNAUTHENTICATED).
+///
+/// Neutral Duress Mode v2 Layer 1 cold-activation envelope matching
+/// `coincube-api`'s `SilentSyncStatus` handler. Uses neutral field names so
+/// passive network/proxy observers do not see duress-named paths or keys.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SilentSyncStatusRequest {
+    pub client_ref: String,
+    pub sync_token: String,
+}
+
+impl std::fmt::Debug for SilentSyncStatusRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SilentSyncStatusRequest")
+            .field("client_ref", &self.client_ref)
+            .field("sync_token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Data payload returned by `POST /api/v1/connect/client/sync-status`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SilentSyncStatusResponse {
+    pub ok: bool,
 }
 
 /// Body for `POST /api/v1/connect/duress/clear` (authenticated).
@@ -6322,10 +6378,10 @@ mod received_invite_cubes_tests {
 
     #[test]
     fn an_invite_without_cubes_parses_as_before() {
-        assert!(invite(None).cubes.is_empty());
-        assert!(invite(Some(json!(null))).cubes.is_empty());
-        assert!(invite(Some(json!([]))).cubes.is_empty());
-        assert!(invite(Some(json!({"cubeId": 1}))).cubes.is_empty());
+        assert!(invite(None).cubes.rows.is_empty());
+        assert!(invite(Some(json!(null))).cubes.rows.is_empty());
+        assert!(invite(Some(json!([]))).cubes.rows.is_empty());
+        assert!(invite(Some(json!({"cubeId": 1}))).cubes.rows.is_empty());
     }
 
     #[test]
@@ -6336,7 +6392,7 @@ mod received_invite_cubes_tests {
             "markVariation": 0, "markVersion": 1
         }])));
         assert_eq!(
-            one.cubes,
+            one.cubes.rows,
             vec![ReceivedInviteCube {
                 cube_id: 7,
                 cube_name: "Family".into(),
@@ -6347,7 +6403,7 @@ mod received_invite_cubes_tests {
                 mark_style: None,
             }]
         );
-        assert_eq!(one.cubes[0].mark_seed().as_deref(), Some(UUID_A));
+        assert_eq!(one.cubes.rows[0].mark_seed().as_deref(), Some(UUID_A));
 
         let two = invite(Some(json!([
             {"cubeId": 7, "cubeUuid": UUID_A, "cubeName": "Family",
@@ -6355,15 +6411,20 @@ mod received_invite_cubes_tests {
             {"cubeId": 8, "cubeUuid": UUID_B.to_uppercase(), "cubeName": "Savings",
              "markVariation": 2147483647, "markVersion": 1}
         ])));
-        let names: Vec<&str> = two.cubes.iter().map(|c| c.cube_name.as_str()).collect();
+        let names: Vec<&str> = two
+            .cubes
+            .rows
+            .iter()
+            .map(|c| c.cube_name.as_str())
+            .collect();
         assert_eq!(names, ["Family", "Savings"]);
         assert_eq!(
-            two.cubes[0].mark_seed(),
+            two.cubes.rows[0].mark_seed(),
             Some(format!("{}:4", UUID_A)),
             "the seed carries the variation"
         );
         assert_eq!(
-            two.cubes[1].mark_seed(),
+            two.cubes.rows[1].mark_seed(),
             Some(format!("{}:2147483647", UUID_B)),
             "an uppercase UUID gives the lowercase seed"
         );
@@ -6384,11 +6445,11 @@ mod received_invite_cubes_tests {
                 "cubeId": 7, "cubeUuid": UUID_A, "cubeName": "Family",
                 "markVariation": variation, "markVersion": "one"
             }])));
-            assert_eq!(parsed.cubes.len(), 1, "{}", variation);
-            assert_eq!(parsed.cubes[0].mark_variation, want, "{}", variation);
-            assert_eq!(parsed.cubes[0].mark_version, None, "{}", variation);
+            assert_eq!(parsed.cubes.rows.len(), 1, "{}", variation);
+            assert_eq!(parsed.cubes.rows[0].mark_variation, want, "{}", variation);
+            assert_eq!(parsed.cubes.rows[0].mark_version, None, "{}", variation);
             // Absent or bad, the variation draws the plain-UUID mark.
-            assert_eq!(parsed.cubes[0].mark_seed().as_deref(), Some(UUID_A));
+            assert_eq!(parsed.cubes.rows[0].mark_seed().as_deref(), Some(UUID_A));
         }
     }
 
@@ -6402,13 +6463,13 @@ mod received_invite_cubes_tests {
                 cube["network"] = network;
             }
             let parsed = invite(Some(json!([cube])));
-            assert_eq!(parsed.cubes.len(), 1, "{:?}", network);
-            assert_eq!(parsed.cubes[0].network, None, "{:?}", network);
+            assert_eq!(parsed.cubes.rows.len(), 1, "{:?}", network);
+            assert_eq!(parsed.cubes.rows[0].network, None, "{:?}", network);
         }
         let parsed = invite(Some(json!([
             {"cubeId": 7, "cubeName": "Family", "network": "testnet4"}
         ])));
-        assert_eq!(parsed.cubes[0].network.as_deref(), Some("testnet4"));
+        assert_eq!(parsed.cubes.rows[0].network.as_deref(), Some("testnet4"));
     }
 
     /// A server before CA1a sends `cubeId` and `cubeName` only: the Cube is
@@ -6423,11 +6484,11 @@ mod received_invite_cubes_tests {
             {"cubeName": "No id"},
             42
         ])));
-        assert_eq!(parsed.cubes.len(), 2);
-        assert!(!parsed.cubes[0].has_mark());
-        assert_eq!(parsed.cubes[0].mark_seed(), None);
-        assert!(parsed.cubes[1].has_mark());
-        assert_eq!(parsed.cubes[1].mark_seed(), None);
+        assert_eq!(parsed.cubes.rows.len(), 2);
+        assert!(!parsed.cubes.rows[0].has_mark());
+        assert_eq!(parsed.cubes.rows[0].mark_seed(), None);
+        assert!(parsed.cubes.rows[1].has_mark());
+        assert_eq!(parsed.cubes.rows[1].mark_seed(), None);
     }
 }
 

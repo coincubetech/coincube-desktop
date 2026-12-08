@@ -114,14 +114,15 @@ fn catalog_display_name(name: &str) -> String {
 /// settings directory, including BTCB2. `NETWORKS` is only the baseline
 /// launcher selector and intentionally excludes the two fork identities.
 fn locally_stored_cubes(datadir: &CoincubeDirectory) -> Vec<CubeSettings> {
-    ChainId::ALL
+    let cubes: Vec<CubeSettings> = ChainId::ALL
         .iter()
         .flat_map(|chain| {
             settings::Settings::from_file(&datadir.network_directory(*chain))
                 .map(|settings| settings.cubes)
                 .unwrap_or_default()
         })
-        .collect()
+        .collect();
+    crate::services::duress::decoy::filter_visible_cubes(datadir.path(), cubes)
 }
 
 #[derive(Debug, Clone)]
@@ -909,15 +910,7 @@ impl Home {
     /// Refresh persisted completion/reorg changes when returning to the list,
     /// without replacing an in-progress creation, recovery, or account screen.
     pub fn on_focus(&self) -> Task<Message> {
-        if matches!(self.active_section, HomeSection::Cubes)
-            && matches!(
-                self.state,
-                State::Cubes {
-                    create_cube: false,
-                    ..
-                }
-            )
-        {
+        if self.can_refresh_cube_list() {
             self.reload().map(|message| match message {
                 Message::Checked { for_chain, res } => Message::FocusedCubes { for_chain, res },
                 other => other,
@@ -925,6 +918,17 @@ impl Home {
         } else {
             Task::none()
         }
+    }
+
+    fn can_refresh_cube_list(&self) -> bool {
+        matches!(self.active_section, HomeSection::Cubes)
+            && matches!(
+                self.state,
+                State::Cubes {
+                    create_cube: false,
+                    ..
+                } | State::NoCube { create_cube: false }
+            )
     }
 
     pub fn reload(&self) -> Task<Message> {
@@ -1679,15 +1683,7 @@ impl Home {
         };
         let message = match message {
             Message::FocusedCubes { for_chain, res } => {
-                if !matches!(self.active_section, HomeSection::Cubes)
-                    || !matches!(
-                        self.state,
-                        State::Cubes {
-                            create_cube: false,
-                            ..
-                        }
-                    )
-                {
+                if !self.can_refresh_cube_list() {
                     return Task::none();
                 }
                 Message::Checked { for_chain, res }
@@ -1998,6 +1994,7 @@ impl Home {
             }
 
             Message::PersistDuressEnrollment(payload) => self.persist_duress_enrollment(payload),
+            Message::ArmLocalDuressCubes(payload) => self.arm_local_duress_cubes(payload),
             Message::View(ViewMessage::ConnectAccount(
                 ConnectAccountMessage::OpenRecoveryService(target),
             )) => self.open_recovery_service(target),
@@ -2510,17 +2507,19 @@ impl Home {
             duress_pin,
             duress_code,
             account_id,
+            decoy,
             ..
         } = payload;
         // The persist waits for the duress operation lock: it asks this
         // again before it writes.
         let session = self.connect_account.session_watch();
         Task::perform(
-            app::persist_duress_enrollment_in_session(
+            app::persist_duress_enrollment_with_decoy_in_session(
                 self.datadir_path.clone(),
                 duress_pin,
                 duress_code,
                 account_id,
+                decoy,
                 Some(session),
             ),
             |res| res,
@@ -2553,6 +2552,59 @@ impl Home {
                     )),
                 )))
             }
+        })
+    }
+
+    fn arm_local_duress_cubes(
+        &mut self,
+        payload: app::message::DuressLocalArmPayload,
+    ) -> Task<Message> {
+        if payload.gen != self.connect_account.session_generation() {
+            log::warn!("duress: ignoring local arming request from a stale session");
+            return Task::none();
+        }
+        let app::message::DuressLocalArmPayload {
+            duress_pin,
+            decoy,
+            account_id,
+            registered_code,
+            gen,
+            attempt,
+        } = payload;
+        let session = self.connect_account.session_watch();
+        Task::perform(
+            app::arm_local_cubes_for_duress_in_session(
+                self.datadir_path.clone(),
+                duress_pin,
+                decoy,
+                account_id,
+                registered_code,
+                Some(session),
+            ),
+            |res| res,
+        )
+        .then(move |res| match res {
+            Ok(false) => {
+                log::warn!("duress: local arming aborted: its session ended first");
+                Task::none()
+            }
+            Ok(true) => Task::batch([
+                Task::done(Message::View(ViewMessage::ConnectAccount(
+                    ConnectAccountMessage::Duress(app::view::DuressMessage::LocalArmComplete(
+                        Ok(()),
+                        gen,
+                        attempt,
+                    )),
+                ))),
+                Task::done(Message::View(ViewMessage::Check)),
+            ]),
+            Err(e) => Task::done(Message::View(ViewMessage::ConnectAccount(
+                ConnectAccountMessage::Duress(app::view::DuressMessage::LocalArmComplete(
+                    Err(e),
+                    gen,
+                    attempt,
+                )),
+            ))),
         })
     }
 
@@ -4598,6 +4650,16 @@ impl Home {
     fn show_delete_modal(&mut self, i: usize) -> Task<Message> {
         if let State::Cubes { cubes, .. } = &self.state {
             if let Some(cube) = cubes.get(i) {
+                if crate::services::duress::decoy::active_decoy_cube_id(self.datadir_path.path())
+                    .as_deref()
+                    == Some(cube.id.as_str())
+                {
+                    self.error = Some(
+                        "This Cube is currently busy and can't be removed right now. Try again later."
+                            .to_string(),
+                    );
+                    return Task::none();
+                }
                 let wallet_datadir = self.datadir_path.network_directory(cube.network);
                 let config_path = wallet_datadir.path().join(app::config::DEFAULT_FILE_NAME);
 
@@ -4864,6 +4926,10 @@ impl Home {
         match cubes {
             Ok(mut cubes) => {
                 cubes.retain(|cube| !self.cube_hidden_from_account(cube));
+                cubes = crate::services::duress::decoy::filter_visible_cubes(
+                    self.datadir_path.path(),
+                    cubes,
+                );
                 match self.network_catalog.iter_mut().find(|(c, _)| *c == chain) {
                     Some((_, list)) => *list = cubes,
                     None => self.network_catalog.push((chain, cubes)),
@@ -5291,6 +5357,10 @@ impl Home {
             return;
         };
         cubes.retain(|cube| !self.cube_hidden_from_account(cube));
+        *cubes = crate::services::duress::decoy::filter_visible_cubes(
+            self.datadir_path.path(),
+            std::mem::take(cubes),
+        );
         if cubes.is_empty() {
             *state = State::NoCube {
                 create_cube: *create_cube,
@@ -5308,10 +5378,16 @@ impl Home {
         self.state = state;
         let mut parked = std::mem::take(&mut self.creation_backup_cubes);
         parked.retain(|cube| !self.cube_hidden_from_account(cube));
+        parked =
+            crate::services::duress::decoy::filter_visible_cubes(self.datadir_path.path(), parked);
         self.creation_backup_cubes = parked;
         let mut catalog = std::mem::take(&mut self.network_catalog);
         for (_, cubes) in &mut catalog {
             cubes.retain(|cube| !self.cube_hidden_from_account(cube));
+            *cubes = crate::services::duress::decoy::filter_visible_cubes(
+                self.datadir_path.path(),
+                std::mem::take(cubes),
+            );
         }
         self.network_catalog = catalog;
     }
@@ -9353,6 +9429,9 @@ fn map_connect_task(task: Task<app::message::Message>) -> Task<Message> {
         app::message::Message::CompleteDuressEnrollment(payload) => {
             Message::PersistDuressEnrollment(payload)
         }
+        app::message::Message::ArmLocalDuressCubes(payload) => {
+            Message::ArmLocalDuressCubes(payload)
+        }
         app::message::Message::ConnectSignedOutBy(reason) => Message::ConnectSignedOutBy(reason),
         // The duress-disable confirmation toast (Issue 2). Home has no toast
         // surface; the Duress panel already reflects the disabled state in its
@@ -9443,6 +9522,9 @@ pub enum Message {
     /// duress PIN + device code (the panel itself can't). Without this the
     /// enrollment would be silently dropped by `map_connect_task`.
     PersistDuressEnrollment(app::message::DuressEnrollmentPayload),
+    /// Relay of `app::Message::ArmLocalDuressCubes` from the Connect panel
+    /// hosted here (re-arming newly created Real Cubes or arming a 2nd desktop).
+    ArmLocalDuressCubes(app::message::DuressLocalArmPayload),
     /// Window ID extracted for passkey webview.
     PasskeyWindowId(iced_wry::ExtractedWindowId),
     /// Passkey webview manager update.
@@ -10296,6 +10378,17 @@ impl DeleteCubeModal {
     /// The confirmed delete, once the PIN or passkey is accepted and no daemon
     /// of this Cube is still stopping.
     fn delete(&mut self) -> Task<Message> {
+        // Protect an active Decoy Cube from deletion so a Stealth Decoy Session
+        // cannot strand itself in `State::NoCube`, using mundane copy with zero
+        // duress telltales.
+        if crate::services::duress::decoy::active_decoy_cube_id(&self.datadir_root).as_deref()
+            == Some(self.cube.id.as_str())
+        {
+            self.warning = Some(DeleteError::Io(std::io::Error::other(
+                "This Cube is currently busy and can't be removed right now. Try again later.",
+            )));
+            return Task::none();
+        }
         // Never remove a directory a daemon may still write to, and never wait
         // for one here on the UI thread.
         if crate::daemon::stopping::any_stopping(&self.daemon_directories()) {
@@ -14053,6 +14146,67 @@ mod tests {
             home.remote_cubes.is_empty(),
             "a fetch issued for the signed-out account must not repopulate the list"
         );
+    }
+
+    #[test]
+    fn decoy_session_filters_local_cubes_and_suppresses_remote_cubes() {
+        let dir = tmp_datadir("decoy-session-home");
+        let mut home = signed_in_home_with_datadir(&dir);
+
+        let real = cube("real-vault-1", "Real Vault", Network::Bitcoin);
+        let decoy = cube("decoy-spark-1", "Spending", Network::Bitcoin);
+
+        let decoy_state = crate::services::duress::DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_cube_id: Some("decoy-spark-1".to_string()),
+            decoy_session_active: true,
+            ..Default::default()
+        };
+        decoy_state.save(&dir).unwrap();
+
+        // Checked local cubes are filtered down to ONLY the Decoy Cube.
+        let _ = home.update(Message::Checked {
+            for_chain: ChainId::Bitcoin,
+            res: Ok(State::Cubes {
+                cubes: vec![real, decoy],
+                create_cube: false,
+                source: ChainId::Bitcoin,
+            }),
+        });
+        match &home.state {
+            State::Cubes { cubes, .. } => {
+                assert_eq!(cubes.len(), 1);
+                assert_eq!(cubes[0].id, "decoy-spark-1");
+            }
+            _ => panic!("expected State::Cubes with only decoy cube"),
+        }
+
+        // Pre-existing remote_cubes are cleared and new RemoteCubesLoaded results
+        // are suppressed while the Decoy Session is active.
+        home.remote_cubes = vec![remote_cube("cloud-real-1", "Cloud Real", Network::Bitcoin)];
+        let _ = home.fetch_remote_cubes();
+        assert!(
+            home.remote_cubes.is_empty(),
+            "fetch_remote_cubes must clear remote_cubes during Decoy Session"
+        );
+        let current_req = home.remote_cubes_request;
+        let _ = home.update(Message::RemoteCubesLoaded {
+            request_id: current_req,
+            connect_off: Vec::new(),
+            marks: Default::default(),
+            result: Ok(vec![remote_cube(
+                "cloud-real-2",
+                "Cloud Real 2",
+                Network::Bitcoin,
+            )]),
+        });
+        assert!(
+            home.remote_cubes.is_empty(),
+            "apply_remote_cubes must suppress remote_cubes during Decoy Session"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Billing v2: an upgrade or downgrade mid-session changes which Cubes
@@ -20446,6 +20600,20 @@ mod chain_identity_open_tests {
     }
 
     #[test]
+    fn recheck_from_empty_cube_list_restores_local_rows() {
+        let dir = bitcoin_datadir_with(vec![record("formerly-hidden", ChainId::Bitcoin)]);
+        let mut home = loaded_home(&dir);
+        home.state = State::NoCube { create_cube: false };
+        for message in drain(home.update(Message::View(ViewMessage::Check))) {
+            drop(home.update(message));
+        }
+        assert!(
+            matches!(home.state, State::Cubes { ref cubes, .. } if cubes.iter().any(|c| c.id == "formerly-hidden"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn connect_cube_recheck_refreshes_startup_snapshot_without_network_switch() {
         let local = record("local", ChainId::Bitcoin);
         let dir = bitcoin_datadir_with(vec![local.clone()]);
@@ -21206,5 +21374,80 @@ mod chain_identity_open_tests {
         assert!(acct.tokens.access_token.is_empty());
         assert!(acct.tokens.refresh_token.is_empty());
         assert_eq!(acct.tokens.expires_at, 0);
+    }
+
+    #[test]
+    fn delete_cube_modal_blocks_deleting_active_decoy_cube_with_mundane_copy() {
+        use crate::app::settings::CubeSettings;
+        use crate::chain::ChainId;
+        use crate::services::duress::DuressLocalState;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_session_active: true,
+            decoy_cube_id: Some("decoy-cube-protected".into()),
+            ..Default::default()
+        }
+        .save(root.path())
+        .unwrap();
+
+        let decoy_cube = CubeSettings::new_with_raw_id(
+            "decoy-cube-protected".into(),
+            "Spending".into(),
+            ChainId::Bitcoin,
+        );
+        let (mut home, _) = Home::new(
+            datadir.clone(),
+            Some(coincube_core::miniscript::bitcoin::Network::Bitcoin),
+        );
+        home.state = State::Cubes {
+            cubes: vec![decoy_cube.clone()],
+            create_cube: false,
+            source: ChainId::Bitcoin,
+        };
+
+        // 1. `show_delete_modal` blocks opening the delete modal for the active Decoy Cube.
+        let _ = home.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ShowModal(0),
+        )));
+        assert!(
+            home.delete_cube_modal.is_none(),
+            "active Decoy Cube must not open delete modal"
+        );
+        let err = home
+            .error
+            .as_deref()
+            .expect("mundane error should be surfaced");
+        assert!(
+            !err.to_ascii_lowercase().contains("duress")
+                && !err.to_ascii_lowercase().contains("decoy"),
+            "error copy must contain zero duress/decoy telltales: {}",
+            err
+        );
+
+        // 2. Direct `DeleteCubeModal::delete` also refuses defensively.
+        let mut modal = DeleteCubeModal::new(
+            decoy_cube,
+            datadir.network_directory(ChainId::Bitcoin),
+            root.path().to_path_buf(),
+            None,
+            Some(false),
+            false,
+        );
+        let _ = modal.delete();
+        let modal_err = modal
+            .warning
+            .as_ref()
+            .expect("DeleteCubeModal::delete must refuse active Decoy Cube")
+            .to_string();
+        assert!(
+            !modal_err.to_ascii_lowercase().contains("duress")
+                && !modal_err.to_ascii_lowercase().contains("decoy"),
+            "modal error copy must contain zero duress/decoy telltales: {}",
+            modal_err
+        );
     }
 }

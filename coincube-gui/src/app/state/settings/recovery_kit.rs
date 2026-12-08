@@ -1417,6 +1417,8 @@ pub(crate) enum SeedUnlock {
     Words(Zeroizing<Vec<String>>),
     /// The duress PIN: handled by the App's local duress path.
     Duress(crate::services::unlock::throttle::VerifiedSeedExportDuress),
+    /// A Duress v2 decoy PIN: handled by Stealth Decoy Session Mode.
+    DecoyUnlock(crate::pin_entry::VerifiedDecoyUnlock),
     /// A wrong PIN, a lockout, or a failure, as the line to show.
     Failed(String),
 }
@@ -1501,6 +1503,9 @@ pub(crate) fn seed_unlock(
             Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Duress(proof)) => {
                 SeedUnlock::Duress(proof)
             }
+            Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::DecoyUnlock(proof)) => {
+                SeedUnlock::DecoyUnlock(proof)
+            }
             Ok(crate::services::unlock::throttle::SeedExportCubeAttempt::Wrong(penalty)) => {
                 SeedUnlock::Failed(if penalty.is_zero() {
                     "Incorrect PIN. Please try again.".into()
@@ -1528,6 +1533,7 @@ pub(crate) fn seed_unlock_message(
     match outcome {
         SeedUnlock::Words(words) => to_flow(Ok(words)),
         SeedUnlock::Duress(proof) => Message::View(view::Message::DuressActivateLocal(proof)),
+        SeedUnlock::DecoyUnlock(proof) => Message::View(view::Message::DuressActivateDecoy(proof)),
         SeedUnlock::Failed(error) => to_flow(Err(error)),
     }
 }

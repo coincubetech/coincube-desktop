@@ -47,12 +47,17 @@ impl Home {
     /// generation and carries it through to `RemoteCubesLoaded`, so a result
     /// that lands after a newer fetch (or after logout) is discarded rather
     /// than applied. Takes `&mut self` for that reason.
-    pub(super) fn fetch_remote_cubes(&mut self) -> Task<Message> {
+    pub(crate) fn fetch_remote_cubes(&mut self) -> Task<Message> {
         // Bump unconditionally, before the signed-out bail: a fetch starting
         // while signed out still means "anything older is superseded", and
         // leaving the generation untouched here would let an in-flight result
         // from a prior session land afterwards.
         let request_id = self.invalidate_remote_cubes();
+        if crate::services::duress::decoy::active_decoy_cube_id(self.datadir_path.path()).is_some()
+        {
+            self.remote_cubes.clear();
+            return Task::none();
+        }
         let Some(rc_client) = self.connect_account.authenticated_client() else {
             return Task::none();
         };
@@ -198,6 +203,11 @@ impl Home {
                 request_id,
                 self.remote_cubes_request
             );
+            return Task::none();
+        }
+        if crate::services::duress::decoy::active_decoy_cube_id(self.datadir_path.path()).is_some()
+        {
+            self.remote_cubes.clear();
             return Task::none();
         }
         match result {

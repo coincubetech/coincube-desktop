@@ -151,9 +151,9 @@ pub(crate) use account::INVITE_CONNECT_OFF_ERROR;
 pub use account::{
     cube_backup_completeness, duress_gate_blocked, duress_tier1_gate_blocked, AddToCubeDialog,
     CheckoutPhase, CheckoutState, ConnectAccountPanel, ConnectFlowStep, ContactsState,
-    ContactsStep, CubeBackupCompleteness, DuressContactsState, DuressContactsStep, DuressCube,
-    DuressDisableState, DuressEnrollState, DuressEnrollStep, DuressGateStatus, InviteCubeOption,
-    PlanLifecycle,
+    ContactsStep, CubeBackupCompleteness, DecoyCandidate, DuressContactsState, DuressContactsStep,
+    DuressCube, DuressDisableState, DuressEnrollState, DuressEnrollStep, DuressGateStatus,
+    DuressLocalArmState, InviteCubeOption, PlanLifecycle,
 };
 pub use cube::ConnectCubePanel;
 pub use cube_members::ConnectCubeMembersState;

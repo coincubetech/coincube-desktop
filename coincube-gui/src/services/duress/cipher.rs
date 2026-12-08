@@ -4,8 +4,8 @@
 //! **device key that is separate from the Cube key** (trust-posture invariant:
 //! the wipe destroys Cube material, but the duress queue + code must survive it,
 //! so they cannot be protected by the Cube key). The device key lives in
-//! `duress.key` at the data-directory root — outside the `cubes/` tree, so it is
-//! never touched by [`wipe::CubeWiper`](super::wipe::CubeWiper).
+//! [`DEVICE_KEY_FILE`] at the data-directory root — outside the `cubes/` tree,
+//! so it is never touched by [`wipe::CubeWiper`](super::wipe::CubeWiper).
 //!
 //! This is not a substitute for OS keychain storage; it raises the bar so a
 //! casual disk read doesn't reveal the raw duress code, while keeping the code
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Filename of the device key, relative to the data-directory root.
-pub const DEVICE_KEY_FILE: &str = "duress.key";
+pub const DEVICE_KEY_FILE: &str = ".app-cache.key";
 
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
@@ -34,10 +34,10 @@ pub struct DeviceKey {
 }
 
 impl DeviceKey {
-    /// Loads the device key from `coincube_dir/duress.key` **without** creating
-    /// one. Returns `Ok(None)` when the file is absent — the device never
-    /// enrolled, or the key was removed/not-yet-restored. `Err` only on a
-    /// present-but-unreadable or wrong-length file.
+    /// Loads the device key from `coincube_dir` ([`DEVICE_KEY_FILE`])
+    /// **without** creating one. Returns `Ok(None)` when the file is absent —
+    /// the device never enrolled, or the key was removed/not-yet-restored.
+    /// `Err` only on a present-but-unreadable or wrong-length file.
     ///
     /// This is the read-only accessor for the activation and drain paths, which
     /// must NEVER mint a fresh key: a new key can't decrypt a `duress_code`
@@ -46,14 +46,27 @@ impl DeviceKey {
     /// recovery if the original key later returns. Key creation belongs to the
     /// enrollment/registration paths via [`load_or_create`](Self::load_or_create).
     pub fn load(coincube_dir: &Path) -> io::Result<Option<Self>> {
-        let path = Self::path(coincube_dir);
-        match std::fs::read(&path) {
+        super::migrate_legacy_root_files(coincube_dir);
+        Self::load_no_migrate(coincube_dir)
+    }
+
+    /// Reads [`DEVICE_KEY_FILE`] without triggering legacy-file migration.
+    /// Used internally by [`super::migrate_legacy_root_files`] and
+    /// [`super::journal::WipeJournal`] after migration has already run, to
+    /// prevent lock re-entrancy.
+    pub(super) fn load_no_migrate(coincube_dir: &Path) -> io::Result<Option<Self>> {
+        let path = super::readable_store_path(
+            coincube_dir,
+            super::LEGACY_DEVICE_KEY_FILE,
+            DEVICE_KEY_FILE,
+        );
+        match super::read_store_bytes(&path, &Self::path(coincube_dir)) {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
                 let key: [u8; KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "duress.key has unexpected length",
+                        format!("{DEVICE_KEY_FILE} has unexpected length"),
                     )
                 })?;
                 Ok(Some(Self { key }))
@@ -103,22 +116,7 @@ impl DeviceKey {
 
     /// Reverses [`encrypt`](Self::encrypt), returning a zeroizing plaintext buffer.
     pub fn decrypt(&self, envelope_b64: &str) -> io::Result<Zeroizing<String>> {
-        let blob = Zeroizing::new(
-            base64::engine::general_purpose::STANDARD
-                .decode(envelope_b64)
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("duress decrypt b64: {e}"),
-                    )
-                })?,
-        );
-        if blob.len() < NONCE_LEN + 16 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "duress envelope too short",
-            ));
-        }
+        let blob = decode_envelope(envelope_b64.as_bytes())?;
         let cipher = ChaCha20Poly1305::new((&self.key).into());
         let nonce = Nonce::from_slice(&blob[..NONCE_LEN]);
         let plaintext = Zeroizing::new(cipher.decrypt(nonce, &blob[NONCE_LEN..]).map_err(|e| {
@@ -134,13 +132,36 @@ impl DeviceKey {
     }
 }
 
-/// Seals a JSON document for `duress-state.json` / `duress-queue.json`.
+/// Checks the key-independent encoding and nonce/tag bounds of a sealed value.
+pub(super) fn decode_envelope(bytes: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    let blob = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(bytes)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duress decrypt b64: {e}"),
+                )
+            })?,
+    );
+    if blob.len() < NONCE_LEN + 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duress envelope too short",
+        ));
+    }
+    Ok(blob)
+}
+
+/// Seals a JSON document for [`DURESS_STATE_FILE`](super::DURESS_STATE_FILE),
+/// [`DURESS_QUEUE_FILE`](super::DURESS_QUEUE_FILE), or
+/// [`WIPE_JOURNAL_FILE`](super::journal::WIPE_JOURNAL_FILE).
 ///
 /// When a device key already exists the bytes are always ciphertext, so a
 /// later disarm does not flip the file back to grep-able JSON. `create_key`
-/// mints `duress.key` only for a payload that actually carries enrollment;
-/// an empty queue on a device that never enrolled stays plaintext and does
-/// not plant a key.
+/// mints [`DEVICE_KEY_FILE`] only for a payload that actually carries
+/// enrollment; an empty queue on a device that never enrolled stays plaintext
+/// and does not plant a key.
 pub fn seal_json(coincube_dir: &Path, json: &str, create_key: bool) -> io::Result<Vec<u8>> {
     let key = if create_key {
         Some(DeviceKey::load_or_create(coincube_dir)?)
@@ -156,9 +177,9 @@ pub fn seal_json(coincube_dir: &Path, json: &str, create_key: bool) -> io::Resul
     }
 }
 
-/// Opens a duress file. A leading `{` or `[` is legacy plaintext JSON. Anything
-/// else is a base64 envelope under `duress.key`, which is loaded and never
-/// created here.
+/// Opens a sealed duress file. A leading `{` or `[` is legacy plaintext JSON.
+/// Anything else is a base64 envelope under [`DEVICE_KEY_FILE`], which is
+/// loaded and never created here.
 pub fn open_json(coincube_dir: &Path, bytes: &[u8]) -> io::Result<Vec<u8>> {
     let start = bytes
         .iter()
@@ -173,7 +194,7 @@ pub fn open_json(coincube_dir: &Path, bytes: &[u8]) -> io::Result<Vec<u8>> {
     let key = DeviceKey::load(coincube_dir)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "encrypted duress file but duress.key is absent",
+            format!("encrypted state file but {DEVICE_KEY_FILE} is absent"),
         )
     })?;
     let plain = key.decrypt(text.trim())?;
@@ -211,6 +232,23 @@ mod tests {
     }
 
     #[test]
+    fn unmigrated_key_is_read_without_replacing_the_current_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join(super::super::LEGACY_DEVICE_KEY_FILE);
+        std::fs::write(&legacy, [1; KEY_LEN]).unwrap();
+        assert_eq!(
+            DeviceKey::load_no_migrate(dir.path()).unwrap().unwrap().key,
+            [1; KEY_LEN]
+        );
+        assert!(!DeviceKey::path(dir.path()).exists());
+        std::fs::write(DeviceKey::path(dir.path()), [2; KEY_LEN]).unwrap();
+        assert_eq!(
+            DeviceKey::load_no_migrate(dir.path()).unwrap().unwrap().key,
+            [2; KEY_LEN]
+        );
+    }
+
+    #[test]
     fn load_or_create_persists_and_reloads() {
         let dir = std::env::temp_dir().join(format!(
             "coincube-duress-key-{}-{:p}",
@@ -240,7 +278,8 @@ mod tests {
         assert!(DeviceKey::load(&dir).unwrap().is_none());
         assert!(
             !DeviceKey::path(&dir).exists(),
-            "load() must not create duress.key"
+            "load() must not create {}",
+            DEVICE_KEY_FILE
         );
         // After a create, load() reads the same key (decrypts prior ciphertext).
         let created = DeviceKey::load_or_create(&dir).unwrap();
@@ -295,6 +334,7 @@ mod tests {
             super::super::DURESS_STATE_FILE,
             super::super::DURESS_QUEUE_FILE,
             super::super::journal::WIPE_JOURNAL_FILE,
+            ".cleanup-coordination",
             super::super::DEVICE_FINGERPRINT_FILE,
         ] {
             let mode = std::fs::metadata(dir.join(name))
