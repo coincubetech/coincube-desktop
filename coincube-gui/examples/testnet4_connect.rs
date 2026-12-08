@@ -834,6 +834,27 @@ mod run {
         Ok(transaction)
     }
 
+    async fn validate_abort_binding(
+        rest: &CoincubeClient,
+        input: &Input,
+        device: &str,
+    ) -> Result<()> {
+        if let Some(binding) = &input.abort_binding {
+            let user = rest.get_user().await.map_err(rest_error)?;
+            check(user.id == binding.owner_user_id, "abort_account_mismatch")?;
+            let creator = serde_json::to_vec(device).map_err(|_| "abort_creator_mismatch")?;
+            check(
+                hex::encode(Sha256::digest(&creator)) == binding.creator_identity,
+                "abort_creator_mismatch",
+            )?;
+            check(
+                hex::encode(Sha256::digest(private_read(&input.psbt_file)?)) == binding.psbt_sha256,
+                "abort_psbt_mismatch",
+            )?;
+        }
+        Ok(())
+    }
+
     async fn execute(input: Input) -> Result<Value> {
         let chain = validate_input(&input)?;
         let (descriptor, psbt, fingerprint) = fixture(&input, chain)?;
@@ -871,19 +892,7 @@ mod run {
         let mut rest = CoincubeClient::new();
         rest.set_token(&account.tokens.access_token);
         validate_restored_account(&rest, input.restored_vault.as_ref()).await?;
-        if let Some(binding) = &input.abort_binding {
-            let user = rest.get_user().await.map_err(rest_error)?;
-            check(user.id == binding.owner_user_id, "abort_account_mismatch")?;
-            let creator = serde_json::to_vec(device).map_err(|_| "abort_creator_mismatch")?;
-            check(
-                hex::encode(Sha256::digest(&creator)) == binding.creator_identity,
-                "abort_creator_mismatch",
-            )?;
-            check(
-                hex::encode(Sha256::digest(private_read(&input.psbt_file)?)) == binding.psbt_sha256,
-                "abort_psbt_mismatch",
-            )?;
-        }
+        validate_abort_binding(&rest, &input, device).await?;
         if input.action == "cleanup_audit" {
             let owner = rest.get_user().await.map_err(rest_error)?;
             let channel = grpc::create_channel(GRPC)
