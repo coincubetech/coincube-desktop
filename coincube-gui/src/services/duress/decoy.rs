@@ -819,7 +819,9 @@ mod tests {
     const VAULT_DESC: &str = "wsh(or_d(pk([f5acc2fd]tpubD6NzVbkrYhZ4YgUx2ZLNt2rLYAMTdYysCRzKoLu2BeSHKvzqPaBDvf17GeBPnExUVPkuBpx4kniP964e2MxyzzazcXLptxLXModSVCVEV1T/<0;1>/*),and_v(v:pkh([8a64f2a9]tpubD6NzVbkrYhZ4WmzFjvQrp7sDa4ECUxTi9oby8K4FZkd3XCBtEdKwUiQyYJaxiJo5y42gyDWEczrFpozEjeLxMPxjf2WtkfcbpUdfvNnozWF/<0;1>/*),older(10))))#d72le4dr";
 
     fn write_vault_config(data_dir: &Path, descriptor: &str) {
-        let config = format!("main_descriptor = '{descriptor}'\ndata_directory = '{}'\n[bitcoin_config]\nnetwork = 'regtest'\n[esplora_config]\naddr = 'http://127.0.0.1:9'\n", data_dir.display());
+        let descriptor = toml::Value::String(descriptor.to_owned());
+        let path = toml::Value::String(data_dir.display().to_string());
+        let config = format!("main_descriptor = {descriptor}\ndata_directory = {path}\n[bitcoin_config]\nnetwork = 'regtest'\n[esplora_config]\naddr = 'http://127.0.0.1:9'\n");
         write_file(&data_dir.join("daemon.toml"), config.as_bytes());
     }
 
