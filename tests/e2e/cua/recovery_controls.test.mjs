@@ -441,6 +441,19 @@ test('Go To Folder uses one field inside the bound sheet and reads back the exac
   assert.throws(() => nativeKitPathField(sheet + '\n  ' + field + '\n  ' + field.replace('2 ', '3 '), kit));
 });
 
+test('Go To Folder can be nested under the native Open panel', () => {
+  const kit = '/private/tmp/testnet4/gui-full.cubekit';
+  const panel = 'Window: "Open", App: COINCUBE QA.\n0 sheet ID: open-panel';
+  const sheet = '\n\t1 sheet ID: GoToWindow';
+  const field = `2 text field (settable) Value: ${kit}, ID: PathTextField`;
+  const ax = panel + sheet + '\n\t\t' + field;
+
+  assert.equal(nativeKitPathField(ax, kit), 2);
+  assert.throws(() => nativeKitPathField(ax.replace('ID: open-panel', 'ID: save-panel'), kit));
+  assert.throws(() => nativeKitPathField(panel + sheet + '\n\t' + field, kit));
+  assert.throws(() => nativeKitPathField(panel + '\n1 sheet ID: GoToWindow\n\t' + field, kit));
+});
+
 test('waits through a normal native foreground tick after the picker appears', async () => {
   let elapsed = 0;
   const clocks = {

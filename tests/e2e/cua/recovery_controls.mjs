@@ -155,14 +155,17 @@ export function nativeSavePanel(ax) {
   return index;
 }
 
-function nativeModal(ax, id, roles) {
-  requireControl(nativeExportControl(ax, id, roles) === 0);
+function nativeModal(ax, id, roles, index = 0) {
+  requireControl(nativeExportControl(ax, id, roles) === index);
   const lines = ax.split('\n');
-  const root = lines.findIndex(line => /^0 (?:sheet|standard window)\b/.test(line) && line.includes(`ID: ${id}`));
-  requireControl(root > 0 && lines[root - 1].startsWith('Window: '));
+  const modal = new RegExp(`^([ \\t]*)${index} (?:sheet|standard window)\\b`);
+  const root = lines.findIndex(line => modal.test(line) && line.includes(`ID: ${id}`));
+  requireControl(root > 0);
+  const indent = modal.exec(lines[root])[1].length;
+  requireControl(index === 0 ? indent === 0 && lines[root - 1].startsWith('Window: ') : indent > 0);
   let end = root + 1;
-  while (end < lines.length && /^\s+\d+ /.test(lines[end])) end++;
-  return [lines[root - 1], ...lines.slice(root, end)].join('\n');
+  while (end < lines.length && (/^([ \t]*)\d+ /.exec(lines[end])?.[1].length ?? 0) > indent) end++;
+  return [lines.find(line => line.startsWith('Window: ')), ...lines.slice(root, end)].join('\n');
 }
 
 export function nativeOpenSelection(ax, file) {
@@ -174,7 +177,9 @@ export function nativeOpenSelection(ax, file) {
 }
 
 export function nativeKitPathField(ax, expectedPath) {
-  const panel = nativeModal(ax, 'GoToWindow', 'sheet');
+  const sheet = nativeExportControl(ax, 'GoToWindow', 'sheet');
+  const parent = sheet === 0 ? ax : nativeModal(ax, 'open-panel', ['standard window', 'sheet']);
+  const panel = nativeModal(parent, 'GoToWindow', 'sheet', sheet);
   const index = nativeExportControl(panel, 'PathTextField', 'text field');
   if (expectedPath !== undefined) {
     const row = panel.split('\n').find(line => line.trimStart().startsWith(`${index} text field `));
