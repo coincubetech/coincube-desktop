@@ -439,7 +439,7 @@ test('requires the exact selected file in the native Open sheet', () => {
   const tightCommaKit = '/private/tmp/case,1/testnet4/gui-full.cubekit';
   const tightCommaUrl = pathToFileURL(tightCommaKit).href;
   assert.equal(nativeOpenSelection(openPanel(`  37 text field (selected) ID: NameField, URL: ${tightCommaUrl}, Value: gui-full.cubekit`), tightCommaKit), 78);
-  assert.throws(() => nativeOpenSelection(openPanel(`  37 text field (selected, settable) URL: ${commaUrl.replace(',', '%2C')}, Value: gui-full.cubekit`), commaKit));
+  assert.throws(() => nativeOpenSelection(openPanel(`  37 text field (selected, settable) URL: ${commaUrl.replaceAll(',', '%2C')}, Value: gui-full.cubekit`), commaKit));
   assert.throws(() => nativeOpenSelection(openPanel(`  37 text field (selected, settable) URL: file:///private/tmp/other/gui-full.cubekit, Value: gui-full.cubekit, URL: ${commaUrl}`), commaKit));
 });
 
