@@ -76,7 +76,7 @@ class AndroidPhone(Phone):
         super().__init__(None, build)
         self.ui, self.identity, self.serial, self.user = ui, identity, serial, user
         self.network = NETWORKS[network]
-        self.device_digest = digest({"usb_serial": serial, "app": QA_PACKAGE, "android_user": user})
+        self.device_digest = android_device_digest(serial, user)
         self.nodes = []
         self.enrollment_pin = None
 
@@ -341,13 +341,48 @@ class AndroidPhone(Phone):
         control.click(deadline=time.monotonic() + 15)
 
 
-@contextmanager
-def attach_android(config, strict, *, network="testnet4"):
+def android_device_digest(serial, user):
+    return digest({"usb_serial": serial, "app": QA_PACKAGE, "android_user": user})
+
+
+def _require_local_usb(config):
     validate_android(config)
-    if strict is None:
-        raise Failed("ANDROID_CONFIG", "The isolated Android app requires strict acceptance.")
     if any(os.environ.get(key) for key in ("ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT")):
         raise Blocked("ANDROID_USB_SERVER", "Use the local Android USB server for strict acceptance.")
+
+
+def _approved_usb(config):
+    receipt, device = _preflight(config["apk"], config["sdk"])
+    if (receipt["package"] != QA_PACKAGE or not receipt["installed_matches_candidate"]
+            or receipt["apk_sha256"] != config["apk_sha256"] or receipt["build"] < config["minimum_build"]):
+        raise Blocked("ANDROID_STRICT_BUILD", "The approved V3 APK must already be installed as the isolated QA app.")
+    return receipt, AndroidUI(device)
+
+
+def _usb_identity(ui):
+    serial = ui.command("get-serialno").decode().strip()
+    user = ui.command("shell", "am", "get-current-user").decode().strip()
+    if not re.fullmatch("[A-Za-z0-9]{8,32}", serial) or user != "0":
+        raise Blocked("ANDROID_DEVICE", "Strict QA requires one authorized primary-user Android device.")
+    return serial, user
+
+
+def admit_android(config):
+    """Identify the approved installed signer without foregrounding an app or sending input."""
+    _require_local_usb(config)
+    _, ui = _approved_usb(config)
+    serial, user = _usb_identity(ui)
+    adb, _, transport = ui.device
+    if wired_transport(adb) != transport:
+        raise Blocked("ANDROID_USB_CHANGED", "The USB transport changed during admission.")
+    return android_device_digest(serial, user)
+
+
+@contextmanager
+def attach_android(config, strict, *, network="testnet4"):
+    if strict is None:
+        raise Failed("ANDROID_CONFIG", "The isolated Android app requires strict acceptance.")
+    _require_local_usb(config)
     # CUA and Terminal processes can have different TMPDIR values. Both
     # entry points must lock the same device lease before using ADB input.
     lease_path = Path("/tmp").resolve() / f"coincube-testnet4-android-{os.getuid()}.lock"
@@ -360,17 +395,10 @@ def attach_android(config, strict, *, network="testnet4"):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Blocked("PHONE_BUSY", "Another run owns Android USB input.") from None
-        receipt, device = _preflight(config["apk"], config["sdk"])
-        if (receipt["package"] != QA_PACKAGE or not receipt["installed_matches_candidate"]
-                or receipt["apk_sha256"] != config["apk_sha256"] or receipt["build"] < config["minimum_build"]):
-            raise Blocked("ANDROID_STRICT_BUILD", "The approved V3 APK must already be installed as the isolated QA app.")
-        ui = AndroidUI(device)
+        receipt, ui = _approved_usb(config)
         identity = ui.identity()
         require_foreground_build(config["apk"], config["sdk"], ui, identity, receipt)
-        serial = ui.command("get-serialno").decode().strip()
-        user = ui.command("shell", "am", "get-current-user").decode().strip()
-        if not re.fullmatch("[A-Za-z0-9]{8,32}", serial) or user != "0":
-            raise Blocked("ANDROID_DEVICE", "Strict QA requires one authorized primary-user Android device.")
+        serial, user = _usb_identity(ui)
         phone = AndroidPhone(ui, identity, receipt["build"], serial, user, network=network)
         strict.pin("qa_build", {"define": DEFINE, "platform": "android", "app": {
             "build": receipt["build"], "package": QA_PACKAGE, "apk_sha256": receipt["apk_sha256"]}})

@@ -444,7 +444,9 @@ def test_aggregate_verifies_both_chains_without_gating_signing_on_first_readback
     journal = Journal(desktop, {"kind": "gui_recovery", "config": {}, "offline_selftest": False})
     journal.close()
     nodes = {chain: {} for chain in gui.CHAINS}
-    cases = {chain: ({"chain": chain}, {}, {}, desktop / chain, b"fixture") for chain in gui.CHAINS}
+    device = "a" * 64
+    cases = {chain: ({"chain": chain, "target_usb_device": device}, {}, {}, desktop / chain, b"fixture")
+             for chain in gui.CHAINS}
     monkeypatch.setattr(handoff, "recovered_case", lambda lease, config, chain: cases[chain])
     events = []
 
@@ -470,7 +472,7 @@ def test_aggregate_verifies_both_chains_without_gating_signing_on_first_readback
     monkeypatch.setattr(handoff, "readback", readback)
     expected_block = "FIXTURE_NOT_DISPATCHED" if missing_dispatch else "TESTNET_PUBLIC_PROPAGATION"
     with pytest.raises(Blocked, match=expected_block) as error:
-        handoff.run(({}, config, nodes), desktop, mobile, 2)
+        handoff.run(({}, config, nodes), desktop, mobile, 2, admitted_device=device)
     assert error.value.code == "RECOVERED_INCOMPLETE"
     before_retry = [
         ("dispatch", gui.CHAINS[0]), ("dispatch", gui.CHAINS[1]), ("readback", gui.CHAINS[0]),
@@ -487,6 +489,36 @@ def test_aggregate_verifies_both_chains_without_gating_signing_on_first_readback
         verified = handoff.run(({}, config, nodes), desktop, mobile, 2, readback_only=True)
         assert [record["chain"] for record in verified] == list(gui.CHAINS)
         assert events[len(before_retry):] == [("readback", chain) for chain in gui.CHAINS]
+
+
+def test_aggregate_rejects_a_different_pixel_before_either_dispatch(monkeypatch, tmp_path):
+    from harness import recovered_handoff as handoff
+    from harness.state import Journal
+
+    desktop, mobile = tmp_path / "gui", tmp_path / "mobile"
+    Journal(desktop, {"kind": "gui_recovery", "config": {}, "offline_selftest": False}).close()
+    expected = {gui.CHAINS[0]: "a" * 64, gui.CHAINS[1]: "b" * 64}
+    monkeypatch.setattr(handoff, "recovered_case",
+                        lambda _lease, _config, chain: ({"target_usb_device": expected[chain]},))
+    with pytest.raises(Blocked) as error:
+        handoff.run(({}, {}, dict.fromkeys(gui.CHAINS)), desktop, mobile, 2, admitted_device="a" * 64)
+    assert error.value.code == "RECOVERED_PIXEL_ADMISSION_CHANGED"
+    assert not mobile.exists()
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+def test_admitted_pixel_requires_a_route_before_backup(config, tmp_path, chain):
+    worker = OfflineWorker()
+    run = gui.GuiRecovery(config, tmp_path / "run", worker=worker, offline=True, pixel_target="a" * 64)
+    try:
+        run.run(chain, "preflight")
+        with pytest.raises(Blocked) as error:
+            run.run(chain, "create")
+        assert error.value.code == "GUI_RECOVERY_PIXEL_TARGET"
+        assert [action["stage"] for action in worker.actions] == ["create"]
+        assert "connect_route" not in run.state(chain)
+    finally:
+        run.close()
 
 
 @pytest.mark.parametrize("chain", gui.CHAINS)

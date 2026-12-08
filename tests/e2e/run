@@ -172,13 +172,15 @@ if aggregate or readback:
         settings = recovered_handoff.settings(gui_args[1], options.qa_config, options.qa_recovered_nodes)
         if aggregate:
             try:
-                result = subprocess.run(gui_command, pass_fds=(3, 4))
+                admitted_device = recovered_handoff.admit_pixel(settings)
+                result = subprocess.run([*gui_command, "--qa-gui-pixel-target", admitted_device], pass_fds=(3, 4))
             finally:
                 os.close(3)
                 os.close(4)
             if result.returncode:
                 raise SystemExit(result.returncode)  # Never sign or broadcast after GUI BLOCKED/FAIL.
-            verified = recovered_handoff.run(settings, gui_directory, mobile_directory, options.qa_deadline)
+            verified = recovered_handoff.run(settings, gui_directory, mobile_directory, options.qa_deadline,
+                                              admitted_device=admitted_device)
         else:
             verified = recovered_handoff.run(settings, gui_directory, mobile_directory, options.qa_deadline, readback_only=True)
     except Blocked as error:

@@ -102,8 +102,16 @@ def test_recovered_flow_reserves_descriptors_and_runs_only_after_gui(launcher, t
     invoke, events, _ = launcher
     gui, mobile = tmp_path / "gui", tmp_path / "mobile"
     monkeypatch.setattr(recovered_handoff, "settings", lambda *args: args)
+    device = "c" * 64
 
-    def handoff(settings, gui_dir, mobile_dir, deadline):
+    def admit(settings):
+        events.append(("pixel_admission", settings))
+        return device
+
+    monkeypatch.setattr(recovered_handoff, "admit_pixel", admit)
+
+    def handoff(settings, gui_dir, mobile_dir, deadline, *, admitted_device):
+        assert admitted_device == device
         events.append(("handoff", (settings, gui_dir, mobile_dir, deadline)))
         return [{"chain": "testnet4", "txid": "a" * 64}]
 
@@ -113,12 +121,34 @@ def test_recovered_flow_reserves_descriptors_and_runs_only_after_gui(launcher, t
                 "--qa-config", "mobile.json", "--qa-run-dir", str(mobile), "--qa-confirm",
                 "--qa-recovered-nodes", "nodes.json", "--qa-deadline", "51"], gui_status=gui_status)
     assert stopped.value.code == gui_status
-    assert events[1:4] == [("inherited", (3, 4)), ("closed", 3), ("closed", 4)]
+    assert [kind for kind, _ in events[:5]] == ["pixel_admission", "gui", "inherited", "closed", "closed"]
+    assert events[1][1][-2:] == ["--qa-gui-pixel-target", device]
+    assert events[2:5] == [("inherited", (3, 4)), ("closed", 3), ("closed", 4)]
     if gui_status:
-        assert len(events) == 4
+        assert len(events) == 5
     else:
-        assert events[4] == ("handoff", (("gui.json", "mobile.json", "nodes.json"), gui, mobile, 51))
+        assert events[5] == ("handoff", (("gui.json", "mobile.json", "nodes.json"), gui, mobile, 51))
         assert "a" * 64 in capsys.readouterr().out
+
+
+def test_recovered_flow_blocks_before_desktop_without_the_pixel(launcher, tmp_path, monkeypatch, capsys):
+    from harness import recovered_handoff
+    from harness.state import Blocked
+
+    invoke, events, _ = launcher
+    monkeypatch.setattr(recovered_handoff, "settings", lambda *args: args)
+
+    def blocked(_):
+        raise Blocked("ANDROID_USB_COUNT", "No authorized wired Pixel.")
+
+    monkeypatch.setattr(recovered_handoff, "admit_pixel", blocked)
+    with pytest.raises(SystemExit) as stopped:
+        invoke(["--qa-flow", "--qa-gui-config", "gui.json", "--qa-gui-run-dir", str(tmp_path / "gui"),
+                "--qa-config", "mobile.json", "--qa-run-dir", str(tmp_path / "mobile"), "--qa-confirm",
+                "--qa-recovered-nodes", "nodes.json"])
+    assert stopped.value.code == 2
+    assert events == [("closed", 3), ("closed", 4)]
+    assert "ANDROID_USB_COUNT" in capsys.readouterr().err
 
 
 def test_aggregate_rejects_a_directory_alias_before_gui(launcher, tmp_path):

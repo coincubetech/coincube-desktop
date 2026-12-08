@@ -9,7 +9,7 @@ import time
 import uuid
 
 from . import gui_recovery, native_recovery, two_chain_broadcast
-from .android_phone import attach_android
+from .android_phone import admit_android, attach_android
 from .clients import Native, REST, assert_transaction, http
 from .gui_verify import decode_export, verify_export
 from .onboarding import Onboarding
@@ -304,7 +304,13 @@ def settings(gui_file, mobile_file, nodes_file):
     return gui_config, config, nodes
 
 
-def run(settings, gui_directory, mobile_directory, deadline, *, readback_only=False):
+def admit_pixel(settings):
+    """Admit the installed isolated QA signer before Desktop creates either fixture."""
+    _, config, _ = settings
+    return admit_android(config["android"])
+
+
+def run(settings, gui_directory, mobile_directory, deadline, *, readback_only=False, admitted_device=None):
     gui_config, config, nodes = settings
     private_read(Path(gui_directory) / "checkpoint.json")
     lease = Journal(gui_directory, {"kind": "gui_recovery", "config": gui_config, "offline_selftest": False})
@@ -313,6 +319,9 @@ def run(settings, gui_directory, mobile_directory, deadline, *, readback_only=Fa
                  for chain in gui_recovery.CHAINS]
         errors = {}
         if not readback_only:
+            require(isinstance(admitted_device, str) and re.fullmatch(r"[0-9a-f]{64}", admitted_device)
+                    and all(case[0]["target_usb_device"] == admitted_device for _, _, _, case in cases),
+                    "PIXEL_ADMISSION_CHANGED")
             # A slow public observer must not hold the Pixel or stop the
             # other restored Vault from reaching its own broadcast boundary.
             for chain, directory, node, case in cases:
