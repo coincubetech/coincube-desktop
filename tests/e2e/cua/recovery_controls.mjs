@@ -8,6 +8,7 @@ import { userInfo } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { scopedRecoveryCredentials } from './recovery_credentials.mjs';
 
@@ -30,6 +31,7 @@ function isConnectCubeId(value) {
   return typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= MAX_U64;
 }
 const SIGNED_QA_TEAM = '=anchor apple generic and certificate leaf[subject.OU] = "8UVR249AD5"';
+const SIGNED_QA_APP = '=anchor apple generic and identifier "io.coincube.desktop" and certificate leaf[subject.OU] = "8UVR249AD5"';
 const MAX_ADVISORY_SCROLLS = 6;
 const OBSERVATION_ATTEMPTS = 25;
 const NAVIGATION = Object.freeze({
@@ -153,6 +155,122 @@ export function nativeSavePanel(ax) {
   return index;
 }
 
+function nativeModal(ax, id, roles, index = 0) {
+  requireControl(nativeExportControl(ax, id, roles) === index);
+  const lines = ax.split('\n');
+  const modal = new RegExp(`^([ \\t]*)${index} (?:sheet|standard window)\\b`);
+  const root = lines.findIndex(line => modal.test(line) && line.includes(`ID: ${id}`));
+  requireControl(root > 0);
+  const indent = modal.exec(lines[root])[1].length;
+  requireControl(index === 0 ? indent === 0 && lines[root - 1].startsWith('Window: ') : indent > 0);
+  let end = root + 1;
+  while (end < lines.length && (/^([ \t]*)\d+ /.exec(lines[end])?.[1].length ?? 0) > indent) end++;
+  return [lines.find(line => line.startsWith('Window: ')), ...lines.slice(root, end)].join('\n');
+}
+
+function nativeKitOpenPanel(ax) {
+  const panel = nativeModal(ax, 'open-panel', ['standard window', 'sheet']);
+  requireControl(!panel.split('\n').some(line => /^[ \t]+\d+ sheet\b.* ID: GoToWindow(?:,|$)/.test(line)));
+  return panel;
+}
+
+function axAttribute(tail, key) {
+  if (typeof tail !== 'string') return undefined;
+  const prefix = `${key}: `;
+  const matches = tail.split(/, (?=[A-Z][A-Za-z0-9]*: |[dD][iI][sS][aA][bB][lL][eE][dD](?:, |$))/)
+    .filter(part => part.startsWith(prefix))
+    .map(part => part.slice(prefix.length));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function nativeOpenSelection(ax, file) {
+  const panel = nativeKitOpenPanel(ax);
+  const rows = panel.split('\n').filter(line => /^\s+\d+ text field \(selected(?:, settable)?\)/.test(line));
+  const tail = rows[0] && /^\s+\d+ text field \(selected(?:, settable)?\) (.+)$/.exec(rows[0])?.[1];
+  requireControl(rows.length === 1 && axAttribute(tail, 'URL') === pathToFileURL(file).href);
+  return nativeExportControl(panel, 'OKButton', 'button');
+}
+
+export function nativeKitPathField(ax, expectedPath) {
+  const sheet = nativeExportControl(ax, 'GoToWindow', 'sheet');
+  const parent = sheet === 0 ? ax : nativeModal(ax, 'open-panel', ['standard window', 'sheet']);
+  const panel = nativeModal(parent, 'GoToWindow', 'sheet', sheet);
+  const index = nativeExportControl(panel, 'PathTextField', 'text field');
+  if (expectedPath !== undefined) {
+    const rows = panel.split('\n').filter(line => line.trimStart().startsWith(`${index} text field `));
+    const tail = rows.length === 1 ? /^\s*\d+ text field (?:\([^)]*\) )?(.+)$/.exec(rows[0])?.[1] : undefined;
+    requireControl(axAttribute(tail, 'ID') === 'PathTextField' && axAttribute(tail, 'Value') === expectedPath);
+  }
+  return index;
+}
+
+/** Wait for the exact modal and a subsequent foreground observation from the bound app. */
+export async function waitForNativeKitPicker(observe, sample, select, {
+  wallNow = Date.now,
+  monotonicNow = () => performance.now(),
+  pause = delay,
+} = {}) {
+  const deadline = monotonicNow() + FOREGROUND_WAIT_MS;
+  function requirePickerOwner(receipt) {
+    requireControl(receipt.owns_foreground && receipt.layout.stage === 'restore_kit_file' &&
+      receipt.layout.chain === 'testnet4');
+  }
+  while (monotonicNow() < deadline) {
+    const ax = await observe();
+    if (monotonicNow() >= deadline) break;
+    try {
+      select(ax);
+    } catch {
+      await pause(OBSERVATION_POLL_MS);
+      continue;
+    }
+    const checkedAt = wallNow();
+    while (monotonicNow() < deadline) {
+      const receipt = await sample();
+      if (monotonicNow() >= deadline) break;
+      if (receipt.captured_unix_ms > checkedAt) {
+        requirePickerOwner(receipt);
+        if (freshForeground(receipt, checkedAt, wallNow())) {
+          // The panel may have changed while waiting for another native tick.
+          const target = select(await observe());
+          if (monotonicNow() >= deadline) break;
+          const confirmedAt = wallNow();
+          let latest = await sample();
+          if (monotonicNow() >= deadline) break;
+          requirePickerOwner(latest);
+          if (freshForeground(latest, checkedAt, wallNow())) return target;
+          while (monotonicNow() < deadline) {
+            await pause(OBSERVATION_POLL_MS);
+            if (monotonicNow() >= deadline) break;
+            latest = await sample();
+            if (monotonicNow() >= deadline) break;
+            requirePickerOwner(latest);
+            if (freshForeground(latest, confirmedAt, wallNow())) return target;
+          }
+          break;
+        }
+      }
+      await pause(OBSERVATION_POLL_MS);
+    }
+  }
+  throw new Error('GUI_RECOVERY_NATIVE_PICKER_UNVERIFIED');
+}
+
+async function boundKitHash(file) {
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    requireControl(info.isFile() && info.uid === userInfo().uid && info.nlink === 1 &&
+      (info.mode & 0o777) === 0o600 && info.size > 0 && info.size <= 1048576);
+    const bytes = Buffer.alloc(info.size + 1);
+    const {bytesRead} = await handle.read(bytes);
+    requireControl(bytesRead === info.size);
+    return createHash('sha256').update(bytes.subarray(0, bytesRead)).digest('hex');
+  } finally {
+    await handle.close();
+  }
+}
+
 function atTransitionStart(transition, layout) {
   return layout.stage === transition.from && (!transition.fromChain || layout.chain === transition.fromChain);
 }
@@ -266,7 +384,12 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   await publicCommand('/usr/bin/codesign', ['--verify', '--strict', bundle]);
   const signature = await execute('/usr/bin/codesign', ['-d', '--verbose=2', bundle],
     {timeout: SIGNATURE_COMMAND_TIMEOUT_MS, maxBuffer: 4096});
-  requireControl(signature.stderr.split('\n').includes(`Identifier=${bundleId}`));
+  const identifier = signature.stderr.split('\n').find(line => line.startsWith('Identifier='));
+  if (identifier === 'Identifier=io.coincube.desktop') {
+    await publicCommand('/usr/bin/codesign', ['--verify', '--strict', '-R', SIGNED_QA_APP, bundle]);
+  } else {
+    requireControl(identifier === `Identifier=${bundleId}`);
+  }
   const bootId = (await observe(profile, pid)).boot_id;
   async function sample() {
     const receipt = await observe(profile, pid);
@@ -289,6 +412,56 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   }
 
   let inUse = false;
+  let fileSelectionAttempted = false;
+  async function chooseProtectedKitFile(fixture) {
+    requireControl(!inUse && !fileSelectionAttempted && fixture?.chain === 'testnet4' &&
+      CUBE_UUID.test(fixture.cubeId) && SHA256.test(fixture.fileSha256) &&
+      path.basename(profile) === 'restored' && path.basename(root) === fixture.chain);
+    inUse = true;
+    const file = path.join(root, 'gui-full.cubekit');
+    const role = 'choose_kit_file';
+    const picker = select => waitForNativeKitPicker(
+      () => app.getAXState({emit: false, disableDiffing: true}), sample, select);
+    try {
+      await publicCommand('/usr/bin/codesign', ['--verify', '--strict', '-R', SIGNED_QA_APP, bundle]);
+      requireControl(await boundKitHash(file) === fixture.fileSha256);
+      let before;
+      for (let i = 0; i < MAX_FOCUS_STEPS; i++) {
+        before = await ensureReceivingWindow();
+        const {layout} = before;
+        requireControl(layout.stage === 'restore_kit_file' && layout.chain === 'testnet4' &&
+          typeof layout.controls[role]?.focused === 'boolean');
+        if (layout.controls[role].focused) break;
+        await app.pressKey('Tab');
+        await app.getAXState({emit: false});
+      }
+      requireControl(before?.layout.controls[role]?.focused === true);
+      fileSelectionAttempted = true;
+      await app.pressKey('Return');
+      await picker(nativeKitOpenPanel);
+      await app.pressKey('super+shift+g');
+      await app.setValue(await picker(ax => nativeKitPathField(ax)), file);
+      await picker(ax => nativeKitPathField(ax, file));
+      await app.pressKey('Return');
+      requireControl(await boundKitHash(file) === fixture.fileSha256);
+      await app.click(await picker(ax => nativeOpenSelection(ax, file)));
+      const completedAt = Date.now();
+      await app.getAXState({emit: false});
+      const deadline = performance.now() + KIT_OPEN_WAIT_MS;
+      while (performance.now() < deadline) {
+        const receipt = await sample();
+        if (observedAfterAction(receipt, before, completedAt) && receipt.layout.stage === 'restore_kit_password') {
+          requireControl(sameProtectedKit(receipt.layout, fixture) && receipt.layout.kit_restore.password_empty === true);
+          return Object.freeze({chain: fixture.chain, local_kit_selected: true, file_sha256: fixture.fileSha256});
+        }
+        await delay(OBSERVATION_POLL_MS);
+      }
+      requireControl(false);
+    } finally {
+      inUse = false;
+    }
+  }
+
   let protectedAttempted = false;
   let openedKit;
   async function openProtectedKit(fixture, credentials) {
@@ -298,6 +471,10 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       connectKitSha256: fixture.connectKitSha256});
     requireControl(!inUse && !protectedAttempted && scopedRecoveryCredentials(credentials, fixture.chain, root) &&
       path.basename(profile) === 'restored' && path.basename(root) === fixture.chain);
+    if (fixture.chain === 'testnet4' && (await sample()).layout.stage === 'restore_kit_file') {
+      await chooseProtectedKitFile(fixture);
+    }
+    requireControl(!inUse && !protectedAttempted);
     inUse = true;
     let password;
     try {

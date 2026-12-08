@@ -15,6 +15,11 @@ MAX_FRAME = 65536
 ACTIONS = ('create', 'mode_parity', 'backup', 'exit_original', 'exclude_original_cache',
            'restore', 'restart', 'wrong_pin', 'unlock', 'funding', 'sign_export', 'retain')
 CHAINS = ('testnet4', 'bitcoin-blake2b-testnet4')
+PREFLIGHT_REFUSALS = {
+    'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE': 'This checkout has no reviewed live CUA stage mappings.',
+    'GUI_RECOVERY_SIGNATURE_UNAVAILABLE': 'The CUA runtime cannot verify macOS code signatures.',
+}
+
 
 
 def require(value):
@@ -124,6 +129,7 @@ class CuaWorker:
         self.session = None
         self.scope = None
         self.failed = False
+        self.preflight_refusal = None
         self.end_wall = None
         self.end_mono = None
         self.order = {chain: 0 for chain in CHAINS}
@@ -160,15 +166,17 @@ class CuaWorker:
             require(time.time() < self.end_wall and time.clock_gettime(time.CLOCK_MONOTONIC) < deadline)
             reply = decode(self.key, raw, self.sequence, operation)
             require(type(reply) is dict and set(reply) in ({'ok', 'result'}, {'ok', 'code'}))
+            code = 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'
             if reply['ok'] is False:
-                require(reply.get('code') == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE')
+                code = reply.get('code')
+                require(operation == 'connect' and code in PREFLIGHT_REFUSALS)
+                self.preflight_refusal = code
             else:
                 require(reply['ok'] is True and type(reply.get('result')) is dict)
             # Valid frames establish integrity, while the reviewed actor gate
             # remains mandatory for any live stage.
             self.close()
-            raise Blocked('GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE',
-                          'This checkout has no reviewed live CUA stage mappings.')
+            raise Blocked(code, PREFLIGHT_REFUSALS[code])
         except Blocked:
             raise
         except Exception:
@@ -176,6 +184,10 @@ class CuaWorker:
             raise Blocked('GUI_RECOVERY_SESSION_UNCERTAIN', 'The authenticated GUI transport did not complete; retain pending intent, no retry.') from None
 
     def connect(self, challenge):
+        # Both chains share a parent session. Relay its authenticated negative
+        # admission once per case without reopening the closed transport.
+        if self.preflight_refusal is not None:
+            raise Blocked(self.preflight_refusal, PREFLIGHT_REFUSALS[self.preflight_refusal])
         fields = {'version', 'scope', 'nonce', 'revision', 'driver', 'chains', 'broadcast'}
         if self.failed or self.key is not None or set(challenge) != fields:
             self.failed = True
