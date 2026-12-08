@@ -890,6 +890,9 @@ pub struct App {
     /// chain folder at open; the account it was saved for is what the signer
     /// pipeline is pinned to. Stays `NotSaved` on every other Cube.
     served_session: ServedSession,
+    /// Cancels only this Cube's pending opening-session save, not other tabs'
+    /// token writes to the same chain folder.
+    served_session_save_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Pending Connect cache token scrub captured before teardown/sign-out clears
     /// in-memory email/issuer state, so `Tab::invalidate_fork_app` still executes
     /// the scrub even when `Tab::finish_update` discards `App::update`'s task.
@@ -3980,6 +3983,7 @@ impl App {
             connect_stream_config: None,
             connect_renewal: Renewal::default(),
             served_session: ServedSession::default(),
+            served_session_save_cancel: None,
             pending_connect_token_scrub: None,
             connect_stream_restart: 0,
             in_app_otp_cache_snapshot: None,
@@ -4282,6 +4286,7 @@ impl App {
                 connect_stream_config: None,
                 connect_renewal: Renewal::default(),
                 served_session: ServedSession::default(),
+                served_session_save_cancel: None,
                 pending_connect_token_scrub: None,
                 connect_stream_restart: 0,
                 in_app_otp_cache_snapshot: None,
@@ -7594,12 +7599,9 @@ impl App {
     }
 
     fn clear_connect_session_state(&mut self) {
-        crate::services::connect::client::cache::bump_token_scrub_epoch(
-            &self
-                .cache
-                .datadir_path
-                .network_directory(self.cache.chain()),
-        );
+        if let Some(cancelled) = self.served_session_save_cancel.take() {
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.connect_renewal = Renewal::default();
         self.connect_stream_config = None;
         self.connect_email = None;
@@ -10312,14 +10314,6 @@ impl App {
         mode: crate::app::state::connect::ConnectSessionEndMode,
     ) {
         if self.cache.chain().is_blake2b() {
-            // Bump only this chain's scrub epoch so any in-flight
-            // `save_served_session` for this torn-down Cube aborts without
-            // scrubbing persisted tokens on non-sign-out invalidations (such as
-            // feature revocation or sibling sign-in). Genuine sign-out and
-            // session-ended paths record `pending_connect_token_scrub` directly.
-            crate::services::connect::client::cache::bump_token_scrub_epoch(
-                &self.datadir.network_directory(self.cache.chain()),
-            );
             self.revoke_claim();
             if let Some(daemon) = &self.daemon {
                 daemon.invalidate_connect_session();
@@ -13747,6 +13741,96 @@ pub(crate) mod tests {
         assert_connect_session_state_cleared(&app);
         assert!(!app.cache.connect_panel_open);
         assert!(app.connect_auth.is_some());
+    }
+
+    #[test]
+    fn fork_teardown_cancels_its_save_without_aborting_a_newer_refresh() {
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{self as connect_cache, Account, CacheAccountAction},
+        };
+
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
+        for session_ended in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = granted_fork_app(root.path(), Some(true));
+            let dir = app.datadir.network_directory(app.cache.chain());
+            std::fs::create_dir_all(dir.path()).unwrap();
+            let newer = AccessTokenResponse {
+                access_token: "newer-access".into(),
+                refresh_token: "newer-refresh".into(),
+                expires_at: 2000,
+            };
+            runtime
+                .block_on(connect_cache::update_connect_cache(
+                    &dir,
+                    &newer,
+                    "synthetic@example.invalid",
+                    CacheAccountAction::NewLogin,
+                ))
+                .unwrap();
+            let epoch = connect_cache::current_token_scrub_epoch(&dir);
+            let generation = app.panels.connect.account.session_generation();
+            let granted = app.panels.connect.account.features.clone();
+            let pending_save = app.update(Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::FeaturesLoaded(granted, generation),
+            )));
+            let teardown = if session_ended {
+                Message::ConnectStream(
+                    crate::services::connect::grpc::ConnectStreamMessage::SessionEnded(
+                        "ended".into(),
+                    ),
+                )
+            } else {
+                Message::View(view::Message::ConnectAccount(
+                    view::ConnectAccountMessage::FeaturesLoaded(
+                        Some(
+                            serde_json::from_value(serde_json::json!({
+                                "plans": [], "bitcoin_blake2b_enabled": false,
+                            }))
+                            .unwrap(),
+                        ),
+                        generation,
+                    ),
+                ))
+            };
+            fork_task_outputs(app.update(teardown));
+            let outputs = fork_task_outputs(pending_save);
+            assert!(
+                outputs.iter().any(|message| matches!(
+                    message,
+                    Message::ConnectServedSessionSaved { saved: false, .. }
+                )),
+                "the ending Cube's pending save must be cancelled"
+            );
+            assert_eq!(
+                Account::from_cache(&dir, "synthetic@example.invalid")
+                    .unwrap()
+                    .unwrap()
+                    .tokens
+                    .access_token,
+                "newer-access",
+            );
+            let refreshed = AccessTokenResponse {
+                access_token: "rotated-access".into(),
+                refresh_token: "rotated-refresh".into(),
+                expires_at: 3000,
+            };
+            runtime
+                .block_on(connect_cache::persist_refreshed_tokens_with_scrub_epoch(
+                    &dir,
+                    "synthetic@example.invalid",
+                    "newer-refresh",
+                    &refreshed,
+                    epoch,
+                ))
+                .expect("fork teardown must not abort the newer saved session's refresh");
+        }
     }
 
     /// Both Bitcoin Blake2b teardowns drop the same state a Bitcoin sign-out

@@ -1289,10 +1289,12 @@ impl App {
         // field being bound to it.
         let network_dir = self.datadir.network_directory(self.cache.chain());
         // Capture the scrub epoch synchronously BEFORE spawning the async save
-        // so any sign-out, revocation, or teardown that runs while this task is
-        // in flight causes the locked write to abort instead of restoring tokens.
+        // so deliberate sign-out or a matching session-end aborts this write.
+        // Unrelated teardown cancels only this Cube's save via `cancelled`.
         let scrub_epoch =
             crate::services::connect::client::cache::current_token_scrub_epoch(&network_dir);
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.served_session_save_cancel = Some(cancelled.clone());
         // The entry records the host that issued this session, so its token,
         // device id and cursor are only ever used with that host.
         let issuer = crate::services::connect::client::cache::issuing_api(
@@ -1304,9 +1306,14 @@ impl App {
         let save = Task::perform(
             async move {
                 use crate::services::connect::client::cache::{
-                    persist_served_tokens_with_scrub_epoch, ConnectCache, ConnectCacheError,
+                    persist_served_tokens_with_session_guard, ConnectCache, ConnectCacheError,
                 };
                 let saved = async {
+                    if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(ConnectCacheError::Unexpected(
+                            "Connect Cube session ended before cache write started".into(),
+                        ));
+                    }
                     if crate::services::connect::client::cache::current_token_scrub_epoch(
                         &network_dir,
                     ) != scrub_epoch
@@ -1331,13 +1338,14 @@ impl App {
                         Err(ConnectCacheError::NotFound) => ConnectCache::default(),
                         Err(e) => return Err(e),
                     };
-                    persist_served_tokens_with_scrub_epoch(
+                    persist_served_tokens_with_session_guard(
                         &network_dir,
                         &email,
                         &tokens,
                         &snapshot,
                         issuer.as_deref(),
                         scrub_epoch,
+                        &cancelled,
                     )
                     .await
                 }
@@ -1377,9 +1385,11 @@ impl App {
             return Task::none();
         }
         if !saved {
+            self.served_session_save_cancel = None;
             self.served_session = ServedSession::Failed;
             return self.set_signer_pipeline_start(cache::SignerPipelineStart::Failed);
         }
+        self.served_session_save_cancel = None;
         self.served_session = ServedSession::Saved {
             email: email.clone(),
             refresh_token: tokens.refresh_token.clone(),
@@ -1465,10 +1475,14 @@ impl ConnectCacheScrubTarget {
     }
 
     pub(super) fn bump_epoch(&self) {
-        crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
-            &self.datadir,
-            self.chains.iter().copied(),
-        );
+        // Session-end must compare under the cache lock before invalidating
+        // pending writes. Only deliberate sign-out invalidates them eagerly.
+        if self.mode == crate::app::state::connect::ConnectSessionEndMode::DeliberateSignOut {
+            crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
+                &self.datadir,
+                self.chains.iter().copied(),
+            );
+        }
     }
 
     pub(super) fn into_task(self) -> Task<Message> {

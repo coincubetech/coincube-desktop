@@ -2726,10 +2726,12 @@ impl Home {
             && (was_authenticated || explicit_logout || panel_session_cleared)
         {
             let datadir = self.datadir_path.clone();
-            crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
-                &datadir,
-                crate::chain::ChainId::ALL,
-            );
+            if deliberate_sign_out {
+                crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
+                    &datadir,
+                    crate::chain::ChainId::ALL,
+                );
+            }
             Task::future(async move {
                 match session_end_mode {
                     app::state::connect::ConnectSessionEndMode::DeliberateSignOut => {

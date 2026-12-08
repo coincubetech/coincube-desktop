@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 use tokio::fs::OpenOptions;
@@ -446,6 +446,7 @@ pub async fn update_connect_cache(
 enum CacheUpdateGuard<'a> {
     LoginSnapshot(&'a ConnectCache),
     RestoreSnapshot(&'a ConnectCache),
+    ServedSnapshot(&'a ConnectCache, &'a AtomicBool),
     RefreshToken(&'a str),
 }
 
@@ -580,6 +581,30 @@ pub async fn persist_served_tokens_with_scrub_epoch(
     .await
 }
 
+/// A Cube-local cancellation guard, checked before opening the cache and under
+/// its write lock. Teardown cancels this save without invalidating another
+/// Cube's pending refresh in the same chain folder.
+pub async fn persist_served_tokens_with_session_guard(
+    network_dir: &NetworkDirectory,
+    email: &str,
+    tokens: &AccessTokenResponse,
+    started_from: &ConnectCache,
+    issuer: Option<&str>,
+    expected_scrub_epoch: u64,
+    cancelled: &AtomicBool,
+) -> Result<AccessTokenResponse, ConnectCacheError> {
+    update_connect_cache_inner(
+        network_dir,
+        tokens,
+        email,
+        CacheAccountAction::Activate,
+        Some(CacheUpdateGuard::ServedSnapshot(started_from, cancelled)),
+        Issuer::Set(issuer),
+        Some(expected_scrub_epoch),
+    )
+    .await
+}
+
 /// A foreground OTP login may complete after another login. Its snapshot is
 /// taken before OTP verification and checked under the cache write lock.
 pub async fn update_connect_cache_for_login(
@@ -631,6 +656,13 @@ async fn update_connect_cache_inner(
     issuer: Issuer<'_>,
     expected_scrub_epoch: Option<u64>,
 ) -> Result<AccessTokenResponse, ConnectCacheError> {
+    if matches!(&guard, Some(CacheUpdateGuard::ServedSnapshot(_, cancelled))
+        if cancelled.load(Ordering::SeqCst))
+    {
+        return Err(ConnectCacheError::Unexpected(
+            "Connect Cube session ended before cache write started".into(),
+        ));
+    }
     if let Some(expected) = expected_scrub_epoch {
         if current_token_scrub_epoch(network_dir) != expected {
             return Err(ConnectCacheError::Unexpected(
@@ -731,6 +763,18 @@ fn validate_cache_update_guard(
     guard: Option<CacheUpdateGuard<'_>>,
 ) -> Result<(), ConnectCacheError> {
     match guard {
+        Some(CacheUpdateGuard::ServedSnapshot(snapshot, cancelled)) => {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(ConnectCacheError::Unexpected(
+                    "Connect Cube session ended before cache write committed".into(),
+                ));
+            }
+            return validate_cache_update_guard(
+                cache,
+                email,
+                Some(CacheUpdateGuard::RestoreSnapshot(snapshot)),
+            );
+        }
         Some(CacheUpdateGuard::LoginSnapshot(started_from)) => {
             let before = started_from.accounts.iter().find(|a| a.email == *email);
             let now = cache.accounts.iter().find(|a| a.email == *email);
@@ -906,9 +950,9 @@ pub async fn discard_device_id_in_chain_folders(
 /// cache's currently active account) in `network_dir`'s `connect.json` when the
 /// matching entry was issued by `expected_issuer`.
 ///
-/// Advances `network_dir`'s scrub epoch both on missing files and while holding
-/// the cache file write lock so no concurrent in-flight token save can restore
-/// scrubbed tokens.
+/// Deliberate sign-out advances the scrub epoch even on missing files.
+/// Session-end advances it only after matching the ending tokens, under the
+/// write lock, so stale teardown cannot abort another session's pending save.
 async fn clear_tokens_locked(
     network_dir: &NetworkDirectory,
     email: Option<&str>,
@@ -919,7 +963,9 @@ async fn clear_tokens_locked(
     path.push(CONNECT_CACHE_FILENAME);
 
     if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
-        bump_token_scrub_epoch(network_dir);
+        if ending_tokens.is_none() {
+            bump_token_scrub_epoch(network_dir);
+        }
         return Ok(false);
     }
 
@@ -930,9 +976,9 @@ async fn clear_tokens_locked(
         .await
         .map_err(|e| ConnectCacheError::ReadingFile(format!("Locking file: {:?}", e)))?;
 
-    // Bump under the write lock so any in-flight writer waiting on this lock
-    // observes the new epoch and aborts instead of writing stale tokens back.
-    bump_token_scrub_epoch(network_dir);
+    if ending_tokens.is_none() {
+        bump_token_scrub_epoch(network_dir);
+    }
 
     let mut file_content = Vec::new();
     file.read_to_end(&mut file_content)
@@ -978,6 +1024,8 @@ async fn clear_tokens_locked(
         if !access_matches && !refresh_matches {
             return Ok(false);
         }
+        // Compare and invalidate pending writes under the same write lock.
+        bump_token_scrub_epoch(network_dir);
     }
 
     let mut changed = false;
@@ -2939,6 +2987,130 @@ mod tests {
             accounts: vec![alice_btc.clone()],
         };
         assert!(single_scrubbed.active_account().is_none());
+    }
+
+    #[tokio::test]
+    async fn served_save_cancelled_while_waiting_for_the_cache_lock_writes_nothing() {
+        use fs4::fs_std::FileExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for cancel in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = NetworkDirectory::new(root.path().to_path_buf());
+            let email = "alice@example.com";
+            write_cache(&dir, &[(email, None)]);
+            let snapshot = ConnectCache::from_file(&dir).unwrap();
+            let original = Account::from_cache(&dir, email).unwrap().unwrap().tokens;
+            let epoch = super::current_token_scrub_epoch(&dir);
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.path().join(CONNECT_CACHE_FILENAME))
+                .unwrap();
+            held.lock_exclusive().unwrap();
+            let cancelled = AtomicBool::new(false);
+            let saved = tokens("served");
+            let save = super::persist_served_tokens_with_session_guard(
+                &dir, email, &saved, &snapshot, None, epoch, &cancelled,
+            );
+            tokio::pin!(save);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut save)
+                    .await
+                    .is_err(),
+                "the pending save must wait for the held cache lock"
+            );
+            cancelled.store(cancel, Ordering::SeqCst);
+            drop(held);
+            assert_eq!(save.await.is_ok(), !cancel);
+            let after = Account::from_cache(&dir, email).unwrap().unwrap().tokens;
+            assert_eq!(
+                after.access_token.as_str(),
+                if cancel {
+                    original.access_token.as_str()
+                } else {
+                    saved.access_token.as_str()
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unidentified_session_end_on_a_missing_cache_allows_a_pending_login() {
+        use crate::chain::ChainId;
+        use crate::dir::CoincubeDirectory;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let dir = datadir.network_directory(ChainId::Bitcoin);
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let epoch = super::current_token_scrub_epoch(&dir);
+        assert!(super::clear_tokens_in_chain_folders_for_session_end(
+            &datadir,
+            None,
+            [ChainId::Bitcoin],
+            None,
+            None,
+            None,
+        )
+        .await
+        .is_empty());
+        super::update_connect_cache_for_login_with_scrub_epoch(
+            &dir,
+            &tokens("new-login"),
+            "alice@example.com",
+            &ConnectCache::default(),
+            epoch,
+        )
+        .await
+        .expect("an unidentified old session cannot invalidate a pending login");
+        assert_eq!(
+            Account::from_cache(&dir, "alice@example.com")
+                .unwrap()
+                .unwrap()
+                .tokens
+                .access_token,
+            "new-login-access"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_session_end_allows_newer_session_refresh_to_persist() {
+        use crate::chain::ChainId;
+        use crate::dir::CoincubeDirectory;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let dir = datadir.network_directory(ChainId::Bitcoin);
+        let email = "alice@example.com";
+        write_cache(&dir, &[(email, None)]);
+        let saved = Account::from_cache(&dir, email).unwrap().unwrap().tokens;
+        let epoch = super::current_token_scrub_epoch(&dir);
+
+        assert!(super::clear_tokens_in_chain_folders_for_session_end(
+            &datadir,
+            Some(email),
+            [ChainId::Bitcoin],
+            None,
+            Some("old-access"),
+            Some("old-refresh"),
+        )
+        .await
+        .is_empty());
+
+        let refreshed = tokens("newer-refreshed");
+        super::persist_refreshed_tokens_with_scrub_epoch(
+            &dir,
+            email,
+            &saved.refresh_token,
+            &refreshed,
+            epoch,
+        )
+        .await
+        .expect("stale teardown must not abort the newer session's pending refresh");
+        let after = Account::from_cache(&dir, email).unwrap().unwrap().tokens;
+        assert_eq!(after.access_token, refreshed.access_token);
+        assert_eq!(after.refresh_token, refreshed.refresh_token);
     }
 
     #[tokio::test]

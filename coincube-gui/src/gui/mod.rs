@@ -8629,6 +8629,61 @@ mod stale_session_compare_and_clear_tests {
     }
 
     #[test]
+    fn session_end_messages_preserve_only_newer_pending_refreshes() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                for from_app in [true, false] {
+                    for (ending_access, is_stale) in [(STALE_ACCESS, true), (NEW_ACCESS, false)] {
+                        let root = tempfile::tempdir().unwrap();
+                        seed_caches(root.path());
+                        store_saved_session();
+                        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+                        let epochs: Vec<_> = ChainId::ALL
+                            .iter()
+                            .map(|chain| {
+                                crate::services::connect::client::cache::current_token_scrub_epoch(
+                                    &datadir.network_directory(*chain),
+                                )
+                            })
+                            .collect();
+                        let mut gui = if from_app {
+                            app_home_gui(root.path(), ending_access)
+                        } else {
+                            home_pair_gui(root.path(), ending_access)
+                        };
+                        let task = if from_app {
+                            gui.reviewer_account(1, ConnectAccountMessage::SessionRevokedLogOut)
+                        } else {
+                            gui.reviewer_home_account(1, ConnectAccountMessage::SessionRevokedLogOut)
+                        };
+                        drain(task).await;
+                        for (chain, epoch) in ChainId::ALL.iter().copied().zip(epochs) {
+                            let dir = datadir.network_directory(chain);
+                            let refreshed = AccessTokenResponse {
+                                access_token: "rotated-access".into(),
+                                refresh_token: "rotated-refresh".into(),
+                                expires_at: 3000,
+                            };
+                            let result = crate::services::connect::client::cache::persist_refreshed_tokens_with_scrub_epoch(
+                                &dir, EMAIL, NEW_REFRESH, &refreshed, epoch,
+                            )
+                            .await;
+                            assert_eq!(result.is_ok(), is_stale, "app={from_app} {chain:?}: {result:?}");
+                            let saved = Account::from_cache(&dir, EMAIL).unwrap().unwrap().tokens;
+                            assert_eq!(saved.access_token, if is_stale { "rotated-access" } else { "" });
+                        }
+                        drop(gui);
+                    }
+                }
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
+    }
+
+    #[test]
     fn a_stale_app_session_end_preserves_the_new_session_and_home() {
         run_test(|| {
             let _guard = app::session::test_guard();
