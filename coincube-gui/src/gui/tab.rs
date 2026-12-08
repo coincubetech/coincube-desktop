@@ -10352,10 +10352,9 @@ mod duress_wipe_target_tests {
         // and emits `home::ViewMessage::Check` so hidden Real Cubes reappear immediately.
         queue.clear().unwrap();
         let stale = super::SilentDecoyCheck::new(&DuressLocalState::load(&root).unwrap());
-        crate::services::duress::remote_lock_written(
-            &root,
-            crate::services::duress::lock_event_arrived(),
-        );
+        // The activation arrived after the status observation. Its worker
+        // has not touched the state file yet.
+        crate::services::duress::remote_lock_arrived(&root);
         let _ = tab.update(super::Message::SilentDecoyDuressChecked(
             datadir.clone(),
             stale,

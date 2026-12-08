@@ -124,6 +124,17 @@ pub(crate) fn readable_store_path(root: &Path, legacy_name: &str, current_name: 
     current
 }
 
+/// If migration renames the selected legacy file before it is opened, read
+/// the current file. Permission and format errors must still reach the caller.
+fn read_store_bytes(selected: &Path, current: &Path) -> io::Result<Vec<u8>> {
+    match std::fs::read(selected) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && selected != current => {
+            std::fs::read(current)
+        }
+        result => result,
+    }
+}
+
 /// See [`readable_store_path`]; the wipe journal's pair.
 pub(crate) fn readable_journal_path(root: &Path) -> PathBuf {
     readable_store_path(root, LEGACY_WIPE_JOURNAL_FILE, journal::WIPE_JOURNAL_FILE)
@@ -381,7 +392,7 @@ impl DuressLocalState {
     pub fn load(coincube_dir: &Path) -> io::Result<Self> {
         migrate_legacy_root_files(coincube_dir);
         let path = readable_store_path(coincube_dir, LEGACY_DURESS_STATE_FILE, DURESS_STATE_FILE);
-        match std::fs::read(path) {
+        match read_store_bytes(&path, &Self::path(coincube_dir)) {
             Ok(bytes) => {
                 let plain = cipher::open_json(coincube_dir, &bytes)?;
                 serde_json::from_slice(&plain)
@@ -849,9 +860,8 @@ pub(crate) fn admitted_decoy_cube_id(root: &Path) -> Option<String> {
 /// How many remote locks and clears have arrived in this process.
 static LOCK_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The latest remote lock written to each data directory's state file, as
-/// its [`LockEventOrder`].
-static REMOTE_LOCKS_WRITTEN: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
+/// The latest remote activation received for each data directory.
+static REMOTE_LOCKS_ARRIVED: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// When a remote lock or clear arrived, relative to the others. Each one is
@@ -865,38 +875,57 @@ pub(crate) fn lock_event_arrived() -> LockEventOrder {
     LockEventOrder(LOCK_EVENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
 }
 
-/// Records that the remote lock that arrived as `order` is being written to
-/// `root`'s state file. Called holding [`lock_state_file`], before the write,
-/// so a write that then fails still holds back an older clear: the lock
-/// screen's own persist follows it.
-pub(crate) fn remote_lock_written(root: &Path, order: LockEventOrder) {
-    let mut written = REMOTE_LOCKS_WRITTEN
+/// Record arrival before handing the activation to its persistence task. An
+/// older clear must yield even if that task has not run or its write fails.
+pub(crate) fn remote_lock_arrived(root: &Path) {
+    let mut arrived = REMOTE_LOCKS_ARRIVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let latest = written.entry(root.to_path_buf()).or_insert(0);
-    *latest = (*latest).max(order.0);
+    arrived.insert(root.to_owned(), lock_event_arrived().0);
 }
 
-/// Whether the remote clear that arrived as `order` may still lift `root`'s
-/// lock. False once a remote lock that arrived after it has been written:
-/// that lock is the newer, and clearing would leave the device unlocked on
-/// disk under a lock the server still holds.
-///
-/// Called holding [`lock_state_file`], immediately before the write. Only a
-/// clear yields this way. A lock is always written, as it always was, even
-/// after a clear that arrived later: that errs toward locked, and the lock
-/// screen's check of the server lifts it.
+/// Whether a clear or status observation is newer than the last activation.
+/// Called under [`lock_state_file`] immediately before applying a clear.
 pub(crate) fn remote_clear_is_current(root: &Path, order: LockEventOrder) -> bool {
-    let written = REMOTE_LOCKS_WRITTEN
+    let arrived = REMOTE_LOCKS_ARRIVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    written.get(root).copied().unwrap_or(0) < order.0
+    arrived.get(root).copied().unwrap_or(0) < order.0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn reader_follows_legacy_file_moved_after_path_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        for (legacy, current) in [
+            (LEGACY_DEVICE_KEY_FILE, cipher::DEVICE_KEY_FILE),
+            (LEGACY_DURESS_QUEUE_FILE, DURESS_QUEUE_FILE),
+            (LEGACY_DURESS_STATE_FILE, DURESS_STATE_FILE),
+        ] {
+            let current_path = dir.path().join(current);
+            std::fs::write(dir.path().join(legacy), b"original").unwrap();
+            let selected = readable_store_path(dir.path(), legacy, current);
+            std::fs::rename(&selected, &current_path).unwrap();
+            assert_eq!(
+                read_store_bytes(&selected, &current_path).unwrap(),
+                b"original"
+            );
+            std::fs::remove_file(&current_path).unwrap();
+            assert_eq!(
+                read_store_bytes(&selected, &current_path)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+            std::fs::create_dir(&selected).unwrap();
+            std::fs::write(&current_path, b"other").unwrap();
+            assert!(read_store_bytes(&selected, &current_path).is_err());
+        }
+    }
 
     fn sample_state() -> DuressLocalState {
         DuressLocalState {

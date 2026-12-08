@@ -89,7 +89,7 @@ impl DuressQueue {
         super::migrate_legacy_root_files(dir);
         let path =
             super::readable_store_path(dir, super::LEGACY_DURESS_QUEUE_FILE, DURESS_QUEUE_FILE);
-        let bytes = match std::fs::read(path) {
+        let bytes = match super::read_store_bytes(&path, self.path.as_path()) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),

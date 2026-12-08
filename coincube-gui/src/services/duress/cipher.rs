@@ -60,7 +60,7 @@ impl DeviceKey {
             super::LEGACY_DEVICE_KEY_FILE,
             DEVICE_KEY_FILE,
         );
-        match std::fs::read(&path) {
+        match super::read_store_bytes(&path, &Self::path(coincube_dir)) {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
                 let key: [u8; KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
