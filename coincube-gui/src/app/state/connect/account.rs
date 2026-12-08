@@ -28,7 +28,8 @@ use crate::{
 use super::delete_account::{deletion_failure, DeleteAccountState, DELETE_ACCOUNT_POLICY_URL};
 use super::your_name::{save_failure, YourNameState};
 use super::{
-    delete_connect_secret, read_connect_secret, write_connect_secret, CONNECT_KEYRING_USER,
+    delete_connect_secret, read_connect_secret, write_connect_secret, ConnectSessionEndMode,
+    CONNECT_KEYRING_USER,
 };
 
 /// Stored session for per-cube auto-connect
@@ -1576,6 +1577,16 @@ pub struct ConnectAccountPanel {
     /// cold start, so a 401 rejection before `SessionLoaded` still identifies
     /// the account whose `connect.json` tokens must be scrubbed.
     pending_restore_email: Option<String>,
+    /// The refresh token currently being checked. A rejection can arrive when
+    /// there is no panel access token, so retain this identity until teardown.
+    pending_refresh_token: Option<String>,
+    /// A stream can end its saved session before this panel authenticates.
+    /// Retain that identity through the queued sign-out after the stream drops.
+    pending_session_end_tokens: Option<(Option<String>, Option<String>)>,
+    /// Actual clearing policy from this update, before App routing tears down
+    /// the bound client. A generation change alone cannot distinguish refusal
+    /// of a replacement login from the current session ending.
+    session_end_mode: Option<ConnectSessionEndMode>,
     /// Connect, not the user, signed this computer out. The GUI mirrors it
     /// to every tab; sign-in or Not now clears it.
     pub signed_out_by: Option<crate::app::SignedOutBy>,
@@ -1746,6 +1757,9 @@ impl ConnectAccountPanel {
             error: None,
             unverified: None,
             pending_restore_email: None,
+            pending_refresh_token: None,
+            pending_session_end_tokens: None,
+            session_end_mode: None,
             signed_out_by: None,
             session_generation: 0,
             session_changes: Default::default(),
@@ -1977,7 +1991,8 @@ impl ConnectAccountPanel {
     /// Discard this tab's account memory without touching the shared keyring.
     pub(crate) fn detach_local_session(&mut self) {
         self.admitted_client = true; // clear_session must not delete another tab's new login.
-        self.clear_session();
+        self.shared_client = false;
+        self.clear_session(ConnectSessionEndMode::PreserveSavedSession);
         self.admitted_reopen_required = false;
         self.step = ConnectFlowStep::Login {
             email: String::new(),
@@ -1986,9 +2001,9 @@ impl ConnectAccountPanel {
         self.invalidate_auth();
     }
 
-    pub fn revoke_admitted_client(&mut self) {
+    pub(crate) fn revoke_admitted_client(&mut self, mode: ConnectSessionEndMode) {
         if self.admitted_client {
-            self.clear_session();
+            self.clear_session(mode);
         }
         // App calls this after auth failure too, when clear_session has already
         // dropped the admitted flag. Revocation is sticky for this Cube instance.
@@ -2021,6 +2036,8 @@ impl ConnectAccountPanel {
         // An adopted session supersedes one that was waiting on the network.
         self.unverified = None;
         self.pending_restore_email = None;
+        self.pending_refresh_token = None;
+        self.pending_session_end_tokens = None;
         self.user = None;
         self.plan = None;
         self.features = None;
@@ -2059,6 +2076,18 @@ impl ConnectAccountPanel {
     pub(crate) fn forget_shared_session_for_logout(&self) {
         if self.shared_client {
             self.clear_keyring_session();
+        }
+    }
+
+    /// The Home tab whose shared session Connect ended clears the saved
+    /// sign-in only if it is still that session.
+    pub(crate) fn forget_shared_session_for_session_end(&self) {
+        if self.shared_client {
+            let (access_token, refresh_token) = self.ending_session_tokens();
+            self.clear_keyring_session_for_session_end(
+                access_token.as_deref(),
+                refresh_token.as_deref(),
+            );
         }
     }
 
@@ -2361,7 +2390,8 @@ impl ConnectAccountPanel {
                     self.your_name.save_finished(result, seq)
                 {
                     log::warn!("[CONNECT] your name: session rejected; signing out");
-                    let logout = self.log_out_connect_account(false);
+                    let logout =
+                        self.log_out_connect_account(false, ConnectSessionEndMode::SessionEnded);
                     return iced::Task::batch([
                         iced::Task::done(Message::ConnectSignedOutBy(
                             crate::app::SignedOutBy::SessionEnded,
@@ -2405,6 +2435,72 @@ impl ConnectAccountPanel {
             .map(|session| session.login.refresh_token)
     }
 
+    /// Identity of the session being torn down, captured before its client and
+    /// cold-start restoration state are cleared.
+    pub(crate) fn ending_session_tokens(&self) -> (Option<String>, Option<String>) {
+        let access_token = self
+            .client
+            .token()
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned);
+        let refresh_token = access_token
+            .as_deref()
+            .and_then(|token| self.saved_refresh_token_for(token))
+            .or_else(|| self.pending_refresh_token.clone());
+        if access_token.is_none() && refresh_token.is_none() {
+            return self.pending_session_end_tokens.clone().unwrap_or_default();
+        }
+        (access_token, refresh_token)
+    }
+
+    pub(crate) fn retain_stream_session_end_tokens(
+        &mut self,
+        access_token: Option<String>,
+        refresh_token: Option<String>,
+    ) {
+        self.pending_session_end_tokens = Some((access_token, refresh_token));
+    }
+
+    fn saved_session_matches(
+        saved: &StoredSession,
+        access_token: Option<&str>,
+        refresh_token: Option<&str>,
+    ) -> bool {
+        let access_matches = access_token.is_some_and(|ending| {
+            !ending.is_empty() && !saved.login.token.is_empty() && saved.login.token == ending
+        });
+        let refresh_matches = refresh_token.is_some_and(|ending| {
+            !ending.is_empty()
+                && !saved.login.refresh_token.is_empty()
+                && saved.login.refresh_token == ending
+        });
+        access_matches || refresh_matches
+    }
+
+    /// A stale revoked session is local to its origin tab. With no saved
+    /// session there is no newer login to protect, so retain the broadcast.
+    pub(crate) fn session_end_matches_saved_session(&self) -> bool {
+        let Some(saved) = load_session_from_keyring() else {
+            return true;
+        };
+        let (access_token, refresh_token) = self.ending_session_tokens();
+        Self::saved_session_matches(&saved, access_token.as_deref(), refresh_token.as_deref())
+    }
+
+    fn clear_keyring_session_for_session_end(
+        &self,
+        access_token: Option<&str>,
+        refresh_token: Option<&str>,
+    ) {
+        super::delete_connect_secret_if(CONNECT_KEYRING_USER, |bytes| {
+            serde_json::from_slice::<StoredSession>(bytes)
+                .ok()
+                .is_some_and(|saved| {
+                    Self::saved_session_matches(&saved, access_token, refresh_token)
+                })
+        });
+    }
+
     fn save_session_to_keyring(&self, session: &StoredSession) {
         let bytes = match serde_json::to_vec(session) {
             Ok(b) => b,
@@ -2430,6 +2526,8 @@ impl ConnectAccountPanel {
         epoch: u64,
         new_login: bool,
     ) -> iced::Task<Message> {
+        self.pending_refresh_token = None;
+        self.pending_session_end_tokens = None;
         self.save_session_to_keyring(&session);
         self.client.set_token(&session.login.token);
         self.accepted_auth_revision = self.accepted_auth_revision.wrapping_add(1);
@@ -2472,6 +2570,7 @@ impl ConnectAccountPanel {
     }
 
     pub fn update_message(&mut self, msg: ConnectAccountMessage) -> iced::Task<Message> {
+        self.session_end_mode = None;
         if self.admitted_reopen_required {
             return iced::Task::none();
         }
@@ -2525,10 +2624,14 @@ impl ConnectAccountPanel {
             }
             // A replacement login needs backend admission, not merely a new
             // panel token. Refuse before OTP I/O or global keyring persistence.
-            self.revoke_admitted_client();
+            self.revoke_admitted_client(ConnectSessionEndMode::PreserveSavedSession);
             return iced::Task::none();
         }
         self.dispatch_message(msg)
+    }
+
+    pub(crate) fn take_session_end_mode(&mut self) -> Option<ConnectSessionEndMode> {
+        self.session_end_mode.take()
     }
 
     fn dispatch_message(&mut self, msg: ConnectAccountMessage) -> iced::Task<Message> {
@@ -2859,9 +2962,11 @@ impl ConnectAccountPanel {
                 self.review_sign_out = show && self.user.is_some();
             }
 
-            ConnectAccountMessage::LogOut => return self.log_out_connect_account(true),
+            ConnectAccountMessage::LogOut => {
+                return self.log_out_connect_account(true, ConnectSessionEndMode::DeliberateSignOut)
+            }
             ConnectAccountMessage::SessionRevokedLogOut => {
-                return self.log_out_connect_account(false);
+                return self.log_out_connect_account(false, ConnectSessionEndMode::SessionEnded);
             }
             _ => {}
         }
@@ -3471,7 +3576,8 @@ impl ConnectAccountPanel {
             }
             Err((error, auth_error)) => {
                 if auth_error {
-                    let logout = self.log_out_connect_account(false);
+                    let logout =
+                        self.log_out_connect_account(false, ConnectSessionEndMode::SessionEnded);
                     return iced::Task::batch([
                         iced::Task::done(Message::ConnectSignedOutBy(
                             crate::app::SignedOutBy::SessionEnded,
@@ -3486,6 +3592,7 @@ impl ConnectAccountPanel {
     }
 
     fn refresh_connect_session(&mut self, refresh_token: String) -> iced::Task<Message> {
+        self.pending_refresh_token = Some(refresh_token.clone());
         let client = self.client.clone();
         let epoch = self.auth_epoch;
         let previous_refresh_token = refresh_token.clone();
@@ -3899,11 +4006,15 @@ impl ConnectAccountPanel {
 
     /// Local-only teardown for sibling tabs reacting to a global sign-out
     /// broadcast (never calls `POST /api/v1/auth/logout`).
-    pub(crate) fn log_out_locally(&mut self) -> iced::Task<Message> {
-        self.log_out_connect_account(false)
+    pub(crate) fn log_out_locally(&mut self, mode: ConnectSessionEndMode) -> iced::Task<Message> {
+        self.log_out_connect_account(false, mode)
     }
 
-    fn log_out_connect_account(&mut self, revoke_server: bool) -> iced::Task<Message> {
+    fn log_out_connect_account(
+        &mut self,
+        revoke_server: bool,
+        mode: ConnectSessionEndMode,
+    ) -> iced::Task<Message> {
         let was_logged_in = self.user.is_some();
         // Best-effort server-side revocation (`POST /api/v1/auth/logout`)
         // strictly on explicit user sign-out, before `clear_session` drops the
@@ -3916,7 +4027,7 @@ impl ConnectAccountPanel {
             && (!self.admitted_client || self.shared_client)
             && self.client.token().is_some())
         .then(|| self.client.clone());
-        self.clear_session();
+        self.clear_session(mode);
         self.step = ConnectFlowStep::Login {
             email: String::new(),
             loading: false,
@@ -5388,7 +5499,7 @@ impl ConnectAccountPanel {
                 // session_generation so stale async results are ignored,
                 // drops the JWT client, keyring session, and cached
                 // user/plan) so the next Init doesn't restore it.
-                self.clear_session();
+                self.clear_session(ConnectSessionEndMode::SessionEnded);
                 // Settled, not retryable: the session is gone, so the
                 // card offers no "Try again" — signing in is the only
                 // way forward.
@@ -5531,7 +5642,7 @@ impl ConnectAccountPanel {
     /// signed-out notice.
     fn deletion_session_ended(&mut self) -> iced::Task<Message> {
         log::warn!("[CONNECT] account deletion: session rejected; signing out");
-        let logout = self.log_out_connect_account(false);
+        let logout = self.log_out_connect_account(false, ConnectSessionEndMode::SessionEnded);
         iced::Task::batch([
             iced::Task::done(Message::ConnectSignedOutBy(
                 crate::app::SignedOutBy::SessionEnded,
@@ -6110,12 +6221,18 @@ impl ConnectAccountPanel {
     /// Does NOT set `self.step` — the caller picks the destination (Login, an
     /// error screen, etc.). Shared by `LogOut` and the duress-gate 401 path so
     /// a rejected session can't leave stale state behind for the next `Init`.
-    fn clear_session(&mut self) {
+    fn clear_session(&mut self, mode: ConnectSessionEndMode) {
+        self.session_end_mode = Some(mode);
+        let (ending_access_token, ending_refresh_token) = self.ending_session_tokens();
+        // An admitted or shared panel never owned the saved sign-in; the Home
+        // tab that did clears it through `forget_shared_session_*`.
+        let owns_saved_session = !self.admitted_client;
         self.auth_commit_pending = false;
         self.awaiting_session_load = false;
         self.unverified = None;
         self.pending_restore_email = None;
-        let owns_saved_session = !self.admitted_client;
+        self.pending_refresh_token = None;
+        self.pending_session_end_tokens = None;
         self.session_generation += 1;
         self.session_changed();
         self.user = None;
@@ -6163,8 +6280,14 @@ impl ConnectAccountPanel {
             d.zeroize_secrets();
         }
         self.scrub_recovery_passphrase();
-        if owns_saved_session {
-            self.clear_keyring_session();
+        match mode {
+            _ if !owns_saved_session => {}
+            ConnectSessionEndMode::DeliberateSignOut => self.clear_keyring_session(),
+            ConnectSessionEndMode::SessionEnded => self.clear_keyring_session_for_session_end(
+                ending_access_token.as_deref(),
+                ending_refresh_token.as_deref(),
+            ),
+            ConnectSessionEndMode::PreserveSavedSession => {}
         }
         self.admitted_client = false;
         self.shared_client = false;
@@ -15238,6 +15361,29 @@ mod unverified_session_tests {
         }
     }
 
+    fn fixture_client(token: &str) -> CoincubeClient {
+        let mut client = CoincubeClient::for_test("http://127.0.0.1:1");
+        client.set_token(token);
+        client
+    }
+
+    fn store_tokens(access_token: &str, refresh_token: &str) {
+        let session = StoredSession {
+            login: LoginResponse {
+                requires_2fa: false,
+                token: access_token.into(),
+                refresh_token: refresh_token.into(),
+                user: User {
+                    id: 7,
+                    email: "alex@example.test".into(),
+                    email_verified: Some(true),
+                    display_name: None,
+                },
+            },
+        };
+        write_connect_secret(CONNECT_KEYRING_USER, &serde_json::to_vec(&session).unwrap()).unwrap();
+    }
+
     fn store_session(email: &str) {
         let session = StoredSession {
             login: LoginResponse {
@@ -15410,6 +15556,110 @@ mod unverified_session_tests {
         assert!(saw_logout, "a refused refresh logs the account out");
         drop(panel.update_message(ConnectAccountMessage::SessionRevokedLogOut));
         assert_eq!(panel.unverified, None);
+    }
+
+    #[test]
+    fn session_revocation_deletes_only_the_matching_keyring_session() {
+        for (ending_access, keeps_newer_saved) in
+            [("stale-access", true), ("synthetic-access", false)]
+        {
+            delete_connect_secret(CONNECT_KEYRING_USER);
+            let _clear = ClearSession;
+            store_tokens("synthetic-access", "synthetic-refresh");
+            let saved = read_connect_secret(CONNECT_KEYRING_USER);
+            let mut panel = ConnectAccountPanel::new();
+            panel.client = fixture_client(ending_access);
+            panel.step = ConnectFlowStep::Dashboard;
+
+            drop(panel.update_message(ConnectAccountMessage::SessionRevokedLogOut));
+
+            assert_eq!(
+                read_connect_secret(CONNECT_KEYRING_USER) == saved,
+                keeps_newer_saved,
+                "ending access: {ending_access}"
+            );
+            assert!(panel.client.token().is_none());
+        }
+    }
+
+    #[test]
+    fn a_rejected_refresh_compares_its_refresh_token_before_deleting_the_keyring() {
+        for (saved_is_rejected, keeps_saved) in [(false, true), (true, false)] {
+            delete_connect_secret(CONNECT_KEYRING_USER);
+            let _clear = ClearSession;
+            let mut panel = ConnectAccountPanel::new();
+            panel.step = ConnectFlowStep::CheckingSession;
+            drop(panel.update_message(ConnectAccountMessage::RefreshSession {
+                refresh_token: "rejected-refresh".into(),
+            }));
+            if saved_is_rejected {
+                store_tokens("new-saved-access", "rejected-refresh");
+            } else {
+                store_tokens("new-saved-access", "new-saved-refresh");
+            }
+            let saved = read_connect_secret(CONNECT_KEYRING_USER);
+
+            drop(panel.update_message(ConnectAccountMessage::SessionRevokedLogOut));
+
+            assert_eq!(
+                read_connect_secret(CONNECT_KEYRING_USER) == saved,
+                keeps_saved,
+                "saved is rejected session: {saved_is_rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn deliberate_sign_out_still_deletes_a_newer_keyring_session() {
+        delete_connect_secret(CONNECT_KEYRING_USER);
+        let _clear = ClearSession;
+        store_tokens("new-saved-access", "new-saved-refresh");
+        let mut panel = ConnectAccountPanel::new();
+        panel.install_shared_client(fixture_client("stale-access"));
+        panel.step = ConnectFlowStep::Dashboard;
+
+        // The origin Home tab forgets the shared session before signing out.
+        panel.forget_shared_session_for_logout();
+        drop(panel.update_message(ConnectAccountMessage::LogOut));
+
+        assert_eq!(read_connect_secret(CONNECT_KEYRING_USER), None);
+    }
+
+    #[test]
+    fn session_end_compare_clears_a_matching_shared_keyring_session() {
+        for (ending_access, keeps_saved) in [("stale-access", true), ("shared-access", false)] {
+            delete_connect_secret(CONNECT_KEYRING_USER);
+            let _clear = ClearSession;
+            store_tokens("shared-access", "shared-refresh");
+            let saved = read_connect_secret(CONNECT_KEYRING_USER);
+            let mut panel = ConnectAccountPanel::new();
+            panel.install_shared_client(fixture_client(ending_access));
+            panel.step = ConnectFlowStep::Dashboard;
+
+            // The origin Home tab's session-end path.
+            panel.forget_shared_session_for_session_end();
+            drop(panel.update_message(ConnectAccountMessage::SessionRevokedLogOut));
+
+            assert_eq!(
+                read_connect_secret(CONNECT_KEYRING_USER) == saved,
+                keeps_saved,
+                "ending access: {ending_access}"
+            );
+        }
+    }
+
+    #[test]
+    fn detaching_a_shared_session_preserves_the_keyring() {
+        delete_connect_secret(CONNECT_KEYRING_USER);
+        let _clear = ClearSession;
+        store_tokens("shared-access", "shared-refresh");
+        let saved = read_connect_secret(CONNECT_KEYRING_USER);
+        let mut panel = ConnectAccountPanel::new();
+        panel.install_shared_client(fixture_client("shared-access"));
+
+        panel.detach_local_session();
+
+        assert_eq!(read_connect_secret(CONNECT_KEYRING_USER), saved);
     }
 }
 
@@ -16823,7 +17073,7 @@ mod logout_revocation_tests {
         // 2. Sibling Home local-only teardown (`Home::on_global_connect_logout`).
         let tok_sibling = format!("tok-{}", uuid::Uuid::new_v4());
         let mut sibling_panel = signed_in_panel(&server, &tok_sibling);
-        drain_task(sibling_panel.log_out_locally()).await;
+        drain_task(sibling_panel.log_out_locally(ConnectSessionEndMode::DeliberateSignOut)).await;
         assert!(sibling_panel.client.token().is_none());
 
         // 3. Internal 401: AdmittedUserLoaded with auth_error == true.
