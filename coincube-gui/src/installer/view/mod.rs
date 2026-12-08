@@ -3567,14 +3567,16 @@ mod tests {
                 .operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
             assert!(
                 labels.0.iter().any(|(text, _)| text == "Set keys"),
-                "{template:?}"
+                "{:?}",
+                template
             );
             assert!(
                 !labels.0.iter().any(|(text, _)| matches!(
                     text.as_str(),
                     "Advanced settings" | "Descriptor type" | "Taproot"
                 )),
-                "{template:?}"
+                "{:?}",
+                template
             );
         }
     }
