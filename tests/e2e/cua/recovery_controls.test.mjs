@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { freshForeground, matchesProtectedSpend, nativeExportControl, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
+import { freshForeground, matchesProtectedSpend, nativeExportControl, nativeSavePanel, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -243,4 +243,19 @@ test('native save requires one observed enabled control in one window', () => {
   assert.throws(() => nativeExportControl(ax + '\n\t2 button ID: OKButton', 'OKButton', 'button'));
   assert.throws(() => nativeExportControl(ax + '\nWindow: "Another", App: COINCUBE QA.', 'OKButton', 'button'));
   assert.throws(() => nativeExportControl(ax + ', disabled', 'OKButton', 'button'));
+});
+
+
+test('identifies the native Save panel as a window or an attached sheet', () => {
+  for (const role of ['standard window', 'sheet']) {
+    const ax = `Window: "Save", App: COINCUBE QA.
+0 ${role} ID: save-panel
+	1 button ID: OKButton`;
+    assert.equal(nativeSavePanel(ax), 0);
+  }
+  const unrelated = 'Window: "Save", App: COINCUBE QA.\n0 sheet ID: open-panel';
+  assert.throws(() => nativeSavePanel(unrelated));
+  const ambiguous = unrelated + '\n1 sheet ID: save-panel\n2 standard window ID: save-panel';
+  assert.throws(() => nativeSavePanel(ambiguous));
+  assert.throws(() => nativeSavePanel(unrelated + '\n1 sheet ID: save-panel'));
 });

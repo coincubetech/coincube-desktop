@@ -538,6 +538,14 @@ impl KitFlow {
         &mut self,
         name: String,
     ) -> Option<impl std::future::Future<Output = Result<Option<String>, ()>>> {
+        self.begin_file_save_with(name, write_kit_file)
+    }
+
+    pub(crate) fn begin_file_save_with(
+        &mut self,
+        name: String,
+        write: fn(&Path, &[u8]) -> std::io::Result<()>,
+    ) -> Option<impl std::future::Future<Output = Result<Option<String>, ()>>> {
         if self.busy() {
             return None;
         }
@@ -563,7 +571,7 @@ impl KitFlow {
             };
             let path = handle.path().to_path_buf();
             let folder = folder_label(&path);
-            tokio::task::spawn_blocking(move || write_kit_file(&path, &bytes))
+            tokio::task::spawn_blocking(move || write(&path, &bytes))
                 .await
                 .map_err(|_| ())?
                 .map_err(|e| {
@@ -790,9 +798,13 @@ impl KitView<'_> {
 pub(crate) const KIT_BACK_ID: &str = "tenshu.create:kit-back";
 pub(crate) const KIT_CANCEL_ID: &str = "tenshu.create:kit-cancel";
 pub(crate) const KIT_PRIMARY_ID: &str = "tenshu.create:kit-primary";
+pub(crate) const KIT_PASSWORD_ID: &str = "tenshu.create:kit-password";
+pub(crate) const KIT_CONFIRM_ID: &str = "tenshu.create:kit-confirm";
+#[cfg(all(feature = "integration-tests", target_os = "macos"))]
+pub(crate) const KIT_ACK_ID: &str = "tenshu.create:kit-ack";
 const KIT_PASSWORD_ROW_ID: &str = "tenshu.create:kit-password-row";
 const KIT_CONNECT_ID: &str = "tenshu.create:kit-connect";
-const KIT_FILE_ID: &str = "tenshu.create:kit-file";
+pub(crate) const KIT_FILE_ID: &str = "tenshu.create:kit-file";
 const KIT_AGAIN_ID: &str = "tenshu.create:kit-again";
 
 fn flow<M: KitHostMessage>(msg: KitFlowMessage) -> M {
@@ -1198,6 +1210,7 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
     let show = view.kit.show_password;
 
     let input = TextInput::new("", pw.as_str())
+        .id(KIT_PASSWORD_ID)
         .on_input(|value| M::password(RecoveryKitMessage::PasswordChanged(Zeroizing::new(value))))
         .secure(!show)
         .size(14)
@@ -1237,6 +1250,7 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
         .push(caps)
         .push_maybe((typed && !strong).then(|| toned(CopyText::KitPwWeak.get(), Tone::Bad)));
     let confirm = TextInput::new("", view.confirm.as_str())
+        .id(KIT_CONFIRM_ID)
         .on_input(|value| M::password(RecoveryKitMessage::ConfirmChanged(Zeroizing::new(value))))
         .secure(!show)
         .size(14)
@@ -1264,21 +1278,23 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
             CopyText::KitPwCreate,
         )
     };
+    let acknowledgement = CheckBox::new(view.acknowledged)
+        .label(CopyText::IVeWrittenItDown.get())
+        .on_toggle(|v| M::password(RecoveryKitMessage::AcknowledgeToggled(v)))
+        .text_size(14)
+        .size(18)
+        .spacing(10)
+        .style(theme::checkbox::primary);
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    let acknowledgement =
+        Container::new(acknowledgement).id(iced::advanced::widget::Id::new(KIT_ACK_ID));
     let mut column = Column::new()
         .spacing(12)
         .push(crumb(view.mode, Some(CopyText::KitStepOf1)))
         .push(title(heading, Some(tip)))
         .push(body(detail.get()))
         .push(fields)
-        .push(
-            CheckBox::new(view.acknowledged)
-                .label(CopyText::IVeWrittenItDown.get())
-                .on_toggle(|v| M::password(RecoveryKitMessage::AcknowledgeToggled(v)))
-                .text_size(14)
-                .size(18)
-                .spacing(10)
-                .style(theme::checkbox::primary),
-        );
+        .push(acknowledgement);
     if let Some(error) = view.kit.error {
         column = column.push(alert(
             match error {

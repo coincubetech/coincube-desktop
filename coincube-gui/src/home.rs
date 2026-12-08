@@ -5719,10 +5719,12 @@ impl Home {
         //
         // The same goes for a kit file saved, or a kit sealed for Connect
         // (which registered the Cube): both are bound to this UUID.
-        if self.creation_kit_evidence.is_some()
+        let kit_bound = self.creation_kit_evidence.is_some()
             || self.creation_kit.file_saved()
-            || self.creation_kit.registration().is_some()
-        {
+            || self.creation_kit.registration().is_some();
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let kit_bound = kit_bound || self.is_initial_qa_kit();
+        if kit_bound {
             self.pending_cube_id = None;
         }
         self.scrub_creation_seed();
@@ -5736,7 +5738,7 @@ impl Home {
         self.creating_cube = false;
         self.error = None;
         // Back to the create form the user came from. `pending_cube_id` is
-        // kept unless a Kit was saved (above): a retry reuses the same UUID,
+        // kept until there is Kit or QA credential evidence: a retry reuses the UUID,
         // matching the existing failure path. A Cube opened later than its
         // creation would surprise the user, so a pending auto-open goes too.
         self.open_created_cube = None;
@@ -5791,8 +5793,22 @@ impl Home {
         let pending_bitcoin_import = self.pending_bitcoin_import.clone();
         let kit_records = self.creation_kit_records();
 
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let retain_qa_pin = self.is_initial_qa_kit();
+
         Task::perform(
             async move {
+                #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+                if retain_qa_pin
+                    && crate::qa_recovery_controls::retain_creation_credential(
+                        cube_id,
+                        crate::qa_recovery_controls::CreationCredential::Pin,
+                        pin.as_bytes(),
+                    ) != Some(true)
+                {
+                    return Err("Unable to retain the disposable QA PIN.".to_owned());
+                }
+
                 // Mint this Cube's device secret in the OS keystore
                 // BEFORE anything is written to disk.
                 //
@@ -6226,11 +6242,17 @@ impl Home {
                     _ => Stage::Unavailable,
                 };
             }
-            if matches!(
-                self.state,
-                State::CreationBackup(CreationBackupStep::Choice)
-            ) {
-                return Stage::CreateBackupChoice;
+            if let State::CreationBackup(step) = &self.state {
+                return match step {
+                    CreationBackupStep::Choice => Stage::CreateBackupChoice,
+                    CreationBackupStep::Kit(creation_kit::KitStep::Intro) => Stage::CreateKitIntro,
+                    CreationBackupStep::Kit(creation_kit::KitStep::Password) => {
+                        Stage::CreateKitPassword
+                    }
+                    CreationBackupStep::Kit(creation_kit::KitStep::File) => Stage::CreateKitFile,
+                    CreationBackupStep::Kit(creation_kit::KitStep::Done) => Stage::CreateKitDone,
+                    _ => Stage::Unavailable,
+                };
             }
             if self.showing_create_form() && !self.showing_import_or_restore() {
                 return Stage::CreateForm;
@@ -8100,6 +8122,12 @@ fn create_cube_form<'a>(
     // (BTC/Sats, Fiat/Bitcoin): left label = toggler off. Passkey sits on the
     // left because it is the default.
     if passkey_available {
+        let toggle = Toggler::new(!passkey_mode)
+            .on_toggle(|is_pin| ViewMessage::TogglePasskeyMode(!is_pin))
+            .width(50)
+            .style(theme::toggler::orange);
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let toggle = Container::new(toggle).id(Id::new(CREATE_PIN_MODE_ID));
         column = column.push(
             // Drawn on the page and inside the panel-filled journey sheet: keeps its outline (R4).
             card::outlined(
@@ -8109,12 +8137,7 @@ fn create_cube_form<'a>(
                     .push(text(localized_copy("Unlock method:")).bold())
                     .push(Space::new().width(Length::Fill))
                     .push(text("Passkey"))
-                    .push(
-                        Toggler::new(!passkey_mode)
-                            .on_toggle(|is_pin| ViewMessage::TogglePasskeyMode(!is_pin))
-                            .width(50)
-                            .style(theme::toggler::orange),
-                    )
+                    .push(toggle)
                     .push(text("PIN")),
             )
             .width(Length::Fill),
@@ -8127,6 +8150,7 @@ fn create_cube_form<'a>(
                 cube_name,
                 ViewMessage::CubeNameEdited,
             )
+            .id(CREATE_NAME_ID)
             .warning(localized_copy("Please enter a name"))
             .size(20)
             .padding(10),
@@ -8280,12 +8304,13 @@ fn create_cube_auth_fields<'a>(
                 .spacing(32)
                 .push(pin_field(
                     "Enter PIN:",
-                    pin.face_view_locked(locked).map(ViewMessage::PinInput),
+                    pin.face_view_locked_with_ids(locked, Some(CREATE_PIN_ENTRY_IDS))
+                        .map(ViewMessage::PinInput),
                 ))
                 .push(pin_field(
                     "Confirm PIN:",
                     pin_confirm
-                        .face_view_locked(locked)
+                        .face_view_locked_with_ids(locked, Some(CREATE_PIN_CONFIRM_IDS))
                         .map(ViewMessage::PinConfirmInput),
                 ))
                 .wrap()
@@ -8475,6 +8500,22 @@ impl CreationBackupHub {
         self.seed_confirmed || self.kit_saved
     }
 }
+
+pub(crate) const CREATE_NAME_ID: &str = "tenshu.create:cube-name";
+pub(crate) const CREATE_PIN_ENTRY_IDS: [&str; 4] = [
+    "tenshu.create:pin-entry:0",
+    "tenshu.create:pin-entry:1",
+    "tenshu.create:pin-entry:2",
+    "tenshu.create:pin-entry:3",
+];
+pub(crate) const CREATE_PIN_CONFIRM_IDS: [&str; 4] = [
+    "tenshu.create:pin-confirm:0",
+    "tenshu.create:pin-confirm:1",
+    "tenshu.create:pin-confirm:2",
+    "tenshu.create:pin-confirm:3",
+];
+#[cfg(all(feature = "integration-tests", target_os = "macos"))]
+pub(crate) const CREATE_PIN_MODE_ID: &str = "tenshu.create:pin-mode";
 
 const CREATE_BACKUP_SEED_ID: &str = "tenshu.create:backup-seed";
 const CREATE_BACKUP_KIT_ID: &str = "tenshu.create:backup-kit";
@@ -11396,8 +11437,22 @@ mod tests {
         assert_eq!(launcher, ["create_cube", "open_restore"]);
 
         let _ = home.update(Message::View(ViewMessage::ShowCreateCube(true)));
+        home.passkey_mode = false;
         let create = mapped_roles(home.qa_public_recovery_stage(), home.view()).await;
         assert!(create.contains(&"close_create"), "{:?}", create);
+        assert!(create.contains(&"create_name"), "{:?}", create);
+        for role in [
+            "create_pin_0",
+            "create_pin_1",
+            "create_pin_2",
+            "create_pin_3",
+            "create_pin_confirm_0",
+            "create_pin_confirm_1",
+            "create_pin_confirm_2",
+            "create_pin_confirm_3",
+        ] {
+            assert!(create.contains(&role), "{:?}", create);
+        }
         assert!(!create.contains(&"submit_create"));
 
         let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
