@@ -3110,19 +3110,13 @@ impl Tab {
         originated: bool,
         capability_revoked: bool,
     ) -> Task<Message> {
-        let clear_mode = if capability_revoked {
-            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
-        } else {
-            match &change {
-                AuthChange::LogOut => {
-                    crate::app::state::connect::ConnectSessionEndMode::DeliberateSignOut
-                }
-                AuthChange::SessionEnded => {
-                    crate::app::state::connect::ConnectSessionEndMode::SessionEnded
-                }
-                AuthChange::SignIn { .. } => {
-                    crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
-                }
+        use crate::app::state::connect::ConnectSessionEndMode;
+
+        let clear_mode = match (capability_revoked, &change) {
+            (false, AuthChange::LogOut) => ConnectSessionEndMode::DeliberateSignOut,
+            (false, AuthChange::SessionEnded) => ConnectSessionEndMode::SessionEnded,
+            (true, _) | (false, AuthChange::SignIn { .. }) => {
+                ConnectSessionEndMode::PreserveSavedSession
             }
         };
         // A local Bitcoin Blake2b App follows the account as a Bitcoin App
@@ -3156,7 +3150,7 @@ impl Tab {
                     clear_mode,
                 );
                 command = task;
-                replacement = Some(State::Home(home));
+                replacement = Some(home);
             }
             // A Bitcoin App stays open across a Connect change — its wallet
             // does not depend on the session — but a claim in flight does.
@@ -3193,15 +3187,13 @@ impl Tab {
             State::Installer(installer) if installer.context.bitcoin_config.chain.is_blake2b() => {
                 let (home, task) = Self::invalidate_fork_installer(installer, capability_revoked);
                 command = task;
-                replacement = Some(State::Home(home));
+                replacement = Some(home);
             }
             _ => {}
         }
-        if let Some(state) = replacement {
-            if matches!(state, State::Home(_)) {
-                self.copy_owner = None;
-            }
-            self.state = state;
+        if let Some(home) = replacement {
+            self.copy_owner = None;
+            self.state = State::Home(home);
         }
         command
     }
