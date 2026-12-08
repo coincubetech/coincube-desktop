@@ -75,7 +75,8 @@ impl WipeJournal {
     pub fn is_pending(&self) -> bool {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         super::migrate_legacy_root_files(dir);
-        self.path.exists()
+        // A legacy journal that migration could not move still marks a wipe.
+        self.path.exists() || super::readable_journal_path(dir).exists()
     }
 
     /// Reads the activating account id recorded in the journal, if present and
@@ -90,7 +91,12 @@ impl WipeJournal {
     pub fn pending_account_id(&self) -> Option<String> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         super::migrate_legacy_root_files(dir);
-        let bytes = std::fs::read(&self.path).ok()?;
+        let path = if self.path.exists() {
+            self.path.clone()
+        } else {
+            super::readable_journal_path(dir)
+        };
+        let bytes = std::fs::read(path).ok()?;
         if bytes.is_empty() {
             return None;
         }
@@ -113,11 +119,19 @@ impl WipeJournal {
     pub fn clear(&self) -> io::Result<()> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         super::migrate_legacy_root_files(dir);
-        match std::fs::remove_file(&self.path) {
+        let remove = |path: &Path| match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
+        };
+        remove(&self.path)?;
+        // A legacy journal that migration could not move also marks the wipe
+        // (see `is_pending`), so it goes too.
+        let legacy = super::readable_journal_path(dir);
+        if legacy != self.path {
+            remove(&legacy)?;
         }
+        Ok(())
     }
 }
 
@@ -134,9 +148,6 @@ pub(super) fn seal_migrated_journal_if_plaintext(dir: &Path) {
     if bytes.is_empty() {
         return;
     }
-    let Ok(Some(key)) = super::cipher::DeviceKey::load_no_migrate(dir) else {
-        return;
-    };
     let start = bytes
         .iter()
         .position(|b| !b.is_ascii_whitespace())
@@ -159,6 +170,10 @@ pub(super) fn seal_migrated_journal_if_plaintext(dir: &Path) {
         None
     };
     if let Some(json) = plaintext_json {
+        // Load the key only for a journal that still needs sealing.
+        let Ok(Some(key)) = super::cipher::DeviceKey::load_no_migrate(dir) else {
+            return;
+        };
         if let Ok(sealed) = key.encrypt(&json) {
             let _ = super::write_bytes_atomic(&path, sealed.as_bytes());
         }

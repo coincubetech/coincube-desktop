@@ -97,13 +97,36 @@ pub(crate) fn migrate_legacy_root_files(root: &Path) {
         LEGACY_DEVICE_FINGERPRINT_FILE,
         DEVICE_FINGERPRINT_FILE,
     );
-    let migrated_journal =
-        migrate_one_legacy_file(root, LEGACY_WIPE_JOURNAL_FILE, journal::WIPE_JOURNAL_FILE);
+    let _ = migrate_one_legacy_file(root, LEGACY_WIPE_JOURNAL_FILE, journal::WIPE_JOURNAL_FILE);
 
-    // 3. Seal migrated plaintext/TSV journal in-place when a key exists.
-    if migrated_journal {
-        journal::seal_migrated_journal_if_plaintext(root);
+    // 3. Seal a plaintext/TSV journal in-place when a key exists. Run on every
+    //    pass, not only right after the rename: a run stopped between the
+    //    rename and the seal leaves no legacy file behind, and the next pass
+    //    must still seal the neutral file. Cheap when already sealed.
+    journal::seal_migrated_journal_if_plaintext(root);
+}
+
+/// The file a reader should open for a migrated store: `current_name` once it
+/// exists, else `legacy_name` while it still exists because migration could
+/// not move it (a read-only data directory, say), else `current_name`.
+///
+/// A store that could not be migrated is not an absent one: reading the
+/// legacy file keeps an active lock or a pending wipe in force.
+pub(crate) fn readable_store_path(root: &Path, legacy_name: &str, current_name: &str) -> PathBuf {
+    let current = root.join(current_name);
+    if current.exists() {
+        return current;
     }
+    let legacy = root.join(legacy_name);
+    if legacy.exists() {
+        return legacy;
+    }
+    current
+}
+
+/// See [`readable_store_path`]; the wipe journal's pair.
+pub(crate) fn readable_journal_path(root: &Path) -> PathBuf {
+    readable_store_path(root, LEGACY_WIPE_JOURNAL_FILE, journal::WIPE_JOURNAL_FILE)
 }
 
 /// Migrates one `(legacy_name, current_name)` root file pair under `root`.
@@ -345,7 +368,8 @@ impl DuressLocalState {
     /// the file does not exist yet (first launch / never enrolled).
     pub fn load(coincube_dir: &Path) -> io::Result<Self> {
         migrate_legacy_root_files(coincube_dir);
-        match std::fs::read(Self::path(coincube_dir)) {
+        let path = readable_store_path(coincube_dir, LEGACY_DURESS_STATE_FILE, DURESS_STATE_FILE);
+        match std::fs::read(path) {
             Ok(bytes) => {
                 let plain = cipher::open_json(coincube_dir, &bytes)?;
                 serde_json::from_slice(&plain)
@@ -383,7 +407,22 @@ impl DuressLocalState {
             || self.scrub_real_vaults_on_decoy
             || self.decoy_session_active;
         let bytes = cipher::seal_json(coincube_dir, &json, sensitive)?;
-        write_bytes_atomic(&Self::path(coincube_dir), &bytes)
+        write_bytes_atomic(&Self::path(coincube_dir), &bytes)?;
+        // Mirror the durable decoy-session flag in memory only after the
+        // write lands: a failed save leaves any admitted session's record in
+        // place, so the running session keeps its cover.
+        if self.active && self.decoy_session_active {
+            if let Some(id) = self
+                .decoy_cube_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+            {
+                note_decoy_session_admitted(coincube_dir, id);
+            }
+        } else {
+            note_decoy_session_ended(coincube_dir);
+        }
+        Ok(())
     }
 
     /// Whether this device has actually armed local Cube duress PIN slots.
@@ -722,6 +761,45 @@ pub(crate) fn enrollment_changed(root: &Path) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *revisions.entry(root.to_path_buf()).or_insert(0) += 1;
+}
+
+/// Decoy Sessions admitted in this process, per data-directory root, with the
+/// admitted Decoy Cube ID.
+///
+/// The durable record of a Decoy Session is `decoy_session_active` in the
+/// state file. This in-memory copy keeps the running session's cover when
+/// that file cannot be read or the admission's save failed: readers fall
+/// back to it instead of treating an unreadable or stale file as a confirmed
+/// inactive session. It is set on admission and by every successful save of
+/// an active decoy session, and dropped only by a successful save of a state
+/// that is not one (a clear, or a loud lock that replaces the session).
+static ADMITTED_DECOY_SESSIONS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Records that a Decoy Session for `decoy_cube_id` was admitted under `root`.
+pub(crate) fn note_decoy_session_admitted(root: &Path, decoy_cube_id: &str) {
+    ADMITTED_DECOY_SESSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root.to_path_buf(), decoy_cube_id.to_string());
+}
+
+/// Drops the in-memory Decoy Session record for `root`.
+pub(crate) fn note_decoy_session_ended(root: &Path) {
+    ADMITTED_DECOY_SESSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(root);
+}
+
+/// The Decoy Cube ID of a Decoy Session admitted in this process under
+/// `root`, if one is still running.
+pub(crate) fn admitted_decoy_cube_id(root: &Path) -> Option<String> {
+    ADMITTED_DECOY_SESSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        .cloned()
 }
 
 /// How many remote locks and clears have arrived in this process.

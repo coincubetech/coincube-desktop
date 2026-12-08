@@ -422,6 +422,23 @@ fn master_seed_creation_distance(
 const MASTER_SEED_CREATION_WINDOW_SECS: i64 = 2;
 
 /// Does this Cube need a PIN? Answered from the seed file, not from settings.
+/// Whether listing this Cube's seed folder failed for a reason other than the
+/// folder being absent: `read_dir` itself erred (permission denied, say), or
+/// an entry could not be read. [`master_seed_path`] reports both as "no seed",
+/// so a caller that must tell a missing seed from an unreadable folder (the
+/// duress arm status) asks here. A passkey Cube or a dormant chain has no seed
+/// folder to read and answers `false`.
+pub fn seed_folder_discovery_failed(loc: &CubeLocation) -> bool {
+    if loc.is_passkey || loc.dormant_reason().is_some() {
+        return false;
+    }
+    let folder = seed_folder(loc.datadir_root, loc.chain);
+    match std::fs::read_dir(&folder) {
+        Ok(entries) => entries.into_iter().any(|entry| entry.is_err()),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 pub fn pin_requirement(loc: &CubeLocation) -> PinRequirement {
     // A passkey Cube has no PIN on any chain, so this is answered before the
     // dormant check below. Failing closed to `Required` there assumes a PIN

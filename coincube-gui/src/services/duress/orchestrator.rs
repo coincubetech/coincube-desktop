@@ -343,6 +343,10 @@ impl DuressOrchestrator {
         }
         self.local_state.active = true;
         self.local_state.wipe_pending = true;
+        // A loud lock replaces any recorded Decoy Session: launch routes a
+        // decoy session before the lock, so leaving the flag set would reopen
+        // Decoy Home, skip the lock screen and leave the wipe unfinished.
+        self.local_state.decoy_session_active = false;
         self.local_state.record_local_lock(sent_to);
         self.local_state.last_activation_attempt = Some(Utc::now());
         match self.local_state.save(&self.data_dir) {

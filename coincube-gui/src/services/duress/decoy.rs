@@ -33,13 +33,19 @@ use super::{lock_state_file, write_bytes_atomic, DuressLocalState};
 /// Returns the active Decoy Cube ID when the desktop is currently inside a
 /// Stealth Decoy Session (`active && decoy_session_active` with a non-empty
 /// `decoy_cube_id`). Returns `None` otherwise.
+///
+/// A session admitted in this process keeps its cover when the state file
+/// cannot be read, or still holds the pre-admission state because the
+/// admission's save failed: an unreadable or stale record is not a confirmed
+/// inactive session (see [`super::admitted_decoy_cube_id`]).
 pub fn active_decoy_cube_id(root: &Path) -> Option<String> {
     let _guard = lock_state_file();
-    let st = DuressLocalState::load(root).ok()?;
-    if st.active && st.decoy_session_active {
-        st.decoy_cube_id.filter(|id| !id.trim().is_empty())
-    } else {
-        None
+    match DuressLocalState::load(root) {
+        Ok(st) if st.active && st.decoy_session_active => st
+            .decoy_cube_id
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| super::admitted_decoy_cube_id(root)),
+        Ok(_) | Err(_) => super::admitted_decoy_cube_id(root),
     }
 }
 
@@ -97,7 +103,14 @@ const OTHER_CHAIN_DIRS: &[&str] = &[
     "imported-local-keys",
     "imports",
     "mcp-pairings",
+    // A legacy Vault keeps its watch-only wallet directly under the chain
+    // directory.
+    LEGACY_WATCHONLY_DIR,
 ];
+
+/// The legacy-layout Vault's watch-only wallet directory, which sits directly
+/// under the chain directory.
+const LEGACY_WATCHONLY_DIR: &str = "coincubed_watchonly_wallet";
 
 const DECOY_CHAIN_NON_DECOY_DIRS: &[&str] = &["imported-local-keys", "imports", "mcp-pairings"];
 
@@ -192,9 +205,23 @@ pub fn scrub_real_cubes_preserving_decoy(
 
     let decoy_chain_dir = root.join(decoy_chain.dir_name());
 
+    // A Real Cube that isn't armed is known only from its settings record. If
+    // its keystore deletion failed, removing that record would hide it from
+    // the retry, which could then report clean with the key still present.
+    // Keep every Cube catalog until all deletions succeed; the report is
+    // already not clean, so recovery keeps retrying.
+    let keep_cube_catalogs = !report.shred_report.all_succeeded();
+    if keep_cube_catalogs {
+        report
+            .errors
+            .push("kept settings.json so failed keystore deletions can be retried".to_string());
+    }
+
     // 3. Rewrite decoy_chain/settings.json atomically to retain ONLY the Decoy Cube
     //    (and its own wallet entry, if any), stripping all Real Cubes.
-    rewrite_decoy_settings_only(&decoy_chain_dir, &decoy_settings, &mut report);
+    if !keep_cube_catalogs {
+        rewrite_decoy_settings_only(&decoy_chain_dir, &decoy_settings, &mut report);
+    }
 
     // 4. Scrub decoy_chain's non-decoy material.
     scrub_decoy_chain_mnemonics(
@@ -221,6 +248,9 @@ pub fn scrub_real_cubes_preserving_decoy(
         for file_name in CHAIN_NON_DECOY_FILES {
             obliterate_file_and_wiping(&decoy_chain_dir.join(file_name), &mut report);
         }
+        // A current-layout Decoy Vault doesn't use the legacy watch-only
+        // directory, so one here belongs to a Real legacy Vault.
+        obliterate_if_present(&decoy_chain_dir.join(LEGACY_WATCHONLY_DIR), &mut report);
     }
     obliterate_if_present(
         &wiping_companion_path(&decoy_chain_dir.join(SETTINGS_FILE_NAME)),
@@ -234,7 +264,9 @@ pub fn scrub_real_cubes_preserving_decoy(
         for dir_name in OTHER_CHAIN_DIRS {
             obliterate_if_present(&net_dir.join(dir_name), &mut report);
         }
-        obliterate_file_and_wiping(&net_dir.join(SETTINGS_FILE_NAME), &mut report);
+        if !keep_cube_catalogs {
+            obliterate_file_and_wiping(&net_dir.join(SETTINGS_FILE_NAME), &mut report);
+        }
         obliterate_if_present(&net_dir.join("settings.wiping"), &mut report);
         for file_name in CHAIN_NON_DECOY_FILES {
             obliterate_file_and_wiping(&net_dir.join(file_name), &mut report);
@@ -272,6 +304,21 @@ fn rewrite_decoy_settings_only(
 ) {
     let settings_path = decoy_chain_dir.join(SETTINGS_FILE_NAME);
     let network_dir = crate::dir::NetworkDirectory::new(decoy_chain_dir.to_path_buf());
+    // Hold the stable writer lock that ordinary settings writers share
+    // (`settings.lock`) from the read through the replace. Without it, a
+    // writer that read the old file first could rename its copy last and put
+    // the Real Cube records back.
+    let _writer_lock = match lock_settings_writer(decoy_chain_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            report.incomplete = true;
+            report.errors.push(format!(
+                "failed locking {} to strip real cubes: {e}",
+                settings_path.display()
+            ));
+            return;
+        }
+    };
     let mut settings = match Settings::from_file(&network_dir) {
         Ok(s) => s,
         Err(SettingsError::NotFound) => Settings::default(),
@@ -285,6 +332,15 @@ fn rewrite_decoy_settings_only(
         }
     };
 
+    // Keep the Decoy Cube's record as read under the lock, so an edit that
+    // landed since the scrub started survives.
+    let decoy_record = settings
+        .cubes
+        .iter()
+        .find(|cube| cube.id == decoy_settings.id)
+        .cloned()
+        .unwrap_or_else(|| decoy_settings.clone());
+    let decoy_settings = &decoy_record;
     settings.cubes = vec![decoy_settings.clone()];
     match &decoy_settings.vault_wallet_id {
         Some(wid) => settings.wallets.retain(|w| &w.wallet_id() == wid),
@@ -306,6 +362,21 @@ fn rewrite_decoy_settings_only(
             ));
         }
     }
+}
+
+/// Takes the exclusive lock on `<chain>/settings.lock`, the stable sibling
+/// file every settings writer locks (see `update_settings_file`). Released
+/// when the returned file is dropped.
+fn lock_settings_writer(chain_dir: &Path) -> io::Result<std::fs::File> {
+    std::fs::create_dir_all(chain_dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(chain_dir.join("settings.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 fn scrub_decoy_chain_mnemonics(
@@ -507,6 +578,22 @@ fn discover_other_chain_dirs(
         }
     }
 
+    // Another entry can resolve to the Decoy chain directory (a symlink or
+    // other alias), and its basename wouldn't show that. Destroying through
+    // it would delete the Decoy Cube's own settings, seed and wallet data, so
+    // drop every candidate that resolves there, or that can't be resolved.
+    let decoy_canonical = std::fs::canonicalize(root.join(decoy_dir_name)).ok();
+    dirs.retain(|path| match std::fs::canonicalize(path) {
+        Ok(resolved) => decoy_canonical.as_ref() != Some(&resolved),
+        Err(e) => {
+            report.incomplete = true;
+            report
+                .errors
+                .push(format!("failed resolving {}: {e}", path.display()));
+            false
+        }
+    });
+
     dirs.sort();
     dirs
 }
@@ -522,7 +609,22 @@ fn scrub_managed_node_debug_logs(root: &Path, report: &mut SelectiveScrubReport)
         for base in [&family_root, &family_datadir] {
             match std::fs::read_dir(base) {
                 Ok(entries) => {
-                    for entry in entries.flatten() {
+                    let mut partial = false;
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(e) => {
+                                // A skipped entry may hold a debug.log, so
+                                // the pass can't call itself clean.
+                                partial = true;
+                                report.incomplete = true;
+                                report.errors.push(format!(
+                                    "failed reading an entry of {}: {e}",
+                                    base.display()
+                                ));
+                                continue;
+                            }
+                        };
                         let p = entry.path();
                         if p.is_dir() && !log_dirs.contains(&p) {
                             log_dirs.push(p);
@@ -530,6 +632,14 @@ fn scrub_managed_node_debug_logs(root: &Path, report: &mut SelectiveScrubReport)
                     }
                     if !log_dirs.contains(base) {
                         log_dirs.push(base.clone());
+                    }
+                    if partial {
+                        for net in crate::node::bitcoind::MANAGED_NODE_NETWORK_DIRS {
+                            let candidate = base.join(net);
+                            if !log_dirs.contains(&candidate) {
+                                log_dirs.push(candidate);
+                            }
+                        }
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}

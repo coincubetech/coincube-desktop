@@ -1676,7 +1676,24 @@ impl CoincubeClient {
     /// `/duress/trigger-with-code` route.
     fn looks_like_html_body(body: &str) -> bool {
         let lower = body.trim_start().to_ascii_lowercase();
-        lower.starts_with("<!doctype") || lower.starts_with("<html") || lower.contains("<html")
+        lower.starts_with("<!doctype")
+            || lower.starts_with("<html")
+            || [
+                "<html", "<head", "<body", "<title", "<h1", "<p>", "<div", "<center", "<pre",
+            ]
+            .iter()
+            .any(|tag| lower.contains(tag))
+    }
+
+    /// Whether a response's `Content-Type` names an HTML document.
+    fn is_html_content_type(res: &reqwest::Response) -> bool {
+        res.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                let v = v.to_ascii_lowercase();
+                v.contains("text/html") || v.contains("application/xhtml")
+            })
     }
 
     /// `POST /api/v1/connect/client/sync-status` (UNAUTHENTICATED).
@@ -1705,6 +1722,14 @@ impl CoincubeClient {
         };
         let http = self.unauthenticated_http_client()?;
         let res = http.post(&url).json(&req).send().await?;
+        // An HTML 404/405 is a proxy or captive-portal page, whatever its body
+        // holds: report it as retriable so it never falls back to the legacy
+        // duress-named route.
+        if matches!(res.status().as_u16(), 404 | 405) && Self::is_html_content_type(&res) {
+            return Err(CoincubeError::Api(
+                "client sync-status returned an HTML error page".to_string(),
+            ));
+        }
         let res = res.check_success().await?;
         let body = res.text().await?;
         let resp: SilentSyncEnvelope = serde_json::from_str(&body).map_err(CoincubeError::Parse)?;
@@ -4326,6 +4351,33 @@ mod duress_tests {
                 client.trigger("42", &token).await,
                 Err(TriggerError::Retriable),
                 "HTML {status} must remain retriable without fallback"
+            );
+            silent.assert_hits(1);
+            legacy.assert_hits(0);
+        }
+
+        // An HTML error page that omits the `html` element (served as
+        // `text/html`) must not fall back either.
+        for status in [404u16, 405u16] {
+            let server = MockServer::start();
+            let token = format!("tok-{}", uuid::Uuid::new_v4());
+            let silent = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/client/sync-status");
+                then.status(status)
+                    .header("content-type", "text/html; charset=utf-8")
+                    .body("Not FoundUnavailable");
+            });
+            let legacy = server.mock(|when, then| {
+                when.method(MockMethod::POST)
+                    .path("/api/v1/connect/duress/trigger-with-code");
+                then.status(200);
+            });
+            let client = CoincubeClient::for_test(server.base_url());
+            assert_eq!(
+                client.trigger("42", &token).await,
+                Err(TriggerError::Retriable),
+                "tagless HTML {status} must remain retriable without fallback"
             );
             silent.assert_hits(1);
             legacy.assert_hits(0);

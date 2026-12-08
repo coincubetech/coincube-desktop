@@ -505,7 +505,12 @@ fn terminate_and_wait(pid: u32, kind: &TrackedSubprocessKind, timeout: Duration)
     match inspect_process(pid, kind) {
         ProcessState::AliveMatching => {}
         ProcessState::Dead | ProcessState::Mismatched => return true,
-        ProcessState::Unknown => return false,
+        // A transient `Unknown` can resolve on a second look; only a process
+        // still unknown or still matching is kept for a later pass.
+        ProcessState::Unknown => match inspect_process(pid, kind) {
+            ProcessState::Dead | ProcessState::Mismatched => return true,
+            ProcessState::AliveMatching | ProcessState::Unknown => return false,
+        },
     }
     // SAFETY: Caller verified executable identity matches `kind`.
     let handle = match unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) } {

@@ -86,6 +86,21 @@ fn provision_lock() -> &'static Mutex<()> {
     L.get_or_init(|| Mutex::new(()))
 }
 
+/// Makes [`load_raw`]'s legacy fallback (read + [`copy_forward`]) and
+/// [`delete_for_cube`] mutually exclusive within this process.
+///
+/// Without it a read that overlaps a crypto-shred can read the legacy entry,
+/// let the shred delete both services, and then write the secret back under
+/// [`SERVICE`]: the shred reports success while the Cube's secret is present
+/// again. A separate mutex rather than [`provision_lock`], because
+/// [`get_or_create`] already holds that one around [`load_optional`] and
+/// `std` mutexes are not re-entrant. Lock order: [`provision_lock`] before
+/// this one; nothing takes them the other way round.
+fn legacy_copy_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
 /// Serialises provisioning **across processes** — two Coincube instances on one
 /// machine, or an app launched twice.
 ///
@@ -397,6 +412,13 @@ fn load_raw(cube_id: &str) -> Result<Option<Zeroizing<Vec<u8>>>, UnlockError> {
     if let Some(bytes) = backend::load(SERVICE, cube_id)? {
         return Ok(Some(bytes));
     }
+    // The legacy read and its forward copy run as one step against
+    // `delete_for_cube`, so a shred can never be followed by a copy that
+    // restores the secret.
+    let _legacy = legacy_copy_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = backend::load(SERVICE, cube_id)? {
+        return Ok(Some(bytes));
+    }
     let Some(legacy) = backend::load(LEGACY_SERVICE, cube_id)? else {
         return Ok(None);
     };
@@ -524,6 +546,7 @@ pub fn get_or_create(datadir_root: &Path, cube_id: &str) -> Result<DeviceSecret,
 /// STILL attempted before returning the first error so a legacy Tenshu-era
 /// entry is never spared.
 pub fn delete_for_cube(cube_id: &str) -> Result<(), UnlockError> {
+    let _legacy = legacy_copy_lock().lock().unwrap_or_else(|e| e.into_inner());
     delete_for_cube_with(cube_id, backend::delete)
 }
 

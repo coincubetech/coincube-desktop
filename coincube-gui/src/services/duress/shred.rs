@@ -131,12 +131,33 @@ where
     R: FnMut(&Path) -> io::Result<Vec<u8>>,
 {
     let mut incomplete = false;
+    let known_chain_dirs = || {
+        ChainId::ALL
+            .iter()
+            .map(|chain| root.join(chain.dir_name()))
+            .collect::<Vec<_>>()
+    };
     let mut candidate_dirs: Vec<PathBuf> = match list_dir(root) {
         Ok((entries, partial_err)) => {
+            // Only supported chain directories are Cube catalogs. A copied
+            // settings.json in an archive folder can name Cubes of another
+            // installation, and the keystore delete is keyed by Cube ID
+            // alone, so it would remove a secret that installation needs.
+            let mut dirs: Vec<PathBuf> = entries
+                .into_iter()
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| ChainId::from_dir_name(name).is_some())
+                })
+                .collect();
             if partial_err {
+                // A skipped entry may be a chain directory: probe every
+                // known one, as the total-error branch does.
                 incomplete = true;
+                dirs.extend(known_chain_dirs());
             }
-            entries
+            dirs
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), false),
         Err(e) => {
@@ -146,14 +167,12 @@ where
                  falling back to known chain directories",
                 root.display()
             );
-            ChainId::ALL
-                .iter()
-                .map(|chain| root.join(chain.dir_name()))
-                .collect()
+            known_chain_dirs()
         }
     };
 
     candidate_dirs.sort();
+    candidate_dirs.dedup();
 
     let mut cube_ids = Vec::new();
     let mut seen = HashSet::new();
