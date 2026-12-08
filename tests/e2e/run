@@ -21,6 +21,12 @@ if sys.version_info < (3, 11, 4):
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             os.execv(executable, [executable, str(Path(__file__).resolve()), *sys.argv[1:]])
     raise SystemExit("Python 3.11.4 or newer is required.")
+if "--qa-gui-mac2-preflight" in sys.argv[1:]:
+    if sys.argv[1] != "--qa-gui-mac2-preflight":
+        raise SystemExit("Select Mac2 public preflight on its own.")
+    from harness.mac2_public import main as mac2_preflight
+
+    raise SystemExit(mac2_preflight(sys.argv[2:]))
 android_checks = {"--qa-android-preflight", "--qa-android-smoke"}
 if android_checks.intersection(sys.argv[1:]):
     if len(sys.argv) != 5 or sys.argv[1] not in android_checks or sys.argv[3] != "--android-sdk":
