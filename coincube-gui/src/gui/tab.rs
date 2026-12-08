@@ -983,6 +983,20 @@ struct DecoyActivationIntent {
     state_saved: bool,
 }
 
+fn update_decoy_scrub_markers(root: &std::path::Path, ready: bool, state_saved: bool) {
+    if ready && state_saved {
+        let journal = crate::services::duress::journal::WipeJournal::new(root);
+        if journal.is_pending() {
+            if let Err(e) = journal.clear() {
+                error!("duress: failed to clear wipe journal after decoy scrub: {e}");
+            }
+        }
+        clear_state_wipe_pending(root);
+    } else if !ready {
+        warn!("duress: decoy teardown or selective scrub incomplete; retaining recovery markers");
+    }
+}
+
 /// Completes a pending selective real-Cube scrub during a Stealth Decoy
 /// Session (NEVER calling `complete_pending_wipe`, which would obliterate the
 /// Decoy Cube!). Clears [`WipeJournal`] and `wipe_pending` only when the
@@ -1066,6 +1080,35 @@ impl SilentDecoyCheck {
     }
 }
 
+/// Rechecks the observation and pending work under the state-file lock before
+/// saving the clear.
+fn persist_silent_decoy_clear(
+    root: &std::path::Path,
+    observation: &SilentDecoyCheck,
+    journal: &crate::services::duress::journal::WipeJournal,
+) -> bool {
+    let _file = crate::services::duress::lock_state_file();
+    let Ok(mut st) = crate::services::duress::DuressLocalState::load(root) else {
+        return false;
+    };
+    if !observation.still_current(root, &st)
+        || st.wipe_pending
+        || journal.is_pending()
+        || activation_still_queued(root)
+        || local_activation_in_flight(root)
+    {
+        return false;
+    }
+    st.clear_lock();
+    match st.save(root) {
+        Ok(()) => true,
+        Err(e) => {
+            error!("duress: failed to silently clear decoy session state: {e}");
+            false
+        }
+    }
+}
+
 /// Silent background Connect duress-state check for a Stealth Decoy Session.
 /// Never surfaces errors or UI prompts; emits [`Message::SilentDecoyDuressChecked`].
 fn silent_decoy_duress_check_task(
@@ -1138,6 +1181,14 @@ fn build_duress_drainer(
     let client: std::sync::Arc<dyn DuressTrigger> =
         std::sync::Arc::new(crate::services::coincube::CoincubeClient::new());
     Some(DuressDrainer::new(queue, cipher, client))
+}
+
+fn spawn_duress_drainer(root: &std::path::Path) {
+    if let Some(drainer) = build_duress_drainer(root) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move { drainer.run_until_empty().await });
+        }
+    }
 }
 
 /// Launch-time drainer as an Iced `Task` (runs in Iced's executor, where
@@ -3826,11 +3877,7 @@ impl Tab {
             let drain_task = Task::perform(
                 async move {
                     let _activation_guard = activation_guard;
-                    if let Some(drainer) = build_duress_drainer(&drain_root) {
-                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            handle.spawn(async move { drainer.run_until_empty().await });
-                        }
-                    }
+                    spawn_duress_drainer(&drain_root);
                 },
                 |()| Message::DuressDrainComplete,
             );
@@ -3849,11 +3896,7 @@ impl Tab {
         Task::perform(
             async move {
                 let _activation_guard = activation_guard;
-                if let Some(drainer) = build_duress_drainer(&root) {
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move { drainer.run_until_empty().await });
-                    }
-                }
+                spawn_duress_drainer(&root);
                 let activating_spark_stopped = match spark_backend {
                     Some(spark) => {
                         spark
@@ -3946,19 +3989,7 @@ impl Tab {
                         false
                     }
                 };
-                if ready && state_saved {
-                    let journal = crate::services::duress::journal::WipeJournal::new(&root);
-                    if journal.is_pending() {
-                        if let Err(e) = journal.clear() {
-                            error!("duress: failed to clear wipe journal after decoy scrub: {e}");
-                        }
-                    }
-                    clear_state_wipe_pending(&root);
-                } else if !ready {
-                    warn!(
-                        "duress: decoy teardown or selective scrub incomplete; retaining recovery markers"
-                    );
-                }
+                update_decoy_scrub_markers(&root, ready, state_saved);
                 ready
             },
             move |ready| Message::DecoyScrubComplete {
@@ -5494,29 +5525,7 @@ impl Tab {
                 return Task::none();
             }
         }
-        let cleared = {
-            let _file = crate::services::duress::lock_state_file();
-            if let Ok(mut st) = crate::services::duress::DuressLocalState::load(root) {
-                if !observation.still_current(root, &st)
-                    || st.wipe_pending
-                    || journal.is_pending()
-                    || activation_still_queued(root)
-                    || local_activation_in_flight(root)
-                {
-                    return Task::none();
-                }
-                st.clear_lock();
-                match st.save(root) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        error!("duress: failed to silently clear decoy session state: {e}");
-                        false
-                    }
-                }
-            } else {
-                false
-            }
-        };
+        let cleared = persist_silent_decoy_clear(root, &observation, &journal);
         if cleared {
             if let State::Home(home) = &mut self.state {
                 return Task::batch([

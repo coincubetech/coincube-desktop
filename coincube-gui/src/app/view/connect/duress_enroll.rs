@@ -824,22 +824,7 @@ pub(crate) fn local_arm_ux_inner(
         )
     };
 
-    let selected_eligible = state.decoy_cube_id.as_deref().is_some_and(|id| {
-        state
-            .decoy_candidates
-            .iter()
-            .any(|c| c.cube_id == id && c.is_eligible())
-            && state
-                .decoy_candidates
-                .iter()
-                .any(|c| c.cube_id != id && c.is_eligible())
-    });
-    let form_ready = selected_eligible
-        && state.decoy_pin.len() == 4
-        && state.decoy_pin.chars().all(|c| c.is_ascii_digit())
-        && state.duress_pin.len() == 4
-        && state.duress_pin.chars().all(|c| c.is_ascii_digit())
-        && state.duress_pin == state.duress_pin_confirm;
+    let form_ready = local_arm_form_ready(state);
 
     let mut form = Column::new()
         .push(text::p2_regular(subtitle).style(theme::text::secondary))
@@ -947,6 +932,25 @@ pub(crate) fn local_arm_ux_inner(
     );
 
     col.width(Length::Fill).into()
+}
+
+fn local_arm_form_ready(state: &DuressLocalArmState) -> bool {
+    let selected_eligible = state.decoy_cube_id.as_deref().is_some_and(|id| {
+        state
+            .decoy_candidates
+            .iter()
+            .any(|c| c.cube_id == id && c.is_eligible())
+            && state
+                .decoy_candidates
+                .iter()
+                .any(|c| c.cube_id != id && c.is_eligible())
+    });
+    selected_eligible
+        && state.decoy_pin.len() == 4
+        && state.decoy_pin.chars().all(|c| c.is_ascii_digit())
+        && state.duress_pin.len() == 4
+        && state.duress_pin.chars().all(|c| c.is_ascii_digit())
+        && state.duress_pin == state.duress_pin_confirm
 }
 
 #[cfg(test)]
