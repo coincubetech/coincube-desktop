@@ -8270,6 +8270,7 @@ impl App {
         if let Some(cancelled) = self.served_session_save_cancel.take() {
             cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        self.deferred_device_revocation = None;
         self.connect_renewal = Renewal::default();
         self.connect_stream_config = None;
         self.connect_email = None;
