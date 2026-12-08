@@ -315,6 +315,7 @@ mod seed_export_duress_gui_tests {
                     chain,
                     "decoy-seal-cube".into(),
                     None,
+                    crate::services::unlock::DecoyScrubPolicy::Hide,
                     decoy_signer,
                 );
                 let pending = gui.update(Message::Pane(
@@ -1336,7 +1337,9 @@ fn route_guarded_tab_result(
 fn is_seed_export_trial_result(message: &tab::Message) -> bool {
     matches!(
         message,
-        tab::Message::Run(AppMessage::View(crate::app::view::Message::Settings(
+        tab::Message::Run(AppMessage::View(crate::app::view::Message::Home(
+            crate::app::view::HomeMessage::OtherCubePinChecked(_)
+        ))) | tab::Message::Run(AppMessage::View(crate::app::view::Message::Settings(
             crate::app::view::SettingsMessage::BackupMasterSeed(
                 crate::app::view::BackupWalletMessage::PinVerifiedAttempt(..)
             ) | crate::app::view::SettingsMessage::RecoveryKit(

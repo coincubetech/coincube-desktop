@@ -1725,10 +1725,16 @@ impl CoincubeClient {
         // An HTML 404/405 is a proxy or captive-portal page, whatever its body
         // holds: report it as retriable so it never falls back to the legacy
         // duress-named route.
-        if matches!(res.status().as_u16(), 404 | 405) && Self::is_html_content_type(&res) {
-            return Err(CoincubeError::Api(
-                "client sync-status returned an HTML error page".to_string(),
-            ));
+        let status_code = res.status().as_u16();
+        if matches!(status_code, 404 | 405) {
+            if Self::is_html_content_type(&res) {
+                return Err(CoincubeError::Api(
+                    "client sync-status returned an HTML error page".to_string(),
+                ));
+            }
+            // A truncated response is a transport error, never evidence of a missing route.
+            let text = res.text().await?;
+            return Err(crate::services::http::NotSuccessResponseInfo { status_code, text }.into());
         }
         let res = res.check_success().await?;
         let body = res.text().await?;
@@ -3745,7 +3751,7 @@ mod cube_member_tests {
         assert_eq!(received[0].id, 42);
         assert_eq!(received[0].owner_email, "alice@example.com");
         // A server without `cubes[]` gives an invitation with no Cube.
-        assert!(received[0].cubes.is_empty());
+        assert!(received[0].cubes.rows.is_empty());
     }
 
     /// The list as API CA1a sends it (coincube-api#552): each invite's
@@ -3813,7 +3819,7 @@ mod cube_member_tests {
         mock.assert();
 
         assert_eq!(received.len(), 2);
-        let cubes = &received[0].cubes;
+        let cubes = &received[0].cubes.rows;
         assert_eq!(cubes.len(), 2, "the unreadable entry is dropped");
         assert_eq!(
             (cubes[0].cube_id, cubes[0].cube_name.as_str()),
@@ -3840,7 +3846,7 @@ mod cube_member_tests {
             cubes[1].mark_seed().as_deref(),
             Some("6fa459ea-ee8a-4ca4-894e-db77e160355e")
         );
-        assert!(received[1].cubes.is_empty());
+        assert!(received[1].cubes.rows.is_empty());
     }
 
     #[tokio::test]
@@ -4139,6 +4145,26 @@ mod duress_tests {
             .expect("silent sync should succeed");
         silent.assert_hits(1);
         legacy.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn incomplete_missing_route_response_is_a_transport_error() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            assert!(socket.read(&mut request).unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort").unwrap();
+        });
+        let client = CoincubeClient::for_test(format!("http://{addr}"));
+        let err = client
+            .send_silent_sync_status("42", "test-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoincubeError::Network(_)));
+        server.join().unwrap();
     }
 
     #[tokio::test]

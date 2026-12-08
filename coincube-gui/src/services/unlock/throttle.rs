@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 use coincube_core::signer::SignerError;
 
-use super::{CubeLocation, PinOutcome, UnlockError};
+use super::{CubeLocation, DecoyScrubPolicy, PinOutcome, UnlockError};
 
 const FILE_NAME: &str = "unlock-throttle.json";
 const LOCK_NAME: &str = "unlock-throttle.lock";
@@ -59,6 +59,7 @@ pub enum SeedExportAttempt {
     Duress,
     DecoyUnlock {
         decoy_cube_id: String,
+        scrub: DecoyScrubPolicy,
         signer: Box<coincube_core::signer::MasterSigner>,
     },
     Wrong(Duration),
@@ -147,6 +148,7 @@ pub(crate) fn destination_unlock_decoy(
     cube_id: &str,
     chain: crate::chain::ChainId,
     decoy_cube_id: String,
+    scrub: DecoyScrubPolicy,
     signer: Box<coincube_core::signer::MasterSigner>,
 ) -> crate::pin_entry::VerifiedDecoyUnlock {
     let account_id = crate::services::duress::DuressLocalState::load(root)
@@ -158,6 +160,7 @@ pub(crate) fn destination_unlock_decoy(
         chain,
         decoy_cube_id,
         account_id,
+        scrub,
         signer,
     )
 }
@@ -224,11 +227,13 @@ pub fn classify_seed_export(
                 }
                 Ok(PinOutcome::DecoyUnlock {
                     decoy_cube_id,
+                    scrub,
                     signer,
                 }) => {
                     state.record_success(root, loc.cube_id);
                     Ok(SeedExportAttempt::DecoyUnlock {
                         decoy_cube_id,
+                        scrub,
                         signer,
                     })
                 }
@@ -319,6 +324,7 @@ pub fn classify_seed_export_cube(
         }
         SeedExportAttempt::DecoyUnlock {
             decoy_cube_id,
+            scrub,
             signer,
         } => {
             let account_id = crate::services::duress::DuressLocalState::load(root)
@@ -331,6 +337,7 @@ pub fn classify_seed_export_cube(
                     cube.network,
                     decoy_cube_id,
                     account_id,
+                    scrub,
                     signer,
                 ),
             )
@@ -420,6 +427,21 @@ pub fn classify_pin_scoped(
     )
 }
 
+/// Offline legacy recovery must verify the encrypted slot captured before the PIN prompt.
+pub(crate) fn classify_recovery_pin(
+    root: &Path,
+    loc: &CubeLocation,
+    pin: &str,
+    captured_slot: &[u8],
+) -> Result<PinAttempt, UnlockError> {
+    classify_pin_with_guard(
+        root,
+        loc.cube_id,
+        || super::unlock_with_slot(loc, pin, Some(captured_slot)),
+        || Ok(()),
+    )
+}
+
 #[cfg(test)]
 fn classify_pin_with(
     root: &Path,
@@ -453,11 +475,13 @@ fn classify_pin_with_guard(
             }
             Ok(PinOutcome::DecoyUnlock {
                 decoy_cube_id,
+                scrub,
                 signer,
             }) => {
                 state.record_success(root, cube_id);
                 Ok(PinAttempt::Classified(PinOutcome::DecoyUnlock {
                     decoy_cube_id,
+                    scrub,
                     signer,
                 }))
             }
@@ -559,6 +583,11 @@ fn path(root: &Path) -> PathBuf {
 }
 
 impl ThrottleState {
+    #[cfg(test)]
+    pub(super) fn has_failures(&self, cube_id: &str) -> bool {
+        self.failures.contains_key(cube_id)
+    }
+
     /// The last attempt's full penalty, before wall-clock expiry. The PIN UI
     /// shows the same message it did when it recorded that attempt itself.
     pub fn current_penalty(&self, cube_id: &str) -> Duration {
@@ -809,6 +838,7 @@ mod tests {
             None,
             "decoy-cube-slot-1",
             &decoy_mnemonic,
+            None,
         )
         .unwrap();
         cube.duress_slot_file = Some(marker);
@@ -849,7 +879,7 @@ mod tests {
 
         match outcome {
             SeedExportCubeAttempt::DecoyUnlock(proof) => {
-                let (_, _, _, decoy_cube_id, _, signer) =
+                let (_, _, _, decoy_cube_id, _, _, signer) =
                     proof.claim().expect("fresh decoy proof must claim cleanly");
                 assert_eq!(decoy_cube_id, "decoy-cube-slot-1");
                 assert_eq!(

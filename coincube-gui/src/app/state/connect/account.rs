@@ -582,6 +582,7 @@ pub enum ContactsStep {
 #[derive(Debug, Clone)]
 pub struct InviteCubeOption {
     pub id: u64,
+    pub uuid: String,
     pub name: String,
     pub network: String,
     /// Connect reports the Cube over its owner's plan Cube limit
@@ -589,6 +590,19 @@ pub struct InviteCubeOption {
     /// off, so the API refuses an invitation naming it (403
     /// CONNECT_FEATURES_OFF). The invite form shows it but can't tick it.
     pub connect_off: bool,
+}
+
+fn retain_decoy_selections(
+    decoy_id: &str,
+    rows: Option<&[InviteCubeOption]>,
+    selections: &mut Vec<u64>,
+) {
+    let allowed_id = rows
+        .unwrap_or_default()
+        .iter()
+        .find(|row| row.uuid == decoy_id)
+        .map(|row| row.id);
+    selections.retain(|id| Some(*id) == allowed_id);
 }
 
 /// Public, non-secret Connect metadata for a Recovery services row. R03 may
@@ -5675,12 +5689,23 @@ impl ConnectAccountPanel {
         // activation. Fire-and-forget; idempotent (skips if this
         // device already holds a code).
         if needs_device_register {
-            if let Some(account_id) = self.user.as_ref().map(|u| u.id.to_string()) {
-                return iced::Task::batch([
-                    billing,
-                    register_device_duress_task(self.client.clone(), account_id),
-                ]);
-            }
+            let (Some(account_id), Some(seen), Some(root)) = (
+                self.user.as_ref().map(|u| u.id.to_string()),
+                seen,
+                self.duress_root(),
+            ) else {
+                return billing;
+            };
+            return iced::Task::batch([
+                billing,
+                register_device_duress_task(
+                    self.client.clone(),
+                    account_id,
+                    root,
+                    self.session_watch(),
+                    seen,
+                ),
+            ]);
         }
         // Launch reconcile (Issue 2, PR 4): bring this device's
         // local duress state in line with the server's, catching
@@ -6796,6 +6821,7 @@ impl ConnectAccountPanel {
             | DuressMessage::ReloadCubes
             | DuressMessage::CancelEnrollment
             | DuressMessage::DecoyCubeSelected(_)
+            | DuressMessage::UseWipeOnly
             | DuressMessage::DecoyPinChanged(_)
             | DuressMessage::ScrubRealVaultsToggled(_)
             | DuressMessage::DuressPinChanged(_)
@@ -6817,7 +6843,7 @@ impl ConnectAccountPanel {
             | DuressMessage::LocalArmScrubToggled(_)
             | DuressMessage::SubmitLocalArm
             | DuressMessage::LocalArmCodeRegistered(_, _, _)
-            | DuressMessage::LocalArmComplete(_, _)) => self.update_duress_local_arm(message),
+            | DuressMessage::LocalArmComplete(_, _, _)) => self.update_duress_local_arm(message),
             message @ (DuressMessage::CubesLoaded(_, _, _)
             | DuressMessage::StateLoaded(_, _, _)
             | DuressMessage::EnrollmentPersisted) => self.update_duress_device_state(message),
@@ -6888,6 +6914,7 @@ impl ConnectAccountPanel {
                 self.clear_duress_enroll();
             }
             message @ (DuressMessage::DecoyCubeSelected(_)
+            | DuressMessage::UseWipeOnly
             | DuressMessage::DecoyPinChanged(_)
             | DuressMessage::ScrubRealVaultsToggled(_)
             | DuressMessage::DuressPinChanged(_)
@@ -6908,14 +6935,23 @@ impl ConnectAccountPanel {
             return;
         };
         match message {
+            DuressMessage::UseWipeOnly if e.step == DuressEnrollStep::PickDecoy => {
+                e.decoy_cube_id = None;
+                e.decoy_pin.zeroize();
+                e.scrub_real_vaults_on_decoy = false;
+                e.error = None;
+                e.step = DuressEnrollStep::SetDuressPin;
+            }
             DuressMessage::DecoyCubeSelected(id) => {
+                if e.decoy_cube_id.as_deref() != Some(id.as_str()) {
+                    e.decoy_pin.zeroize();
+                }
                 e.decoy_cube_id = Some(id);
                 e.error = None;
             }
-            DuressMessage::DecoyPinChanged(mut v) => {
+            DuressMessage::DecoyPinChanged(v) => {
                 e.decoy_pin.zeroize();
                 e.decoy_pin = v.chars().filter(|c| c.is_ascii_digit()).take(4).collect();
-                v.zeroize();
                 e.error = None;
             }
             DuressMessage::ScrubRealVaultsToggled(v) => {
@@ -7023,8 +7059,8 @@ impl ConnectAccountPanel {
             DuressMessage::LocalArmCodeRegistered(res, gen, attempt) => {
                 return self.apply_duress_local_arm_code_registered(res, gen, attempt);
             }
-            DuressMessage::LocalArmComplete(res, gen) => {
-                return self.apply_duress_local_arm_complete(res, gen);
+            DuressMessage::LocalArmComplete(res, gen, attempt) => {
+                return self.apply_duress_local_arm_complete(res, gen, attempt);
             }
             _ => {}
         }
@@ -7114,7 +7150,7 @@ impl ConnectAccountPanel {
             arm.error = Some(msg);
             return iced::Task::none();
         }
-        let Some(decoy_cube_id) = arm.decoy_cube_id.clone() else {
+        let Some(decoy_cube_id) = arm.decoy_cube_id.as_deref() else {
             arm.error = Some("Select a Decoy Cube before arming this device.".to_string());
             return iced::Task::none();
         };
@@ -7124,7 +7160,7 @@ impl ConnectAccountPanel {
             && duress_scrub_kit_gate_blocked(
                 self.duress_cubes.as_deref(),
                 &arm.decoy_candidates,
-                &decoy_cube_id,
+                decoy_cube_id,
             )
         {
             arm.error = Some(DURESS_SCRUB_NEEDS_KIT.to_string());
@@ -7138,14 +7174,10 @@ impl ConnectAccountPanel {
             );
             return iced::Task::none();
         };
-        let has_matching_code = crate::services::duress::DuressLocalState::load(&root)
-            .ok()
-            .is_some_and(|st| {
-                st.duress_code.is_some()
-                    && current_account_id
-                        .as_deref()
-                        .is_none_or(|acct| st.account_id.as_deref() == Some(acct))
-            });
+        let Some(account_id) = current_account_id else {
+            arm.error = Some("Sign in to Connect to register this device.".to_string());
+            return iced::Task::none();
+        };
         arm.submitting = true;
         arm.error = None;
         let gen = self.session_generation;
@@ -7153,48 +7185,25 @@ impl ConnectAccountPanel {
         let attempt = self.duress_local_arm_attempts;
         arm.attempt = attempt;
 
-        if has_matching_code {
-            let payload = crate::app::message::DuressLocalArmPayload {
-                duress_pin: zeroize::Zeroizing::new(arm.duress_pin.clone()),
-                decoy: Some(crate::app::message::DecoyEnrollmentConfig {
-                    decoy_cube_id,
-                    decoy_pin: zeroize::Zeroizing::new(arm.decoy_pin.clone()),
-                    scrub_real_vaults_on_decoy: arm.scrub_real_vaults_on_decoy,
-                }),
-                duress_code: None,
-                account_id: current_account_id,
-                gen,
-            };
-            return iced::Task::done(Message::ArmLocalDuressCubes(payload));
+        let server_registered = self
+            .duress_state
+            .as_ref()
+            .is_some_and(|s| s.this_device_registered);
+        if server_registered {
+            let confirmed = crate::services::duress::DuressLocalState::load(&root)
+                .ok()
+                .filter(|st| st.has_registered_code(&account_id))
+                .and_then(|st| st.duress_code);
+            if let Some(encrypted) = confirmed {
+                return self.apply_duress_local_arm_code_registered(Ok(encrypted), gen, attempt);
+            }
         }
-
-        // Second desktop (or device whose background device-code registration
-        // hasn't finished / failed): register a fresh per-device duress code
-        // with Connect FIRST so remote account lockdown is guaranteed before
-        // local Cubes are armed.
         let client = self.client.clone();
+        let session = self.session_watch();
+        let origin =
+            DeviceRegistration::LocalArm(crate::services::duress::enrollment_revision(&root));
         iced::Task::perform(
-            async move {
-                let code = zeroize::Zeroizing::new(enroll::generate_duress_code());
-                let code_hash = enroll::hash_duress_secret(&code)
-                    .map_err(|e| format!("Couldn't prepare a device duress code: {e}"))?;
-                let fingerprint = tokio::task::spawn_blocking(move || {
-                    crate::services::duress::device_fingerprint(&root)
-                        .map_err(|e| format!("Couldn't read this device's identity: {e}"))
-                })
-                .await
-                .map_err(|e| format!("Device identity task failed: {e}"))??;
-                client
-                    .register_device_duress_code(&fingerprint, &code_hash)
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "Couldn't register this device with COINCUBE Connect before arming: \
-                             {e}"
-                        )
-                    })?;
-                Ok(code)
-            },
+            async move { register_held_device_code(&client, &root, account_id, &session, origin).await },
             move |res| {
                 Message::View(view::Message::ConnectAccount(
                     ConnectAccountMessage::Duress(DuressMessage::LocalArmCodeRegistered(
@@ -7207,7 +7216,7 @@ impl ConnectAccountPanel {
 
     fn apply_duress_local_arm_code_registered(
         &mut self,
-        res: Result<zeroize::Zeroizing<String>, String>,
+        res: Result<String, String>,
         gen: u64,
         attempt: u64,
     ) -> iced::Task<Message> {
@@ -7223,7 +7232,12 @@ impl ConnectAccountPanel {
             return iced::Task::none();
         }
         match res {
-            Ok(code) => {
+            Ok(registered_code) => {
+                let Some(account_id) = current_account_id else {
+                    arm.submitting = false;
+                    arm.error = Some("Sign in to Connect to register this device.".to_string());
+                    return iced::Task::none();
+                };
                 let Some(decoy_cube_id) = arm.decoy_cube_id.clone() else {
                     arm.submitting = false;
                     arm.error = Some("Select a Decoy Cube before arming this device.".to_string());
@@ -7236,8 +7250,9 @@ impl ConnectAccountPanel {
                         decoy_pin: zeroize::Zeroizing::new(arm.decoy_pin.clone()),
                         scrub_real_vaults_on_decoy: arm.scrub_real_vaults_on_decoy,
                     }),
-                    duress_code: Some(code),
-                    account_id: current_account_id,
+                    account_id,
+                    registered_code,
+                    attempt,
                     gen,
                 };
                 iced::Task::done(Message::ArmLocalDuressCubes(payload))
@@ -7254,24 +7269,26 @@ impl ConnectAccountPanel {
         &mut self,
         res: Result<(), String>,
         gen: u64,
+        attempt: u64,
     ) -> iced::Task<Message> {
         if gen != self.session_generation {
             return iced::Task::none();
         }
-        match res {
-            Ok(()) => {
-                self.clear_duress_local_arm();
-                if let Some(root) = self.duress_root() {
-                    self.duress_arm_status = crate::app::local_duress_arm_status(&root);
-                    self.duress_mode_summary = crate::app::local_duress_mode_summary(&root);
-                } else {
-                    self.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
-                        has_unarmed_cubes: false,
-                    };
-                }
-            }
-            Err(msg) => {
-                if let Some(arm) = &mut self.duress_local_arm {
+        if let Some(root) = self.duress_root() {
+            self.duress_arm_status = crate::app::local_duress_arm_status(&root);
+            self.duress_mode_summary = crate::app::local_duress_mode_summary(&root);
+        } else {
+            self.duress_arm_status = crate::app::LocalDuressArmStatus::Unknown;
+            self.duress_mode_summary = None;
+        }
+        if let Some(arm) = self
+            .duress_local_arm
+            .as_mut()
+            .filter(|arm| arm.attempt == attempt)
+        {
+            match res {
+                Ok(()) => self.clear_duress_local_arm(),
+                Err(msg) => {
                     arm.submitting = false;
                     arm.error = Some(msg);
                 }
@@ -8564,6 +8581,20 @@ impl ConnectAccountPanel {
     }
 
     fn accept_received_invite(&mut self, invite_id: u64) -> iced::Task<Message> {
+        // A click from a prior render may arrive after Decoy admission or a
+        // Contacts reload. Resolve the whole invitation against the current list.
+        if let Some(decoy_id) = self.active_decoy_cube_id() {
+            let invite = self
+                .contacts_state
+                .received_invites
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|invite| invite.id == invite_id);
+            if !invite.is_some_and(|invite| invite.cubes.exclusively_targets(&decoy_id)) {
+                return iced::Task::none();
+            }
+        }
         // Guard against double-tap. The button is disabled
         // while the id is in-flight, but the message can still
         // arrive twice via keyboard activation; we drop the
@@ -8664,6 +8695,14 @@ impl ConnectAccountPanel {
     }
 
     fn submit_contact_invite(&mut self) -> iced::Task<Message> {
+        if let Some(id) = self.active_decoy_cube_id() {
+            let cs = &mut self.contacts_state;
+            retain_decoy_selections(
+                &id,
+                cs.invite_available_cubes.as_deref(),
+                &mut cs.invite_cube_selections,
+            );
+        }
         if self.contacts_state.invite_sending {
             return iced::Task::none();
         }
@@ -8801,9 +8840,17 @@ impl ConnectAccountPanel {
     }
 
     fn confirm_add_contact(&mut self) -> iced::Task<Message> {
+        let decoy_id = self.active_decoy_cube_id();
         let Some(dialog) = self.contacts_state.add_to_cube_target.as_mut() else {
             return iced::Task::none();
         };
+        if let Some(id) = decoy_id {
+            retain_decoy_selections(
+                &id,
+                dialog.candidate_cubes.as_deref(),
+                &mut dialog.selections,
+            );
+        }
         if dialog.submitting || dialog.selections.is_empty() {
             return iced::Task::none();
         }
@@ -8885,6 +8932,11 @@ impl ConnectAccountPanel {
     }
 
     fn add_contact_to_current_cube(&mut self, contact_id: u64) -> iced::Task<Message> {
+        // This legacy one-click message carries no Cube UUID. The visible
+        // picker above verifies its target even when a session has just changed.
+        if self.is_decoy_session_active() {
+            return iced::Task::none();
+        }
         if self
             .contacts_state
             .add_to_current_cube_pending
@@ -9297,14 +9349,12 @@ impl ConnectAccountPanel {
     /// Stealth Decoy Session, where every duress banner, badge, and control
     /// must stay hidden.
     pub fn is_decoy_session_active(&self) -> bool {
-        if let Some(root) = self.duress_datadir_override.as_deref() {
-            return crate::services::duress::decoy::active_decoy_cube_id(root).is_some();
-        }
-        crate::dir::CoincubeDirectory::active()
-            .ok()
-            .is_some_and(|dir| {
-                crate::services::duress::decoy::active_decoy_cube_id(dir.path()).is_some()
-            })
+        self.active_decoy_cube_id().is_some()
+    }
+
+    pub(crate) fn active_decoy_cube_id(&self) -> Option<String> {
+        self.duress_root()
+            .and_then(|root| crate::services::duress::decoy::active_decoy_cube_id(&root))
     }
 
     /// Whether any duress surface should be shown: the paid `duress`
@@ -9718,6 +9768,7 @@ fn load_invite_cubes(
                 })
                 .map(|c| InviteCubeOption {
                     id: c.id,
+                    uuid: c.uuid,
                     name: c.name,
                     network: c.network,
                     connect_off: c.connect_features_disabled,
@@ -9798,6 +9849,7 @@ fn load_add_to_cube_candidates(
                 }
                 out.push(InviteCubeOption {
                     id: cube.id,
+                    uuid: cube.uuid,
                     name: cube.name,
                     network: cube.network,
                     connect_off: cube.connect_features_disabled,
@@ -9952,6 +10004,20 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
     )
 }
 
+#[derive(Clone, Copy)]
+enum DeviceRegistration {
+    SignIn(crate::services::duress::EnrollmentRevision),
+    LocalArm(crate::services::duress::EnrollmentRevision),
+}
+
+impl DeviceRegistration {
+    fn revision(self) -> crate::services::duress::EnrollmentRevision {
+        match self {
+            Self::SignIn(seen) | Self::LocalArm(seen) => seen,
+        }
+    }
+}
+
 /// The local half of [`register_device_duress_task`]: holds a duress code for
 /// `account_id` on this device (the one already held, else a fresh one) and
 /// records the enrollment, under the duress operation lock. Returns the
@@ -9960,11 +10026,18 @@ fn duress_state_check_task(client: CoincubeClient, gen: u64, attempt: u8) -> ice
 async fn hold_device_duress_code(
     root: &std::path::Path,
     account_id: String,
-) -> Option<(String, String)> {
+    session: &SessionWatch,
+    origin: DeviceRegistration,
+) -> Option<(String, String, String)> {
     use crate::services::duress::{cipher::DeviceKey, enroll, DuressLocalState};
     // Held until the code is saved, so no enrollment or disarm runs
     // between reading the held code and recording the one sent.
     let _operation = crate::services::duress::lock_operation().await;
+    if !session.is_current()
+        || crate::services::duress::enrollment_revision(root) != origin.revision()
+    {
+        return None;
+    }
     // Skip on a real read error (vs a missing file): registering off a
     // default would overwrite valid state (enrolled / account_id /
     // existing code) on the save below. Retry happens on the next check.
@@ -9978,6 +10051,13 @@ async fn hold_device_duress_code(
             return None;
         }
     };
+    let same_account = st.account_id.as_deref() == Some(account_id.as_str());
+    let switching_from_armed_account = !same_account && (st.is_locally_armed() || st.arming);
+    // Only sign-in reconciliation owns cross-account disarming. A local arm
+    // that finds an armed foreign enrollment cannot modify any of its slots.
+    if switching_from_armed_account && matches!(origin, DeviceRegistration::LocalArm(_)) {
+        return None;
+    }
     let fingerprint = match crate::services::duress::device_fingerprint(root) {
         Ok(f) => f,
         Err(e) => {
@@ -9996,9 +10076,9 @@ async fn hold_device_duress_code(
     // is already held, so a re-fire after a failed registration — or a
     // stale `this_device_registered` from the server — re-registers the
     // SAME code instead of churning it. Otherwise mint a fresh one.
-    let (enc, code_hash) = match st.duress_code.as_ref().and_then(|e| key.decrypt(e).ok()) {
-        Some(existing) => match enroll::hash_duress_secret(&existing) {
-            Ok(h) => (st.duress_code.clone().unwrap(), h),
+    let (enc, code_hash) = match st.duress_code.as_ref().filter(|_| same_account) {
+        Some(enc) => match enroll::hash_duress_secret(&key.decrypt(enc).ok()?) {
+            Ok(h) => (enc.clone(), h),
             Err(e) => {
                 log::warn!("[CONNECT] device duress register: hash error: {e}");
                 return None;
@@ -10030,8 +10110,7 @@ async fn hold_device_duress_code(
     // fails), `arming = true` stays persisted so `local_duress_arm_status`
     // reports `Unknown` instead of stale `Armed`, and a subsequent sign-in
     // retries disarming before recording `arming = false, locally_armed = false`.
-    let switching_from_armed_account = st.account_id.as_deref() != Some(account_id.as_str())
-        && (st.is_locally_armed() || st.arming);
+
     if switching_from_armed_account {
         {
             let _file = crate::services::duress::lock_state_file();
@@ -10045,6 +10124,9 @@ async fn hold_device_duress_code(
                     return None;
                 }
             };
+            if !session.is_current() {
+                return None;
+            }
             current.arming = true;
             current.armed_cube_ids.clear();
             if let Err(e) = current.save(root) {
@@ -10087,6 +10169,9 @@ async fn hold_device_duress_code(
     // holds for this account changes nothing about who is enrolled.
     // It must not move the revision: a disable of that enrollment,
     // waiting for this operation, would then be skipped as older.
+    if !session.is_current() {
+        return None;
+    }
     let newly_enrolled = !st.enrolled || st.account_id.as_deref() != Some(account_id.as_str());
     st.enrolled = true;
     if newly_enrolled {
@@ -10099,10 +10184,12 @@ async fn hold_device_duress_code(
         // existing local-arming state.
         st.arming = false;
         st.locally_armed = Some(false);
+        st.slot_enrollment = None;
         st.armed_cube_ids.clear();
     }
     st.account_id = Some(account_id);
-    st.duress_code = Some(enc);
+    st.duress_code = Some(enc.clone());
+    st.device_code_registered = false;
     if let Err(e) = st.save(root) {
         log::warn!("[CONNECT] device duress register: local save failed: {e}");
         return None;
@@ -10110,7 +10197,49 @@ async fn hold_device_duress_code(
     if newly_enrolled {
         crate::services::duress::enrollment_changed(root);
     }
-    Some((fingerprint, code_hash))
+    Some((fingerprint, code_hash, enc))
+}
+
+async fn register_held_device_code(
+    client: &CoincubeClient,
+    root: &std::path::Path,
+    account_id: String,
+    session: &SessionWatch,
+    origin: DeviceRegistration,
+) -> Result<String, String> {
+    let (fingerprint, code_hash, encrypted) =
+        hold_device_duress_code(root, account_id.clone(), session, origin)
+            .await
+            .ok_or_else(|| "Couldn't prepare this device's Connect registration.".to_string())?;
+    if !session.is_current() {
+        return Err("The Connect session changed before registration.".into());
+    }
+    client
+        .register_device_duress_code(&fingerprint, &code_hash)
+        .await
+        .map_err(|e| format!("Couldn't register this device with COINCUBE Connect: {e}"))?;
+    confirm_device_code(root, &account_id, &encrypted, session)?;
+    Ok(encrypted)
+}
+
+fn confirm_device_code(
+    root: &std::path::Path,
+    account_id: &str,
+    encrypted: &str,
+    session: &SessionWatch,
+) -> Result<(), String> {
+    let _file = crate::services::duress::lock_state_file();
+    let mut state =
+        crate::services::duress::DuressLocalState::load(root).map_err(|e| e.to_string())?;
+    if !session.is_current()
+        || !state.enrolled
+        || state.account_id.as_deref() != Some(account_id)
+        || state.duress_code.as_deref() != Some(encrypted)
+    {
+        return Err("Device enrollment changed while waiting for Connect. Try again.".to_string());
+    }
+    state.device_code_registered = true;
+    state.save(root).map_err(|e| e.to_string())
 }
 
 /// Phase 0 device-code registration: for a signed-in desktop on an
@@ -10120,21 +10249,23 @@ async fn hold_device_duress_code(
 /// account id into `DuressLocalState` so this device can fire
 /// `trigger-with-code` on its own activation. Per-device — codes are never
 /// shared. Best-effort and idempotent (skips when a code is already held).
-fn register_device_duress_task(client: CoincubeClient, account_id: String) -> iced::Task<Message> {
+fn register_device_duress_task(
+    client: CoincubeClient,
+    account_id: String,
+    root: std::path::PathBuf,
+    session: SessionWatch,
+    seen: crate::services::duress::EnrollmentRevision,
+) -> iced::Task<Message> {
     iced::Task::perform(
         async move {
-            let Ok(datadir) = crate::dir::CoincubeDirectory::active() else {
-                log::warn!("[CONNECT] device duress register skipped: no data directory");
-                return;
-            };
-            let Some((fingerprint, code_hash)) =
-                hold_device_duress_code(datadir.path(), account_id).await
-            else {
-                return;
-            };
-            if let Err(e) = client
-                .register_device_duress_code(&fingerprint, &code_hash)
-                .await
+            if let Err(e) = register_held_device_code(
+                &client,
+                &root,
+                account_id,
+                &session,
+                DeviceRegistration::SignIn(seen),
+            )
+            .await
             {
                 log::warn!("[CONNECT] register_device_duress_code failed: {e}");
             }
@@ -10375,7 +10506,20 @@ mod session_watch_tests {
 
 #[cfg(test)]
 mod device_duress_code_tests {
-    use super::hold_device_duress_code;
+    use super::{DeviceRegistration, SessionWatch};
+
+    async fn hold_device_duress_code(
+        root: &std::path::Path,
+        account_id: String,
+    ) -> Option<(String, String, String)> {
+        super::hold_device_duress_code(
+            root,
+            account_id,
+            &SessionWatch::detached().0,
+            DeviceRegistration::SignIn(enrollment_revision(root)),
+        )
+        .await
+    }
     use crate::services::duress::clear_check::tests::TempRoot;
     use crate::services::duress::{enrollment_revision, DuressLocalState};
 
@@ -10396,7 +10540,7 @@ mod device_duress_code_tests {
     fn registering_again_for_the_enrolled_account_does_not_hold_back_its_disable() {
         let root = TempRoot::new("device-code-again");
         let unregistered = enrollment_revision(&root.0);
-        let (fingerprint, _) =
+        let (fingerprint, _, _) =
             block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("a code is held");
         assert_ne!(
             enrollment_revision(&root.0),
@@ -10406,11 +10550,22 @@ mod device_duress_code_tests {
         let held = DuressLocalState::load(&root.0).unwrap();
         assert!(held.enrolled);
         assert_eq!(held.account_id.as_deref(), Some("7"));
-        assert!(held.duress_code.is_some());
+        let encrypted = held.duress_code.as_deref().unwrap();
+        let session = SessionWatch::detached().0;
+        assert!(!held.has_registered_code("7"));
+        assert!(super::confirm_device_code(&root.0, "7", "another-code", &session).is_err());
+        assert!(
+            super::confirm_device_code(&root.0, "another-account", encrypted, &session).is_err()
+        );
+        super::confirm_device_code(&root.0, "7", encrypted, &session)
+            .expect("exact registration acknowledged");
+        assert!(DuressLocalState::load(&root.0)
+            .unwrap()
+            .has_registered_code("7"));
 
         // The disable is read here; the registration below finishes after.
         let seen = enrollment_revision(&root.0);
-        let (again, _) =
+        let (again, _, _) =
             block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("still held");
         assert_eq!(again, fingerprint);
         assert_eq!(
@@ -10439,9 +10594,15 @@ mod device_duress_code_tests {
     #[test]
     fn registering_for_another_account_moves_the_revision() {
         let root = TempRoot::new("device-code-other-account");
-        block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("a code is held");
+        let (_, _, first) =
+            block_on(hold_device_duress_code(&root.0, "7".to_string())).expect("a code is held");
         let seen = enrollment_revision(&root.0);
-        block_on(hold_device_duress_code(&root.0, "8".to_string())).expect("a code is held");
+        let (_, _, second) =
+            block_on(hold_device_duress_code(&root.0, "8".to_string())).expect("a code is held");
+        let key = crate::services::duress::cipher::DeviceKey::load(&root.0)
+            .unwrap()
+            .unwrap();
+        assert!(key.decrypt(&first).unwrap().as_str() != key.decrypt(&second).unwrap().as_str());
         assert_ne!(enrollment_revision(&root.0), seen);
         assert_eq!(
             DuressLocalState::load(&root.0)
@@ -10698,8 +10859,36 @@ mod device_duress_code_tests {
             armed_cube_ids: vec![cube_id.to_string()],
             ..Default::default()
         };
+        let revision_before_switch = enrollment_revision(&root.0);
         armed.save(&root.0).unwrap();
-
+        crate::services::duress::enrollment_changed(&root.0);
+        let current_revision = enrollment_revision(&root.0);
+        let (stale, changes) = SessionWatch::detached();
+        changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let current = SessionWatch::detached().0;
+        for (session, origin) in [
+            (&stale, DeviceRegistration::SignIn(current_revision)),
+            (&stale, DeviceRegistration::LocalArm(revision_before_switch)),
+            (&current, DeviceRegistration::SignIn(revision_before_switch)),
+            (&current, DeviceRegistration::LocalArm(current_revision)),
+        ] {
+            assert!(block_on(super::hold_device_duress_code(
+                &root.0,
+                "9".into(),
+                session,
+                origin
+            ))
+            .is_none());
+            assert_eq!(DuressLocalState::load(&root.0).unwrap(), armed);
+            assert!(crate::services::unlock::marker::verify(
+                &root.0,
+                chain,
+                cube_id,
+                Some(slot),
+                &duress_pin,
+                None
+            ));
+        }
         // Sign in with another enrolled account "9".
         block_on(hold_device_duress_code(&root.0, "9".to_string()))
             .expect("account switch succeeds after disarming Cube markers");
@@ -11088,6 +11277,27 @@ mod duress_enroll_tests {
     }
 
     #[test]
+    fn wipe_only_is_an_explicit_choice_and_discards_decoy_credentials() {
+        let mut panel = ConnectAccountPanel::new();
+        panel.duress_enroll = Some(state(DuressEnrollStep::PickDecoy));
+        // No eligible second Cube: the regular Decoy path stays blocked.
+        panel.edit_duress_enrollment(DuressMessage::EnrollNext);
+        let wizard = panel.duress_enroll.as_mut().unwrap();
+        assert_eq!(wizard.step, DuressEnrollStep::PickDecoy);
+        wizard.decoy_cube_id = Some("previous-selection".into());
+        wizard.decoy_pin = "1234".into();
+        wizard.scrub_real_vaults_on_decoy = true;
+
+        panel.edit_duress_enrollment(DuressMessage::UseWipeOnly);
+        let wizard = panel.duress_enroll.as_ref().unwrap();
+        assert_eq!(wizard.step, DuressEnrollStep::SetDuressPin);
+        assert!(wizard.decoy_cube_id.is_none());
+        assert!(wizard.decoy_pin.is_empty());
+        assert!(!wizard.scrub_real_vaults_on_decoy);
+        assert!(wizard.error.is_none());
+    }
+
+    #[test]
     fn v2_duress_debug_impls_redact_all_sensitive_pins() {
         let dyn_seed = uuid::Uuid::new_v4().as_u128();
         let secret_decoy = format!("{:04}", (dyn_seed % 9000) + 1000);
@@ -11128,8 +11338,9 @@ mod duress_enroll_tests {
         let payload = crate::app::message::DuressLocalArmPayload {
             duress_pin: zeroize::Zeroizing::new(secret_duress.clone()),
             decoy: Some(decoy_cfg),
-            duress_code: Some(zeroize::Zeroizing::new(secret_code.clone())),
-            account_id: Some("acct-1".to_string()),
+            account_id: "acct-1".to_string(),
+            registered_code: secret_code.clone(),
+            attempt: 1,
             gen: 7,
         };
         let payload_dbg = format!("{:?}", payload);
@@ -11138,17 +11349,13 @@ mod duress_enroll_tests {
         assert!(!payload_dbg.contains(&secret_code));
 
         for msg in [
-            DuressMessage::DecoyPinChanged(secret_decoy.clone()),
+            DuressMessage::DecoyPinChanged(zeroize::Zeroizing::new(secret_decoy.clone())),
             DuressMessage::LocalArmDecoyPinChanged(zeroize::Zeroizing::new(secret_decoy.clone())),
             DuressMessage::LocalArmPinChanged(zeroize::Zeroizing::new(secret_duress.clone())),
             DuressMessage::LocalArmPinConfirmChanged(zeroize::Zeroizing::new(
                 secret_duress.clone(),
             )),
-            DuressMessage::LocalArmCodeRegistered(
-                Ok(zeroize::Zeroizing::new(secret_code.clone())),
-                7,
-                1,
-            ),
+            DuressMessage::LocalArmCodeRegistered(Ok(secret_code.clone()), 7, 1),
         ] {
             let dbg = format!("{:?}", msg);
             assert!(!dbg.contains(&secret_decoy));
@@ -11194,6 +11401,7 @@ mod duress_enroll_tests {
         let _ = panel.update_duress(DuressMessage::LocalArmComplete(
             Err("Wrong decoy PIN".to_string()),
             gen,
+            0,
         ));
         let arm = panel
             .duress_local_arm
@@ -11284,7 +11492,10 @@ mod duress_enroll_tests {
             attempt: 0,
         });
 
-        let _ = panel.update_duress(DuressMessage::LocalArmComplete(Ok(()), gen));
+        let _ = panel.update_duress(DuressMessage::LocalArmComplete(Ok(()), gen, 99));
+        assert!(panel.duress_local_arm.as_ref().unwrap().submitting);
+        assert!(panel.duress_arm_status.is_armed());
+        let _ = panel.update_duress(DuressMessage::LocalArmComplete(Ok(()), gen, 0));
         assert!(panel.duress_local_arm.is_none());
         assert_eq!(
             panel.duress_arm_status,
@@ -12073,6 +12284,7 @@ mod invite_form_tests {
     fn option(id: u64, name: &str) -> InviteCubeOption {
         InviteCubeOption {
             id,
+            uuid: format!("cube-{id}"),
             name: name.to_string(),
             network: "bitcoin".to_string(),
             connect_off: false,
@@ -12462,6 +12674,7 @@ mod add_to_cube_tests {
     fn option(id: u64, name: &str, network: &str) -> InviteCubeOption {
         InviteCubeOption {
             id,
+            uuid: format!("cube-{id}"),
             name: name.to_string(),
             network: network.to_string(),
             connect_off: false,

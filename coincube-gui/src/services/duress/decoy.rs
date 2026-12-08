@@ -79,6 +79,51 @@ pub fn find_decoy_cube(root: &Path, decoy_cube_id: &str) -> Option<(ChainId, Cub
     None
 }
 
+/// Direct opening supplies only the Decoy Cube's master signer. A separate
+/// local Vault seed would require the regular Decoy PIN and would be lost in
+/// a selective scrub. External cosigners do not need a local seed.
+pub(crate) fn validate_direct_signers(
+    root: &Path,
+    cube: &CubeSettings,
+    master: coincube_core::miniscript::bitcoin::bip32::Fingerprint,
+) -> Result<(), String> {
+    let Some(id) = cube.vault_wallet_id.as_ref() else {
+        return Ok(());
+    };
+    let verify_error = || {
+        format!(
+            "Couldn't verify the Vault signers for '{}'. Pick another Decoy Cube.",
+            cube.name
+        )
+    };
+    let dir = CoincubeDirectory::new(root.to_path_buf()).network_directory(cube.network);
+    let config = coincubed::config::Config::from_file(Some(
+        dir.coincubed_data_directory(id).path().join("daemon.toml"),
+    ))
+    .map_err(|_| verify_error())?;
+    let descriptor = config.main_descriptor.as_vault().ok_or_else(verify_error)?;
+    if config.bitcoin_config.chain != cube.network
+        || !descriptor
+            .to_string()
+            .ends_with(&format!("#{}", id.descriptor_checksum))
+    {
+        return Err(verify_error());
+    }
+    let keys = crate::app::wallet::Wallet::new(descriptor.clone()).descriptor_keys();
+    for entry in std::fs::read_dir(dir.path().join("mnemonics")).map_err(|_| verify_error())? {
+        let name = entry.map_err(|_| verify_error())?.file_name();
+        if let Some(seed) = name
+            .to_str()
+            .and_then(|name| name.parse::<MnemonicFileName>().ok())
+        {
+            if seed.fingerprint != master && keys.contains(&seed.fingerprint) {
+                return Err(format!("Vault '{}' uses a separate local signing key. Choose a Decoy Cube that can open with its Cube seed alone.", cube.name));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Outcome of a selective real-Cube scrub that preserves the Decoy Cube.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectiveScrubReport {
@@ -144,14 +189,8 @@ const NON_CHAIN_ROOT_DIRS: &[&str] = &[
     "connect",
 ];
 
-/// Selectively crypto-shreds and scrubs all Real Cubes under `root` while
-/// strictly preserving `decoy_cube_id`, its seed/slot/wallet/Spark files,
-/// cached Connect auth, stealth root stores, and synced blockchain data.
-///
-/// Always executes instant OS keystore crypto-shredding FIRST (strictly
-/// preserving `decoy_cube_id`). If `decoy_cube_id` cannot be located in local
-/// `settings.json`, sets `incomplete = true` and skips destructive `mnemonics/`
-/// and `spark/` deletion so the Decoy Cube can never be destroyed blindly.
+/// Shred the OS secrets of known Real Cubes by Cube ID immediately. The
+/// filesystem scrub additionally requires a verified Decoy signer inventory.
 pub fn scrub_real_cubes_preserving_decoy(
     root: &Path,
     decoy_cube_id: &str,
@@ -173,7 +212,9 @@ pub fn scrub_real_cubes_preserving_decoy(
     };
 
     // 2. Locate the Decoy Cube's chain + metadata before deleting any files.
-    let Some((decoy_chain, decoy_settings)) = find_decoy_cube(root, decoy_cube_id) else {
+    let Some((decoy_chain, decoy_settings)) =
+        find_decoy_cube(root, decoy_cube_id).filter(|(chain, cube)| *chain == cube.network)
+    else {
         report.incomplete = true;
         report.errors.push(
             "decoy cube not found in settings.json; skipping filesystem scrub to protect decoy"
@@ -193,6 +234,20 @@ pub fn scrub_real_cubes_preserving_decoy(
             .and_then(|name| MnemonicFileName::from_str(name).ok())
             .map(|parsed| parsed.fingerprint)
     });
+    // A Vault may acquire another local signer after enrollment. Until its
+    // signer inventory is verified, leave every file in place for recovery.
+    let Some(decoy_fp) = decoy_fp else {
+        report.incomplete = true;
+        report
+            .errors
+            .push("Could not identify the Decoy Cube's master signer.".into());
+        return report;
+    };
+    if let Err(reason) = validate_direct_signers(root, &decoy_settings, decoy_fp) {
+        report.incomplete = true;
+        report.errors.push(reason);
+        return report;
+    }
     let decoy_wallet_is_legacy = decoy_settings
         .vault_wallet_id
         .as_ref()
@@ -201,7 +256,7 @@ pub fn scrub_real_cubes_preserving_decoy(
         .vault_wallet_id
         .as_ref()
         .map(ToString::to_string);
-    let decoy_spark_dir_name = decoy_fp.map(|fp| fp.to_string());
+    let decoy_spark_dir_name = decoy_fp.to_string();
 
     let decoy_chain_dir = root.join(decoy_chain.dir_name());
 
@@ -210,11 +265,11 @@ pub fn scrub_real_cubes_preserving_decoy(
     // the retry, which could then report clean with the key still present.
     // Keep every Cube catalog until all deletions succeed; the report is
     // already not clean, so recovery keeps retrying.
-    let keep_cube_catalogs = !report.shred_report.all_succeeded();
+    let keep_cube_catalogs = discovery_incomplete || !report.shred_report.all_succeeded();
     if keep_cube_catalogs {
         report
             .errors
-            .push("kept settings.json so failed keystore deletions can be retried".to_string());
+            .push("kept settings.json so incomplete keystore cleanup can be retried".to_string());
     }
 
     // 3. Rewrite decoy_chain/settings.json atomically to retain ONLY the Decoy Cube
@@ -228,7 +283,7 @@ pub fn scrub_real_cubes_preserving_decoy(
         &decoy_chain_dir.join(coincube_core::signer::MNEMONICS_FOLDER_NAME),
         decoy_master_seed_name.as_deref(),
         decoy_slot_name.as_deref(),
-        decoy_fp,
+        Some(decoy_fp),
         &mut report,
     );
     scrub_decoy_chain_data(
@@ -276,7 +331,7 @@ pub fn scrub_real_cubes_preserving_decoy(
     // 6. Selectively scrub <root>/spark/ preserving ONLY the Decoy Cube's Spark dir.
     scrub_spark_dir(
         &root.join("spark"),
-        decoy_spark_dir_name.as_deref(),
+        Some(&decoy_spark_dir_name),
         &mut report,
     );
 
@@ -761,6 +816,143 @@ mod tests {
         c
     }
 
+    const VAULT_DESC: &str = "wsh(or_d(pk([f5acc2fd]tpubD6NzVbkrYhZ4YgUx2ZLNt2rLYAMTdYysCRzKoLu2BeSHKvzqPaBDvf17GeBPnExUVPkuBpx4kniP964e2MxyzzazcXLptxLXModSVCVEV1T/<0;1>/*),and_v(v:pkh([8a64f2a9]tpubD6NzVbkrYhZ4WmzFjvQrp7sDa4ECUxTi9oby8K4FZkd3XCBtEdKwUiQyYJaxiJo5y42gyDWEczrFpozEjeLxMPxjf2WtkfcbpUdfvNnozWF/<0;1>/*),older(10))))#d72le4dr";
+
+    fn write_vault_config(data_dir: &Path, descriptor: &str) {
+        let descriptor = toml::Value::String(descriptor.to_owned());
+        let path = toml::Value::String(data_dir.display().to_string());
+        let config = format!("main_descriptor = {descriptor}\ndata_directory = {path}\n[bitcoin_config]\nnetwork = 'regtest'\n[esplora_config]\naddr = 'http://127.0.0.1:9'\n");
+        write_file(&data_dir.join("daemon.toml"), config.as_bytes());
+    }
+
+    #[test]
+    fn direct_decoy_open_requires_only_the_master_seed() {
+        let root = temp_dir("direct-signers");
+        let master = Fingerprint::from_str("f5acc2fd").unwrap();
+        let mut cube = make_cube("decoy", "Everyday", ChainId::Regtest, master, "slot", None);
+        validate_direct_signers(&root, &cube, master).unwrap();
+        let wallet_id = crate::app::settings::WalletId::new("d72le4dr".into(), Some(123));
+        let dir = CoincubeDirectory::new(root.clone()).network_directory(cube.network);
+        let data = dir.coincubed_data_directory(&wallet_id);
+        cube.vault_wallet_id = Some(wallet_id);
+        write_vault_config(data.path(), VAULT_DESC);
+        let seeds = dir.path().join("mnemonics");
+        write_file(&seeds.join("mnemonic-f5acc2fd.txt"), b"master");
+        validate_direct_signers(&root, &cube, master).unwrap();
+        write_file(&seeds.join("mnemonic-8a64f2a9.txt"), b"local vault signer");
+        assert!(validate_direct_signers(&root, &cube, master)
+            .unwrap_err()
+            .contains("separate local signing key"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changed_decoy_signers_preserve_files_while_real_keystore_secrets_are_shredded() {
+        use crate::app::settings::WalletId;
+        use coincube_core::descriptors::CoincubeDescriptor;
+        use coincube_core::miniscript::bitcoin::{
+            bip32::DerivationPath, secp256k1::Secp256k1, Network,
+        };
+        use coincube_core::signer::MasterSigner;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let data = CoincubeDirectory::new(root.to_path_buf());
+        let chain = ChainId::Regtest;
+        let dir = data.network_directory(chain);
+        let secp = Secp256k1::signing_only();
+        let master = MasterSigner::generate(Network::Regtest).unwrap();
+        let vault_signer = MasterSigner::generate(Network::Regtest).unwrap();
+        let master_fp = master.fingerprint(&secp);
+        let vault_fp = vault_signer.fingerprint(&secp);
+        let path = DerivationPath::from_str("48'/1'/0'/2'").unwrap();
+        let master_xpub = master.xpub_at(&path, &secp);
+        let vault_xpub = vault_signer.xpub_at(&path, &secp);
+        let descriptor = CoincubeDescriptor::from_str(&format!(
+            "wsh(or_d(pk([{master_fp}/48'/1'/0'/2']{master_xpub}/<0;1>/*),and_v(v:pkh([{vault_fp}/48'/1'/0'/2']{vault_xpub}/<0;1>/*),older(3))))"
+        )).unwrap();
+        let wallet_id = WalletId::generate(&descriptor);
+        write_vault_config(
+            dir.coincubed_data_directory(&wallet_id).path(),
+            &descriptor.to_string(),
+        );
+        let mut decoy = CubeSettings::new("Everyday".into(), chain).with_master_signer(master_fp);
+        decoy.vault_wallet_id = Some(wallet_id.clone());
+        let real = CubeSettings::new("Savings".into(), chain);
+        let settings = Settings {
+            cubes: vec![decoy.clone(), real.clone()],
+            ..Default::default()
+        };
+        let catalog = dir.path().join(SETTINGS_FILE_NAME);
+        let before = serde_json::to_vec(&settings).unwrap();
+        write_file(&catalog, &before);
+        let pin = uuid::Uuid::new_v4().to_string();
+        master
+            .store_encrypted(root, Network::Regtest, &secp, None, &pin, &decoy.id, None)
+            .unwrap();
+        validate_direct_signers(root, &decoy, master_fp).unwrap();
+        let mut state = DuressLocalState {
+            enrolled: true,
+            decoy_cube_id: Some(decoy.id.clone()),
+            scrub_real_vaults_on_decoy: true,
+            armed_cube_ids: vec![real.id.clone()],
+            ..Default::default()
+        };
+        state.save(root).unwrap();
+
+        // After enrollment the Decoy gains a second, PIN-encrypted local seed.
+        let info = (wallet_id.descriptor_checksum, 100);
+        vault_signer
+            .store_encrypted(
+                root,
+                Network::Regtest,
+                &secp,
+                Some(info.clone()),
+                &pin,
+                &decoy.id,
+                None,
+            )
+            .unwrap();
+        let hot_seed = dir.path().join("mnemonics").join(
+            MnemonicFileName {
+                fingerprint: vault_fp,
+                descriptor_info: Some(info),
+            }
+            .to_string(),
+        );
+        let ciphertext = std::fs::read(&hot_seed).unwrap();
+        let journal = super::super::journal::WipeJournal::new(root);
+        state.active = true;
+        state.decoy_session_active = true;
+        state.wipe_pending = true;
+        state.save(root).unwrap();
+        journal.mark_pending_selective("").unwrap();
+        let shredder = RecordingShredder::new();
+
+        let scrub =
+            scrub_real_cubes_preserving_decoy(root, &decoy.id, &state.armed_cube_ids, &shredder);
+        assert!(!scrub.is_clean());
+        assert!(scrub
+            .errors
+            .iter()
+            .any(|e| e.contains("separate local signing key")));
+        assert_eq!(shredder.calls(), vec![real.id.clone()]);
+        assert_eq!(scrub.shred_report.shredded_cube_ids, vec![real.id.clone()]);
+        assert_eq!(
+            scrub.shred_report.preserved_cube_ids,
+            vec![decoy.id.clone()]
+        );
+        assert!(scrub.scrubbed_paths.is_empty());
+        let (screen, _) = crate::gui::tab::State::new(data, Some(Network::Regtest));
+        assert!(matches!(screen, crate::gui::tab::State::Home(_)));
+        assert_eq!(std::fs::read(hot_seed).unwrap(), ciphertext);
+        assert_eq!(std::fs::read(catalog).unwrap(), before);
+        assert!(journal.is_pending() && DuressLocalState::load(root).unwrap().wipe_pending);
+        assert_eq!(
+            active_decoy_cube_id(root).as_deref(),
+            Some(decoy.id.as_str())
+        );
+    }
+
     #[test]
     fn filter_visible_cubes_returns_all_normally_and_only_decoy_when_active() {
         let root = temp_dir("filter");
@@ -989,6 +1181,38 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_discovery_retains_catalogs_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let decoy = CubeSettings::new("Decoy".into(), ChainId::Bitcoin)
+            .with_master_signer(Fingerprint::from([1, 2, 3, 4]));
+        let catalog = root.path().join("bitcoin").join(SETTINGS_FILE_NAME);
+        let settings = Settings {
+            cubes: vec![
+                decoy.clone(),
+                CubeSettings::new("Real".into(), ChainId::Bitcoin),
+            ],
+            ..Default::default()
+        };
+        let before = serde_json::to_vec(&settings).unwrap();
+        write_file(&catalog, &before);
+        let unreadable = root.path().join("signet").join(SETTINGS_FILE_NAME);
+        write_file(&unreadable, b"invalid");
+        let shredder = RecordingShredder::new();
+        let report = scrub_real_cubes_preserving_decoy(root.path(), &decoy.id, &[], &shredder);
+        assert!(report.incomplete);
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert_eq!(std::fs::read(&unreadable).unwrap(), b"invalid");
+        write_file(
+            &unreadable,
+            &serde_json::to_vec(&Settings::default()).unwrap(),
+        );
+        let report = scrub_real_cubes_preserving_decoy(root.path(), &decoy.id, &[], &shredder);
+        assert!(report.is_clean(), "{:?}", report);
+        let cleaned: Settings = serde_json::from_slice(&std::fs::read(catalog).unwrap()).unwrap();
+        assert_eq!(cleaned.cubes.len(), 1);
+    }
+
+    #[test]
     fn scrub_fails_safe_when_decoy_not_found_and_still_shreds_extra_real_cubes() {
         let root = temp_dir("missing-decoy");
         let seed_path = root.join("bitcoin").join("mnemonics").join("some-seed.txt");
@@ -1030,15 +1254,15 @@ mod tests {
         let real_wid = WalletId::new(real_fp.to_string(), Some(100));
         // Legacy wallet (`timestamp == None`): daemon stores sqlite3/toml/watchonly
         // directly under `<chain_dir>/` AND may hold `data/legacy`.
-        let decoy_legacy_wid = WalletId::new(decoy_fp.to_string(), None);
+        let decoy_legacy_wid = WalletId::new("d72le4dr".into(), None);
         assert!(decoy_legacy_wid.is_legacy());
 
-        let mut real = CubeSettings::new("Real".to_string(), ChainId::Bitcoin);
+        let mut real = CubeSettings::new("Real".to_string(), ChainId::Regtest);
         real.id = "real-legacy-peer".to_string();
         real.master_signer_fingerprint = Some(real_fp);
         real.vault_wallet_id = Some(real_wid.clone());
 
-        let mut decoy = CubeSettings::new("Legacy Decoy".to_string(), ChainId::Bitcoin);
+        let mut decoy = CubeSettings::new("Legacy Decoy".to_string(), ChainId::Regtest);
         decoy.id = "decoy-legacy-vault".to_string();
         decoy.master_signer_fingerprint = Some(decoy_fp);
         decoy.vault_wallet_id = Some(decoy_legacy_wid.clone());
@@ -1048,11 +1272,11 @@ mod tests {
             ..Default::default()
         };
         write_file(
-            &root.join("bitcoin").join(SETTINGS_FILE_NAME),
+            &root.join("regtest").join(SETTINGS_FILE_NAME),
             &serde_json::to_vec_pretty(&settings).unwrap(),
         );
 
-        let btc_dir = root.join("bitcoin");
+        let btc_dir = root.join("regtest");
         let decoy_sqlite = btc_dir.join("coincubed.sqlite3");
         let decoy_sqlite_wal = btc_dir.join("coincubed.sqlite3-wal");
         let decoy_daemon_toml = btc_dir.join("daemon.toml");
@@ -1077,7 +1301,7 @@ mod tests {
 
         write_file(&decoy_sqlite, b"DECOY-LEGACY-DB");
         write_file(&decoy_sqlite_wal, b"DECOY-LEGACY-WAL");
-        write_file(&decoy_daemon_toml, b"DECOY-LEGACY-DAEMON");
+        write_vault_config(&btc_dir, VAULT_DESC);
         write_file(&decoy_watchonly, b"DECOY-LEGACY-WATCHONLY");
         write_file(&decoy_data_legacy, b"DECOY-LEGACY-DATA-SUBDIR");
         write_file(&real_data, b"REAL-VAULT-DB");

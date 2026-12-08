@@ -26,6 +26,20 @@ use coincube_ui::font;
 #[cfg(test)]
 mod coverage_tests;
 
+// Check the current session when rendering: a cached list or a late Connect
+// response can contain rows from before admission to the Decoy Session.
+fn visible_cube_rows<'a, T>(
+    rows: Option<&'a [T]>,
+    decoy_id: Option<&str>,
+    uuid: impl Fn(&T) -> &str,
+) -> Option<Vec<&'a T>> {
+    rows.map(|rows| {
+        rows.iter()
+            .filter(|row| decoy_id.is_none_or(|id| id == uuid(row)))
+            .collect()
+    })
+}
+
 /// Top-level contacts dispatcher.
 pub fn contacts_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
     match &state.contacts_state.step {
@@ -98,15 +112,26 @@ fn contacts_list_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAc
     // Received invites section (invites addressed to this user).
     // Rendered above "Pending Invites" so a freshly-arrived invite is
     // the first thing the user sees on the Contacts surface. Backend
-    // pre-filters to pending + non-expired
-    // (`invite.go:374-429`), so no client-side filter pass.
-    let received: &[ReceivedInvite] = cs.received_invites.as_deref().unwrap_or_default();
+    // filters out expired invitations. Accept acts on every Cube in an invite,
+    // so the Decoy Session must filter whole invitations.
+    let decoy_id = state.active_decoy_cube_id();
+    let received: Vec<_> = cs
+        .received_invites
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|invite| {
+            decoy_id
+                .as_deref()
+                .is_none_or(|id| invite.cubes.exclusively_targets(id))
+        })
+        .collect();
 
     if !received.is_empty() {
         col = col.push(group_title(localized_copy("Received invites")));
         col = col.push(iced::widget::Space::new().height(Length::Fixed(8.0)));
 
-        for invite in received {
+        for invite in &received {
             let accepting = cs.accepting_invite_ids.contains(&invite.id);
             col = col.push(received_invite_card(invite, accepting));
             col = col.push(iced::widget::Space::new().height(Length::Fixed(8.0)));
@@ -273,11 +298,11 @@ fn received_invite_card<'a>(
     // it. The name identifies the Cube; the mark only decorates (master plan
     // invariant RM6), and the inviter's email stays in the row. An invite
     // with no Cubes (an older server or invitation) renders as before.
-    let info = if invite.cubes.is_empty() {
+    let info = if invite.cubes.rows.is_empty() {
         info
     } else {
         let mut cubes = Column::new().spacing(6);
-        for cube in &invite.cubes {
+        for cube in &invite.cubes.rows {
             cubes = cubes.push(received_invite_cube(cube));
         }
         Column::new()
@@ -414,7 +439,12 @@ fn invite_form_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAcco
     // Every invitation names at least one Cube (decision 2026-11-26), so
     // the form waits for the list of Cubes it offers: the user should not
     // type an address into a form that then turns out to have no Cube.
-    let cubes = match cs.invite_available_cubes.as_deref() {
+    let decoy_id = state.active_decoy_cube_id();
+    let cubes = match visible_cube_rows(
+        cs.invite_available_cubes.as_deref(),
+        decoy_id.as_deref(),
+        |c| &c.uuid,
+    ) {
         Some(cubes) if !cubes.is_empty() => cubes,
         Some(_) => {
             let mut no_cube = heading.push(
@@ -454,7 +484,9 @@ fn invite_form_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAcco
                 .into();
         }
     };
-    let has_cube = !cs.invite_cube_selections.is_empty();
+    let has_cube = cubes
+        .iter()
+        .any(|row| cs.invite_cube_selections.contains(&row.id));
 
     let email = &cs.invite_email;
     let email_trimmed = email.trim();
@@ -542,7 +574,7 @@ const INVITE_CUBE_CONNECT_OFF: &str =
 /// [`CheckBox`] emitting `ToggleInviteCube(id)` on toggle; a Cube with
 /// Connect off is shown dimmed, with its reason, and can't be ticked.
 fn invite_cubes_section<'a>(
-    cubes: &'a [crate::app::state::connect::InviteCubeOption],
+    cubes: Vec<&'a crate::app::state::connect::InviteCubeOption>,
     selections: &'a [u64],
 ) -> Element<'a, ConnectAccountMessage> {
     let mut col = Column::new().spacing(6);
@@ -744,84 +776,86 @@ fn contact_detail_ux<'a>(
     .width(Length::Fill);
 
     // Associated Cubes section
-    let cubes_section: Element<ConnectAccountMessage> = match &cs.detail_cubes {
-        None if cs.detail_cubes_error.is_some() => Column::new()
-            .push(
-                text::p2_regular(coincube_ui::locale::notice(
-                    cs.detail_cubes_error
-                        .as_deref()
-                        .unwrap_or("Failed to load cubes")
-                        .to_owned(),
+    let decoy_id = state.active_decoy_cube_id();
+    let cubes_section: Element<ConnectAccountMessage> =
+        match visible_cube_rows(cs.detail_cubes.as_deref(), decoy_id.as_deref(), |c| &c.uuid) {
+            None if cs.detail_cubes_error.is_some() => Column::new()
+                .push(
+                    text::p2_regular(coincube_ui::locale::notice(
+                        cs.detail_cubes_error
+                            .as_deref()
+                            .unwrap_or("Failed to load cubes")
+                            .to_owned(),
+                    ))
+                    .color(color::RED),
+                )
+                .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
+                .push(button::secondary(None, localized_copy("Retry")).on_press(
+                    ConnectAccountMessage::Contacts(ContactsMessage::ShowDetail(contact_id)),
                 ))
-                .color(color::RED),
-            )
-            .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
-            .push(button::secondary(None, localized_copy("Retry")).on_press(
-                ConnectAccountMessage::Contacts(ContactsMessage::ShowDetail(contact_id)),
-            ))
-            .into(),
-        None => text::p2_regular("Loading cubes\u{2026}")
-            .color(color::GREY_3)
-            .into(),
-        Some(cubes) if cubes.is_empty() => text::p2_regular(localized_copy("No cubes found"))
-            .color(color::GREY_3)
-            .into(),
-        Some(cubes) => {
-            let mut cube_col = Column::new().spacing(12);
-            for cube in cubes {
-                // Network rendered as a muted pill so it reads as
-                // metadata rather than crowding the cube name.
-                let network_pill =
-                    container(text::caption(cube.network.as_str()).color(color::GREY_3))
-                        .padding(iced::Padding {
-                            top: 2.0,
-                            bottom: 2.0,
-                            left: 8.0,
-                            right: 8.0,
-                        })
-                        .style(|_t| container::Style {
-                            border: iced::Border {
-                                color: color::GREY_5,
-                                width: 0.5,
-                                radius: 6.0.into(),
-                            },
-                            ..Default::default()
-                        });
+                .into(),
+            None => text::p2_regular("Loading cubes\u{2026}")
+                .color(color::GREY_3)
+                .into(),
+            Some(cubes) if cubes.is_empty() => text::p2_regular(localized_copy("No cubes found"))
+                .color(color::GREY_3)
+                .into(),
+            Some(cubes) => {
+                let mut cube_col = Column::new().spacing(12);
+                for cube in cubes {
+                    // Network rendered as a muted pill so it reads as
+                    // metadata rather than crowding the cube name.
+                    let network_pill =
+                        container(text::caption(cube.network.as_str()).color(color::GREY_3))
+                            .padding(iced::Padding {
+                                top: 2.0,
+                                bottom: 2.0,
+                                left: 8.0,
+                                right: 8.0,
+                            })
+                            .style(|_t| container::Style {
+                                border: iced::Border {
+                                    color: color::GREY_5,
+                                    width: 0.5,
+                                    radius: 6.0.into(),
+                                },
+                                ..Default::default()
+                            });
 
-                let mut row = Row::new()
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                    .push(text::p1_regular(cube.name.as_str()).style(theme::text::primary))
-                    .push(network_pill)
-                    // Push any trailing badge to the right edge so the
-                    // rows line up cleanly regardless of name length.
-                    .push(iced::widget::Space::new().width(Length::Fill));
-                if cube.has_recovery_kit {
-                    row = row.push(
-                        container(
-                            text::caption(localized_copy("Recovery Kit")).color(color::ORANGE),
-                        )
-                        .padding(iced::Padding {
-                            top: 2.0,
-                            bottom: 2.0,
-                            left: 6.0,
-                            right: 6.0,
-                        })
-                        .style(|_t| container::Style {
-                            border: iced::Border {
-                                color: color::ORANGE,
-                                width: 0.5,
-                                radius: 6.0.into(),
-                            },
-                            ..Default::default()
-                        }),
-                    );
+                    let mut row = Row::new()
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .push(text::p1_regular(cube.name.as_str()).style(theme::text::primary))
+                        .push(network_pill)
+                        // Push any trailing badge to the right edge so the
+                        // rows line up cleanly regardless of name length.
+                        .push(iced::widget::Space::new().width(Length::Fill));
+                    if cube.has_recovery_kit {
+                        row = row.push(
+                            container(
+                                text::caption(localized_copy("Recovery Kit")).color(color::ORANGE),
+                            )
+                            .padding(iced::Padding {
+                                top: 2.0,
+                                bottom: 2.0,
+                                left: 6.0,
+                                right: 6.0,
+                            })
+                            .style(|_t| container::Style {
+                                border: iced::Border {
+                                    color: color::ORANGE,
+                                    width: 0.5,
+                                    radius: 6.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                    cube_col = cube_col.push(row);
                 }
-                cube_col = cube_col.push(row);
+                cube_col.into()
             }
-            cube_col.into()
-        }
-    };
+        };
 
     // W14: entry point for adding this contact to a cube. Only rendered
     // when the contact has a linked user — an orphaned contact can't be
@@ -841,7 +875,7 @@ fn contact_detail_ux<'a>(
         .add_to_cube_target
         .as_ref()
         .filter(|d| d.contact_id == contact_id)
-        .map(add_to_cube_dialog_card);
+        .map(|dialog| add_to_cube_dialog_card(dialog, decoy_id.as_deref()));
 
     let mut col = Column::new()
         .push(back_button)
@@ -879,6 +913,7 @@ fn contact_detail_ux<'a>(
 /// `contacts_state.add_to_cube_target` is set for this contact.
 fn add_to_cube_dialog_card<'a>(
     dialog: &'a crate::app::state::connect::AddToCubeDialog,
+    decoy_id: Option<&str>,
 ) -> Element<'a, ConnectAccountMessage> {
     let header = Row::new()
         .push(text::p1_bold(localized_copy("Add to Cube(s)")).style(theme::text::primary))
@@ -893,11 +928,16 @@ fn add_to_cube_dialog_card<'a>(
         )
         .align_y(Alignment::Center);
 
-    let body: Element<ConnectAccountMessage> = match dialog.candidate_cubes.as_deref() {
+    let candidates = visible_cube_rows(dialog.candidate_cubes.as_deref(), decoy_id, |c| &c.uuid);
+    let can_confirm = !dialog.submitting
+        && candidates
+            .as_ref()
+            .is_some_and(|rows| rows.iter().any(|row| dialog.selections.contains(&row.id)));
+    let body: Element<ConnectAccountMessage> = match candidates {
         None => text::p2_regular("Loading eligible cubes\u{2026}")
             .color(color::GREY_3)
             .into(),
-        Some([]) => text::p2_regular(localized_copy(
+        Some(rows) if rows.is_empty() => text::p2_regular(localized_copy(
             "No eligible cubes — the contact is already in all of your \
              active-network cubes, or you have none.",
         ))
@@ -933,8 +973,6 @@ fn add_to_cube_dialog_card<'a>(
         }
     };
 
-    let can_confirm =
-        !dialog.submitting && !dialog.selections.is_empty() && dialog.candidate_cubes.is_some();
     let confirm_label = if dialog.submitting {
         "Adding\u{2026}"
     } else {

@@ -457,7 +457,7 @@ fn decoy_candidate_list<'a>(
         list = list.push(
             text::p2_regular(localized_copy(
                 "Create at least two PIN-protected local Cubes on this device (one Decoy Cube and \
-                 at least one Real Cube to protect) before setting up Duress Mode.",
+                 at least one Real Cube to protect) to use Decoy Mode.",
             ))
             .style(theme::text::warning),
         );
@@ -505,7 +505,7 @@ fn pick_decoy_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessa
         .push(text::p1_bold(localized_copy("Pick your Decoy Cube")).style(theme::text::primary))
         .push(
             text::p2_regular(localized_copy(
-                "When you enter your duress PIN on any Real Cube, COINCUBE silently opens this \
+                "When you enter your duress PIN on an armed PIN-protected Real Cube, COINCUBE silently opens this \
                  Decoy Cube instead while locking down your Connect account in the background. \
                  Fund this Cube with a small believable balance and use it occasionally so it \
                  looks active.",
@@ -531,7 +531,7 @@ fn pick_decoy_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessa
         )
         .push(
             TextInput::new(localized_copy("Decoy Cube unlock PIN"), &state.decoy_pin)
-                .on_input(|v| msg(DuressMessage::DecoyPinChanged(v)))
+                .on_input(|v| msg(DuressMessage::DecoyPinChanged(zeroize::Zeroizing::new(v))))
                 .secure(true)
                 .padding(15),
         )
@@ -547,22 +547,31 @@ fn pick_decoy_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessa
                 .style(theme::checkbox::primary),
         )
         .push(
-            text::caption(if state.scrub_real_vaults_on_decoy {
-                localized_copy(
-                    "Enabled: decoy unlock immediately crypto-shreds Real Cubes' OS keychain \
-                     secrets and unlinks Real Cube data in the background while keeping your \
-                     Decoy Cube intact.",
-                )
-            } else {
-                localized_copy(
-                    "Off (default): decoy unlock hides Real Cubes silently in a Stealth Decoy \
-                     Session without deleting local Real Cube files.",
-                )
-            })
-            .style(theme::text::secondary),
+            text::caption(scrub_explanation(state.scrub_real_vaults_on_decoy))
+                .style(theme::text::secondary),
+        )
+        .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
+        .push(text::p2_regular(localized_copy(
+            "Wipe-only mode erases every Cube on this device when you enter the duress PIN. No Decoy Cube is needed.",
+        )))
+        .push(
+            button::secondary(None, localized_copy("Continue with wipe-only mode"))
+                .on_press(msg(DuressMessage::UseWipeOnly)),
         );
 
     card(col)
+}
+
+fn scrub_explanation(enabled: bool) -> &'static str {
+    if enabled {
+        localized_copy(
+            "On: decoy unlock erases all other local Cubes, including their keychain secrets, Vaults and Spark data. Your Decoy Cube is preserved.",
+        )
+    } else {
+        localized_copy(
+            "Off: decoy unlock hides your other Cubes. Turning this on erases all other local Cubes, including their keychain secrets, Vaults and Spark data. Your Decoy Cube is preserved.",
+        )
+    }
 }
 
 fn duress_pin_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage> {
@@ -579,16 +588,18 @@ fn duress_pin_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessa
     };
 
     let decoy_label = state.selected_decoy_name().unwrap_or("your Decoy Cube");
-    let description = if state.scrub_real_vaults_on_decoy {
+    let description = if state.decoy_cube_id.is_none() {
+        localized_copy("Choose a PIN you don't use to unlock any Cube. Entering this PIN on an armed Cube wipes all Cubes on this device and signals Connect to lock your account.").to_owned()
+    } else if state.scrub_real_vaults_on_decoy {
         format!(
             "Choose a PIN you don't use to unlock any Cube (including {decoy_label}). Entering \
-             this PIN on any Real Cube opens {decoy_label}, silently locks down your Connect \
+             this PIN on an armed PIN-protected Real Cube opens {decoy_label}, silently locks down your Connect \
              account, and crypto-shreds your Real Cubes on this device."
         )
     } else {
         format!(
             "Choose a PIN you don't use to unlock any Cube (including {decoy_label}). Entering \
-             this PIN on any Real Cube opens {decoy_label} and hides your Real Cubes while \
+             this PIN on an armed PIN-protected Real Cube opens {decoy_label} and hides your Real Cubes while \
              silently locking down your Connect account."
         )
     };
@@ -721,17 +732,29 @@ fn confirm_step(state: &DuressEnrollState) -> Element<'_, ConnectAccountMessage>
         "Hide Real Cubes silently in Stealth Decoy Session"
     };
 
-    let summary = Column::new()
-        .spacing(4)
-        .push(text::p2_regular(format!("• Decoy Cube: {decoy_name}")).style(theme::text::secondary))
-        .push(
-            text::p2_regular(format!("• Real Cubes behavior: {decoy_behavior}"))
-                .style(theme::text::secondary),
+    let summary = Column::new().spacing(4);
+    let summary = if state.decoy_cube_id.is_some() {
+        summary
+            .push(
+                text::p2_regular(format!("• Decoy Cube: {decoy_name}"))
+                    .style(theme::text::secondary),
+            )
+            .push(
+                text::p2_regular(format!("• Real Cubes behavior: {decoy_behavior}"))
+                    .style(theme::text::secondary),
+            )
+    } else {
+        summary.push(
+            text::p2_regular(localized_copy(
+                "• Wipe-only mode: erase every Cube on this device",
+            ))
+            .style(theme::text::secondary),
         )
-        .push(
-            text::p2_regular(format!("• Unlock delay: {}", state.delay.label()))
-                .style(theme::text::secondary),
-        );
+    }
+    .push(
+        text::p2_regular(format!("• Unlock delay: {}", state.delay.label()))
+            .style(theme::text::secondary),
+    );
 
     let creds = Column::new()
         .spacing(4)
@@ -790,13 +813,13 @@ pub(crate) fn local_arm_ux_inner(
         localized_copy(
             "Duress Mode is already enabled on your Connect account, but this computer isn't \
              armed yet. Pick a local Decoy Cube (fund it with a small believable balance and use \
-             it occasionally so it looks active) and enter your duress PIN to arm every Real Cube \
+             it occasionally so it looks active) and enter your duress PIN to arm each eligible PIN-protected Real Cube \
              here without changing your Connect enrollment.",
         )
     } else {
         localized_copy(
             "One or more Real Cubes created after enrollment aren't armed yet. Confirm your \
-             Decoy Cube and existing duress PIN to seal decoy slots onto every Real Cube on this \
+             Decoy Cube and existing duress PIN to seal decoy slots onto each eligible PIN-protected Real Cube on this \
              device.",
         )
     };
@@ -881,6 +904,10 @@ pub(crate) fn local_arm_ux_inner(
             .style(theme::checkbox::primary),
     );
 
+    form = form.push(
+        text::caption(scrub_explanation(state.scrub_real_vaults_on_decoy))
+            .style(theme::text::secondary),
+    );
     let mut col = Column::new()
         .spacing(16)
         .max_width(640)
@@ -1114,6 +1141,7 @@ mod presentation_tests {
                 );
                 assert!(inner.contains("Everyday Spark — Recommended"));
                 assert!(inner.contains("Scrub real Vaults on decoy unlock"));
+                assert!(inner.contains("Vaults and Spark data"));
             }
         }
     }

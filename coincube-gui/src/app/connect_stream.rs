@@ -500,7 +500,7 @@ impl App {
         let origin = self.duress_lock_origin();
         // Taken as the event arrives, here on the thread the stream delivers
         // to: the task below may run after one started for a later event.
-        let order = crate::services::duress::lock_event_arrived();
+        crate::services::duress::remote_lock_arrived(&root);
         Task::perform(
             async move {
                 // load() already maps a missing file to Ok(default); a
@@ -517,11 +517,6 @@ impl App {
                 // follows this write. Operations re-read the file at each
                 // step, so they keep `active`.
                 let _file = crate::services::duress::lock_state_file();
-                // Before the read/write (including the Stealth Decoy Session
-                // early return), so that a clear which arrived before this
-                // lock and is written after it leaves the lock and any active
-                // decoy session alone.
-                crate::services::duress::remote_lock_written(&root, order);
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
                     Err(e) => {
@@ -554,6 +549,10 @@ impl App {
                             }
                         }
                     }
+                    return false;
+                }
+                if crate::services::duress::admitted_decoy_cube_id(&root).is_some() {
+                    // Admission survived a failed state save. An echo must not overwrite it.
                     return false;
                 }
                 st.active = true;
@@ -650,14 +649,11 @@ impl App {
                 // Only the state-file lock, as for the remote lock, so a
                 // clear does not wait out a duress operation.
                 let _file = crate::services::duress::lock_state_file();
-                // The lock and clear tasks run in no fixed order. A lock
-                // that arrived after this clear and was written first is the
-                // newer: clearing now would leave the device unlocked, on
-                // disk, under a lock the server still holds.
+                // A later activation supersedes this clear, even if the
+                // activation worker has not yet persisted its lock.
                 if !crate::services::duress::remote_clear_is_current(&root, order) {
                     log::info!(
-                        "[CONNECT GRPC] remote duress clear not written: a lock that \
-                         arrived after it already was"
+                        "[CONNECT GRPC] remote duress clear skipped because a newer lock arrived"
                     );
                     return;
                 }
@@ -671,6 +667,13 @@ impl App {
                         return;
                     }
                 };
+                if (st.decoy_session_active
+                    || crate::services::duress::admitted_decoy_cube_id(&root).is_some())
+                    && (st.wipe_pending
+                        || crate::services::duress::journal::WipeJournal::new(&root).is_pending())
+                {
+                    return;
+                }
                 st.clear_lock();
                 if let Err(e) = st.save(&root) {
                     log::warn!("[CONNECT GRPC] Failed to clear remote duress state: {e}");
@@ -1799,6 +1802,35 @@ mod remote_duress_tests {
         assert_eq!(state.locked_by_account_id.as_deref(), Some("7"));
     }
 
+    #[test]
+    fn an_arrived_activation_blocks_a_stale_clear_before_the_worker_runs() {
+        let root = TempRoot::new("clear-before-activation-worker");
+        let app = signed_in_app(&root);
+        DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_session_active: true,
+            decoy_cube_id: Some("decoy".into()),
+            ..Default::default()
+        }
+        .save(&root.0)
+        .unwrap();
+        let clear = app.handle_connect_duress_cleared();
+        let activation = app.handle_connect_duress_activated(None, "remote".into());
+        run(clear);
+        assert!(
+            DuressLocalState::load(&root.0)
+                .unwrap()
+                .decoy_session_active
+        );
+        run(activation);
+        assert!(
+            DuressLocalState::load(&root.0)
+                .unwrap()
+                .decoy_session_active
+        );
+    }
+
     /// Only a clear yields. A lock is written whenever its task runs, even
     /// after a clear that arrived later: that errs toward locked, and the
     /// lock screen's check of the server lifts it.
@@ -1813,6 +1845,50 @@ mod remote_duress_tests {
         assert!(!DuressLocalState::load(&root.0).unwrap().active);
         run(lock);
         assert!(DuressLocalState::load(&root.0).unwrap().active);
+    }
+
+    #[test]
+    fn echo_preserves_memory_only_admission_and_stale_disk_state() {
+        let root = TempRoot::new("memory-only-decoy-echo");
+        enrolled_as_3(&root);
+        let app = signed_in_app(&root);
+        crate::services::duress::note_decoy_session_admitted(&root.0, "decoy");
+        run(app.handle_connect_duress_activated(Some(chrono::Utc::now()), "desktop".into()));
+        assert!(!DuressLocalState::load(&root.0).unwrap().remote_lock);
+        assert_eq!(
+            crate::services::duress::admitted_decoy_cube_id(&root.0).as_deref(),
+            Some("decoy")
+        );
+        crate::services::duress::note_decoy_session_ended(&root.0);
+    }
+
+    #[test]
+    fn remote_clear_waits_for_both_selective_scrub_markers() {
+        use crate::services::duress::journal::WipeJournal;
+        let root = TempRoot::new("remote-clear-selective-scrub");
+        let app = signed_in_app(&root);
+        let journal = WipeJournal::new(&root.0);
+        for (state_pending, journal_pending) in [(true, false), (false, true)] {
+            DuressLocalState {
+                active: true,
+                decoy_session_active: true,
+                decoy_cube_id: Some("decoy".to_owned()),
+                scrub_real_vaults_on_decoy: true,
+                wipe_pending: state_pending,
+                ..Default::default()
+            }
+            .save(&root.0)
+            .unwrap();
+            if journal_pending {
+                journal.mark_pending_activation("3").unwrap();
+            }
+            run(app.handle_connect_duress_cleared());
+            assert!(
+                DuressLocalState::load(&root.0)
+                    .unwrap()
+                    .decoy_session_active
+            );
+        }
     }
 
     #[test]
@@ -1862,7 +1938,7 @@ mod remote_duress_tests {
     }
 
     /// During a Stealth Decoy Session, a remote `DuressActivated` echo must
-    /// still record its arrival order via `remote_lock_written` so an older
+    /// still record its arrival order before dispatch so an older
     /// `DuressCleared` whose task runs later cannot drop `active` and
     /// `decoy_session_active` and expose Real Cubes — whether or not the echo
     /// carried `unlock_at`.

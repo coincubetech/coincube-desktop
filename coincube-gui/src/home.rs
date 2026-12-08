@@ -910,15 +910,7 @@ impl Home {
     /// Refresh persisted completion/reorg changes when returning to the list,
     /// without replacing an in-progress creation, recovery, or account screen.
     pub fn on_focus(&self) -> Task<Message> {
-        if matches!(self.active_section, HomeSection::Cubes)
-            && matches!(
-                self.state,
-                State::Cubes {
-                    create_cube: false,
-                    ..
-                }
-            )
-        {
+        if self.can_refresh_cube_list() {
             self.reload().map(|message| match message {
                 Message::Checked { for_chain, res } => Message::FocusedCubes { for_chain, res },
                 other => other,
@@ -926,6 +918,17 @@ impl Home {
         } else {
             Task::none()
         }
+    }
+
+    fn can_refresh_cube_list(&self) -> bool {
+        matches!(self.active_section, HomeSection::Cubes)
+            && matches!(
+                self.state,
+                State::Cubes {
+                    create_cube: false,
+                    ..
+                } | State::NoCube { create_cube: false }
+            )
     }
 
     pub fn reload(&self) -> Task<Message> {
@@ -1680,15 +1683,7 @@ impl Home {
         };
         let message = match message {
             Message::FocusedCubes { for_chain, res } => {
-                if !matches!(self.active_section, HomeSection::Cubes)
-                    || !matches!(
-                        self.state,
-                        State::Cubes {
-                            create_cube: false,
-                            ..
-                        }
-                    )
-                {
+                if !self.can_refresh_cube_list() {
                     return Task::none();
                 }
                 Message::Checked { for_chain, res }
@@ -2571,9 +2566,10 @@ impl Home {
         let app::message::DuressLocalArmPayload {
             duress_pin,
             decoy,
-            duress_code,
             account_id,
+            registered_code,
             gen,
+            attempt,
         } = payload;
         let session = self.connect_account.session_watch();
         Task::perform(
@@ -2581,8 +2577,8 @@ impl Home {
                 self.datadir_path.clone(),
                 duress_pin,
                 decoy,
-                duress_code,
                 account_id,
+                registered_code,
                 Some(session),
             ),
             |res| res,
@@ -2597,6 +2593,7 @@ impl Home {
                     ConnectAccountMessage::Duress(app::view::DuressMessage::LocalArmComplete(
                         Ok(()),
                         gen,
+                        attempt,
                     )),
                 ))),
                 Task::done(Message::View(ViewMessage::Check)),
@@ -2605,6 +2602,7 @@ impl Home {
                 ConnectAccountMessage::Duress(app::view::DuressMessage::LocalArmComplete(
                     Err(e),
                     gen,
+                    attempt,
                 )),
             ))),
         })
@@ -20344,6 +20342,20 @@ mod chain_identity_open_tests {
             let _ = home.update(m);
         }
         home
+    }
+
+    #[test]
+    fn recheck_from_empty_cube_list_restores_local_rows() {
+        let dir = bitcoin_datadir_with(vec![record("formerly-hidden", ChainId::Bitcoin)]);
+        let mut home = loaded_home(&dir);
+        home.state = State::NoCube { create_cube: false };
+        for message in drain(home.update(Message::View(ViewMessage::Check))) {
+            drop(home.update(message));
+        }
+        assert!(
+            matches!(home.state, State::Cubes { ref cubes, .. } if cubes.iter().any(|c| c.id == "formerly-hidden"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
