@@ -712,6 +712,7 @@ impl PinRequest {
                 }
                 Ok(PinAttempt::Classified(PinOutcome::DecoyUnlock {
                     decoy_cube_id,
+                    scrub,
                     signer,
                 })) => {
                     decoy = Some(unlock::throttle::destination_unlock_decoy(
@@ -719,6 +720,7 @@ impl PinRequest {
                         &self.origin.cube_id,
                         self.origin.chain,
                         decoy_cube_id,
+                        scrub,
                         signer,
                     ));
                     Ok(PinVerdict::DecoyUnlock)
@@ -2194,6 +2196,7 @@ mod tests {
             None,
             "decoy-dest",
             &decoy_mnemonic,
+            false,
         )
         .unwrap();
         dest.duress_slot_file = Some(slot_file);
@@ -2231,7 +2234,7 @@ mod tests {
         let proof = check
             .decoy_proof()
             .expect("decoy slot must emit VerifiedDecoyUnlock proof");
-        let (_, _, _, decoy_id, _, _) = proof.claim().expect("fresh proof claims cleanly");
+        let (_, _, _, decoy_id, _, _, _) = proof.claim().expect("fresh proof claims cleanly");
         assert_eq!(decoy_id, "decoy-dest");
 
         let _ = std::fs::remove_dir_all(&dir);

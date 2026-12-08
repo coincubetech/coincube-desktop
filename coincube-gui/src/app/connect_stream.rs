@@ -556,6 +556,10 @@ impl App {
                     }
                     return false;
                 }
+                if crate::services::duress::admitted_decoy_cube_id(&root).is_some() {
+                    // Admission survived a failed state save. An echo must not overwrite it.
+                    return false;
+                }
                 st.active = true;
                 st.unlock_at = unlock_at;
                 // The locked screen then trusts only this account's saved
@@ -671,6 +675,13 @@ impl App {
                         return;
                     }
                 };
+                if (st.decoy_session_active
+                    || crate::services::duress::admitted_decoy_cube_id(&root).is_some())
+                    && (st.wipe_pending
+                        || crate::services::duress::journal::WipeJournal::new(&root).is_pending())
+                {
+                    return;
+                }
                 st.clear_lock();
                 if let Err(e) = st.save(&root) {
                     log::warn!("[CONNECT GRPC] Failed to clear remote duress state: {e}");
@@ -1813,6 +1824,50 @@ mod remote_duress_tests {
         assert!(!DuressLocalState::load(&root.0).unwrap().active);
         run(lock);
         assert!(DuressLocalState::load(&root.0).unwrap().active);
+    }
+
+    #[test]
+    fn echo_preserves_memory_only_admission_and_stale_disk_state() {
+        let root = TempRoot::new("memory-only-decoy-echo");
+        enrolled_as_3(&root);
+        let app = signed_in_app(&root);
+        crate::services::duress::note_decoy_session_admitted(&root.0, "decoy");
+        run(app.handle_connect_duress_activated(Some(chrono::Utc::now()), "desktop".into()));
+        assert!(!DuressLocalState::load(&root.0).unwrap().remote_lock);
+        assert_eq!(
+            crate::services::duress::admitted_decoy_cube_id(&root.0).as_deref(),
+            Some("decoy")
+        );
+        crate::services::duress::note_decoy_session_ended(&root.0);
+    }
+
+    #[test]
+    fn remote_clear_waits_for_both_selective_scrub_markers() {
+        use crate::services::duress::journal::WipeJournal;
+        let root = TempRoot::new("remote-clear-selective-scrub");
+        let app = signed_in_app(&root);
+        let journal = WipeJournal::new(&root.0);
+        for (state_pending, journal_pending) in [(true, false), (false, true)] {
+            DuressLocalState {
+                active: true,
+                decoy_session_active: true,
+                decoy_cube_id: Some("decoy".to_owned()),
+                scrub_real_vaults_on_decoy: true,
+                wipe_pending: state_pending,
+                ..Default::default()
+            }
+            .save(&root.0)
+            .unwrap();
+            if journal_pending {
+                journal.mark_pending_activation("3").unwrap();
+            }
+            run(app.handle_connect_duress_cleared());
+            assert!(
+                DuressLocalState::load(&root.0)
+                    .unwrap()
+                    .decoy_session_active
+            );
+        }
     }
 
     #[test]

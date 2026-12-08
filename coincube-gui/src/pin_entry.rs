@@ -189,6 +189,7 @@ pub struct VerifiedDecoyUnlock {
     chain: crate::chain::ChainId,
     decoy_cube_id: String,
     account_id: Option<String>,
+    scrub: bool,
     signer: Arc<std::sync::Mutex<Option<Box<coincube_core::signer::MasterSigner>>>>,
     claimed: Arc<AtomicBool>,
 }
@@ -206,9 +207,18 @@ impl VerifiedDecoyUnlock {
         chain: crate::chain::ChainId,
         decoy_cube_id: String,
         account_id: Option<String>,
+        scrub: bool,
         signer: Box<coincube_core::signer::MasterSigner>,
     ) -> Self {
-        Self::from_classification(root, cube_id, chain, decoy_cube_id, account_id, signer)
+        Self::from_classification(
+            root,
+            cube_id,
+            chain,
+            decoy_cube_id,
+            account_id,
+            scrub,
+            signer,
+        )
     }
 
     fn from_classification(
@@ -217,6 +227,7 @@ impl VerifiedDecoyUnlock {
         chain: crate::chain::ChainId,
         decoy_cube_id: String,
         account_id: Option<String>,
+        scrub: bool,
         signer: Box<coincube_core::signer::MasterSigner>,
     ) -> Self {
         Self {
@@ -225,6 +236,7 @@ impl VerifiedDecoyUnlock {
             chain,
             decoy_cube_id,
             account_id,
+            scrub,
             signer: Arc::new(std::sync::Mutex::new(Some(signer))),
             claimed: Arc::new(AtomicBool::new(false)),
         }
@@ -243,6 +255,7 @@ impl VerifiedDecoyUnlock {
         crate::chain::ChainId,
         String,
         Option<String>,
+        bool,
         Box<coincube_core::signer::MasterSigner>,
     )> {
         if self.claimed.swap(true, Ordering::AcqRel) {
@@ -259,6 +272,7 @@ impl VerifiedDecoyUnlock {
             self.chain,
             self.decoy_cube_id,
             self.account_id,
+            self.scrub,
             signer,
         ))
     }
@@ -270,9 +284,18 @@ impl VerifiedDecoyUnlock {
         chain: crate::chain::ChainId,
         decoy_cube_id: String,
         account_id: Option<String>,
+        scrub: bool,
         signer: Box<coincube_core::signer::MasterSigner>,
     ) -> Self {
-        Self::from_classification(root, cube_id, chain, decoy_cube_id, account_id, signer)
+        Self::from_classification(
+            root,
+            cube_id,
+            chain,
+            decoy_cube_id,
+            account_id,
+            scrub,
+            signer,
+        )
     }
 }
 
@@ -648,6 +671,7 @@ impl PinEntry {
                         }
                         Ok(PinOutcome::DecoyUnlock {
                             decoy_cube_id,
+                            scrub,
                             signer,
                         }) => Ok(Verdict::DecoyUnlock(
                             VerifiedDecoyUnlock::from_classification(
@@ -656,6 +680,7 @@ impl PinEntry {
                                 cube.network,
                                 decoy_cube_id,
                                 duress_account_id,
+                                scrub,
                                 signer,
                             ),
                         )),

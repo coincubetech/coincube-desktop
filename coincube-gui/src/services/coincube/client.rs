@@ -1725,10 +1725,16 @@ impl CoincubeClient {
         // An HTML 404/405 is a proxy or captive-portal page, whatever its body
         // holds: report it as retriable so it never falls back to the legacy
         // duress-named route.
-        if matches!(res.status().as_u16(), 404 | 405) && Self::is_html_content_type(&res) {
-            return Err(CoincubeError::Api(
-                "client sync-status returned an HTML error page".to_string(),
-            ));
+        let status_code = res.status().as_u16();
+        if matches!(status_code, 404 | 405) {
+            if Self::is_html_content_type(&res) {
+                return Err(CoincubeError::Api(
+                    "client sync-status returned an HTML error page".to_string(),
+                ));
+            }
+            // A truncated response is a transport error, never evidence of a missing route.
+            let text = res.text().await?;
+            return Err(crate::services::http::NotSuccessResponseInfo { status_code, text }.into());
         }
         let res = res.check_success().await?;
         let body = res.text().await?;
@@ -4139,6 +4145,26 @@ mod duress_tests {
             .expect("silent sync should succeed");
         silent.assert_hits(1);
         legacy.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn incomplete_missing_route_response_is_a_transport_error() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            assert!(socket.read(&mut request).unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort").unwrap();
+        });
+        let client = CoincubeClient::for_test(format!("http://{addr}"));
+        let err = client
+            .send_silent_sync_status("42", "test-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoincubeError::Network(_)));
+        server.join().unwrap();
     }
 
     #[tokio::test]

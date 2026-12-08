@@ -228,6 +228,10 @@ pub struct DuressLocalState {
     /// This desktop's own duress code (encrypted at rest in Phase 3).
     #[serde(default)]
     pub duress_code: Option<String>,
+    /// Connect acknowledged this exact held code for `account_id`. Older files
+    /// cannot distinguish a completed registration from one pending retry.
+    #[serde(default)]
+    pub device_code_registered: bool,
     /// The Connect account id this device enrolled under, persisted so the
     /// unauthenticated `trigger-with-code` POST can address the right account
     /// at activation time even without a live session. `None` for sovereign
@@ -359,6 +363,14 @@ pub struct PendingActivation {
 }
 
 impl DuressLocalState {
+    pub(crate) fn has_registered_code(&self, account_id: &str) -> bool {
+        self.enrolled
+            && self.device_code_registered
+            && self.duress_code.is_some()
+            && !account_id.is_empty()
+            && self.account_id.as_deref() == Some(account_id)
+    }
+
     /// Absolute path to the state file given the Coincube data-directory root.
     pub fn path(coincube_dir: &Path) -> PathBuf {
         coincube_dir.join(DURESS_STATE_FILE)
@@ -899,6 +911,7 @@ mod tests {
                 attempts: 2,
             }),
             duress_code: Some("enc:cafebabe".to_string()),
+            device_code_registered: true,
             account_id: Some("acct_123".to_string()),
             locked_by_account_id: Some("acct_456".to_string()),
             remote_lock: true,

@@ -101,6 +101,7 @@ pub enum PinOutcome {
     /// Session Mode without ever showing a duress screen.
     DecoyUnlock {
         decoy_cube_id: String,
+        scrub: bool,
         signer: Box<MasterSigner>,
     },
     /// Neither.
@@ -516,6 +517,10 @@ pub fn unlock_blocking(loc: &CubeLocation, pin: &str) -> Result<PinOutcome, Unlo
     // 2. The second slot (legacy duress marker or Duress v2 decoy slot).
     //    Identical cost, so a wrong PIN and a duress/decoy PIN take the same
     //    time whichever way this goes.
+    // A legacy Decoy slot carries no policy. Snapshot the previous enrollment
+    // before reading the slot: re-arming publishes all policy-bearing slots
+    // before updating the state file, and a PIN proof may arrive after that.
+    let legacy_policy = crate::services::duress::DuressLocalState::load(loc.datadir_root).ok();
     match marker::open(
         loc.datadir_root,
         loc.chain,
@@ -527,12 +532,20 @@ pub fn unlock_blocking(loc: &CubeLocation, pin: &str) -> Result<PinOutcome, Unlo
         Some(marker::MarkerMatch::LegacyMarker) => return Ok(PinOutcome::Duress),
         Some(marker::MarkerMatch::Decoy {
             decoy_cube_id,
+            scrub,
             signer,
         }) => {
+            let scrub = scrub.unwrap_or_else(|| {
+                legacy_policy.is_some_and(|st| {
+                    st.decoy_cube_id.as_deref() == Some(decoy_cube_id.as_str())
+                        && st.scrub_real_vaults_on_decoy
+                })
+            });
             return Ok(PinOutcome::DecoyUnlock {
                 decoy_cube_id,
+                scrub,
                 signer,
-            })
+            });
         }
         None => {}
     }
@@ -1669,8 +1682,7 @@ mod tests {
                 "app::describe_rollback",
                 crate::app::describe_rollback(
                     "Couldn't arm.".to_string(),
-                    vec!["Primary".to_string()],
-                    vec!["Backup".to_string()],
+                    &["Primary".to_string(), "Backup".to_string()],
                 ),
             ),
         ];
@@ -3564,6 +3576,7 @@ mod chain_identity_tests {
             None,
             decoy_id,
             &decoy_mnemonic,
+            false,
         )
         .unwrap();
 
@@ -3584,8 +3597,10 @@ mod chain_identity_tests {
         match unlock_blocking(&loc, &decoy_pin).unwrap() {
             PinOutcome::DecoyUnlock {
                 decoy_cube_id,
+                scrub,
                 signer,
             } => {
+                assert!(!scrub);
                 assert_eq!(decoy_cube_id, decoy_id);
                 assert_eq!(signer.fingerprint(&secp), decoy_fp);
             }
@@ -3610,23 +3625,23 @@ mod chain_identity_tests {
         // A second failure is charged on the regular-PIN path.
         let _ = throttle::classify_regular_pin(&dir, &loc, &wrong_pin).unwrap();
 
+        assert!(throttle::ThrottleState::load(&dir).has_failures(cube_id));
+
         // throttle::classify_pin returns DecoyUnlock AND clears the failure counter.
         let decoy_attempt = throttle::classify_pin(&dir, &loc, &decoy_pin).unwrap();
         match decoy_attempt {
             throttle::PinAttempt::Classified(PinOutcome::DecoyUnlock {
                 decoy_cube_id,
+                scrub,
                 signer,
             }) => {
+                assert!(!scrub);
                 assert_eq!(decoy_cube_id, decoy_id);
                 assert_eq!(signer.fingerprint(&secp), decoy_fp);
             }
             _ => panic!("expected Classified(DecoyUnlock)"),
         }
-        assert_eq!(
-            throttle::ThrottleState::load(&dir).current_penalty(cube_id),
-            std::time::Duration::ZERO,
-            "classify_pin DecoyUnlock must clear throttle state"
-        );
+        assert!(!throttle::ThrottleState::load(&dir).has_failures(cube_id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

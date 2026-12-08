@@ -1680,31 +1680,17 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
             )
             .push(iced::widget::Space::new().height(Length::Fixed(6.0)))
             .push(
-                // The hold only says whether setup is offered. An installed
-                // Decoy enrollment opens the Decoy Cube whatever the hold, so
-                // describe the saved mode when there is one.
-                text::p2_regular(
-                    if crate::services::duress::enroll::ENROLLMENT_ON_HOLD
-                        && !state
-                            .duress_mode_summary
-                            .as_ref()
-                            .is_some_and(|s| s.decoy_cube_id.is_some())
-                    {
-                        localized_copy(
-                            "Unlocking any one Cube with your duress PIN wipes every Cube on this \
-                         device and signals Connect to lock your entire account — this locks all \
-                         of your Cubes, not just the one you opened. The device then shows a \
-                         dead-end screen until you clear duress from another trusted device.",
-                        )
-                    } else {
-                        localized_copy(
-                        "Unlocking any armed Real Cube with your duress PIN silently opens your \
-                         Decoy Cube while signaling Connect to lock your account in the \
-                         background. You can optionally scrub real Vaults on decoy unlock, and \
-                         clear duress from another trusted device when you are safe.",
-                    )
-                    },
-                )
+                text::p2_regular(match &state.duress_mode_summary {
+                    Some(summary) if summary.decoy_cube_id.is_some() => localized_copy(
+                        "Unlocking an armed PIN-protected Real Cube with your duress PIN opens your Decoy Cube and signals Connect to lock your account.",
+                    ),
+                    Some(_) => localized_copy(
+                        "Entering your duress PIN on an armed Cube wipes every Cube on this device and signals Connect to lock your account.",
+                    ),
+                    None => localized_copy(
+                        "A duress PIN on an armed device signals Connect to lock your account. Depending on the device's setup, it opens a Decoy Cube or wipes the local Cubes.",
+                    ),
+                })
                 .width(Length::Fill)
                 .style(theme::text::secondary),
             )
@@ -2355,13 +2341,13 @@ fn append_locally_armed_duress<'a>(
         };
         let arm_copy = if has_unarmed_cubes {
             format!(
-                "Decoy Mode is armed on Real Cubes that existed when you armed this device, but \
-                 newly created Real Cubes are not armed yet. Decoy Cube: {decoy_label}. \
+                "Decoy Mode is armed on PIN-protected Real Cubes that existed when you armed this device, but \
+                 newly created PIN-protected Real Cubes are not armed yet. Decoy Cube: {decoy_label}. \
                  {behavior_copy}"
             )
         } else {
             format!(
-                "Decoy Mode is armed on every Real Cube on this device. Decoy Cube: \
+                "Decoy Mode is armed on every PIN-protected Real Cube on this device. Decoy Cube: \
                  {decoy_label}. {behavior_copy}"
             )
         };
@@ -6244,9 +6230,12 @@ mod renewal_banner_tests {
                         scrub
                     );
                     if has_unarmed_cubes {
-                        assert!(view.contains("newly created Real Cubes are not armed yet"));
+                        assert!(view
+                            .contains("newly created PIN-protected Real Cubes are not armed yet"));
                     } else {
-                        assert!(view.contains("Decoy Mode is armed on every Real Cube"));
+                        assert!(
+                            view.contains("Decoy Mode is armed on every PIN-protected Real Cube")
+                        );
                     }
                 }
             }

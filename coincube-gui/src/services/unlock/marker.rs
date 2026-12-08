@@ -102,6 +102,8 @@ use super::UnlockError;
 /// second slot (`CCDC1\0` + `id_len: u8` + `decoy_cube_id` + `entropy_len: u8`
 /// + BIP-39 entropy bytes).
 const DECOY_SLOT_MAGIC: &[u8; 6] = b"CCDC1\0";
+const HIDE_ONLY_SLOT_MAGIC: &[u8; 6] = b"CCDC2H";
+const SCRUB_SLOT_MAGIC: &[u8; 6] = b"CCDC2S";
 
 /// Maximum UTF-8 byte length of a Decoy Cube ID stored in a dual-slot payload.
 const MAX_DECOY_CUBE_ID_LEN: usize = 128;
@@ -115,6 +117,7 @@ pub enum MarkerMatch {
     /// Session Mode.
     Decoy {
         decoy_cube_id: String,
+        scrub: Option<bool>,
         signer: Box<MasterSigner>,
     },
 }
@@ -348,8 +351,9 @@ pub fn write_decoy_slot<C: Into<ChainId>>(
     device_secret: Option<&DeviceSecret>,
     decoy_cube_id: &str,
     decoy_mnemonic: &str,
+    scrub: bool,
 ) -> Result<(), UnlockError> {
-    let payload = encode_decoy_payload(decoy_cube_id, decoy_mnemonic)?;
+    let payload = encode_decoy_payload(decoy_cube_id, decoy_mnemonic, scrub)?;
     write_slot_payload(
         datadir_root,
         chain.into(),
@@ -364,6 +368,7 @@ pub fn write_decoy_slot<C: Into<ChainId>>(
 fn encode_decoy_payload(
     decoy_cube_id: &str,
     decoy_mnemonic: &str,
+    scrub: bool,
 ) -> Result<Zeroizing<Vec<u8>>, UnlockError> {
     let id_bytes = decoy_cube_id.as_bytes();
     if id_bytes.is_empty() || id_bytes.len() > MAX_DECOY_CUBE_ID_LEN {
@@ -390,7 +395,11 @@ fn encode_decoy_payload(
         )));
     }
     let mut payload = Zeroizing::new(Vec::with_capacity(total_len));
-    payload.extend_from_slice(DECOY_SLOT_MAGIC);
+    payload.extend_from_slice(if scrub {
+        SCRUB_SLOT_MAGIC
+    } else {
+        HIDE_ONLY_SLOT_MAGIC
+    });
     payload.push(id_bytes.len() as u8);
     payload.extend_from_slice(id_bytes);
     payload.push(entropy.len() as u8);
@@ -405,11 +414,19 @@ fn decode_slot_payload(
     if plaintext == MARKER_PLAINTEXT {
         return Some(MarkerMatch::LegacyMarker);
     }
-    if plaintext.len() < DECOY_SLOT_MAGIC.len() + 2
-        || &plaintext[..DECOY_SLOT_MAGIC.len()] != DECOY_SLOT_MAGIC
-    {
+    if plaintext.len() < DECOY_SLOT_MAGIC.len() + 2 {
         return None;
     }
+    let header = &plaintext[..DECOY_SLOT_MAGIC.len()];
+    let scrub = if header == SCRUB_SLOT_MAGIC {
+        Some(true)
+    } else if header == HIDE_ONLY_SLOT_MAGIC {
+        Some(false)
+    } else if header == DECOY_SLOT_MAGIC {
+        None
+    } else {
+        return None;
+    };
     let id_len = plaintext[DECOY_SLOT_MAGIC.len()] as usize;
     if id_len == 0 || id_len > MAX_DECOY_CUBE_ID_LEN {
         return None;
@@ -437,6 +454,7 @@ fn decode_slot_payload(
     let signer = MasterSigner::from_str(network, &words).ok()?;
     Some(MarkerMatch::Decoy {
         decoy_cube_id,
+        scrub,
         signer: Box::new(signer),
     })
 }
@@ -456,6 +474,18 @@ fn write_slot_payload(
     let blob = seed_crypt::encrypt(payload, duress_pin, cube_id, device_secret)
         .map_err(|e| UnlockError::Io(e.to_string()))?;
 
+    replace_slot_bytes(datadir_root, chain, file_name, &blob)
+}
+
+/// Publish a complete encrypted slot atomically. Rollback uses the same metadata
+/// handling as arming so recovering a previous ciphertext preserves its cover.
+pub(crate) fn replace_slot_bytes(
+    datadir_root: &Path,
+    chain: ChainId,
+    file_name: &str,
+    blob: &[u8],
+) -> Result<(), UnlockError> {
+    let folder = super::seed_folder(datadir_root, chain);
     let target = folder.join(file_name);
 
     // Write beside, flush to disk, rename over, then tighten permissions.
@@ -471,7 +501,7 @@ fn write_slot_payload(
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp).map_err(|e| UnlockError::Io(e.to_string()))?;
-        f.write_all(&blob)
+        f.write_all(blob)
             .map_err(|e| UnlockError::Io(e.to_string()))?;
         // Without this the rename can be durable while the contents are not, so
         // a crash could leave a Cube armed with an empty marker that no PIN
@@ -1309,6 +1339,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_decoy_payload_leaves_scrub_policy_to_its_saved_enrollment() {
+        let mnemonic = MasterSigner::generate(NET).unwrap().mnemonic_str();
+        let mut payload = encode_decoy_payload("legacy", &mnemonic, true).unwrap();
+        payload[..DECOY_SLOT_MAGIC.len()].copy_from_slice(DECOY_SLOT_MAGIC);
+        assert!(matches!(
+            decode_slot_payload(&payload, NET),
+            Some(MarkerMatch::Decoy { scrub: None, .. })
+        ));
+    }
+
+    #[test]
     fn write_decoy_slot_round_trips_12_and_24_word_mnemonics_and_matches_envelope_size() {
         let dir = tmp_dir("decoy-slot-rt");
         let secp = Secp256k1::signing_only();
@@ -1340,6 +1381,7 @@ mod tests {
                 None,
                 decoy_id,
                 &mnemonic_str,
+                entropy_len == 32,
             )
             .unwrap();
 
@@ -1374,7 +1416,9 @@ mod tests {
                 Some(MarkerMatch::Decoy {
                     decoy_cube_id,
                     signer,
+                    scrub,
                 }) => {
+                    assert_eq!(scrub, Some(entropy_len == 32));
                     assert_eq!(decoy_cube_id, decoy_id);
                     assert_eq!(signer.fingerprint(&secp), expected_fp);
                     assert_eq!(signer.words(), expected_signer.words());
@@ -1400,7 +1444,8 @@ mod tests {
             &duress_pin,
             None,
             "",
-            &valid_mnemonic
+            &valid_mnemonic,
+            false
         )
         .is_err());
         let too_long_id = "x".repeat(MAX_DECOY_CUBE_ID_LEN + 1);
@@ -1412,7 +1457,8 @@ mod tests {
             &duress_pin,
             None,
             &too_long_id,
-            &valid_mnemonic
+            &valid_mnemonic,
+            false
         )
         .is_err());
         assert!(write_decoy_slot(
@@ -1423,7 +1469,8 @@ mod tests {
             &duress_pin,
             None,
             "decoy-ok",
-            "not a valid mnemonic"
+            "not a valid mnemonic",
+            false
         )
         .is_err());
 

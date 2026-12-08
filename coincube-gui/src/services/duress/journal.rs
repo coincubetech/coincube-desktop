@@ -25,6 +25,24 @@ pub const WIPE_JOURNAL_FILE: &str = ".cleanup-journal";
 struct JournalPayload {
     account_id: String,
     created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<WipeKind>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(crate) enum WipeKind {
+    Full,
+    Selective,
+}
+
+impl WipeKind {
+    // Unkeyed sentinels carry no account ID or Decoy Cube identity.
+    fn sentinel(self) -> &'static [u8] {
+        match self {
+            Self::Full => &[0, 1, 1],
+            Self::Selective => &[0, 1, 2],
+        }
+    }
 }
 
 /// Durable marker that a duress wipe is in progress / pending completion.
@@ -45,28 +63,37 @@ impl WipeJournal {
     /// timestamp as JSON (`{"accountId": ..., "createdAt": ...}`), sealed via
     /// [`DeviceKey`](super::cipher::DeviceKey) when a valid device key already
     /// exists (never minting a fresh key). When no valid key is available,
-    /// writes an empty sentinel (`&[]`) rather than plaintext JSON so
+    /// writes only a typed sentinel rather than plaintext JSON so
     /// [`is_pending`](Self::is_pending) still drives crash recovery on relaunch
     /// with zero plaintext account IDs or JSON keys on disk.
     pub fn mark_pending_activation(&self, account_id: &str) -> io::Result<()> {
+        self.mark_pending(account_id, WipeKind::Full)
+    }
+
+    pub(crate) fn mark_pending_selective(&self, account_id: &str) -> io::Result<()> {
+        self.mark_pending(account_id, WipeKind::Selective)
+    }
+
+    fn mark_pending(&self, account_id: &str, kind: WipeKind) -> io::Result<()> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         super::migrate_legacy_root_files(dir);
         let payload = JournalPayload {
             account_id: account_id.to_string(),
             created_at: Utc::now().to_rfc3339(),
+            kind: Some(kind),
         };
         let json = serde_json::to_string(&payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         // Never mint a new device key on activation, and never fall back to
         // plaintext JSON on disk. If the key is absent, unreadable, or corrupt,
-        // write an empty sentinel (`&[]`) so crash recovery still fires on
+        // write only the wipe kind so crash recovery still fires on
         // relaunch without leaking plaintext metadata.
         let bytes = match super::cipher::DeviceKey::load_no_migrate(dir) {
             Ok(Some(key)) => match key.encrypt(&json) {
                 Ok(sealed) => sealed.into_bytes(),
-                Err(_) => Vec::new(),
+                Err(_) => kind.sentinel().to_vec(),
             },
-            Ok(None) | Err(_) => Vec::new(),
+            Ok(None) | Err(_) => kind.sentinel().to_vec(),
         };
         super::write_bytes_atomic(&self.path, &bytes)
     }
@@ -77,6 +104,25 @@ impl WipeJournal {
         super::migrate_legacy_root_files(dir);
         // A legacy journal that migration could not move still marks a wipe.
         self.path.exists() || super::readable_journal_path(dir).exists()
+    }
+
+    fn pending_bytes(&self) -> io::Result<Vec<u8>> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        super::migrate_legacy_root_files(dir);
+        std::fs::read(super::readable_journal_path(dir))
+    }
+
+    /// Legacy untyped journals and unreadable markers cannot authorize a full wipe alone.
+    pub(crate) fn pending_kind(&self) -> Option<WipeKind> {
+        let bytes = self.pending_bytes().ok()?;
+        for kind in [WipeKind::Full, WipeKind::Selective] {
+            if bytes == kind.sentinel() {
+                return Some(kind);
+            }
+        }
+        let dir = self.path.parent()?;
+        let plain = super::cipher::open_json(dir, &bytes).ok()?;
+        serde_json::from_slice::<JournalPayload>(&plain).ok()?.kind
     }
 
     /// Reads the activating account id recorded in the journal, if present and
@@ -90,13 +136,7 @@ impl WipeJournal {
     /// if present.
     pub fn pending_account_id(&self) -> Option<String> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-        super::migrate_legacy_root_files(dir);
-        let path = if self.path.exists() {
-            self.path.clone()
-        } else {
-            super::readable_journal_path(dir)
-        };
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = self.pending_bytes().ok()?;
         if bytes.is_empty() {
             return None;
         }
@@ -163,6 +203,7 @@ pub(super) fn seal_migrated_journal_if_plaintext(dir: &Path) {
                 let payload = JournalPayload {
                     account_id: acct.trim().to_string(),
                     created_at: ts.trim().to_string(),
+                    kind: None,
                 };
                 serde_json::to_string(&payload).ok()
             })
@@ -203,15 +244,10 @@ mod tests {
         assert!(!j.is_pending());
         j.mark_pending_activation("acct_1").unwrap();
         assert!(j.is_pending());
-        // Unkeyed launch writes an empty sentinel (no plaintext accountId) and
+        // Unkeyed launch writes only a typed sentinel (no plaintext accountId) and
         // must NOT mint a new device key.
         assert_eq!(j.pending_account_id(), None);
-        assert!(
-            std::fs::read(dir.join(WIPE_JOURNAL_FILE))
-                .unwrap()
-                .is_empty(),
-            "unkeyed journal must be an empty sentinel"
-        );
+        assert_eq!(j.pending_kind(), Some(WipeKind::Full));
         assert!(
             !dir.join(super::super::cipher::DEVICE_KEY_FILE).exists(),
             "mark_pending_activation must not create a device key when none exists"
@@ -224,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_corrupt_device_key_writes_empty_sentinel_with_zero_plaintext() {
+    fn missing_or_corrupt_device_key_writes_typed_sentinel_without_metadata() {
         // Case 1: missing `.app-cache.key`.
         let dir_missing = temp_dir("missing-key");
         let j_missing = WipeJournal::new(&dir_missing);
@@ -234,7 +270,7 @@ mod tests {
         assert!(j_missing.is_pending());
         assert_eq!(j_missing.pending_account_id(), None);
         let raw_missing = std::fs::read(dir_missing.join(WIPE_JOURNAL_FILE)).unwrap();
-        assert!(raw_missing.is_empty());
+        assert_eq!(raw_missing, WipeKind::Full.sentinel());
         assert!(!dir_missing
             .join(super::super::cipher::DEVICE_KEY_FILE)
             .exists());
@@ -254,7 +290,7 @@ mod tests {
         assert!(j_corrupt.is_pending());
         assert_eq!(j_corrupt.pending_account_id(), None);
         let raw_corrupt = std::fs::read(dir_corrupt.join(WIPE_JOURNAL_FILE)).unwrap();
-        assert!(raw_corrupt.is_empty());
+        assert_eq!(raw_corrupt, WipeKind::Full.sentinel());
         assert!(
             !raw_corrupt
                 .windows(b"acct_sensitive_corrupt".len())

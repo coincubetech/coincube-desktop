@@ -1883,7 +1883,8 @@ pub enum DuressMessage {
     EnrollBack,
     EnrollNext,
     DecoyCubeSelected(String),
-    DecoyPinChanged(String),
+    UseWipeOnly,
+    DecoyPinChanged(zeroize::Zeroizing<String>),
     ScrubRealVaultsToggled(bool),
     DuressPinChanged(String),
     DuressPinConfirmChanged(String),
@@ -1912,8 +1913,8 @@ pub enum DuressMessage {
     /// prior to arming local Cubes on a second desktop.
     /// Carries `session_generation` and the submission attempt that sent it,
     /// so a reply applies only to the submission that produced it.
-    LocalArmCodeRegistered(Result<zeroize::Zeroizing<String>, String>, u64, u64),
-    LocalArmComplete(Result<(), String>, u64),
+    LocalArmCodeRegistered(Result<(), String>, u64, u64),
+    LocalArmComplete(Result<(), String>, u64, u64),
     /// Mainnet cubes + per-cube recovery-kit status, loaded for the duress
     /// intro screen's "set up a Recovery Kit for each Cube" checklist.
     /// `None` when the fetch failed, so a transient error doesn't blank a
@@ -2018,6 +2019,7 @@ impl std::fmt::Debug for DuressMessage {
             CancelEnrollment => write!(f, "CancelEnrollment"),
             EnrollBack => write!(f, "EnrollBack"),
             EnrollNext => write!(f, "EnrollNext"),
+            UseWipeOnly => write!(f, "UseWipeOnly"),
             DecoyCubeSelected(id) => write!(f, "DecoyCubeSelected({:?})", id),
             ScrubRealVaultsToggled(b) => write!(f, "ScrubRealVaultsToggled({})", b),
             DelaySelected(d) => write!(f, "DelaySelected({:?})", d),
@@ -2046,7 +2048,9 @@ impl std::fmt::Debug for DuressMessage {
                     e, gen, attempt
                 )
             }
-            LocalArmComplete(res, gen) => write!(f, "LocalArmComplete({:?}, {})", res, gen),
+            LocalArmComplete(res, gen, attempt) => {
+                write!(f, "LocalArmComplete({:?}, {}, {})", res, gen, attempt)
+            }
             CubesLoaded(cubes, gen, seq) => write!(
                 f,
                 "CubesLoaded({}, {}, {})",

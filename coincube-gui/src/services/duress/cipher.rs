@@ -55,7 +55,11 @@ impl DeviceKey {
     /// [`super::journal::WipeJournal`] after migration has already run, to
     /// prevent lock re-entrancy.
     pub(super) fn load_no_migrate(coincube_dir: &Path) -> io::Result<Option<Self>> {
-        let path = Self::path(coincube_dir);
+        let path = super::readable_store_path(
+            coincube_dir,
+            super::LEGACY_DEVICE_KEY_FILE,
+            DEVICE_KEY_FILE,
+        );
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
@@ -219,6 +223,23 @@ mod tests {
         let b = DeviceKey::from_bytes([2u8; KEY_LEN]);
         let ct = a.encrypt("secret").unwrap();
         assert!(b.decrypt(&ct).is_err());
+    }
+
+    #[test]
+    fn unmigrated_key_is_read_without_replacing_the_current_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join(super::super::LEGACY_DEVICE_KEY_FILE);
+        std::fs::write(&legacy, [1; KEY_LEN]).unwrap();
+        assert_eq!(
+            DeviceKey::load_no_migrate(dir.path()).unwrap().unwrap().key,
+            [1; KEY_LEN]
+        );
+        assert!(!DeviceKey::path(dir.path()).exists());
+        std::fs::write(DeviceKey::path(dir.path()), [2; KEY_LEN]).unwrap();
+        assert_eq!(
+            DeviceKey::load_no_migrate(dir.path()).unwrap().unwrap().key,
+            [2; KEY_LEN]
+        );
     }
 
     #[test]

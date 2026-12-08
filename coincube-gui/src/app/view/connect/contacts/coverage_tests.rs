@@ -16,6 +16,7 @@ fn inspect(element: Element<'_, ConnectAccountMessage>) -> capture::Inspection {
 fn cube() -> InviteCubeOption {
     InviteCubeOption {
         id: 9,
+        uuid: "synthetic-cube".into(),
         name: "Synthetic Cube".into(),
         network: "bitcoin".into(),
         connect_off: false,
@@ -64,7 +65,7 @@ fn list_transitions_from_loading_to_empty_and_received_invites() {
 fn invite_accept_button_emits_one_id_and_disables_while_accepting() {
     let invite = received();
     let messages = capture::click_text(
-        received_invite_card(&invite, false),
+        received_invite_card(&invite, false, None),
         "Accept",
         0,
         (1024, 1000),
@@ -79,9 +80,9 @@ fn invite_accept_button_emits_one_id_and_disables_while_accepting() {
             .count(),
         1
     );
-    assert!(inspect(received_invite_card(&invite, true)).contains("Accepting…"));
+    assert!(inspect(received_invite_card(&invite, true, None)).contains("Accepting…"));
     assert!(capture::click_text(
-        received_invite_card(&invite, true),
+        received_invite_card(&invite, true, None),
         "Accepting…",
         0,
         (1024, 1000)
@@ -199,12 +200,12 @@ fn add_to_cube_dialog_requires_loaded_selection_and_prevents_duplicate_submit() 
         submitting: false,
         failures: Default::default(),
     };
-    assert!(inspect(add_to_cube_dialog_card(&dialog)).contains("Loading eligible cubes…"));
+    assert!(inspect(add_to_cube_dialog_card(&dialog, None)).contains("Loading eligible cubes…"));
     dialog.candidate_cubes = Some(vec![]);
-    assert!(inspect(add_to_cube_dialog_card(&dialog)).contains("No eligible cubes"));
+    assert!(inspect(add_to_cube_dialog_card(&dialog, None)).contains("No eligible cubes"));
     dialog.candidate_cubes = Some(vec![cube()]);
     let click = |d: &AddToCubeDialog, label| {
-        capture::click_text(add_to_cube_dialog_card(d), label, 0, (1024, 1600))
+        capture::click_text(add_to_cube_dialog_card(d, None), label, 0, (1024, 1600))
     };
     assert!(!click(&dialog, "Add").iter().any(|m| matches!(
         m,
@@ -218,7 +219,7 @@ fn add_to_cube_dialog_requires_loaded_selection_and_prevents_duplicate_submit() 
     dialog
         .failures
         .insert(9, "Synthetic per-cube failure".into());
-    assert!(inspect(add_to_cube_dialog_card(&dialog)).contains("Synthetic per-cube failure"));
+    assert!(inspect(add_to_cube_dialog_card(&dialog, None)).contains("Synthetic per-cube failure"));
     dialog.submitting = true;
     assert!(!click(&dialog, "Adding…").iter().any(|m| matches!(
         m,
@@ -302,13 +303,13 @@ fn contact_detail_keeps_the_email_under_the_name() {
 fn a_received_invitation_names_the_sender_and_always_shows_their_email() {
     let mut invite = received();
     invite.owner_display_name = Some("Sam Example".into());
-    let view = inspect(received_invite_card(&invite, false));
+    let view = inspect(received_invite_card(&invite, false, None));
     assert!(view.contains("Sam Example"));
     assert!(view.contains("sender@example.invalid"));
     assert!(view.contains("Accept"));
     // Accepting is still one click on the same invite.
     let messages = capture::click_text(
-        received_invite_card(&invite, false),
+        received_invite_card(&invite, false, None),
         "Accept",
         0,
         (1024, 1000),
@@ -320,7 +321,7 @@ fn a_received_invitation_names_the_sender_and_always_shows_their_email() {
 
     for name in [None, Some(String::new())] {
         invite.owner_display_name = name;
-        let view = inspect(received_invite_card(&invite, false));
+        let view = inspect(received_invite_card(&invite, false, None));
         assert!(view.contains("sender@example.invalid"));
         assert!(!view.contains("Sam Example"));
     }
@@ -363,6 +364,7 @@ fn send_needs_a_cube_ticked() {
 fn a_connect_off_cube_is_listed_but_cannot_be_ticked() {
     let off = InviteCubeOption {
         id: 4,
+        uuid: "synthetic-off".into(),
         name: "Over Limit".into(),
         network: "bitcoin".into(),
         connect_off: true,
@@ -471,7 +473,7 @@ const UUID_B: &str = "6fa459ea-ee8a-4ca4-894e-db77e160355e";
 fn a_received_invitation_names_one_cube_with_its_mark_and_the_sender() {
     let mut invite = received();
     invite.cubes = vec![invite_cube(4, "Family Cube", Some(UUID_A), 0)];
-    let view = inspect(received_invite_card(&invite, false));
+    let view = inspect(received_invite_card(&invite, false, None));
     assert!(view.contains("Family Cube"));
     assert!(
         view.contains("Bitcoin mainnet"),
@@ -489,7 +491,7 @@ fn a_received_invitation_names_two_cubes_each_with_its_own_mark() {
     let mut savings = invite_cube(5, "Savings Cube", Some(UUID_B), 0);
     savings.network = Some("testnet4".into());
     invite.cubes = vec![invite_cube(4, "Family Cube", Some(UUID_A), 3), savings];
-    let view = inspect(received_invite_card(&invite, false));
+    let view = inspect(received_invite_card(&invite, false, None));
     assert!(view.contains("Family Cube"));
     assert!(view.contains("Bitcoin mainnet"));
     assert!(view.contains("Savings Cube"));
@@ -502,7 +504,7 @@ fn a_received_invitation_names_two_cubes_each_with_its_own_mark() {
     );
     // Accepting is unchanged.
     let messages = capture::click_text(
-        received_invite_card(&invite, false),
+        received_invite_card(&invite, false, None),
         "Accept",
         0,
         (1024, 1000),
@@ -519,7 +521,7 @@ fn a_received_invitation_names_two_cubes_each_with_its_own_mark() {
 fn a_received_invitation_without_cubes_renders_as_before() {
     let invite = received();
     assert!(invite.cubes.is_empty());
-    let view = inspect(received_invite_card(&invite, false));
+    let view = inspect(received_invite_card(&invite, false, None));
     assert!(view.contains("sender@example.invalid"));
     assert!(view.contains("Keyholder"));
     assert!(view.contains("Accept"));
@@ -528,7 +530,7 @@ fn a_received_invitation_without_cubes_renders_as_before() {
     older.cubes = vec![invite_cube(4, "Family Cube", None, 0)];
     older.cubes[0].network = None;
     assert!(!older.cubes[0].has_mark());
-    let view = inspect(received_invite_card(&older, false));
+    let view = inspect(received_invite_card(&older, false, None));
     assert!(view.contains("Family Cube"));
     assert!(view.contains("sender@example.invalid"));
     // No network: the line is the name alone.
@@ -546,4 +548,91 @@ fn the_new_invite_strings_are_spanish() {
         inspect(contacts_ux(&invite_form(Some(vec![]))))
     });
     assert!(view.contains("Las invitaciones son para un Cube que te pertenece."));
+}
+
+#[test]
+fn contacts_use_the_current_decoy_for_cached_and_late_cube_rows() {
+    use crate::services::duress::DuressLocalState;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut panel = ConnectAccountPanel::new();
+    panel.duress_datadir_override = Some(root.path().to_path_buf());
+    panel.contacts_state.step = ContactsStep::InviteForm;
+    let decoy = cube();
+    let real = InviteCubeOption {
+        id: 10,
+        uuid: "real-id".into(),
+        name: "Real picker row".into(),
+        ..cube()
+    };
+    let options = vec![real.clone(), decoy.clone()];
+    panel.contacts_state.invite_available_cubes = Some(options.clone());
+    assert!(inspect(contacts_ux(&panel)).contains("Real picker row"));
+
+    let mut local = DuressLocalState {
+        enrolled: true,
+        active: true,
+        decoy_session_active: true,
+        decoy_cube_id: Some(decoy.uuid.clone()),
+        ..Default::default()
+    };
+    local.save(root.path()).unwrap();
+    let picker = inspect(contacts_ux(&panel));
+    assert!(picker.contains("Synthetic Cube") && !picker.contains("Real picker row"));
+    panel.contacts_state.invite_cube_selections = vec![real.id];
+    let _ = panel.update_message(ConnectAccountMessage::Contacts(
+        ContactsMessage::SubmitInvite,
+    ));
+    assert!(panel.contacts_state.invite_cube_selections.is_empty());
+
+    panel.contacts_state.step = ContactsStep::Detail(5);
+    panel.contacts_state.contacts = Some(vec![contact(None)]);
+    panel.contacts_state.add_to_cube_target = Some(AddToCubeDialog {
+        contact_id: 5,
+        contact_email: "contact@example.invalid".into(),
+        candidate_cubes: None,
+        selections: vec![real.id],
+        submitting: false,
+        failures: Default::default(),
+    });
+    let gen = panel.session_generation();
+    let rows = options
+        .iter()
+        .map(|c| ContactCube {
+            id: c.id,
+            uuid: c.uuid.clone(),
+            name: format!("Associated {}", c.name),
+            network: c.network.clone(),
+            has_recovery_kit: false,
+        })
+        .collect();
+    for msg in [
+        ContactsMessage::ContactCubesLoaded(5, rows, gen),
+        ContactsMessage::AddToCubeCandidatesLoaded(5, options, gen),
+    ] {
+        let _ = panel.update_message(ConnectAccountMessage::Contacts(msg));
+    }
+    let detail = inspect(contacts_ux(&panel));
+    assert!(detail.contains("Associated Synthetic Cube"));
+    assert!(detail.contains("Synthetic Cube (bitcoin)"));
+    assert!(!detail.contains("Real picker row"));
+    let _ = panel.update_message(ConnectAccountMessage::Contacts(
+        ContactsMessage::ConfirmAddToCube,
+    ));
+    assert!(
+        !panel
+            .contacts_state
+            .add_to_cube_target
+            .as_ref()
+            .unwrap()
+            .submitting
+    );
+
+    local.clear_lock();
+    local.save(root.path()).unwrap();
+    let detail = inspect(contacts_ux(&panel));
+    assert!(
+        detail.contains("Associated Real picker row")
+            && detail.contains("Real picker row (bitcoin)")
+    );
 }

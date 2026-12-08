@@ -1216,7 +1216,7 @@ impl State for GlobalHome {
                     HomeMessage::OtherCubePin(message) => self.update_other_cube_pin(message),
                     HomeMessage::UnlockOtherCube => self.begin_other_cube_pin(cache),
                     HomeMessage::OtherCubePinChecked(check) => {
-                        self.on_other_cube_pin_checked(&daemon, cache, check)
+                        self.on_other_cube_pin_checked(cache, check)
                     }
                     HomeMessage::UnlockOtherCubePasskey => self.begin_other_cube_passkey(cache),
                     HomeMessage::OtherCubePasskeyPoll => self.poll_other_cube_passkey(cache),
@@ -3004,7 +3004,15 @@ impl GlobalHome {
                 self.other_phase = UnlockPhase::Credential { busy: true };
                 self.other_error = None;
                 Task::perform(request.run_blocking(), |check| {
-                    Message::View(view::Message::Home(HomeMessage::OtherCubePinChecked(check)))
+                    // Classifier proofs must reach the GUI's emergency router even if
+                    // the transfer's App generation closed during the PIN trial.
+                    if let Some(proof) = check.decoy_proof() {
+                        Message::View(view::Message::DuressActivateDecoy(proof))
+                    } else if let Some(proof) = check.duress_proof() {
+                        Message::View(view::Message::DuressActivateLocal(proof))
+                    } else {
+                        Message::View(view::Message::Home(HomeMessage::OtherCubePinChecked(check)))
+                    }
                 })
             }
             Err(refusal) => {
@@ -3016,36 +3024,9 @@ impl GlobalHome {
 
     fn on_other_cube_pin_checked(
         &mut self,
-        daemon: &Option<Arc<dyn Daemon + Sync + Send>>,
         cache: &Cache,
         check: crate::app::transfer_destination_loader::PinCheck,
     ) -> Task<Message> {
-        // A duress PIN is the same emergency here as at the
-        // Launcher, whatever changed meanwhile: lock the other
-        // Cube, leave the flow and hand the one-use proof to
-        // the tab, which runs the existing duress activation.
-        if let Some(proof) = check.decoy_proof() {
-            let reset = self.update(
-                daemon.clone(),
-                cache,
-                Message::View(view::Message::Home(HomeMessage::BackToHome)),
-            );
-            return Task::batch([
-                reset,
-                Task::done(Message::View(view::Message::DuressActivateDecoy(proof))),
-            ]);
-        }
-        if let Some(proof) = check.duress_proof() {
-            let reset = self.update(
-                daemon.clone(),
-                cache,
-                Message::View(view::Message::Home(HomeMessage::BackToHome)),
-            );
-            return Task::batch([
-                reset,
-                Task::done(Message::View(view::Message::DuressActivateLocal(proof))),
-            ]);
-        }
         let Some(source) = self.transfer_source(cache) else {
             return Task::none();
         };

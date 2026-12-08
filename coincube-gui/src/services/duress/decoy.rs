@@ -79,6 +79,51 @@ pub fn find_decoy_cube(root: &Path, decoy_cube_id: &str) -> Option<(ChainId, Cub
     None
 }
 
+/// Direct opening supplies only the Decoy Cube's master signer. A separate
+/// local Vault seed would require the regular Decoy PIN and would be lost in
+/// a selective scrub. External cosigners do not need a local seed.
+pub(crate) fn validate_direct_signers(
+    root: &Path,
+    cube: &CubeSettings,
+    master: coincube_core::miniscript::bitcoin::bip32::Fingerprint,
+) -> Result<(), String> {
+    let Some(id) = cube.vault_wallet_id.as_ref() else {
+        return Ok(());
+    };
+    let verify_error = || {
+        format!(
+            "Couldn't verify the Vault signers for '{}'. Pick another Decoy Cube.",
+            cube.name
+        )
+    };
+    let dir = CoincubeDirectory::new(root.to_path_buf()).network_directory(cube.network);
+    let config = coincubed::config::Config::from_file(Some(
+        dir.coincubed_data_directory(id).path().join("daemon.toml"),
+    ))
+    .map_err(|_| verify_error())?;
+    let descriptor = config.main_descriptor.as_vault().ok_or_else(verify_error)?;
+    if config.bitcoin_config.chain != cube.network
+        || !descriptor
+            .to_string()
+            .ends_with(&format!("#{}", id.descriptor_checksum))
+    {
+        return Err(verify_error());
+    }
+    let keys = crate::app::wallet::Wallet::new(descriptor.clone()).descriptor_keys();
+    for entry in std::fs::read_dir(dir.path().join("mnemonics")).map_err(|_| verify_error())? {
+        let name = entry.map_err(|_| verify_error())?.file_name();
+        if let Some(seed) = name
+            .to_str()
+            .and_then(|name| name.parse::<MnemonicFileName>().ok())
+        {
+            if seed.fingerprint != master && keys.contains(&seed.fingerprint) {
+                return Err(format!("Vault '{}' uses a separate local signing key. Choose a Decoy Cube that can open with its Cube seed alone.", cube.name));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Outcome of a selective real-Cube scrub that preserves the Decoy Cube.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectiveScrubReport {
@@ -210,11 +255,11 @@ pub fn scrub_real_cubes_preserving_decoy(
     // the retry, which could then report clean with the key still present.
     // Keep every Cube catalog until all deletions succeed; the report is
     // already not clean, so recovery keeps retrying.
-    let keep_cube_catalogs = !report.shred_report.all_succeeded();
+    let keep_cube_catalogs = discovery_incomplete || !report.shred_report.all_succeeded();
     if keep_cube_catalogs {
         report
             .errors
-            .push("kept settings.json so failed keystore deletions can be retried".to_string());
+            .push("kept settings.json so incomplete keystore cleanup can be retried".to_string());
     }
 
     // 3. Rewrite decoy_chain/settings.json atomically to retain ONLY the Decoy Cube
@@ -762,6 +807,28 @@ mod tests {
     }
 
     #[test]
+    fn direct_decoy_open_requires_only_the_master_seed() {
+        const DESC: &str = "wsh(or_d(pk([f5acc2fd]tpubD6NzVbkrYhZ4YgUx2ZLNt2rLYAMTdYysCRzKoLu2BeSHKvzqPaBDvf17GeBPnExUVPkuBpx4kniP964e2MxyzzazcXLptxLXModSVCVEV1T/<0;1>/*),and_v(v:pkh([8a64f2a9]tpubD6NzVbkrYhZ4WmzFjvQrp7sDa4ECUxTi9oby8K4FZkd3XCBtEdKwUiQyYJaxiJo5y42gyDWEczrFpozEjeLxMPxjf2WtkfcbpUdfvNnozWF/<0;1>/*),older(10))))#d72le4dr";
+        let root = temp_dir("direct-signers");
+        let master = Fingerprint::from_str("f5acc2fd").unwrap();
+        let mut cube = make_cube("decoy", "Everyday", ChainId::Regtest, master, "slot", None);
+        validate_direct_signers(&root, &cube, master).unwrap();
+        let wallet_id = crate::app::settings::WalletId::new("d72le4dr".into(), Some(123));
+        let dir = CoincubeDirectory::new(root.clone()).network_directory(cube.network);
+        let data = dir.coincubed_data_directory(&wallet_id);
+        cube.vault_wallet_id = Some(wallet_id);
+        write_file(&data.path().join("daemon.toml"), format!("main_descriptor = '{DESC}'\ndata_directory = '{}'\n[bitcoin_config]\nnetwork = 'regtest'\n[esplora_config]\naddr = 'http://127.0.0.1:9'\n", data.path().display()).as_bytes());
+        let seeds = dir.path().join("mnemonics");
+        write_file(&seeds.join("mnemonic-f5acc2fd.txt"), b"master");
+        validate_direct_signers(&root, &cube, master).unwrap();
+        write_file(&seeds.join("mnemonic-8a64f2a9.txt"), b"local vault signer");
+        assert!(validate_direct_signers(&root, &cube, master)
+            .unwrap_err()
+            .contains("separate local signing key"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn filter_visible_cubes_returns_all_normally_and_only_decoy_when_active() {
         let root = temp_dir("filter");
         let fp1 = Fingerprint::from([0x11, 0x22, 0x33, 0x44]);
@@ -986,6 +1053,37 @@ mod tests {
         assert!(root.join(super::super::cipher::DEVICE_KEY_FILE).exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incomplete_discovery_retains_catalogs_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let decoy = CubeSettings::new("Decoy".into(), ChainId::Bitcoin);
+        let catalog = root.path().join("bitcoin").join(SETTINGS_FILE_NAME);
+        let settings = Settings {
+            cubes: vec![
+                decoy.clone(),
+                CubeSettings::new("Real".into(), ChainId::Bitcoin),
+            ],
+            ..Default::default()
+        };
+        let before = serde_json::to_vec(&settings).unwrap();
+        write_file(&catalog, &before);
+        let unreadable = root.path().join("signet").join(SETTINGS_FILE_NAME);
+        write_file(&unreadable, b"invalid");
+        let shredder = RecordingShredder::new();
+        let report = scrub_real_cubes_preserving_decoy(root.path(), &decoy.id, &[], &shredder);
+        assert!(report.incomplete);
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert_eq!(std::fs::read(&unreadable).unwrap(), b"invalid");
+        write_file(
+            &unreadable,
+            &serde_json::to_vec(&Settings::default()).unwrap(),
+        );
+        let report = scrub_real_cubes_preserving_decoy(root.path(), &decoy.id, &[], &shredder);
+        assert!(report.is_clean(), "{:?}", report);
+        let cleaned: Settings = serde_json::from_slice(&std::fs::read(catalog).unwrap()).unwrap();
+        assert_eq!(cleaned.cubes.len(), 1);
     }
 
     #[test]

@@ -87,7 +87,9 @@ impl DuressQueue {
     fn read_locked(&self) -> io::Result<Vec<PendingActivation>> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         super::migrate_legacy_root_files(dir);
-        let bytes = match std::fs::read(self.path.as_path()) {
+        let path =
+            super::readable_store_path(dir, super::LEGACY_DURESS_QUEUE_FILE, DURESS_QUEUE_FILE);
+        let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
@@ -133,6 +135,21 @@ mod tests {
             enqueued_at: Utc::now(),
             attempts: 0,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_activation_in_a_read_only_legacy_store_is_not_lost() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let path = dir.join(super::super::LEGACY_DURESS_QUEUE_FILE);
+        std::fs::write(&path, serde_json::to_vec(&[item("legacy")]).unwrap()).unwrap();
+        let perms = std::fs::metadata(dir).unwrap().permissions();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let entries = DuressQueue::new(dir).entries();
+        std::fs::set_permissions(dir, perms).unwrap();
+        assert_eq!(entries.unwrap()[0].account_id, "legacy");
     }
 
     #[test]
