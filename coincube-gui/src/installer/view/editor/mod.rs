@@ -3,16 +3,16 @@
 use coincube_ui::locale::copy as localized_copy;
 pub mod template;
 
-use iced::widget::{container, pick_list, slider, Button, Space};
+use iced::widget::{slider, Button, Space};
 use iced::{alignment, Alignment, Length};
 
-use coincube_ui::component::text::{p1_bold, p2_regular, H3_SIZE};
+use coincube_ui::component::text::{p1_bold, H3_SIZE};
 use std::borrow::Cow;
 use std::str::FromStr;
 
 use coincube_ui::{
     component::{
-        button, card, form, separation,
+        button, card, form,
         text::{p1_regular, text, Text},
     },
     icon, theme,
@@ -26,79 +26,6 @@ use crate::installer::{
 };
 
 use super::defined_threshold;
-
-/// Which script type a newly-created VAULT descriptor compiles to.
-///
-/// Both are offered again. Creation was P2WSH-only for a while because BIP-110
-/// rule 7 would have invalidated tapscript leaves executing `OP_IF`/`OP_NOTIF` —
-/// which VAULT's Miniscript recovery policies compile to in a taptree — for the
-/// duration of the deployment. That fork stalled and is not coming, so the
-/// freeze risk it created went with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DescriptorKind {
-    P2WSH,
-    Taproot,
-}
-
-const DESCRIPTOR_KINDS: [DescriptorKind; 2] = [DescriptorKind::P2WSH, DescriptorKind::Taproot];
-
-impl std::fmt::Display for DescriptorKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Self::P2WSH => write!(f, "P2WSH"),
-            Self::Taproot => write!(f, "Taproot"),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn define_descriptor_advanced_settings<'a>(
-    use_taproot: bool,
-    allow_taproot: bool,
-) -> Element<'a, Message> {
-    if !allow_taproot {
-        return text(localized_copy("Bitcoin Blake2b Vaults use P2WSH")).into();
-    }
-    let col_wallet = Column::new()
-        .spacing(10)
-        .push(text(localized_copy("Descriptor type")).bold())
-        .push(container(
-            pick_list(
-                &DESCRIPTOR_KINDS[..],
-                Some(if use_taproot {
-                    DescriptorKind::Taproot
-                } else {
-                    DescriptorKind::P2WSH
-                }),
-                |kind| Message::CreateTaprootDescriptor(kind == DescriptorKind::Taproot),
-            )
-            .style(theme::pick_list::primary)
-            .padding(10),
-        ));
-
-    container(
-        Column::new()
-            .spacing(20)
-            .push(Space::new().height(0))
-            .push(separation().width(500))
-            .push(Row::new().push(col_wallet))
-            // The node requirement is real and still enforced — `coincubed`
-            // refuses a Taproot descriptor below bitcoind 26.0
-            // (`MIN_TAPROOT_BITCOIND_VERSION`) — so say that, rather than the
-            // upstream app-version wording this notice used to carry.
-            .push(if use_taproot {
-                Some(
-                    p1_regular(localized_copy(
-                        "Taproot requires Bitcoin Core or Knots 26.0 or above",
-                    ))
-                    .style(theme::text::secondary),
-                )
-            } else {
-                None
-            }),
-    )
-    .into()
-}
 
 pub fn path(
     color: iced::Color,
@@ -160,7 +87,6 @@ pub fn uneditable_defined_key<'a>(
     alias: &'a str,
     color: iced::Color,
     title: impl Into<Cow<'a, str>>,
-    warning: Option<&'static str>,
 ) -> Element<'a, message::DefineKey> {
     card::simple(
         Row::new()
@@ -173,27 +99,17 @@ pub fn uneditable_defined_key<'a>(
                     .style(theme::text::adaptive(color)),
             )
             .push(
-                Column::new()
-                    .width(Length::Fill)
-                    .spacing(5)
-                    .push(
-                        Row::new()
-                            .spacing(10)
-                            .push(
-                                p1_regular(
-                                    localized_copy(&Into::<Cow<str>>::into(title)).to_owned(),
-                                )
+                Column::new().width(Length::Fill).spacing(5).push(
+                    Row::new()
+                        .spacing(10)
+                        .push(
+                            p1_regular(localized_copy(&Into::<Cow<str>>::into(title)).to_owned())
                                 .style(theme::text::secondary),
-                            )
-                            .push(p1_bold(alias)),
-                    )
-                    .push(warning.map(|w| p2_regular(localized_copy(w)).style(theme::text::error))),
+                        )
+                        .push(p1_bold(alias)),
+                ),
             )
-            .push(if warning.is_none() {
-                Some(icon::check_icon().style(theme::text::success))
-            } else {
-                None
-            }),
+            .push(icon::check_icon().style(theme::text::success)),
     )
     .into()
 }
@@ -202,7 +118,6 @@ pub fn defined_key<'a>(
     alias: &'a str,
     color: iced::Color,
     title: String,
-    warning: Option<&'static str>,
     fixed: bool,
 ) -> Element<'a, message::DefineKey> {
     card::simple(
@@ -216,25 +131,17 @@ pub fn defined_key<'a>(
                     .style(theme::text::adaptive(color)),
             )
             .push(
-                Column::new()
-                    .width(Length::Fill)
-                    .spacing(5)
-                    .push(
-                        Row::new()
-                            .spacing(10)
-                            .push(
-                                p1_regular(localized_copy(&title).to_owned())
-                                    .style(theme::text::secondary),
-                            )
-                            .push(p1_bold(alias)),
-                    )
-                    .push(warning.map(|w| p2_regular(localized_copy(w)).style(theme::text::error))),
+                Column::new().width(Length::Fill).spacing(5).push(
+                    Row::new()
+                        .spacing(10)
+                        .push(
+                            p1_regular(localized_copy(&title).to_owned())
+                                .style(theme::text::secondary),
+                        )
+                        .push(p1_bold(alias)),
+                ),
             )
-            .push(if warning.is_none() {
-                Some(icon::check_icon().style(theme::text::success))
-            } else {
-                None
-            })
+            .push(icon::check_icon().style(theme::text::success))
             .push(
                 button::secondary(Some(icon::pencil_icon()), localized_copy("Edit"))
                     .on_press(message::DefineKey::EditAlias),

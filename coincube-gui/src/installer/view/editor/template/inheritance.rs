@@ -1,23 +1,14 @@
-use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
 use iced::Alignment;
 
-use coincube_ui::{
-    color,
-    component::{
-        collapse,
-        text::{text, Text},
-    },
-    icon, theme,
-    widget::*,
-};
+use coincube_ui::{color, widget::*};
 
 use crate::installer::{
     descriptor::{Path, PathKind, PathSequence},
     message::{self, Message},
     view::{
         editor::{
-            define_descriptor_advanced_settings, defined_key, path,
+            defined_key, path,
             template::diagram::{PolicyRow, Timelock},
             undefined_key,
         },
@@ -89,8 +80,6 @@ pub fn two_of_three_inheritance_description(
 /// a 2-of-3 primary policy (green) and a single inheritance key (white).
 pub fn two_of_three_inheritance_template<'a>(
     progress: (usize, usize),
-    use_taproot: bool,
-    allow_taproot: bool,
     primary_path: &'a Path,
     inheritance_path: &'a Path,
     valid: bool,
@@ -101,29 +90,6 @@ pub fn two_of_three_inheritance_template<'a>(
         Column::new()
             .align_x(Alignment::Start)
             .max_width(1000.0)
-            .push(collapse::Collapse::new(
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapse_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapsed_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                move || define_descriptor_advanced_settings(use_taproot, allow_taproot),
-            ))
             .push(
                 path(
                     color::GREEN,
@@ -145,11 +111,6 @@ pub fn two_of_three_inheritance_template<'a>(
                                         "Clave principal #{}",
                                         i + 1
                                     ),
-                                    if use_taproot && !key.source.is_compatible_taproot() {
-                                        Some("This device does not support Taproot")
-                                    } else {
-                                        None
-                                    },
                                     true,
                                 )
                             } else {
@@ -181,7 +142,6 @@ pub fn two_of_three_inheritance_template<'a>(
                 }),
             )
             .push(two_of_three_inheritance_path_section(
-                use_taproot,
                 primary_path,
                 inheritance_path,
             ))
@@ -194,8 +154,6 @@ pub fn two_of_three_inheritance_template<'a>(
 
 pub fn inheritance_template<'a>(
     progress: (usize, usize),
-    use_taproot: bool,
-    allow_taproot: bool,
     primary_path: &'a Path,
     recovery_path: &'a Path,
     valid: bool,
@@ -211,29 +169,6 @@ pub fn inheritance_template<'a>(
         Column::new()
             .align_x(Alignment::Start)
             .max_width(1000.0)
-            .push(collapse::Collapse::new(
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapse_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapsed_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                move || define_descriptor_advanced_settings(use_taproot, allow_taproot),
-            ))
             .push(
                 path(
                     color::GREEN,
@@ -242,17 +177,7 @@ pub fn inheritance_template<'a>(
                     primary_path.warning,
                     1,
                     vec![if let Some(key) = primary_key {
-                        defined_key(
-                            &key.name,
-                            color::GREEN,
-                            "Primary key".to_string(),
-                            if use_taproot && !key.source.is_compatible_taproot() {
-                                Some("This device does not support Taproot")
-                            } else {
-                                None
-                            },
-                            true,
-                        )
+                        defined_key(&key.name, color::GREEN, "Primary key".to_string(), true)
                     } else {
                         undefined_key(color::GREEN, "Primary key", true, true)
                     }
@@ -269,17 +194,7 @@ pub fn inheritance_template<'a>(
                     recovery_path.warning,
                     1,
                     vec![if let Some(Some(key)) = recovery_path.keys.first() {
-                        defined_key(
-                            &key.name,
-                            color::BLUE,
-                            "Inheritance key".to_string(),
-                            if use_taproot && !key.source.is_compatible_taproot() {
-                                Some("This device does not support Taproot")
-                            } else {
-                                None
-                            },
-                            true,
-                        )
+                        defined_key(&key.name, color::BLUE, "Inheritance key".to_string(), true)
                     } else {
                         undefined_key(color::BLUE, "Inheritance key", primary_key.is_some(), true)
                     }
@@ -296,7 +211,6 @@ pub fn inheritance_template<'a>(
 }
 
 fn two_of_three_inheritance_path_section<'a>(
-    use_taproot: bool,
     primary_path: &'a Path,
     inheritance_path: &'a Path,
 ) -> Element<'a, Message> {
@@ -306,7 +220,6 @@ fn two_of_three_inheritance_path_section<'a>(
         color::BLUE,
         "Inheritance recovery option:",
         "Inheritance key",
-        use_taproot,
         &primary_path.keys,
     )
 }

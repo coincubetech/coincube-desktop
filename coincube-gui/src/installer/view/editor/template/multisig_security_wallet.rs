@@ -1,23 +1,14 @@
-use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
 use iced::Alignment;
 
-use coincube_ui::{
-    color,
-    component::{
-        collapse,
-        text::{text, Text},
-    },
-    icon, theme,
-    widget::*,
-};
+use coincube_ui::{color, widget::*};
 
 use crate::installer::{
     descriptor::{Key, Path, PathKind, PathSequence},
     message::{self, Message},
     view::{
         editor::{
-            define_descriptor_advanced_settings, defined_key, path,
+            defined_key, path,
             template::diagram::{PolicyRow, Timelock},
             undefined_key, uneditable_defined_key,
         },
@@ -29,14 +20,13 @@ use crate::installer::{
 /// shared verbatim by the two inheritance + backup-recovery "Set keys"
 /// editors (`multisig_inheritance_recovery_template` and
 /// `expanding_multisig_inheritance_template`).
-fn second_recovery_path_section(use_taproot: bool, recovery_path: &Path) -> Element<'_, Message> {
+fn second_recovery_path_section(recovery_path: &Path) -> Element<'_, Message> {
     super::fixed_recovery_path(
         2,
         recovery_path,
         color::ORANGE,
         "Second recovery option:",
         "Recovery key",
-        use_taproot,
         &[],
     )
 }
@@ -109,8 +99,6 @@ pub fn multisig_inheritance_recovery_description(
 
 pub fn multisig_security_template<'a>(
     progress: (usize, usize),
-    use_taproot: bool,
-    allow_taproot: bool,
     primary_path: &'a Path,
     recovery_path: &'a Path,
     valid: bool,
@@ -121,29 +109,6 @@ pub fn multisig_security_template<'a>(
         Column::new()
             .align_x(Alignment::Start)
             .max_width(1000.0)
-            .push(collapse::Collapse::new(
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapse_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapsed_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                move || define_descriptor_advanced_settings(use_taproot, allow_taproot),
-            ))
             .push(
                 path(
                     color::GREEN,
@@ -151,7 +116,7 @@ pub fn multisig_security_template<'a>(
                     PathSequence::Primary,
                     primary_path.warning,
                     primary_path.keys.len(),
-                    numbered_primary_keys(use_taproot, primary_path),
+                    numbered_primary_keys(primary_path),
                     true,
                 )
                 .map(move |msg| {
@@ -165,11 +130,7 @@ pub fn multisig_security_template<'a>(
                     }
                 }),
             )
-            .push(security_recovery_path_section(
-                use_taproot,
-                primary_path,
-                recovery_path,
-            ))
+            .push(security_recovery_path_section(primary_path, recovery_path))
             .spacing(20),
         true,
         Some(Message::Previous),
@@ -225,8 +186,6 @@ pub fn expanding_multisig_inheritance_recovery_description(
 /// (white, independent keys — no reuse), and a single backup key (orange).
 pub fn multisig_inheritance_recovery_template<'a>(
     progress: (usize, usize),
-    use_taproot: bool,
-    allow_taproot: bool,
     primary_path: &'a Path,
     inheritance_path: &'a Path,
     recovery_path: &'a Path,
@@ -238,29 +197,6 @@ pub fn multisig_inheritance_recovery_template<'a>(
         Column::new()
             .align_x(Alignment::Start)
             .max_width(1000.0)
-            .push(collapse::Collapse::new(
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapse_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapsed_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                move || define_descriptor_advanced_settings(use_taproot, allow_taproot),
-            ))
             .push(
                 path(
                     color::GREEN,
@@ -268,7 +204,7 @@ pub fn multisig_inheritance_recovery_template<'a>(
                     PathSequence::Primary,
                     primary_path.warning,
                     primary_path.threshold,
-                    numbered_primary_keys(use_taproot, primary_path),
+                    numbered_primary_keys(primary_path),
                     true,
                 )
                 .map(move |msg| {
@@ -303,11 +239,6 @@ pub fn multisig_inheritance_recovery_template<'a>(
                                         "Clave de herencia #{}",
                                         j + 1
                                     ),
-                                    if use_taproot && !key.source.is_compatible_taproot() {
-                                        Some("This device does not support Taproot")
-                                    } else {
-                                        None
-                                    },
                                     true,
                                 )
                             } else {
@@ -339,7 +270,7 @@ pub fn multisig_inheritance_recovery_template<'a>(
                     }
                 }),
             )
-            .push(second_recovery_path_section(use_taproot, recovery_path))
+            .push(second_recovery_path_section(recovery_path))
             .spacing(20),
         true,
         Some(Message::Previous),
@@ -353,8 +284,6 @@ pub fn multisig_inheritance_recovery_template<'a>(
 /// fills both), then three inheritance keys and a single backup key.
 pub fn expanding_multisig_inheritance_template<'a>(
     progress: (usize, usize),
-    use_taproot: bool,
-    allow_taproot: bool,
     primary_path: &'a Path,
     inheritance_path: &'a Path,
     recovery_path: &'a Path,
@@ -366,29 +295,6 @@ pub fn expanding_multisig_inheritance_template<'a>(
         Column::new()
             .align_x(Alignment::Start)
             .max_width(1000.0)
-            .push(collapse::Collapse::new(
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapse_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapsed_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                move || define_descriptor_advanced_settings(use_taproot, allow_taproot),
-            ))
             .push(
                 path(
                     color::GREEN,
@@ -396,7 +302,7 @@ pub fn expanding_multisig_inheritance_template<'a>(
                     PathSequence::Primary,
                     primary_path.warning,
                     primary_path.threshold,
-                    numbered_primary_keys(use_taproot, primary_path),
+                    numbered_primary_keys(primary_path),
                     true,
                 )
                 .map(move |msg| {
@@ -413,11 +319,10 @@ pub fn expanding_multisig_inheritance_template<'a>(
                 }),
             )
             .push(expanding_inheritance_path_section(
-                use_taproot,
                 primary_path,
                 inheritance_path,
             ))
-            .push(second_recovery_path_section(use_taproot, recovery_path))
+            .push(second_recovery_path_section(recovery_path))
             .spacing(20),
         true,
         Some(Message::Previous),
@@ -425,10 +330,7 @@ pub fn expanding_multisig_inheritance_template<'a>(
     )
 }
 
-fn numbered_primary_keys(
-    use_taproot: bool,
-    primary_path: &Path,
-) -> Vec<Element<'_, message::DefinePath>> {
+fn numbered_primary_keys(primary_path: &Path) -> Vec<Element<'_, message::DefinePath>> {
     primary_path
         .keys
         .iter()
@@ -439,11 +341,6 @@ fn numbered_primary_keys(
                     &key.name,
                     color::GREEN,
                     localized_format!("Primary key #{}", "Clave principal #{}", i + 1),
-                    if use_taproot && !key.source.is_compatible_taproot() {
-                        Some("This device does not support Taproot")
-                    } else {
-                        None
-                    },
                     true,
                 )
             } else {
@@ -460,7 +357,6 @@ fn numbered_primary_keys(
 }
 
 fn security_recovery_path_section<'a>(
-    use_taproot: bool,
     primary_path: &'a Path,
     recovery_path: &'a Path,
 ) -> Element<'a, Message> {
@@ -475,14 +371,8 @@ fn security_recovery_path_section<'a>(
             .iter()
             .enumerate()
             .map(|(j, recovery_key)| {
-                security_recovery_key(
-                    use_taproot,
-                    primary_path,
-                    recovery_path,
-                    j,
-                    recovery_key.as_ref(),
-                )
-                .map(move |msg| message::DefinePath::Key(j, msg))
+                security_recovery_key(primary_path, recovery_path, j, recovery_key.as_ref())
+                    .map(move |msg| message::DefinePath::Key(j, msg))
             })
             .collect(),
         true,
@@ -503,7 +393,6 @@ fn security_recovery_path_section<'a>(
 }
 
 fn expanding_inheritance_path_section<'a>(
-    use_taproot: bool,
     primary_path: &'a Path,
     inheritance_path: &'a Path,
 ) -> Element<'a, Message> {
@@ -518,14 +407,8 @@ fn expanding_inheritance_path_section<'a>(
             .iter()
             .enumerate()
             .map(|(j, inh_key)| {
-                expanding_inheritance_key(
-                    use_taproot,
-                    primary_path,
-                    inheritance_path,
-                    j,
-                    inh_key.as_ref(),
-                )
-                .map(move |msg| message::DefinePath::Key(j, msg))
+                expanding_inheritance_key(primary_path, inheritance_path, j, inh_key.as_ref())
+                    .map(move |msg| message::DefinePath::Key(j, msg))
             })
             .collect(),
         true,
@@ -545,7 +428,6 @@ fn expanding_inheritance_path_section<'a>(
 }
 
 fn security_recovery_key<'a>(
-    use_taproot: bool,
     primary_path: &Path,
     recovery_path: &Path,
     j: usize,
@@ -557,16 +439,9 @@ fn security_recovery_key<'a>(
                 &key.name,
                 color::GREEN,
                 localized_format!("Primary key #{}", "Clave principal #{}", j + 1),
-                taproot_device_warning(use_taproot, key),
             )
         } else {
-            defined_key(
-                &key.name,
-                color::ORANGE,
-                "Recovery key".to_string(),
-                taproot_device_warning(use_taproot, key),
-                true,
-            )
+            defined_key(&key.name, color::ORANGE, "Recovery key".to_string(), true)
         }
     } else {
         undefined_key(
@@ -584,7 +459,6 @@ fn security_recovery_key<'a>(
 }
 
 fn expanding_inheritance_key<'a>(
-    use_taproot: bool,
     primary_path: &Path,
     inheritance_path: &Path,
     j: usize,
@@ -596,14 +470,12 @@ fn expanding_inheritance_key<'a>(
                 &key.name,
                 color::GREEN,
                 localized_format!("Primary key #{}", "Clave principal #{}", j + 1),
-                taproot_device_warning(use_taproot, key),
             )
         } else {
             defined_key(
                 &key.name,
                 color::BLUE,
                 localized_format!("Inheritance key #{}", "Clave de herencia #{}", j - 2),
-                taproot_device_warning(use_taproot, key),
                 true,
             )
         }
@@ -619,13 +491,5 @@ fn expanding_inheritance_key<'a>(
                 || inheritance_path.keys[0..j].iter().any(|k| k.is_none())),
             true,
         )
-    }
-}
-
-fn taproot_device_warning(use_taproot: bool, key: &Key) -> Option<&'static str> {
-    if use_taproot && !key.source.is_compatible_taproot() {
-        Some("This device does not support Taproot")
-    } else {
-        None
     }
 }
