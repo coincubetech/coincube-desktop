@@ -144,6 +144,17 @@ export async function stopOwned(child, remaining) {
     need(!childRunning(child));
   }
 }
+export function pinnedSources(recovered) {
+  const sources = ['tests/e2e/cua/session.mjs', 'tests/e2e/cua/clock.mjs', 'tests/e2e/cua/gate.mjs',
+    'tests/e2e/cua/recovery_controls.mjs', 'tests/e2e/cua/recovery_credentials.mjs',
+    'tests/e2e/harness/gui_session.py', 'tests/e2e/harness/gui_recovery.py', 'tests/e2e/run'];
+  if (recovered !== undefined) sources.push('tests/e2e/harness/recovered_handoff.py',
+    'tests/e2e/harness/recovered_route.py', 'tests/e2e/harness/gui_verify.py',
+    'tests/e2e/harness/two_chain_broadcast.py', 'tests/e2e/harness/clients.py',
+    'tests/e2e/harness/android_phone.py');
+  return sources;
+}
+
 /** Check whether the runtime can verify even a known system signature.
  * Success here does not verify the configured QA app or authorize input.
  */
@@ -174,12 +185,7 @@ export async function startSession({cua, checkout, configPath, runDirectory, per
   need((await git(['rev-parse','HEAD'])).trim() === permit.revision && (await git(['status','--porcelain'])).trim() === '');
   need(['git@github.com:coincubetech/coincube-desktop.git','https://github.com/coincubetech/coincube-desktop.git'].includes((await git(['remote','get-url','origin'])).trim()));
   need(fileURLToPath(import.meta.url) === path.join(checkout,'tests/e2e/cua/session.mjs'));
-  const sources = ['tests/e2e/cua/session.mjs', 'tests/e2e/cua/clock.mjs', 'tests/e2e/cua/gate.mjs',
-    'tests/e2e/cua/recovery_controls.mjs', 'tests/e2e/cua/recovery_credentials.mjs',
-    'tests/e2e/harness/gui_session.py', 'tests/e2e/harness/gui_recovery.py', 'tests/e2e/run'];
-  if (recovered !== undefined) sources.push('tests/e2e/harness/recovered_handoff.py',
-    'tests/e2e/harness/recovered_route.py', 'tests/e2e/harness/gui_verify.py');
-  for (const relative of sources) {
+  for (const relative of pinnedSources(recovered)) {
     need(await fs.readFile(path.join(checkout,relative),'utf8') === await git(['show',`${permit.revision}:${relative}`]));
   }
   const config = JSON.parse(await fs.readFile(configPath, 'utf8'));

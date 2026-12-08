@@ -726,8 +726,7 @@ mod anchor_startup_tests {
         );
     }
     fn client(server: &MockServer) -> CoincubeClient {
-        let mut client = CoincubeClient::new();
-        client.base_url = server.base_url();
+        let mut client = CoincubeClient::for_test(server.base_url());
         client.set_token("synthetic-anchor-token");
         client
     }

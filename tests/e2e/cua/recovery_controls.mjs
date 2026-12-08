@@ -17,6 +17,7 @@ const MAX_RECEIPT_BYTES = 4096;
 const MAX_RECEIPT_AGE_MS = 2000;
 const MAX_ACTION_SAMPLE_AGE_MS = 160;
 const FOREGROUND_WAIT_MS = 4000;
+const POST_AX_FOREGROUND_WAIT_MS = 1000;
 const ACTIVATION_RETRY_MS = 2000;
 const SIGNATURE_COMMAND_TIMEOUT_MS = 6000;
 const OBSERVATION_POLL_MS = 40;
@@ -24,6 +25,11 @@ const MAX_FOCUS_STEPS = 24;
 const KIT_OPEN_WAIT_MS = 30000;
 const SHA256 = /^[a-f0-9]{64}$/;
 const CUBE_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const MAX_U64 = 18446744073709551615n;
+
+function isConnectCubeId(value) {
+  return typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= MAX_U64;
+}
 const SIGNED_QA_TEAM = '=anchor apple generic and certificate leaf[subject.OU] = "8UVR249AD5"';
 const SIGNED_QA_APP = '=anchor apple generic and identifier "io.coincube.desktop" and certificate leaf[subject.OU] = "8UVR249AD5"';
 const MAX_ADVISORY_SCROLLS = 6;
@@ -99,11 +105,22 @@ async function observe(profile, pid) {
 
 export function sameProtectedKit(layout, fixture, instance) {
   const kit = layout.kit_restore;
-  return Boolean(kit && ['testnet4', 'bitcoin-blake2b-testnet4'].includes(fixture.chain) &&
-    CUBE_UUID.test(fixture.cubeId) && layout.chain === fixture.chain.replaceAll('-', '_') &&
+  if (!kit || !['testnet4', 'bitcoin-blake2b-testnet4'].includes(fixture.chain) || !CUBE_UUID.test(fixture.cubeId)) {
+    return false;
+  }
+  const headerCubeId = fixture.chain === 'testnet4'
+    ? (fixture.headerCubeId ?? fixture.cubeId)
+    : (fixture.headerCubeId == null ? fixture.cubeId : null);
+  const validHeaderId = typeof headerCubeId === 'string' &&
+    (CUBE_UUID.test(headerCubeId) || (fixture.chain === 'testnet4' && isConnectCubeId(headerCubeId)));
+  const expectedCubeId = layout.stage === 'restore_kit_opened'
+    ? fixture.cubeId
+    : (layout.stage === 'restore_kit_password' || headerCubeId === fixture.cubeId ? headerCubeId : null);
+  return Boolean(validHeaderId && expectedCubeId !== null &&
+    layout.chain === fixture.chain.replaceAll('-', '_') &&
     Number.isSafeInteger(kit.instance) && kit.instance > 0 &&
     (instance === undefined || kit.instance === instance) &&
-    kit.cube_sha256 === createHash('sha256').update(fixture.cubeId).digest('hex') &&
+    kit.cube_sha256 === createHash('sha256').update(expectedCubeId).digest('hex') &&
     (fixture.chain === 'testnet4'
       ? SHA256.test(fixture.fileSha256) && kit.file_sha256 === fixture.fileSha256 &&
         kit.connect_kit_sha256 === null
@@ -245,7 +262,8 @@ export async function waitForForeground(sample, activate, verifyWindow, {
   pause = delay,
 } = {}) {
   let after = wallNow();
-  const deadline = monotonicNow() + FOREGROUND_WAIT_MS;
+  const activationDeadline = monotonicNow() + FOREGROUND_WAIT_MS;
+  let deadline = activationDeadline;
   let requests = 0;
   let nextRequest = -Infinity;
   let windowNeedsVerification = false;
@@ -258,7 +276,10 @@ export async function waitForForeground(sample, activate, verifyWindow, {
       await verifyWindow();
       after = wallNow();
       windowNeedsVerification = false;
+      deadline = Math.max(deadline, monotonicNow() + POST_AX_FOREGROUND_WAIT_MS);
     } else if (!receipt.owns_foreground) {
+      deadline = activationDeadline;
+      if (now >= activationDeadline) break;
       windowNeedsVerification = true;
       if (requests < 2 && now >= nextRequest) {
         await activate();
@@ -364,8 +385,6 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
     requireControl(!inUse && !fileSelectionAttempted && fixture?.chain === 'testnet4' &&
       CUBE_UUID.test(fixture.cubeId) && SHA256.test(fixture.fileSha256) &&
       path.basename(profile) === 'restored' && path.basename(root) === fixture.chain);
-    const expected = {chain: fixture.chain, cubeId: fixture.cubeId,
-      fileSha256: fixture.fileSha256, connectKitSha256: null};
     inUse = true;
     const file = path.join(root, 'gui-full.cubekit');
     const role = 'choose_kit_file';
@@ -373,7 +392,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       () => app.getAXState({emit: false, disableDiffing: true}), sample, select);
     try {
       await publicCommand('/usr/bin/codesign', ['--verify', '--strict', '-R', SIGNED_QA_APP, bundle]);
-      requireControl(await boundKitHash(file) === expected.fileSha256);
+      requireControl(await boundKitHash(file) === fixture.fileSha256);
       let before;
       for (let i = 0; i < MAX_FOCUS_STEPS; i++) {
         before = await ensureReceivingWindow();
@@ -392,7 +411,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       await app.setValue(await picker(ax => nativeKitPathField(ax)), file);
       await picker(ax => nativeKitPathField(ax, file));
       await app.pressKey('Return');
-      requireControl(await boundKitHash(file) === expected.fileSha256);
+      requireControl(await boundKitHash(file) === fixture.fileSha256);
       await app.click(await picker(ax => nativeOpenSelection(ax, file)));
       const completedAt = Date.now();
       await app.getAXState({emit: false});
@@ -400,8 +419,8 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       while (performance.now() < deadline) {
         const receipt = await sample();
         if (observedAfterAction(receipt, before, completedAt) && receipt.layout.stage === 'restore_kit_password') {
-          requireControl(sameProtectedKit(receipt.layout, expected) && receipt.layout.kit_restore.password_empty === true);
-          return Object.freeze({chain: expected.chain, local_kit_selected: true, file_sha256: expected.fileSha256});
+          requireControl(sameProtectedKit(receipt.layout, fixture) && receipt.layout.kit_restore.password_empty === true);
+          return Object.freeze({chain: fixture.chain, local_kit_selected: true, file_sha256: fixture.fileSha256});
         }
         await delay(OBSERVATION_POLL_MS);
       }
@@ -416,7 +435,8 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
   async function openProtectedKit(fixture, credentials) {
     requireControl(fixture && ['testnet4', 'bitcoin-blake2b-testnet4'].includes(fixture.chain));
     fixture = Object.freeze({chain: fixture.chain, cubeId: fixture.cubeId,
-      fileSha256: fixture.fileSha256, connectKitSha256: fixture.connectKitSha256});
+      headerCubeId: fixture.headerCubeId, fileSha256: fixture.fileSha256,
+      connectKitSha256: fixture.connectKitSha256});
     requireControl(!inUse && !protectedAttempted && scopedRecoveryCredentials(credentials, fixture.chain, root) &&
       path.basename(profile) === 'restored' && path.basename(root) === fixture.chain);
     if (fixture.chain === 'testnet4' && (await sample()).layout.stage === 'restore_kit_file') {

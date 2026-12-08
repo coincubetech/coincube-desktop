@@ -192,18 +192,59 @@ fn write_receipt_at(directory: &File, target: &CStr, receipt: &impl Serialize) -
     result
 }
 
+#[cfg(test)]
+static TEST_RECORDED_CONNECT_ISSUERS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn take_recorded_connect_issuers_for(token: &str) -> Vec<String> {
+    let mut recorded = TEST_RECORDED_CONNECT_ISSUERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut matched = Vec::new();
+    recorded.retain(|(url, recorded_token)| {
+        if recorded_token == token {
+            matched.push(url.clone());
+            false
+        } else {
+            true
+        }
+    });
+    matched
+}
+
 /// Record the issuing HTTPS origin only at an actual auth response, using
 /// the response URL after network routing. The receipt identifies the token
 /// without containing either bearer or refresh credential.
 pub(crate) fn record_connect_issuer(response_url: &reqwest::Url, access_token: &str) {
+    #[cfg(test)]
+    {
+        TEST_RECORDED_CONNECT_ISSUERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((response_url.as_str().to_string(), access_token.to_string()));
+    }
     let Some(session) = SESSION.get() else {
         return;
     };
-    if session.profile.file_name().and_then(|name| name.to_str()) != Some("restored") {
+    record_connect_issuer_at(
+        &session.profile,
+        &session.profile_directory,
+        response_url,
+        access_token,
+    );
+}
+
+pub(crate) fn record_connect_issuer_at(
+    profile: &Path,
+    profile_directory: &File,
+    response_url: &reqwest::Url,
+    access_token: &str,
+) {
+    if profile.file_name().and_then(|name| name.to_str()) != Some("restored") {
         return;
     }
-    let chain = session
-        .profile
+    let chain = profile
         .parent()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str());
@@ -223,7 +264,7 @@ pub(crate) fn record_connect_issuer(response_url: &reqwest::Url, access_token: &
         "origin": origin,
         "token_sha256": token_sha256,
     });
-    if let Err(error) = write_receipt_at(&session.profile_directory, &name, &receipt) {
+    if let Err(error) = write_receipt_at(profile_directory, &name, &receipt) {
         tracing::warn!(%error, "Unable to record the QA Connect credential issuer");
     }
 }
@@ -256,7 +297,11 @@ pub(crate) fn publish_active_connect_issuer(network_directory: &Path, access_tok
     publish_committed_connect_issuer(&session.profile_directory, chain, access_token);
 }
 
-fn publish_committed_connect_issuer(directory: &File, chain: &str, access_token: Option<&str>) {
+pub(crate) fn publish_committed_connect_issuer(
+    directory: &File,
+    chain: &str,
+    access_token: Option<&str>,
+) {
     use std::io::Read;
 
     let current = CStr::from_bytes_with_nul(b"qa-connect-issuer-current.json\0")
@@ -683,6 +728,18 @@ pub struct KitRestore {
     continue_button: Option<Id>,
 }
 
+fn is_canonical_uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|uuid| uuid.to_string() == value)
+}
+
+fn is_canonical_connect_id(value: &str) -> bool {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .is_some_and(|id| id.to_string() == value)
+}
+
 impl KitRestore {
     pub(crate) fn new(
         instance: u64,
@@ -691,8 +748,9 @@ impl KitRestore {
         connect_kit_sha256: Option<String>,
         input: Option<(String, bool)>,
     ) -> Option<Self> {
-        let uuid = uuid::Uuid::parse_str(cube).ok()?;
-        if uuid.to_string() != cube {
+        let allow_connect_id =
+            file_sha256.is_some() && connect_kit_sha256.is_none() && input.is_some();
+        if !(is_canonical_uuid(cube) || (allow_connect_id && is_canonical_connect_id(cube))) {
             return None;
         }
         let (input, password_empty) = match input {
@@ -740,8 +798,7 @@ impl SpendExport {
         if session.profile.file_name()?.to_str()? != "restored" {
             return None;
         }
-        let uuid = uuid::Uuid::parse_str(cube).ok()?;
-        if uuid.to_string() != cube {
+        if !is_canonical_uuid(cube) {
             return None;
         }
         Some(Self {
@@ -936,8 +993,9 @@ pub(crate) fn collect(
 ) -> Task<Layout> {
     let mut operation = Collect::new(stage, scale, preferences, chain);
     operation.layout.kit_restore = kit_restore;
-    operation.layout.restore_pin_cube_sha256 =
-        restore_pin_cube.map(|cube| sha256::Hash::hash(cube.as_bytes()).to_string());
+    operation.layout.restore_pin_cube_sha256 = restore_pin_cube
+        .filter(|cube| is_canonical_uuid(cube))
+        .map(|cube| sha256::Hash::hash(cube.as_bytes()).to_string());
     operation.layout.spend_export = spend_export;
     iced_runtime::task::widget(operation)
 }
@@ -1393,4 +1451,42 @@ fn protected_case_artifact_can_retry_after_a_partial_write() {
     .unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"complete fixture");
     assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+}
+
+#[cfg(test)]
+#[test]
+fn kit_restore_allows_decimal_connect_id_only_for_file_password_stage() {
+    let uuid = "0e2b7d0a-3f5c-4a67-9d1e-2b6c8f4a1d33";
+    let file_hash = Some("a".repeat(64));
+    let input = Some(("password-input".to_string(), true));
+
+    // File password step accepts canonical UUID and canonical positive decimal Connect id.
+    let from_connect = KitRestore::new(1, "42", file_hash.clone(), None, input.clone()).unwrap();
+    assert_eq!(
+        from_connect.cube_sha256,
+        sha256::Hash::hash(b"42").to_string()
+    );
+    assert!(KitRestore::new(1, uuid, file_hash.clone(), None, input.clone()).is_some());
+    for invalid in ["", "0", "042", "+42", "-1", "42 ", "not-a-uuid"] {
+        assert!(
+            KitRestore::new(1, invalid, file_hash.clone(), None, input.clone()).is_none(),
+            "unexpectedly accepted {:?}",
+            invalid
+        );
+    }
+
+    // Opened file step (input = None) and Connect restore (file_sha256 = None or connect_kit_sha256 = Some) require a canonical UUID.
+    assert!(KitRestore::new(1, "42", file_hash.clone(), None, None).is_none());
+    assert!(KitRestore::new(
+        1,
+        "42",
+        file_hash.clone(),
+        Some("b".repeat(64)),
+        input.clone()
+    )
+    .is_none());
+    assert!(KitRestore::new(1, uuid, file_hash, None, None).is_some());
+    assert!(KitRestore::new(1, "42", None, None, input).is_none());
+    assert!(KitRestore::new(1, "42", None, Some("b".repeat(64)), None).is_none());
+    assert!(KitRestore::new(1, uuid, None, Some("b".repeat(64)), None).is_some());
 }

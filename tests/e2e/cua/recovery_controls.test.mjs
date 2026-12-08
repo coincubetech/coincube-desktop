@@ -121,6 +121,112 @@ test('refuses a different or ambiguous AX window even after native foreground re
   );
 });
 
+test('allows a post-AX foreground publish after delayed activation near the deadline', async () => {
+  let elapsed = 0;
+  let requests = 0;
+  let verifiedAt;
+  const sample = async () => {
+    if (elapsed < 3960) return {owns_foreground: false};
+    const publishedAt = 3960 + Math.floor((elapsed - 3960) / 400) * 400;
+    return {
+      owns_foreground: true,
+      captured_unix_ms: 10_000 + publishedAt,
+      written_unix_ms: 10_000 + publishedAt,
+    };
+  };
+  const receipt = await waitForForeground(
+    sample,
+    async () => { requests++; },
+    async () => {
+      verifiedAt = elapsed;
+      elapsed += 120;
+    },
+    {
+      wallNow: () => 10_000 + elapsed,
+      monotonicNow: () => elapsed,
+      pause: async milliseconds => { elapsed += milliseconds; },
+    },
+  );
+
+  assert.equal(requests, 2);
+  assert.equal(verifiedAt, 3960);
+  assert.equal(receipt.captured_unix_ms, 14_360);
+});
+
+test('fails promptly if foreground drops or stalls during post-AX confirmation past the activation deadline', async () => {
+  let droppedElapsed = 0;
+  let droppedRequests = 0;
+  let droppedVerifications = 0;
+  await assert.rejects(
+    waitForForeground(
+      async () => {
+        if (droppedElapsed < 3960 || droppedElapsed === 4200) return {owns_foreground: false};
+        if (droppedElapsed > 4200) {
+          return {owns_foreground: true, captured_unix_ms: 10_000 + droppedElapsed, written_unix_ms: 10_000 + droppedElapsed};
+        }
+        return {owns_foreground: true, captured_unix_ms: 13_960, written_unix_ms: 13_960};
+      },
+      async () => { droppedRequests++; },
+      async () => {
+        droppedVerifications++;
+        droppedElapsed += 120;
+      },
+      {
+        wallNow: () => 10_000 + droppedElapsed,
+        monotonicNow: () => droppedElapsed,
+        pause: async milliseconds => { droppedElapsed += milliseconds; },
+      },
+    ),
+    /GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE/,
+  );
+  assert.equal(droppedRequests, 2);
+  assert.equal(droppedVerifications, 1);
+  assert.equal(droppedElapsed, 4200);
+
+  let preDeadlineDropElapsed = 0;
+  let preDeadlineVerifications = 0;
+  await assert.rejects(
+    waitForForeground(
+      async () => {
+        if (preDeadlineDropElapsed === 3800) {
+          return {owns_foreground: true, captured_unix_ms: 13_800, written_unix_ms: 13_800};
+        }
+        if (preDeadlineDropElapsed >= 4000) {
+          return {owns_foreground: true, captured_unix_ms: 10_000 + preDeadlineDropElapsed, written_unix_ms: 10_000 + preDeadlineDropElapsed};
+        }
+        return {owns_foreground: false};
+      },
+      async () => {},
+      async () => { preDeadlineVerifications++; },
+      {
+        wallNow: () => 10_000 + preDeadlineDropElapsed,
+        monotonicNow: () => preDeadlineDropElapsed,
+        pause: async milliseconds => { preDeadlineDropElapsed += milliseconds; },
+      },
+    ),
+    /GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE/,
+  );
+  assert.equal(preDeadlineVerifications, 1);
+  assert.equal(preDeadlineDropElapsed, 4000);
+
+  let stalledElapsed = 0;
+  await assert.rejects(
+    waitForForeground(
+      async () => (stalledElapsed < 3960
+        ? {owns_foreground: false}
+        : {owns_foreground: true, captured_unix_ms: 13_960, written_unix_ms: 13_960}),
+      async () => {},
+      async () => { stalledElapsed += 120; },
+      {
+        wallNow: () => 10_000 + stalledElapsed,
+        monotonicNow: () => stalledElapsed,
+        pause: async milliseconds => { stalledElapsed += milliseconds; },
+      },
+    ),
+    /GUI_RECOVERY_PUBLIC_CONTROL_FOREGROUND_UNAVAILABLE/,
+  );
+  assert.equal(stalledElapsed, 5080);
+});
 test('renews an expired request for the same live boot without replacing it', async t => {
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'coincube-qa-reopen-'));
   t.after(() => fs.rm(profile, {recursive: true, force: true}));
@@ -207,6 +313,55 @@ test('binds protected input to the exact Cube, chain, file and installer instanc
   assert.equal(sameProtectedKit(cloudState, cloud, 4), true);
   assert.equal(sameProtectedKit(cloudState, fixture, 4), false);
   assert.equal(sameProtectedKit(cloudState, {...cloud, fileSha256}, 4), false);
+});
+
+test('binds Connect-sealed kit files to header Connect id before open and seed UUID after open', () => {
+  const cubeId = '150dbca2-551d-4828-8d93-664857c1a750';
+  const headerCubeId = '42';
+  const fileSha256 = 'a'.repeat(64);
+  const fixture = {chain: 'testnet4', cubeId, headerCubeId, fileSha256};
+  const headerHash = createHash('sha256').update(headerCubeId).digest('hex');
+  const seedHash = createHash('sha256').update(cubeId).digest('hex');
+  const passwordLayout = {
+    stage: 'restore_kit_password',
+    chain: 'testnet4',
+    kit_restore: {
+      instance: 4,
+      cube_sha256: headerHash,
+      file_sha256: fileSha256,
+      password_empty: true,
+      connect_kit_sha256: null,
+    },
+  };
+  const openedLayout = {
+    stage: 'restore_kit_opened',
+    chain: 'testnet4',
+    kit_restore: {
+      instance: 4,
+      cube_sha256: seedHash,
+      file_sha256: fileSha256,
+      password_empty: null,
+      connect_kit_sha256: null,
+    },
+  };
+  assert.equal(sameProtectedKit(passwordLayout, fixture, 4), true);
+  assert.equal(sameProtectedKit(openedLayout, fixture, 4), true);
+  // Password stage must not accept seed UUID when header carries Connect id, and vice versa.
+  assert.equal(sameProtectedKit({...passwordLayout, kit_restore: {...passwordLayout.kit_restore, cube_sha256: seedHash}}, fixture, 4), false);
+  assert.equal(sameProtectedKit({...openedLayout, kit_restore: {...openedLayout.kit_restore, cube_sha256: headerHash}}, fixture, 4), false);
+  assert.equal(sameProtectedKit({...passwordLayout, stage: undefined}, fixture, 4), false);
+  // Non-canonical Connect ids or Blake2b header overrides must be refused.
+  for (const bad of ['0', '042', '+42', 'not-an-id', '18446744073709551616', 42]) {
+    assert.equal(sameProtectedKit(passwordLayout, {...fixture, headerCubeId: bad}, 4), false);
+  }
+  const cloudLayout = {
+    stage: 'restore_kit_password',
+    chain: 'bitcoin_blake2b_testnet4',
+    kit_restore: {instance: 4, cube_sha256: seedHash, file_sha256: null, password_empty: true, connect_kit_sha256: null},
+  };
+  assert.equal(sameProtectedKit(cloudLayout, {
+    chain: 'bitcoin-blake2b-testnet4', cubeId, headerCubeId, fileSha256: null, connectKitSha256: 'd'.repeat(64),
+  }, 4), false);
 });
 
 test('refuses a different encrypted Blake2b backup for the same Cube', () => {

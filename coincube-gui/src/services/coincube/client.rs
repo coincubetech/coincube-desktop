@@ -56,6 +56,7 @@ const _: () = {
 pub struct CoincubeClient {
     pub client: Client,
     pub base_url: String,
+    pub(super) btcb2_public_base: String,
     /// JWT bearer token. Wrapped in `Zeroizing` so the heap
     /// allocation is wiped when the token field is reassigned,
     /// when the client is dropped, or when a `Clone`'d copy drops.
@@ -149,6 +150,7 @@ impl CoincubeClient {
             .unwrap()
             .build()
             .unwrap(),
+            btcb2_public_base: super::public_btcb2::BASE.to_owned(),
             base_url,
             token: None,
             identity_headers,
@@ -454,7 +456,12 @@ impl CoincubeClient {
         .await?;
         let response = response.check_success().await?;
 
-        Ok(response.json().await?)
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let issuer_url = response.url().clone();
+        let login: LoginResponse = response.json().await?;
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        crate::qa_recovery_controls::record_connect_issuer(&issuer_url, &login.token);
+        Ok(login)
     }
 
     pub async fn resend_signup_otp(&self, email: &str) -> Result<(), CoincubeError> {
@@ -919,6 +926,7 @@ impl CoincubeClient {
                 .expect("test client builder")
                 .build()
                 .unwrap(),
+            btcb2_public_base: format!("{base_url}/public-btcb2"),
             base_url,
             token: None,
             identity_headers,
@@ -5026,5 +5034,88 @@ mod display_name_tests {
             CoincubeError::Unsuccessful(ref info)
                 if info.status_code == 400 && info.text.contains("60 characters")
         ));
+    }
+}
+
+#[cfg(all(test, feature = "integration-tests", target_os = "macos"))]
+mod qa_signup_issuer_tests {
+    use super::*;
+    use coincube_core::miniscript::bitcoin::hashes::{sha256, Hash};
+    use httpmock::{Method as MockMethod, MockServer};
+    use serde_json::json;
+    use std::fs::{self, File};
+
+    #[tokio::test]
+    async fn signup_verify_otp_records_issuer_url_and_publishes_on_cache_commit() {
+        let server = MockServer::start();
+        let token = "qa-signup-verify-otp-access-token";
+        let verify = server.mock(|when, then| {
+            when.method(MockMethod::POST)
+                .path("/api/v1/auth/signup/verify-otp");
+            then.status(200).json_body(json!({
+                "requires_2fa": false,
+                "token": token,
+                "refresh_token": "qa-signup-verify-otp-refresh-token",
+                "user": {
+                    "id": 7,
+                    "email": "ama@example.test",
+                    "emailVerified": true
+                }
+            }));
+        });
+
+        let client = CoincubeClient::for_test(server.base_url());
+        let login = client
+            .signup_verify_otp(OtpVerifyRequest {
+                email: "ama@example.test".into(),
+                otp: "123456".into(),
+            })
+            .await
+            .unwrap();
+        verify.assert();
+        assert_eq!(login.token, token);
+
+        let recorded = crate::qa_recovery_controls::take_recorded_connect_issuers_for(token);
+        assert_eq!(
+            recorded,
+            vec![format!(
+                "{}/api/v1/auth/signup/verify-otp",
+                server.base_url()
+            )]
+        );
+
+        // Verify the production-origin receipt is written and the subsequent
+        // cache commit leaves qa-connect-issuer-current.json equal to it.
+        let root = tempfile::tempdir().unwrap();
+        let restored = root
+            .path()
+            .join("bitcoin-blake2b-testnet4")
+            .join("restored");
+        fs::create_dir_all(&restored).unwrap();
+        let directory = File::open(&restored).unwrap();
+        let prod_url =
+            reqwest::Url::parse("https://api.coincube.io/api/v1/auth/signup/verify-otp").unwrap();
+        crate::qa_recovery_controls::record_connect_issuer_at(
+            &restored,
+            &directory,
+            &prod_url,
+            &login.token,
+        );
+        let token_sha256 = sha256::Hash::hash(login.token.as_bytes()).to_string();
+        let per_token = restored.join(format!("qa-connect-issuer-{}.json", token_sha256));
+        assert!(per_token.exists());
+        let current = restored.join("qa-connect-issuer-current.json");
+        assert!(!current.exists());
+
+        crate::qa_recovery_controls::publish_committed_connect_issuer(
+            &directory,
+            "bitcoin-blake2b-testnet4",
+            Some(&login.token),
+        );
+        assert_eq!(
+            fs::read(&current).unwrap(),
+            fs::read(&per_token).unwrap(),
+            "cache commit must publish qa-connect-issuer-current.json matching the signup receipt"
+        );
     }
 }
