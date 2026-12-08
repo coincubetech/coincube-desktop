@@ -9456,6 +9456,416 @@ mod stale_session_compare_and_clear_tests {
         });
     }
 
+    /// Cold-start `RefreshSession` (which sets `pending_refresh_token`) or
+    /// `SessionLoaded` (which advances `session_generation`) for the SAME
+    /// session must not make a waiting computer removal look stale and leave
+    /// the removed computer signed in with its stream up.
+    #[test]
+    fn a_removal_waiting_on_the_stream_lock_still_ends_same_session_after_refresh_or_load() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                #[derive(Clone, Copy, Debug)]
+                enum Transition {
+                    ColdStartRefresh,
+                    SameSessionSetAndLoad,
+                    SessionLoadedOnly,
+                    RotatedInPlaceBeforeDelivery,
+                }
+                for transition in [
+                    Transition::ColdStartRefresh,
+                    Transition::SameSessionSetAndLoad,
+                    Transition::SessionLoadedOnly,
+                    Transition::RotatedInPlaceBeforeDelivery,
+                ] {
+                    let root = tempfile::tempdir().unwrap();
+                    seed_caches(root.path());
+                    store_saved_session();
+                    let (mut app, _) = app::shell_tests::bitcoin_app(root.path());
+                    let auth = app::shell_tests::set_startup_connect_stream_for_shell(
+                        &mut app,
+                        EMAIL,
+                        NEW_ACCESS,
+                        NEW_REFRESH,
+                    );
+                    app.cache_mut().has_connect_session = true;
+                    app.cache_mut().connect_tokens = Some(auth.clone());
+
+                    let persisting = auth.write().await;
+                    let deferred = app.update(AppMessage::ConnectStream(
+                        crate::services::connect::grpc::ConnectStreamMessage::Refused(
+                            crate::services::connect::grpc::trouble::Refusal::DeviceRevoked,
+                        ),
+                    ));
+                    let epoch = app.connect_sheet_account().auth_epoch();
+
+                    let mut held_read = None;
+                    match transition {
+                        Transition::ColdStartRefresh => {
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::RefreshSession {
+                                        refresh_token: NEW_REFRESH.into(),
+                                    },
+                                ),
+                            )));
+                            assert_eq!(
+                                app.connect_sheet_account()
+                                    .ending_session_tokens()
+                                    .1
+                                    .as_deref(),
+                                Some(NEW_REFRESH),
+                                "{:?}",
+                                transition
+                            );
+                            drop(persisting);
+                        }
+                        Transition::SameSessionSetAndLoad => {
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::SetSession(
+                                        LoginResponse {
+                                            requires_2fa: false,
+                                            token: NEW_ACCESS.into(),
+                                            refresh_token: NEW_REFRESH.into(),
+                                            user: user(),
+                                        },
+                                        epoch,
+                                    ),
+                                ),
+                            )));
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::SessionLoaded {
+                                        user: user(),
+                                        plan: None,
+                                        epoch,
+                                    },
+                                ),
+                            )));
+                            assert!(
+                                app.connect_sheet_account().user.is_some(),
+                                "{:?}",
+                                transition
+                            );
+                            drop(persisting);
+                        }
+                        Transition::SessionLoadedOnly => {
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::SessionLoaded {
+                                        user: user(),
+                                        plan: None,
+                                        epoch,
+                                    },
+                                ),
+                            )));
+                            assert!(
+                                app.connect_sheet_account().user.is_some(),
+                                "{:?}",
+                                transition
+                            );
+                            drop(persisting);
+                        }
+                        Transition::RotatedInPlaceBeforeDelivery => {
+                            // Wait captures (NEW_ACCESS, NEW_REFRESH) first,
+                            // then a same-session refresh rotates `auth`,
+                            // keyring, caches, and the panel before
+                            // `ConnectDeviceRevocationRead` is delivered.
+                            drop(persisting);
+                            let mut stream = iced_runtime::task::into_stream(deferred).unwrap();
+                            while let Some(action) = stream.next().await {
+                                if let iced_runtime::Action::Output(message) = action {
+                                    held_read = Some(message);
+                                    break;
+                                }
+                            }
+                            assert!(held_read.is_some(), "{:?}", transition);
+                            let rotated_access = "rotated-same-access";
+                            let rotated_refresh = "rotated-same-refresh";
+                            {
+                                let mut guard = auth.write().await;
+                                guard.access_token = rotated_access.into();
+                                guard.refresh_token = rotated_refresh.into();
+                            }
+                            for chain in ChainId::ALL {
+                                let dir = CoincubeDirectory::new(root.path().to_path_buf())
+                                    .network_directory(chain);
+                                std::fs::write(
+                                    dir.path().join(CONNECT_CACHE_FILENAME),
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "active_email": EMAIL,
+                                        "accounts": [{
+                                            "email": EMAIL,
+                                            "tokens": {
+                                                "access_token": rotated_access,
+                                                "refresh_token": rotated_refresh,
+                                                "expires_at": 3000
+                                            },
+                                            "device_id": "device-a"
+                                        }]
+                                    }))
+                                    .unwrap(),
+                                )
+                                .unwrap();
+                            }
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::SetSession(
+                                        LoginResponse {
+                                            requires_2fa: false,
+                                            token: rotated_access.into(),
+                                            refresh_token: rotated_refresh.into(),
+                                            user: user(),
+                                        },
+                                        epoch,
+                                    ),
+                                ),
+                            )));
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::SessionLoaded {
+                                        user: user(),
+                                        plan: None,
+                                        epoch,
+                                    },
+                                ),
+                            )));
+                            drain_removal(&mut app, held_read.take().unwrap()).await;
+                            assert!(!saved_session_is_present(), "{:?}", transition);
+                            assert_caches(root.path(), false);
+                            assert!(
+                                app.connect_sheet_account().user.is_none(),
+                                "{:?}",
+                                transition
+                            );
+                            assert!(
+                                app.connect_sheet_account().client.token().is_none(),
+                                "{:?}",
+                                transition
+                            );
+                            assert!(!app.cache().has_connect_session, "{:?}", transition);
+                            assert!(app.cache().connect_tokens.is_none(), "{:?}", transition);
+                            drop(app);
+                            continue;
+                        }
+                    }
+
+                    let mut pending = vec![deferred];
+                    while let Some(task) = pending.pop() {
+                        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                            continue;
+                        };
+                        while let Ok(Some(action)) =
+                            tokio::time::timeout(std::time::Duration::from_secs(20), stream.next())
+                                .await
+                        {
+                            if let iced_runtime::Action::Output(
+                                message @ (AppMessage::ConnectStream(_)
+                                | AppMessage::ConnectDeviceRevocationRead(_)
+                                | AppMessage::View(
+                                    crate::app::view::Message::ConnectAccount(
+                                        ConnectAccountMessage::SessionRevokedLogOut,
+                                    ),
+                                )),
+                            ) = action
+                            {
+                                pending.push(app.update(message));
+                            }
+                        }
+                    }
+
+                    assert!(!saved_session_is_present(), "{:?}", transition);
+                    assert_caches(root.path(), false);
+                    assert!(
+                        app.connect_sheet_account().user.is_none(),
+                        "{:?}",
+                        transition
+                    );
+                    assert!(
+                        app.connect_sheet_account().client.token().is_none(),
+                        "{:?}",
+                        transition
+                    );
+                    assert_eq!(
+                        app.connect_sheet_account().ending_session_tokens(),
+                        (None, None),
+                        "{:?}",
+                        transition
+                    );
+                    assert!(!app.cache().has_connect_session, "{:?}", transition);
+                    assert!(app.cache().connect_tokens.is_none(), "{:?}", transition);
+                    drop(app);
+                }
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
+    }
+
+    /// A waiting removal for a stale stream still preserves a newer
+    /// `RefreshSession` or loaded replacement login, and an explicit sign-out
+    /// cancels the waiting removal.
+    #[test]
+    fn a_removal_waiting_on_the_stream_lock_keeps_a_newer_refresh_and_loaded_login() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                #[derive(Clone, Copy, Debug)]
+                enum NewerActivity {
+                    RefreshNewerKeyringSession,
+                    SetAndLoadNewerLogin,
+                    ExplicitLogOut,
+                }
+                for activity in [
+                    NewerActivity::RefreshNewerKeyringSession,
+                    NewerActivity::SetAndLoadNewerLogin,
+                    NewerActivity::ExplicitLogOut,
+                ] {
+                    let root = tempfile::tempdir().unwrap();
+                    seed_caches(root.path());
+                    store_saved_session();
+                    let (mut app, _) = app::shell_tests::bitcoin_app(root.path());
+                    let auth = app::shell_tests::set_startup_connect_stream_for_shell(
+                        &mut app,
+                        EMAIL,
+                        STALE_ACCESS,
+                        "stale-refresh",
+                    );
+                    app.cache_mut().has_connect_session = true;
+                    app.cache_mut().connect_tokens = Some(auth.clone());
+
+                    let persisting = auth.write().await;
+                    let deferred = app.update(AppMessage::ConnectStream(
+                        crate::services::connect::grpc::ConnectStreamMessage::Refused(
+                            crate::services::connect::grpc::trouble::Refusal::DeviceRevoked,
+                        ),
+                    ));
+                    let epoch = app.connect_sheet_account().auth_epoch();
+
+                    match activity {
+                        NewerActivity::RefreshNewerKeyringSession => {
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::RefreshSession {
+                                        refresh_token: NEW_REFRESH.into(),
+                                    },
+                                ),
+                            )));
+                        }
+                        NewerActivity::SetAndLoadNewerLogin => {
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::SetSession(
+                                        LoginResponse {
+                                            requires_2fa: false,
+                                            token: NEW_ACCESS.into(),
+                                            refresh_token: NEW_REFRESH.into(),
+                                            user: user(),
+                                        },
+                                        epoch,
+                                    ),
+                                ),
+                            )));
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::SessionLoaded {
+                                        user: user(),
+                                        plan: None,
+                                        epoch,
+                                    },
+                                ),
+                            )));
+                        }
+                        NewerActivity::ExplicitLogOut => {
+                            drop(app.update(AppMessage::View(
+                                crate::app::view::Message::ConnectAccount(
+                                    ConnectAccountMessage::LogOut,
+                                ),
+                            )));
+                        }
+                    }
+
+                    drop(persisting);
+                    let mut emitted_computer_removed = false;
+                    let mut pending = vec![deferred];
+                    while let Some(task) = pending.pop() {
+                        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                            continue;
+                        };
+                        while let Ok(Some(action)) =
+                            tokio::time::timeout(std::time::Duration::from_secs(20), stream.next())
+                                .await
+                        {
+                            if let iced_runtime::Action::Output(message) = action {
+                                if matches!(
+                                    message,
+                                    AppMessage::ConnectSignedOutBy(
+                                        crate::app::SignedOutBy::ComputerRemoved
+                                    )
+                                ) {
+                                    emitted_computer_removed = true;
+                                }
+                                if matches!(
+                                    message,
+                                    AppMessage::ConnectStream(_)
+                                        | AppMessage::ConnectDeviceRevocationRead(_)
+                                        | AppMessage::View(
+                                            crate::app::view::Message::ConnectAccount(
+                                                ConnectAccountMessage::SessionRevokedLogOut,
+                                            )
+                                        )
+                                ) {
+                                    pending.push(app.update(message));
+                                }
+                            }
+                        }
+                    }
+
+                    assert!(
+                        !emitted_computer_removed,
+                        "stale removal must not emit ComputerRemoved ({:?})",
+                        activity
+                    );
+                    match activity {
+                        NewerActivity::RefreshNewerKeyringSession => {
+                            assert!(saved_session_is_present(), "{:?}", activity);
+                            assert_caches(root.path(), true);
+                            assert_eq!(
+                                app.connect_sheet_account()
+                                    .ending_session_tokens()
+                                    .1
+                                    .as_deref(),
+                                Some(NEW_REFRESH),
+                                "{:?}",
+                                activity
+                            );
+                        }
+                        NewerActivity::SetAndLoadNewerLogin => {
+                            assert!(saved_session_is_present(), "{:?}", activity);
+                            assert_caches(root.path(), true);
+                            assert!(app.connect_sheet_account().user.is_some(), "{:?}", activity);
+                            assert_eq!(
+                                app.connect_sheet_account().client.token(),
+                                Some(NEW_ACCESS),
+                                "{:?}",
+                                activity
+                            );
+                        }
+                        NewerActivity::ExplicitLogOut => {
+                            assert!(!app.cache().has_connect_session, "{:?}", activity);
+                        }
+                    }
+                    drop(app);
+                }
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
+    }
+
     /// A removal waiting on stream A's token lock, then a replacement stream B
     /// in the same App that is removed too: B's own refusal must end B whether
     /// it arrives before A's wait finishes or after A's re-delivery is ready.

@@ -674,11 +674,11 @@ impl App {
     /// lock while it saves, so a busy lock is waited on: the wait reads the
     /// tokens and answers with its own message, which only that removal
     /// handles (`handle_device_revocation_read`). A refusal arriving while a
-    /// removal waits for the same session is that session's; one for a
-    /// newer session drops the older wait and ends the newer session.
+    /// removal waits for the same stream handle is left to that wait; one for
+    /// a newer stream drops the older wait and ends the newer session.
     fn stream_session_end_identity(&mut self) -> StreamSessionEnd {
         if let Some(waiting) = &self.deferred_device_revocation {
-            if self.waits_for_current_session(waiting) {
+            if self.waits_for_current_stream(waiting) {
                 return StreamSessionEnd::Superseded;
             }
             log::info!("[CONNECT] A newer session replaced one whose removal was waiting");
@@ -700,7 +700,6 @@ impl App {
             id,
             auth: auth.clone(),
             auth_epoch: account.auth_epoch(),
-            session_generation: account.session_generation(),
             tokens: captured.clone(),
         });
         StreamSessionEnd::Wait(Task::perform(
@@ -716,7 +715,9 @@ impl App {
     }
 
     /// A waiting computer removal's tokens were read. It ends its session
-    /// only if that is still this App's session; a sign-in meanwhile is newer.
+    /// when this App is still on that stream handle and the panel either holds
+    /// no tokens yet or names the same session (for example after a cold-start
+    /// `RefreshSession` or `SessionLoaded`); a newer sign-in is kept.
     pub(super) fn handle_device_revocation_read(&mut self, id: u64) -> Task<Message> {
         let Some(waiting) = self
             .deferred_device_revocation
@@ -724,35 +725,57 @@ impl App {
         else {
             return Task::none();
         };
-        if !self.waits_for_current_session(&waiting) {
-            log::info!("[CONNECT] A newer session replaced the removed one; keeping it");
-            return Task::none();
-        }
-        let identity = waiting
+        let Some(captured) = waiting
             .tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        match identity {
+            .take()
+        else {
+            return Task::none();
+        };
+        match self.revocation_identity_for_current_session(&waiting, captured) {
             Some(identity) => self.end_removed_computer_session(Some(identity)),
-            None => Task::none(),
+            None => {
+                log::info!("[CONNECT] A newer session replaced the removed one; keeping it");
+                Task::none()
+            }
         }
     }
 
     fn panel_names_ending_session(&self) -> bool {
-        let (access_token, refresh_token) = self.panels.connect.account.ending_session_tokens();
-        access_token.is_some() || refresh_token.is_some()
+        has_session_tokens(&self.panels.connect.account.ending_session_tokens())
     }
 
-    fn waits_for_current_session(&self, waiting: &DeferredDeviceRevocation) -> bool {
-        let account = &self.panels.connect.account;
-        !self.panel_names_ending_session()
-            && account.auth_epoch() == waiting.auth_epoch
-            && account.session_generation() == waiting.session_generation
+    fn waits_for_current_stream(&self, waiting: &DeferredDeviceRevocation) -> bool {
+        self.panels.connect.account.auth_epoch() == waiting.auth_epoch
             && self
                 .connect_auth
                 .as_ref()
                 .is_some_and(|auth| Arc::ptr_eq(auth, &waiting.auth))
+    }
+
+    /// Returns the ending stream identity if `waiting` still refers to this
+    /// App's active session, or `None` if a newer session replaced it.
+    fn revocation_identity_for_current_session(
+        &self,
+        waiting: &DeferredDeviceRevocation,
+        captured: SessionEndTokens,
+    ) -> Option<SessionEndTokens> {
+        if !self.waits_for_current_stream(waiting) {
+            return None;
+        }
+        let panel_tokens = self.panels.connect.account.ending_session_tokens();
+        if !has_session_tokens(&panel_tokens) || session_tokens_match(&panel_tokens, &captured) {
+            return Some(captured);
+        }
+        // Only a same-session in-app refresh mutates `waiting.auth` in place,
+        // so a panel that already adopted the rotated tokens still matches it.
+        waiting
+            .auth
+            .try_read()
+            .ok()
+            .map(|tokens| stream_tokens_identity(&tokens))
+            .filter(|current| session_tokens_match(&panel_tokens, current))
     }
 
     /// Ends the session of a computer removed from the Connect account.
@@ -1588,6 +1611,22 @@ fn stream_tokens_identity(
     )
 }
 
+fn has_session_tokens(tokens: &SessionEndTokens) -> bool {
+    tokens.0.is_some() || tokens.1.is_some()
+}
+
+fn session_tokens_match(a: &SessionEndTokens, b: &SessionEndTokens) -> bool {
+    let access_matches =
+        a.0.as_deref()
+            .zip(b.0.as_deref())
+            .is_some_and(|(lhs, rhs)| !lhs.is_empty() && lhs == rhs);
+    let refresh_matches =
+        a.1.as_deref()
+            .zip(b.1.as_deref())
+            .is_some_and(|(lhs, rhs)| !lhs.is_empty() && lhs == rhs);
+    access_matches || refresh_matches
+}
+
 enum StreamSessionEnd {
     /// The stream's ending tokens, or `None` when the panel names the session.
     Known(Option<SessionEndTokens>),
@@ -1604,7 +1643,6 @@ pub(super) struct DeferredDeviceRevocation {
     id: u64,
     auth: Arc<tokio::sync::RwLock<crate::services::connect::client::auth::AccessTokenResponse>>,
     auth_epoch: u64,
-    session_generation: u64,
     tokens: Arc<std::sync::Mutex<Option<SessionEndTokens>>>,
 }
 

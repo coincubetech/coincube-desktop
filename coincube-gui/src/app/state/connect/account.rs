@@ -2674,8 +2674,12 @@ impl ConnectAccountPanel {
             .as_deref()
             .and_then(|token| self.saved_refresh_token_for(token))
             .or_else(|| self.pending_refresh_token.clone());
-        if access_token.is_none() && refresh_token.is_none() {
-            return self.pending_session_end_tokens.clone().unwrap_or_default();
+        if let Some((retained_access, retained_refresh)) = self.pending_session_end_tokens.as_ref()
+        {
+            return (
+                access_token.or_else(|| retained_access.clone()),
+                refresh_token.or_else(|| retained_refresh.clone()),
+            );
         }
         (access_token, refresh_token)
     }
@@ -3820,6 +3824,7 @@ impl ConnectAccountPanel {
 
     fn refresh_connect_session(&mut self, refresh_token: String) -> iced::Task<Message> {
         self.pending_refresh_token = Some(refresh_token.clone());
+        self.pending_session_end_tokens = None;
         let client = self.client.clone();
         let epoch = self.auth_epoch;
         let previous_refresh_token = refresh_token.clone();
