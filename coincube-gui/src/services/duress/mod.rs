@@ -640,7 +640,9 @@ pub(crate) fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
     use windows::{
         core::HSTRING,
         Win32::{
-            Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, HANDLE},
+            Foundation::{
+                ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+            },
             Storage::FileSystem::{
                 FileRenameInfoEx, MoveFileExW, SetFileInformationByHandle, DELETE,
                 FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_RENAME_INFO,
@@ -693,10 +695,14 @@ pub(crate) fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
     };
     if let Err(error) = &result {
         let code = error.code();
-        if code == ERROR_INVALID_FUNCTION.to_hresult() || code == ERROR_NOT_SUPPORTED.to_hresult() {
+        if code == ERROR_INVALID_FUNCTION.to_hresult()
+            || code == ERROR_NOT_SUPPORTED.to_hresult()
+            || code == ERROR_INVALID_PARAMETER.to_hresult()
+        {
             drop(file);
-            // Retain ordinary replacement on filesystems without POSIX rename.
-            // Locked targets still fail, leaving the original journal intact.
+            // Older Windows kernels reject the FileRenameInfoEx class as an
+            // invalid parameter. Retain ordinary replacement there and on
+            // filesystems without POSIX rename. Locked targets still fail.
             // SAFETY: HSTRING provides NUL-terminated UTF-16.
             return unsafe {
                 MoveFileExW(
