@@ -207,6 +207,23 @@ impl NetworkAnchor {
     }
 }
 
+async fn read_anchor_body(mut response: reqwest::Response) -> Result<Vec<u8>, NetworkStatusError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_ANCHOR_BODY_BYTES as u64)
+    {
+        return Err(NetworkStatusError::InvalidResponse);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(CoincubeError::from)? {
+        if chunk.len() > MAX_ANCHOR_BODY_BYTES.saturating_sub(bytes.len()) {
+            return Err(NetworkStatusError::InvalidResponse);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 impl CoincubeClient {
     /// A successful authenticated endpoint response attests that Connect checked
     /// an active post-fork version-2 header in a coherent, bracketed RPC snapshot.
@@ -226,7 +243,7 @@ impl CoincubeClient {
             .ok()
             .and_then(|d| i64::try_from(d.as_secs()).ok())
             .unwrap_or(-1);
-        let mut response = client
+        let response = client
             .get(format!(
                 "{}/api/v1/connect/networks/{}/anchor",
                 self.base_url,
@@ -236,19 +253,7 @@ impl CoincubeClient {
             .await
             .map_err(CoincubeError::from)?;
         let http = response.status();
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_ANCHOR_BODY_BYTES as u64)
-        {
-            return Err(NetworkStatusError::InvalidResponse);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(CoincubeError::from)? {
-            if chunk.len() > MAX_ANCHOR_BODY_BYTES.saturating_sub(bytes.len()) {
-                return Err(NetworkStatusError::InvalidResponse);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_anchor_body(response).await?;
         if http != reqwest::StatusCode::OK && http != reqwest::StatusCode::SERVICE_UNAVAILABLE {
             return Err(NetworkStatusError::Request(CoincubeError::Unsuccessful(
                 NotSuccessResponseInfo {
