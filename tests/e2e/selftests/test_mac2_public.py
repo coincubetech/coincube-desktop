@@ -1,3 +1,4 @@
+import errno
 from types import SimpleNamespace
 
 import pytest
@@ -53,3 +54,27 @@ def test_mac2_waits_for_its_own_listener(monkeypatch):
     mac2_public.wait_for_appium(driver, server, 4723)
     assert delays == [0.2, 0.2]
     assert requests == [("/status", 1)]
+
+
+def test_mac2_waits_for_delayed_webdriveragent_shutdown(monkeypatch):
+    replies = iter((errno.ECONNREFUSED, 0, errno.ECONNREFUSED, errno.ECONNREFUSED))
+    delays = []
+
+    class ProbeSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def settimeout(self, timeout):
+            assert timeout == 1
+
+        def connect_ex(self, address):
+            assert address in {("127.0.0.1", 1234), ("127.0.0.1", 5678)}
+            return next(replies)
+
+    monkeypatch.setattr(mac2_public.socket, "socket", ProbeSocket)
+    monkeypatch.setattr(mac2_public.time, "sleep", delays.append)
+    mac2_public.wait_for_closed_listeners(1234, 5678)
+    assert delays == [0.2]

@@ -300,6 +300,20 @@ def wait_for_appium(driver, server, port):
     raise Blocked("The isolated Appium process did not become ready.")
 
 
+def wait_for_closed_listeners(*ports):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        refused = []
+        for port in ports:
+            with socket.socket() as check:
+                check.settimeout(1)
+                refused.append(check.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED)
+        if all(refused):
+            return
+        time.sleep(0.2)
+    raise CleanupUncertain("The Appium or WebDriverAgent listener did not close.")
+
+
 def launch_case(bundle, executable, appium, appium_home, run_root, chain):
     profile = Path(tempfile.mkdtemp(prefix=chain + ".", dir=run_root))
     with socket.socket() as appium_socket, socket.socket() as wda_socket:
@@ -326,11 +340,7 @@ def launch_case(bundle, executable, appium, appium_home, run_root, chain):
                     if server.poll() is None:
                         os.killpg(server.pid, signal.SIGTERM)
                         server.wait(timeout=10)
-                for listener in (port, wda_port):
-                    with socket.socket() as check:
-                        check.settimeout(1)
-                        if check.connect_ex(("127.0.0.1", listener)) != errno.ECONNREFUSED:
-                            raise CleanupUncertain("An owned test listener may still be running.")
+                wait_for_closed_listeners(port, wda_port)
             except (Blocked, OSError, ValueError, subprocess.SubprocessError) as error:
                 raise CleanupUncertain("Could not verify disposal of the previous Mac2 fixture.") from error
 
