@@ -7934,6 +7934,26 @@ mod tests {
             }
         }
 
+        fn vault_to_spark_broadcast_result(message: Message, succeeds: bool) -> Message {
+            match message {
+                Message::View(view::Message::Home(HomeMessage::TransferFinished {
+                    generation,
+                    direction,
+                    amount_sat,
+                    result: Ok(()),
+                })) if !succeeds => home_message(HomeMessage::TransferFinished {
+                    generation,
+                    direction,
+                    amount_sat,
+                    result: Err(TransferError::BroadcastFailed {
+                        from: WalletKind::Vault,
+                        detail: "refused".into(),
+                    }),
+                }),
+                message => message,
+            }
+        }
+
         /// A Vault → Spark broadcast confirmed and then left by Edit or Back
         /// before its result lands. Neither leaves Review while the broadcast
         /// is out, so its success still ends on Sent and marks the Spark
@@ -7978,23 +7998,7 @@ mod tests {
                 assert_eq!(home.transfer_request_generation, generation, "{}", label);
 
                 for message in finished {
-                    let message = match message {
-                        Message::View(view::Message::Home(HomeMessage::TransferFinished {
-                            generation,
-                            direction,
-                            amount_sat,
-                            result: Ok(()),
-                        })) if !succeeds => home_message(HomeMessage::TransferFinished {
-                            generation,
-                            direction,
-                            amount_sat,
-                            result: Err(TransferError::BroadcastFailed {
-                                from: WalletKind::Vault,
-                                detail: "refused".into(),
-                            }),
-                        }),
-                        message => message,
-                    };
+                    let message = vault_to_spark_broadcast_result(message, succeeds);
                     settle(&mut home, &daemon, &cache, message);
                 }
                 assert!(!home.is_sending, "{}", label);
