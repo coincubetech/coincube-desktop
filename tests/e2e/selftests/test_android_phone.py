@@ -307,8 +307,9 @@ def test_recovered_vault_handoff_uses_protected_queue_then_readback(tmp_path, mo
     monkeypatch.setattr(phone, "ensure_v3_testnet_visibility", lambda: None)
 
     @contextmanager
-    def attach(config, policy, *, network):
+    def attach(config, policy, *, network, expected_device):
         assert network == chain
+        assert expected_device == phone.device_digest
         policy.bind_phone(phone)
         yield phone
 

@@ -131,9 +131,12 @@ def process(value, profile, app):
 
 
 class GuiRecovery:
-    def __init__(self, config, directory, *, worker=None, offline=False):
+    def __init__(self, config, directory, *, worker=None, offline=False, pixel_target=None):
         self.config = validate_config(config)
         require(type(offline) is bool and (worker is None or offline), "DRIVER_OVERRIDE")
+        require(pixel_target is None or isinstance(pixel_target, str)
+                and re.fullmatch(r"[0-9a-f]{64}", pixel_target), "PIXEL_TARGET")
+        self.pixel_target = pixel_target
         self.offline = offline
         self.root = Path(directory).absolute()
         self.worker = worker if offline else CuaWorker(self.root)
@@ -240,8 +243,11 @@ class GuiRecovery:
         self.save(chain, "original_process", process(reply["process"], directory / "original", self.handshake["app_sha256"]))
         identity = read_identity(directory / "original-identity.json", chain)
         self.save(chain, "identity", identity)
-        if "connect_route" in reply:
-            self.save(chain, "connect_route", validate_route(reply["connect_route"], identity))
+        route = validate_route(reply["connect_route"], identity) if "connect_route" in reply else None
+        if self.pixel_target is not None:
+            require(route is not None and route["target_usb_device"] == self.pixel_target, "PIXEL_TARGET")
+        if route is not None:
+            self.save(chain, "connect_route", route)
         require(reply.get("credentials_saved") is True and reply.get("credential_namespace") == self.scope, "CREDENTIALS")
 
     def stage_mode_parity(self, chain):

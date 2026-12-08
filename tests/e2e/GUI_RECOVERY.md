@@ -76,6 +76,12 @@ selects the aggregate command with `mobile_config`, `mobile_directory`,
 the reviewed protected Desktop actor to produce the handoff evidence. Direct `--qa-fresh` still selects the independent
 mobile suite and creates a separate Cube and spend.
 
+The aggregate runner checks the installed isolated V3 APK and identifies the
+wired Pixel before starting Desktop. Each new Cube must report that device
+in its Connect route at creation. The handoff checks both restored routes
+against the same admission before either dispatch. Saved-transaction readback
+can run with the phone disconnected.
+
 If the process exits during chain verification, use `--qa-recovered-readback`
 with the original GUI flags, mobile flags and node file. It only verifies
 saved dispatches, so it can complete txid lookups after the Pixel has been
