@@ -6345,32 +6345,9 @@ impl Home {
             ChainId::Testnet4 | ChainId::BitcoinBlake2bTestnet4
         );
         if self.showing_create_journey() && testnet {
-            if self.restore_hub
-                && !self.restore_phone
-                && !matches!(self.state, State::CreationBackup(_))
-            {
-                return match (self.network, self.restore_kit_file.is_some()) {
-                    (_, false) => Stage::RestoreHub,
-                    (ChainId::Testnet4, true) => Stage::RestoreKitFile,
-                    _ => Stage::Unavailable,
-                };
-            }
-            if let State::CreationBackup(step) = &self.state {
-                return match step {
-                    CreationBackupStep::Choice => Stage::CreateBackupChoice,
-                    CreationBackupStep::Kit(creation_kit::KitStep::Intro) => Stage::CreateKitIntro,
-                    CreationBackupStep::Kit(creation_kit::KitStep::Password) => {
-                        Stage::CreateKitPassword
-                    }
-                    CreationBackupStep::Kit(creation_kit::KitStep::File) => Stage::CreateKitFile,
-                    CreationBackupStep::Kit(creation_kit::KitStep::Done) => Stage::CreateKitDone,
-                    _ => Stage::Unavailable,
-                };
-            }
-            if self.showing_create_form() && !self.showing_import_or_restore() {
-                return Stage::CreateForm;
-            }
-        } else if launcher_catalog::catalog_visible(self) {
+            return self.qa_create_recovery_stage();
+        }
+        if launcher_catalog::catalog_visible(self) {
             return if self.catalog.network_menu {
                 Stage::NetworkMenu
             } else if self.catalog.plan_menu || self.catalog.key_open() {
@@ -6380,6 +6357,37 @@ impl Home {
             } else {
                 Stage::ChooseTestnet
             };
+        }
+        Stage::Unavailable
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_create_recovery_stage(&self) -> crate::qa_recovery_controls::Stage {
+        use crate::qa_recovery_controls::Stage;
+        if self.restore_hub
+            && !self.restore_phone
+            && !matches!(self.state, State::CreationBackup(_))
+        {
+            return match (self.network, self.restore_kit_file.is_some()) {
+                (_, false) => Stage::RestoreHub,
+                (ChainId::Testnet4, true) => Stage::RestoreKitFile,
+                _ => Stage::Unavailable,
+            };
+        }
+        if let State::CreationBackup(step) = &self.state {
+            return match step {
+                CreationBackupStep::Choice => Stage::CreateBackupChoice,
+                CreationBackupStep::Kit(creation_kit::KitStep::Intro) => Stage::CreateKitIntro,
+                CreationBackupStep::Kit(creation_kit::KitStep::Password) => {
+                    Stage::CreateKitPassword
+                }
+                CreationBackupStep::Kit(creation_kit::KitStep::File) => Stage::CreateKitFile,
+                CreationBackupStep::Kit(creation_kit::KitStep::Done) => Stage::CreateKitDone,
+                _ => Stage::Unavailable,
+            };
+        }
+        if self.showing_create_form() && !self.showing_import_or_restore() {
+            return Stage::CreateForm;
         }
         Stage::Unavailable
     }

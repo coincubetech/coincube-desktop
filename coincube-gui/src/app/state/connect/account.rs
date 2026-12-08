@@ -10157,7 +10157,7 @@ async fn hold_device_duress_code(
     session: &SessionWatch,
     origin: DeviceRegistration,
 ) -> Option<(String, String, String)> {
-    use crate::services::duress::{cipher::DeviceKey, DuressLocalState};
+    use crate::services::duress::cipher::DeviceKey;
     // Held until the code is saved, so no enrollment or disarm runs
     // between reading the held code and recording the one sent.
     let _operation = crate::services::duress::lock_operation().await;
@@ -10169,16 +10169,7 @@ async fn hold_device_duress_code(
     // Skip on a real read error (vs a missing file): registering off a
     // default would overwrite valid state (enrolled / account_id /
     // existing code) on the save below. Retry happens on the next check.
-    let st = match DuressLocalState::load(root) {
-        Ok(st) => st,
-        Err(e) => {
-            log::warn!(
-                "[CONNECT] device duress register: reading state failed; \
-                 not overwriting: {e}"
-            );
-            return None;
-        }
-    };
+    let st = load_device_duress_registration_state(root)?;
     let same_account = st.account_id.as_deref() == Some(account_id.as_str());
     let switching_from_armed_account = !same_account && (st.is_locally_armed() || st.arming);
     // Only sign-in reconciliation owns cross-account disarming. A local arm
@@ -10223,16 +10214,7 @@ async fn hold_device_duress_code(
     let _file = crate::services::duress::lock_state_file();
     // Re-read: a UI-thread writer may have changed the lock fields
     // while the code was hashed.
-    let mut st = match DuressLocalState::load(root) {
-        Ok(current) => current,
-        Err(e) => {
-            log::warn!(
-                "[CONNECT] device duress register: reading state failed; \
-                 not overwriting: {e}"
-            );
-            return None;
-        }
-    };
+    let mut st = load_device_duress_registration_state(root)?;
     // Registering again the code of an enrollment this device already
     // holds for this account changes nothing about who is enrolled.
     // It must not move the revision: a disable of that enrollment,
@@ -10266,6 +10248,21 @@ async fn hold_device_duress_code(
         crate::services::duress::enrollment_changed(root);
     }
     Some((fingerprint, code_hash, enc))
+}
+
+fn load_device_duress_registration_state(
+    root: &std::path::Path,
+) -> Option<crate::services::duress::DuressLocalState> {
+    match crate::services::duress::DuressLocalState::load(root) {
+        Ok(st) => Some(st),
+        Err(e) => {
+            log::warn!(
+                "[CONNECT] device duress register: reading state failed; \
+                 not overwriting: {e}"
+            );
+            None
+        }
+    }
 }
 
 async fn register_held_device_code(

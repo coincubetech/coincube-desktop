@@ -4755,60 +4755,71 @@ impl GUI {
             Message::ConnectSheet(message) => self.connect_sheet_message(message),
             Message::Tick => self.handle_tick(),
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
-            Message::QaRecoveryProbe => {
-                let generation = crate::qa_recovery_controls::layout_generation();
-                let (stage, chain) = self.qa_public_recovery_view();
-                let protected_kit = self.qa_protected_kit();
-                let (stage, chain, kit_restore, pin_cube) = match protected_kit {
-                    Some((chain, kit)) => (kit.stage(), Some(chain), Some(kit), None),
-                    None => match self.qa_restore_pin_cube() {
-                        Some((chain, cube)) => (
-                            crate::qa_recovery_controls::Stage::RestorePinSetup,
-                            Some(chain),
-                            None,
-                            Some(cube),
-                        ),
-                        None => (stage, chain, None, None),
-                    },
-                };
-                let spend_export = self.qa_restored_spend_export();
-                let (stage, chain, spend_export) = match spend_export {
-                    Some((chain, spend)) => (
-                        crate::qa_recovery_controls::Stage::RestoreSpendExport,
-                        Some(chain),
-                        Some(spend),
-                    ),
-                    None => (stage, chain, None),
-                };
-                let preferences = self.preferences.accepted().map(|accepted| {
-                    (
-                        accepted.preferences.developer_mode,
-                        accepted.preferences.bitcoin_blake2b_beta,
-                    )
-                });
-                crate::qa_recovery_controls::collect(
-                    stage,
-                    self.scale_factor(),
-                    preferences,
-                    chain,
-                    kit_restore,
-                    pin_cube,
-                    spend_export,
-                )
-                .map(move |layout| Message::QaRecoveryLayout(generation, layout))
-            }
+            Message::QaRecoveryProbe => self.collect_qa_recovery_layout(),
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
             Message::QaRecoveryLayout(generation, layout) => {
-                if generation != crate::qa_recovery_controls::layout_generation() {
-                    return Task::none();
-                }
-                if let Err(error) = crate::qa_recovery_controls::publish(layout) {
-                    tracing::warn!(%error, "Could not publish public QA control layout");
-                }
-                Task::none()
+                Self::publish_qa_recovery_layout(generation, layout)
             }
             _ => Task::none(),
         }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn collect_qa_recovery_layout(&self) -> Task<Message> {
+        let generation = crate::qa_recovery_controls::layout_generation();
+        let (stage, chain) = self.qa_public_recovery_view();
+        let protected_kit = self.qa_protected_kit();
+        let (stage, chain, kit_restore, pin_cube) = match protected_kit {
+            Some((chain, kit)) => (kit.stage(), Some(chain), Some(kit), None),
+            None => match self.qa_restore_pin_cube() {
+                Some((chain, cube)) => (
+                    crate::qa_recovery_controls::Stage::RestorePinSetup,
+                    Some(chain),
+                    None,
+                    Some(cube),
+                ),
+                None => (stage, chain, None, None),
+            },
+        };
+        let spend_export = self.qa_restored_spend_export();
+        let (stage, chain, spend_export) = match spend_export {
+            Some((chain, spend)) => (
+                crate::qa_recovery_controls::Stage::RestoreSpendExport,
+                Some(chain),
+                Some(spend),
+            ),
+            None => (stage, chain, None),
+        };
+        let preferences = self.preferences.accepted().map(|accepted| {
+            (
+                accepted.preferences.developer_mode,
+                accepted.preferences.bitcoin_blake2b_beta,
+            )
+        });
+        crate::qa_recovery_controls::collect(
+            stage,
+            self.scale_factor(),
+            preferences,
+            chain,
+            kit_restore,
+            pin_cube,
+            spend_export,
+        )
+        .map(move |layout| Message::QaRecoveryLayout(generation, layout))
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn publish_qa_recovery_layout(
+        generation: u64,
+        layout: crate::qa_recovery_controls::Layout,
+    ) -> Task<Message> {
+        if generation != crate::qa_recovery_controls::layout_generation() {
+            return Task::none();
+        }
+        if let Err(error) = crate::qa_recovery_controls::publish(layout) {
+            tracing::warn!(%error, "Could not publish public QA control layout");
+        }
+        Task::none()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {

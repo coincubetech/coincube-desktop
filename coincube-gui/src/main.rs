@@ -69,6 +69,15 @@ Options:
     Ok(res)
 }
 
+#[cfg(debug_assertions)]
+fn load_dotenv() {
+    if let Err(e) = dotenvy::dotenv() {
+        if !e.not_found() {
+            eprintln!("DOTENV LOAD ERROR: {}", e);
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     coincube_gui::qa_recovery_controls::bootstrap(&std::env::args().collect::<Vec<_>>())?;
@@ -81,11 +90,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // COINCUBE_LINUX_BACKEND. Real session variables still win: dotenvy only
     // fills in names that are not already set.
     #[cfg(debug_assertions)]
-    if let Err(e) = dotenvy::dotenv() {
-        if !e.not_found() {
-            eprintln!("DOTENV LOAD ERROR: {}", e);
-        }
-    }
+    load_dotenv();
 
     // Steer winit onto XWayland so the window manager draws a movable frame,
     // when that is possible and the user has not asked otherwise. Must run

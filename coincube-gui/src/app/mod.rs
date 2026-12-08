@@ -2048,29 +2048,11 @@ pub(crate) fn local_duress_arm_status(root: &std::path::Path) -> LocalDuressArmS
     let mut armed_present = false;
     let mut unarmed_present = false;
     for network_dir in &network_dirs {
-        let Ok(settings) = crate::app::settings::Settings::from_file(network_dir) else {
+        let Some((armed, unarmed)) = network_duress_arm_coverage(root, network_dir, &st) else {
             return LocalDuressArmStatus::Unknown;
         };
-        for cube in &settings.cubes {
-            if st.decoy_cube_id.as_deref() == Some(cube.id.as_str()) {
-                continue;
-            }
-            if !is_pin_armable_cube(root, cube) {
-                // An unreadable seed folder is a discovery failure, not an
-                // absent seed: the Cube may still hold a live duress slot.
-                if crate::services::unlock::seed_folder_discovery_failed(
-                    &crate::services::unlock::CubeLocation::new(root, cube),
-                ) {
-                    return LocalDuressArmStatus::Unknown;
-                }
-                continue;
-            }
-            if st.armed_cube_ids.iter().any(|id| id == &cube.id) {
-                armed_present = true;
-            } else {
-                unarmed_present = true;
-            }
-        }
+        armed_present |= armed;
+        unarmed_present |= unarmed;
     }
     if !armed_present {
         return LocalDuressArmStatus::Unarmed;
@@ -2078,6 +2060,39 @@ pub(crate) fn local_duress_arm_status(root: &std::path::Path) -> LocalDuressArmS
     LocalDuressArmStatus::Armed {
         has_unarmed_cubes: unarmed_present,
     }
+}
+
+/// Reports whether the network has armed and unarmed PIN-protected Cubes.
+/// A discovery failure leaves coverage unknown.
+fn network_duress_arm_coverage(
+    root: &std::path::Path,
+    network_dir: &crate::dir::NetworkDirectory,
+    st: &crate::services::duress::DuressLocalState,
+) -> Option<(bool, bool)> {
+    let settings = crate::app::settings::Settings::from_file(network_dir).ok()?;
+    let mut armed_present = false;
+    let mut unarmed_present = false;
+    for cube in &settings.cubes {
+        if st.decoy_cube_id.as_deref() == Some(cube.id.as_str()) {
+            continue;
+        }
+        if !is_pin_armable_cube(root, cube) {
+            // An unreadable seed folder is a discovery failure, not an
+            // absent seed: the Cube may still hold a live duress slot.
+            if crate::services::unlock::seed_folder_discovery_failed(
+                &crate::services::unlock::CubeLocation::new(root, cube),
+            ) {
+                return None;
+            }
+            continue;
+        }
+        if st.armed_cube_ids.iter().any(|id| id == &cube.id) {
+            armed_present = true;
+        } else {
+            unarmed_present = true;
+        }
+    }
+    Some((armed_present, unarmed_present))
 }
 
 /// Persists a legacy (wipe-only) duress enrollment on this device. Delegates to

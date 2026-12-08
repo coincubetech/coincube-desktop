@@ -348,7 +348,8 @@ def test_recovered_vault_handoff_uses_protected_queue_then_readback(tmp_path, mo
 
     class Bridge:
         def __init__(self, binary, fixture, *, network):
-            assert binary == "fixture-connect" and network == chain
+            assert binary == "fixture-connect"
+            assert network == chain
             assert fixture["restored_vault"]["creator_device_sha256"] == desktop
             assert fixture["restored_vault"]["target_device_id"] == "fixture-pixel"
             assert fixture["target_key_id"] == "56"
@@ -375,7 +376,8 @@ def test_recovered_vault_handoff_uses_protected_queue_then_readback(tmp_path, mo
 
     def broadcast(journal, node, network, raw_tx, actual_intent, fee):
         assert (network, raw_tx, actual_intent, fee) == (chain, raw, intent, FEE)
-        assert ui.route == "signed" and len([tap for tap in ui.taps if tap.isdigit()]) == 6
+        assert ui.route == "signed"
+        assert len([tap for tap in ui.taps if tap.isdigit()]) == 6
         assert journal.data["artifacts"]["v3_queue_entry"]["phase"] == "completed"
         assert journal.data["artifacts"]["strict_pin_input"]["completed"]
         atomic_write(journal.directory / f"{chain}-signed.hex", raw.encode())
