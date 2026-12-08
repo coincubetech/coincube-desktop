@@ -160,13 +160,9 @@ where
             dirs
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), false),
-        Err(e) => {
+        Err(_) => {
             incomplete = true;
-            log::warn!(
-                "duress: could not list {} while discovering Cube IDs for crypto-shred ({e}); \
-                 falling back to known chain directories",
-                root.display()
-            );
+            log::warn!("duress: could not list wallet directories; falling back to known chain directories");
             known_chain_dirs()
         }
     };
@@ -182,11 +178,10 @@ where
             Ok(PathKind::Dir) => {}
             Ok(PathKind::File | PathKind::Other) => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
+            Err(_) => {
                 incomplete = true;
                 log::warn!(
-                    "duress: failed to inspect {} while discovering Cube IDs: {e}",
-                    entry_path.display()
+                    "duress: failed to inspect a chain directory while discovering Cube IDs"
                 );
                 continue;
             }
@@ -197,19 +192,13 @@ where
             Ok(PathKind::File) => {}
             Ok(PathKind::Dir | PathKind::Other) => {
                 incomplete = true;
-                log::warn!(
-                    "duress: {} is not a regular file while discovering Cube IDs",
-                    settings_path.display()
-                );
+                log::warn!("duress: expected a regular Cube settings file");
                 continue;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
+            Err(_) => {
                 incomplete = true;
-                log::warn!(
-                    "duress: failed to stat {} while discovering Cube IDs: {e}",
-                    settings_path.display()
-                );
+                log::warn!("duress: failed to inspect Cube settings");
                 continue;
             }
         }
@@ -223,21 +212,15 @@ where
                         }
                     }
                 }
-                Err(e) => {
+                Err(_) => {
                     incomplete = true;
-                    log::warn!(
-                        "duress: failed to parse {} while discovering Cube IDs: {e}",
-                        settings_path.display()
-                    );
+                    log::warn!("duress: failed to parse Cube settings");
                 }
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
+            Err(_) => {
                 incomplete = true;
-                log::warn!(
-                    "duress: failed to read {} while discovering Cube IDs: {e}",
-                    settings_path.display()
-                );
+                log::warn!("duress: failed to read Cube settings");
             }
         }
     }
