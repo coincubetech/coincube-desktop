@@ -148,16 +148,37 @@ they are neither imported nor counted as a fresh two-chain GUI acceptance run.
 
 ### Current CUA capability boundary
 
-The documented native API exposes `setValue(index, value: string)`,
-`typeText(text: string)`, `paste(text: string)`, key presses and observations.
-It exposes no opaque secret-reference input, Keychain lookup or protected-file
-reader/transport. A chat can drive public GUI steps, but a protected random PIN
-cannot currently be loaded into those string arguments through a documented
-secret handle. No unsupported Codex IPC, internal token discovery or runtime
-filesystem assumption is part of this design. The owner has explicitly authorized creation and storage of disposable QA PINs;
-that scope does not require a new permission prompt. The missing supported opaque
-secret-input and protected artifact transport capabilities remain concrete
-blockers to unattended operation, not a completed adapter.
+The real CUA runtime has passed a public-probe test with a private inherited
+child pipe. The scoped password action accepts a credential buffer only after
+the signed restored profile, focused field, expected Cube and chain match.
+For a local kit it also checks the hash of the selected encrypted file. The
+driver clears its buffer after typing and requires the app to show that the
+selected Cube's full kit opened. The observation exposes no AX contents or
+credential bytes. For Blake2b, the native restore reports a SHA-256 digest of
+the encrypted seed and descriptor exactly as downloaded, in that order with a
+NUL delimiter. The strict runner compares the digest to the ciphertext pair
+captured during the original backup.
+
+The protected password action accepts only the disposable credential provider
+for that chain's case directory. It uses the existing source-pinned, team-signed
+native companion and macOS Data Protection Keychain. Credentials and the
+session capability travel over bounded anonymous pipes. Signed host validation
+completed on both chains. This host's protected CUA runtime denied signature
+verification, access to the signed helper's Keychain operation and a probe of
+a private Unix socket. The current provider's capability lives in the running
+session. Funding requires a recoverable locator and a supported way to invoke
+the signed companion from the protected GUI session.
+
+Desktop Continue must reach the PIN screen for the same proven Cube. The
+export action is scoped to the saved one-input self-transfer selected in the
+restored Vault. It checks the native Save dialog and returns a digest of the
+private exported file for the strict coordinator to recheck. The authenticated
+session still needs credential transport, fixture creation and isolation,
+PIN and installer completion, and the live sign/export orchestration before
+it can accept a run.
+The protected export reply can carry a digest of the app's production issuer
+receipt. Both handoff consumers check that receipt against the current bearer
+and chain before making authenticated requests.
 
 The verifier intentionally accepts only a one-input, one-output self-transfer
 sweep: fund exactly one recognized fixture coin, choose the GUI self-transfer

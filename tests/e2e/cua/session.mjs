@@ -142,6 +142,7 @@ export async function stopOwned(child, remaining) {
 }
 export function pinnedSources(recovered) {
   const sources = ['tests/e2e/cua/session.mjs', 'tests/e2e/cua/clock.mjs', 'tests/e2e/cua/gate.mjs',
+    'tests/e2e/cua/recovery_controls.mjs', 'tests/e2e/cua/recovery_credentials.mjs',
     'tests/e2e/harness/gui_session.py', 'tests/e2e/harness/gui_recovery.py', 'tests/e2e/run'];
   if (recovered !== undefined) sources.push('tests/e2e/harness/recovered_handoff.py',
     'tests/e2e/harness/recovered_route.py', 'tests/e2e/harness/gui_verify.py',

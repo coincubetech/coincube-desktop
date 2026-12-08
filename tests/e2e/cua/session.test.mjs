@@ -136,7 +136,7 @@ test('recovered launcher pins broadcast, client, and USB lease modules and refus
   const git = args => promisify(execFile)('/usr/bin/git', args, {cwd:repo});
   await fs.mkdir(path.join(repo, 'tests/e2e/cua'), {recursive:true});
   await fs.mkdir(path.join(repo, 'tests/e2e/harness'), {recursive:true});
-  for (const name of ['session.mjs', 'clock.mjs', 'gate.mjs']) {
+  for (const name of ['session.mjs', 'clock.mjs', 'gate.mjs', 'recovery_controls.mjs', 'recovery_credentials.mjs']) {
    await fs.copyFile(path.join(cuaDir, name), path.join(repo, 'tests/e2e/cua', name));
   }
   for (const relative of recovered) {

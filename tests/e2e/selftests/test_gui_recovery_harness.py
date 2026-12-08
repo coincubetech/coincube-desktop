@@ -230,7 +230,12 @@ class OfflineWorker:
         elif stage == 'restore':
             Path(request['restored_profile']).mkdir(mode=0o700)
             atomic_write(root / 'restored-identity.json', json.dumps(identity).encode())
-            reply.update(new_pin_distinct=True, full_kit_sha256=digest(json.loads(private_read(root / 'encrypted-kit.json'))), cube_open=True, vault_open=True, original_process_absent=True, process=proc('restore'))
+            kit = json.loads(private_read(root / 'encrypted-kit.json'))
+            reply.update(new_pin_distinct=True, full_kit_sha256=digest(kit), cube_open=True, vault_open=True,
+                         original_process_absent=True, process=proc('restore'))
+            if chain == 'bitcoin-blake2b-testnet4':
+                pair = "\0".join((kit['encrypted_seed'], kit['encrypted_descriptor']))
+                reply['connect_kit_sha256'] = hashlib.sha256(pair.encode("ascii")).hexdigest()
         elif stage == 'restart': reply.update(process=proc('restart'), previous_process_absent=True, exited_normally=True, locked_cube_visible=True)
         elif stage == 'wrong_pin': reply.update(wrong_pin_refused=True, cube_open=False, fixture_unchanged=True, process=proc('restart'))
         elif stage == 'unlock':
@@ -241,8 +246,11 @@ class OfflineWorker:
             atomic_write(root / 'funding-proof.json', json.dumps(funding).encode())
             reply.update(process=proc('restart'), wallet_recognized=True, funding_facility='approved_disposable_qa', chain_oracle_verified=True, injected_utxo=False)
         elif stage == 'sign_export':
-            atomic_write(root / 'gui-signed.psbt', psbt.serialize())
-            reply.update(process=proc('restart'), gui_sign_clicked=True, ready_visible=True, self_transfer=True, native_save_dialog=True, broadcast_clicked=False, receive_index=1, change_index=1)
+            raw = psbt.serialize()
+            atomic_write(root / 'gui-signed.psbt', raw)
+            reply.update(process=proc('restart'), gui_sign_clicked=True, ready_visible=True,
+                         self_transfer=True, native_save_dialog=True, broadcast_clicked=False,
+                         receive_index=1, change_index=1, export_sha256=hashlib.sha256(raw).hexdigest())
         elif stage == 'retain': reply.update(all_owned_processes_exited=True, profiles_retained=True, funded_roots_retained=True, personal_keys_untouched=True, credential_namespace=self.scope)
         if self.mutate: self.mutate(request, reply)
         return reply
@@ -528,3 +536,76 @@ def test_production_issuer_admits_owner_and_vault_checks(monkeypatch, tmp_path, 
         handoff.digest({"email": account["email"], "user_id": 4}), handoff.digest(account["device_id"]),
     )
     assert not replies
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+@pytest.mark.parametrize("tamper", [None, "foreign_origin", "other_token", "other_chain", "other_receipt"])
+def test_restored_issuer_receipt_binds_the_exact_bearer_before_rest(monkeypatch, tmp_path, chain, tamper):
+    from harness import recovered_handoff as handoff
+
+    profile = tmp_path / "restored"
+    network = profile / chain
+    network.mkdir(mode=0o700, parents=True)
+    account = {"email": "fixture@example.test", "device_id": "qa-device",
+               "tokens": {"access_token": "fixture"}}
+    atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
+    token_hash = hashlib.sha256(b"fixture").hexdigest()
+    receipt = {"version": 1, "chain": chain, "origin": handoff.REST, "token_sha256": token_hash}
+    if tamper == "foreign_origin":
+        receipt["origin"] = "https://foreign.example.test"
+    elif tamper == "other_token":
+        receipt["token_sha256"] = "b" * 64
+    elif tamper == "other_chain":
+        receipt["chain"] = next(item for item in gui.CHAINS if item != chain)
+    raw = json.dumps(receipt).encode()
+    atomic_write(profile / f"qa-connect-issuer-{token_hash}.json", raw)
+    proof = hashlib.sha256(raw).hexdigest() if tamper != "other_receipt" else "c" * 64
+
+    class SentToProduction(Exception):
+        pass
+
+    def call(url, *, headers):
+        assert url == handoff.REST + "/api/v1/user"
+        assert headers == {"Authorization": "Bearer fixture"}
+        raise SentToProduction
+
+    monkeypatch.setattr(handoff, "http", call)
+    expected = SentToProduction if tamper is None else Failed
+    with pytest.raises(expected):
+        handoff.desktop_account(profile, {"chain": chain}, {"account_email": account["email"]}, proof)
+
+
+@pytest.mark.parametrize("download_digest", [None, "0" * 64])
+def test_blake2b_restore_requires_a_proof_of_both_original_ciphertexts(config, tmp_path, download_digest):
+    chain = "bitcoin-blake2b-testnet4"
+
+    def mutate(request, reply):
+        if request["stage"] == "restore":
+            reply["connect_kit_sha256"] = download_digest
+
+    runner = gui.GuiRecovery(config, tmp_path / "run", worker=OfflineWorker(mutate), offline=True)
+    try:
+        for stage in gui.STAGES[:gui.STAGES.index("restore")]:
+            runner.run(chain, stage)
+        with pytest.raises(Failed, match="CONNECT_BACKUP_IDENTITY"):
+            runner.run(chain, "restore")
+        assert "restore" not in runner.completed[chain]
+    finally:
+        runner.close()
+
+
+def test_sign_export_requires_the_digest_of_the_native_save(config, tmp_path):
+    def mutate(request, reply):
+        if request["stage"] == "sign_export":
+            reply["export_sha256"] = "0" * 64
+
+    runner = gui.GuiRecovery(config, tmp_path / "run", worker=OfflineWorker(mutate), offline=True)
+    chain = gui.CHAINS[0]
+    try:
+        for stage in gui.STAGES[:gui.STAGES.index("sign_export")]:
+            runner.run(chain, stage)
+        with pytest.raises(Failed, match="EXPORT_CHANGED"):
+            runner.run(chain, "sign_export")
+        assert "sign_export" not in runner.completed[chain]
+    finally:
+        runner.close()

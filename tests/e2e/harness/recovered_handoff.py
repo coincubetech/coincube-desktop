@@ -61,19 +61,34 @@ def recovered_case(journal, config, chain):
                 "maximum_fee_sats": config["maximum_fee_sats"], "broadcast": False}
     proof = verify_export(content, manifest)
     require(proof == case.get("signature_proof"), "GUI_SIGNATURE")
+    issuer_receipt = case.get("connect_issuer_receipt_sha256")
+    if issuer_receipt is not None:
+        require(type(issuer_receipt) is str and re.fullmatch(r"[0-9a-f]{64}", issuer_receipt), "DESKTOP_ISSUER")
+        manifest["connect_issuer_receipt_sha256"] = issuer_receipt
     return route, manifest, proof, directory / "restored", decode_export(content)
 
 
-def desktop_account(profile, route, config):
+def desktop_account(profile, route, config, issuer_receipt_sha256=None):
     cache = json.loads(private_read(profile / route["chain"] / "connect.json"))
     accounts = [account for account in cache["accounts"] if account["email"] == cache.get("active_email")]
     require(len(accounts) == 1 and accounts[0]["email"].casefold() == config["account_email"].casefold(), "DESKTOP_EMAIL")
     account = accounts[0]
     # A null issuer means the API configured in the process which saved this
     # cache. It does not establish where the restored credential was issued.
-    require(account.get("api_base_url") == REST, "DESKTOP_ISSUER")
+    token = account["tokens"]["access_token"]
+    require(isinstance(token, str) and token, "DESKTOP_ISSUER")
+    if account.get("api_base_url") != REST:
+        require(account.get("api_base_url") is None and type(issuer_receipt_sha256) is str
+                and re.fullmatch(r"[0-9a-f]{64}", issuer_receipt_sha256), "DESKTOP_ISSUER")
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        raw = private_read(profile / f"qa-connect-issuer-{token_hash}.json")
+        require(hashlib.sha256(raw).hexdigest() == issuer_receipt_sha256, "DESKTOP_ISSUER")
+        receipt = json.loads(raw)
+        require(type(receipt) is dict and type(receipt.get("version")) is int and receipt == {
+            "version": 1, "chain": route["chain"], "origin": REST, "token_sha256": token_hash,
+        }, "DESKTOP_ISSUER")
     require(isinstance(account.get("device_id"), str) and account["device_id"], "DESKTOP_DEVICE")
-    headers = {"Authorization": "Bearer " + account["tokens"]["access_token"]}
+    headers = {"Authorization": "Bearer " + token}
     owner = json.loads(http(REST + "/api/v1/user", headers=headers))
     require(owner.get("id") == route["owner_user_id"], "CONNECT_OWNER")
     cubes = json.loads(http(REST + "/api/v1/connect/cubes", headers=headers))
@@ -167,7 +182,8 @@ def dispatch_case(stack, directory, config, node, case, gui_config, deadline):
 
     intent = prepare_intent(node, chain, manifest, proof, check_unspent=True)
     binaries = native_binaries(gui_config)
-    account, desktop = desktop_account(profile, route, config)
+    issuer_receipt = manifest.get("connect_issuer_receipt_sha256")
+    account, desktop = desktop_account(profile, route, config, issuer_receipt)
     phone = stack.enter_context(attach_android(config["android"], strict, network=chain))
     require(phone.device_digest == route["target_usb_device"], "PIXEL_DEVICE")
     strict.account(account)
@@ -198,7 +214,8 @@ def dispatch_case(stack, directory, config, node, case, gui_config, deadline):
         "restored_vault": {"cube_uuid": route["cube_uuid"], "master_fingerprint": manifest["root_fingerprint"],
                            "descriptor_sha256": hashlib.sha256(descriptor).hexdigest(), "psbt_sha256": proof["psbt_sha256"],
                            "target_device_id": route["target_device_id"], "owner_user_id": route["owner_user_id"],
-                           "creator_device_sha256": desktop},
+                           "creator_device_sha256": desktop,
+                           "connect_issuer_receipt_sha256": issuer_receipt},
     }, network=chain)
 
     def call(action, **fields):

@@ -7,6 +7,10 @@ fn main() {
 }
 
 #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+#[path = "recovery_kit_native/gui_credentials.rs"]
+mod gui_credentials;
+
+#[cfg(all(feature = "integration-tests", target_os = "macos"))]
 mod native {
     use coincube_core::{
         bip39,
@@ -2991,6 +2995,13 @@ mod native {
 #[cfg(all(feature = "integration-tests", target_os = "macos"))]
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
+    if std::env::args_os().skip(1).eq(["--gui-credential-v1"]) {
+        let success = std::panic::catch_unwind(gui_credentials::run)
+            .ok()
+            .flatten()
+            .is_some();
+        std::process::exit(if success { 0 } else { 2 });
+    }
     let result = std::panic::catch_unwind(native::main).unwrap_or(Err("native_panic"));
     match result{Ok(())=>println!("{{\"ok\":true,\"provenance\":\"native_product_integration\",\"funded\":false,\"broadcast\":false}}"),Err(code)=>{println!("{{\"ok\":false,\"code\":\"{}\"}}",code);std::process::exit(2);}}
 }

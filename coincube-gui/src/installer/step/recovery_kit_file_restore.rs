@@ -522,6 +522,42 @@ impl Step for RecoveryKitFileRestoreStep {
         Some(crate::installer::RestoreStage::Password)
     }
 
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_kit_restore(&self) -> Option<crate::qa_recovery_controls::KitRestore> {
+        use coincube_core::miniscript::bitcoin::hashes::{sha256, Hash};
+        let header = self.header.as_ref()?;
+        if self.chain != ChainId::Testnet4 || !header.includes_wallet_descriptor {
+            return None;
+        }
+        let (cube, input) = match &self.phase {
+            Phase::Password { failed: false } => (
+                header.cube_id.as_str(),
+                Some((
+                    format!("tenshu.installer.kit-file.{}.password", self.ui_instance),
+                    self.password.is_empty(),
+                )),
+            ),
+            Phase::Ready {
+                seed,
+                wallet: Some(RecoveredWalletBlob::Vault(_)),
+            } => (seed.cube.uuid.as_str(), None),
+            _ => return None,
+        };
+        crate::qa_recovery_controls::KitRestore::new(
+            self.ui_instance,
+            cube,
+            Some(sha256::Hash::hash(&self.kit.bytes).to_string()),
+            None,
+            input,
+        )
+        .map(|kit| {
+            kit.with_continue(format!(
+                "tenshu.installer.kit-file.{}.continue",
+                self.ui_instance
+            ))
+        })
+    }
+
     fn update(&mut self, _hws: &mut HardwareWallets, message: Message) -> Task<Message> {
         let Message::RecoveryKitFileRestore(message) = message else {
             return Task::none();
@@ -681,7 +717,16 @@ pub(crate) mod tests {
     /// A kit file whose wallet part, when it has one, is `wallet`.
     fn kit_json_holding(network: &str, wallet: Option<Vec<u8>>) -> serde_json::Value {
         // Sealed to a local Cube id, as a Cube Connect has never seen is.
-        let bound_to = CUBE_UUID;
+        kit_json_bound_to(network, CUBE_UUID, wallet)
+    }
+
+    /// A kit file sealed to `bound_to` (either a local UUID or a decimal
+    /// Connect Cube id), whose seed blob still carries `CUBE_UUID`.
+    fn kit_json_bound_to(
+        network: &str,
+        bound_to: &str,
+        wallet: Option<Vec<u8>>,
+    ) -> serde_json::Value {
         let part = |plain: Vec<u8>| encrypt(&plain, &password(), TEST_PARAMS, bound_to).unwrap();
         let mut file = serde_json::json!({
             "format": kit_file::KIT_FILE_FORMAT,
@@ -801,6 +846,79 @@ pub(crate) mod tests {
             signed_in: false,
             user_id: None,
         }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    #[test]
+    fn protected_file_observation_requires_a_full_kit_and_never_carries_password_bytes() {
+        let dir = TempDir::new("protected-observation");
+        let kit = kit_source(here(), true);
+        let mut step = step_for(kit, &dir);
+        let empty = serde_json::to_value(step.qa_kit_restore().unwrap()).unwrap();
+        assert_eq!(empty["password_empty"], true);
+        assert_eq!(empty["file_sha256"].as_str().unwrap().len(), 64);
+        assert!(empty.get("input").is_none());
+
+        let probe = "test-only password bytes";
+        step.password = Zeroizing::new(probe.to_string());
+        let typed = serde_json::to_string(&step.qa_kit_restore().unwrap()).unwrap();
+        assert!(!typed.contains(probe));
+        assert!(typed.contains("\"password_empty\":false"));
+
+        let partial = step_for(kit_source(here(), false), &dir);
+        assert!(partial.qa_kit_restore().is_none());
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    #[test]
+    fn connect_sealed_kit_file_binds_header_id_for_password_and_seed_uuid_after_open() {
+        use crate::qa_recovery_controls::Stage;
+        use coincube_core::miniscript::bitcoin::hashes::{sha256, Hash};
+
+        let dir = TempDir::new("connect-sealed-observation");
+        let connect_id = "42";
+        let bytes = serde_json::to_vec(&kit_json_bound_to(
+            here(),
+            connect_id,
+            Some(serde_json::to_vec(&vault(here())).unwrap()),
+        ))
+        .unwrap();
+        let expected_file_sha = sha256::Hash::hash(&bytes).to_string();
+        let kit = KitFileSource::new("Family Cube Recovery Kit 2026-12-02.cubekit", bytes);
+        let mut step = step_for(kit, &dir);
+
+        let before = step
+            .qa_kit_restore()
+            .expect("Connect-sealed full kit must publish restore_kit_password");
+        assert!(matches!(before.stage(), Stage::RestoreKitPassword));
+        let before_json = serde_json::to_value(&before).unwrap();
+        assert_eq!(
+            before_json["cube_sha256"],
+            sha256::Hash::hash(connect_id.as_bytes()).to_string()
+        );
+        assert_eq!(before_json["file_sha256"], expected_file_sha);
+        assert_eq!(before_json["password_empty"], true);
+
+        open_with(&mut step, password().as_str());
+        assert!(matches!(step.phase, Phase::Ready { .. }));
+
+        let opened = step
+            .qa_kit_restore()
+            .expect("opened Connect-sealed kit must publish restore_kit_opened");
+        assert!(matches!(opened.stage(), Stage::RestoreKitOpened));
+        let opened_json = serde_json::to_value(&opened).unwrap();
+        let expected_seed_sha = sha256::Hash::hash(CUBE_UUID.as_bytes()).to_string();
+        assert_eq!(opened_json["cube_sha256"], expected_seed_sha);
+        assert_eq!(opened_json["file_sha256"], expected_file_sha);
+        assert!(opened_json["password_empty"].is_null());
+
+        let mut ctx = context(&dir);
+        assert!(step.apply(&mut ctx));
+        assert_eq!(ctx.cube_id.as_deref(), Some(CUBE_UUID));
+        assert_eq!(
+            sha256::Hash::hash(ctx.cube_id.as_deref().unwrap().as_bytes()).to_string(),
+            opened_json["cube_sha256"].as_str().unwrap()
+        );
     }
 
     fn step_for(kit: KitFileSource, dir: &TempDir) -> RecoveryKitFileRestoreStep {

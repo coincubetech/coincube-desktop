@@ -784,6 +784,55 @@ pub struct Installer {
 }
 
 impl Installer {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_blake2b_connect_kit_open(&self) -> bool {
+        matches!(
+            self.restore,
+            Some((
+                RestorePath::Kit,
+                crate::chain::ChainId::BitcoinBlake2bTestnet4
+            ))
+        ) && self.steps.get(self.current).is_some_and(|step| {
+            matches!(
+                step.restore_stage(),
+                Some(RestoreStage::SignIn | RestoreStage::Cube | RestoreStage::Password)
+            )
+        })
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_protected_kit(
+        &self,
+    ) -> Option<(&'static str, crate::qa_recovery_controls::KitRestore)> {
+        use crate::chain::ChainId;
+
+        let chain = match self.restore? {
+            (RestorePath::KitFile, ChainId::Testnet4) => "testnet4",
+            (RestorePath::Kit, ChainId::BitcoinBlake2bTestnet4) => "bitcoin_blake2b_testnet4",
+            _ => return None,
+        };
+        Some((chain, self.steps.get(self.current)?.qa_kit_restore()?))
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_restore_pin_cube(&self) -> Option<(&'static str, &str)> {
+        use crate::chain::ChainId;
+
+        let chain = match self.restore? {
+            (RestorePath::KitFile, ChainId::Testnet4) => "testnet4",
+            (RestorePath::Kit, ChainId::BitcoinBlake2bTestnet4) => "bitcoin_blake2b_testnet4",
+            _ => return None,
+        };
+        if self.steps.get(self.current)?.restore_stage() != Some(RestoreStage::Pin)
+            || self.context.restore_source != Some(context::RestoreSource::PasswordKit)
+            || self.context.recovered_signer.is_none()
+            || self.context.descriptor.is_none()
+        {
+            return None;
+        }
+        Some((chain, self.context.cube_id.as_deref()?))
+    }
+
     fn previous(&mut self) -> Task<Message> {
         #[cfg(feature = "mcp-proposals")]
         if let Some(session) = &self.context.mcp_proposal {
