@@ -192,18 +192,59 @@ fn write_receipt_at(directory: &File, target: &CStr, receipt: &impl Serialize) -
     result
 }
 
+#[cfg(test)]
+static TEST_RECORDED_CONNECT_ISSUERS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn take_recorded_connect_issuers_for(token: &str) -> Vec<String> {
+    let mut recorded = TEST_RECORDED_CONNECT_ISSUERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut matched = Vec::new();
+    recorded.retain(|(url, recorded_token)| {
+        if recorded_token == token {
+            matched.push(url.clone());
+            false
+        } else {
+            true
+        }
+    });
+    matched
+}
+
 /// Record the issuing HTTPS origin only at an actual auth response, using
 /// the response URL after network routing. The receipt identifies the token
 /// without containing either bearer or refresh credential.
 pub(crate) fn record_connect_issuer(response_url: &reqwest::Url, access_token: &str) {
+    #[cfg(test)]
+    {
+        TEST_RECORDED_CONNECT_ISSUERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((response_url.as_str().to_string(), access_token.to_string()));
+    }
     let Some(session) = SESSION.get() else {
         return;
     };
-    if session.profile.file_name().and_then(|name| name.to_str()) != Some("restored") {
+    record_connect_issuer_at(
+        &session.profile,
+        &session.profile_directory,
+        response_url,
+        access_token,
+    );
+}
+
+pub(crate) fn record_connect_issuer_at(
+    profile: &Path,
+    profile_directory: &File,
+    response_url: &reqwest::Url,
+    access_token: &str,
+) {
+    if profile.file_name().and_then(|name| name.to_str()) != Some("restored") {
         return;
     }
-    let chain = session
-        .profile
+    let chain = profile
         .parent()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str());
@@ -223,7 +264,7 @@ pub(crate) fn record_connect_issuer(response_url: &reqwest::Url, access_token: &
         "origin": origin,
         "token_sha256": token_sha256,
     });
-    if let Err(error) = write_receipt_at(&session.profile_directory, &name, &receipt) {
+    if let Err(error) = write_receipt_at(profile_directory, &name, &receipt) {
         tracing::warn!(%error, "Unable to record the QA Connect credential issuer");
     }
 }
@@ -256,7 +297,11 @@ pub(crate) fn publish_active_connect_issuer(network_directory: &Path, access_tok
     publish_committed_connect_issuer(&session.profile_directory, chain, access_token);
 }
 
-fn publish_committed_connect_issuer(directory: &File, chain: &str, access_token: Option<&str>) {
+pub(crate) fn publish_committed_connect_issuer(
+    directory: &File,
+    chain: &str,
+    access_token: Option<&str>,
+) {
     use std::io::Read;
 
     let current = CStr::from_bytes_with_nul(b"qa-connect-issuer-current.json\0")
