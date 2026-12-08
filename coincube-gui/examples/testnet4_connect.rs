@@ -37,7 +37,7 @@ mod run {
         chain::ChainId,
         descriptors::{CoincubeDescriptor, PathInfo},
         miniscript::{
-            bitcoin::{bip32::Fingerprint, consensus, psbt::Psbt, secp256k1, Network},
+            bitcoin::{bip32::Fingerprint, consensus, psbt::Psbt, secp256k1, Network, Transaction},
             psbt::PsbtExt,
         },
         psbt_unified::{unified_signatures, UnifiedPsbt},
@@ -153,14 +153,15 @@ mod run {
             "restored_vault_binding_required",
         )?;
         if let Some(restored) = &input.restored_vault {
+            let creator_device_sha256 = restored
+                .creator_device_sha256
+                .as_deref()
+                .ok_or("restored_creator_device_required")?;
             check(
                 valid_request_id(&restored.cube_uuid)
                     && hex_string(&restored.descriptor_sha256, 64)
                     && hex_string(&restored.psbt_sha256, 64)
-                    && restored
-                        .creator_device_sha256
-                        .as_deref()
-                        .is_none_or(|digest| hex_string(digest, 64))
+                    && hex_string(creator_device_sha256, 64)
                     && !restored.target_device_id.is_empty()
                     && restored.target_device_id.len() <= 128
                     && restored.owner_user_id > 0
@@ -198,6 +199,19 @@ mod run {
                 "session_id_required",
             )?;
         }
+        validate_abort_input(input)?;
+        if input.action == "collect" {
+            check(
+                input.output_psbt_file.as_ref().is_some_and(|p| {
+                    p.is_absolute() && p != &input.psbt_file && p != &input.descriptor_file
+                }),
+                "output_file_required",
+            )?;
+        }
+        Ok(chain)
+    }
+
+    fn validate_abort_input(input: &Input) -> Result<()> {
         if input.action == "cancel" {
             check(
                 input
@@ -222,15 +236,7 @@ mod run {
                 "unexpected_abort_authorization",
             )?;
         }
-        if input.action == "collect" {
-            check(
-                input.output_psbt_file.as_ref().is_some_and(|p| {
-                    p.is_absolute() && p != &input.psbt_file && p != &input.descriptor_file
-                }),
-                "output_file_required",
-            )?;
-        }
-        Ok(chain)
+        Ok(())
     }
 
     fn request_note(input: &Input) -> String {
@@ -739,6 +745,95 @@ mod run {
         Ok(account)
     }
 
+    fn verify_restored_creator_device(restored: &RestoredVault, device: &str) -> Result<()> {
+        let expected_device = restored
+            .creator_device_sha256
+            .as_deref()
+            .ok_or("restored_creator_device_required")?;
+        check(
+            hex_string(expected_device, 64),
+            "invalid_restored_vault_binding",
+        )?;
+        let creator = serde_json::to_vec(device).map_err(|_| "restored_creator_mismatch")?;
+        check(
+            hex::encode(Sha256::digest(&creator)) == expected_device,
+            "restored_creator_mismatch",
+        )?;
+        Ok(())
+    }
+
+    fn validate_restored_creator_device(
+        restored: Option<&RestoredVault>,
+        device: &str,
+    ) -> Result<()> {
+        if let Some(restored) = restored {
+            verify_restored_creator_device(restored, device)?;
+        }
+        Ok(())
+    }
+
+    async fn validate_restored_account(
+        rest: &CoincubeClient,
+        restored: Option<&RestoredVault>,
+    ) -> Result<()> {
+        if let Some(restored) = restored {
+            let owner = rest.get_user().await.map_err(rest_error)?;
+            check(
+                owner.id == restored.owner_user_id,
+                "restored_account_mismatch",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn finalize_collected_transaction(
+        chain: ChainId,
+        psbt: &Psbt,
+        merged: &Psbt,
+        fingerprint: Fingerprint,
+        expected_txid: &str,
+    ) -> Result<Transaction> {
+        let secp = secp256k1::Secp256k1::verification_only();
+        for (index, signatures) in checked_signatures(chain, merged)?.iter().enumerate() {
+            check(
+                signatures.len() == 2
+                    && signatures.keys().any(|key| {
+                        psbt.inputs[index]
+                            .bip32_derivation
+                            .get(&key.inner)
+                            .is_some_and(|(origin, _)| *origin == fingerprint)
+                    }),
+                "phone_signature_missing",
+            )?;
+        }
+        let transaction = if chain.is_blake2b() {
+            let unified = UnifiedPsbt::from_psbt(merged.clone()).map_err(|_| "invalid_psbt")?;
+            let finalized = finalize_p2wsh_all_unified(&unified, &secp)
+                .map_err(|_| "signatures_incomplete_or_invalid")?;
+            check(
+                finalized
+                    .inputs
+                    .iter()
+                    .all(|input| input.unified_used == 2 && input.legacy_used == 0),
+                "signature_chain_mismatch",
+            )?;
+            finalized.transaction
+        } else {
+            let mut finalized = merged.clone();
+            finalized
+                .finalize_mut(&secp)
+                .map_err(|_| "signatures_incomplete_or_invalid")?;
+            finalized
+                .extract(&secp)
+                .map_err(|_| "signature_verification_failed")?
+        };
+        check(
+            transaction.compute_txid().to_string() == expected_txid,
+            "transaction_intent_mismatch",
+        )?;
+        Ok(transaction)
+    }
+
     async fn execute(input: Input) -> Result<Value> {
         let chain = validate_input(&input)?;
         let (descriptor, psbt, fingerprint) = fixture(&input, chain)?;
@@ -770,25 +865,12 @@ mod run {
             .as_ref()
             .filter(|s| !s.is_empty())
             .ok_or("connect_device_required")?;
+        validate_restored_creator_device(input.restored_vault.as_ref(), device)?;
         // Set before constructing the REST client; never load a project .env.
         std::env::set_var("COINCUBE_API_URL", REST);
         let mut rest = CoincubeClient::new();
         rest.set_token(&account.tokens.access_token);
-        if let Some(restored) = &input.restored_vault {
-            if let Some(expected_device) = &restored.creator_device_sha256 {
-                let creator =
-                    serde_json::to_vec(device).map_err(|_| "restored_creator_mismatch")?;
-                check(
-                    hex::encode(Sha256::digest(&creator)) == *expected_device,
-                    "restored_creator_mismatch",
-                )?;
-            }
-            let owner = rest.get_user().await.map_err(rest_error)?;
-            check(
-                owner.id == restored.owner_user_id,
-                "restored_account_mismatch",
-            )?;
-        }
+        validate_restored_account(&rest, input.restored_vault.as_ref()).await?;
         if let Some(binding) = &input.abort_binding {
             let user = rest.get_user().await.map_err(rest_error)?;
             check(user.id == binding.owner_user_id, "abort_account_mismatch")?;
@@ -960,43 +1042,12 @@ mod run {
         }
         let merged =
             merge_returned_signatures(&input, chain, &session, device, &key, &psbt, fingerprint)?;
-        let secp = secp256k1::Secp256k1::verification_only();
-        for (index, signatures) in checked_signatures(chain, &merged)?.iter().enumerate() {
-            check(
-                signatures.len() == 2
-                    && signatures.keys().any(|key| {
-                        psbt.inputs[index]
-                            .bip32_derivation
-                            .get(&key.inner)
-                            .is_some_and(|(origin, _)| *origin == fingerprint)
-                    }),
-                "phone_signature_missing",
-            )?;
-        }
-        let transaction = if chain.is_blake2b() {
-            let unified = UnifiedPsbt::from_psbt(merged.clone()).map_err(|_| "invalid_psbt")?;
-            let finalized = finalize_p2wsh_all_unified(&unified, &secp)
-                .map_err(|_| "signatures_incomplete_or_invalid")?;
-            check(
-                finalized
-                    .inputs
-                    .iter()
-                    .all(|input| input.unified_used == 2 && input.legacy_used == 0),
-                "signature_chain_mismatch",
-            )?;
-            finalized.transaction
-        } else {
-            let mut finalized = merged.clone();
-            finalized
-                .finalize_mut(&secp)
-                .map_err(|_| "signatures_incomplete_or_invalid")?;
-            finalized
-                .extract(&secp)
-                .map_err(|_| "signature_verification_failed")?
-        };
-        check(
-            transaction.compute_txid().to_string() == input.expected_txid,
-            "transaction_intent_mismatch",
+        let transaction = finalize_collected_transaction(
+            chain,
+            &psbt,
+            &merged,
+            fingerprint,
+            &input.expected_txid,
         )?;
         atomic_private_write(
             input
@@ -1055,6 +1106,115 @@ mod run {
 
         fn input() -> Input {
             serde_json::from_value(json!({"action":"inspect","network":"testnet4","profile_dir":"/private/fixture","psbt_file":"/private/draft.psbt","descriptor_file":"/private/descriptor","expected_txid":"ab".repeat(32),"cube_id":1,"vault_id":"1","target_key_id":"2","target_fingerprint":"12345678","request_id":"12345678-1234-4234-8234-123456789abc"})).unwrap()
+        }
+
+        #[test]
+        fn restored_vault_requires_and_verifies_desktop_device_binding_without_network() {
+            let mut request: Input = serde_json::from_value(json!({
+                "action": "inspect",
+                "network": "testnet4",
+                "profile_dir": "/private/nonexistent",
+                "psbt_file": "/private/draft.psbt",
+                "descriptor_file": "/private/descriptor",
+                "expected_txid": "ab".repeat(32),
+                "cube_id": 1,
+                "vault_id": "1",
+                "target_key_id": "2",
+                "target_fingerprint": "12345678",
+                "request_id": "12345678-1234-4234-8234-123456789abc",
+                "restored_vault": {
+                    "cube_uuid": "94bb0e10-88bc-4b21-868f-7c3e4413c971",
+                    "master_fingerprint": "87654321",
+                    "descriptor_sha256": "cd".repeat(32),
+                    "target_device_id": "qa-phone",
+                    "owner_user_id": 9,
+                    "psbt_sha256": "ef".repeat(32)
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                validate_input(&request),
+                Err("restored_creator_device_required")
+            );
+            assert_eq!(
+                verify_restored_creator_device(
+                    request.restored_vault.as_ref().unwrap(),
+                    "fixture-device"
+                ),
+                Err("restored_creator_device_required")
+            );
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let missing_null: Input = serde_json::from_value(json!({
+                "action": "inspect",
+                "network": "testnet4",
+                "profile_dir": "/private/nonexistent",
+                "psbt_file": "/private/draft.psbt",
+                "descriptor_file": "/private/descriptor",
+                "expected_txid": "ab".repeat(32),
+                "cube_id": 1,
+                "vault_id": "1",
+                "target_key_id": "2",
+                "target_fingerprint": "12345678",
+                "request_id": "12345678-1234-4234-8234-123456789abc",
+                "restored_vault": {
+                    "cube_uuid": "94bb0e10-88bc-4b21-868f-7c3e4413c971",
+                    "master_fingerprint": "87654321",
+                    "descriptor_sha256": "cd".repeat(32),
+                    "target_device_id": "qa-phone",
+                    "creator_device_sha256": null,
+                    "owner_user_id": 9,
+                    "psbt_sha256": "ef".repeat(32)
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                runtime.block_on(execute(missing_null)),
+                Err("restored_creator_device_required")
+            );
+
+            let restored = request.restored_vault.as_mut().unwrap();
+            restored.creator_device_sha256 = Some("not-a-digest".into());
+            assert_eq!(
+                validate_input(&request),
+                Err("invalid_restored_vault_binding")
+            );
+            assert_eq!(
+                verify_restored_creator_device(
+                    request.restored_vault.as_ref().unwrap(),
+                    "fixture-device"
+                ),
+                Err("invalid_restored_vault_binding")
+            );
+
+            let restored = request.restored_vault.as_mut().unwrap();
+            restored.creator_device_sha256 = Some("00".repeat(32));
+            assert!(validate_input(&request).is_ok());
+            assert_eq!(
+                verify_restored_creator_device(
+                    request.restored_vault.as_ref().unwrap(),
+                    "fixture-device"
+                ),
+                Err("restored_creator_mismatch")
+            );
+
+            let expected = hex::encode(Sha256::digest(
+                serde_json::to_vec("fixture-device").unwrap(),
+            ));
+            request
+                .restored_vault
+                .as_mut()
+                .unwrap()
+                .creator_device_sha256 = Some(expected);
+            assert!(validate_input(&request).is_ok());
+            assert!(verify_restored_creator_device(
+                request.restored_vault.as_ref().unwrap(),
+                "fixture-device"
+            )
+            .is_ok());
         }
 
         #[test]
@@ -1531,6 +1691,17 @@ mod run {
                 owner_user_id: 9,
                 psbt_sha256: hex::encode(Sha256::digest(unified.psbt().serialize())),
             });
+            assert_eq!(
+                validate_input(&request),
+                Err("restored_creator_device_required")
+            );
+            request
+                .restored_vault
+                .as_mut()
+                .unwrap()
+                .creator_device_sha256 = Some(hex::encode(Sha256::digest(
+                serde_json::to_vec("fixture-device").unwrap(),
+            )));
             let chain = validate_input(&request).unwrap();
             request.action = "cleanup_audit".into();
             assert_eq!(

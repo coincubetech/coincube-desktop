@@ -56,6 +56,7 @@ const _: () = {
 pub struct CoincubeClient {
     pub client: Client,
     pub base_url: String,
+    pub(super) btcb2_public_base: String,
     /// JWT bearer token. Wrapped in `Zeroizing` so the heap
     /// allocation is wiped when the token field is reassigned,
     /// when the client is dropped, or when a `Clone`'d copy drops.
@@ -149,6 +150,7 @@ impl CoincubeClient {
             .unwrap()
             .build()
             .unwrap(),
+            btcb2_public_base: super::public_btcb2::BASE.to_owned(),
             base_url,
             token: None,
             identity_headers,
@@ -919,6 +921,7 @@ impl CoincubeClient {
                 .expect("test client builder")
                 .build()
                 .unwrap(),
+            btcb2_public_base: format!("{base_url}/public-btcb2"),
             base_url,
             token: None,
             identity_headers,
