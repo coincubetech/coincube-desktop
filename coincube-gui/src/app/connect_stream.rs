@@ -517,6 +517,11 @@ impl App {
                 // follows this write. Operations re-read the file at each
                 // step, so they keep `active`.
                 let _file = crate::services::duress::lock_state_file();
+                // Before the read/write (including the Stealth Decoy Session
+                // early return), so that a clear which arrived before this
+                // lock and is written after it leaves the lock and any active
+                // decoy session alone.
+                crate::services::duress::remote_lock_written(&root, order);
                 let mut st = match crate::services::duress::DuressLocalState::load(&root) {
                     Ok(st) => st,
                     Err(e) => {
@@ -524,7 +529,6 @@ impl App {
                             "[CONNECT GRPC] reading duress state failed; \
                              not overwriting: {e}"
                         );
-                        crate::services::duress::remote_lock_written(&root, order);
                         return true;
                     }
                 };
@@ -547,9 +551,6 @@ impl App {
                     }
                     return false;
                 }
-                // Before the write, so that a clear which arrived before
-                // this lock and is written after it leaves the lock alone.
-                crate::services::duress::remote_lock_written(&root, order);
                 st.active = true;
                 st.unlock_at = unlock_at;
                 // The locked screen then trusts only this account's saved
@@ -1853,5 +1854,80 @@ mod remote_duress_tests {
         assert!(after.decoy_session_active);
         assert!(!after.remote_lock);
         assert!(after.unlock_at.is_some());
+    }
+
+    /// During a Stealth Decoy Session, a remote `DuressActivated` echo must
+    /// still record its arrival order via `remote_lock_written` so an older
+    /// `DuressCleared` whose task runs later cannot drop `active` and
+    /// `decoy_session_active` and expose Real Cubes — whether or not the echo
+    /// carried `unlock_at`.
+    #[test]
+    fn a_remote_clear_written_after_a_newer_decoy_lock_echo_preserves_decoy_session() {
+        for (suffix, unlock_at) in [
+            (
+                "with-unlock-at",
+                Some(chrono::Utc::now() + chrono::Duration::hours(24)),
+            ),
+            ("without-unlock-at", None),
+        ] {
+            let root = TempRoot::new(&format!("decoy-clear-after-newer-lock-{suffix}"));
+            enrolled_as_3(&root);
+            let mut st = DuressLocalState::load(&root.0).unwrap();
+            st.active = true;
+            st.decoy_session_active = true;
+            st.decoy_cube_id = Some("decoy-cube-order".into());
+            st.remote_lock = false;
+            st.unlock_at = None;
+            st.save(&root.0).unwrap();
+
+            let app = signed_in_app(&root);
+            // Arrival order: the older clear, then the newer activation echo.
+            let clear = app.handle_connect_duress_cleared();
+            let lock = app.handle_connect_duress_activated(unlock_at, "desktop".into());
+            // Write order: the decoy echo runs first, then the stale clear.
+            run(lock);
+            run(clear);
+
+            let state = DuressLocalState::load(&root.0).unwrap();
+            assert!(
+                state.active,
+                "stale clear undid active decoy duress ({})",
+                suffix
+            );
+            assert!(
+                state.decoy_session_active,
+                "stale clear dropped decoy_session_active ({})",
+                suffix
+            );
+            assert!(!state.remote_lock);
+            assert_eq!(state.unlock_at, unlock_at);
+        }
+    }
+
+    /// A `DuressCleared` that arrived *after* a decoy-session `DuressActivated`
+    /// echo is newer and must still clear the decoy lock when its task runs.
+    #[test]
+    fn a_newer_remote_clear_after_a_decoy_lock_echo_still_clears_decoy_session() {
+        let root = TempRoot::new("decoy-newer-clear-after-lock");
+        enrolled_as_3(&root);
+        let mut st = DuressLocalState::load(&root.0).unwrap();
+        st.active = true;
+        st.decoy_session_active = true;
+        st.decoy_cube_id = Some("decoy-cube-order".into());
+        st.remote_lock = false;
+        st.save(&root.0).unwrap();
+
+        let app = signed_in_app(&root);
+        let unlock_at = Some(chrono::Utc::now() + chrono::Duration::hours(24));
+        // Arrival order: activation echo, then newer clear.
+        let lock = app.handle_connect_duress_activated(unlock_at, "desktop".into());
+        let clear = app.handle_connect_duress_cleared();
+        run(lock);
+        run(clear);
+
+        let state = DuressLocalState::load(&root.0).unwrap();
+        assert!(!state.active);
+        assert!(!state.decoy_session_active);
+        assert_eq!(state.unlock_at, None);
     }
 }
