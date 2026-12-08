@@ -170,19 +170,7 @@ impl WipeJournal {
         let bytes = self.pending_bytes().ok()?;
         let dir = self.path.parent()?;
         if let Some((kind, payload)) = Self::frame(&bytes) {
-            if !payload.is_empty() {
-                if let Ok(Some(key)) = super::cipher::DeviceKey::load_no_migrate(dir) {
-                    // A valid device key can be a replacement minted after
-                    // the crash. The framed kind survives loss of the old key.
-                    if let Ok(plaintext) = key.decrypt(std::str::from_utf8(payload).ok()?) {
-                        let inner: JournalPayload = serde_json::from_str(&plaintext).ok()?;
-                        if inner.kind != Some(kind) {
-                            return None;
-                        }
-                    }
-                }
-            }
-            return Some(kind);
+            return framed_kind(dir, kind, payload);
         }
         for kind in [WipeKind::Full, WipeKind::Selective] {
             if bytes == kind.sentinel() {
@@ -240,33 +228,7 @@ impl WipeJournal {
         cube_id: &str,
     ) -> io::Result<RecoveryCandidate> {
         let st = super::DuressLocalState::load(root)?;
-        let witness_path = root.join(super::SLOT_ENROLLMENT_FILE);
-        let witness = match std::fs::read(&witness_path) {
-            Ok(bytes) => {
-                let id = uuid::Uuid::from_slice(&bytes).map_err(io::Error::other)?;
-                super::sync_path_and_parent(&witness_path)?;
-                Some(id)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let lists_cube = st.armed_cube_ids.iter().any(|id| id == cube_id);
-        if st.arming
-            || (st.locally_armed.is_some() && !st.is_locally_armed())
-            || st.slot_enrollment != witness
-            || (witness.is_some() && (!st.is_locally_armed() || !lists_cube))
-            || (!st.armed_cube_ids.is_empty() && !lists_cube)
-            || st.decoy_cube_id.is_some()
-            || st.decoy_session_active
-            || st.scrub_real_vaults_on_decoy
-            || st.wipe_pending
-            || st.remote_lock
-            || super::admitted_decoy_cube_id(root).is_some()
-        {
-            return Err(io::Error::other(
-                "Current enrollment or lock state does not permit legacy full-wipe recovery.",
-            ));
-        }
+        validate_legacy_recovery_enrollment(root, cube_id, &st)?;
         let journal = CapturedFile::open(&super::readable_journal_path(root))?;
         let bytes = &journal.bytes;
         let untyped = bytes.is_empty()
@@ -352,6 +314,57 @@ impl WipeJournal {
         }
         Ok(())
     }
+}
+
+fn framed_kind(dir: &Path, kind: WipeKind, payload: &[u8]) -> Option<WipeKind> {
+    if !payload.is_empty() {
+        if let Ok(Some(key)) = super::cipher::DeviceKey::load_no_migrate(dir) {
+            // A valid device key can be a replacement minted after
+            // the crash. The framed kind survives loss of the old key.
+            if let Ok(plaintext) = key.decrypt(std::str::from_utf8(payload).ok()?) {
+                let inner: JournalPayload = serde_json::from_str(&plaintext).ok()?;
+                if inner.kind != Some(kind) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(kind)
+}
+
+fn validate_legacy_recovery_enrollment(
+    root: &Path,
+    cube_id: &str,
+    st: &super::DuressLocalState,
+) -> io::Result<()> {
+    let witness_path = root.join(super::SLOT_ENROLLMENT_FILE);
+    let witness = match std::fs::read(&witness_path) {
+        Ok(bytes) => {
+            let id = uuid::Uuid::from_slice(&bytes).map_err(io::Error::other)?;
+            super::sync_path_and_parent(&witness_path)?;
+            Some(id)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let lists_cube = st.armed_cube_ids.iter().any(|id| id == cube_id);
+    if st.arming
+        || (st.locally_armed.is_some() && !st.is_locally_armed())
+        || st.slot_enrollment != witness
+        || (witness.is_some() && (!st.is_locally_armed() || !lists_cube))
+        || (!st.armed_cube_ids.is_empty() && !lists_cube)
+        || st.decoy_cube_id.is_some()
+        || st.decoy_session_active
+        || st.scrub_real_vaults_on_decoy
+        || st.wipe_pending
+        || st.remote_lock
+        || super::admitted_decoy_cube_id(root).is_some()
+    {
+        return Err(io::Error::other(
+            "Current enrollment or lock state does not permit legacy full-wipe recovery.",
+        ));
+    }
+    Ok(())
 }
 
 // Keep the original handle open across the interactive proof: an atomic
