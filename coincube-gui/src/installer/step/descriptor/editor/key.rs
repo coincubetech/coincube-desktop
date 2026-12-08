@@ -374,8 +374,6 @@ pub struct SelectKeySource {
     // state
     network: Network,
     chain: crate::chain::ChainId,
-    /// Whether keys must support tap-miniscript signing.
-
     /// List of keys already in use, including metadata about spending
     /// path they are used in.
     keys: HashMap<Fingerprint, (Vec<(usize, usize)>, Key)>,
@@ -434,7 +432,6 @@ impl SelectKeySource {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         network: Network,
-
         actual_path: PathData,
         keys: HashMap<Fingerprint, (Vec<(usize, usize)>, Key)>,
         accounts: HashMap<Fingerprint, ChildNumber>,
@@ -460,7 +457,6 @@ impl SelectKeySource {
     #[allow(clippy::too_many_arguments)]
     pub fn new_for_chain(
         chain: crate::chain::ChainId,
-
         actual_path: PathData,
         keys: HashMap<Fingerprint, (Vec<(usize, usize)>, Key)>,
         accounts: HashMap<Fingerprint, ChildNumber>,
@@ -475,7 +471,6 @@ impl SelectKeySource {
         Self {
             network,
             chain,
-
             keys,
             accounts,
             actual_path,
