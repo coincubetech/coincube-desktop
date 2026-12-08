@@ -118,14 +118,21 @@ export function matchesProtectedSpend(layout, chain, cubeId, unsignedTxid) {
     spend.unsigned_txid === unsignedTxid && typeof layout.controls.restore_spend_export?.focused === 'boolean');
 }
 
-export function nativeExportControl(ax, id, role) {
+export function nativeExportControl(ax, id, roles) {
   requireControl(typeof ax === 'string' && ax.length <= 262144 &&
     ax.split('\n').filter(line => line.startsWith('Window: ')).length === 1);
+  const allowed = Array.isArray(roles) ? roles : [roles];
   const found = ax.split('\n').map(line => /^\s*(\d+) (standard window|sheet|button|text field)(.*)$/.exec(line))
-    .filter(row => row?.[2] === role && (/(?:^|, | )ID: ([^,]+)(?:,|$)/.exec(row[3])?.[1] === id));
+    .filter(row => row && allowed.includes(row[2]) && (/(?:^|, | )ID: ([^,]+)(?:,|$)/.exec(row[3])?.[1] === id));
   requireControl(found.length === 1 && !/(?:^|, | )disabled(?:,|$)/i.test(found[0][3]));
   const index = Number(found[0][1]);
   requireControl(Number.isSafeInteger(index) && index >= 0 && index < 65536);
+  return index;
+}
+
+export function nativeSavePanel(ax) {
+  const index = nativeExportControl(ax, 'save-panel', ['standard window', 'sheet']);
+  requireControl(index === 0);
   return index;
 }
 
@@ -408,7 +415,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       while (!ax.includes('ID: save-panel') && performance.now() < waitPanel) {
         ax = await panel();
       }
-      nativeExportControl(ax, 'save-panel', 'standard window');
+      nativeSavePanel(ax);
       await app.pressKey('super+shift+g');
       ax = await panel();
       nativeExportControl(ax, 'GoToWindow', 'sheet');
@@ -417,11 +424,11 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       requireControl(ax.split('\n').some(line => line.includes('ID: PathTextField') && line.includes(root)));
       await app.pressKey('Return');
       ax = await panel();
-      nativeExportControl(ax, 'save-panel', 'standard window');
+      nativeSavePanel(ax);
       await app.setValue(nativeExportControl(ax, 'saveAsNameTextField', 'text field'), 'gui-signed.psbt');
       await assertAbsent();
       ax = await panel();
-      nativeExportControl(ax, 'save-panel', 'standard window');
+      nativeSavePanel(ax);
       requireControl(ax.split('\n').some(line => line.includes('ID: saveAsNameTextField') && line.includes('gui-signed.psbt')));
       await app.click(nativeExportControl(ax, 'OKButton', 'button'));
       ax = await panel();

@@ -568,14 +568,46 @@ fn write_case_artifact(
     if (visible.dev(), visible.ino()) != (retained.dev(), retained.ino()) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    publish_case_artifact(directory, filename, |file| file.write_all(bytes))
+}
+
+fn publish_case_artifact(
+    directory: &File,
+    filename: &CStr,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let staging = CString::new(format!(".qa-recovery-export-{}", uuid::Uuid::new_v4()))
+        .map_err(io::Error::other)?;
     let mut file = open_at(
         directory,
-        filename,
+        &staging,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         0o600,
     )?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    let result = (|| {
+        write(&mut file)?;
+        file.sync_all()?;
+        let dir = directory.as_raw_fd();
+        // SAFETY: the names and retained directory descriptor are live.
+        // RENAME_EXCL publishes a complete file without replacing a target.
+        if unsafe {
+            libc::renameatx_np(
+                dir,
+                staging.as_ptr(),
+                dir,
+                filename.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlink_at(directory, &staging);
+    }
+    result
 }
 
 pub(crate) fn active() -> bool {
@@ -1333,4 +1365,29 @@ fn protected_spend_writer_refuses_a_wrong_or_replaced_save_directory() {
     fs::rename(&other, &root).unwrap();
     assert!(write_restored_spend(&directory, &root, &target, b"replacement").is_err());
     assert!(!target.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn protected_case_artifact_can_retry_after_a_partial_write() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = File::open(root.path()).unwrap();
+    let filename = CString::new(INITIAL_KIT_NAME).unwrap();
+    let path = root.path().join(INITIAL_KIT_NAME);
+
+    let failure = publish_case_artifact(&directory, &filename, |file| {
+        file.write_all(b"partial fixture")?;
+        Err(io::Error::other("simulated write failure"))
+    });
+
+    assert!(failure.is_err());
+    assert!(!path.exists());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+
+    publish_case_artifact(&directory, &filename, |file| {
+        file.write_all(b"complete fixture")
+    })
+    .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"complete fixture");
+    assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
 }
