@@ -95,9 +95,9 @@ pub enum DecoyScrubPolicy {
     Scrub,
     /// A generation-bound slot can only scrub while its enrollment remains committed.
     CommittedScrub(uuid::Uuid),
-    /// A legacy slot has no policy and its enrollment could not be read
-    /// during the PIN trial. Activation may retry the matching enrollment.
-    UnresolvedLegacy,
+    /// CCDC1 authenticates no policy. Activation must read the matching
+    /// pre-versioned enrollment before it can authorize a scrub.
+    LegacyEnrollment,
 }
 
 impl DecoyScrubPolicy {
@@ -107,19 +107,25 @@ impl DecoyScrubPolicy {
         enrollment: Option<&crate::services::duress::DuressLocalState>,
         decoy_cube_id: &str,
     ) -> Self {
-        let resolved = scrub.or_else(|| {
-            enrollment.map(|st| {
-                st.is_locally_armed()
-                    && !st.arming
-                    && st.decoy_cube_id.as_deref() == Some(decoy_cube_id)
-                    && st.scrub_real_vaults_on_decoy
-            })
-        });
-        match resolved {
+        match scrub {
             Some(true) => scrub_enrollment.map_or(Self::Scrub, Self::CommittedScrub),
             Some(false) => Self::Hide,
-            None => Self::UnresolvedLegacy,
+            None if enrollment.is_none_or(|st| Self::legacy_scrub_enrolled(st, decoy_cube_id)) => {
+                Self::LegacyEnrollment
+            }
+            None => Self::Hide,
         }
+    }
+
+    fn legacy_scrub_enrolled(
+        st: &crate::services::duress::DuressLocalState,
+        decoy_cube_id: &str,
+    ) -> bool {
+        st.slot_enrollment.is_none()
+            && st.is_locally_armed()
+            && !st.arming
+            && st.decoy_cube_id.as_deref() == Some(decoy_cube_id)
+            && st.scrub_real_vaults_on_decoy
     }
 
     pub(crate) fn should_scrub(
@@ -129,8 +135,8 @@ impl DecoyScrubPolicy {
         decoy_cube_id: &str,
     ) -> bool {
         match self {
-            Self::UnresolvedLegacy => {
-                Self::for_slot(None, None, enrollment, decoy_cube_id) == Self::Scrub
+            Self::LegacyEnrollment => {
+                enrollment.is_some_and(|st| Self::legacy_scrub_enrolled(st, decoy_cube_id))
             }
             Self::Hide => false,
             Self::Scrub => true,
@@ -543,6 +549,14 @@ pub fn seed_file_version(loc: &CubeLocation) -> Option<u8> {
 /// already returns immediately when no marker exists, which is why an unarmed
 /// Cube is cheaper; that one is deliberate and documented there.
 pub fn unlock_blocking(loc: &CubeLocation, pin: &str) -> Result<PinOutcome, UnlockError> {
+    unlock_with_slot(loc, pin, None)
+}
+
+fn unlock_with_slot(
+    loc: &CubeLocation,
+    pin: &str,
+    captured_slot: Option<&[u8]>,
+) -> Result<PinOutcome, UnlockError> {
     // Before the keystore, before any file: a chain this build cannot run is
     // refused outright. Nothing below may run for it — not the seed trial
     // decrypt, not the marker check, and certainly not a returned signer.
@@ -574,14 +588,25 @@ pub fn unlock_blocking(loc: &CubeLocation, pin: &str) -> Result<PinOutcome, Unlo
     // before reading the slot: re-arming publishes all policy-bearing slots
     // before updating the state file, and a PIN proof may arrive after that.
     let legacy_policy = crate::services::duress::DuressLocalState::load(loc.datadir_root).ok();
-    match marker::open(
-        loc.datadir_root,
-        loc.chain,
-        loc.cube_id,
-        loc.duress_slot_file,
-        pin,
-        secret.as_ref(),
-    ) {
+    let slot = match captured_slot {
+        Some(bytes) => marker::open_bytes(
+            loc.datadir_root,
+            loc.chain,
+            loc.cube_id,
+            pin,
+            secret.as_ref(),
+            bytes,
+        ),
+        None => marker::open(
+            loc.datadir_root,
+            loc.chain,
+            loc.cube_id,
+            loc.duress_slot_file,
+            pin,
+            secret.as_ref(),
+        ),
+    };
+    match slot {
         Some(marker::MarkerMatch::LegacyMarker) => return Ok(PinOutcome::Duress),
         Some(marker::MarkerMatch::Decoy {
             decoy_cube_id,
@@ -3590,7 +3615,7 @@ mod chain_identity_tests {
             ..Default::default()
         };
         let dir = tempfile::tempdir().unwrap();
-        let legacy = DecoyScrubPolicy::UnresolvedLegacy;
+        let legacy = DecoyScrubPolicy::LegacyEnrollment;
         assert!(legacy.should_scrub(dir.path(), Some(&st), "decoy"));
         assert!(!legacy.should_scrub(dir.path(), Some(&st), "other"));
         assert_eq!(

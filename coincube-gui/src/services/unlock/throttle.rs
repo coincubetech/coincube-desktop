@@ -427,6 +427,21 @@ pub fn classify_pin_scoped(
     )
 }
 
+/// Offline legacy recovery must verify the encrypted slot captured before the PIN prompt.
+pub(crate) fn classify_recovery_pin(
+    root: &Path,
+    loc: &CubeLocation,
+    pin: &str,
+    captured_slot: &[u8],
+) -> Result<PinAttempt, UnlockError> {
+    classify_pin_with_guard(
+        root,
+        loc.cube_id,
+        || super::unlock_with_slot(loc, pin, Some(captured_slot)),
+        || Ok(()),
+    )
+}
+
 #[cfg(test)]
 fn classify_pin_with(
     root: &Path,

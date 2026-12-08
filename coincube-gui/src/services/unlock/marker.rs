@@ -612,7 +612,18 @@ pub fn open<C: Into<ChainId>>(
     let chain = chain.into();
     let target = path(datadir_root, chain, file_name);
     let blob = std::fs::read(&target).ok()?;
-    let plaintext = seed_crypt::decrypt_with(&blob, pin, cube_id, device_secret).ok()?;
+    open_bytes(datadir_root, chain, cube_id, pin, device_secret, &blob)
+}
+
+pub(super) fn open_bytes(
+    datadir_root: &Path,
+    chain: ChainId,
+    cube_id: &str,
+    pin: &str,
+    device_secret: Option<&DeviceSecret>,
+    blob: &[u8],
+) -> Option<MarkerMatch> {
+    let plaintext = seed_crypt::decrypt_with(blob, pin, cube_id, device_secret).ok()?;
     decode_slot_payload(plaintext.as_slice(), chain.bitcoin_network(), |id| {
         crate::services::duress::slot_enrollment_committed(datadir_root, id)
     })

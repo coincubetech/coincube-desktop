@@ -252,6 +252,6 @@ Use this recovery **only if you want to erase all Cubes in that data directory**
 python3 -c 'import getpass,sys; sys.stdout.write(getpass.getpass("Full-wipe duress PIN: ")+"\n")' | coincube --resume-legacy-full-wipe "/path/to/data" "cube-id"
 ```
 
-Only the Cube's full-wipe duress PIN authorizes this operation. Regular unlock and Decoy PINs leave the journal untouched. Desktop applies its usual PIN throttle. A successful command writes a typed full-wipe journal. Start Desktop on that same folder to complete deletion. Connect still controls release of the account lock.
+Only the Cube's full-wipe duress PIN authorizes this operation. Regular unlock and Decoy PINs leave the journal untouched. Desktop checks the selected Cube, encrypted slot, enrollment and journal before and after the throttled PIN trial. An incomplete, revoked or superseded enrollment keeps recovery locked. Keep other Desktop instances closed throughout recovery because their settings and slot writers do not share the maintenance command’s journal lock. A successful command writes a typed full-wipe journal. Start Desktop on that same folder to complete deletion. Connect still controls release of the account lock.
 
 If no intact Cube can verify the original full-wipe PIN, or the installation had a Decoy configured, leave its data folder intact. Restore from your Recovery Kit into a separate, empty data folder on a trusted device. Contact support for help identifying the data folder or Cube ID.

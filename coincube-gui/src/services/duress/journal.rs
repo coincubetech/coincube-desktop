@@ -206,12 +206,15 @@ impl WipeJournal {
     /// falls back to legacy tab-separated lines (`<account_id>\t<timestamp>`)
     /// if present.
     pub fn pending_account_id(&self) -> Option<String> {
+        self.account_from_bytes(&self.pending_bytes().ok()?)
+    }
+
+    fn account_from_bytes(&self, bytes: &[u8]) -> Option<String> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let bytes = self.pending_bytes().ok()?;
-        let bytes = match Self::frame(&bytes) {
+        let bytes = match Self::frame(bytes) {
             Some((_, payload)) => payload,
             None if bytes.first() == Some(&0xff) => return None,
-            None => &bytes,
+            None => bytes,
         };
         if bytes.is_empty() {
             return None;
@@ -231,9 +234,29 @@ impl WipeJournal {
         (!acct.is_empty()).then(|| acct.to_string())
     }
 
-    fn legacy_full_recovery_candidate(&self, root: &Path) -> io::Result<(std::fs::File, Vec<u8>)> {
+    fn legacy_full_recovery_candidate(
+        &self,
+        root: &Path,
+        cube_id: &str,
+    ) -> io::Result<RecoveryCandidate> {
         let st = super::DuressLocalState::load(root)?;
-        if st.decoy_cube_id.is_some()
+        let witness_path = root.join(super::SLOT_ENROLLMENT_FILE);
+        let witness = match std::fs::read(&witness_path) {
+            Ok(bytes) => {
+                let id = uuid::Uuid::from_slice(&bytes).map_err(io::Error::other)?;
+                super::sync_path_and_parent(&witness_path)?;
+                Some(id)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let lists_cube = st.armed_cube_ids.iter().any(|id| id == cube_id);
+        if st.arming
+            || (st.locally_armed.is_some() && !st.is_locally_armed())
+            || st.slot_enrollment != witness
+            || (witness.is_some() && (!st.is_locally_armed() || !lists_cube))
+            || (!st.armed_cube_ids.is_empty() && !lists_cube)
+            || st.decoy_cube_id.is_some()
             || st.decoy_session_active
             || st.scrub_real_vaults_on_decoy
             || st.wipe_pending
@@ -244,18 +267,16 @@ impl WipeJournal {
                 "Current enrollment or lock state does not permit legacy full-wipe recovery.",
             ));
         }
-        use std::io::Read;
-        let mut file = std::fs::File::open(super::readable_journal_path(root))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let journal = CapturedFile::open(&super::readable_journal_path(root))?;
+        let bytes = &journal.bytes;
         let untyped = bytes.is_empty()
-            || super::cipher::open_json(root, &bytes)
+            || super::cipher::open_json(root, bytes)
                 .ok()
                 .and_then(|plain| serde_json::from_slice::<JournalPayload>(&plain).ok())
                 .is_some_and(|p| {
                     p.kind.is_none() && chrono::DateTime::parse_from_rfc3339(&p.created_at).is_ok()
                 })
-            || std::str::from_utf8(&bytes)
+            || std::str::from_utf8(bytes)
                 .ok()
                 .and_then(|line| line.trim_end_matches(['\r', '\n']).split_once('\t'))
                 .is_some_and(|(account, time)| {
@@ -267,14 +288,46 @@ impl WipeJournal {
                 "No recognizable untyped legacy journal to recover.",
             ));
         }
-        if let (Some(journal_id), Some(state_id)) = (self.pending_account_id(), st.account_id) {
+        if let (Some(journal_id), Some(state_id)) =
+            (self.account_from_bytes(bytes), st.account_id.as_deref())
+        {
             if journal_id != state_id {
                 return Err(io::Error::other(
                     "The pending journal belongs to another enrollment.",
                 ));
             }
         }
-        Ok((file, bytes))
+        let inventory = crate::app::duress_cube_inventory(root).map_err(io::Error::other)?;
+        let mut matches = inventory
+            .iter()
+            .flat_map(|dir| &dir.settings.cubes)
+            .filter(|cube| cube.id == cube_id);
+        let Some(cube) = matches.next() else {
+            return Err(io::Error::other("No matching local Cube."));
+        };
+        if matches.next().is_some() || cube.is_passkey_cube() {
+            return Err(io::Error::other(
+                "A unique PIN-protected Cube with a recorded slot is required.",
+            ));
+        }
+        let filename = cube
+            .duress_slot_file
+            .as_deref()
+            .ok_or_else(|| io::Error::other("No recorded slot on the selected Cube."))?;
+        if Path::new(filename).file_name() != Some(std::ffi::OsStr::new(filename)) {
+            return Err(io::Error::other("Invalid recorded slot filename."));
+        }
+        let slot = CapturedFile::open(&crate::services::unlock::marker::path(
+            root,
+            cube.network,
+            filename,
+        ))?;
+        Ok(RecoveryCandidate {
+            journal,
+            slot,
+            state: st,
+            cube: cube.clone(),
+        })
     }
 
     /// Removes the marker — called only after the wipe has fully completed.
@@ -327,6 +380,62 @@ fn journal_identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
     ))
 }
 
+struct CapturedFile {
+    file: std::fs::File,
+    bytes: Vec<u8>,
+}
+
+impl CapturedFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        use std::io::Read;
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::other(
+                "A regular local recovery file is required.",
+            ));
+        }
+        let mut file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(
+                "A regular local recovery file is required.",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Self { file, bytes })
+    }
+
+    fn matches(&self, other: &Self) -> io::Result<bool> {
+        Ok(self.bytes == other.bytes
+            && journal_identity(&self.file)? == journal_identity(&other.file)?)
+    }
+}
+
+struct RecoveryCandidate {
+    journal: CapturedFile,
+    slot: CapturedFile,
+    state: super::DuressLocalState,
+    cube: crate::app::settings::CubeSettings,
+}
+
+impl RecoveryCandidate {
+    fn verify_current(&self, current: Self) -> io::Result<()> {
+        if self.state != current.state
+            || self.cube.id != current.cube.id
+            || self.cube.network != current.cube.network
+            || self.cube.created_at != current.cube.created_at
+            || self.cube.master_signer_fingerprint != current.cube.master_signer_fingerprint
+            || self.cube.duress_slot_file != current.cube.duress_slot_file
+            || !self.journal.matches(&current.journal)?
+            || !self.slot.matches(&current.slot)?
+        {
+            return Err(io::Error::other(
+                "The journal, Cube or enrollment changed during verification.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Explicit offline recovery of an old untyped journal. The PIN trial must
 /// authenticate a full-wipe slot on a Cube recorded under this exact root.
 /// This re-establishes full intent; it never opens a wallet or clears a lock.
@@ -337,30 +446,23 @@ pub fn resume_legacy_full_wipe(
 ) -> io::Result<()> {
     use crate::services::unlock::{throttle, CubeLocation, PinOutcome};
     let journal = WipeJournal::new(root);
-    let (original, snapshot) = {
+    let original = {
         let _state = super::lock_state_file();
         let _journal = journal.lock_mutations()?;
-        journal.legacy_full_recovery_candidate(root)?
+        journal.legacy_full_recovery_candidate(root, cube_id)?
     };
-    let inventory = crate::app::duress_cube_inventory(root).map_err(io::Error::other)?;
-    let mut matches = inventory
-        .iter()
-        .flat_map(|dir| &dir.settings.cubes)
-        .filter(|cube| cube.id == cube_id);
-    let Some(cube) = matches.next() else {
-        return Err(io::Error::other("No matching local Cube."));
-    };
-    if matches.next().is_some() || cube.is_passkey_cube() || cube.duress_slot_file.is_none() {
-        return Err(io::Error::other(
-            "A unique PIN-protected Cube with a recorded slot is required.",
-        ));
-    }
-    let loc = CubeLocation::new(root, cube);
+    let loc = CubeLocation::new(root, &original.cube);
     let pin = read_pin()?;
     if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
         return Err(io::Error::other("Expected a four-digit PIN."));
     }
-    let trial = throttle::classify_pin(root, &loc, &pin).map_err(io::Error::other)?;
+    {
+        let _state = super::lock_state_file();
+        let _journal = journal.lock_mutations()?;
+        original.verify_current(journal.legacy_full_recovery_candidate(root, cube_id)?)?;
+    }
+    let trial = throttle::classify_recovery_pin(root, &loc, &pin, &original.slot.bytes)
+        .map_err(io::Error::other)?;
     match trial {
         throttle::PinAttempt::Classified(PinOutcome::Duress) => {}
         throttle::PinAttempt::Locked(remaining) => {
@@ -370,13 +472,8 @@ pub fn resume_legacy_full_wipe(
     }
     let _state = super::lock_state_file();
     let _journal = journal.lock_mutations()?;
-    let (current, bytes) = journal.legacy_full_recovery_candidate(root)?;
-    if journal_identity(&original)? != journal_identity(&current)? || bytes != snapshot {
-        return Err(io::Error::other(
-            "The pending journal changed during verification.",
-        ));
-    }
-    let account = journal.pending_account_id();
+    original.verify_current(journal.legacy_full_recovery_candidate(root, cube_id)?)?;
+    let account = journal.account_from_bytes(&original.journal.bytes);
     journal.mark_pending_locked(account.as_deref().unwrap_or_default(), WipeKind::Full)
 }
 

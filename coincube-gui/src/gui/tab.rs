@@ -10278,15 +10278,16 @@ mod duress_wipe_target_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn legacy_decoy_slot_retries_unreadable_policy_at_activation() {
+    fn write_legacy_decoy_slot(
+        root: &std::path::Path,
+    ) -> (
+        crate::app::settings::CubeSettings,
+        zeroize::Zeroizing<String>,
+    ) {
         use crate::app::settings::CubeSettings;
         use crate::chain::ChainId;
-        use crate::services::duress::{journal::WipeJournal, DuressLocalState, DURESS_STATE_FILE};
-        use crate::services::unlock::{self, DecoyScrubPolicy, PinOutcome};
+        use crate::services::unlock;
 
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
         let mut real = CubeSettings::new("Real".into(), ChainId::Bitcoin);
         let slot = unlock::marker::new_file_name(real.created_at);
         let pin = zeroize::Zeroizing::new(format!("{:06}", rand::random::<u32>() % 1_000_000));
@@ -10298,18 +10299,39 @@ mod duress_wipe_target_tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(&slot), blob).unwrap();
         real.duress_slot_file = Some(slot);
-        std::fs::write(root.join(DURESS_STATE_FILE), b"unreadable enrollment").unwrap();
+        (real, pin)
+    }
 
-        let loc = unlock::CubeLocation::new(root, &real);
+    fn open_legacy_decoy_slot(
+        root: &std::path::Path,
+        real: &crate::app::settings::CubeSettings,
+        pin: &str,
+    ) -> (String, super::DecoyScrubPolicy) {
+        use crate::services::unlock::{self, PinOutcome};
+
+        let loc = unlock::CubeLocation::new(root, real);
         let PinOutcome::DecoyUnlock {
             decoy_cube_id,
             scrub,
             ..
-        } = unlock::unlock_blocking(&loc, &pin).unwrap()
+        } = unlock::unlock_blocking(&loc, pin).unwrap()
         else {
             panic!("expected an opened legacy Decoy slot");
         };
-        assert_eq!(scrub, DecoyScrubPolicy::UnresolvedLegacy);
+        (decoy_cube_id, scrub)
+    }
+
+    #[test]
+    fn legacy_decoy_slot_retries_unreadable_policy_at_activation() {
+        use crate::services::duress::{journal::WipeJournal, DuressLocalState, DURESS_STATE_FILE};
+        use crate::services::unlock::DecoyScrubPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (real, pin) = write_legacy_decoy_slot(root);
+        std::fs::write(root.join(DURESS_STATE_FILE), b"unreadable enrollment").unwrap();
+        let (decoy_cube_id, scrub) = open_legacy_decoy_slot(root, &real, &pin);
+        assert_eq!(scrub, DecoyScrubPolicy::LegacyEnrollment);
         DuressLocalState {
             enrolled: true,
             decoy_cube_id: Some(decoy_cube_id.clone()),
@@ -10325,6 +10347,53 @@ mod duress_wipe_target_tests {
         let saved = DuressLocalState::load(root).unwrap();
         assert!(saved.scrub_real_vaults_on_decoy && saved.wipe_pending);
         assert!(WipeJournal::new(root).is_pending());
+        crate::services::duress::note_decoy_session_ended(root);
+    }
+
+    #[test]
+    fn legacy_decoy_proof_cannot_borrow_staged_or_committed_scrub_policy() {
+        use crate::services::duress::{
+            commit_slot_enrollment, journal::WipeJournal, DuressLocalState, DURESS_STATE_FILE,
+        };
+        use crate::services::unlock::DecoyScrubPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (real, pin) = write_legacy_decoy_slot(root);
+        std::fs::write(root.join(DURESS_STATE_FILE), b"unreadable enrollment").unwrap();
+        let (decoy_id, unresolved) = open_legacy_decoy_slot(root, &real, &pin);
+
+        let mut st = DuressLocalState {
+            enrolled: true,
+            decoy_cube_id: Some(decoy_id.clone()),
+            scrub_real_vaults_on_decoy: true,
+            ..Default::default()
+        };
+        st.save(root).unwrap();
+        let (_, previously_readable) = open_legacy_decoy_slot(root, &real, &pin);
+        assert_eq!(unresolved, DecoyScrubPolicy::LegacyEnrollment);
+        assert_eq!(previously_readable, DecoyScrubPolicy::LegacyEnrollment);
+
+        let generation = uuid::Uuid::new_v4();
+        st.slot_enrollment = Some(generation);
+        for committed in [false, true] {
+            // Final state can be on disk before its commit witness is published.
+            if committed {
+                commit_slot_enrollment(root, generation).unwrap();
+            }
+            st.save(root).unwrap();
+            let (_, current) = open_legacy_decoy_slot(root, &real, &pin);
+            assert_eq!(current, DecoyScrubPolicy::Hide);
+
+            for delayed in [unresolved, previously_readable] {
+                st.save(root).unwrap();
+                let intent = super::persist_decoy_activation_intent(root, &decoy_id, None, delayed);
+                assert!(!intent.scrub_real_vaults);
+                assert!(intent.state_saved);
+                assert!(!DuressLocalState::load(root).unwrap().wipe_pending);
+                assert!(!WipeJournal::new(root).is_pending());
+            }
+        }
         crate::services::duress::note_decoy_session_ended(root);
     }
 
@@ -10398,7 +10467,7 @@ mod duress_wipe_target_tests {
         for (policy, expected_scrub) in [
             (DecoyScrubPolicy::Scrub, true),
             (DecoyScrubPolicy::Hide, false),
-            (DecoyScrubPolicy::UnresolvedLegacy, false),
+            (DecoyScrubPolicy::LegacyEnrollment, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -13825,6 +13894,107 @@ mod opening_tests {
         super::complete_pending_wipe(&root, &journal);
         assert!(!journal.is_pending());
         assert!(DuressLocalState::load(&root).unwrap().active);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_full_wipe_requires_a_committed_local_enrollment_when_recorded() {
+        use crate::services::duress::{
+            commit_slot_enrollment,
+            journal::{resume_legacy_full_wipe, WipeJournal, WipeKind, WIPE_JOURNAL_FILE},
+            DuressLocalState,
+        };
+        use crate::services::unlock::marker;
+        let root = datadir();
+        let slot = marker::new_file_name(1000);
+        let (cube, _) = cube_on_disk(&root, Some(slot.clone())).await;
+        marker::write(&root, ChainId::Bitcoin, &cube.id, &slot, "8765", None).unwrap();
+        let path = root.join(WIPE_JOURNAL_FILE);
+        std::fs::write(&path, []).unwrap();
+        let enrollment = uuid::Uuid::new_v4();
+        let modern = DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(true),
+            armed_cube_ids: vec![cube.id.clone()],
+            slot_enrollment: Some(enrollment),
+            ..Default::default()
+        };
+        let reject = |st: &DuressLocalState| {
+            st.save(&root).unwrap();
+            assert!(resume_legacy_full_wipe(&root, &cube.id, || panic!(
+                "ineligible before prompting"
+            ))
+            .is_err());
+            assert!(std::fs::read(&path).unwrap().is_empty());
+        };
+        reject(&DuressLocalState {
+            arming: true,
+            ..Default::default()
+        });
+        reject(&DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(false),
+            ..Default::default()
+        });
+        reject(&modern); // state published but no commit witness
+        commit_slot_enrollment(&root, uuid::Uuid::new_v4()).unwrap();
+        reject(&modern); // superseded
+        reject(&DuressLocalState::default()); // orphaned modern witness
+        commit_slot_enrollment(&root, enrollment).unwrap();
+        reject(&DuressLocalState {
+            armed_cube_ids: vec!["another".into()],
+            ..modern.clone()
+        });
+        modern.save(&root).unwrap();
+        resume_legacy_full_wipe(&root, &cube.id, || {
+            Ok(zeroize::Zeroizing::new("8765".into()))
+        })
+        .unwrap();
+        assert_eq!(WipeJournal::new(&root).pending_kind(), Some(WipeKind::Full));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_full_wipe_rechecks_slot_selection_bytes_and_identity_after_prompt() {
+        use crate::app::settings::{Settings, SETTINGS_FILE_NAME};
+        use crate::services::duress::{
+            journal::{resume_legacy_full_wipe, WIPE_JOURNAL_FILE},
+            write_bytes_atomic,
+        };
+        use crate::services::unlock::marker;
+        let root = datadir();
+        let slot = marker::new_file_name(1000);
+        let (cube, dir) = cube_on_disk(&root, Some(slot.clone())).await;
+        let path = marker::path(&root, cube.network, &slot);
+        let other = marker::new_file_name(1000);
+        marker::write(&root, cube.network, &cube.id, &slot, "8765", None).unwrap();
+        marker::write(&root, cube.network, &cube.id, &other, "4321", None).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let after = std::fs::read(marker::path(&root, cube.network, &other)).unwrap();
+        let journal = root.join(WIPE_JOURNAL_FILE);
+        std::fs::write(&journal, []).unwrap();
+        assert!(resume_legacy_full_wipe(&root, &cube.id, || {
+            write_bytes_atomic(&path, &before)?;
+            Ok(zeroize::Zeroizing::new("8765".into()))
+        })
+        .is_err());
+        assert!(resume_legacy_full_wipe(&root, &cube.id, || {
+            std::fs::write(&path, &after)?;
+            Ok(zeroize::Zeroizing::new("4321".into()))
+        })
+        .is_err());
+        std::fs::write(&path, before).unwrap();
+        assert!(resume_legacy_full_wipe(&root, &cube.id, || {
+            let mut settings = Settings::from_file(&dir).unwrap();
+            settings.cubes[0].duress_slot_file = Some(other);
+            write_bytes_atomic(
+                &dir.path().join(SETTINGS_FILE_NAME),
+                &serde_json::to_vec(&settings).unwrap(),
+            )?;
+            Ok(zeroize::Zeroizing::new("8765".into()))
+        })
+        .is_err());
+        assert!(std::fs::read(&journal).unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
