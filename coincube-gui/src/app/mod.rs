@@ -7831,10 +7831,12 @@ impl App {
         let panel_session_cleared = self.panels.connect.account.session_generation() != gen_before
             && self.panels.connect.account.session_email().is_none()
             && self.panels.connect.account.client.token().is_none();
+        let panel_session_end_mode = self.panels.connect.account.take_session_end_mode();
         let invalidation_mode = if explicit_logout {
             scrub_mode
         } else if panel_session_cleared {
-            crate::app::state::connect::ConnectSessionEndMode::SessionEnded
+            panel_session_end_mode
+                .unwrap_or(crate::app::state::connect::ConnectSessionEndMode::SessionEnded)
         } else {
             crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
         };
@@ -7864,6 +7866,8 @@ impl App {
         self.sync_connect_stream_after_auth(was_authenticated);
         let scrub_cache = if !self.cache.connect_authenticated
             && (was_authenticated || explicit_logout || panel_session_cleared)
+            && invalidation_mode
+                != crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
         {
             self.record_connect_token_scrub(scrub_target.clone());
             if explicit_logout || panel_session_cleared {
@@ -13741,6 +13745,97 @@ pub(crate) mod tests {
         assert_connect_session_state_cleared(&app);
         assert!(!app.cache.connect_panel_open);
         assert!(app.connect_auth.is_some());
+    }
+
+    #[test]
+    fn refused_admitted_login_preserves_matching_saved_tokens_and_pending_refresh() {
+        use crate::gui::tab::{Message as TabMessage, State, Tab};
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{self as connect_cache, Account, ConnectCache},
+        };
+        use iced::futures::StreamExt;
+
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
+        for submit in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let app = granted_fork_app(root.path(), Some(true));
+            let dir = app.datadir.network_directory(app.cache.chain());
+            std::fs::create_dir_all(dir.path()).unwrap();
+            let saved = AccessTokenResponse {
+                access_token: "synthetic-test-token".into(),
+                refresh_token: "saved-refresh".into(),
+                expires_at: 2000,
+            };
+            runtime
+                .block_on(connect_cache::persist_served_tokens(
+                    &dir,
+                    "synthetic@example.invalid",
+                    &saved,
+                    &ConnectCache::default(),
+                    Some("https://connect.example"),
+                ))
+                .unwrap();
+            let epoch = connect_cache::current_token_scrub_epoch(&dir);
+            let replacement = if submit {
+                view::ConnectAccountMessage::SubmitLogin
+            } else {
+                view::ConnectAccountMessage::SetSession(
+                    crate::services::coincube::LoginResponse {
+                        requires_2fa: false,
+                        token: "replacement-access".into(),
+                        refresh_token: "replacement-refresh".into(),
+                        user: crate::services::coincube::User {
+                            id: 7,
+                            email: "synthetic@example.invalid".into(),
+                            email_verified: Some(true),
+                            display_name: None,
+                        },
+                    },
+                    app.panels.connect.account.auth_epoch(),
+                )
+            };
+            let mut tab = Tab::new(1, State::App(app));
+            let task = tab.update(TabMessage::Run(Message::View(
+                view::Message::ConnectAccount(replacement),
+            )));
+            assert!(
+                matches!(tab.state, State::Home(_)),
+                "replacement requires reopening"
+            );
+            runtime.block_on(async {
+                if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                    while stream.next().await.is_some() {}
+                }
+            });
+            let after = Account::from_cache(&dir, "synthetic@example.invalid")
+                .unwrap()
+                .unwrap()
+                .tokens;
+            assert_eq!(
+                after.access_token, saved.access_token,
+                "refused login must preserve saved bearer"
+            );
+            assert_eq!(after.refresh_token, saved.refresh_token);
+            runtime
+                .block_on(connect_cache::persist_refreshed_tokens_with_scrub_epoch(
+                    &dir,
+                    "synthetic@example.invalid",
+                    &saved.refresh_token,
+                    &AccessTokenResponse {
+                        access_token: "rotated-access".into(),
+                        refresh_token: "rotated-refresh".into(),
+                        expires_at: 3000,
+                    },
+                    epoch,
+                ))
+                .expect("refusing replacement login must not invalidate the saved refresh");
+        }
     }
 
     #[test]

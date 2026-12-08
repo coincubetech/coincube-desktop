@@ -1583,6 +1583,10 @@ pub struct ConnectAccountPanel {
     /// A stream can end its saved session before this panel authenticates.
     /// Retain that identity through the queued sign-out after the stream drops.
     pending_session_end_tokens: Option<(Option<String>, Option<String>)>,
+    /// Actual clearing policy from this update, before App routing tears down
+    /// the bound client. A generation change alone cannot distinguish refusal
+    /// of a replacement login from the current session ending.
+    session_end_mode: Option<ConnectSessionEndMode>,
     /// Connect, not the user, signed this computer out. The GUI mirrors it
     /// to every tab; sign-in or Not now clears it.
     pub signed_out_by: Option<crate::app::SignedOutBy>,
@@ -1755,6 +1759,7 @@ impl ConnectAccountPanel {
             pending_restore_email: None,
             pending_refresh_token: None,
             pending_session_end_tokens: None,
+            session_end_mode: None,
             signed_out_by: None,
             session_generation: 0,
             session_changes: Default::default(),
@@ -2565,6 +2570,7 @@ impl ConnectAccountPanel {
     }
 
     pub fn update_message(&mut self, msg: ConnectAccountMessage) -> iced::Task<Message> {
+        self.session_end_mode = None;
         if self.admitted_reopen_required {
             return iced::Task::none();
         }
@@ -2622,6 +2628,10 @@ impl ConnectAccountPanel {
             return iced::Task::none();
         }
         self.dispatch_message(msg)
+    }
+
+    pub(crate) fn take_session_end_mode(&mut self) -> Option<ConnectSessionEndMode> {
+        self.session_end_mode.take()
     }
 
     fn dispatch_message(&mut self, msg: ConnectAccountMessage) -> iced::Task<Message> {
@@ -6212,6 +6222,7 @@ impl ConnectAccountPanel {
     /// error screen, etc.). Shared by `LogOut` and the duress-gate 401 path so
     /// a rejected session can't leave stale state behind for the next `Init`.
     fn clear_session(&mut self, mode: ConnectSessionEndMode) {
+        self.session_end_mode = Some(mode);
         let (ending_access_token, ending_refresh_token) = self.ending_session_tokens();
         // An admitted or shared panel never owned the saved sign-in; the Home
         // tab that did clears it through `forget_shared_session_*`.
