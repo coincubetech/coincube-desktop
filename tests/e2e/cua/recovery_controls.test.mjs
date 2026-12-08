@@ -315,6 +315,55 @@ test('binds protected input to the exact Cube, chain, file and installer instanc
   assert.equal(sameProtectedKit(cloudState, {...cloud, fileSha256}, 4), false);
 });
 
+test('binds Connect-sealed kit files to header Connect id before open and seed UUID after open', () => {
+  const cubeId = '150dbca2-551d-4828-8d93-664857c1a750';
+  const headerCubeId = '42';
+  const fileSha256 = 'a'.repeat(64);
+  const fixture = {chain: 'testnet4', cubeId, headerCubeId, fileSha256};
+  const headerHash = createHash('sha256').update(headerCubeId).digest('hex');
+  const seedHash = createHash('sha256').update(cubeId).digest('hex');
+  const passwordLayout = {
+    stage: 'restore_kit_password',
+    chain: 'testnet4',
+    kit_restore: {
+      instance: 4,
+      cube_sha256: headerHash,
+      file_sha256: fileSha256,
+      password_empty: true,
+      connect_kit_sha256: null,
+    },
+  };
+  const openedLayout = {
+    stage: 'restore_kit_opened',
+    chain: 'testnet4',
+    kit_restore: {
+      instance: 4,
+      cube_sha256: seedHash,
+      file_sha256: fileSha256,
+      password_empty: null,
+      connect_kit_sha256: null,
+    },
+  };
+  assert.equal(sameProtectedKit(passwordLayout, fixture, 4), true);
+  assert.equal(sameProtectedKit(openedLayout, fixture, 4), true);
+  // Password stage must not accept seed UUID when header carries Connect id, and vice versa.
+  assert.equal(sameProtectedKit({...passwordLayout, kit_restore: {...passwordLayout.kit_restore, cube_sha256: seedHash}}, fixture, 4), false);
+  assert.equal(sameProtectedKit({...openedLayout, kit_restore: {...openedLayout.kit_restore, cube_sha256: headerHash}}, fixture, 4), false);
+  assert.equal(sameProtectedKit({...passwordLayout, stage: undefined}, fixture, 4), false);
+  // Non-canonical Connect ids or Blake2b header overrides must be refused.
+  for (const bad of ['0', '042', '+42', 'not-an-id', '18446744073709551616', 42]) {
+    assert.equal(sameProtectedKit(passwordLayout, {...fixture, headerCubeId: bad}, 4), false);
+  }
+  const cloudLayout = {
+    stage: 'restore_kit_password',
+    chain: 'bitcoin_blake2b_testnet4',
+    kit_restore: {instance: 4, cube_sha256: seedHash, file_sha256: null, password_empty: true, connect_kit_sha256: null},
+  };
+  assert.equal(sameProtectedKit(cloudLayout, {
+    chain: 'bitcoin-blake2b-testnet4', cubeId, headerCubeId, fileSha256: null, connectKitSha256: 'd'.repeat(64),
+  }, 4), false);
+});
+
 test('refuses a different encrypted Blake2b backup for the same Cube', () => {
   const cubeId = '150dbca2-551d-4828-8d93-664857c1a750';
   const connectKitSha256 = 'd'.repeat(64);
