@@ -96,11 +96,12 @@ def test_consumption_precedes_uncertain_exchange():
     assert worker.failed
 
 
-@pytest.mark.parametrize('reply', [
-    {'ok': False, 'code': 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'},
-    {'ok': True, 'result': {'session': 'synthetic', 'real_gui': True}},
-], ids=['official-refusal', 'synthetic-success'])
-def test_private_channel_refuses_even_authenticated_success_without_live_mapping(reply):
+@pytest.mark.parametrize('reply, code', [
+    ({'ok': False, 'code': 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'}, 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'),
+    ({'ok': False, 'code': 'GUI_RECOVERY_SIGNATURE_UNAVAILABLE'}, 'GUI_RECOVERY_SIGNATURE_UNAVAILABLE'),
+    ({'ok': True, 'result': {'session': 'synthetic', 'real_gui': True}}, 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'),
+], ids=['missing-mappings', 'signature-unavailable', 'synthetic-success'])
+def test_private_channel_refuses_even_authenticated_success_without_live_mapping(reply, code):
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp).resolve()
         parent, stream = socket.socketpair()
@@ -127,9 +128,14 @@ def test_private_channel_refuses_even_authenticated_success_without_live_mapping
         try:
             with pytest.raises(Blocked) as unavailable:
                 worker.exchange('connect', {'unit': True}, 5)
-            assert unavailable.value.code == 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE'
+            assert unavailable.value.code == code
             with pytest.raises(Blocked, match='no action was replayed'):
                 worker.exchange('connect', {'unit': True}, 5)
+            if reply['ok'] is False:
+                with patch.object(S, 'bootstrap_key') as bootstrap, pytest.raises(Blocked) as second_chain:
+                    worker.connect({'unit': True})
+                bootstrap.assert_not_called()
+                assert second_chain.value.code == code
         finally:
             worker.close()
             thread.join(11)

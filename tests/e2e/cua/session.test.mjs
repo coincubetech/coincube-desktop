@@ -7,7 +7,7 @@ import {execFile, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
-import {canonical,encode,decode,AX_MAPPINGS_READY,RUNNER_ENV,pinnedSources,recoveryArguments,startupWatchdogDelay,stopOwned} from './session.mjs';
+import {canonical,encode,decode,AX_MAPPINGS_READY,RUNNER_ENV,pinnedSources,recoveryArguments,recoveryPreflightRefusal,startupWatchdogDelay,stopOwned} from './session.mjs';
 const key=Buffer.from('unit-test-only-authentication-key!');
 test('canonical authenticated frame and cross-key/sequence refusal',()=>{
  const raw=encode(key,1,'connect',{nonce:'public'}).trimEnd();
@@ -21,6 +21,18 @@ test('duplicate keys and oversized/nonASCII/noninteger payloads refuse',()=>{
 });
 test('missing live mappings cannot produce acceptance',()=>{
  assert.equal(AX_MAPPINGS_READY,false);
+});
+
+test('reports a platform signature refusal without accepting a live actor', async () => {
+ const calls = [];
+ const accepted = async (...args) => { calls.push(args); };
+ assert.equal(await recoveryPreflightRefusal(() => 2000, accepted), 'GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE');
+ assert.deepEqual(calls, [['/usr/bin/codesign', ['--verify', '--strict', '-R', '=anchor apple', '/usr/bin/true'],
+  {timeout: 2000, maxBuffer: 4096}]]);
+ assert.equal(await recoveryPreflightRefusal(() => 2000, async () => { throw Error('local detail'); }),
+  'GUI_RECOVERY_SIGNATURE_UNAVAILABLE');
+ await assert.rejects(recoveryPreflightRefusal(() => 0, accepted), /gui_session_refused/);
+ assert.equal(calls.length, 1);
 });
 
 test('launcher helpers work without Node globals in the CUA runtime', async () => {

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { freshForeground, matchesProtectedSpend, nativeExportControl, nativeSavePanel, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
+import { freshForeground, matchesProtectedSpend, nativeExportControl, nativeKitPathField, nativeOpenSelection, nativeSavePanel, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground, waitForNativeKitPicker } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -413,4 +413,101 @@ test('identifies the native Save panel as a window or an attached sheet', () => 
   const ambiguous = unrelated + '\n1 sheet ID: save-panel\n2 standard window ID: save-panel';
   assert.throws(() => nativeSavePanel(ambiguous));
   assert.throws(() => nativeSavePanel(unrelated + '\n1 sheet ID: save-panel'));
+});
+
+
+test('requires the exact selected file in the native Open sheet', () => {
+  const kit = '/private/tmp/testnet4/gui-full.cubekit';
+  const row = '  37 text field (selected, settable) URL: file://' + kit + ', Value: gui-full.cubekit';
+  const ax = ['Window: "Open", App: COINCUBE QA.', '0 sheet ID: open-panel', row, '  78 button Open, ID: OKButton'].join('\n');
+  assert.equal(nativeOpenSelection(ax, kit), 78);
+  assert.throws(() => nativeOpenSelection(ax, '/private/tmp/other/gui-full.cubekit'));
+  assert.throws(() => nativeOpenSelection(ax.replace('(selected, settable)', '(settable)'), kit));
+  assert.throws(() => nativeOpenSelection(ax.replace('ID: open-panel', 'ID: save-panel'), kit));
+  assert.throws(() => nativeOpenSelection(ax + '\n' + row, kit));
+  assert.throws(() => nativeOpenSelection(ax.replace('  78 button', '78 button'), kit));
+  assert.throws(() => nativeOpenSelection(ax.replace(' URL: ', ' Description: URL: '), kit));
+  assert.throws(() => nativeOpenSelection(ax + '\n  79 sheet ID: GoToWindow', kit));
+
+});
+
+
+test('Go To Folder uses one field inside the bound sheet and reads back the exact path', () => {
+  const kit = '/private/tmp/testnet4/gui-full.cubekit';
+  const field = `2 text field (settable) Value: ${kit}, ID: PathTextField`;
+  const sheet = ['Window: "", App: COINCUBE QA.', '0 sheet ID: GoToWindow'].join('\n');
+  assert.equal(nativeKitPathField(sheet + '\n  ' + field, kit), 2);
+  assert.throws(() => nativeKitPathField(sheet + '\n' + field, kit));
+  assert.throws(() => nativeKitPathField(sheet + '\n  ' + field.replace(kit, kit + '.wrong'), kit));
+  assert.throws(() => nativeKitPathField(sheet + '\n  ' + field + '\n  ' + field.replace('2 ', '3 '), kit));
+});
+
+test('Go To Folder can be nested under the native Open panel', () => {
+  const kit = '/private/tmp/testnet4/gui-full.cubekit';
+  const panel = 'Window: "Open", App: COINCUBE QA.\n0 sheet ID: open-panel';
+  const sheet = '\n\t1 sheet ID: GoToWindow';
+  const field = `2 text field (settable) Value: ${kit}, ID: PathTextField`;
+  const ax = panel + sheet + '\n\t\t' + field;
+
+  assert.equal(nativeKitPathField(ax, kit), 2);
+  assert.throws(() => nativeKitPathField(ax.replace('ID: open-panel', 'ID: save-panel'), kit));
+  assert.throws(() => nativeKitPathField(panel + sheet + '\n\t' + field, kit));
+  assert.throws(() => nativeKitPathField(panel + '\n1 sheet ID: GoToWindow\n\t' + field, kit));
+});
+
+test('waits through a normal native foreground tick after the picker appears', async () => {
+  let elapsed = 0;
+  const clocks = {
+    wallNow: () => elapsed,
+    monotonicNow: () => elapsed,
+    pause: async milliseconds => { elapsed += milliseconds; },
+  };
+  const observe = async () => elapsed >= 200 ? 17 : null;
+  const select = target => { if (target === null) throw Error('not shown'); return target; };
+  const sample = async () => ({
+    written_unix_ms: Math.floor(elapsed / 400) * 400,
+    captured_unix_ms: Math.floor(elapsed / 400) * 400,
+    owns_foreground: true,
+    layout: {stage: 'restore_kit_file', chain: 'testnet4'},
+  });
+
+  assert.equal(await waitForNativeKitPicker(observe, sample, select, clocks), 17);
+  assert.equal(elapsed, 400);
+  elapsed = 0;
+  await assert.rejects(waitForNativeKitPicker(observe, async () => ({
+    ...await sample(), owns_foreground: false,
+  }), select, clocks), /UNVERIFIED/);
+  assert.equal(elapsed, 400);
+});
+
+
+test('a late foreground receipt cannot extend the native picker deadline', async () => {
+  let elapsed = 0;
+  await assert.rejects(waitForNativeKitPicker(async () => 17, async () => {
+    elapsed = 4001;
+    return {written_unix_ms: elapsed, captured_unix_ms: elapsed, owns_foreground: true,
+      layout: {stage: 'restore_kit_file', chain: 'testnet4'}};
+  }, value => value, {
+    wallNow: () => elapsed,
+    monotonicNow: () => elapsed,
+    pause: async milliseconds => { elapsed += milliseconds; },
+  }), /GUI_RECOVERY_NATIVE_PICKER_UNVERIFIED/);
+});
+
+test('a modal that changes during the native foreground wait refuses input', async () => {
+  let elapsed = 0;
+  let obsolete = false;
+  const observe = async () => (obsolete ? null : 17);
+  const select = target => { if (target === null) throw Error('picker changed'); return target; };
+  const sample = async () => {
+    if (elapsed >= 400) obsolete = true;
+    const captured = obsolete ? elapsed : 0;
+    return {written_unix_ms: captured, captured_unix_ms: captured, owns_foreground: true,
+      layout: {stage: 'restore_kit_file', chain: 'testnet4'}};
+  };
+  await assert.rejects(waitForNativeKitPicker(observe, sample, select, {
+    wallNow: () => elapsed,
+    monotonicNow: () => elapsed,
+    pause: async milliseconds => { elapsed += milliseconds; },
+  }), /picker changed/);
 });

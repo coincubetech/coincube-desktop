@@ -76,6 +76,8 @@ mod remote_catalog;
 pub(crate) mod restore_frame;
 mod restore_hub;
 mod restore_kit_file;
+#[cfg(all(feature = "integration-tests", target_os = "macos"))]
+pub(crate) const QA_RESTORE_KIT_FILE_CHOOSE_ID: &str = restore_kit_file::CHOOSE_ID;
 pub(crate) use launcher_catalog::LauncherSceneContext;
 pub use restore_kit_file::KitFileMessage;
 #[cfg(feature = "integration-tests")]
@@ -11462,10 +11464,13 @@ mod tests {
         drop(home.update(Message::View(ViewMessage::RestoreKitFile(
             KitFileMessage::Show,
         ))));
+        let file_stage = home.qa_public_recovery_stage();
         assert!(matches!(
-            home.qa_public_recovery_stage(),
+            file_stage,
             crate::qa_recovery_controls::Stage::RestoreKitFile
         ));
+        let file_controls = mapped_roles(file_stage, home.view()).await;
+        assert!(file_controls.contains(&"choose_kit_file"));
 
         // Blake2b's ordinary file row is disabled in the native view. Only
         // the Connect entry can start a Recovery Kit restore on that chain.
