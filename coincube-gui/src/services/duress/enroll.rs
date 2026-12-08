@@ -272,33 +272,42 @@ pub fn validate_duress_pin_with_decoy(
     if require_regular_pin {
         validate_duress_pin(duress_pin, confirm, regular_pin)?;
     } else {
-        if duress_pin.is_empty() {
-            return Err("Enter a duress PIN.".to_string());
-        }
-        if duress_pin.len() != 4 {
-            return Err("Duress PIN must be exactly 4 digits.".to_string());
-        }
-        if !duress_pin.chars().all(|c| c.is_ascii_digit()) {
-            return Err("Duress PIN must contain only digits.".to_string());
-        }
-        if duress_pin != confirm {
-            return Err("The duress PINs don't match.".to_string());
-        }
-        if let Some(regular) = regular_pin {
-            if too_similar(duress_pin, regular) {
-                return Err(
-                    "That duress PIN is too close to this Cube's unlock PIN. Under pressure you \
-                     could type one meaning the other. Choose something clearly different."
-                        .to_string(),
-                );
-            }
-        }
+        validate_local_arm_pin(duress_pin, confirm, regular_pin)?;
     }
     if let Some(decoy) = decoy_pin.filter(|p| !p.is_empty()) {
         if too_similar(duress_pin, decoy) {
             return Err(
                 "That duress PIN is too close to your Decoy Cube's unlock PIN. Under pressure \
                  you could type one meaning the other. Choose something clearly different."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_local_arm_pin(
+    duress_pin: &str,
+    confirm: &str,
+    regular_pin: Option<&str>,
+) -> Result<(), String> {
+    if duress_pin.is_empty() {
+        return Err("Enter a duress PIN.".to_string());
+    }
+    if duress_pin.len() != 4 {
+        return Err("Duress PIN must be exactly 4 digits.".to_string());
+    }
+    if !duress_pin.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Duress PIN must contain only digits.".to_string());
+    }
+    if duress_pin != confirm {
+        return Err("The duress PINs don't match.".to_string());
+    }
+    if let Some(regular) = regular_pin {
+        if too_similar(duress_pin, regular) {
+            return Err(
+                "That duress PIN is too close to this Cube's unlock PIN. Under pressure you \
+                 could type one meaning the other. Choose something clearly different."
                     .to_string(),
             );
         }

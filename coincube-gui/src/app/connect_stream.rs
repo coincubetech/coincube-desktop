@@ -539,15 +539,7 @@ impl App {
                 if st.decoy_session_active {
                     if unlock_at.is_some() {
                         st.unlock_at = unlock_at;
-                        for attempt in 1..=3 {
-                            match st.save(&root) {
-                                Ok(()) => break,
-                                Err(e) => log::warn!(
-                                    "[CONNECT GRPC] persist decoy unlock_at \
-                                     attempt {attempt}/3 failed: {e}"
-                                ),
-                            }
-                        }
+                        Self::persist_stream_duress_state(&root, &st, "decoy unlock_at");
                     }
                     return false;
                 }
@@ -565,15 +557,7 @@ impl App {
                 // flow with Cube data intact while the server is still in
                 // duress. The DuressLockRemote handler re-persists as a
                 // final backstop tied to the UI lock.
-                for attempt in 1..=3 {
-                    match st.save(&root) {
-                        Ok(()) => break,
-                        Err(e) => log::warn!(
-                            "[CONNECT GRPC] persist remote duress state \
-                             attempt {attempt}/3 failed: {e}"
-                        ),
-                    }
-                }
+                Self::persist_stream_duress_state(&root, &st, "remote duress state");
                 true
             },
             |should_lock| {
@@ -584,6 +568,21 @@ impl App {
                 }
             },
         )
+    }
+
+    fn persist_stream_duress_state(
+        root: &std::path::Path,
+        state: &crate::services::duress::DuressLocalState,
+        label: &str,
+    ) {
+        for attempt in 1..=3 {
+            match state.save(root) {
+                Ok(()) => break,
+                Err(e) => {
+                    log::warn!("[CONNECT GRPC] persist {label} attempt {attempt}/3 failed: {e}")
+                }
+            }
+        }
     }
 
     /// The Connect user id of the account this App's stream runs on: the
