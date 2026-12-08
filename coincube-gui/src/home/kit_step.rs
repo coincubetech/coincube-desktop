@@ -38,7 +38,7 @@ use coincube_ui::{
     icon,
     locale::Text as CopyText,
     theme,
-    widget::{CheckBox, Column, Container, Element, Row},
+    widget::{CheckBox, Column, ColumnExt, Container, Element, Row},
 };
 use iced::{
     widget::{progress_bar, Id, Space, TextInput},
@@ -538,6 +538,14 @@ impl KitFlow {
         &mut self,
         name: String,
     ) -> Option<impl std::future::Future<Output = Result<Option<String>, ()>>> {
+        self.begin_file_save_with(name, write_kit_file)
+    }
+
+    pub(crate) fn begin_file_save_with(
+        &mut self,
+        name: String,
+        write: fn(&Path, &[u8]) -> std::io::Result<()>,
+    ) -> Option<impl std::future::Future<Output = Result<Option<String>, ()>>> {
         if self.busy() {
             return None;
         }
@@ -563,7 +571,7 @@ impl KitFlow {
             };
             let path = handle.path().to_path_buf();
             let folder = folder_label(&path);
-            tokio::task::spawn_blocking(move || write_kit_file(&path, &bytes))
+            tokio::task::spawn_blocking(move || write(&path, &bytes))
                 .await
                 .map_err(|_| ())?
                 .map_err(|e| {
@@ -790,9 +798,13 @@ impl KitView<'_> {
 pub(crate) const KIT_BACK_ID: &str = "tenshu.create:kit-back";
 pub(crate) const KIT_CANCEL_ID: &str = "tenshu.create:kit-cancel";
 pub(crate) const KIT_PRIMARY_ID: &str = "tenshu.create:kit-primary";
+pub(crate) const KIT_PASSWORD_ID: &str = "tenshu.create:kit-password";
+pub(crate) const KIT_CONFIRM_ID: &str = "tenshu.create:kit-confirm";
+#[cfg(all(feature = "integration-tests", target_os = "macos"))]
+pub(crate) const KIT_ACK_ID: &str = "tenshu.create:kit-ack";
 const KIT_PASSWORD_ROW_ID: &str = "tenshu.create:kit-password-row";
 const KIT_CONNECT_ID: &str = "tenshu.create:kit-connect";
-const KIT_FILE_ID: &str = "tenshu.create:kit-file";
+pub(crate) const KIT_FILE_ID: &str = "tenshu.create:kit-file";
 const KIT_AGAIN_ID: &str = "tenshu.create:kit-again";
 
 fn flow<M: KitHostMessage>(msg: KitFlowMessage) -> M {
@@ -1051,6 +1063,30 @@ fn old_file_note<'a, M: 'a>(view: &KitView<'a>) -> Option<Element<'a, M>> {
         .then(|| design::caption(CopyText::VaultKitOldFile.get()).into())
 }
 
+fn saved_password_kit_control<'a, M: KitHostMessage>(kit: &KitFlow) -> Element<'a, M> {
+    let both = kit.connect_saved() && kit.file_saved();
+    let saved = if both {
+        CopyText::KitSavedBothWays
+    } else if kit.connect_saved() {
+        CopyText::KitSavedToConnect
+    } else {
+        CopyText::KitSavedAsFile
+    };
+    let mut control = Row::new()
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .push(status(saved));
+    // Nothing else to offer once both are kept, or once the file is
+    // kept and Connect refused this Cube.
+    if !both && !(kit.file_saved() && kit.connect.refused()) {
+        control = control.push(
+            button::link(None, CopyText::KitSaveAnotherWay.get())
+                .on_press(flow(KitFlowMessage::ChooseWhereToKeep)),
+        );
+    }
+    control.into()
+}
+
 /// Pro and Estate: the Password Recovery Kit, before and after it is kept.
 fn save<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
     let kit = view.kit;
@@ -1065,27 +1101,7 @@ fn save<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
     );
     let update = view.mode.updates_kit();
     let (lines, control): (Vec<Element<'a, M>>, Element<'a, M>) = if any {
-        let both = kit.connect_saved() && kit.file_saved();
-        let saved = if both {
-            CopyText::KitSavedBothWays
-        } else if kit.connect_saved() {
-            CopyText::KitSavedToConnect
-        } else {
-            CopyText::KitSavedAsFile
-        };
-        let mut control = Row::new()
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .push(status(saved));
-        // Nothing else to offer once both are kept, or once the file is
-        // kept and Connect refused this Cube.
-        if !both && !(kit.file_saved() && kit.connect.refused()) {
-            control = control.push(
-                button::link(None, CopyText::KitSaveAnotherWay.get())
-                    .on_press(flow(KitFlowMessage::ChooseWhereToKeep)),
-            );
-        }
-        (Vec::new(), control.into())
+        (Vec::new(), saved_password_kit_control(kit))
     } else if sealed {
         (
             vec![design::caption(CopyText::KitPasswordSetNotSaved.get()).into()],
@@ -1162,31 +1178,7 @@ fn save<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
         .into()
 }
 
-fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
-    let pw = view.password;
-    let (strength, _) = recovery::score_password(pw, &[]);
-    let strong = password_strong_enough(pw);
-    let typed = !pw.is_empty();
-    let mismatch = !view.confirm.is_empty() && pw.as_str() != view.confirm.as_str();
-    let ready = password_ready(pw, view.confirm, view.acknowledged);
-    let show = view.kit.show_password;
-
-    let input = TextInput::new("", pw.as_str())
-        .on_input(|value| M::password(RecoveryKitMessage::PasswordChanged(Zeroizing::new(value))))
-        .secure(!show)
-        .size(14)
-        .padding([10, 12])
-        .width(Length::Fill)
-        .style(move |t, s| theme::design::control::field(t, s, 8.0, typed && !strong));
-    let toggle = button::link(
-        None,
-        if show {
-            CopyText::KitPwHide.get()
-        } else {
-            CopyText::KitPwShow.get()
-        },
-    )
-    .on_press(flow(KitFlowMessage::ToggleShowPassword));
+fn password_strength_caption<'a, M: KitHostMessage>(typed: bool, strong: bool) -> Row<'a, M> {
     let strength_word = if strong {
         CopyText::KitPwStrong
     } else {
@@ -1205,7 +1197,37 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
             toned(line, Tone::Bad)
         });
     }
-    let mut fields = Column::new()
+    caps
+}
+
+fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
+    let pw = view.password;
+    let (strength, _) = recovery::score_password(pw, &[]);
+    let strong = password_strong_enough(pw);
+    let typed = !pw.is_empty();
+    let mismatch = !view.confirm.is_empty() && pw.as_str() != view.confirm.as_str();
+    let ready = password_ready(pw, view.confirm, view.acknowledged);
+    let show = view.kit.show_password;
+
+    let input = TextInput::new("", pw.as_str())
+        .id(KIT_PASSWORD_ID)
+        .on_input(|value| M::password(RecoveryKitMessage::PasswordChanged(Zeroizing::new(value))))
+        .secure(!show)
+        .size(14)
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(move |t, s| theme::design::control::field(t, s, 8.0, typed && !strong));
+    let toggle = button::link(
+        None,
+        if show {
+            CopyText::KitPwHide.get()
+        } else {
+            CopyText::KitPwShow.get()
+        },
+    )
+    .on_press(flow(KitFlowMessage::ToggleShowPassword));
+    let caps = password_strength_caption::<M>(typed, strong);
+    let fields = Column::new()
         .spacing(6)
         .push(design::label(CopyText::RecoveryPassword.get()))
         .push(
@@ -1225,24 +1247,21 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
                     style
                 }),
         )
-        .push(caps);
-    if typed && !strong {
-        fields = fields.push(toned(CopyText::KitPwWeak.get(), Tone::Bad));
-    }
+        .push(caps)
+        .push_maybe((typed && !strong).then(|| toned(CopyText::KitPwWeak.get(), Tone::Bad)));
     let confirm = TextInput::new("", view.confirm.as_str())
+        .id(KIT_CONFIRM_ID)
         .on_input(|value| M::password(RecoveryKitMessage::ConfirmChanged(Zeroizing::new(value))))
         .secure(!show)
         .size(14)
         .padding([10, 12])
         .width(Length::Fill)
         .style(move |t, s| theme::design::control::field(t, s, 8.0, mismatch));
-    fields = fields
+    let fields = fields
         .push(Space::new().height(6))
         .push(design::label(CopyText::ConfirmRecoveryPassword.get()))
-        .push(confirm);
-    if mismatch {
-        fields = fields.push(toned(CopyText::PasswordsDonTMatch.get(), Tone::Bad));
-    }
+        .push(confirm)
+        .push_maybe(mismatch.then(|| toned(CopyText::PasswordsDonTMatch.get(), Tone::Bad)));
 
     let (heading, tip, detail, submit) = if view.mode.updates_kit() {
         (
@@ -1259,21 +1278,23 @@ fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
             CopyText::KitPwCreate,
         )
     };
+    let acknowledgement = CheckBox::new(view.acknowledged)
+        .label(CopyText::IVeWrittenItDown.get())
+        .on_toggle(|v| M::password(RecoveryKitMessage::AcknowledgeToggled(v)))
+        .text_size(14)
+        .size(18)
+        .spacing(10)
+        .style(theme::checkbox::primary);
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    let acknowledgement =
+        Container::new(acknowledgement).id(iced::advanced::widget::Id::new(KIT_ACK_ID));
     let mut column = Column::new()
         .spacing(12)
         .push(crumb(view.mode, Some(CopyText::KitStepOf1)))
         .push(title(heading, Some(tip)))
         .push(body(detail.get()))
         .push(fields)
-        .push(
-            CheckBox::new(view.acknowledged)
-                .label(CopyText::IVeWrittenItDown.get())
-                .on_toggle(|v| M::password(RecoveryKitMessage::AcknowledgeToggled(v)))
-                .text_size(14)
-                .size(18)
-                .spacing(10)
-                .style(theme::checkbox::primary),
-        );
+        .push(acknowledgement);
     if let Some(error) = view.kit.error {
         column = column.push(alert(
             match error {

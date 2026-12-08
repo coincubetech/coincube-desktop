@@ -1,12 +1,12 @@
 # Desktop Recovery Kit GUI suite — draft, blocked
 
 This is a separate pre-broadcast suite for Bitcoin Testnet4 and Bitcoin Blake2b
-Testnet4. It is **not currently a runnable real GUI acceptance test**. PR #1174
-(head `9e9a1f25995b4be9a6ab188240a2bf92d5f3209b`) is not integrated in the
-pinned source. The session-bound `CuaWorker` adapter, fixture-only Keychain
-isolator and approved two-chain funding integration are not implemented. The
-CLI exits BLOCKED instead of accepting imported receipts or executing a
-user-supplied driver command. Offline selftests never establish GUI acceptance.
+Testnet4. The pinned recovery prerequisite is present on Desktop master.
+The reviewed startup path uses the `coincube-desktop` origin and an
+authenticated connection to the original CUA parent. The current parent
+refuses startup with `GUI_RECOVERY_AX_MAPPINGS_UNAVAILABLE` because the live stage
+mappings and fixture-only Keychain isolator have yet to be connected. Offline
+self-tests never establish GUI acceptance.
 
 The product MCP interface does not provide this full GUI lifecycle. Native
 proposal execution, synthetic wallet UTXOs and direct signer calls cannot replace
@@ -16,18 +16,46 @@ session API; this suite does not authorize AppleScript or CGEvent substitutes.
 ## Intended invocation and gates
 
 Copy `gui.example.json` into protected local storage, pin the exact reviewed
-source/app receipt and use a new private run directory:
+source and use a new private run directory. The prototype build places its
+signed QA bundle and its private `build.json` receipt under
+`tests/e2e/.local/gui-app` in the selected checkout. The coordinator requires
+that fixed path and checks signed-byte identity. Live stages additionally need
+a reviewed source-bound build. A matching local receipt supplies a revision
+claim, while codesign establishes the binary signature:
 
 ```sh
 tests/e2e/run --qa-gui-recovery --qa-gui-config /private/gui.json --qa-gui-run-dir /private/gui-run
 ```
 
-`--qa-flow` requires both GUI flags plus the existing strict mobile `--qa-config`
-and `--qa-run-dir`. It runs this GUI suite first, stops on any nonzero result,
-and only then invokes the unchanged strict mobile flow. Direct `--qa-fresh`
-continues to select the mobile suite independently. GUI and mobile run directories
-must be separate and not nested. GUI cases never broadcast; this does not change
-the mobile flow's separately authorized broadcast acceptance.
+The aggregate `--qa-flow` entry point accepts the two GUI flags, the existing
+strict Android `--qa-config` and `--qa-run-dir`, and a private
+`--qa-recovered-nodes` file with `--qa-confirm`. Use separate non-nested run
+directories. The nodes file maps each chain name (`testnet4` and
+`bitcoin-blake2b-testnet4`) to an explicit loopback RPC `url` and absolute
+`cookie_file` path. Each node must pass its post-fork checkpoint and independent
+readback checks.
+
+Aggregate signing requires the authenticated Desktop session to attest the
+same Cube, Vault and Pixel route at creation and export. It verifies the
+restored Master signature and exact funded self-transfer before opening a
+Connect session. It then requires the existing secure USB approval flow and
+an exact two-signature result before broadcasting. The mobile stage attempts
+both dispatches before waiting for either public observer. A failed Desktop case or a
+missing route stops before mobile signing. An eligible recovered actor records
+`https://api.coincube.io` as the explicit `api_base_url` when it saves the Connect
+credential. A missing or null issuer leaves the origin ambiguous and blocks both
+handoff consumers before an authenticated HTTP request. The CUA launcher's optional `recovered` object
+selects the aggregate command with `mobile_config`, `mobile_directory`,
+`nodes_config` and `confirm: true`. Live aggregate acceptance still requires
+the reviewed protected Desktop actor to produce the handoff evidence. Direct `--qa-fresh` still selects the independent
+mobile suite and creates a separate Cube and spend.
+
+If the process exits during chain verification, use `--qa-recovered-readback`
+with the original GUI flags, mobile flags and node file. It only verifies
+saved dispatches, so it can complete txid lookups after the Pixel has been
+disconnected. Each successful observation is retained. The command succeeds
+only when both dispatches have been verified. It never sends another
+transaction.
 
 The hardcoded prerequisite is deliberately conservative: a squash/replacement
 merge requires a reviewed prerequisite update. Missing dependencies, drivers,
@@ -35,8 +63,19 @@ network access or recognized funding remain BLOCKED, never PASS.
 
 ## Required real worker implementation
 
-The reserved adapter has no callable CLI override or receipt-import interface.
-Before enabling it, implement and independently review these requirements:
+The session-only launcher accepts a private configuration and the exact
+clean Desktop checkout that contains the runner. The parent supplies a 32-byte
+authentication key on inherited file descriptor 3 and opens an unnamed local
+stream on descriptor 4. The CUA runtime can pass these descriptors directly to
+its child without opening a listener. Both sides verify bounded, sequenced HMAC
+frames and the original wall and monotonic deadlines. The Python worker refuses
+live acceptance even if an authenticated peer sends a success response.
+A failure closes the session and retains pending intent for reconciliation.
+The standalone runner reports `GUI_RECOVERY_CUA_UNAVAILABLE` without the
+inherited descriptors. The launcher cannot import a prior run or call an
+external driver command from configuration.
+
+Completing the live worker requires these actual-execution steps:
 
 * Bind a fresh coordinator challenge to one live CUA session, exact source
   revision and a signed, independently verified executable/build receipt. Verify
@@ -109,16 +148,37 @@ they are neither imported nor counted as a fresh two-chain GUI acceptance run.
 
 ### Current CUA capability boundary
 
-The documented native API exposes `setValue(index, value: string)`,
-`typeText(text: string)`, `paste(text: string)`, key presses and observations.
-It exposes no opaque secret-reference input, Keychain lookup or protected-file
-reader/transport. A chat can drive public GUI steps, but a protected random PIN
-cannot currently be loaded into those string arguments through a documented
-secret handle. No unsupported Codex IPC, internal token discovery or runtime
-filesystem assumption is part of this design. The owner has explicitly authorized creation and storage of disposable QA PINs;
-that scope does not require a new permission prompt. The missing supported opaque
-secret-input and protected artifact transport capabilities remain concrete
-blockers to unattended operation, not a completed adapter.
+The real CUA runtime has passed a public-probe test with a private inherited
+child pipe. The scoped password action accepts a credential buffer only after
+the signed restored profile, focused field, expected Cube and chain match.
+For a local kit it also checks the hash of the selected encrypted file. The
+driver clears its buffer after typing and requires the app to show that the
+selected Cube's full kit opened. The observation exposes no AX contents or
+credential bytes. For Blake2b, the native restore reports a SHA-256 digest of
+the encrypted seed and descriptor exactly as downloaded, in that order with a
+NUL delimiter. The strict runner compares the digest to the ciphertext pair
+captured during the original backup.
+
+The protected password action accepts only the disposable credential provider
+for that chain's case directory. It uses the existing source-pinned, team-signed
+native companion and macOS Data Protection Keychain. Credentials and the
+session capability travel over bounded anonymous pipes. Signed host validation
+completed on both chains. This host's protected CUA runtime denied signature
+verification, access to the signed helper's Keychain operation and a probe of
+a private Unix socket. The current provider's capability lives in the running
+session. Funding requires a recoverable locator and a supported way to invoke
+the signed companion from the protected GUI session.
+
+Desktop Continue must reach the PIN screen for the same proven Cube. The
+export action is scoped to the saved one-input self-transfer selected in the
+restored Vault. It checks the native Save dialog and returns a digest of the
+private exported file for the strict coordinator to recheck. The authenticated
+session still needs credential transport, fixture creation and isolation,
+PIN and installer completion, and the live sign/export orchestration before
+it can accept a run.
+The protected export reply can carry a digest of the app's production issuer
+receipt. Both handoff consumers check that receipt against the current bearer
+and chain before making authenticated requests.
 
 The verifier intentionally accepts only a one-input, one-output self-transfer
 sweep: fund exactly one recognized fixture coin, choose the GUI self-transfer

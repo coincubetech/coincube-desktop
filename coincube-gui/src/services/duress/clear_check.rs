@@ -229,6 +229,25 @@ impl Answer {
     }
 }
 
+/// A saved token can appear in the keyring and in several cache entries.
+#[derive(Default)]
+struct SessionAttempts {
+    asked: HashSet<String>,
+    refreshed: HashSet<String>,
+}
+
+impl SessionAttempts {
+    fn try_refresh(&mut self, token: &str) -> bool {
+        !token.trim().is_empty() && self.refreshed.insert(token.to_owned())
+    }
+
+    fn note_rotated_token(&mut self, login: &LoginResponse) {
+        if !login.refresh_token.trim().is_empty() {
+            self.refreshed.insert(login.refresh_token.clone());
+        }
+    }
+}
+
 async fn recorded_account_check(
     datadir: &CoincubeDirectory,
     account_id: &str,
@@ -237,63 +256,22 @@ async fn recorded_account_check(
     issuer: Option<&str>,
     on_keyring_refresh: impl Fn(&LoginResponse),
 ) -> Option<bool> {
-    // One question per token: the keyring's session is usually also saved in
-    // a folder, and the same account may be saved in several folders.
-    let mut asked: HashSet<String> = HashSet::new();
-    let mut refreshed: HashSet<String> = HashSet::new();
-
-    if let Some(session) = keyring {
-        if session.user_id.to_string() == account_id {
-            let mut try_refresh = true;
-            if !session.access_token.is_empty() && asked.insert(session.access_token.clone()) {
-                let client = client_for(api_base_url, &session.access_token);
-                match ask_duress_state(&client).await {
-                    Answer::Active(active) => return Some(active),
-                    Answer::Refused => {}
-                    Answer::Unavailable => return None,
-                }
-            } else if !session.access_token.is_empty() {
-                try_refresh = false;
-            }
-            if try_refresh
-                && !session.refresh_token.trim().is_empty()
-                && refreshed.insert(session.refresh_token.clone())
-            {
-                match CoincubeClient::with_base_url(api_base_url.to_string())
-                    .refresh_login(&session.refresh_token)
-                    .await
-                {
-                    Ok(login)
-                        if !login.token.is_empty() && login.user.id.to_string() == account_id =>
-                    {
-                        let login = normalize_refreshed_login(login, &session.refresh_token);
-                        on_keyring_refresh(&login);
-                        sync_refreshed_token_in_caches(
-                            datadir,
-                            issuer,
-                            &session.refresh_token,
-                            &login,
-                        )
-                        .await;
-                        if !login.refresh_token.trim().is_empty() {
-                            refreshed.insert(login.refresh_token.clone());
-                        }
-                        if asked.insert(login.token.clone()) {
-                            let client = client_for(api_base_url, &login.token);
-                            match ask_duress_state(&client).await {
-                                Answer::Active(active) => return Some(active),
-                                Answer::Refused => {}
-                                Answer::Unavailable => return None,
-                            }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => match Answer::from_err(&e) {
-                        Answer::Refused => {}
-                        Answer::Unavailable | Answer::Active(_) => return None,
-                    },
-                }
-            }
+    let mut attempts = SessionAttempts::default();
+    if let Some(session) = keyring.filter(|session| session.user_id.to_string() == account_id) {
+        match ask_keyring_session(
+            datadir,
+            account_id,
+            session,
+            api_base_url,
+            issuer,
+            on_keyring_refresh,
+            &mut attempts,
+        )
+        .await
+        {
+            Answer::Active(active) => return Some(active),
+            Answer::Refused => {}
+            Answer::Unavailable => return None,
         }
     }
 
@@ -308,8 +286,7 @@ async fn recorded_account_check(
             account_id,
             api_base_url,
             issuer,
-            &mut asked,
-            &mut refreshed,
+            &mut attempts,
         )
         .await
         {
@@ -321,92 +298,159 @@ async fn recorded_account_check(
     None
 }
 
+async fn ask_keyring_session(
+    datadir: &CoincubeDirectory,
+    account_id: &str,
+    session: KeyringSession,
+    api_base_url: &str,
+    issuer: Option<&str>,
+    on_refresh: impl Fn(&LoginResponse),
+    attempts: &mut SessionAttempts,
+) -> Answer {
+    if !session.access_token.is_empty() {
+        if !attempts.asked.insert(session.access_token.clone()) {
+            return Answer::Refused;
+        }
+        let answer = ask_duress_state(&client_for(api_base_url, &session.access_token)).await;
+        if !matches!(answer, Answer::Refused) {
+            return answer;
+        }
+    }
+    if !attempts.try_refresh(&session.refresh_token) {
+        return Answer::Refused;
+    }
+
+    let login = match CoincubeClient::with_base_url(api_base_url.to_string())
+        .refresh_login(&session.refresh_token)
+        .await
+    {
+        Ok(login) if !login.token.is_empty() && login.user.id.to_string() == account_id => login,
+        Ok(_) => return Answer::Refused,
+        Err(e) => return Answer::from_err(&e),
+    };
+
+    let login = normalize_refreshed_login(login, &session.refresh_token);
+    on_refresh(&login);
+    sync_refreshed_token_in_caches(datadir, issuer, &session.refresh_token, &login).await;
+    attempts.note_rotated_token(&login);
+    ask_refreshed_session(api_base_url, &login, attempts).await
+}
+
 async fn ask_cached_accounts(
     datadir: &CoincubeDirectory,
     cache: &ConnectCache,
     account_id: &str,
     api_base_url: &str,
     issuer: Option<&str>,
-    asked: &mut HashSet<String>,
-    refreshed: &mut HashSet<String>,
+    attempts: &mut SessionAttempts,
 ) -> Answer {
     for account in accounts_active_first(cache) {
         // Another host's session is never presented to this one.
         if !account.issued_by(issuer) {
             continue;
         }
-        let token = &account.tokens.access_token;
-        let try_refresh = if !token.is_empty() {
-            if asked.insert(token.clone()) {
-                let client = client_for(api_base_url, token);
-                // The file stores no user id: look the session's account up with
-                // the session itself before trusting anything it says.
-                match client.get_user().await {
-                    Ok(user) if user.id.to_string() == account_id => {
-                        let answer = ask_duress_state(&client).await;
-                        if !matches!(answer, Answer::Refused) {
-                            return answer;
-                        }
-                        true
-                    }
-                    Ok(_) => continue,
-                    Err(e) if e.is_auth_error() => true,
-                    Err(e) => match Answer::from_lookup_err(&e) {
-                        Answer::Refused => continue,
-                        _ => return Answer::Unavailable,
-                    },
-                }
-            } else {
-                // Access token was already refused elsewhere (e.g. keyring
-                // without a refresh token); still allow this entry's refresh
-                // token if present.
-                true
-            }
-        } else {
-            true
-        };
-
-        if try_refresh
-            && !account.tokens.refresh_token.trim().is_empty()
-            && refreshed.insert(account.tokens.refresh_token.clone())
+        match ask_cached_access(
+            account_id,
+            api_base_url,
+            &account.tokens.access_token,
+            attempts,
+        )
+        .await
         {
-            match CoincubeClient::with_base_url(api_base_url.to_string())
-                .refresh_login(&account.tokens.refresh_token)
-                .await
-            {
-                Ok(login) if !login.token.is_empty() => {
-                    let login = normalize_refreshed_login(login, &account.tokens.refresh_token);
-                    sync_refreshed_token_in_caches(
-                        datadir,
-                        issuer,
-                        &account.tokens.refresh_token,
-                        &login,
-                    )
-                    .await;
-                    if !login.refresh_token.trim().is_empty() {
-                        refreshed.insert(login.refresh_token.clone());
-                    }
-                    if login.user.id.to_string() != account_id {
-                        continue;
-                    }
-                    if !asked.insert(login.token.clone()) {
-                        continue;
-                    }
-                    let client = client_for(api_base_url, &login.token);
-                    let answer = ask_duress_state(&client).await;
-                    if !matches!(answer, Answer::Refused) {
-                        return answer;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => match Answer::from_lookup_err(&e) {
-                    Answer::Refused => continue,
-                    _ => return Answer::Unavailable,
-                },
-            }
+            CachedAccess::Skip => continue,
+            CachedAccess::Resolved(answer) => return answer,
+            CachedAccess::Refresh => {}
+        }
+        let answer = ask_cached_refresh(
+            datadir,
+            account_id,
+            api_base_url,
+            issuer,
+            &account.tokens.refresh_token,
+            attempts,
+        )
+        .await;
+        if !matches!(answer, Answer::Refused) {
+            return answer;
         }
     }
     Answer::Refused
+}
+
+enum CachedAccess {
+    Skip,
+    Resolved(Answer),
+    Refresh,
+}
+
+async fn ask_cached_access(
+    account_id: &str,
+    api_base_url: &str,
+    token: &str,
+    attempts: &mut SessionAttempts,
+) -> CachedAccess {
+    // An earlier session may have refused this access token without having
+    // this entry's refresh token.
+    if token.is_empty() || !attempts.asked.insert(token.to_owned()) {
+        return CachedAccess::Refresh;
+    }
+
+    let client = client_for(api_base_url, token);
+    // The file stores no user id. Verify the session's account before
+    // trusting its report about duress.
+    match client.get_user().await {
+        Ok(user) if user.id.to_string() == account_id => match ask_duress_state(&client).await {
+            Answer::Refused => CachedAccess::Refresh,
+            answer => CachedAccess::Resolved(answer),
+        },
+        Ok(_) => CachedAccess::Skip,
+        Err(e) if e.is_auth_error() => CachedAccess::Refresh,
+        Err(e) => match Answer::from_lookup_err(&e) {
+            Answer::Refused => CachedAccess::Skip,
+            _ => CachedAccess::Resolved(Answer::Unavailable),
+        },
+    }
+}
+
+async fn ask_cached_refresh(
+    datadir: &CoincubeDirectory,
+    account_id: &str,
+    api_base_url: &str,
+    issuer: Option<&str>,
+    refresh_token: &str,
+    attempts: &mut SessionAttempts,
+) -> Answer {
+    if !attempts.try_refresh(refresh_token) {
+        return Answer::Refused;
+    }
+
+    let login = match CoincubeClient::with_base_url(api_base_url.to_string())
+        .refresh_login(refresh_token)
+        .await
+    {
+        Ok(login) if !login.token.is_empty() => login,
+        Ok(_) => return Answer::Refused,
+        Err(e) => return Answer::from_lookup_err(&e),
+    };
+
+    let login = normalize_refreshed_login(login, refresh_token);
+    sync_refreshed_token_in_caches(datadir, issuer, refresh_token, &login).await;
+    attempts.note_rotated_token(&login);
+    if login.user.id.to_string() != account_id {
+        return Answer::Refused;
+    }
+    ask_refreshed_session(api_base_url, &login, attempts).await
+}
+
+async fn ask_refreshed_session(
+    api_base_url: &str,
+    login: &LoginResponse,
+    attempts: &mut SessionAttempts,
+) -> Answer {
+    if !attempts.asked.insert(login.token.clone()) {
+        return Answer::Refused;
+    }
+    ask_duress_state(&client_for(api_base_url, &login.token)).await
 }
 
 /// Preserves `previous_refresh_token` when a refresh response omits or blanks

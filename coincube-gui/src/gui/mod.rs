@@ -1184,6 +1184,10 @@ pub enum Key {
 pub enum Message {
     CtrlC,
     Tick,
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    QaRecoveryProbe,
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    QaRecoveryLayout(u64, crate::qa_recovery_controls::Layout),
     FontLoaded(Result<(), iced::font::Error>),
     Pane(pane_grid::Pane, pane::Message),
     KeyPressed(Key),
@@ -1724,6 +1728,10 @@ impl GUI {
     }
 
     pub fn title(&self) -> String {
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if let Some(title) = crate::qa_recovery_controls::title() {
+            return title.to_owned();
+        }
         match cfg!(debug_assertions) {
             true => format!("COINCUBE v{} (development)", env!("CARGO_PKG_VERSION")),
             false => format!("COINCUBE v{}", env!("CARGO_PKG_VERSION")),
@@ -2625,6 +2633,13 @@ impl GUI {
     /// compared must stay English: build it in `Language::English` or keep it
     /// a code and localize it at display.
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if !matches!(
+            &message,
+            Message::QaRecoveryProbe | Message::QaRecoveryLayout(..)
+        ) {
+            crate::qa_recovery_controls::invalidate_layout();
+        }
         let (language, worldview) = (self.language(), self.worldview());
         coincube_ui::locale::render_in(language, || {
             coincube_ui::worldview_copy::render_in(worldview, || self.update_in_language(message))
@@ -4722,6 +4737,59 @@ impl GUI {
             }
             Message::ConnectSheet(message) => self.connect_sheet_message(message),
             Message::Tick => self.handle_tick(),
+            #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+            Message::QaRecoveryProbe => {
+                let generation = crate::qa_recovery_controls::layout_generation();
+                let (stage, chain) = self.qa_public_recovery_view();
+                let protected_kit = self.qa_protected_kit();
+                let (stage, chain, kit_restore, pin_cube) = match protected_kit {
+                    Some((chain, kit)) => (kit.stage(), Some(chain), Some(kit), None),
+                    None => match self.qa_restore_pin_cube() {
+                        Some((chain, cube)) => (
+                            crate::qa_recovery_controls::Stage::RestorePinSetup,
+                            Some(chain),
+                            None,
+                            Some(cube),
+                        ),
+                        None => (stage, chain, None, None),
+                    },
+                };
+                let spend_export = self.qa_restored_spend_export();
+                let (stage, chain, spend_export) = match spend_export {
+                    Some((chain, spend)) => (
+                        crate::qa_recovery_controls::Stage::RestoreSpendExport,
+                        Some(chain),
+                        Some(spend),
+                    ),
+                    None => (stage, chain, None),
+                };
+                let preferences = self.preferences.accepted().map(|accepted| {
+                    (
+                        accepted.preferences.developer_mode,
+                        accepted.preferences.bitcoin_blake2b_beta,
+                    )
+                });
+                crate::qa_recovery_controls::collect(
+                    stage,
+                    self.scale_factor(),
+                    preferences,
+                    chain,
+                    kit_restore,
+                    pin_cube,
+                    spend_export,
+                )
+                .map(move |layout| Message::QaRecoveryLayout(generation, layout))
+            }
+            #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+            Message::QaRecoveryLayout(generation, layout) => {
+                if generation != crate::qa_recovery_controls::layout_generation() {
+                    return Task::none();
+                }
+                if let Err(error) = crate::qa_recovery_controls::publish(layout) {
+                    tracing::warn!(%error, "Could not publish public QA control layout");
+                }
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -4760,6 +4828,13 @@ impl GUI {
                 }
             }),
         ];
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if crate::qa_recovery_controls::active() {
+            vec.push(
+                iced::time::every(crate::qa_recovery_controls::INTERVAL)
+                    .map(|_| Message::QaRecoveryProbe),
+            );
+        }
         let visible_pane = self
             .panes
             .iter()
@@ -4783,7 +4858,96 @@ impl GUI {
             Some(until) if Instant::now() < until => zoom_pill(self.current_zoom()),
             _ => iced::widget::Space::new().into(),
         };
-        iced::widget::stack![self.screen(), pill].into()
+        let screen = iced::widget::stack![self.screen(), pill].into();
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if crate::qa_recovery_controls::active() {
+            return crate::qa_recovery_controls::view(screen);
+        }
+        screen
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_public_recovery_view(
+        &self,
+    ) -> (crate::qa_recovery_controls::Stage, Option<&'static str>) {
+        use crate::qa_recovery_controls::Stage;
+        let tab = self
+            .visible_pane()
+            .and_then(|(_, pane)| pane.tabs.get(pane.focused_tab));
+        if let Some(sheet) = &self.connect_sheet {
+            if self.overlay_origin_is_current(&sheet.origin)
+                && matches!(tab.map(|tab| &tab.state), Some(tab::State::Home(home))
+                    if matches!(home.qa_public_recovery_stage(), Stage::RestoreHub)
+                        && home.qa_public_recovery_chain() == Some("bitcoin_blake2b_testnet4"))
+            {
+                let signed_in = tab.is_some_and(|tab| {
+                    matches!(&tab.state,
+                    tab::State::Home(home) if home.connect_account.is_authenticated())
+                });
+                return (
+                    if signed_in {
+                        Stage::RestoreConnectSignedIn
+                    } else {
+                        Stage::RestoreConnectSignIn
+                    },
+                    Some("bitcoin_blake2b_testnet4"),
+                );
+            }
+            return (Stage::Unavailable, None);
+        }
+        if let Some(sheet) = &self.preferences_sheet {
+            if self.overlay_origin_is_current(&sheet.origin) {
+                return (Stage::Preferences, None);
+            }
+        }
+        match tab.map(|tab| &tab.state) {
+            Some(tab::State::Home(home)) => (
+                home.qa_public_recovery_stage(),
+                home.qa_public_recovery_chain(),
+            ),
+            Some(tab::State::Installer(installer)) if installer.qa_blake2b_connect_kit_open() => {
+                (Stage::RestoreConnectKit, Some("bitcoin_blake2b_testnet4"))
+            }
+            _ => (Stage::Unavailable, None),
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_protected_kit(&self) -> Option<(&'static str, crate::qa_recovery_controls::KitRestore)> {
+        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+            return None;
+        }
+        let (_, pane) = self.visible_pane()?;
+        match &pane.tabs.get(pane.focused_tab)?.state {
+            tab::State::Installer(installer) => installer.qa_protected_kit(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_restore_pin_cube(&self) -> Option<(&'static str, &str)> {
+        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+            return None;
+        }
+        let (_, pane) = self.visible_pane()?;
+        match &pane.tabs.get(pane.focused_tab)?.state {
+            tab::State::Installer(installer) => installer.qa_restore_pin_cube(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_restored_spend_export(
+        &self,
+    ) -> Option<(&'static str, crate::qa_recovery_controls::SpendExport)> {
+        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+            return None;
+        }
+        let (_, pane) = self.visible_pane()?;
+        match &pane.tabs.get(pane.focused_tab)?.state {
+            tab::State::App(app) => app.qa_self_transfer_export(),
+            _ => None,
+        }
     }
 
     fn screen(&self) -> Element<Message> {

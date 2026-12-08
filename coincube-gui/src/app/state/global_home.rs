@@ -1233,6 +1233,7 @@ impl State for GlobalHome {
                     // A wallet page's Transfer is routed by the App, which
                     // switches to the Overview first (`start_transfer_from`).
                     HomeMessage::TransferFromWallet(_) => Task::none(),
+                    HomeMessage::OpenTransferActivity if self.is_sending => Task::none(),
                     HomeMessage::OpenTransferActivity => {
                         let reset = self.update(
                             daemon.clone(),
@@ -1527,7 +1528,10 @@ impl GlobalHome {
         daemon: Option<Arc<dyn Daemon + Sync + Send>>,
         cache: &Cache,
     ) -> Task<Message> {
-        if !self.destination_is_ready() {
+        // A second Confirm while the broadcast is out would broadcast again,
+        // or, for another Cube that locked meanwhile, replace the attempt
+        // whose result is still on its way (see `previous_transfer_step`).
+        if self.is_sending || !self.destination_is_ready() {
             return Task::none();
         }
         if self
@@ -1659,7 +1663,8 @@ impl GlobalHome {
         daemon: Option<Arc<dyn Daemon + Sync + Send>>,
         cache: &Cache,
     ) -> Task<Message> {
-        if !self.vault_available(cache) {
+        // Not over a PSBT build or broadcast in flight, as Confirm.
+        if self.is_sending || !self.vault_available(cache) {
             return Task::none();
         }
         if !self.destination_is_ready() {
@@ -2117,69 +2122,68 @@ impl GlobalHome {
     ) -> Task<Message> {
         let persisted = result.is_ok();
         let wallet = self.wallet.clone();
-        if let (Modal::Sign(ref mut sign_modal), Some(daemon)) = (&mut self.modal, daemon) {
-            if let Some(ref mut spend_tx) = self.transfer_spend_tx {
-                use crate::app::state::vault::psbt::Modal as PsbtModalTrait;
-                let mut tasks = vec![tag_transfer_signer_results(
-                    sign_modal.update(daemon.clone(), Message::Updated(result), spend_tx),
-                    request,
-                )];
-                // Signatures held while this save was out go in now. The
-                // first that merges starts a save, which stores every
-                // signature merged so far and decides whether the transfer
-                // is signed. One whose merge is refused starts none and
-                // leaves the PSBT as this save stored it, so if none merges
-                // this reply decides below.
-                self.transfer_held_signatures
-                    .retain(|(held, _)| *held == request);
-                while !sign_modal.saving() && !self.transfer_held_signatures.is_empty() {
-                    let (_, held) = self.transfer_held_signatures.remove(0);
-                    tasks.push(tag_transfer_signer_results(
-                        sign_modal.update(daemon.clone(), held, spend_tx),
-                        request,
-                    ));
-                }
-                let task = Task::batch(tasks);
-                if sign_modal.saving() {
-                    return task;
-                }
-                // Signature counts include signatures that do not verify:
-                // only a PSBT the finalizer accepts is signed.
-                let finalizes = wallet.as_ref().is_some_and(|wallet| {
-                    crate::app::state::vault::psbt::signatures_finalize(wallet, &spend_tx.psbt)
-                });
-                // Transfer has no replay acknowledgement: a spend that needs
-                // one is finished from the Vault's PSBTs instead. Only once
-                // saved: until then the daemon's copy lacks this signature,
-                // and the picker keeps reporting the failed save.
-                let refusal =
-                    wallet
-                        .as_ref()
-                        .filter(|_| finalizes && persisted)
-                        .and_then(|wallet| {
-                            crate::app::state::vault::psbt::refusal_without_acknowledgement(
-                                wallet,
-                                &spend_tx.psbt,
-                                cache,
-                            )
-                        });
-                if let Some(refusal) = refusal {
-                    sign_modal.show_signer_notice(refusal);
-                }
-                if let Some(completion) = transfer_signing_completion_message(
-                    persisted,
-                    finalizes && refusal.is_none(),
-                    Some(request),
-                ) {
-                    return Task::batch(vec![
-                        task,
-                        Task::done(Message::View(view::Message::Home(completion))),
-                    ]);
-                }
-                return task;
-            }
+        let (Modal::Sign(sign_modal), Some(daemon), Some(spend_tx)) =
+            (&mut self.modal, daemon, &mut self.transfer_spend_tx)
+        else {
+            return Task::none();
+        };
+        use crate::app::state::vault::psbt::Modal as PsbtModalTrait;
+        let mut tasks = vec![tag_transfer_signer_results(
+            sign_modal.update(daemon.clone(), Message::Updated(result), spend_tx),
+            request,
+        )];
+        // Signatures held while this save was out go in now. The
+        // first that merges starts a save, which stores every
+        // signature merged so far and decides whether the transfer
+        // is signed. One whose merge is refused starts none and
+        // leaves the PSBT as this save stored it, so if none merges
+        // this reply decides below.
+        self.transfer_held_signatures
+            .retain(|(held, _)| *held == request);
+        while !sign_modal.saving() && !self.transfer_held_signatures.is_empty() {
+            let (_, held) = self.transfer_held_signatures.remove(0);
+            tasks.push(tag_transfer_signer_results(
+                sign_modal.update(daemon.clone(), held, spend_tx),
+                request,
+            ));
         }
-        Task::none()
+        let task = Task::batch(tasks);
+        if sign_modal.saving() {
+            return task;
+        }
+        // Signature counts include signatures that do not verify:
+        // only a PSBT the finalizer accepts is signed.
+        let finalizes = wallet.as_ref().is_some_and(|wallet| {
+            crate::app::state::vault::psbt::signatures_finalize(wallet, &spend_tx.psbt)
+        });
+        // Transfer has no replay acknowledgement: a spend that needs
+        // one is finished from the Vault's PSBTs instead. Only once
+        // saved: until then the daemon's copy lacks this signature,
+        // and the picker keeps reporting the failed save.
+        let refusal = wallet
+            .as_ref()
+            .filter(|_| finalizes && persisted)
+            .and_then(|wallet| {
+                crate::app::state::vault::psbt::refusal_without_acknowledgement(
+                    wallet,
+                    &spend_tx.psbt,
+                    cache,
+                )
+            });
+        if let Some(refusal) = refusal {
+            sign_modal.show_signer_notice(refusal);
+        }
+        if let Some(completion) = transfer_signing_completion_message(
+            persisted,
+            finalizes && refusal.is_none(),
+            Some(request),
+        ) {
+            return Task::batch(vec![
+                task,
+                Task::done(Message::View(view::Message::Home(completion))),
+            ]);
+        }
+        task
     }
 
     fn signer_is_open(&self) -> bool {
@@ -3195,11 +3199,11 @@ impl GlobalHome {
     }
 
     fn previous_transfer_step(&mut self, cache: &Cache) -> Task<Message> {
-        if self.is_sending
-            && self
-                .transfer_direction
-                .is_some_and(|direction| direction.is_other_cube())
-        {
+        // A send or PSBT build in flight keeps Review, as the view does: its
+        // result is matched to this attempt, and one landing after the step
+        // back would be dropped as stale with what it records (a Vault →
+        // Spark deposit to claim, the Vault's incoming amount).
+        if self.is_sending {
             return Task::none();
         }
         // Any prepared/signed artifact from the confirm screen
@@ -3210,14 +3214,6 @@ impl GlobalHome {
         // a stale "Confirm & Broadcast" button and broadcast
         // the previous PSBT against a changed amount.
         self.invalidate_transfer_destination();
-        // Mirror `BackToHome`'s reset: if we left the confirm
-        // screen with a stuck `is_sending` (e.g. an error path
-        // that didn't clear it), leaving it set would disable
-        // all confirm buttons on re-entry. The Previous button
-        // is also view-level gated on `!is_sending` so a
-        // successful in-flight broadcast can't race this
-        // handler into advancing the step machine.
-        self.is_sending = false;
         self.current_view.previous();
         // Back on Amount, Max shows the whole balance again.
         if let Some(source) = self.transfer_max.filter(|_| self.sends_max()) {
@@ -3249,7 +3245,8 @@ impl GlobalHome {
         selection: HomeMessage,
         kind: WalletKind,
     ) -> Task<Message> {
-        if kind == WalletKind::Spark && self.spark_backend.is_none() {
+        // A new pair is a new attempt; the one sending keeps Review.
+        if self.is_sending || (kind == WalletKind::Spark && self.spark_backend.is_none()) {
             return Task::none();
         }
         if !self.vault_available(cache)
@@ -3428,6 +3425,10 @@ impl GlobalHome {
         daemon: &Option<Arc<dyn Daemon + Sync + Send>>,
         cache: &Cache,
     ) -> Task<Message> {
+        // Kept on Review while sending, as Edit is (`previous_transfer_step`).
+        if self.is_sending {
+            return Task::none();
+        }
         let origin = self.transfer_origin;
         let reset = self.update(
             daemon.clone(),
@@ -3448,6 +3449,9 @@ impl GlobalHome {
         daemon: &Option<Arc<dyn Daemon + Sync + Send>>,
         cache: &Cache,
     ) -> Task<Message> {
+        if self.is_sending {
+            return Task::none();
+        }
         // Opened from a wallet page, the new transfer starts
         // from that wallet again and still returns there.
         if let Some(origin) = self.transfer_origin {
@@ -3980,7 +3984,19 @@ impl GlobalHome {
         self.validate_entered_amount(cache);
     }
 
+    /// Restarts unlocking the destination Cube on the Wallets page.
+    ///
+    /// Callers must not invoke this while a send or PSBT build is in flight:
+    /// invalidating the destination would drop the in-flight
+    /// `TransferFinished` callback and leave `is_sending` stuck on step 1.
     fn restart_other_cube_unlock(&mut self, refusal: ScopeRefusal) -> Task<Message> {
+        debug_assert!(
+            !self.is_sending,
+            "restart_other_cube_unlock called while a send or PSBT build is in flight"
+        );
+        if self.is_sending {
+            return Task::none();
+        }
         self.reset_other_cube();
         self.invalidate_transfer_destination();
         self.current_view.step = 1;
@@ -7833,10 +7849,20 @@ mod tests {
             assert_eq!(home.current_view.step, 3, "Sent");
         }
 
+        /// Starts a new attempt on Amount while `home`'s send is out, as Edit
+        /// once did. No message does this mid-send any more, so tests of a
+        /// late result call it directly.
+        fn replace_attempt_on_amount(home: &mut GlobalHome) {
+            home.invalidate_transfer_destination();
+            home.is_sending = false;
+            home.current_view.previous();
+        }
+
         /// The Vault broadcast's result belongs to the transfer that was
-        /// confirmed. Arriving after the user went back to Amount, or back
-        /// to a new Review, it neither advances the step, ends the new
-        /// attempt's sending state nor marks a pending deposit.
+        /// confirmed. Arriving once that attempt was replaced, on Amount or
+        /// on a new Review, it neither advances the step, ends the new
+        /// attempt's sending state nor marks a pending deposit. No screen
+        /// leaves Review while it sends, so the test replaces it directly.
         #[test]
         fn a_late_vault_broadcast_result_never_advances_a_new_attempt() {
             use crate::app::state::vault::test_support::unified::{fixture, legacy};
@@ -7881,9 +7907,7 @@ mod tests {
                         })
                     },
                 };
-                // The user is back on Amount (the state handler is not
-                // gated on sending; only the view is).
-                send(&mut home, &cache, HomeMessage::PreviousStep);
+                replace_attempt_on_amount(&mut home);
                 assert_eq!(home.current_view.step, 1);
                 let produced = settle(&mut home, &daemon, &cache, home_message(late()));
                 assert!(produced.is_empty(), "{:?}", produced);
@@ -7908,6 +7932,325 @@ mod tests {
                 assert!(home.is_sending, "the new attempt is still sending");
                 assert!(home.pending_spark_incoming.is_none());
             }
+        }
+
+        /// A Vault → Spark broadcast confirmed and then left by Edit or Back
+        /// before its result lands. Neither leaves Review while the broadcast
+        /// is out, so its success still ends on Sent and marks the Spark
+        /// deposit pending, the record the auto-claim works from. Dropped as
+        /// stale instead, the deposit could only be claimed by hand. A failed
+        /// broadcast releases Review, and Edit or Back then leave it.
+        #[test]
+        fn a_vault_to_spark_broadcast_left_mid_send_still_registers_its_deposit() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            for (edit, succeeds) in [(true, true), (false, true), (true, false), (false, false)] {
+                let label = if edit { "Edit" } else { "Back" };
+                let leave = || {
+                    if edit {
+                        HomeMessage::PreviousStep
+                    } else {
+                        HomeMessage::LeaveTransfer
+                    }
+                };
+                let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+                let cache = transfer_cache();
+                settle(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::SignVaultTransferTx),
+                );
+                settle(&mut home, &daemon, &cache, sign_with_master_key());
+                assert!(home.transfer_signed, "{}", label);
+                let finished = step(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::ConfirmTransfer),
+                );
+                assert!(home.is_sending, "{}", label);
+                let generation = home.transfer_request_generation;
+
+                send(&mut home, &cache, leave());
+                assert_eq!(home.current_view.step, 2, "{}: still on Review", label);
+                assert!(home.is_sending, "{}: still sending", label);
+                assert_eq!(home.transfer_request_generation, generation, "{}", label);
+
+                for message in finished {
+                    let message = match message {
+                        Message::View(view::Message::Home(HomeMessage::TransferFinished {
+                            generation,
+                            direction,
+                            amount_sat,
+                            result: Ok(()),
+                        })) if !succeeds => home_message(HomeMessage::TransferFinished {
+                            generation,
+                            direction,
+                            amount_sat,
+                            result: Err(TransferError::BroadcastFailed {
+                                from: WalletKind::Vault,
+                                detail: "refused".into(),
+                            }),
+                        }),
+                        message => message,
+                    };
+                    settle(&mut home, &daemon, &cache, message);
+                }
+                assert!(!home.is_sending, "{}", label);
+                if succeeds {
+                    assert_eq!(home.current_view.step, 3, "{}: Sent", label);
+                    let pending = home
+                        .pending_spark_incoming
+                        .unwrap_or_else(|| panic!("{}: no pending Spark deposit", label));
+                    assert_eq!(pending.amount, Amount::from_sat(100_000), "{}", label);
+                    assert_eq!(pending.stage, TransferStage::PendingDeposit, "{}", label);
+                } else {
+                    assert_eq!(home.current_view.step, 2, "{}: failed on Review", label);
+                    assert!(home.pending_spark_incoming.is_none(), "{}", label);
+                    send(&mut home, &cache, leave());
+                    assert_eq!(
+                        home.current_view.step,
+                        if edit { 1 } else { 0 },
+                        "{}: leaves after the failure",
+                        label
+                    );
+                }
+            }
+        }
+
+        /// A Spark → Vault send left by Edit or Back before its result lands:
+        /// it keeps Review, so its success still counts the Vault's incoming
+        /// amount; a failure counts nothing and releases Review.
+        #[test]
+        fn a_spark_to_vault_send_left_mid_send_still_counts_its_incoming_amount() {
+            for (edit, succeeds) in [(true, true), (false, true), (true, false), (false, false)] {
+                let label = if edit { "Edit" } else { "Back" };
+                let leave = || {
+                    if edit {
+                        HomeMessage::PreviousStep
+                    } else {
+                        HomeMessage::LeaveTransfer
+                    }
+                };
+                let mut home = home_with_spark_and_vault();
+                let cache = loaded(&mut home);
+                home.transfer_unit = BitcoinDisplayUnit::Sats;
+                home.spark_balance = Amount::from_sat(200_000);
+                home.transfer_from = Some(WalletKind::Spark);
+                home.transfer_to = Some(WalletKind::Vault);
+                home.transfer_direction = Some(TransferDirection::SparkToVault);
+                home.current_view.step = 1;
+                home.transfer_page = TransferPage::Amount;
+                send(
+                    &mut home,
+                    &cache,
+                    HomeMessage::AmountEdited("100000".into()),
+                );
+                let generation = home.invalidate_transfer_destination();
+                home.current_view.step = 2;
+                send(
+                    &mut home,
+                    &cache,
+                    HomeMessage::SparkPrepareSendReady {
+                        generation,
+                        direction: TransferDirection::SparkToVault,
+                        destination: MAINNET_ADDR.to_string(),
+                        prepare_handle: "prepared".to_string(),
+                        fee_sat: 800,
+                    },
+                );
+                assert!(home.destination_is_ready(), "{}", label);
+                // The send itself never runs: its result is delivered below.
+                let _send = home.update(
+                    None,
+                    &cache,
+                    Message::View(view::Message::Home(HomeMessage::ConfirmSparkSend)),
+                );
+                assert!(home.is_sending, "{}", label);
+
+                send(&mut home, &cache, leave());
+                assert_eq!(home.current_view.step, 2, "{}: still on Review", label);
+                assert!(home.is_sending, "{}: still sending", label);
+                assert_eq!(home.transfer_request_generation, generation, "{}", label);
+
+                send(
+                    &mut home,
+                    &cache,
+                    HomeMessage::TransferFinished {
+                        generation,
+                        direction: TransferDirection::SparkToVault,
+                        amount_sat: 100_000,
+                        result: if succeeds {
+                            Ok(())
+                        } else {
+                            Err(TransferError::BroadcastFailed {
+                                from: WalletKind::Spark,
+                                detail: "refused".into(),
+                            })
+                        },
+                    },
+                );
+                assert!(!home.is_sending, "{}", label);
+                if succeeds {
+                    assert_eq!(home.current_view.step, 3, "{}: Sent", label);
+                    assert_eq!(home.pending_vault_receive_sats, 100_000, "{}", label);
+                } else {
+                    assert_eq!(home.current_view.step, 2, "{}: failed on Review", label);
+                    assert_eq!(home.pending_vault_receive_sats, 0, "{}", label);
+                    send(&mut home, &cache, leave());
+                    assert_eq!(
+                        home.current_view.step,
+                        if edit { 1 } else { 0 },
+                        "{}: leaves after the failure",
+                        label
+                    );
+                }
+            }
+        }
+        /// While a Vault → Spark broadcast is out, Review's other actions
+        /// and the wallet pickers change nothing: no new PSBT, no second
+        /// broadcast, no new pair or attempt. Its success still ends on Sent
+        /// and marks the Spark deposit pending.
+        #[test]
+        fn review_actions_mid_send_leave_the_attempt_to_its_result() {
+            use crate::app::state::vault::test_support::unified::{fixture, legacy};
+            let f = fixture();
+            let intents: [(&str, Vec<HomeMessage>); 6] = [
+                ("Sign", vec![HomeMessage::SignVaultTransferTx]),
+                ("Confirm", vec![HomeMessage::ConfirmTransfer]),
+                (
+                    "From Spark",
+                    vec![HomeMessage::SelectTransferWallet(
+                        PickerSide::From,
+                        WalletKind::Spark,
+                    )],
+                ),
+                (
+                    "Picker Spark",
+                    vec![
+                        HomeMessage::OpenWalletPicker(PickerSide::From),
+                        HomeMessage::SelectWalletInPicker(WalletKind::Spark),
+                    ],
+                ),
+                ("New transfer", vec![HomeMessage::RestartTransfer]),
+                ("Activity", vec![HomeMessage::OpenTransferActivity]),
+            ];
+            for (label, intent) in intents {
+                let (mut home, daemon) = signing_home(&f, legacy(&f.psbt, &f.signers[1]));
+                let (client, _requests) = crate::app::breez_spark::SparkClient::mock_transport();
+                home.spark_backend = Some(Arc::new(SparkBackend::new(Arc::new(client))));
+                let cache = transfer_cache();
+                settle(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::SignVaultTransferTx),
+                );
+                settle(&mut home, &daemon, &cache, sign_with_master_key());
+                assert!(home.transfer_signed, "{}", label);
+                let finished = step(
+                    &mut home,
+                    &daemon,
+                    &cache,
+                    home_message(HomeMessage::ConfirmTransfer),
+                );
+                assert!(home.is_sending, "{}", label);
+                let generation = home.transfer_request_generation;
+
+                for message in intent {
+                    settle(&mut home, &daemon, &cache, home_message(message));
+                }
+                assert_eq!(home.current_view.step, 2, "{}: still on Review", label);
+                assert!(home.is_sending, "{}: still sending", label);
+                assert_eq!(home.transfer_request_generation, generation, "{}", label);
+                assert_eq!(
+                    home.transfer_direction,
+                    Some(TransferDirection::VaultToSpark),
+                    "{}",
+                    label
+                );
+                assert!(home.transfer_signed, "{}: no new PSBT", label);
+                assert_eq!(
+                    daemon.broadcast.lock().unwrap().len(),
+                    1,
+                    "{}: broadcast once",
+                    label
+                );
+
+                for message in finished {
+                    settle(&mut home, &daemon, &cache, message);
+                }
+                assert_eq!(home.current_view.step, 3, "{}: Sent", label);
+                assert!(!home.is_sending, "{}", label);
+                let pending = home
+                    .pending_spark_incoming
+                    .unwrap_or_else(|| panic!("{}: no pending Spark deposit", label));
+                assert_eq!(pending.amount, Amount::from_sat(100_000), "{}", label);
+            }
+        }
+
+        /// Vault → another Cube, left through the side menu mid-broadcast:
+        /// the Cube locks, so Confirm or Sign pressed again would fail its
+        /// address check and restart the unlock on a new attempt, dropping
+        /// the broadcast's result and leaving the flow sending. Both are
+        /// refused while it is out, and its success still ends on Sent.
+        #[test]
+        fn sign_or_confirm_after_leaving_mid_send_keeps_the_other_cube_attempt() {
+            for direction in [
+                TransferDirection::VaultToOtherCube,
+                TransferDirection::VaultToOtherSpark,
+            ] {
+                for intent in [
+                    HomeMessage::ConfirmTransfer,
+                    HomeMessage::SignVaultTransferTx,
+                ] {
+                    let label = format!("{:?} {:?}", direction, intent);
+                    let (mut home, _wallet) = home_on_transfer_screen();
+                    let cache = transfer_cache();
+                    home.transfer_from = Some(WalletKind::Vault);
+                    home.transfer_to = None;
+                    home.transfer_direction = Some(direction);
+                    home.destination_ready = Some((home.transfer_request_generation, direction));
+                    home.transfer_signed = true;
+                    home.other_cube_selected = Some("destination".into());
+                    home.other_phase = UnlockPhase::Checks(UNLOCK_CHECKS);
+                    home.other_address = Some(checked_other_address());
+                    home.is_sending = true;
+                    home.interrupt();
+                    let result = success_callback(&home, direction);
+
+                    send(&mut home, &cache, intent);
+                    assert_eq!(home.current_view.step, 2, "{}: still on Review", label);
+                    assert!(home.is_sending, "{}: still sending", label);
+
+                    send(&mut home, &cache, result);
+                    assert_eq!(home.current_view.step, 3, "{}: Sent", label);
+                    assert!(!home.is_sending, "{}", label);
+                }
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        #[test]
+        #[should_panic(expected = "restart_other_cube_unlock")]
+        fn restart_other_cube_unlock_panics_in_debug_while_sending() {
+            let (mut home, _wallet) = home_on_transfer_screen();
+            home.is_sending = true;
+            let _ = home.restart_other_cube_unlock(ScopeRefusal::Stale);
+        }
+
+        #[cfg(not(debug_assertions))]
+        #[test]
+        fn restart_other_cube_unlock_is_noop_in_release_while_sending() {
+            let (mut home, _wallet) = home_on_transfer_screen();
+            home.is_sending = true;
+            let generation = home.transfer_request_generation;
+            let step = home.current_view.step;
+            let _ = home.restart_other_cube_unlock(ScopeRefusal::Stale);
+            assert!(home.is_sending);
+            assert_eq!(home.transfer_request_generation, generation);
+            assert_eq!(home.current_view.step, step);
         }
 
         /// The other signer's signature was made for another transaction. It

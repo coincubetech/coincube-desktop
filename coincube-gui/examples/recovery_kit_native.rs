@@ -7,6 +7,10 @@ fn main() {
 }
 
 #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+#[path = "recovery_kit_native/gui_credentials.rs"]
+mod gui_credentials;
+
+#[cfg(all(feature = "integration-tests", target_os = "macos"))]
 mod native {
     use coincube_core::{
         bip39,
@@ -172,6 +176,8 @@ mod native {
     #[serde(deny_unknown_fields)]
     struct OrphanState {
         config: Config,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_source: Option<String>,
         origin_uuid: uuid::Uuid,
         remote_id: u64,
         kit_sha256: String,
@@ -725,6 +731,7 @@ mod native {
                 client.clone(),
                 &c.case_root.join("oracle-retirement.jsonl"),
                 c.ordinary_backend,
+                None,
             )
             .await?,
         );
@@ -1048,7 +1055,13 @@ mod native {
             .and_then(|file| file.sync_all())
             .map_err(|_| "native_orphan_state")
     }
-    fn orphan_origin_valid(state: &State, case: &Path, id: uuid::Uuid, owner: u32) -> Result<()> {
+    fn orphan_origin_valid(
+        state: &State,
+        case: &Path,
+        id: uuid::Uuid,
+        owner: u32,
+        modern: bool,
+    ) -> Result<()> {
         let c = &state.config;
         check(
             c.version == 1
@@ -1056,7 +1069,7 @@ mod native {
                 && c.run_id == id
                 && c.chain == ChainId::Testnet4
                 && c.owner_id == owner
-                && c.source_head == ORPHAN_SOURCE
+                && (modern || c.source_head == ORPHAN_SOURCE)
                 && c.auth_account == account(c, "auth"),
             "native_orphan_origin",
         )?;
@@ -1073,7 +1086,7 @@ mod native {
                 && state.proof_sha256.is_none()
                 && !state.remote_delete_started
                 && state.original_manifest.is_some()
-                && state.original_files.is_none()
+                && state.original_files.is_some() == modern
                 && state.original_factor.is_some()
                 && state.canary_uuid.is_some()
                 && state.canary.is_some(),
@@ -1158,7 +1171,7 @@ mod native {
                 "orphan-remote-215-v1:{}:{}:{}:{}:{}",
                 state.remote_id,
                 state.origin_uuid,
-                ORPHAN_SOURCE,
+                state.origin_source.as_deref().unwrap_or(ORPHAN_SOURCE),
                 state.kit_sha256,
                 if intent { "delete" } else { "consumer" }
             )
@@ -1286,7 +1299,67 @@ mod native {
         Ok(work_lock)
     }
 
-    async fn retire_orphan_215(input: &OrphanInput) -> Result<()> {
+    fn validate_orphan_source(
+        cp: &serde_json::Value,
+        origin: &State,
+        case: &Path,
+        id: uuid::Uuid,
+        owner_id: u32,
+        modern: bool,
+    ) -> Result<()> {
+        let origin_source = &origin.config.source_head;
+        check(
+            cp.pointer("/artifacts/build/source/head")
+                .and_then(|v| v.as_str())
+                == Some(origin_source)
+                && (modern
+                    || cp
+                        .pointer("/artifacts/build/sha256")
+                        .and_then(|v| v.as_str())
+                        == Some(ORPHAN_HELPER)),
+            "native_orphan_source",
+        )?;
+        orphan_origin_valid(origin, case, id, owner_id, modern)?;
+        process_absent(&origin.creator)?;
+        for forbidden in ["quarantined-original", "restored"] {
+            check(absent(&case.join(forbidden))?, "native_orphan_shape")?;
+        }
+        check(state_staging_absent(case)?, "native_orphan_shape")?;
+        check(case.join("original").is_dir(), "native_orphan_shape")?;
+        if modern {
+            let files = origin
+                .original_files
+                .as_ref()
+                .ok_or("native_inventory_rows_missing")?;
+            check(
+                Some(files_digest(files)?) == origin.original_manifest
+                    && manifest_files(&case.join("original"))? == *files,
+                "native_original_changed",
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn check_orphan_retirement_capacity(
+        c: &Config,
+        client: &CoincubeClient,
+        modern: bool,
+        phase: &str,
+    ) -> Result<()> {
+        if modern
+            && recovery_native::create_capacity_available(c.chain, c.run_id, c.owner_id, client)
+                .await?
+        {
+            return Err(if phase == "new" {
+                "native_retirement_capacity_available"
+            } else {
+                "native_retirement_capacity_changed"
+            });
+        }
+        Ok(())
+    }
+
+    async fn retire_orphan(input: &OrphanInput, modern: bool) -> Result<()> {
         let c = &input.config;
         preflight(c)?; // Always the current compiled source, never origin compatibility.
         check(c.chain == ChainId::Testnet4, "native_orphan_chain")?;
@@ -1338,25 +1411,10 @@ mod native {
         )?;
         let cp: serde_json::Value =
             serde_json::from_slice(&cp_raw).map_err(|_| "native_orphan_snapshot")?;
-        check(
-            cp.pointer("/artifacts/build/source/head")
-                .and_then(|v| v.as_str())
-                == Some(ORPHAN_SOURCE)
-                && cp
-                    .pointer("/artifacts/build/sha256")
-                    .and_then(|v| v.as_str())
-                    == Some(ORPHAN_HELPER),
-            "native_orphan_source",
-        )?;
         let origin: State =
             serde_json::from_slice(&state_raw).map_err(|_| "native_orphan_snapshot")?;
-        orphan_origin_valid(&origin, &case, id, c.owner_id)?;
-        process_absent(&origin.creator)?;
-        for forbidden in ["quarantined-original", "restored"] {
-            check(absent(&case.join(forbidden))?, "native_orphan_shape")?;
-        }
-        check(state_staging_absent(&case)?, "native_orphan_shape")?;
-        check(case.join("original").is_dir(), "native_orphan_shape")?;
+        validate_orphan_source(&cp, &origin, &case, id, c.owner_id, modern)?;
+        let origin_source = &origin.config.source_head;
         let identity = origin.identity.as_ref().ok_or("native_identity_missing")?;
         let kit = origin.kit.as_ref().ok_or("native_kit_missing")?;
         let old_dp = orphan_dp(&origin)?;
@@ -1381,6 +1439,7 @@ mod native {
         } else {
             OrphanState {
                 config: c.clone(),
+                origin_source: modern.then(|| origin_source.clone()),
                 origin_uuid: id,
                 remote_id: identity.remote_cube_id,
                 kit_sha256: hash(&serde_json::to_vec(kit).map_err(|_| "native_orphan_state")?),
@@ -1394,6 +1453,7 @@ mod native {
         };
         check(
             state.config == *c
+                && state.origin_source.as_ref() == modern.then_some(origin_source)
                 && state.origin_uuid == id
                 && state.remote_id == identity.remote_cube_id
                 && state.old_checkpoint_sha256 == hash(&cp_raw)
@@ -1459,6 +1519,7 @@ mod native {
 
         orphan_local_unchanged(old, &origin, &state)?;
         remote_guard(&http, &input.access_token, &client, identity).await?;
+        check_orphan_retirement_capacity(c, &client, modern, &state.phase).await?;
         if state.phase == "new" {
             orphan_claim(&state, false)?;
             state.phase = "delete_started".into();
@@ -1909,6 +1970,8 @@ mod native {
                     "native_original_changed",
                 )?;
                 let (oracle_client, _) = auth(&c)?;
+                let isolated =
+                    (c.chain == ChainId::Testnet4).then(|| root.join("wipe-oracle-data"));
                 state.wipe_oracle = Some(
                     recovery_native::require_unfunded(
                         &CoincubeDirectory::new(original.clone()),
@@ -1916,10 +1979,16 @@ mod native {
                         oracle_client,
                         &root.join("oracle-wipe.jsonl"),
                         c.ordinary_backend,
+                        isolated.as_deref(),
                     )
                     .await?,
                 );
-                state.wipe_manifest = Some(manifest(&original)?);
+                let final_manifest = manifest(&original)?;
+                check(
+                    isolated.is_none() || state.original_manifest.as_ref() == Some(&final_manifest),
+                    "native_original_changed",
+                )?;
+                state.wipe_manifest = Some(final_manifest);
                 save(root, &state)?;
                 let factor =
                     device_secret::load(&identity.cube.id).map_err(|_| "native_original_factor")?;
@@ -2110,14 +2179,20 @@ mod native {
             .map_err(|_| "native_input")?;
         check(input.len() <= 32768, "native_input_size")?;
         let mode = std::env::args().nth(1);
-        if mode.as_deref() == Some("--retire-orphan-215") {
+        if matches!(
+            mode.as_deref(),
+            Some("--retire-orphan-215" | "--retire-failed-testnet4")
+        ) {
             let request: OrphanInput =
                 serde_json::from_slice(&input).map_err(|_| "native_orphan_input")?;
             return tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .map_err(|_| "native_runtime")?
-                .block_on(retire_orphan_215(&request));
+                .block_on(retire_orphan(
+                    &request,
+                    mode.as_deref() == Some("--retire-failed-testnet4"),
+                ));
         }
         if mode.as_deref() == Some("--audit-capacity-abandonment") {
             let request: AbandonInput =
@@ -2314,6 +2389,7 @@ mod native {
             let (config, _, _) = fixture();
             OrphanState {
                 config,
+                origin_source: None,
                 origin_uuid: origin.config.run_id,
                 remote_id: 8,
                 kit_sha256: "unit-kit".into(),
@@ -2592,15 +2668,32 @@ mod native {
             let mut state = legacy215_state();
             let root = state.config.case_root.clone();
             let id = state.config.run_id;
-            assert!(orphan_origin_valid(&state, &root, id, state.config.owner_id).is_ok());
+            assert!(orphan_origin_valid(&state, &root, id, state.config.owner_id, false).is_ok());
             state.stage = "wiped".into();
-            assert!(orphan_origin_valid(&state, &root, id, state.config.owner_id).is_err());
+            assert!(orphan_origin_valid(&state, &root, id, state.config.owner_id, false).is_err());
             state.stage = "exported".into();
             state.pending = None;
-            assert!(orphan_origin_valid(&state, &root, id, state.config.owner_id).is_err());
+            assert!(orphan_origin_valid(&state, &root, id, state.config.owner_id, false).is_err());
             state.pending = Some("wipe_original".into());
             state.original_factor = None;
-            assert!(orphan_origin_valid(&state, &root, id, state.config.owner_id).is_err());
+            assert!(orphan_origin_valid(&state, &root, id, state.config.owner_id, false).is_err());
+        }
+
+        #[test]
+        fn failed_cube_retirement_requires_testnet4_and_retained_manifest() {
+            let mut state = legacy215_state();
+            let root = state.config.case_root.clone();
+            let id = state.config.run_id;
+            let owner = state.config.owner_id;
+            state.config.source_head = "a".repeat(40);
+            assert!(orphan_origin_valid(&state, &root, id, owner, true).is_err());
+            state.original_files = Some(vec![(PathBuf::from("wallet"), "fixture-hash".into())]);
+            assert!(orphan_origin_valid(&state, &root, id, owner, true).is_ok());
+            assert!(orphan_origin_valid(&state, &root, id, owner + 1, true).is_err());
+            for chain in [ChainId::Bitcoin, ChainId::BitcoinBlake2bTestnet4] {
+                state.config.chain = chain;
+                assert!(orphan_origin_valid(&state, &root, id, owner, true).is_err());
+            }
         }
 
         #[test]
@@ -2902,6 +2995,13 @@ mod native {
 #[cfg(all(feature = "integration-tests", target_os = "macos"))]
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
+    if std::env::args_os().skip(1).eq(["--gui-credential-v1"]) {
+        let success = std::panic::catch_unwind(gui_credentials::run)
+            .ok()
+            .flatten()
+            .is_some();
+        std::process::exit(if success { 0 } else { 2 });
+    }
     let result = std::panic::catch_unwind(native::main).unwrap_or(Err("native_panic"));
     match result{Ok(())=>println!("{{\"ok\":true,\"provenance\":\"native_product_integration\",\"funded\":false,\"broadcast\":false}}"),Err(code)=>{println!("{{\"ok\":false,\"code\":\"{}\"}}",code);std::process::exit(2);}}
 }

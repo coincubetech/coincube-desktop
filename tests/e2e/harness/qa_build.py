@@ -29,11 +29,17 @@ def configure_fresh(config, *, compatibility=False):
     """The supported fresh launcher is strict unless compatibility is explicit."""
     config = json.loads(json.dumps(config))
     if compatibility:
-        if "strict_acceptance" in config:
+        if "strict_acceptance" in config or "android" in config:
             raise Failed("STRICT_CONFIG", "Compatibility mode cannot override a configured strict run.")
         return config
     config.setdefault("strict_acceptance", {"version": 1})
-    validate_build_config(config.get("ios", {}).get("qa_build"))
+    if "android" in config:
+        if "ios" in config:
+            raise Failed("ANDROID_CONFIG", "Select exactly one phone transport.")
+        from .android_phone import validate_android
+        validate_android(config["android"])
+    else:
+        validate_build_config(config.get("ios", {}).get("qa_build"))
     return config
 
 

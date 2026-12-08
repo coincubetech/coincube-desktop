@@ -4426,45 +4426,59 @@ mod tests {
                     .collect::<Vec<_>>()
             };
         let kit_id = iced::advanced::widget::Id::new(KIT_PRIMARY_ID);
+        for theme in [theme::Theme::dark(), theme::Theme::light()] {
+            for open in [false, true] {
+                assert_backup_accent_controls(&theme, open, &accent_buttons, &kit_id);
+            }
+        }
+    }
+
+    fn assert_backup_accent_controls(
+        theme: &theme::Theme,
+        open: bool,
+        accent_buttons: &impl Fn(
+            &cache::Cache,
+            &RecoveryKit,
+            bool,
+            &theme::Theme,
+        ) -> Vec<iced::advanced::widget::Id>,
+        kit_id: &iced::advanced::widget::Id,
+    ) {
         let no_kit = status(false, false, None, None);
         let seed_only = status(true, false, None, None);
         let full = status(true, true, None, None);
-        for theme in [theme::Theme::dark(), theme::Theme::light()] {
-            for open in [false, true] {
-                for has_vault in [false, true] {
-                    let mut signed_in = signed_in_cache();
-                    signed_in.has_vault = has_vault;
-                    let mut signed_out = signed_out_cache();
-                    signed_out.has_vault = has_vault;
-                    let mut checking = RecoveryKit::new();
-                    checking.status_loading = true;
-                    // The kit's action is the accent one whenever it shows;
-                    // Advanced and its rows never take it.
-                    let kit_accent = [
-                        (kit_with(Some(no_kit.clone())), true),
-                        (kit_with(Some(seed_only.clone())), has_vault),
-                        (kit_with(Some(full.clone())), false),
-                        (kit_with(None), false),
-                        (checking, false),
-                    ];
-                    for (kit, kit_takes_accent) in &kit_accent {
-                        let drawn = accent_buttons(&signed_in, kit, open, &theme);
-                        let expected = if *kit_takes_accent {
-                            vec![kit_id.clone()]
-                        } else {
-                            vec![]
-                        };
-                        assert_eq!(
-                            drawn, expected,
-                            "open {}, vault {}, status {:?}",
-                            open, has_vault, kit.status
-                        );
-                    }
-                    // Signed out, the kit row offers Sign in, never accent.
-                    let drawn = accent_buttons(&signed_out, &RecoveryKit::new(), open, &theme);
-                    assert!(drawn.is_empty(), "{:?}", drawn);
-                }
+        for has_vault in [false, true] {
+            let mut signed_in = signed_in_cache();
+            signed_in.has_vault = has_vault;
+            let mut signed_out = signed_out_cache();
+            signed_out.has_vault = has_vault;
+            let mut checking = RecoveryKit::new();
+            checking.status_loading = true;
+            // The kit's action is the accent one whenever it shows;
+            // Advanced and its rows never take it.
+            let kit_accent = [
+                (kit_with(Some(no_kit.clone())), true),
+                (kit_with(Some(seed_only.clone())), has_vault),
+                (kit_with(Some(full.clone())), false),
+                (kit_with(None), false),
+                (checking, false),
+            ];
+            for (kit, kit_takes_accent) in &kit_accent {
+                let drawn = accent_buttons(&signed_in, kit, open, theme);
+                let expected = if *kit_takes_accent {
+                    vec![kit_id.clone()]
+                } else {
+                    vec![]
+                };
+                assert_eq!(
+                    drawn, expected,
+                    "open {}, vault {}, status {:?}",
+                    open, has_vault, kit.status
+                );
             }
+            // Signed out, the kit row offers Sign in, never accent.
+            let drawn = accent_buttons(&signed_out, &RecoveryKit::new(), open, theme);
+            assert!(drawn.is_empty(), "{:?}", drawn);
         }
     }
 

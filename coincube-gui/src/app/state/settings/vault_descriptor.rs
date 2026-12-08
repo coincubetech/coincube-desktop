@@ -117,19 +117,7 @@ pub fn update(
             Task::none()
         }
         VaultDescriptorMessage::Show => {
-            if state.step == DescriptorStep::Intro {
-                match descriptor {
-                    Some(descriptor) => {
-                        state.step = DescriptorStep::Shown {
-                            text: descriptor.to_string(),
-                            descriptor: Box::new(descriptor.clone()),
-                            outcome: DescriptorOutcome::None,
-                        };
-                    }
-                    // The Vault went away under the intro.
-                    None => state.close(),
-                }
-            }
+            show_descriptor(state, descriptor);
             Task::none()
         }
         VaultDescriptorMessage::Copy => {
@@ -173,6 +161,22 @@ pub fn update(
         VaultDescriptorMessage::Close => {
             state.close();
             Task::none()
+        }
+    }
+}
+
+fn show_descriptor(state: &mut VaultDescriptorBackup, descriptor: Option<&CoincubeDescriptor>) {
+    if state.step == DescriptorStep::Intro {
+        match descriptor {
+            Some(descriptor) => {
+                state.step = DescriptorStep::Shown {
+                    text: descriptor.to_string(),
+                    descriptor: Box::new(descriptor.clone()),
+                    outcome: DescriptorOutcome::None,
+                };
+            }
+            // The Vault went away under the intro.
+            None => state.close(),
         }
     }
 }

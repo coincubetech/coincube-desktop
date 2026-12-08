@@ -147,7 +147,13 @@ where
         }
     }
 
-    /// Sets the [`Form`] with a warning message
+    /// Sets the native identifier for the form's text input.
+    pub fn id(mut self, id: &'static str) -> Self {
+        self.input = self.input.id(id);
+        self
+    }
+
+    /// Sets the form's warning message.
     pub fn warning(mut self, warning: &'a str) -> Self {
         self.warning = Some(warning);
         self

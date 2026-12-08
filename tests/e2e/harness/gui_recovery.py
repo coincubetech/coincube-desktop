@@ -1,8 +1,7 @@
 """Draft desktop GUI recovery coordinator. No headless action can pass this suite.
 
-The session-bound CUA adapter is intentionally unavailable until implemented and
-reviewed. The CLI therefore reports BLOCKED rather than importing old receipts,
-executing arbitrary driver commands or counting synthetic state as GUI proof.
+The coordinator requires an authenticated CUA parent. Live stage mappings
+remain gated. Stored receipts and offline workers cannot provide live proof.
 """
 import base64
 from copy import deepcopy
@@ -10,12 +9,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 import time
 import uuid
 
+from .gui_session import CuaWorker
 from .gui_verify import CHAINS, funding_parent, references, verify_export
+from .native_recovery import signed_identity
+from .recovered_route import validate_route
 from .state import Blocked, Failed, Journal, atomic_write, digest, private_read
 
 PREREQUISITE = "9e9a1f25995b4be9a6ab188240a2bf92d5f3209b"
@@ -23,17 +26,19 @@ CACHE_SERVICE = "io.coincube.desktop.device-secret.v1"
 STAGES = ("preflight", "create", "mode_parity", "backup", "exit_original", "exclude_original_cache", "restore", "restart", "wrong_pin",
           "unlock", "funding", "sign_export", "verify", "retain")
 REPLY_FIELDS = {
-    "create": {"developer_mode", "cube_open", "vault_open", "process", "credentials_saved", "credential_namespace"},
+    "create": {"developer_mode", "cube_open", "vault_open", "process", "credentials_saved", "credential_namespace", "connect_route"},
     "mode_parity": {"off_creation_hidden", "off_identity", "on_identity", "developer_mode_restored_on", "gate_bypassed"},
     "backup": {"product_flow", "has_encrypted_seed", "has_encrypted_descriptor", "identity_sha256"},
     "exit_original": {"process", "exited_normally", "process_absent", "hot_cache_absent"},
     "exclude_original_cache": {"method", "service", "account", "original_record_absent", "other_records_unchanged", "fixture_owned", "funded", "full_kit_sha256", "isolation_receipt_sha256"},
-    "restore": {"new_pin_distinct", "full_kit_sha256", "cube_open", "vault_open", "original_process_absent", "process"},
+    "restore": {"new_pin_distinct", "full_kit_sha256", "cube_open", "vault_open", "original_process_absent", "process", "connect_kit_sha256"},
     "restart": {"process", "previous_process_absent", "exited_normally", "locked_cube_visible"},
     "wrong_pin": {"wrong_pin_refused", "cube_open", "fixture_unchanged", "process"},
     "unlock": {"process", "new_pin_used", "cube_open", "vault_open"},
     "funding": {"process", "wallet_recognized", "funding_facility", "chain_oracle_verified", "injected_utxo"},
-    "sign_export": {"process", "gui_sign_clicked", "ready_visible", "self_transfer", "native_save_dialog", "broadcast_clicked", "receive_index", "change_index"},
+    "sign_export": {"process", "gui_sign_clicked", "ready_visible", "partial_signature_visible", "self_transfer",
+                    "native_save_dialog", "broadcast_clicked", "receive_index", "change_index", "connect_route",
+                    "connect_issuer_receipt_sha256", "export_sha256"},
     "retain": {"all_owned_processes_exited", "profiles_retained", "funded_roots_retained", "personal_keys_untouched", "credential_namespace"},
 }
 COMMON_REPLY = {"request_sha256", "scope", "session", "chain", "stage", "nonce", "broadcast", "evidence_source", "gui_action", "sensitive_output_logged", "screenshots_of_secrets", "observation_sha256"}
@@ -66,7 +71,8 @@ def prerequisite(config):
         checkout = Path(config["checkout"])
         remote = subprocess.check_output(["git", "remote", "get-url", "origin"], cwd=checkout, stderr=subprocess.DEVNULL).decode().strip()
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, stderr=subprocess.DEVNULL).decode().strip()
-        require(remote in ("git@github.com:coincubetech/coincube.git", "https://github.com/coincubetech/coincube.git")
+        require(remote in ("git@github.com:coincubetech/coincube-desktop.git",
+                           "https://github.com/coincubetech/coincube-desktop.git")
                 and head == config["revision"], "SOURCE")
         result = subprocess.run(["git", "merge-base", "--is-ancestor", PREREQUISITE, head], cwd=checkout,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
@@ -76,13 +82,32 @@ def prerequisite(config):
         raise Blocked("GUI_RECOVERY_PR1174", "PR #1174's reviewed recovery behavior is not integrated in the pinned app source; no GUI action was attempted.")
 
 
-class CuaWorker:
-    """Reserved real session adapter. Not an executable/receipt import interface."""
-    def connect(self, challenge):
-        raise Blocked("GUI_RECOVERY_CUA_UNAVAILABLE", "The reviewed session-bound desktop CUA worker adapter is not implemented; no GUI action was attempted.")
-
-    def perform(self, request):
-        raise Blocked("GUI_RECOVERY_CUA_UNAVAILABLE", "No desktop CUA session is bound to this run.")
+def signed_gui_app_bytes(config, expected_sha256):
+    """Check signed-byte identity. The local receipt does not attest source provenance."""
+    checkout = Path(config["checkout"]).resolve()
+    output = checkout / "tests/e2e/.local/gui-app"
+    receipt_path = output / "build.json"
+    bundle = output / "GUIRecovery.app"
+    executable = bundle / "Contents/MacOS/coincube"
+    plist_path = bundle / "Contents/Info.plist"
+    require(Path(config["app_receipt"]) == receipt_path and output.resolve() == output
+            and executable.resolve() == executable and plist_path.resolve() == plist_path, "APP_PATH")
+    require(executable.is_file() and plist_path.is_file(), "APP_FILES")
+    try:
+        receipt = json.loads(private_read(receipt_path))
+        metadata = plistlib.loads(plist_path.read_bytes())
+        with executable.open("rb") as stream:
+            observed = hashlib.file_digest(stream, "sha256").hexdigest()
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        raise Blocked("GUI_RECOVERY_APP", "The signed Desktop QA build or its private receipt is unavailable.") from None
+    require(isinstance(receipt, dict) and isinstance(metadata, dict)
+            and receipt.get("kind") == "actual-QA-GUI-observer-build-v1"
+            and receipt.get("revision") == config["revision"]
+            and receipt.get("bundle_id") == metadata.get("CFBundleIdentifier") == "io.coincube.desktop"
+            and metadata.get("CFBundleExecutable") == "coincube"
+            and receipt.get("app_sha256") == receipt.get("app_binary_sha256") == observed == expected_sha256, "APP")
+    signed_identity(checkout, executable)
+    return executable
 
 
 def read_identity(path, chain):
@@ -110,8 +135,8 @@ class GuiRecovery:
         self.config = validate_config(config)
         require(type(offline) is bool and (worker is None or offline), "DRIVER_OVERRIDE")
         self.offline = offline
-        self.worker = worker if offline else CuaWorker()
         self.root = Path(directory).absolute()
+        self.worker = worker if offline else CuaWorker(self.root)
         self.journal = Journal(self.root, {"kind": "gui_recovery", "config": config, "offline_selftest": offline})
         self.scope = str(uuid.uuid5(uuid.NAMESPACE_URL, "coincube-gui-recovery/" + str(self.root)))
         self.handshake = None
@@ -119,7 +144,11 @@ class GuiRecovery:
         self.stopped = set()
 
     def close(self):
-        self.journal.close()  # Never deletes profiles, credentials, kits, funding sources or history.
+        try:
+            if not self.offline:
+                self.worker.close()
+        finally:
+            self.journal.close()
 
     def directory(self, chain):
         require(chain in CHAINS, "CHAIN")
@@ -194,8 +223,7 @@ class GuiRecovery:
                     and hello.get("no_broadcast") is True and hello.get("approved_funding_chains") == list(CHAINS)
                     and re.fullmatch(r"[0-9a-f]{64}", str(hello.get("app_sha256"))), "HANDSHAKE")
             if not self.offline:
-                receipt = json.loads(private_read(self.config["app_receipt"]))
-                require(receipt.get("revision") == self.config["revision"] and receipt.get("app_sha256") == hello["app_sha256"], "APP")
+                signed_gui_app_bytes(self.config, hello["app_sha256"])
             if hello.get("cache_isolation") != "fixture_device_secret_quarantine_v1":
                 raise Blocked("GUI_RECOVERY_CACHE_ISOLATION_UNAVAILABLE", "The original Cube-UUID Keychain record cannot be excluded by a fresh app profile alone; a reviewed fixture-only isolator is required.")
             self.handshake = deepcopy(hello)
@@ -210,7 +238,10 @@ class GuiRecovery:
         reply = self.request(chain, "create"); directory = self.directory(chain)
         require(reply.get("developer_mode") is True and reply.get("cube_open") is True and reply.get("vault_open") is True, "CREATE")
         self.save(chain, "original_process", process(reply["process"], directory / "original", self.handshake["app_sha256"]))
-        self.save(chain, "identity", read_identity(directory / "original-identity.json", chain))
+        identity = read_identity(directory / "original-identity.json", chain)
+        self.save(chain, "identity", identity)
+        if "connect_route" in reply:
+            self.save(chain, "connect_route", validate_route(reply["connect_route"], identity))
         require(reply.get("credentials_saved") is True and reply.get("credential_namespace") == self.scope, "CREDENTIALS")
 
     def stage_mode_parity(self, chain):
@@ -232,6 +263,10 @@ class GuiRecovery:
             require(len(envelope) >= 52 and envelope[0] in (1, 2) and envelope[1] == 1, "FULL_KIT")
         require(kit["encrypted_seed"] != kit["encrypted_descriptor"], "FULL_KIT")
         self.save(chain, "kit_sha256", digest(kit))
+        if chain == "bitcoin-blake2b-testnet4":
+            # Match the native download proof over both authenticated wire fields.
+            ciphertext_pair = "\0".join((kit["encrypted_seed"], kit["encrypted_descriptor"]))
+            self.save(chain, "connect_kit_sha256", hashlib.sha256(ciphertext_pair.encode("ascii")).hexdigest())
 
     def stage_exit_original(self, chain):
         reply = self.request(chain, "exit_original")
@@ -265,6 +300,9 @@ class GuiRecovery:
         require(self.state(chain).get("cache_isolation", {}).get("original_record_absent") is True, "CACHE_ISOLATION")
         require(not (self.directory(chain) / "restored").exists(), "RESTORE_NOT_ABSENT")
         reply = self.request(chain, "restore"); directory = self.directory(chain)
+        if chain == "bitcoin-blake2b-testnet4":
+            expected = self.state(chain).get("connect_kit_sha256")
+            require(expected is not None and reply.get("connect_kit_sha256") == expected, "CONNECT_BACKUP_IDENTITY")
         identity = read_identity(directory / "restored-identity.json", chain)
         require(identity == self.state(chain)["identity"] and reply.get("new_pin_distinct") is True
                 and reply.get("full_kit_sha256") == self.state(chain)["kit_sha256"]
@@ -312,11 +350,26 @@ class GuiRecovery:
     def stage_sign_export(self, chain):
         reply = self.request(chain, "sign_export")
         require(reply.get("process") == self.state(chain)["restart_process"] and reply.get("gui_sign_clicked") is True
-                and reply.get("ready_visible") is True and reply.get("self_transfer") is True
+                and reply.get("self_transfer") is True
                 and reply.get("native_save_dialog") is True and reply.get("broadcast_clicked") is False, "SIGN")
+        route = self.state(chain).get("connect_route")
+        if route is not None or "connect_route" in reply:
+            require(validate_route(reply.get("connect_route"), self.state(chain)["identity"]) == route,
+                    "CONNECT_ROUTE_CHANGED")
+            require(reply.get("partial_signature_visible") is True and reply.get("ready_visible") is False, "SIGN_PARTIAL")
+        else:
+            require(reply.get("ready_visible") is True, "SIGN")
         self.save(chain, "derivation", {"receive_index": reply["receive_index"], "change_index": reply["change_index"]})
         raw = private_read(self.directory(chain) / "gui-signed.psbt")
-        self.save(chain, "export_sha256", hashlib.sha256(raw).hexdigest())
+        export_sha256 = hashlib.sha256(raw).hexdigest()
+        require(reply.get("export_sha256") == export_sha256, "EXPORT_CHANGED")
+        self.save(chain, "export_sha256", export_sha256)
+        if "connect_issuer_receipt_sha256" in reply:
+            require(route is not None, "CONNECT_ISSUER")
+            receipt = self.directory(chain) / "restored" / "qa-connect-issuer-current.json"
+            evidence_sha256 = hashlib.sha256(private_read(receipt)).hexdigest()
+            require(evidence_sha256 == reply["connect_issuer_receipt_sha256"], "CONNECT_ISSUER")
+            self.save(chain, "connect_issuer_receipt_sha256", evidence_sha256)
 
     def stage_verify(self, chain):
         identity = self.state(chain)["identity"]

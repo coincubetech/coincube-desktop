@@ -23,6 +23,52 @@ Connect code through a native test adapter. It does not drive desktop widgets or
 assert the balance shown in Tenshu's window; those visual acceptance checks
 remain separate. The COINCUBE Mobile steps operate the actual iPhone interface.
 
+## Android USB preflight
+
+```sh
+tests/e2e/run --qa-android-preflight /absolute/v3.apk --android-sdk /absolute/android-sdk
+tests/e2e/run --qa-android-smoke /absolute/v3-qa.apk --android-sdk /absolute/android-sdk
+```
+
+Use Android SDK Platform-Tools and Build-Tools 36.0.0 with one authorized
+wired device. Preflight checks the candidate APK and the installed signing
+certificate without installing or resetting the app. It refuses different
+certificates, including certificate rotations that have yet to be validated.
+
+The smoke check starts on the installed isolated QA app's V3 Welcome screen.
+It verifies the installed APK bytes and taps **I have an account** over USB,
+then verifies the public email screen. It never enters credentials or captures
+screenshots. These two diagnostic commands do not produce strict signing
+evidence.
+
+For strict Android signing, replace the `ios` object in the private
+workstation configuration with this shape:
+
+```json
+"android": {
+  "apk": "/absolute/path/to/approved-v3-qa.apk",
+  "apk_sha256": "<full reviewed APK SHA-256>",
+  "sdk": "/absolute/path/to/android-sdk",
+  "minimum_build": 52
+}
+```
+
+Use the installed standalone `io.coincube.keychainApp.qa` app, open at V3 Home
+with the disposable account and its verified, Android-device-bound PIN saved
+in the macOS Data Protection Keychain. Set `phone_state_dir` to that Android
+QA record's parent directory if it is outside
+`tests/e2e/.local/android-phone`. Use exactly one authorized wired Android
+phone and keep its screen unlocked. The runner verifies the app bytes and
+focus over USB. It treats installing the build and provisioning the disposable
+account as workstation setup.
+
+The Android signing adapter uses the existing strict delivery, review,
+Home refresh and one-attempt PIN checks. Android window screenshot protection
+must be active during review and PIN input. The fresh runner's funding and
+broadcast path covers ordinary Bitcoin Testnet4. Two-chain GUI Recovery Kit
+acceptance additionally requires the live Desktop recovery driver and the
+Blake2b transaction path.
+
 ## Fresh flow
 
 1. Verify both public explorers' Testnet4 genesis and production Connect

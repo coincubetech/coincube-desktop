@@ -3991,6 +3991,32 @@ fn copy_exists(
 }
 
 impl App {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_self_transfer_export(
+        &self,
+    ) -> Option<(&'static str, crate::qa_recovery_controls::SpendExport)> {
+        use crate::chain::ChainId;
+        let chain = match self.cube_settings.network {
+            ChainId::Testnet4 => "testnet4",
+            ChainId::BitcoinBlake2bTestnet4 => "bitcoin_blake2b_testnet4",
+            _ => return None,
+        };
+        if !matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::PSBTs(_))
+        ) || self.panels.imported_holds_route()
+        {
+            return None;
+        }
+        let spend = self.panels.psbts.as_ref()?.qa_self_transfer_export()?;
+        let export = crate::qa_recovery_controls::SpendExport::new(
+            &self.cube_settings.id,
+            spend.tx.psbt.unsigned_tx.compute_txid().to_string(),
+            view::vault::psbt::action_id(spend.action_scope(), "overview.export"),
+        )?;
+        Some((chain, export))
+    }
+
     #[cfg(test)]
     pub(crate) fn current_menu_for_test(&self) -> &Menu {
         &self.panels.current
@@ -7205,11 +7231,11 @@ impl App {
         Ok(())
     }
 
-    fn route_local_mcp(&mut self, message: local_mcp::Message) -> Task<Message> {
-        if !self.cache.ai_access_enabled() {
-            return Task::none();
-        }
-        let focus_after = match &message {
+    fn mcp_revocation_focus(
+        &self,
+        message: &local_mcp::Message,
+    ) -> Option<iced::advanced::widget::Id> {
+        match message {
             local_mcp::Message::RequestRevokePair(_) => Some(iced::advanced::widget::Id::from(
                 "tenshu.ai-access.revoke.keep",
             )),
@@ -7236,7 +7262,14 @@ impl App {
                 ))
             }
             _ => None,
-        };
+        }
+    }
+
+    fn route_local_mcp(&mut self, message: local_mcp::Message) -> Task<Message> {
+        if !self.cache.ai_access_enabled() {
+            return Task::none();
+        }
+        let focus_after = self.mcp_revocation_focus(&message);
         let requested_revoke = matches!(&message, local_mcp::Message::RequestRevokePair(_));
         // Controls that remove themselves hand focus to what replaces them.
         let focus_later = match &message {
@@ -8333,6 +8366,28 @@ impl App {
         }
     }
 
+    fn scrub_connect_cache_after_auth(
+        &mut self,
+        scrub_target: Option<connect_stream::ConnectCacheScrubTarget>,
+        was_authenticated: bool,
+        explicit_logout: bool,
+        panel_session_cleared: bool,
+    ) -> Task<Message> {
+        if !self.cache.connect_authenticated
+            && (was_authenticated || explicit_logout || panel_session_cleared)
+        {
+            self.record_connect_token_scrub(scrub_target.clone());
+            if explicit_logout || panel_session_cleared {
+                self.clear_connect_session_state();
+            }
+            scrub_target
+                .map(connect_stream::ConnectCacheScrubTarget::into_task)
+                .unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        }
+    }
+
     fn route_connect_panel_message(&mut self, msg: Message) -> Task<Message> {
         let mut committed_login = None;
         if let Message::View(view::Message::ConnectAccount(
@@ -8466,19 +8521,12 @@ impl App {
         let panel_session_cleared = self.panels.connect.account.session_generation() != gen_before
             && self.panels.connect.account.session_email().is_none()
             && self.panels.connect.account.client.token().is_none();
-        let scrub_cache = if !self.cache.connect_authenticated
-            && (was_authenticated || explicit_logout || panel_session_cleared)
-        {
-            self.record_connect_token_scrub(scrub_target.clone());
-            if explicit_logout || panel_session_cleared {
-                self.clear_connect_session_state();
-            }
-            scrub_target
-                .map(connect_stream::ConnectCacheScrubTarget::into_task)
-                .unwrap_or_else(Task::none)
-        } else {
-            Task::none()
-        };
+        let scrub_cache = self.scrub_connect_cache_after_auth(
+            scrub_target,
+            was_authenticated,
+            explicit_logout,
+            panel_session_cleared,
+        );
         let save_session = self.save_served_session();
         // Auto-return for the "Switch to Connect" flow. When the user
         // clicked it without an active session, we routed them to the

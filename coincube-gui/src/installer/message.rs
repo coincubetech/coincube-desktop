@@ -62,7 +62,6 @@ pub enum Message {
         Option<settings::WalletId>,
         Result<Option<settings::WalletSettings>, Error>,
     ),
-    CreateTaprootDescriptor(bool),
     FocusAction(iced::advanced::widget::Id),
     SelectDescriptorTemplate(context::DescriptorTemplate),
     SelectBitcoindType(SelectBitcoindTypeMsg),
@@ -328,10 +327,7 @@ pub enum RecoveryKitRestoreMsg {
     /// cooldowns treated as retryable password errors).
     DecryptResult(
         Result<
-            (
-                Option<crate::services::recovery::SeedBlob>,
-                Option<crate::services::recovery::RecoveredWalletBlob>,
-            ),
+            crate::services::recovery::restore::RecoveredKit,
             crate::services::recovery::restore::RestoreError,
         >,
     ),

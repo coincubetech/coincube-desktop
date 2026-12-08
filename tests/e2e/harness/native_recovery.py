@@ -73,12 +73,16 @@ def create_backend_retry(case, config, records, pending):
 
 
 def options(value):
-    require(isinstance(value, dict) and set(value) in ({'version', 'checkout', 'revision'}, {'version', 'checkout', 'revision', 'ordinary_backend'}), 'CONFIG')
+    required = {'version', 'checkout', 'revision'}
+    require(isinstance(value, dict) and required <= set(value)
+            and not set(value) - required - {'ordinary_backend', 'retire_testnet4_from'}, 'CONFIG')
     require(type(value['version']) is int and value['version'] == 1
             and isinstance(value['checkout'], str) and Path(value['checkout']).is_absolute()
             and isinstance(value['revision'], str)
             and (value['revision'] == 'current' or re.fullmatch('[0-9a-f]{40}', value['revision'])), 'CONFIG')
     require('ordinary_backend' not in value or value['ordinary_backend'] == 'qa_loopback_31004', 'CONFIG')
+    old = value.get('retire_testnet4_from')
+    require('retire_testnet4_from' not in value or isinstance(old, str) and Path(old).is_absolute(), 'CONFIG')
     return dict(value)
 
 
@@ -204,6 +208,8 @@ def checked_process(cfg, binding, executable, receipt, request, directory, *, ac
 def process(executable, request, directory, *, access_token=None):
     """Wait on fresh process; sample kernel start before providing any action."""
     modes = {'admit_backends': '--admit-backends', 'admit_create': '--admit-create', 'observe_cleanup': '--observe-cleanup', 'begin_cleanup': '--begin-cleanup', 'audit_capacity_abandonment': '--audit-capacity-abandonment', 'bind_auth': '--bind-auth', 'refresh_auth': '--refresh-auth', 'retire_orphan_215': '--retire-orphan-215'}
+    modes['retire_failed_testnet4'] = '--retire-failed-testnet4'
+    retirement = request['action'] in ('retire_orphan_215', 'retire_failed_testnet4')
     require(access_token is None or request['action'] in modes, 'AUTH_ROLE')
     argv = [str(executable)] + ([modes[request['action']]] if access_token is not None else [])
     env = dict(os.environ, COINCUBE_API_URL='https://api.coincube.io')
@@ -230,14 +236,14 @@ def process(executable, request, directory, *, access_token=None):
                 payload = dict(request)
                 if access_token is not None:
                     payload = {'config': request['config'], 'access_token': access_token}
-                    if request['action'] in ('audit_capacity_abandonment', 'retire_orphan_215'):
+                    if request['action'] == 'audit_capacity_abandonment' or retirement:
                         payload['old_directory'] = request['old_directory']
-                    if request['action'] == 'retire_orphan_215':
+                    if retirement:
                         payload['old_checkpoint_sha256'] = request['old_checkpoint_sha256']
                         payload['old_state_sha256'] = request['old_state_sha256']
                 identity['payload_sent'] = True
                 atomic_write(record_path, json.dumps(identity).encode())
-                output, _ = child.communicate(json.dumps(payload).encode(), timeout=1380 if request['action'] in ('wipe_original', 'retire_remote', 'retire_orphan_215') else 660)
+                output, _ = child.communicate(json.dumps(payload).encode(), timeout=1380 if retirement or request['action'] in ('wipe_original', 'retire_remote') else 660)
                 identity.update(exited=True, returncode=child.returncode)
                 atomic_write(record_path, json.dumps(identity).encode())
             except BaseException:
@@ -449,64 +455,97 @@ class NativeRecovery:
 
     def retire_orphan_215(self, account, owner_id, old_directory, archived_helper, workstation):
         """Exact215 remote metadata only. Old lifecycle stays BLOCKED/intact."""
-        from . import qa_cleanup, qa_funding
         context = NativeCleanupContext(self, account, owner_id, workstation=workstation)
+        return self._retire_interrupted(account, owner_id, old_directory, context, archived_helper)
+
+    def _retire_interrupted(self, account, owner_id, old_directory, context, archived_helper=None):
+        """Retire only the Testnet4 Cube bound to a retained, pre-wipe failure."""
+        from . import qa_cleanup, qa_funding
         context.verify_protection_view()  # Real configured/global QA protections.
         old = Path(old_directory)
         require(old.is_absolute() and old.resolve() == old and not self.directory.is_relative_to(old)
                 and not old.is_relative_to(self.directory), 'ORPHAN_DIRECTORY')
-        archive = Path(archived_helper)
-        require(archive.is_absolute() and archive.name == 'recovery_kit_native'
-                and hashlib.sha256(archive.read_bytes()).hexdigest() == ORPHAN_HELPER, 'ORPHAN_HELPER')
-        signed_identity(Path(self.config['checkout']), archive)
-        require(subprocess.run(['git','merge-base','--is-ancestor',ORPHAN_SOURCE,self.binding['head']],
-                              cwd=self.config['checkout'],capture_output=True).returncode == 0, 'ORPHAN_SOURCE')
+        modern = archived_helper is None
+        if not modern:
+            archive = Path(archived_helper)
+            require(archive.is_absolute() and archive.name == 'recovery_kit_native'
+                    and hashlib.sha256(archive.read_bytes()).hexdigest() == ORPHAN_HELPER, 'ORPHAN_HELPER')
+            signed_identity(Path(self.config['checkout']), archive)
         cp_raw = private_read(old/'checkpoint.json'); cp = json.loads(cp_raw)
         artifacts = cp['artifacts']
         scope = str(uuid.uuid5(uuid.NAMESPACE_URL, 'native-recovery/'+str(old)+'/testnet4'))
         old_case = old/scope; raw = private_read(old_case/'state.json'); state = json.loads(raw)
         config = state['config']
-        require(artifacts['build']['source']['head'] == ORPHAN_SOURCE and artifacts['build']['sha256'] == ORPHAN_HELPER
+        origin_source = artifacts['build']['source']['head']
+        origin_helper = artifacts['build']['sha256']
+        require(re.fullmatch('[0-9a-f]{40}', origin_source) and re.fullmatch('[0-9a-f]{64}', origin_helper)
+                and subprocess.run(['git','merge-base','--is-ancestor',origin_source,self.binding['head']],
+                                   cwd=self.config['checkout'],capture_output=True).returncode == 0, 'ORPHAN_SOURCE')
+        account_identity = digest({'email':account['email'].casefold(),'user_id':owner_id})
+        if modern:
+            require(artifacts.get('account_identity', account_identity) == account_identity
+                    and state['stage'] == 'exported' and state['pending'] == 'wipe_original'
+                    and isinstance(state.get('original_files'), list) and bool(state['original_files']), 'ORPHAN_ORIGIN')
+            processes = [json.loads(private_read(path)) for path in (old/'native-processes').glob('*.json')]
+            require(any(record.get('action') == 'wipe_original' and record.get('config_sha256') == digest(config)
+                        and record.get('payload_sent') is True and record.get('exited') is True
+                        and record.get('returncode') == 2 and record.get('code') == 'native_unfunded_history_unknown'
+                        for record in processes), 'ORPHAN_PREWIPE_FAILURE')
+        else:
+            require(origin_source == ORPHAN_SOURCE and origin_helper == ORPHAN_HELPER
+                    and artifacts.get('account_identity') == account_identity, 'ORPHAN_ORIGIN')
+        require(config['source_head'] == origin_source
                 and set(artifacts.get('testnet4',{})) == {'preflight','bind_auth','create_export'}
                 and 'bitcoin-blake2b-testnet4' not in artifacts and 'native_recovery_acceptance' not in artifacts
                 and artifacts['pending_native_action'] == {'chain':'testnet4','action':'wipe_original','config_sha256':digest(config)}
-                and config['case_root'] == str(old_case) and config['run_id'] == scope and config['source_head'] == ORPHAN_SOURCE
-                and config['owner_id'] == owner_id and config['chain'] == 'testnet4'
-                and artifacts['account_identity'] == digest({'email':account['email'].casefold(),'user_id':owner_id}), 'ORPHAN_ORIGIN')
+                and config['case_root'] == str(old_case) and config['run_id'] == scope
+                and config['owner_id'] == owner_id and config['chain'] == 'testnet4', 'ORPHAN_ORIGIN')
         remote = state['identity']['remote_cube_id']
         require(type(remote) is int and remote > 0, 'ORPHAN_ORIGIN')
         executable, receipt = build(self.config,self.binding)
-        operation = str(uuid.uuid5(uuid.NAMESPACE_URL,'native-orphan-215/'+str(self.directory.resolve())+'/'+scope))
+        namespace = 'native-failed-testnet4/' if modern else 'native-orphan-215/'
+        operation = str(uuid.uuid5(uuid.NAMESPACE_URL, namespace+str(self.directory.resolve())+'/'+scope))
         root = self.directory/operation
         current = {'version':1,'case_root':str(root),'run_id':operation,'chain':'testnet4','owner_id':owner_id,
                    'source_head':self.binding['head'],
                    'auth_account':hashlib.sha256(f'recovery-native-v1:{root}:{operation}:testnet4:auth'.encode()).hexdigest(),
                    **backend_options(self.config,'testnet4')}
-        request = {'action':'retire_orphan_215','config':current,'old_directory':str(old),
+        request = {'action':'retire_failed_testnet4' if modern else 'retire_orphan_215',
+                   'config':current,'old_directory':str(old),
                    'old_checkpoint_sha256':hashlib.sha256(cp_raw).hexdigest(),'old_state_sha256':hashlib.sha256(raw).hexdigest()}
         with qa_funding.pool() as data:
             # Hold the actual funding registry lease through the signed audit,
             # oracle and DELETE so no managed source can be selected concurrently.
             context.verify_protection_view()
             require(remote not in qa_cleanup.protected_ids(context,data), 'ORPHAN_PROTECTED')
-            self.journal.artifact('pending_orphan_remote', {'request_sha256':digest(request),'helper_sha256':receipt['sha256']})
-            observed = checked_process(self.config,self.binding,executable,receipt,request,self.directory,
-                                       access_token=account['tokens']['access_token'])
+            pending = {'request_sha256':digest(request),'helper_sha256':receipt['sha256']}
+            require(self.journal.data['artifacts'].get('pending_orphan_remote', pending) == pending, 'ORPHAN_PENDING_CHANGED')
+            self.journal.artifact('pending_orphan_remote', pending)
+            try:
+                observed = checked_process(self.config,self.binding,executable,receipt,request,self.directory,
+                                           access_token=account['tokens']['access_token'])
+            except NativeActionBlocked as error:
+                if not modern or error.native_code != 'native_retirement_capacity_available':
+                    raise
+                # The signed helper found room before recording its first DELETE intent.
+                del self.journal.data['artifacts']['pending_orphan_remote']; self.journal.save()
+                return None
             context.verify_protection_view()
             require(remote not in qa_cleanup.protected_ids(context,data)
                     and private_read(old/'checkpoint.json') == cp_raw and private_read(old_case/'state.json') == raw,
                     'ORPHAN_RETAINED_CHANGED')
             result = json.loads(private_read(root/'orphan.json'))
             require(result['config'] == current and result['phase'] == 'complete' and result['remote_id'] == remote
+                    and result.get('origin_source') == (origin_source if modern else None)
                     and result['old_checkpoint_sha256'] == request['old_checkpoint_sha256']
                     and result['old_state_sha256'] == request['old_state_sha256'], 'ORPHAN_RESULT')
-            outcome = {'version':1,'origin_source':ORPHAN_SOURCE,'origin_helper_sha256':ORPHAN_HELPER,
+            outcome = {'version':1,'origin_source':origin_source,'origin_helper_sha256':origin_helper,
                        'executor_source':self.binding,'executor_helper_sha256':receipt['sha256'],
                        'remote_id':remote,'origin_uuid':scope,'old_checkpoint_sha256':request['old_checkpoint_sha256'],
                        'old_state_sha256':request['old_state_sha256'],'operation':operation,'observer':observed,
                        'remote_metadata_retired':True,'local_recovery_retained':True,'old_flow':'BLOCKED',
                        'native_acceptance':False,'gui':False,'funded':False,'broadcast':False}
-            data.setdefault('native_orphan_retirements',{})[digest({'source':ORPHAN_SOURCE,'uuid':scope,'remote':remote})] = outcome
+            data.setdefault('native_orphan_retirements',{})[digest({'source':origin_source,'uuid':scope,'remote':remote})] = outcome
             qa_funding.save_pool(data)
             self.journal.artifact('orphan_remote_retirement',outcome)
             del self.journal.data['artifacts']['pending_orphan_remote']; self.journal.save()
@@ -545,6 +584,11 @@ class NativeRecovery:
                     cleanup_context = NativeCleanupContext(self, account, owner_id, parent=cleanup_runner, workstation=cleanup_workstation)
                 admission = (NativeCleanupConsumerV1(self, cleanup_context, config, account, owner_id, executable, receipt)
                              if chain == 'testnet4' and cleanup_context is not None else None)
+                retire_from = self.config.get('retire_testnet4_from') if chain == 'testnet4' else None
+                if retire_from:
+                    require(admission is not None, 'CLEANUP_CONFIG')
+                    if 'pending_orphan_remote' in self.journal.data['artifacts']:
+                        self._retire_interrupted(account, owner_id, retire_from, cleanup_context)
                 from . import qa_cleanup
                 if admission is not None:
                     qa_cleanup.reconcile_capacity(cleanup_context, admission=admission)
@@ -555,7 +599,12 @@ class NativeRecovery:
                 except NativeActionBlocked as error:
                     if error.native_code != 'native_capacity_blocked' or admission is None:
                         raise
-                    qa_cleanup.ensure_capacity(cleanup_context, admission=admission)
+                    if retire_from:
+                        if 'orphan_remote_retirement' in self.journal.data['artifacts']:
+                            raise
+                        self._retire_interrupted(account, owner_id, retire_from, cleanup_context)
+                    else:
+                        qa_cleanup.ensure_capacity(cleanup_context, admission=admission)
                     checked_process(self.config, self.binding, executable, receipt,
                                     {'action': 'admit_create', 'config': config}, self.directory,
                                     access_token=account['tokens']['access_token'])

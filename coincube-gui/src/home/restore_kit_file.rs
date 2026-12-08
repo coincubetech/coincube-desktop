@@ -871,13 +871,68 @@ mod tests {
         assert!(home.restore_kit_file.is_none(), "the old file is not back");
     }
 
+    fn assert_kit_file_step_layout(
+        home: &Home,
+        name: &str,
+        appearance: &str,
+        palette: theme::Theme,
+        language: Language,
+    ) {
+        use crate::app::view::shared::landing::capture;
+        const SIZE: (u32, u32) = (1024, 768);
+        let (width, height) = (SIZE.0 as f32, (SIZE.1 - 100) as f32);
+        let scenario = format!("kit-file-step-{}-{}-{:?}", name, appearance, language);
+        let shown = capture::inspect_full_window(
+            &scenario,
+            render_in(language, || home.create_journey_frame()),
+            SIZE,
+            appearance,
+            palette,
+        );
+        let title = if language == Language::Spanish {
+            "Restaurar desde un archivo del Kit de recuperación"
+        } else {
+            "Restore from a Recovery Kit file"
+        };
+        let title = shown
+            .text_bounds(title)
+            .unwrap_or_else(|| panic!("{}: no title", scenario));
+        assert!(title.height < 40.0, "{}: the title wraps", scenario);
+        for (text, bounds) in &shown.text {
+            assert!(
+                bounds.x >= 0.0
+                    && bounds.x + bounds.width <= width
+                    && bounds.y + bounds.height <= height,
+                "{}: {:?} at {:?} leaves the window",
+                scenario,
+                text,
+                bounds
+            );
+        }
+        // The step's own body and footer show no English in
+        // Spanish. The path list beside them is the Launcher's.
+        if language == Language::Spanish {
+            let step = render_in(language, || -> Element<ViewMessage> {
+                Column::new()
+                    .push(home.restore_kit_file_view())
+                    .push(home.restore_kit_file_footer())
+                    .into()
+            });
+            let step = capture::inspect_full_window(&scenario, step, SIZE, appearance, palette);
+            let leaks = english_leaks(
+                step.text
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .filter(|text| !text.ends_with(".cubekit")),
+            );
+            assert!(leaks.is_empty(), "{}: {:?}", scenario, leaks);
+        }
+    }
+
     /// The file step fits the smallest window, 1024×768, in both themes and
     /// both languages, in each of its states.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_file_step_fits_the_smallest_window_in_both_themes_and_languages() {
-        use crate::app::view::shared::landing::capture;
-        const SIZE: (u32, u32) = (1024, 768);
-        let (width, height) = (SIZE.0 as f32, (SIZE.1 - 100) as f32);
         let listing_test_networks = || {
             let mut home = new_home();
             home.developer_mode = true;
@@ -924,54 +979,7 @@ mod tests {
             ] {
                 home.theme_mode = mode;
                 for language in [Language::English, Language::Spanish] {
-                    let scenario = format!("kit-file-step-{}-{}-{:?}", name, appearance, language);
-                    let shown = capture::inspect_full_window(
-                        &scenario,
-                        render_in(language, || home.create_journey_frame()),
-                        SIZE,
-                        appearance,
-                        palette,
-                    );
-                    let title = if language == Language::Spanish {
-                        "Restaurar desde un archivo del Kit de recuperación"
-                    } else {
-                        "Restore from a Recovery Kit file"
-                    };
-                    let title = shown
-                        .text_bounds(title)
-                        .unwrap_or_else(|| panic!("{}: no title", scenario));
-                    assert!(title.height < 40.0, "{}: the title wraps", scenario);
-                    for (text, bounds) in &shown.text {
-                        assert!(
-                            bounds.x >= 0.0
-                                && bounds.x + bounds.width <= width
-                                && bounds.y + bounds.height <= height,
-                            "{}: {:?} at {:?} leaves the window",
-                            scenario,
-                            text,
-                            bounds
-                        );
-                    }
-                    // The step's own body and footer show no English in
-                    // Spanish. The path list beside them is the Launcher's.
-                    if language == Language::Spanish {
-                        let step = render_in(language, || -> Element<ViewMessage> {
-                            Column::new()
-                                .push(home.restore_kit_file_view())
-                                .push(home.restore_kit_file_footer())
-                                .into()
-                        });
-                        let step = capture::inspect_full_window(
-                            &scenario, step, SIZE, appearance, palette,
-                        );
-                        let leaks = english_leaks(
-                            step.text
-                                .iter()
-                                .map(|(text, _)| text.as_str())
-                                .filter(|text| !text.ends_with(".cubekit")),
-                        );
-                        assert!(leaks.is_empty(), "{}: {:?}", scenario, leaks);
-                    }
+                    assert_kit_file_step_layout(&home, name, appearance, palette, language);
                 }
             }
         }

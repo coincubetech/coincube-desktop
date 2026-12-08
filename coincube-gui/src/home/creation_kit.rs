@@ -32,10 +32,10 @@
 //! The recovery password lives in the `Zeroizing` fields on [`Home`] while it
 //! is typed. Starting the pack moves it out of them into the sealing task,
 //! which drops it when the seal ends, success or failure; cancelling scrubs
-//! it. It is never stored, sent, logged or put in an error. The pack runs on
+//! it. It is never sent, logged or put in an error. Only an isolated signed
+//! Testnet4 QA creation may retain it in Keychain. The pack runs on
 //! a blocking thread (Argon2id at 256 MiB), never on the UI thread.
 
-#[cfg(test)]
 use std::path::Path;
 
 #[cfg(test)]
@@ -68,7 +68,7 @@ use super::{create_journey_focus, CreationBackupStep, Home, Message, ViewMessage
 use crate::app::settings::KitBadge;
 use crate::app::settings::{self, global::AccountTier, ConnectKitHolds, CubeSettings};
 use crate::app::view::RecoveryKitMessage;
-#[cfg(test)]
+#[cfg(any(test, all(feature = "integration-tests", target_os = "macos")))]
 use crate::chain::ChainId;
 #[cfg(test)]
 use crate::services::coincube::CoincubeError;
@@ -149,6 +149,13 @@ impl Home {
         matches!(self.account_tier, AccountTier::Pro | AccountTier::Estate)
             && self.connect_account.authenticated_client().is_some()
             && self.connect_account_id().is_some()
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(super) fn is_initial_qa_kit(&self) -> bool {
+        self.network == ChainId::Testnet4
+            && self.connect_account.authenticated_client().is_none()
+            && crate::qa_recovery_controls::initial_kit_filename().is_some()
     }
 
     fn kit_step(&self) -> Option<KitStep> {
@@ -236,6 +243,7 @@ impl Home {
         ) {
             return Task::none();
         }
+        let cube_id = *self.pending_cube_id.get_or_insert_with(uuid::Uuid::new_v4);
         let Some(words) = self.creation_backup_words.clone() else {
             return self.lose_creation_seed();
         };
@@ -261,8 +269,9 @@ impl Home {
             Zeroizing::new(String::new()),
         );
         self.scrub_creation_kit();
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let qa_password = self.is_initial_qa_kit().then(|| password.clone());
 
-        let cube_id = *self.pending_cube_id.get_or_insert_with(uuid::Uuid::new_v4);
         let cube_name = self.create_cube_name.value.trim().to_string();
         let api_network = settings::network_to_api_string(self.network);
         let created_at = chrono::Utc::now();
@@ -328,6 +337,17 @@ impl Home {
                 // `seed` and `password` drop when the seal ends, whatever
                 // the result.
                 let kit = seal(seed, None, password, to, created_at).await?;
+                #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+                if let Some(password) = qa_password {
+                    if crate::qa_recovery_controls::retain_creation_credential(
+                        cube_id,
+                        crate::qa_recovery_controls::CreationCredential::RecoveryPassword,
+                        password.as_bytes(),
+                    ) != Some(true)
+                    {
+                        return Err(PackFailure::Seal);
+                    }
+                }
                 Ok::<Sealed, PackFailure>(Sealed {
                     kit,
                     registration,
@@ -365,12 +385,27 @@ impl Home {
     }
 
     fn save_kit_file(&mut self) -> Task<Message> {
+        let write: fn(&Path, &[u8]) -> std::io::Result<()> = kit_step::write_kit_file;
         let name = localized_file_name(
             self.create_cube_name.value.trim(),
             chrono::Local::now().date_naive(),
         );
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let qa_filename = self
+            .is_initial_qa_kit()
+            .then(crate::qa_recovery_controls::initial_kit_filename)
+            .flatten();
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        let (name, write) = match qa_filename {
+            Some(filename) => (
+                filename.to_owned(),
+                crate::qa_recovery_controls::export_initial_kit
+                    as fn(&Path, &[u8]) -> std::io::Result<()>,
+            ),
+            None => (name, write),
+        };
         let generation = self.creation_kit.generation;
-        match self.creation_kit.begin_file_save(name) {
+        match self.creation_kit.begin_file_save_with(name, write) {
             Some(save) => Task::perform(save, move |result| {
                 Message::View(ViewMessage::CreationKitFlow(CreationKitMessage::FileSaved(
                     generation, result,

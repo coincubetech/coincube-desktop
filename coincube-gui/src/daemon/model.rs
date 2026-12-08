@@ -111,21 +111,7 @@ fn spend_inputs_amount(psbt: &Psbt, coins_map: &HashMap<OutPoint, Coin>) -> Opti
     let mut inputs_amount = Amount::from_sat(0);
     for (input, txin) in psbt.inputs.iter().zip(psbt.unsigned_tx.input.iter()) {
         let verified_amount = if let Some(coin) = coins_map.get(&txin.previous_output) {
-            if input.non_witness_utxo.is_some() {
-                let authenticated = coincube_core::spend::authenticate_previous_output(
-                    &txin.previous_output,
-                    input.non_witness_utxo.as_ref(),
-                    input.witness_utxo.as_ref(),
-                )
-                .ok()?;
-                if authenticated.value != coin.amount {
-                    return None;
-                }
-            } else if let Some(utxo) = &input.witness_utxo {
-                if utxo.value != coin.amount {
-                    return None;
-                }
-            }
+            verify_known_spend_input(input, &txin.previous_output, coin.amount)?;
             coin.amount
         } else {
             // Without a known wallet coin, never trust bare `witness_utxo`
@@ -145,6 +131,29 @@ fn spend_inputs_amount(psbt: &Psbt, coins_map: &HashMap<OutPoint, Coin>) -> Opti
     } else {
         Some(inputs_amount)
     }
+}
+
+fn verify_known_spend_input(
+    input: &coincube_core::miniscript::bitcoin::psbt::Input,
+    previous_output: &OutPoint,
+    amount: Amount,
+) -> Option<()> {
+    if input.non_witness_utxo.is_some() {
+        let authenticated = coincube_core::spend::authenticate_previous_output(
+            previous_output,
+            input.non_witness_utxo.as_ref(),
+            input.witness_utxo.as_ref(),
+        )
+        .ok()?;
+        if authenticated.value != amount {
+            return None;
+        }
+    } else if let Some(utxo) = &input.witness_utxo {
+        if utxo.value != amount {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// [`SpendAnalysis::spend_info`], reading a PSBT the analysis refuses as a

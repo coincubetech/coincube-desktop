@@ -187,6 +187,13 @@ impl PinInput {
 
     /// Render the PIN input row (4 digit fields + eye toggle).
     pub fn view(&self) -> Element<Message> {
+        self.view_with_focus(first_digit_id())
+    }
+
+    pub(crate) fn view_with_focus(
+        &self,
+        first_digit: iced::advanced::widget::Id,
+    ) -> Element<Message> {
         let mut pin_inputs = Row::new().spacing(15).align_y(Alignment::Center);
 
         for i in 0..4 {
@@ -199,7 +206,7 @@ impl PinInput {
                 .on_input(move |v| Message::DigitChanged(i, v))
                 .on_submit(Message::Submit);
             let input = if i == 0 {
-                input.id(first_digit_id())
+                input.id(first_digit.clone())
             } else {
                 input
             };
@@ -273,6 +280,14 @@ impl PinInput {
     /// [`PinInput::face_view`] whose digits ignore typing while `locked`,
     /// as a form's fields do while its write runs.
     pub fn face_view_locked(&self, locked: bool) -> Element<Message> {
+        self.face_view_locked_with_ids(locked, None)
+    }
+
+    pub(crate) fn face_view_locked_with_ids(
+        &self,
+        locked: bool,
+        ids: Option<[&'static str; 4]>,
+    ) -> Element<Message> {
         use iced::widget::{button, text_input};
         let mut row = Row::new().spacing(10).align_y(Alignment::Center);
         for i in 0..4 {
@@ -287,10 +302,10 @@ impl PinInput {
                 .on_input_maybe((!locked).then_some(move |v| Message::DigitChanged(i, v)))
                 .on_submit(Message::Submit)
                 .style(face_digit_style);
-            row = row.push(if i == 0 {
-                input.id(first_digit_id())
-            } else {
-                input
+            row = row.push(match ids {
+                Some(ids) => input.id(iced::advanced::widget::Id::new(ids[i])),
+                None if i == 0 => input.id(first_digit_id()),
+                None => input,
             });
         }
         let shown = !self.hidden;

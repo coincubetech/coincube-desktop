@@ -23,7 +23,7 @@
 //! `RestoreVaultFromRecoveryKit` restores only a descriptor into an existing
 //! Cube and skips this prompt, preserving its existing unlock credentials.
 
-use iced::Task;
+use iced::{advanced::widget::Id, Task};
 
 use coincube_ui::widget::*;
 
@@ -41,6 +41,8 @@ use crate::{
 pub struct RestorePinSetupStep {
     entry: PinInput,
     confirm: PinInput,
+    entry_focus: Id,
+    confirm_focus: Id,
     /// Validation error displayed under the confirm pad — currently
     /// only "PINs do not match", but typed so it's easy to surface
     /// future validations (e.g. "PIN too weak").
@@ -58,6 +60,8 @@ impl RestorePinSetupStep {
         Self {
             entry: PinInput::new(),
             confirm: PinInput::new(),
+            entry_focus: Id::unique(),
+            confirm_focus: Id::unique(),
             error: None,
         }
     }
@@ -83,38 +87,17 @@ impl Step for RestorePinSetupStep {
     }
 
     fn update(&mut self, _hws: &mut HardwareWallets, message: Message) -> Task<Message> {
-        let Message::RestorePinSetup(msg) = message else {
+        let Message::RestorePinSetup(RestorePinSetupMsg::Pin(field, message)) = message else {
             return Task::none();
         };
-        match msg {
-            RestorePinSetupMsg::Pin(PinField::Entry, pin_msg) => {
-                // Reset the mismatch error as soon as the user edits
-                // either pad — it'll be recomputed on Submit /
-                // is_ready, and leaving it visible while the user is
-                // still typing is misleading.
-                self.error = None;
-                self.entry.update(pin_msg).map(move |m| {
-                    Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Entry, m))
-                })
-            }
-            RestorePinSetupMsg::Pin(PinField::Confirm, pin_msg) => {
-                self.error = None;
-                self.confirm.update(pin_msg).map(move |m| {
-                    Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Confirm, m))
-                })
-            }
-            RestorePinSetupMsg::Submit => {
-                // The view gates Next on `is_ready`, but handle
-                // Submit defensively in case the user hit Enter on a
-                // `pin_input` without the pads matching.
-                if self.is_ready() {
-                    Task::done(Message::Next)
-                } else {
-                    self.error = Some("PINs do not match.");
-                    Task::none()
-                }
-            }
-        }
+        self.error = None;
+        let input = match field {
+            PinField::Entry => &mut self.entry,
+            PinField::Confirm => &mut self.confirm,
+        };
+        input
+            .update(message)
+            .map(move |message| Message::RestorePinSetup(RestorePinSetupMsg::Pin(field, message)))
     }
 
     fn view<'a>(
@@ -124,8 +107,8 @@ impl Step for RestorePinSetupStep {
     ) -> Element<'a, Message> {
         view::restore_pin_setup(
             progress,
-            &self.entry,
-            &self.confirm,
+            self.entry.view_with_focus(self.entry_focus.clone()),
+            self.confirm.view_with_focus(self.confirm_focus.clone()),
             self.error,
             self.is_ready(),
         )
@@ -133,7 +116,8 @@ impl Step for RestorePinSetupStep {
 
     fn apply(&mut self, ctx: &mut Context) -> bool {
         if !self.is_ready() {
-            self.error = Some("PINs do not match.");
+            self.error = (self.entry.is_complete() && self.confirm.is_complete())
+                .then_some("PINs do not match.");
             return false;
         }
         // Store the PIN in the Context so `install_local_wallet` can
@@ -155,5 +139,31 @@ impl Step for RestorePinSetupStep {
 impl From<RestorePinSetupStep> for Box<dyn Step> {
     fn from(s: RestorePinSetupStep) -> Box<dyn Step> {
         Box::new(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app::view::shared::landing::capture, chain::ChainId, dir::CoincubeDirectory};
+
+    #[test]
+    fn confirmation_enter_emits_one_stage_scoped_submit() {
+        let chain = ChainId::Testnet4;
+        let dir =
+            CoincubeDirectory::new(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let hws = HardwareWallets::new(dir, chain.bitcoin_network());
+        let step = RestorePinSetupStep::new();
+        let messages = capture::activate(
+            step.view(&hws, (3, 4)),
+            step.confirm_focus.clone(),
+            (1280, 860),
+            false,
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::RestorePinSetup(RestorePinSetupMsg::Submit)]
+        ));
+        assert!(step.entry.hidden && step.confirm.hidden);
     }
 }

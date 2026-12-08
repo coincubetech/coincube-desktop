@@ -10029,7 +10029,7 @@ async fn hold_device_duress_code(
     session: &SessionWatch,
     origin: DeviceRegistration,
 ) -> Option<(String, String, String)> {
-    use crate::services::duress::{cipher::DeviceKey, enroll, DuressLocalState};
+    use crate::services::duress::{cipher::DeviceKey, DuressLocalState};
     // Held until the code is saved, so no enrollment or disarm runs
     // between reading the held code and recording the one sent.
     let _operation = crate::services::duress::lock_operation().await;
@@ -10072,37 +10072,8 @@ async fn hold_device_duress_code(
             return None;
         }
     };
-    // Reuse an existing local code (re-hash it for the server) when one
-    // is already held, so a re-fire after a failed registration — or a
-    // stale `this_device_registered` from the server — re-registers the
-    // SAME code instead of churning it. Otherwise mint a fresh one.
-    let (enc, code_hash) = match st.duress_code.as_ref().filter(|_| same_account) {
-        Some(enc) => match enroll::hash_duress_secret(&key.decrypt(enc).ok()?) {
-            Ok(h) => (enc.clone(), h),
-            Err(e) => {
-                log::warn!("[CONNECT] device duress register: hash error: {e}");
-                return None;
-            }
-        },
-        None => {
-            let code = zeroize::Zeroizing::new(enroll::generate_duress_code());
-            let enc = match key.encrypt(&code) {
-                Ok(enc) => enc,
-                Err(e) => {
-                    log::warn!("[CONNECT] device duress register: encrypt error: {e}");
-                    return None;
-                }
-            };
-            let hash = match enroll::hash_duress_secret(&code) {
-                Ok(h) => h,
-                Err(e) => {
-                    log::warn!("[CONNECT] device duress register: hash error: {e}");
-                    return None;
-                }
-            };
-            (enc, hash)
-        }
-    };
+    let (enc, code_hash) =
+        prepare_device_duress_code(&key, st.duress_code.as_deref().filter(|_| same_account))?;
     // If this device holds armed (or mid-arming) local Cube duress markers for
     // a DIFFERENT account, record the `arming = true` transition breadcrumb
     // (clearing `armed_cube_ids`) BEFORE overwriting any Cube slot with a
@@ -10112,38 +10083,7 @@ async fn hold_device_duress_code(
     // retries disarming before recording `arming = false, locally_armed = false`.
 
     if switching_from_armed_account {
-        {
-            let _file = crate::services::duress::lock_state_file();
-            let mut current = match DuressLocalState::load(root) {
-                Ok(current) => current,
-                Err(e) => {
-                    log::warn!(
-                        "[CONNECT] device duress register: reading state before marker \
-                         transition failed; not overwriting: {e}"
-                    );
-                    return None;
-                }
-            };
-            if !session.is_current() {
-                return None;
-            }
-            current.arming = true;
-            current.armed_cube_ids.clear();
-            if let Err(e) = current.save(root) {
-                log::warn!(
-                    "[CONNECT] device duress register: failed to persist pre-disarm \
-                     transition breadcrumb; aborting before touching Cube markers: {e}"
-                );
-                return None;
-            }
-        }
-        if let Err(e) = crate::app::clear_local_cube_duress_markers_locked(root) {
-            log::warn!(
-                "[CONNECT] device duress register: failed to clear replaced account's \
-                 local Cube duress markers; leaving transition breadcrumb (arming=true): {e}"
-            );
-            return None;
-        }
+        clear_replaced_account_duress_markers(root, session)?;
     }
     // Persist the code locally BEFORE registering with the server, so
     // the server never marks this device registered while this install
@@ -10240,6 +10180,84 @@ fn confirm_device_code(
     }
     state.device_code_registered = true;
     state.save(root).map_err(|e| e.to_string())
+}
+
+fn prepare_device_duress_code(
+    key: &crate::services::duress::cipher::DeviceKey,
+    held_code: Option<&str>,
+) -> Option<(String, String)> {
+    use crate::services::duress::enroll;
+
+    // Reuse an existing local code (re-hash it for the server) when one is
+    // already held for this account, so a re-fire after a failed registration —
+    // or a stale `this_device_registered` from the server — re-registers the
+    // SAME code instead of churning it. Otherwise mint a fresh one.
+    let (enc, code) = match held_code {
+        Some(enc) => {
+            let code = key.decrypt(enc).ok()?;
+            (enc.to_owned(), code)
+        }
+        None => {
+            let code = zeroize::Zeroizing::new(enroll::generate_duress_code());
+            let enc = match key.encrypt(&code) {
+                Ok(enc) => enc,
+                Err(e) => {
+                    log::warn!("[CONNECT] device duress register: encrypt error: {e}");
+                    return None;
+                }
+            };
+            (enc, code)
+        }
+    };
+    match enroll::hash_duress_secret(&code) {
+        Ok(hash) => Some((enc, hash)),
+        Err(e) => {
+            log::warn!("[CONNECT] device duress register: hash error: {e}");
+            None
+        }
+    }
+}
+
+/// The caller holds the duress operation lock throughout the account transition.
+fn clear_replaced_account_duress_markers(
+    root: &std::path::Path,
+    session: &SessionWatch,
+) -> Option<()> {
+    use crate::services::duress::DuressLocalState;
+
+    {
+        let _file = crate::services::duress::lock_state_file();
+        let mut current = match DuressLocalState::load(root) {
+            Ok(current) => current,
+            Err(e) => {
+                log::warn!(
+                    "[CONNECT] device duress register: reading state before marker \
+                     transition failed; not overwriting: {e}"
+                );
+                return None;
+            }
+        };
+        if !session.is_current() {
+            return None;
+        }
+        current.arming = true;
+        current.armed_cube_ids.clear();
+        if let Err(e) = current.save(root) {
+            log::warn!(
+                "[CONNECT] device duress register: failed to persist pre-disarm \
+                 transition breadcrumb; aborting before touching Cube markers: {e}"
+            );
+            return None;
+        }
+    }
+    if let Err(e) = crate::app::clear_local_cube_duress_markers_locked(root) {
+        log::warn!(
+            "[CONNECT] device duress register: failed to clear replaced account's \
+             local Cube duress markers; leaving transition breadcrumb (arming=true): {e}"
+        );
+        return None;
+    }
+    Some(())
 }
 
 /// Phase 0 device-code registration: for a signed-in desktop on an

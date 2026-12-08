@@ -377,6 +377,16 @@ fn words_view<'a>(mnemonic: &'a [String], chain: ChainId, failed: bool) -> Eleme
         .into()
 }
 
+fn phrase_pick_corners(index: usize, last: usize) -> iced::border::Radius {
+    // The hover fill follows the box's corners.
+    iced::border::Radius {
+        top_left: if index == 0 { 10.0 } else { 0.0 },
+        top_right: if index == 0 { 10.0 } else { 0.0 },
+        bottom_right: if index == last { 10.0 } else { 0.0 },
+        bottom_left: if index == last { 10.0 } else { 0.0 },
+    }
+}
+
 /// One question of the check: the word's number, and its choices. No pick
 /// says right or wrong, so the list has no accent action.
 fn check_view<'a>(check: &'a WordCheck, mnemonic: &'a [String]) -> Element<'a, Message> {
@@ -401,13 +411,7 @@ fn check_view<'a>(check: &'a WordCheck, mnemonic: &'a [String]) -> Element<'a, M
                     }),
             );
         }
-        // The hover fill follows the box's corners.
-        let corners = iced::border::Radius {
-            top_left: if index == 0 { 10.0 } else { 0.0 },
-            top_right: if index == 0 { 10.0 } else { 0.0 },
-            bottom_right: if index == last { 10.0 } else { 0.0 },
-            bottom_left: if index == last { 10.0 } else { 0.0 },
-        };
+        let corners = phrase_pick_corners(index, last);
         picks = picks.push(
             Action::new(
                 PHRASE_PICK_IDS[index],
@@ -779,33 +783,41 @@ mod tests {
                         appearance,
                         palette,
                     );
-                    assert!(!inspection.text.is_empty(), "{} shows nothing", name);
-                    assert!(
-                        inspection
-                            .text
-                            .iter()
-                            .all(|(_, bounds)| bounds.y + bounds.height <= (size.1 - 100) as f32),
-                        "{} must fit above the fold at {:?}",
-                        name,
-                        size
-                    );
-                    if name.starts_with("words") {
-                        for word in &words {
-                            assert!(inspection.contains(word), "{}: every word shows", name);
-                        }
-                        assert!(inspection.contains(
-                            "Network: Bitcoin BLAKE2b · Testnet4. Write it on the same paper."
-                        ));
-                    }
-                    if name.starts_with("descriptor-") && name != "descriptor-intro" {
-                        assert!(
-                            inspection.contains("jz5sm0xn"),
-                            "{}: the descriptor shows",
-                            name
-                        );
-                    }
+                    assert_advanced_step_fits(&inspection, name, size, &words);
                 }
             }
+        }
+    }
+
+    fn assert_advanced_step_fits(
+        inspection: &capture::Inspection,
+        name: &str,
+        size: (u32, u32),
+        words: &[String],
+    ) {
+        assert!(!inspection.text.is_empty(), "{} shows nothing", name);
+        assert!(
+            inspection
+                .text
+                .iter()
+                .all(|(_, bounds)| bounds.y + bounds.height <= (size.1 - 100) as f32),
+            "{} must fit above the fold at {:?}",
+            name,
+            size
+        );
+        if name.starts_with("words") {
+            for word in words {
+                assert!(inspection.contains(word), "{}: every word shows", name);
+            }
+            assert!(inspection
+                .contains("Network: Bitcoin BLAKE2b · Testnet4. Write it on the same paper."));
+        }
+        if name.starts_with("descriptor-") && name != "descriptor-intro" {
+            assert!(
+                inspection.contains("jz5sm0xn"),
+                "{}: the descriptor shows",
+                name
+            );
         }
     }
 

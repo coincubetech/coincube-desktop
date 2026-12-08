@@ -622,13 +622,24 @@ impl<'a> VerifiedPublicKey<'a> {
         }
 
         let self_sig = best_self_sig?;
-        if let Some(exp) = self_sig.key_expiration_time() {
-            if !exp.is_zero() && sig_created >= *self.pubkey.primary_key.created_at() + *exp {
-                return None;
-            }
+        if key_expired_by_self_signature(
+            self_sig,
+            *self.pubkey.primary_key.created_at(),
+            sig_created,
+        ) {
+            return None;
         }
         Some(self_sig.key_flags().sign())
     }
+}
+
+fn key_expired_by_self_signature(
+    sig: &Signature,
+    key_created: chrono::DateTime<chrono::Utc>,
+    sig_created: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    sig.key_expiration_time()
+        .is_some_and(|exp| !exp.is_zero() && sig_created >= key_created + *exp)
 }
 
 impl VerifiedSubkey<'_> {

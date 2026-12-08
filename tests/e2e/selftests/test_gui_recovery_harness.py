@@ -3,6 +3,7 @@ from copy import deepcopy
 import base64
 import hashlib
 import json
+import plistlib
 from pathlib import Path
 import struct
 from types import SimpleNamespace
@@ -27,9 +28,15 @@ def test_config_rejects_alternate_driver_and_receipt_import_paths(config, bad):
     with pytest.raises(Failed): gui.validate_config(config)
 
 
-def test_live_cua_adapter_is_explicitly_unavailable_not_a_success_receipt():
-    worker = gui.CuaWorker()
-    with pytest.raises(Blocked) as error: worker.connect({'nonce': 'fresh'})
+def test_live_cua_adapter_requires_authenticated_parent(tmp_path, monkeypatch):
+    def missing_parent():
+        raise OSError
+
+    monkeypatch.setattr('harness.gui_session.bootstrap_key', missing_parent)
+    worker = gui.CuaWorker(tmp_path)
+    with pytest.raises(Blocked) as error:
+        worker.connect({'version': 1, 'scope': 'scope', 'nonce': 'a' * 32, 'revision': 'b' * 40,
+                        'driver': 'cua_repl', 'chains': list(gui.CHAINS), 'broadcast': False})
     assert error.value.code == 'GUI_RECOVERY_CUA_UNAVAILABLE'
 
 
@@ -39,13 +46,46 @@ def test_live_worker_override_cannot_turn_offline_test_into_acceptance(config, t
 
 def test_missing_prerequisite_blocks_before_any_worker_or_profile(config, tmp_path, monkeypatch):
     monkeypatch.setattr(gui.subprocess, 'check_output', lambda argv, **kwargs:
-        b'git@github.com:coincubetech/coincube.git\n' if 'get-url' in argv else (config['revision']+'\n').encode())
+        b'git@github.com:coincubetech/coincube-desktop.git\n' if 'get-url' in argv else (config['revision']+'\n').encode())
     monkeypatch.setattr(gui.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=1))
     runner = gui.GuiRecovery(config, tmp_path / 'run')
     try:
         with pytest.raises(Blocked, match='PR #1174'): runner.run(gui.CHAINS[0], 'preflight')
         assert not (runner.root / gui.CHAINS[0]).exists()
     finally: runner.close()
+
+
+def test_qa_receipt_must_match_the_signed_bundle_bytes(config, monkeypatch):
+    checkout = Path(config["checkout"])
+    output = checkout / "tests/e2e/.local/gui-app"
+    bundle = output / "GUIRecovery.app"
+    binary = bundle / "Contents/MacOS/coincube"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"test-only app fixture")
+    (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "io.coincube.desktop", "CFBundleExecutable": "coincube",
+    }))
+    sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+    receipt = output / "build.json"
+    config["app_receipt"] = str(receipt)
+    atomic_write(receipt, json.dumps({
+        "kind": "actual-QA-GUI-observer-build-v1", "revision": config["revision"],
+        "bundle_id": "io.coincube.desktop", "app_sha256": sha, "app_binary_sha256": sha,
+    }).encode())
+    checked = []
+    monkeypatch.setattr(gui, "signed_identity", lambda *args: checked.append(args))
+
+    assert gui.signed_gui_app_bytes(config, sha) == binary
+    assert checked == [(checkout, binary)]
+    with pytest.raises(Failed, match="APP"):
+        gui.signed_gui_app_bytes(config, "b" * 64)
+    binary.write_bytes(b"replacement test executable")
+    with pytest.raises(Failed, match="APP"):
+        gui.signed_gui_app_bytes(config, sha)
+    assert checked == [(checkout, binary)]
+    config["app_receipt"] = str(receipt.with_name("borrowed.json"))
+    with pytest.raises(Failed, match="APP_PATH"):
+        gui.signed_gui_app_bytes(config, sha)
 
 
 @pytest.mark.parametrize('chain', gui.CHAINS)
@@ -190,7 +230,12 @@ class OfflineWorker:
         elif stage == 'restore':
             Path(request['restored_profile']).mkdir(mode=0o700)
             atomic_write(root / 'restored-identity.json', json.dumps(identity).encode())
-            reply.update(new_pin_distinct=True, full_kit_sha256=digest(json.loads(private_read(root / 'encrypted-kit.json'))), cube_open=True, vault_open=True, original_process_absent=True, process=proc('restore'))
+            kit = json.loads(private_read(root / 'encrypted-kit.json'))
+            reply.update(new_pin_distinct=True, full_kit_sha256=digest(kit), cube_open=True, vault_open=True,
+                         original_process_absent=True, process=proc('restore'))
+            if chain == 'bitcoin-blake2b-testnet4':
+                pair = "\0".join((kit['encrypted_seed'], kit['encrypted_descriptor']))
+                reply['connect_kit_sha256'] = hashlib.sha256(pair.encode("ascii")).hexdigest()
         elif stage == 'restart': reply.update(process=proc('restart'), previous_process_absent=True, exited_normally=True, locked_cube_visible=True)
         elif stage == 'wrong_pin': reply.update(wrong_pin_refused=True, cube_open=False, fixture_unchanged=True, process=proc('restart'))
         elif stage == 'unlock':
@@ -201,8 +246,11 @@ class OfflineWorker:
             atomic_write(root / 'funding-proof.json', json.dumps(funding).encode())
             reply.update(process=proc('restart'), wallet_recognized=True, funding_facility='approved_disposable_qa', chain_oracle_verified=True, injected_utxo=False)
         elif stage == 'sign_export':
-            atomic_write(root / 'gui-signed.psbt', psbt.serialize())
-            reply.update(process=proc('restart'), gui_sign_clicked=True, ready_visible=True, self_transfer=True, native_save_dialog=True, broadcast_clicked=False, receive_index=1, change_index=1)
+            raw = psbt.serialize()
+            atomic_write(root / 'gui-signed.psbt', raw)
+            reply.update(process=proc('restart'), gui_sign_clicked=True, ready_visible=True,
+                         self_transfer=True, native_save_dialog=True, broadcast_clicked=False,
+                         receive_index=1, change_index=1, export_sha256=hashlib.sha256(raw).hexdigest())
         elif stage == 'retain': reply.update(all_owned_processes_exited=True, profiles_retained=True, funded_roots_retained=True, personal_keys_untouched=True, credential_namespace=self.scope)
         if self.mutate: self.mutate(request, reply)
         return reply
@@ -330,3 +378,234 @@ def test_funding_stage_requires_typed_public_coin_metadata(config, tmp_path, fie
         with pytest.raises(Failed, match='FUNDING'): runner.run(gui.CHAINS[0], 'funding')
         assert 'funding' not in runner.state(gui.CHAINS[0])
     finally: runner.close()
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+def test_exact_handoff_rechecks_gui_export_and_chain_route(config, tmp_path, chain):
+    from harness import recovered_handoff
+    from harness.state import Journal
+
+    psbt, manifest = signature_case(chain)
+    identity = {k: manifest[k] for k in ("root_fingerprint", "descriptor", "chain")}
+    identity["cube_id"] = "5d32feb0-fe68-4dc2-9659-189cc8eab77a"
+    route = {"chain": chain, "cube_uuid": identity["cube_id"], "cube_id": 61, "cube_name": "QA recovery",
+             "vault_id": 72, "owner_user_id": 8, "target_key_id": 53, "target_fingerprint": "23da96bf",
+             "target_device_id": "pixel-fixture-connect", "target_usb_device": "a" * 64}
+    runner = Journal(tmp_path / "run", {"test": "public mock data"})
+    try:
+        folder = runner.directory / chain
+        folder.mkdir(mode=0o700)
+        raw = psbt.serialize()
+        atomic_write(folder / "reopened-identity.json", json.dumps(identity).encode())
+        atomic_write(folder / "gui-signed.psbt", raw)
+        proof = gui_verify.verify_export(raw, manifest)
+        assert proof["output_sats"] == 99738
+        assert proof["funding_script"] != proof["output_script"]
+        runtime = {"offline_selftest": False, "revision": config["revision"], "session": "session", "scope": "scope"}
+        record = {"identity": identity, "connect_route": route,
+                  "derivation": {k: manifest[k] for k in ("receive_index", "change_index")},
+                  "funding": manifest["funding"], "export_sha256": hashlib.sha256(raw).hexdigest(),
+                  "signature_proof": proof, "acceptance": {"kind": "real_gui_prebroadcast", "chain": chain,
+                    "broadcast": False, "identity_sha256": digest(identity), "signature_proof": proof}}
+        for stage in ("create", "sign_export"):
+            record[stage + "_receipt"] = {"evidence_source": "live_cua", "chain": chain, "stage": stage,
+                "connect_route": deepcopy(route), "session": "session", "scope": "scope"}
+        record["sign_export_receipt"].update(partial_signature_visible=True, ready_visible=False, broadcast_clicked=False)
+        runner.artifact_batch({chain: record, "runtime": runtime})
+        for stage in gui.STAGES:
+            runner.outcome(chain + ":" + stage, "passed")
+        assert recovered_handoff.recovered_case(runner, config, chain) == (
+            route, {**manifest, "cube_id": identity["cube_id"]}, proof, folder / "restored", raw)
+
+        record["sign_export_receipt"]["connect_route"]["target_device_id"] = "different-device"
+        with pytest.raises(Failed, match="GUI_ROUTE"):
+            recovered_handoff.recovered_case(runner, config, chain)
+        record["sign_export_receipt"]["connect_route"] = deepcopy(route)
+
+        atomic_write(folder / "gui-signed.psbt", base64.b64encode(raw))
+        with pytest.raises(Failed, match="GUI_EXPORT"):
+            recovered_handoff.recovered_case(runner, config, chain)
+        atomic_write(folder / "gui-signed.psbt", raw)
+
+        runtime["offline_selftest"] = True
+        with pytest.raises(Failed, match="GUI_INCOMPLETE"):
+            recovered_handoff.recovered_case(runner, config, chain)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("missing_dispatch", [False, True])
+def test_aggregate_verifies_both_chains_without_gating_signing_on_first_readback(monkeypatch, tmp_path, missing_dispatch):
+    from harness import recovered_handoff as handoff
+    from harness.state import Journal
+
+    desktop, mobile = tmp_path / "gui", tmp_path / "mobile"
+    config = {"android": {}}
+    journal = Journal(desktop, {"kind": "gui_recovery", "config": {}, "offline_selftest": False})
+    journal.close()
+    nodes = {chain: {} for chain in gui.CHAINS}
+    cases = {chain: ({"chain": chain}, {}, {}, desktop / chain, b"fixture") for chain in gui.CHAINS}
+    monkeypatch.setattr(handoff, "recovered_case", lambda lease, config, chain: cases[chain])
+    events = []
+
+    def dispatch(stack, directory, config, node, case, gui_config, deadline):
+        chain = case[0]["chain"]
+        events.append(("dispatch", chain))
+        if missing_dispatch and chain == gui.CHAINS[1]:
+            raise Blocked("FIXTURE_NOT_DISPATCHED", "Fixture intentionally did not dispatch.")
+        journal = handoff.case_journal(directory, config, node, case)
+        stack.callback(journal.close)
+        journal.artifact(handoff.two_chain_broadcast._receipt_key(chain, "dispatch"), True)
+
+    def readback(journal, node, case, deadline):
+        chain = case[0]["chain"]
+        events.append(("readback", chain))
+        if not missing_dispatch and chain == gui.CHAINS[0] and events.count(("readback", chain)) == 1:
+            raise Blocked("TESTNET_PUBLIC_PROPAGATION", "Fixture observer has not caught up.")
+        result = {"chain": chain, "txid": ("a" if chain == gui.CHAINS[0] else "b") * 64}
+        journal.artifact("verified", result)
+        return result
+
+    monkeypatch.setattr(handoff, "dispatch_case", dispatch)
+    monkeypatch.setattr(handoff, "readback", readback)
+    expected_block = "FIXTURE_NOT_DISPATCHED" if missing_dispatch else "TESTNET_PUBLIC_PROPAGATION"
+    with pytest.raises(Blocked, match=expected_block) as error:
+        handoff.run(({}, config, nodes), desktop, mobile, 2)
+    assert error.value.code == "RECOVERED_INCOMPLETE"
+    before_retry = [
+        ("dispatch", gui.CHAINS[0]), ("dispatch", gui.CHAINS[1]), ("readback", gui.CHAINS[0]),
+    ]
+    if not missing_dispatch:
+        before_retry.append(("readback", gui.CHAINS[1]))
+    assert events == before_retry
+
+    if missing_dispatch:
+        with pytest.raises(Blocked, match="RECOVERED_NO_DISPATCH"):
+            handoff.run(({}, config, nodes), desktop, mobile, 2, readback_only=True)
+        assert events[len(before_retry):] == [("readback", gui.CHAINS[0])]
+    else:
+        verified = handoff.run(({}, config, nodes), desktop, mobile, 2, readback_only=True)
+        assert [record["chain"] for record in verified] == list(gui.CHAINS)
+        assert events[len(before_retry):] == [("readback", chain) for chain in gui.CHAINS]
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+@pytest.mark.parametrize("issuer", [None, "https://foreign.example.test", "https://api.coincube.io.example.test"])
+def test_unproven_connect_bearer_is_never_sent_to_production_rest(monkeypatch, tmp_path, chain, issuer):
+    from harness import recovered_handoff as handoff
+
+    profile = tmp_path / "restored"
+    network = profile / chain
+    network.mkdir(mode=0o700, parents=True)
+    account = {"email": "fixture@example.test", "device_id": "test-device",
+               "api_base_url": issuer, "tokens": {"access_token": "fixture"}}
+    atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
+    monkeypatch.setattr(handoff, "http", lambda *args, **kwargs: pytest.fail("An unproven bearer must never leave the profile."))
+
+    with pytest.raises(Failed, match="DESKTOP_ISSUER"):
+        handoff.desktop_account(profile, {"chain": chain}, {"account_email": account["email"]})
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+def test_production_issuer_admits_owner_and_vault_checks(monkeypatch, tmp_path, chain):
+    from harness import recovered_handoff as handoff
+
+    network = tmp_path / chain
+    network.mkdir(mode=0o700)
+    route = {"chain": chain, "owner_user_id": 4, "cube_id": 7,
+             "cube_uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "cube_name": "QA restored Cube"}
+    account = {"email": "fixture@example.test", "device_id": "test-device", "api_base_url": handoff.REST,
+               "tokens": {"access_token": "fixture"}}
+    atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
+    cube = {"id": 7, "uuid": route["cube_uuid"], "userId": 4, "name": route["cube_name"],
+            "network": chain, "status": "active"}
+    replies = [
+        ("/api/v1/user", {"id": 4}),
+        ("/api/v1/connect/cubes", {"success": True, "data": [cube]}),
+        ("/api/v1/connect/cubes/shared-with-me", {"success": True, "data": []}),
+    ]
+
+    def http(url, *, headers):
+        endpoint, reply = replies.pop(0)
+        assert url == handoff.REST + endpoint
+        assert headers == {"Authorization": "Bearer fixture"}
+        return json.dumps(reply).encode()
+
+    monkeypatch.setattr(handoff, "http", http)
+    assert handoff.desktop_account(tmp_path, route, {"account_email": account["email"]}) == (
+        handoff.digest({"email": account["email"], "user_id": 4}), handoff.digest(account["device_id"]),
+    )
+    assert not replies
+
+
+@pytest.mark.parametrize("chain", gui.CHAINS)
+@pytest.mark.parametrize("tamper", [None, "foreign_origin", "other_token", "other_chain", "other_receipt"])
+def test_restored_issuer_receipt_binds_the_exact_bearer_before_rest(monkeypatch, tmp_path, chain, tamper):
+    from harness import recovered_handoff as handoff
+
+    profile = tmp_path / "restored"
+    network = profile / chain
+    network.mkdir(mode=0o700, parents=True)
+    account = {"email": "fixture@example.test", "device_id": "qa-device",
+               "tokens": {"access_token": "fixture"}}
+    atomic_write(network / "connect.json", json.dumps({"accounts": [account], "active_email": account["email"]}).encode())
+    token_hash = hashlib.sha256(b"fixture").hexdigest()
+    receipt = {"version": 1, "chain": chain, "origin": handoff.REST, "token_sha256": token_hash}
+    if tamper == "foreign_origin":
+        receipt["origin"] = "https://foreign.example.test"
+    elif tamper == "other_token":
+        receipt["token_sha256"] = "b" * 64
+    elif tamper == "other_chain":
+        receipt["chain"] = next(item for item in gui.CHAINS if item != chain)
+    raw = json.dumps(receipt).encode()
+    atomic_write(profile / f"qa-connect-issuer-{token_hash}.json", raw)
+    proof = hashlib.sha256(raw).hexdigest() if tamper != "other_receipt" else "c" * 64
+
+    class SentToProduction(Exception):
+        pass
+
+    def call(url, *, headers):
+        assert url == handoff.REST + "/api/v1/user"
+        assert headers == {"Authorization": "Bearer fixture"}
+        raise SentToProduction
+
+    monkeypatch.setattr(handoff, "http", call)
+    expected = SentToProduction if tamper is None else Failed
+    with pytest.raises(expected):
+        handoff.desktop_account(profile, {"chain": chain}, {"account_email": account["email"]}, proof)
+
+
+@pytest.mark.parametrize("download_digest", [None, "0" * 64])
+def test_blake2b_restore_requires_a_proof_of_both_original_ciphertexts(config, tmp_path, download_digest):
+    chain = "bitcoin-blake2b-testnet4"
+
+    def mutate(request, reply):
+        if request["stage"] == "restore":
+            reply["connect_kit_sha256"] = download_digest
+
+    runner = gui.GuiRecovery(config, tmp_path / "run", worker=OfflineWorker(mutate), offline=True)
+    try:
+        for stage in gui.STAGES[:gui.STAGES.index("restore")]:
+            runner.run(chain, stage)
+        with pytest.raises(Failed, match="CONNECT_BACKUP_IDENTITY"):
+            runner.run(chain, "restore")
+        assert "restore" not in runner.completed[chain]
+    finally:
+        runner.close()
+
+
+def test_sign_export_requires_the_digest_of_the_native_save(config, tmp_path):
+    def mutate(request, reply):
+        if request["stage"] == "sign_export":
+            reply["export_sha256"] = "0" * 64
+
+    runner = gui.GuiRecovery(config, tmp_path / "run", worker=OfflineWorker(mutate), offline=True)
+    chain = gui.CHAINS[0]
+    try:
+        for stage in gui.STAGES[:gui.STAGES.index("sign_export")]:
+            runner.run(chain, stage)
+        with pytest.raises(Failed, match="EXPORT_CHANGED"):
+            runner.run(chain, "sign_export")
+        assert "sign_export" not in runner.completed[chain]
+    finally:
+        runner.close()
