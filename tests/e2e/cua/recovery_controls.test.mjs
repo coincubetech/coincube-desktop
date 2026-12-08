@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { freshForeground, matchesProtectedSpend, nativeExportControl, nativeOpenSelection, nativeSavePanel, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground } from './recovery_controls.mjs';
+import { freshForeground, matchesProtectedSpend, nativeExportControl, nativeKitPathField, nativeOpenSelection, nativeSavePanel, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground, waitForNativeKitPicker } from './recovery_controls.mjs';
 
 test('requires fresh, scoped and unambiguous receipt data', () => {
   const now = 10_000;
@@ -273,4 +273,40 @@ test('requires the exact selected file in the native Open sheet', () => {
   assert.throws(() => nativeOpenSelection(ax.replace('  78 button', '78 button'), kit));
   assert.throws(() => nativeOpenSelection(ax.replace(' URL: ', ' Description: URL: '), kit));
 
+});
+
+
+test('Go To Folder uses one field inside the bound sheet and reads back the exact path', () => {
+  const kit = '/private/tmp/testnet4/gui-full.cubekit';
+  const field = `2 text field (settable) Value: ${kit}, ID: PathTextField`;
+  const sheet = ['Window: "", App: COINCUBE QA.', '0 sheet ID: GoToWindow'].join('\n');
+  assert.equal(nativeKitPathField(sheet + '\n  ' + field, kit), 2);
+  assert.throws(() => nativeKitPathField(sheet + '\n' + field, kit));
+  assert.throws(() => nativeKitPathField(sheet + '\n  ' + field.replace(kit, kit + '.wrong'), kit));
+  assert.throws(() => nativeKitPathField(sheet + '\n  ' + field + '\n  ' + field.replace('2 ', '3 '), kit));
+});
+
+test('waits through a normal native foreground tick after the picker appears', async () => {
+  let elapsed = 0;
+  const clocks = {
+    wallNow: () => elapsed,
+    monotonicNow: () => elapsed,
+    pause: async milliseconds => { elapsed += milliseconds; },
+  };
+  const observe = async () => elapsed >= 200 ? 17 : null;
+  const select = target => { if (target === null) throw Error('not shown'); return target; };
+  const sample = async () => ({
+    written_unix_ms: Math.floor(elapsed / 400) * 400,
+    captured_unix_ms: Math.floor(elapsed / 400) * 400,
+    owns_foreground: true,
+    layout: {stage: 'restore_kit_file', chain: 'testnet4'},
+  });
+
+  assert.equal(await waitForNativeKitPicker(observe, sample, select, clocks), 17);
+  assert.equal(elapsed, 400);
+  elapsed = 0;
+  await assert.rejects(waitForNativeKitPicker(observe, async () => ({
+    ...await sample(), owns_foreground: false,
+  }), select, clocks), /UNVERIFIED/);
+  assert.equal(elapsed, 400);
 });

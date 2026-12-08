@@ -138,17 +138,63 @@ export function nativeSavePanel(ax) {
   return index;
 }
 
-export function nativeOpenSelection(ax, file) {
-  requireControl(nativeExportControl(ax, 'open-panel', ['standard window', 'sheet']) === 0);
+function nativeModal(ax, id, roles) {
+  requireControl(nativeExportControl(ax, id, roles) === 0);
   const lines = ax.split('\n');
-  const root = lines.findIndex(line => /^0 (?:sheet|standard window)\b/.test(line) && line.includes('ID: open-panel'));
+  const root = lines.findIndex(line => /^0 (?:sheet|standard window)\b/.test(line) && line.includes(`ID: ${id}`));
   requireControl(root > 0 && lines[root - 1].startsWith('Window: '));
   let end = root + 1;
   while (end < lines.length && /^\s+\d+ /.test(lines[end])) end++;
-  const rows = lines.slice(root + 1, end).filter(line => /^\s+\d+ text field \(selected(?:, settable)?\)/.test(line));
+  return [lines[root - 1], ...lines.slice(root, end)].join('\n');
+}
+
+export function nativeOpenSelection(ax, file) {
+  const panel = nativeModal(ax, 'open-panel', ['standard window', 'sheet']);
+  const rows = panel.split('\n').filter(line => /^\s+\d+ text field \(selected(?:, settable)?\)/.test(line));
   const match = rows[0]?.match(/\) URL: ([^,]+)(?:,|$)/);
   requireControl(rows.length === 1 && match?.[1] === pathToFileURL(file).href);
-  return nativeExportControl([lines[root - 1], ...lines.slice(root, end)].join('\n'), 'OKButton', 'button');
+  return nativeExportControl(panel, 'OKButton', 'button');
+}
+
+export function nativeKitPathField(ax, expectedPath) {
+  const panel = nativeModal(ax, 'GoToWindow', 'sheet');
+  const index = nativeExportControl(panel, 'PathTextField', 'text field');
+  if (expectedPath !== undefined) {
+    const row = panel.split('\n').find(line => line.trimStart().startsWith(`${index} text field `));
+    const value = row?.match(/(?:^|, | )Value: (.*), ID: PathTextField(?:,|$)/)?.[1];
+    requireControl(value === expectedPath);
+  }
+  return index;
+}
+
+/** Wait for the exact modal and a subsequent foreground observation from the bound app. */
+export async function waitForNativeKitPicker(observe, sample, select, {
+  wallNow = Date.now,
+  monotonicNow = () => performance.now(),
+  pause = delay,
+} = {}) {
+  const deadline = monotonicNow() + FOREGROUND_WAIT_MS;
+  while (monotonicNow() < deadline) {
+    const ax = await observe();
+    let target;
+    try {
+      target = select(ax);
+    } catch {
+      await pause(OBSERVATION_POLL_MS);
+      continue;
+    }
+    const checkedAt = wallNow();
+    while (monotonicNow() < deadline) {
+      const receipt = await sample();
+      if (receipt.captured_unix_ms > checkedAt) {
+        requireControl(receipt.owns_foreground && receipt.layout.stage === 'restore_kit_file' &&
+          receipt.layout.chain === 'testnet4');
+        if (freshForeground(receipt, checkedAt, wallNow())) return target;
+      }
+      await pause(OBSERVATION_POLL_MS);
+    }
+  }
+  throw new Error('GUI_RECOVERY_NATIVE_PICKER_UNVERIFIED');
 }
 
 async function boundKitHash(file) {
@@ -313,13 +359,8 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
     inUse = true;
     const file = path.join(root, 'gui-full.cubekit');
     const role = 'choose_kit_file';
-    async function picker() {
-      const ax = await app.getAXState({emit: false, disableDiffing: true});
-      const receipt = await sample();
-      requireControl(receipt.owns_foreground && Date.now() - receipt.captured_unix_ms <= MAX_ACTION_SAMPLE_AGE_MS &&
-        receipt.layout.stage === 'restore_kit_file' && receipt.layout.chain === 'testnet4');
-      return ax;
-    }
+    const picker = select => waitForNativeKitPicker(
+      () => app.getAXState({emit: false, disableDiffing: true}), sample, select);
     try {
       await publicCommand('/usr/bin/codesign', ['--verify', '--strict', '-R', SIGNED_QA_APP, bundle]);
       requireControl(await boundKitHash(file) === expected.fileSha256);
@@ -336,16 +377,13 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       requireControl(before?.layout.controls[role]?.focused === true);
       fileSelectionAttempted = true;
       await app.pressKey('Return');
-      requireControl(nativeExportControl(await picker(), 'open-panel', ['sheet', 'standard window']) === 0);
+      await picker(ax => nativeModal(ax, 'open-panel', ['sheet', 'standard window']));
       await app.pressKey('super+shift+g');
-      let ax = await picker();
-      nativeExportControl(ax, 'GoToWindow', 'sheet');
-      await app.setValue(nativeExportControl(ax, 'PathTextField', 'text field'), file);
-      ax = await picker();
-      requireControl(ax.split('\n').some(line => line.includes('ID: PathTextField') && line.includes(file)));
+      await app.setValue(await picker(ax => nativeKitPathField(ax)), file);
+      await picker(ax => nativeKitPathField(ax, file));
       await app.pressKey('Return');
       requireControl(await boundKitHash(file) === expected.fileSha256);
-      await app.click(nativeOpenSelection(await picker(), file));
+      await app.click(await picker(ax => nativeOpenSelection(ax, file)));
       const completedAt = Date.now();
       await app.getAXState({emit: false});
       const deadline = performance.now() + KIT_OPEN_WAIT_MS;
