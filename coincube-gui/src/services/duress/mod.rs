@@ -631,25 +631,84 @@ pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows has no Unix-style directory fsync. Request a write-through move
-/// when replacing the file instead; the source and destination are siblings.
+/// Windows has no Unix-style directory fsync. Open the source with write-through
+/// so NTFS flushes the rename metadata as well as the already-synced contents.
 #[cfg(windows)]
 pub(crate) fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+    use std::mem::{offset_of, size_of, size_of_val};
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
     use windows::{
         core::HSTRING,
-        Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        Win32::{
+            Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, HANDLE},
+            Storage::FileSystem::{
+                FileRenameInfoEx, MoveFileExW, SetFileInformationByHandle, DELETE,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_RENAME_INFO,
+                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            },
         },
     };
-    // SAFETY: Both paths are valid, NUL-terminated UTF-16 strings for the call.
-    unsafe {
-        MoveFileExW(
-            &HSTRING::from(source),
-            &HSTRING::from(target),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+
+    const REPLACE_IF_EXISTS: u32 = 0x1;
+    const POSIX_SEMANTICS: u32 = 0x2;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE.0)
+        .custom_flags(FILE_FLAG_WRITE_THROUGH.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(source)?;
+    let target = std::path::absolute(target)?;
+    let mut name: Vec<u16> = target.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NUL in rename target",
+        ));
     }
-    .map_err(io::Error::from)
+    name.push(0);
+
+    // FILE_RENAME_INFO ends in a variable-length UTF-16 name. Use aligned
+    // storage large enough for the header and the name (including its NUL).
+    let name_offset = offset_of!(FILE_RENAME_INFO, FileName);
+    let name_size = size_of_val(name.as_slice());
+    let buffer_size = size_of::<FILE_RENAME_INFO>().max(name_offset + name_size);
+    let buffer_len = u32::try_from(buffer_size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Rename target is too long"))?;
+    let mut info =
+        vec![FILE_RENAME_INFO::default(); buffer_size.div_ceil(size_of::<FILE_RENAME_INFO>())];
+    info[0].Anonymous.Flags = REPLACE_IF_EXISTS | POSIX_SEMANTICS;
+    info[0].FileNameLength = (name_size - size_of::<u16>()) as u32;
+
+    // Legacy recovery pins an open handle to the original journal. POSIX
+    // replacement rebinds the name while keeping that handle valid.
+    // SAFETY: The aligned buffer has room for the header and entire name.
+    // The file owns the handle for the duration of the call.
+    let result = unsafe {
+        let buffer = info.as_mut_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), buffer.add(name_offset).cast(), name.len());
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileRenameInfoEx,
+            buffer.cast(),
+            buffer_len,
+        )
+    };
+    if let Err(error) = &result {
+        let code = error.code();
+        if code == ERROR_INVALID_FUNCTION.to_hresult() || code == ERROR_NOT_SUPPORTED.to_hresult() {
+            drop(file);
+            // Retain ordinary replacement on filesystems without POSIX rename.
+            // Locked targets still fail, leaving the original journal intact.
+            // SAFETY: HSTRING provides NUL-terminated UTF-16.
+            return unsafe {
+                MoveFileExW(
+                    &HSTRING::from(source),
+                    &HSTRING::from(target.as_path()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .map_err(io::Error::from);
+        }
+    }
+    result.map_err(io::Error::from)
 }
 
 #[cfg(not(windows))]
@@ -1578,6 +1637,26 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_bytes_atomic_replaces_an_open_target_and_preserves_its_reader() {
+        use std::io::Read;
+
+        let dir = temp_dir("atomic-open-target");
+        let target = dir.join(DURESS_STATE_FILE);
+        write_bytes_atomic(&target, b"original").unwrap();
+        let mut original = std::fs::File::open(&target).unwrap();
+
+        write_bytes_atomic(&target, b"replacement").unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        let mut original_bytes = Vec::new();
+        original.read_to_end(&mut original_bytes).unwrap();
+        assert_eq!(original_bytes, b"original");
+
+        drop(original);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
