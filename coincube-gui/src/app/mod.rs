@@ -893,6 +893,8 @@ pub struct App {
     /// Cancels only this Cube's pending opening-session save, not other tabs'
     /// token writes to the same chain folder.
     served_session_save_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// A computer removal re-delivered once the stream's token lock is free.
+    deferred_device_revocation: Option<connect_stream::DeferredDeviceRevocation>,
     /// Pending Connect cache token scrub captured before teardown/sign-out clears
     /// in-memory email/issuer state, so `Tab::invalidate_fork_app` still executes
     /// the scrub even when `Tab::finish_update` discards `App::update`'s task.
@@ -3984,6 +3986,7 @@ impl App {
             connect_renewal: Renewal::default(),
             served_session: ServedSession::default(),
             served_session_save_cancel: None,
+            deferred_device_revocation: None,
             pending_connect_token_scrub: None,
             connect_stream_restart: 0,
             in_app_otp_cache_snapshot: None,
@@ -4287,6 +4290,7 @@ impl App {
                 connect_renewal: Renewal::default(),
                 served_session: ServedSession::default(),
                 served_session_save_cancel: None,
+                deferred_device_revocation: None,
                 pending_connect_token_scrub: None,
                 connect_stream_restart: 0,
                 in_app_otp_cache_snapshot: None,
@@ -18247,15 +18251,17 @@ pub(crate) mod shell_tests {
         email: &str,
         access_token: &str,
         refresh_token: &str,
-    ) {
+    ) -> Arc<tokio::sync::RwLock<crate::services::connect::client::auth::AccessTokenResponse>> {
         app.connect_email = Some(email.into());
-        app.connect_auth = Some(Arc::new(tokio::sync::RwLock::new(
+        let auth = Arc::new(tokio::sync::RwLock::new(
             crate::services::connect::client::auth::AccessTokenResponse {
                 access_token: access_token.into(),
                 refresh_token: refresh_token.into(),
                 expires_at: 2000,
             },
-        )));
+        ));
+        app.connect_auth = Some(auth.clone());
+        auth
     }
 
     pub(crate) fn bitcoin_app_with_id(root: &std::path::Path, id: &str) -> App {

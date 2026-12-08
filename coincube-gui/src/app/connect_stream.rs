@@ -340,6 +340,17 @@ impl App {
                     // out drops the stream.
                     Refusal::DeviceRevoked => {
                         log::warn!("[CONNECT] This computer was removed from the Connect account");
+                        let stream_identity = match self.stream_session_end_identity() {
+                            StreamSessionEnd::Known(identity) => identity,
+                            StreamSessionEnd::Wait(task) => return task,
+                            StreamSessionEnd::Superseded => return Task::none(),
+                        };
+                        if let Some((access_token, refresh_token)) = stream_identity.clone() {
+                            self.panels
+                                .connect
+                                .account
+                                .retain_stream_session_end_tokens(access_token, refresh_token);
+                        }
                         // Its signer devices are revoked too, in every chain
                         // folder: discard their ids so the next sign-in
                         // registers afresh and none is replayed. Read the
@@ -347,7 +358,7 @@ impl App {
                         let scrub_target = self.connect_cache_scrub_target(
                             crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
                         );
-                        if let Some(target) = &scrub_target {
+                        if let (None, Some(target)) = (&stream_identity, &scrub_target) {
                             self.panels
                                 .connect
                                 .account
@@ -656,6 +667,72 @@ impl App {
             },
             |_| Message::CacheUpdated,
         )
+    }
+
+    /// The stream session a computer removal ends when the panel holds none:
+    /// at start-up only the stream's tokens name it. A refresh holds their
+    /// lock while it saves, so a busy lock is waited on and its tokens are
+    /// read by that wait, not again when the refusal is re-delivered. A
+    /// re-delivery after this App's session changed is dropped: it would
+    /// otherwise end the newer session.
+    fn stream_session_end_identity(&mut self) -> StreamSessionEnd {
+        use crate::services::connect::grpc::trouble::Refusal;
+        use crate::services::connect::grpc::ConnectStreamMessage as M;
+        let account = &self.panels.connect.account;
+        let panel_has_session = {
+            let (access_token, refresh_token) = account.ending_session_tokens();
+            access_token.is_some() || refresh_token.is_some()
+        };
+        if let Some(deferred) = self.deferred_device_revocation.take() {
+            let captured = deferred
+                .tokens
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let Some(identity) = captured else {
+                // Its wait has not finished; that re-delivery ends it.
+                self.deferred_device_revocation = Some(deferred);
+                return StreamSessionEnd::Superseded;
+            };
+            let unchanged = !panel_has_session
+                && account.auth_epoch() == deferred.auth_epoch
+                && account.session_generation() == deferred.session_generation
+                && self
+                    .connect_auth
+                    .as_ref()
+                    .is_some_and(|auth| Arc::ptr_eq(auth, &deferred.auth));
+            if !unchanged {
+                log::info!("[CONNECT] A newer session replaced the removed one; keeping it");
+                return StreamSessionEnd::Superseded;
+            }
+            return StreamSessionEnd::Known(Some(identity));
+        }
+        if panel_has_session {
+            return StreamSessionEnd::Known(None);
+        }
+        let Some(auth) = self.connect_auth.clone() else {
+            return StreamSessionEnd::Known(None);
+        };
+        if let Ok(tokens) = auth.try_read() {
+            return StreamSessionEnd::Known(Some(stream_tokens_identity(&tokens)));
+        }
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        self.deferred_device_revocation = Some(DeferredDeviceRevocation {
+            auth: auth.clone(),
+            auth_epoch: account.auth_epoch(),
+            session_generation: account.session_generation(),
+            tokens: captured.clone(),
+        });
+        StreamSessionEnd::Wait(Task::perform(
+            async move {
+                let identity = stream_tokens_identity(&*auth.read().await);
+                *captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(identity);
+                Message::ConnectStream(M::Refused(Refusal::DeviceRevoked))
+            },
+            |message| message,
+        ))
     }
 
     /// Capture the current Connect session's `(email, issuer, chains)` BEFORE
@@ -1434,6 +1511,33 @@ impl App {
         }
         Task::batch([cancel, scrub])
     }
+}
+
+type SessionEndTokens = (Option<String>, Option<String>);
+
+fn stream_tokens_identity(
+    tokens: &crate::services::connect::client::auth::AccessTokenResponse,
+) -> SessionEndTokens {
+    (
+        Some(tokens.access_token.clone()).filter(|t| !t.is_empty()),
+        Some(tokens.refresh_token.clone()).filter(|t| !t.is_empty()),
+    )
+}
+
+enum StreamSessionEnd {
+    /// The stream's ending tokens, or `None` when the panel names the session.
+    Known(Option<SessionEndTokens>),
+    Wait(Task<Message>),
+    Superseded,
+}
+
+/// A computer removal waiting for the stream's token lock, with the session
+/// it arrived for and the tokens its wait read.
+pub(super) struct DeferredDeviceRevocation {
+    auth: Arc<tokio::sync::RwLock<crate::services::connect::client::auth::AccessTokenResponse>>,
+    auth_epoch: u64,
+    session_generation: u64,
+    tokens: Arc<std::sync::Mutex<Option<SessionEndTokens>>>,
 }
 
 #[derive(Clone)]

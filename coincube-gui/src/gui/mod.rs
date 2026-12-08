@@ -8757,7 +8757,7 @@ mod stale_session_compare_and_clear_tests {
                     seed_caches(root.path());
                     store_saved_session();
                     let (mut app, _) = app::shell_tests::bitcoin_app(root.path());
-                    app::shell_tests::set_startup_connect_stream_for_shell(
+                    let _ = app::shell_tests::set_startup_connect_stream_for_shell(
                         &mut app,
                         EMAIL,
                         ending_access,
@@ -8800,6 +8800,151 @@ mod stale_session_compare_and_clear_tests {
                 );
             });
         });
+    }
+
+    /// A refresh persisting the stream's tokens holds their write lock across
+    /// the cache write; a removal arriving then must still end that session.
+    #[test]
+    fn startup_computer_removal_during_a_stream_token_persist_still_matches() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                for (ending_access, ending_refresh, is_stale) in [
+                    (NEW_ACCESS, NEW_REFRESH, false),
+                    (STALE_ACCESS, "stale-refresh", true),
+                ] {
+                    let root = tempfile::tempdir().unwrap();
+                    seed_caches(root.path());
+                    store_saved_session();
+                    let (mut app, _) = app::shell_tests::bitcoin_app(root.path());
+                    let auth = app::shell_tests::set_startup_connect_stream_for_shell(
+                        &mut app,
+                        EMAIL,
+                        ending_access,
+                        ending_refresh,
+                    );
+                    let (mut home, startup) = home::Home::new_for_chain(
+                        CoincubeDirectory::new(root.path().to_path_buf()),
+                        None,
+                    );
+                    drop(startup);
+                    set_home_session(&mut home, NEW_ACCESS);
+                    let mut gui = GUI::reviewer_app_home_gui(app, home);
+                    let persisting = auth.write().await;
+                    let task = gui.update(Message::Pane(
+                        gui.focus.unwrap(),
+                        pane::Message::tab(
+                            1,
+                            tab::Message::Run(AppMessage::ConnectStream(
+                                crate::services::connect::grpc::ConnectStreamMessage::Refused(
+                                    crate::services::connect::grpc::trouble::Refusal::DeviceRevoked,
+                                ),
+                            )),
+                        ),
+                    ));
+                    drop(persisting);
+                    let mut pending = vec![task];
+                    while let Some(task) = pending.pop() {
+                        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                            continue;
+                        };
+                        while let Some(action) = stream.next().await {
+                            if let iced_runtime::Action::Output(message) = action {
+                                if GUI::reviewer_is_account_message(&message)
+                                    || reviewer_is_stream_message(&message)
+                                {
+                                    pending.push(gui.update(message));
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(saved_session_is_present(), is_stale, "{ending_access}");
+                    assert_home_is_signed_in(&gui, 1, is_stale);
+                    assert_caches(root.path(), is_stale);
+                    drop(gui);
+                }
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
+    }
+
+    /// A replacement sign-in in the same App while a removal waits for the
+    /// stream's token lock: the removal ended the older session, so its late
+    /// re-delivery must not end the newer one.
+    #[test]
+    fn a_removal_waiting_on_the_stream_lock_keeps_a_newer_login_in_its_app() {
+        run_test(|| {
+            let _guard = app::session::test_guard();
+            runtime().block_on(async {
+                let root = tempfile::tempdir().unwrap();
+                seed_caches(root.path());
+                store_saved_session();
+                let (mut app, _) = app::shell_tests::bitcoin_app(root.path());
+                let auth = app::shell_tests::set_startup_connect_stream_for_shell(
+                    &mut app,
+                    EMAIL,
+                    STALE_ACCESS,
+                    "stale-refresh",
+                );
+                let persisting = auth.write().await;
+                let deferred = app.update(AppMessage::ConnectStream(
+                    crate::services::connect::grpc::ConnectStreamMessage::Refused(
+                        crate::services::connect::grpc::trouble::Refusal::DeviceRevoked,
+                    ),
+                ));
+                let epoch = app.connect_sheet_account().auth_epoch();
+                drop(
+                    app.update(AppMessage::View(crate::app::view::Message::ConnectAccount(
+                        ConnectAccountMessage::SetSession(
+                            LoginResponse {
+                                requires_2fa: false,
+                                token: NEW_ACCESS.into(),
+                                refresh_token: NEW_REFRESH.into(),
+                                user: user(),
+                            },
+                            epoch,
+                        ),
+                    ))),
+                );
+                assert_eq!(app.connect_sheet_account().client.token(), Some(NEW_ACCESS));
+                drop(persisting);
+                let mut pending = vec![deferred];
+                while let Some(task) = pending.pop() {
+                    let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Ok(Some(action)) =
+                        tokio::time::timeout(std::time::Duration::from_secs(20), stream.next())
+                            .await
+                    {
+                        if let iced_runtime::Action::Output(
+                            message @ (AppMessage::ConnectStream(_)
+                            | AppMessage::View(crate::app::view::Message::ConnectAccount(
+                                ConnectAccountMessage::SessionRevokedLogOut,
+                            ))),
+                        ) = action
+                        {
+                            pending.push(app.update(message));
+                        }
+                    }
+                }
+                assert!(saved_session_is_present());
+                assert_caches(root.path(), true);
+                assert_eq!(app.connect_sheet_account().client.token(), Some(NEW_ACCESS));
+                drop(app);
+                app::state::connect::delete_connect_secret(
+                    app::state::connect::CONNECT_KEYRING_USER,
+                );
+            });
+        });
+    }
+
+    fn reviewer_is_stream_message(message: &Message) -> bool {
+        matches!(message, Message::Pane(_, pane::Message::Tab(_, inner))
+            if matches!(GUI::reviewer_unwrap_guarded_message(inner),
+                tab::Message::Run(AppMessage::ConnectStream(_))))
     }
 
     #[test]
