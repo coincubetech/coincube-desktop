@@ -45,8 +45,11 @@ class ReleaseTarballTests(unittest.TestCase):
         result, ran = self.run_check(f"#!/bin/sh\ntouch 'MARKER'\necho {secret} >&2\nexit 1\n")
         self.assertTrue(ran, "the extracted adapter did not run")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("check failed", result.stdout + result.stderr)
-        self.assertNotIn(secret, result.stdout + result.stderr)
+        output = result.stdout + result.stderr
+        self.assertIn("check failed", output)
+        self.assertIn("Traceback (most recent call last):", output)
+        self.assertIn("RuntimeError: invalid adapter protocol frame", output)
+        self.assertNotIn(secret, output)
 
 
 if __name__ == "__main__":

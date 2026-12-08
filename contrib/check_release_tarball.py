@@ -31,9 +31,10 @@ def main():
             binary.chmod(member.mode & 0o777)
 
         checker = Path(__file__).with_name("check_mcp_binary.py")
+        # Inherit the checker's streams. A failed release needs its traceback.
+        # The checker does not reprint adapter stderr, where a credential can appear.
         result = subprocess.run(
             [sys.executable, str(checker), str(binary)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         if result.returncode:
             print("Packaged MCP adapter check failed", file=sys.stderr)
