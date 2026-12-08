@@ -747,7 +747,7 @@ fn shell_escape_prefers_review_then_switcher() {
         switcher_open: true,
         connect_open: false,
         lock_confirmation: true,
-        backup_attention: false,
+        backup_attention: None,
     };
     assert!(matches!(
         escape_intent(ShellState {

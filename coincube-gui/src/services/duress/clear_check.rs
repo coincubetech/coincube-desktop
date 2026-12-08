@@ -42,9 +42,12 @@ use std::collections::HashSet;
 use coincube_core::miniscript::bitcoin::Network;
 
 use crate::chain::ChainId;
-use crate::dir::CoincubeDirectory;
-use crate::services::coincube::{CoincubeClient, DuressCheckOutcome};
-use crate::services::connect::client::cache::{issuing_api, Account, ConnectCache};
+use crate::dir::{CoincubeDirectory, NetworkDirectory};
+use crate::services::coincube::{CoincubeClient, DuressCheckOutcome, LoginResponse};
+use crate::services::connect::client::auth::AccessTokenResponse;
+use crate::services::connect::client::cache::{
+    issuing_api, persist_refreshed_tokens, Account, ConnectCache,
+};
 
 use super::DuressLocalState;
 
@@ -54,6 +57,9 @@ pub struct KeyringSession {
     /// The Connect user id the session was issued to.
     pub user_id: u32,
     pub access_token: String,
+    /// Optional refresh token used to renew an expired access token during
+    /// multi-day lockouts (7d / 30d / 90d).
+    pub refresh_token: String,
 }
 
 impl std::fmt::Debug for KeyringSession {
@@ -68,11 +74,46 @@ impl std::fmt::Debug for KeyringSession {
 /// a trusted session's answer, `None` when no trusted session could answer
 /// (no session, every one refused, a network failure, an unreadable duress
 /// state). The locked screen treats `None` as "still locked".
+///
+/// When a saved session's access token has expired (401/403) and a refresh
+/// token is available, this refreshes the session and retries
+/// `get_duress_state` so multi-day lockouts (7d/30d/90d) never brick the
+/// locked screen. Refreshed `connect.json` tokens are persisted back to disk
+/// so single-use/rotated refresh tokens survive subsequent polls.
 pub async fn duress_still_active(
     datadir: &CoincubeDirectory,
     launch_network: Option<Network>,
     keyring: Option<KeyringSession>,
     api_base_url: &str,
+) -> Option<bool> {
+    duress_still_active_with_keyring_saver(datadir, launch_network, keyring, api_base_url, |_| {})
+        .await
+}
+
+/// Like [`duress_still_active`], also persisting a refreshed keyring session
+/// back to the OS keyring so rotated refresh tokens survive across polls.
+pub async fn duress_still_active_persisting_keyring(
+    datadir: &CoincubeDirectory,
+    launch_network: Option<Network>,
+    keyring: Option<KeyringSession>,
+    api_base_url: &str,
+) -> Option<bool> {
+    duress_still_active_with_keyring_saver(
+        datadir,
+        launch_network,
+        keyring,
+        api_base_url,
+        crate::app::state::connect::account::save_refreshed_session_to_keyring,
+    )
+    .await
+}
+
+async fn duress_still_active_with_keyring_saver(
+    datadir: &CoincubeDirectory,
+    launch_network: Option<Network>,
+    keyring: Option<KeyringSession>,
+    api_base_url: &str,
+    on_keyring_refresh: impl Fn(&LoginResponse),
 ) -> Option<bool> {
     // Fail closed: a lock whose state can't be read can't say whose it is.
     let state = match DuressLocalState::load(datadir.path()) {
@@ -93,7 +134,15 @@ pub async fn duress_still_active(
     let issuer = issuer.as_deref();
     match state.lock_account() {
         Some(account_id) => {
-            recorded_account_check(datadir, account_id, keyring, api_base_url, issuer).await
+            recorded_account_check(
+                datadir,
+                account_id,
+                keyring,
+                api_base_url,
+                issuer,
+                on_keyring_refresh,
+            )
+            .await
         }
         None => {
             let chain = match origin {
@@ -106,18 +155,40 @@ pub async fn duress_still_active(
 }
 
 /// The check for a lock with no recorded account, unchanged from before
-/// decision 26.
+/// decision 26 except that an expired access token is refreshed when a refresh
+/// token is saved on that same active account.
 async fn launch_folder_check(
     datadir: &CoincubeDirectory,
     chain: ChainId,
     api_base_url: &str,
     issuer: Option<&str>,
 ) -> Option<bool> {
-    let cache = ConnectCache::from_file(&datadir.network_directory(chain)).ok()?;
+    let network_dir = datadir.network_directory(chain);
+    let cache = ConnectCache::from_file(&network_dir).ok()?;
     let account = cache
         .active_account()
         .filter(|account| account.issued_by(issuer))?;
-    let client = client_for(api_base_url, &account.tokens.access_token);
+    if !account.tokens.access_token.is_empty() {
+        let client = client_for(api_base_url, &account.tokens.access_token);
+        match client.get_duress_state().await {
+            Ok(s) => return Some(s.active),
+            Err(e) if !e.is_auth_error() => return None,
+            Err(_) => {}
+        }
+    }
+    if account.tokens.refresh_token.trim().is_empty() {
+        return None;
+    }
+    let login = CoincubeClient::with_base_url(api_base_url.to_string())
+        .refresh_login(&account.tokens.refresh_token)
+        .await
+        .ok()?;
+    if login.token.is_empty() {
+        return None;
+    }
+    let login = normalize_refreshed_login(login, &account.tokens.refresh_token);
+    persist_refreshed_cache_entry(&network_dir, account, &login).await;
+    let client = client_for(api_base_url, &login.token);
     client.get_duress_state().await.ok().map(|s| s.active)
 }
 
@@ -158,34 +229,67 @@ impl Answer {
     }
 }
 
+/// A saved token can appear in the keyring and in several cache entries.
+#[derive(Default)]
+struct SessionAttempts {
+    asked: HashSet<String>,
+    refreshed: HashSet<String>,
+}
+
+impl SessionAttempts {
+    fn try_refresh(&mut self, token: &str) -> bool {
+        !token.trim().is_empty() && self.refreshed.insert(token.to_owned())
+    }
+
+    fn note_rotated_token(&mut self, login: &LoginResponse) {
+        if !login.refresh_token.trim().is_empty() {
+            self.refreshed.insert(login.refresh_token.clone());
+        }
+    }
+}
+
 async fn recorded_account_check(
     datadir: &CoincubeDirectory,
     account_id: &str,
     keyring: Option<KeyringSession>,
     api_base_url: &str,
     issuer: Option<&str>,
+    on_keyring_refresh: impl Fn(&LoginResponse),
 ) -> Option<bool> {
-    // One question per token: the keyring's session is usually also saved in
-    // a folder, and the same account may be saved in several folders.
-    let mut asked: HashSet<String> = HashSet::new();
-
-    if let Some(session) = keyring {
-        if session.user_id.to_string() == account_id {
-            asked.insert(session.access_token.clone());
-            let client = client_for(api_base_url, &session.access_token);
-            match ask_duress_state(&client).await {
-                Answer::Active(active) => return Some(active),
-                Answer::Refused => {}
-                Answer::Unavailable => return None,
-            }
+    let mut attempts = SessionAttempts::default();
+    if let Some(session) = keyring.filter(|session| session.user_id.to_string() == account_id) {
+        match ask_keyring_session(
+            datadir,
+            account_id,
+            session,
+            api_base_url,
+            issuer,
+            on_keyring_refresh,
+            &mut attempts,
+        )
+        .await
+        {
+            Answer::Active(active) => return Some(active),
+            Answer::Refused => {}
+            Answer::Unavailable => return None,
         }
     }
 
     for chain in ChainId::ALL {
-        let Ok(cache) = ConnectCache::from_file(&datadir.network_directory(chain)) else {
+        let network_dir = datadir.network_directory(chain);
+        let Ok(cache) = ConnectCache::from_file(&network_dir) else {
             continue;
         };
-        match ask_cached_accounts(&cache, account_id, api_base_url, issuer, &mut asked).await {
+        match ask_cached_accounts(
+            datadir,
+            &cache,
+            account_id,
+            api_base_url,
+            issuer,
+            &mut attempts,
+        )
+        .await
+        {
             Answer::Active(active) => return Some(active),
             Answer::Refused => {}
             Answer::Unavailable => return None,
@@ -194,39 +298,253 @@ async fn recorded_account_check(
     None
 }
 
+async fn ask_keyring_session(
+    datadir: &CoincubeDirectory,
+    account_id: &str,
+    session: KeyringSession,
+    api_base_url: &str,
+    issuer: Option<&str>,
+    on_refresh: impl Fn(&LoginResponse),
+    attempts: &mut SessionAttempts,
+) -> Answer {
+    if !session.access_token.is_empty() {
+        if !attempts.asked.insert(session.access_token.clone()) {
+            return Answer::Refused;
+        }
+        let answer = ask_duress_state(&client_for(api_base_url, &session.access_token)).await;
+        if !matches!(answer, Answer::Refused) {
+            return answer;
+        }
+    }
+    if !attempts.try_refresh(&session.refresh_token) {
+        return Answer::Refused;
+    }
+
+    let login = match CoincubeClient::with_base_url(api_base_url.to_string())
+        .refresh_login(&session.refresh_token)
+        .await
+    {
+        Ok(login) if !login.token.is_empty() && login.user.id.to_string() == account_id => login,
+        Ok(_) => return Answer::Refused,
+        Err(e) => return Answer::from_err(&e),
+    };
+
+    let login = normalize_refreshed_login(login, &session.refresh_token);
+    on_refresh(&login);
+    sync_refreshed_token_in_caches(datadir, issuer, &session.refresh_token, &login).await;
+    attempts.note_rotated_token(&login);
+    ask_refreshed_session(api_base_url, &login, attempts).await
+}
+
 async fn ask_cached_accounts(
+    datadir: &CoincubeDirectory,
     cache: &ConnectCache,
     account_id: &str,
     api_base_url: &str,
     issuer: Option<&str>,
-    asked: &mut HashSet<String>,
+    attempts: &mut SessionAttempts,
 ) -> Answer {
     for account in accounts_active_first(cache) {
         // Another host's session is never presented to this one.
         if !account.issued_by(issuer) {
             continue;
         }
-        let token = &account.tokens.access_token;
-        if token.is_empty() || !asked.insert(token.clone()) {
-            continue;
+        match ask_cached_access(
+            account_id,
+            api_base_url,
+            &account.tokens.access_token,
+            attempts,
+        )
+        .await
+        {
+            CachedAccess::Skip => continue,
+            CachedAccess::Resolved(answer) => return answer,
+            CachedAccess::Refresh => {}
         }
-        let client = client_for(api_base_url, token);
-        // The file stores no user id: look the session's account up with
-        // the session itself before trusting anything it says.
-        match client.get_user().await {
-            Ok(user) if user.id.to_string() == account_id => {}
-            Ok(_) => continue,
-            Err(e) => match Answer::from_lookup_err(&e) {
-                Answer::Refused => continue,
-                _ => return Answer::Unavailable,
-            },
-        }
-        let answer = ask_duress_state(&client).await;
+        let answer = ask_cached_refresh(
+            datadir,
+            account_id,
+            api_base_url,
+            issuer,
+            &account.tokens.refresh_token,
+            attempts,
+        )
+        .await;
         if !matches!(answer, Answer::Refused) {
             return answer;
         }
     }
     Answer::Refused
+}
+
+enum CachedAccess {
+    Skip,
+    Resolved(Answer),
+    Refresh,
+}
+
+async fn ask_cached_access(
+    account_id: &str,
+    api_base_url: &str,
+    token: &str,
+    attempts: &mut SessionAttempts,
+) -> CachedAccess {
+    // An earlier session may have refused this access token without having
+    // this entry's refresh token.
+    if token.is_empty() || !attempts.asked.insert(token.to_owned()) {
+        return CachedAccess::Refresh;
+    }
+
+    let client = client_for(api_base_url, token);
+    // The file stores no user id. Verify the session's account before
+    // trusting its report about duress.
+    match client.get_user().await {
+        Ok(user) if user.id.to_string() == account_id => match ask_duress_state(&client).await {
+            Answer::Refused => CachedAccess::Refresh,
+            answer => CachedAccess::Resolved(answer),
+        },
+        Ok(_) => CachedAccess::Skip,
+        Err(e) if e.is_auth_error() => CachedAccess::Refresh,
+        Err(e) => match Answer::from_lookup_err(&e) {
+            Answer::Refused => CachedAccess::Skip,
+            _ => CachedAccess::Resolved(Answer::Unavailable),
+        },
+    }
+}
+
+async fn ask_cached_refresh(
+    datadir: &CoincubeDirectory,
+    account_id: &str,
+    api_base_url: &str,
+    issuer: Option<&str>,
+    refresh_token: &str,
+    attempts: &mut SessionAttempts,
+) -> Answer {
+    if !attempts.try_refresh(refresh_token) {
+        return Answer::Refused;
+    }
+
+    let login = match CoincubeClient::with_base_url(api_base_url.to_string())
+        .refresh_login(refresh_token)
+        .await
+    {
+        Ok(login) if !login.token.is_empty() => login,
+        Ok(_) => return Answer::Refused,
+        Err(e) => return Answer::from_lookup_err(&e),
+    };
+
+    let login = normalize_refreshed_login(login, refresh_token);
+    sync_refreshed_token_in_caches(datadir, issuer, refresh_token, &login).await;
+    attempts.note_rotated_token(&login);
+    if login.user.id.to_string() != account_id {
+        return Answer::Refused;
+    }
+    ask_refreshed_session(api_base_url, &login, attempts).await
+}
+
+async fn ask_refreshed_session(
+    api_base_url: &str,
+    login: &LoginResponse,
+    attempts: &mut SessionAttempts,
+) -> Answer {
+    if !attempts.asked.insert(login.token.clone()) {
+        return Answer::Refused;
+    }
+    ask_duress_state(&client_for(api_base_url, &login.token)).await
+}
+
+/// Preserves `previous_refresh_token` when a refresh response omits or blanks
+/// `refresh_token`, so neither the OS keyring nor `connect.json` drops a valid
+/// refresh token during multi-day lockouts.
+fn normalize_refreshed_login(
+    mut login: LoginResponse,
+    previous_refresh_token: &str,
+) -> LoginResponse {
+    if login.refresh_token.trim().is_empty() && !previous_refresh_token.trim().is_empty() {
+        login.refresh_token = previous_refresh_token.to_string();
+    }
+    login
+}
+
+/// Updates every `connect.json` entry across all chain folders issued by
+/// `issuer` that still holds the consumed `previous_refresh_token`, so a
+/// rotated refresh token stays synchronized across keyring and cached files.
+async fn sync_refreshed_token_in_caches(
+    datadir: &CoincubeDirectory,
+    issuer: Option<&str>,
+    previous_refresh_token: &str,
+    login: &LoginResponse,
+) {
+    if previous_refresh_token.trim().is_empty() {
+        return;
+    }
+    for chain in ChainId::ALL {
+        let network_dir = datadir.network_directory(chain);
+        let Ok(cache) = ConnectCache::from_file(&network_dir) else {
+            continue;
+        };
+        for account in &cache.accounts {
+            if account.issued_by(issuer) && account.tokens.refresh_token == previous_refresh_token {
+                persist_refreshed_cache_entry(&network_dir, account, login).await;
+            }
+        }
+    }
+}
+
+/// Extracts a positive JWT `exp` claim (Unix seconds) from `token`, falling
+/// back to `now_secs + 3600` when `token` is not a JWT with a positive `exp`
+/// so cached entries never write `expires_at: 0` (the scrub sentinel).
+fn jwt_exp_or_fallback(token: &str, now_secs: i64) -> i64 {
+    use base64::Engine;
+    let mut parts = token.split('.');
+    let (_header, payload, sig) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(h), Some(p), Some(s), None) if !h.is_empty() && !p.is_empty() && !s.is_empty() => {
+            (h, p, s)
+        }
+        _ => return now_secs.saturating_add(3600),
+    };
+    let _ = sig;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload));
+    let Ok(bytes) = decoded else {
+        return now_secs.saturating_add(3600);
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return now_secs.saturating_add(3600);
+    };
+    claims
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .filter(|&exp| exp > 0)
+        .unwrap_or_else(|| now_secs.saturating_add(3600))
+}
+
+async fn persist_refreshed_cache_entry(
+    network_dir: &NetworkDirectory,
+    account: &Account,
+    login: &LoginResponse,
+) {
+    let next_refresh = if login.refresh_token.trim().is_empty() {
+        account.tokens.refresh_token.clone()
+    } else {
+        login.refresh_token.clone()
+    };
+    let updated = AccessTokenResponse {
+        access_token: login.token.clone(),
+        expires_at: jwt_exp_or_fallback(&login.token, chrono::Utc::now().timestamp()),
+        refresh_token: next_refresh,
+    };
+    if let Err(e) = persist_refreshed_tokens(
+        network_dir,
+        &account.email,
+        &account.tokens.refresh_token,
+        &updated,
+    )
+    .await
+    {
+        log::warn!("duress: failed to persist refreshed connect.json tokens: {e}");
+    }
 }
 
 async fn ask_duress_state(client: &CoincubeClient) -> Answer {
@@ -259,7 +577,10 @@ fn client_for(api_base_url: &str, token: &str) -> CoincubeClient {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use httpmock::{Method::GET, Mock, MockServer};
+    use httpmock::{
+        Method::{GET, POST},
+        Mock, MockServer,
+    };
     use serde_json::json;
 
     /// A data directory under the system temp dir, removed on drop. Every
@@ -382,6 +703,68 @@ pub(crate) mod tests {
         Some(KeyringSession {
             user_id,
             access_token: token.to_string(),
+            refresh_token: String::new(),
+        })
+    }
+
+    fn keyring_with_refresh(
+        user_id: u32,
+        token: &str,
+        refresh_token: &str,
+    ) -> Option<KeyringSession> {
+        Some(KeyringSession {
+            user_id,
+            access_token: token.to_string(),
+            refresh_token: refresh_token.to_string(),
+        })
+    }
+
+    fn write_connect_json_with_refresh(
+        root: &std::path::Path,
+        chain: ChainId,
+        active: Option<&str>,
+        accounts: &[(&str, &str, &str)],
+    ) {
+        let dir = root.join(chain.dir_name());
+        std::fs::create_dir_all(&dir).unwrap();
+        let accounts: Vec<_> = accounts
+            .iter()
+            .map(|(email, token, refresh)| {
+                json!({
+                    "email": email,
+                    "tokens": {
+                        "access_token": token,
+                        "expires_at": 0,
+                        "refresh_token": refresh,
+                    },
+                    "api_base_url": serde_json::Value::Null,
+                })
+            })
+            .collect();
+        std::fs::write(
+            dir.join("connect.json"),
+            serde_json::to_vec(&json!({"active_email": active, "accounts": accounts})).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn mock_refresh<'a>(
+        server: &'a MockServer,
+        old_refresh: &str,
+        new_token: &str,
+        new_refresh: &str,
+        user_id: u32,
+    ) -> Mock<'a> {
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/v1/auth/token/refresh")
+                .json_body(json!({"refreshToken": old_refresh}));
+            then.status(200).json_body(json!({
+                "requires_2fa": false,
+                "token": new_token,
+                "refresh_token": new_refresh,
+                "user": {"id": user_id, "email": format!("user{user_id}@example.com")},
+            }));
         })
     }
 
@@ -1081,5 +1464,330 @@ pub(crate) mod tests {
             None
         );
         asked.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn expired_connect_json_token_refreshes_on_401_and_confirms_clear() {
+        let root = TempRoot::new("clear-refresh-file");
+        write_lock(&root.0, Some("7"));
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::Bitcoin,
+            Some("a@example.com"),
+            &[("a@example.com", "expired-access", "valid-refresh")],
+        );
+        let server = MockServer::start();
+        let expired_lookup = mock_status(&server, "/api/v1/user", "expired-access", 401);
+        let refreshed = mock_refresh(
+            &server,
+            "valid-refresh",
+            "fresh-access",
+            "rotated-refresh",
+            7,
+        );
+        let cleared = mock_duress(&server, "fresh-access", false);
+
+        assert_eq!(
+            check(&root, Some(Network::Bitcoin), None, &server).await,
+            Some(false)
+        );
+        expired_lookup.assert();
+        refreshed.assert();
+        cleared.assert();
+
+        // Rotated tokens are persisted back to connect.json so subsequent polls
+        // during a multi-day lockout don't reuse a revoked refresh token.
+        let cache = ConnectCache::from_file(&root.dir().network_directory(ChainId::Bitcoin))
+            .expect("cache readable");
+        let acct = cache.active_account().expect("active account present");
+        assert_eq!(acct.tokens.access_token, "fresh-access");
+        assert_eq!(acct.tokens.refresh_token, "rotated-refresh");
+    }
+
+    #[tokio::test]
+    async fn expired_keyring_token_refreshes_on_401_and_confirms_clear() {
+        let root = TempRoot::new("clear-refresh-keyring");
+        write_lock(&root.0, Some("7"));
+        let server = MockServer::start();
+        let expired = mock_status(&server, "/api/v1/connect/duress", "expired-kr", 401);
+        let refreshed = mock_refresh(&server, "kr-refresh", "fresh-kr", "kr-refresh-2", 7);
+        let cleared = mock_duress(&server, "fresh-kr", false);
+
+        assert_eq!(
+            check(
+                &root,
+                Some(Network::Bitcoin),
+                keyring_with_refresh(7, "expired-kr", "kr-refresh"),
+                &server,
+            )
+            .await,
+            Some(false)
+        );
+        expired.assert();
+        refreshed.assert();
+        cleared.assert();
+    }
+
+    #[tokio::test]
+    async fn token_expiring_between_user_lookup_and_duress_check_refreshes() {
+        let root = TempRoot::new("clear-refresh-between");
+        write_lock(&root.0, Some("7"));
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::Bitcoin,
+            Some("a@example.com"),
+            &[("a@example.com", "about-to-expire", "valid-refresh")],
+        );
+        let server = MockServer::start();
+        let lookup = mock_user(&server, "about-to-expire", 7);
+        let expired_duress = mock_status(&server, "/api/v1/connect/duress", "about-to-expire", 401);
+        let refreshed = mock_refresh(&server, "valid-refresh", "fresh-access", "new-refresh", 7);
+        let cleared = mock_duress(&server, "fresh-access", false);
+
+        assert_eq!(
+            check(&root, Some(Network::Bitcoin), None, &server).await,
+            Some(false)
+        );
+        lookup.assert();
+        expired_duress.assert();
+        refreshed.assert();
+        cleared.assert();
+    }
+
+    #[tokio::test]
+    async fn refreshed_session_for_wrong_account_never_clears_lock() {
+        let root = TempRoot::new("clear-refresh-wrong-user");
+        write_lock(&root.0, Some("7"));
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::Bitcoin,
+            Some("other@example.com"),
+            &[("other@example.com", "expired-other", "other-refresh")],
+        );
+        let server = MockServer::start();
+        mock_status(&server, "/api/v1/user", "expired-other", 401);
+        mock_refresh(
+            &server,
+            "other-refresh",
+            "fresh-other",
+            "other-refresh-2",
+            9,
+        );
+        let other_duress = mock_duress(&server, "fresh-other", false);
+
+        assert_eq!(
+            check(&root, Some(Network::Bitcoin), None, &server).await,
+            None
+        );
+        other_duress.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn launch_folder_check_refreshes_expired_token_on_401() {
+        let root = TempRoot::new("clear-refresh-legacy");
+        write_lock(&root.0, None);
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::Bitcoin,
+            Some("a@example.com"),
+            &[("a@example.com", "expired-legacy", "legacy-refresh")],
+        );
+        let server = MockServer::start();
+        let expired = mock_status(&server, "/api/v1/connect/duress", "expired-legacy", 401);
+        let refreshed = mock_refresh(&server, "legacy-refresh", "fresh-legacy", "rotated", 7);
+        let cleared = mock_duress(&server, "fresh-legacy", false);
+
+        assert_eq!(
+            check(&root, Some(Network::Bitcoin), None, &server).await,
+            Some(false)
+        );
+        expired.assert();
+        refreshed.assert();
+        cleared.assert();
+    }
+
+    #[tokio::test]
+    async fn refresh_503_stops_check_without_skipping_to_next_session() {
+        let root = TempRoot::new("clear-refresh-503");
+        write_lock(&root.0, Some("7"));
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::Bitcoin,
+            Some("a@example.com"),
+            &[("a@example.com", "next-token", "")],
+        );
+        let server = MockServer::start();
+        mock_status(&server, "/api/v1/connect/duress", "expired-kr", 401);
+        let refresh_down = server.mock(|when, then| {
+            when.method(POST).path("/api/v1/auth/token/refresh");
+            then.status(503);
+        });
+        let next_lookup = mock_user(&server, "next-token", 7);
+
+        assert_eq!(
+            check(
+                &root,
+                Some(Network::Bitcoin),
+                keyring_with_refresh(7, "expired-kr", "kr-refresh"),
+                &server,
+            )
+            .await,
+            None
+        );
+        refresh_down.assert();
+        next_lookup.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn refresh_with_empty_refresh_token_preserves_previous_token_in_keyring_and_cache() {
+        use std::sync::{Arc, Mutex};
+
+        let root = TempRoot::new("clear-refresh-empty-preserve");
+        write_lock(&root.0, Some("7"));
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::Bitcoin,
+            Some("a@example.com"),
+            &[("a@example.com", "expired-kr", "kr-refresh")],
+        );
+        let server = MockServer::start();
+        let expired = mock_status(&server, "/api/v1/connect/duress", "expired-kr", 401);
+        // Server returns a new access token but leaves `refresh_token` blank.
+        let refreshed = mock_refresh(&server, "kr-refresh", "fresh-kr", "", 7);
+        let cleared = mock_duress(&server, "fresh-kr", false);
+
+        let saved_keyring: Arc<Mutex<Option<LoginResponse>>> = Arc::new(Mutex::new(None));
+        let saved_clone = Arc::clone(&saved_keyring);
+        let result = duress_still_active_with_keyring_saver(
+            &root.dir(),
+            Some(Network::Bitcoin),
+            keyring_with_refresh(7, "expired-kr", "kr-refresh"),
+            &server.base_url(),
+            move |login| {
+                *saved_clone.lock().unwrap() = Some(login.clone());
+            },
+        )
+        .await;
+
+        assert_eq!(result, Some(false));
+        expired.assert();
+        refreshed.assert();
+        cleared.assert();
+
+        // Keyring callback receives the normalized LoginResponse with the
+        // previous non-empty refresh token preserved.
+        let kr = saved_keyring
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("keyring saver invoked");
+        assert_eq!(kr.token, "fresh-kr");
+        assert_eq!(kr.refresh_token, "kr-refresh");
+
+        // Matching connect.json entry also keeps the previous refresh token
+        // alongside the new access token.
+        let cache = ConnectCache::from_file(&root.dir().network_directory(ChainId::Bitcoin))
+            .expect("cache readable");
+        let acct = cache.active_account().expect("active account present");
+        assert_eq!(acct.tokens.access_token, "fresh-kr");
+        assert_eq!(acct.tokens.refresh_token, "kr-refresh");
+    }
+
+    #[tokio::test]
+    async fn keyring_refresh_with_rotated_token_syncs_matching_connect_json_entries() {
+        use std::sync::{Arc, Mutex};
+
+        let root = TempRoot::new("clear-refresh-sync-caches");
+        write_lock(&root.0, Some("7"));
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::Bitcoin,
+            Some("a@example.com"),
+            &[
+                ("a@example.com", "expired-kr", "shared-refresh"),
+                ("other@example.com", "other-access", "other-refresh"),
+            ],
+        );
+        write_connect_json_with_refresh(
+            &root.0,
+            ChainId::BitcoinBlake2b,
+            Some("a@example.com"),
+            &[("a@example.com", "expired-kr", "shared-refresh")],
+        );
+        let server = MockServer::start();
+        let expired = mock_status(&server, "/api/v1/connect/duress", "expired-kr", 401);
+        let refreshed = mock_refresh(&server, "shared-refresh", "fresh-kr", "rotated-refresh", 7);
+        let cleared = mock_duress(&server, "fresh-kr", false);
+
+        let saved_keyring: Arc<Mutex<Option<LoginResponse>>> = Arc::new(Mutex::new(None));
+        let saved_clone = Arc::clone(&saved_keyring);
+        let result = duress_still_active_with_keyring_saver(
+            &root.dir(),
+            Some(Network::Bitcoin),
+            keyring_with_refresh(7, "expired-kr", "shared-refresh"),
+            &server.base_url(),
+            move |login| {
+                *saved_clone.lock().unwrap() = Some(login.clone());
+            },
+        )
+        .await;
+
+        assert_eq!(result, Some(false));
+        expired.assert();
+        refreshed.assert();
+        cleared.assert();
+
+        // Keyring got the rotated pair.
+        let kr = saved_keyring
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("keyring saver invoked");
+        assert_eq!(kr.token, "fresh-kr");
+        assert_eq!(kr.refresh_token, "rotated-refresh");
+
+        // Both chain folders holding the consumed refresh token were updated.
+        for chain in [ChainId::Bitcoin, ChainId::BitcoinBlake2b] {
+            let cache = ConnectCache::from_file(&root.dir().network_directory(chain))
+                .expect("cache readable");
+            let mine = cache
+                .accounts
+                .iter()
+                .find(|a| a.email == "a@example.com")
+                .expect("account present");
+            assert_eq!(mine.tokens.access_token, "fresh-kr");
+            assert_eq!(mine.tokens.refresh_token, "rotated-refresh");
+        }
+
+        // Unrelated account entry was left untouched.
+        let btc_cache = ConnectCache::from_file(&root.dir().network_directory(ChainId::Bitcoin))
+            .expect("cache readable");
+        let other = btc_cache
+            .accounts
+            .iter()
+            .find(|a| a.email == "other@example.com")
+            .expect("other account present");
+        assert_eq!(other.tokens.access_token, "other-access");
+        assert_eq!(other.tokens.refresh_token, "other-refresh");
+    }
+
+    #[test]
+    fn jwt_exp_or_fallback_decodes_jwt_exp_and_avoids_zero_sentinel() {
+        use base64::Engine;
+        let now = 1_700_000_000;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"sub":"7","exp":1700009999}"#);
+        let jwt = format!("{header}.{payload}.sig");
+        assert_eq!(jwt_exp_or_fallback(&jwt, now), 1_700_009_999);
+
+        // Non-JWT opaque token falls back to `now + 3600` (never `0`).
+        assert_eq!(jwt_exp_or_fallback("opaque-token", now), now + 3600);
+
+        // JWT with non-positive `exp` also falls back to `now + 3600`.
+        let zero_payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"7","exp":0}"#);
+        let zero_jwt = format!("{header}.{zero_payload}.sig");
+        assert_eq!(jwt_exp_or_fallback(&zero_jwt, now), now + 3600);
     }
 }

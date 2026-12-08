@@ -742,6 +742,69 @@ mod test {
         }
     }
 
+    /// `load_application` builds the cache a Vault Cube opens with. It is
+    /// tested here because this module has the daemon it needs. The cache
+    /// must carry the Cube's Recovery Kit record, since Settings reads the
+    /// kit badge from it.
+    #[tokio::test]
+    async fn loading_a_vault_cube_mirrors_its_recovery_kit_record_into_the_cache() {
+        use crate::app::settings::{ConnectKitHolds, CubeSettings};
+        use crate::loader::{load_application, LoadApplicationConfig};
+
+        let load = |cube: CubeSettings| async move {
+            let root = tempfile::tempdir().unwrap();
+            let daemon: Arc<dyn Daemon + Sync + Send> = Arc::new(EmptyWalletDaemon);
+            let wallet_settings: WalletSettings = serde_json::from_value(serde_json::json!({
+                "name": "Coincube-d72le4dr",
+                "alias": null,
+                "descriptor_checksum": "d72le4dr",
+                "pinned_at": null,
+                "remote_backend_auth": null,
+                "start_internal_bitcoind": null,
+            }))
+            .unwrap();
+            let (_, cache, ..) = load_application(LoadApplicationConfig {
+                wallet_settings,
+                cube_settings: cube,
+                info: daemon.get_info().await.unwrap(),
+                daemon,
+                datadir_path: CoincubeDirectory::new(root.path().to_path_buf()),
+                network: Network::Bitcoin,
+                internal_bitcoind: None,
+                backup: None,
+            })
+            .await
+            .expect("the Vault Cube loads");
+            cache
+        };
+
+        let plain = CubeSettings::new("Fixture".into(), ChainId::Bitcoin);
+        let cache = load(plain.clone()).await;
+        assert_eq!(cache.recovery_kit_connect_holds, None);
+        assert_eq!(cache.recovery_kit_file, None);
+        assert!(!cache.created_with_recovery_kit);
+        assert!(!cache.connect_registered && !cache.passkey_cube);
+
+        let mut kitted = plain;
+        kitted.recovery_kit_connect_holds = Some(ConnectKitHolds::Seed);
+        kitted.connect_registered = true;
+        kitted.record_recovery_kit_file(1_700_000_000, Some("file".into()));
+        kitted.creation_recovery_kit = Some(
+            crate::services::unlock::creation_gate::CreationRecoveryKit {
+                at: 1_700_000_000,
+                cube_id: 7,
+                has_seed: true,
+            },
+        );
+        let cache = load(kitted.clone()).await;
+        assert_eq!(
+            cache.recovery_kit_connect_holds,
+            Some(ConnectKitHolds::Seed)
+        );
+        assert_eq!(cache.recovery_kit_file, kitted.recovery_kit_file);
+        assert!(cache.created_with_recovery_kit && cache.connect_registered);
+    }
+
     /// A backup exported from a device whose `settings.json` still holds a
     /// legacy Liana Connect refresh token, with that file's bytes before and
     /// after the export.

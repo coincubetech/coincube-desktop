@@ -132,6 +132,9 @@ pub struct Loader {
     step: Step,
     quote_provider: QuoteProvider,
     current_quote: Quote,
+    /// This Loader opens a Vault that Create Vault has just made: the App
+    /// offers "Update your Recovery Kit" over it once it opens (CDSK-34).
+    pub(crate) offer_vault_kit_update: bool,
 }
 
 /// A loaded Vault ([`Message::WalletsLoaded`]) waiting for the Spark load.
@@ -495,6 +498,7 @@ impl Loader {
                 cube_encryption_key,
                 quote_provider,
                 current_quote,
+                offer_vault_kit_update: false,
             },
             task,
         )
@@ -1397,6 +1401,15 @@ pub async fn load_application(
             .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
             .clone(),
         recovery_kit_password_backed_up: config.cube_settings.recovery_kit_password_backed_up,
+        recovery_kit_file: config.cube_settings.recovery_kit_file.clone(),
+        recovery_kit_connect_holds: config.cube_settings.recovery_kit_connect_holds,
+        passkey_cube: config.cube_settings.is_passkey_cube(),
+        connect_registered: config.cube_settings.is_connect_registered(),
+        created_with_recovery_kit: config
+            .cube_settings
+            .creation_recovery_kit
+            .as_ref()
+            .is_some_and(|kit| kit.has_seed),
         // Local-daemon path has no Connect tokens or gRPC URL; the user
         // would have to sign in via the Connect tab to populate these.
         connect_grpc_url: None,
@@ -2199,33 +2212,7 @@ async fn start_bitcoind_and_daemon_with_import_auth(
     } else {
         None
     };
-    // Promote pre-fallback vaults: rewrite `daemon.toml` so the
-    // Connect URL moves to `fallback_addr` and `mempool.space`
-    // becomes the primary `addr`. Idempotent (skips when
-    // `fallback_addr` is already present or `addr` isn't the
-    // Connect URL), so subsequent starts no-op. An I/O failure
-    // here is surfaced as a startup error rather than swallowed
-    // — if we can't migrate the file we shouldn't pretend we
-    // did.
-    let mut config = if found.main_descriptor.as_imported().is_some() {
-        // The imported wallet's provider order is an explicit user choice.
-        // The Vault-only legacy migration must never rewrite it.
-        found
-    } else {
-        match crate::installer::migration::migrate_esplora_config(&config_path) {
-            // Rewritten: read back what is now on disk.
-            Ok(true) => Config::from_file(Some(config_path)).map_err(Error::Config)?,
-            Ok(false) => found,
-            Err(e) => {
-                tracing::warn!(
-                "esplora-config migration failed for {}: {} — continuing with the existing daemon.toml",
-                config_path.display(),
-                e,
-            );
-                found
-            }
-        }
-    };
+    let mut config = migrate_vault_startup_config(found, config_path)?;
     drop(preflight_lock);
     if config.main_descriptor.as_imported().is_some() {
         authenticate_imported_connect_provider(
@@ -2266,6 +2253,39 @@ async fn start_bitcoind_and_daemon_with_import_auth(
         },
         info,
     ))
+}
+
+fn migrate_vault_startup_config(
+    found: Config,
+    config_path: std::path::PathBuf,
+) -> Result<Config, Error> {
+    // Promote pre-fallback vaults: rewrite `daemon.toml` so the
+    // Connect URL moves to `fallback_addr` and `mempool.space`
+    // becomes the primary `addr`. Idempotent (skips when
+    // `fallback_addr` is already present or `addr` isn't the
+    // Connect URL), so subsequent starts no-op. An I/O failure
+    // here is surfaced as a startup error rather than swallowed
+    // — if we can't migrate the file we shouldn't pretend we
+    // did.
+    if found.main_descriptor.as_imported().is_some() {
+        // The imported wallet's provider order is an explicit user choice.
+        // The Vault-only legacy migration must never rewrite it.
+        Ok(found)
+    } else {
+        match crate::installer::migration::migrate_esplora_config(&config_path) {
+            // Rewritten: read back what is now on disk.
+            Ok(true) => Config::from_file(Some(config_path)).map_err(Error::Config),
+            Ok(false) => Ok(found),
+            Err(e) => {
+                tracing::warn!(
+                "esplora-config migration failed for {}: {} — continuing with the existing daemon.toml",
+                config_path.display(),
+                e,
+            );
+                Ok(found)
+            }
+        }
+    }
 }
 
 async fn start_active_bitcoind(

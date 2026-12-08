@@ -780,6 +780,37 @@ fn saved_vault_config(
     Ok((cube.clone(), cfg))
 }
 
+async fn isolated_ordinary_oracle_config(
+    config: coincubed::config::Config,
+    source: &std::path::Path,
+    directory: &std::path::Path,
+) -> Result<coincubed::config::Config> {
+    check(
+        config.bitcoin_config.chain == ChainId::Testnet4
+            && directory != source
+            && directory.parent() == source.parent(),
+        "native_oracle_scope",
+    )?;
+    tokio::fs::create_dir(directory)
+        .await
+        .map_err(|_| "native_oracle_scope")?;
+    check(
+        tokio::fs::canonicalize(directory)
+            .await
+            .is_ok_and(|canonical| canonical == directory),
+        "native_oracle_scope",
+    )?;
+    // Carry the exact admitted descriptor and backend into a fresh watch-only DB.
+    // There is no copy of the original database or any recovery material.
+    Ok(coincubed::config::Config::new(
+        config.bitcoin_config,
+        config.bitcoin_backend,
+        config.log_level,
+        config.main_descriptor,
+        coincubed::datadir::DataDirectory::new(directory.to_owned()),
+    ))
+}
+
 /// Positive exact-chain product wallet baseline before any factor/profile wipe.
 /// Unknown backend/sync/coin state blocks; ordinary Bitcoin is never a B2 oracle.
 pub async fn require_unfunded(
@@ -788,6 +819,7 @@ pub async fn require_unfunded(
     client: CoincubeClient,
     diagnostic: &std::path::Path,
     ordinary: OrdinaryBackend,
+    isolated_directory: Option<&std::path::Path>,
 ) -> Result<UnfundedProof> {
     ordinary.validate(identity.cube.network)?;
     let chain = identity.cube.network;
@@ -803,6 +835,9 @@ pub async fn require_unfunded(
     )?;
     let (_, mut cfg) = saved_vault_config(root, identity)?;
     validate_backend_selection(chain, &cfg.bitcoin_backend, ordinary)?;
+    if let Some(directory) = isolated_directory {
+        cfg = isolated_ordinary_oracle_config(cfg, root.path(), directory).await?;
+    }
     cfg.bitcoin_config.poll_interval_secs = std::time::Duration::from_secs(1); // in-memory integration retry only
     require_unfunded_config(cfg, identity, client, diagnostic, ordinary).await
 }
@@ -1338,6 +1373,60 @@ mod tests {
             receive_index: 0,
             change_index: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn pre_wipe_oracle_preserves_the_original_profile_and_backend_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let case = temp.path().canonicalize().unwrap();
+        let original = case.join("original");
+        let oracle = case.join("wipe-oracle-data");
+        std::fs::create_dir(&original).unwrap();
+        let original_db = original.join("coincubed.sqlite3");
+        std::fs::write(&original_db, b"sealed original database").unwrap();
+        let descriptor = oracle_diagnostic_info().descriptors.main;
+        let backend = Some(coincubed::config::BitcoinBackend::Esplora(
+            installer::integration::recovery_esplora_config_selected(
+                ChainId::Testnet4,
+                "",
+                OrdinaryBackend::Public,
+            )
+            .unwrap(),
+        ));
+        let config = coincubed::config::Config::new(
+            coincubed::config::BitcoinConfig::new(
+                ChainId::Testnet4,
+                std::time::Duration::from_secs(1),
+            ),
+            backend.clone(),
+            log::LevelFilter::Off,
+            descriptor.clone(),
+            coincubed::datadir::DataDirectory::new(original.clone()),
+        );
+        let isolated = isolated_ordinary_oracle_config(config.clone(), &original, &oracle)
+            .await
+            .unwrap();
+        let data = isolated.data_directory().unwrap();
+        assert_eq!(data.path(), oracle);
+        assert_eq!(isolated.main_descriptor, descriptor);
+        assert_eq!(isolated.bitcoin_config.chain, ChainId::Testnet4);
+        assert_eq!(isolated.bitcoin_backend, backend);
+        assert!(std::fs::read_dir(data.path()).unwrap().next().is_none());
+        std::fs::write(data.path().join("coincubed.sqlite3"), b"oracle progress").unwrap();
+        assert_eq!(
+            std::fs::read(original_db).unwrap(),
+            b"sealed original database"
+        );
+        assert!(
+            isolated_ordinary_oracle_config(config.clone(), &original, &oracle)
+                .await
+                .is_err()
+        );
+        assert!(
+            isolated_ordinary_oracle_config(config, &original, &original.join("shadow"))
+                .await
+                .is_err()
+        );
     }
 
     #[cfg(unix)]

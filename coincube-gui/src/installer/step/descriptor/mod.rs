@@ -556,6 +556,22 @@ mod backup_chain_tests {
     use crate::{chain::ChainId, dir::CoincubeDirectory};
 
     #[test]
+    fn restore_preserves_an_existing_bitcoin_taproot_vault() {
+        let descriptor =
+            crate::app::state::vault::test_support::unified::taproot_fixture().descriptor;
+        let mut step = ImportDescriptor::new(Network::Bitcoin);
+        step.imported_descriptor.value = descriptor.to_string();
+        let mut ctx = Context::new_for_chain(
+            ChainId::Bitcoin,
+            CoincubeDirectory::new(std::env::temp_dir()),
+            None,
+            None,
+        );
+        assert!(step.apply(&mut ctx));
+        assert_eq!(ctx.descriptor.as_ref(), Some(&descriptor));
+    }
+
+    #[test]
     fn direct_backup_messages_cannot_drop_fork_identity() {
         let descriptor = crate::app::state::vault::test_support::unified::fixture().descriptor;
         let root =

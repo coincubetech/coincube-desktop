@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 use coincube_core::signer::SignerError;
 
-use super::{CubeLocation, PinOutcome, UnlockError};
+use super::{CubeLocation, DecoyScrubPolicy, PinOutcome, UnlockError};
 
 const FILE_NAME: &str = "unlock-throttle.json";
 const LOCK_NAME: &str = "unlock-throttle.lock";
@@ -53,10 +53,15 @@ pub enum PinAttempt {
 }
 
 /// A permanent-seed export trial. `Words` is zeroizing from the moment it
-/// leaves the locked check; no duress outcome can carry a seed or seed blob.
+/// leaves the locked check; no duress outcome can carry a Real Cube seed.
 pub enum SeedExportAttempt {
     Words(Zeroizing<Vec<String>>),
     Duress,
+    DecoyUnlock {
+        decoy_cube_id: String,
+        scrub: DecoyScrubPolicy,
+        signer: Box<coincube_core::signer::MasterSigner>,
+    },
     Wrong(Duration),
     Locked(Duration),
 }
@@ -138,6 +143,28 @@ pub(crate) fn destination_unlock_duress(
     }
 }
 
+pub(crate) fn destination_unlock_decoy(
+    root: &Path,
+    cube_id: &str,
+    chain: crate::chain::ChainId,
+    decoy_cube_id: String,
+    scrub: DecoyScrubPolicy,
+    signer: Box<coincube_core::signer::MasterSigner>,
+) -> crate::pin_entry::VerifiedDecoyUnlock {
+    let account_id = crate::services::duress::DuressLocalState::load(root)
+        .map(|state| state.account_id)
+        .unwrap_or(None);
+    crate::pin_entry::VerifiedDecoyUnlock::from_verified_decoy(
+        root.to_path_buf(),
+        cube_id.to_string(),
+        chain,
+        decoy_cube_id,
+        account_id,
+        scrub,
+        signer,
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn verified_seed_export_duress_for_test(
     root: PathBuf,
@@ -158,6 +185,7 @@ pub(crate) fn verified_seed_export_duress_for_test(
 pub enum SeedExportCubeAttempt {
     Words(Zeroizing<Vec<String>>),
     Duress(VerifiedSeedExportDuress),
+    DecoyUnlock(crate::pin_entry::VerifiedDecoyUnlock),
     Wrong(Duration),
     Locked(Duration),
 }
@@ -196,6 +224,18 @@ pub fn classify_seed_export(
                 Ok(PinOutcome::Duress) => {
                     state.record_success(root, loc.cube_id);
                     Ok(SeedExportAttempt::Duress)
+                }
+                Ok(PinOutcome::DecoyUnlock {
+                    decoy_cube_id,
+                    scrub,
+                    signer,
+                }) => {
+                    state.record_success(root, loc.cube_id);
+                    Ok(SeedExportAttempt::DecoyUnlock {
+                        decoy_cube_id,
+                        scrub,
+                        signer,
+                    })
                 }
                 Ok(PinOutcome::Wrong) => {
                     validate().map_err(|error| error.to_string())?;
@@ -282,6 +322,26 @@ pub fn classify_seed_export_cube(
                 claimed: Arc::new(AtomicBool::new(false)),
             })
         }
+        SeedExportAttempt::DecoyUnlock {
+            decoy_cube_id,
+            scrub,
+            signer,
+        } => {
+            let account_id = crate::services::duress::DuressLocalState::load(root)
+                .map(|state| state.account_id)
+                .unwrap_or(None);
+            SeedExportCubeAttempt::DecoyUnlock(
+                crate::pin_entry::VerifiedDecoyUnlock::from_verified_decoy(
+                    root.to_path_buf(),
+                    cube.id.clone(),
+                    cube.network,
+                    decoy_cube_id,
+                    account_id,
+                    scrub,
+                    signer,
+                ),
+            )
+        }
     })
 }
 
@@ -309,7 +369,7 @@ fn classify_regular_pin_with(
         root,
         cube_id,
         || match verify()? {
-            PinOutcome::Duress => Ok(PinOutcome::Wrong),
+            PinOutcome::Duress | PinOutcome::DecoyUnlock { .. } => Ok(PinOutcome::Wrong),
             other => Ok(other),
         },
         || Ok(()),
@@ -367,6 +427,21 @@ pub fn classify_pin_scoped(
     )
 }
 
+/// Offline legacy recovery must verify the encrypted slot captured before the PIN prompt.
+pub(crate) fn classify_recovery_pin(
+    root: &Path,
+    loc: &CubeLocation,
+    pin: &str,
+    captured_slot: &[u8],
+) -> Result<PinAttempt, UnlockError> {
+    classify_pin_with_guard(
+        root,
+        loc.cube_id,
+        || super::unlock_with_slot(loc, pin, Some(captured_slot)),
+        || Ok(()),
+    )
+}
+
 #[cfg(test)]
 fn classify_pin_with(
     root: &Path,
@@ -397,6 +472,18 @@ fn classify_pin_with_guard(
             Ok(PinOutcome::Duress) => {
                 state.record_success(root, cube_id);
                 Ok(PinAttempt::Classified(PinOutcome::Duress))
+            }
+            Ok(PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                scrub,
+                signer,
+            }) => {
+                state.record_success(root, cube_id);
+                Ok(PinAttempt::Classified(PinOutcome::DecoyUnlock {
+                    decoy_cube_id,
+                    scrub,
+                    signer,
+                }))
             }
             Ok(PinOutcome::Wrong) => {
                 validate()?;
@@ -496,6 +583,11 @@ fn path(root: &Path) -> PathBuf {
 }
 
 impl ThrottleState {
+    #[cfg(test)]
+    pub(super) fn has_failures(&self, cube_id: &str) -> bool {
+        self.failures.contains_key(cube_id)
+    }
+
     /// The last attempt's full penalty, before wall-clock expiry. The PIN UI
     /// shows the same message it did when it recorded that attempt itself.
     pub fn current_penalty(&self, cube_id: &str) -> Duration {
@@ -718,6 +810,89 @@ mod tests {
             .unwrap(),
             SeedExportAttempt::Locked(_)
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn seed_export_cube_classifies_decoy_slot_as_decoy_unlock_not_loud_duress() {
+        use crate::{app::settings::CubeSettings, chain::ChainId};
+        use coincube_core::miniscript::bitcoin::{secp256k1::Secp256k1, Network};
+        use coincube_core::signer::MasterSigner;
+
+        let root = tmp("seed-export-decoy-slot");
+        let mut cube =
+            CubeSettings::new_with_raw_id("export-real".into(), "Real".into(), ChainId::Bitcoin);
+        synthetic_seed(&root, &mut cube);
+
+        let decoy_signer = MasterSigner::generate(Network::Bitcoin).unwrap();
+        let expected_decoy_fp = decoy_signer.fingerprint(&Secp256k1::signing_only());
+        let decoy_mnemonic = zeroize::Zeroizing::new(decoy_signer.words().join(" "));
+        let duress_pin = format!("{:06}", (std::process::id() % 899_999) + 100_000);
+        let marker = super::super::marker::new_file_name(cube.created_at);
+        super::super::marker::write_decoy_slot(
+            &root,
+            ChainId::Bitcoin,
+            &cube.id,
+            &marker,
+            &duress_pin,
+            None,
+            "decoy-cube-slot-1",
+            &decoy_mnemonic,
+            None,
+        )
+        .unwrap();
+        cube.duress_slot_file = Some(marker);
+        std::fs::write(
+            root.join("bitcoin")
+                .join(crate::app::settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec_pretty(&crate::app::settings::Settings {
+                cubes: vec![cube.clone()],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let outcome = classify_seed_export_cube(
+            &root,
+            &cube,
+            crate::app::cache::AppGeneration::next(),
+            &duress_pin,
+            || {
+                super::super::open_seed_by_fingerprint(
+                    &root,
+                    ChainId::Bitcoin,
+                    cube.master_signer_fingerprint.unwrap(),
+                    &duress_pin,
+                    &cube.id,
+                )
+                .map(|signer| {
+                    signer
+                        .words()
+                        .iter()
+                        .map(|word| (*word).to_string())
+                        .collect()
+                })
+            },
+        )
+        .unwrap();
+
+        match outcome {
+            SeedExportCubeAttempt::DecoyUnlock(proof) => {
+                let (_, _, _, decoy_cube_id, _, _, signer) =
+                    proof.claim().expect("fresh decoy proof must claim cleanly");
+                assert_eq!(decoy_cube_id, "decoy-cube-slot-1");
+                assert_eq!(
+                    signer.fingerprint(&Secp256k1::signing_only()),
+                    expected_decoy_fp
+                );
+            }
+            other => panic!(
+                "expected DecoyUnlock for decoy slot, never loud Duress: {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
         std::fs::remove_dir_all(root).unwrap();
     }
 

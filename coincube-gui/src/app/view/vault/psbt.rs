@@ -1179,9 +1179,11 @@ fn signatures_card<'a>(
     } else if tx.status == SpendStatus::Deprecated {
         localized_copy("No longer collecting signatures.").to_string()
     } else if signature_unsaved {
-        // A key that signed is not waiting: its signature is. Sign opens the
-        // picker, where its row saves it again.
-        localized_copy("A signature isn't saved yet. Choose Sign to save it.").to_string()
+        // A key that signed is not waiting: its save is. The signature may
+        // be stored and only the labels refused, so this does not say it is
+        // unsaved. Sign opens the picker, where its row saves again.
+        localized_copy("A signature's save hasn't finished. Choose Sign to check it or save again.")
+            .to_string()
     } else if signed == 0 {
         localized_format!(
             "Any {} of these {} keys can sign.",

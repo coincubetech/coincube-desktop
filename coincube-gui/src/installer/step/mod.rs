@@ -10,6 +10,7 @@ pub mod inheritance_restore;
 mod mnemonic;
 pub(crate) mod node;
 pub mod owner_keychain_restore;
+pub mod recovery_kit_file_restore;
 pub mod recovery_kit_restore;
 pub mod restore_pin_setup;
 mod wallet_alias;
@@ -31,6 +32,7 @@ pub use coincube_connect::CoincubeConnectStep;
 pub use inheritance_restore::InheritanceRestoreStep;
 pub use mnemonic::{BackupMnemonic, RecoverMnemonic};
 pub use owner_keychain_restore::OwnerKeychainRestoreStep;
+pub use recovery_kit_file_restore::{KitFileSource, RecoveryKitFileRestoreStep};
 pub use recovery_kit_restore::{RecoveryKitRestoreStep, RestoreScope};
 pub use restore_pin_setup::RestorePinSetupStep;
 pub use wallet_alias::WalletAlias;
@@ -86,6 +88,10 @@ pub trait Step {
     /// Cube. Only a restore's final step reaches it.
     fn restore_done(&self) -> bool {
         false
+    }
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_kit_restore(&self) -> Option<crate::qa_recovery_controls::KitRestore> {
+        None
     }
     /// Where this step sits on the Create Vault stepper, if it is one of
     /// that wizard's steps.

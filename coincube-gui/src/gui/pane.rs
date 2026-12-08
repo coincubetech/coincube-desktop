@@ -573,6 +573,16 @@ impl Pane {
         Some(tab)
     }
 
+    /// Gives the tab with `old_id` a fresh ordinary ID and returns it. Used
+    /// when the temporary window-hold tab (`usize::MAX`) becomes a real
+    /// session, since close requests are ignored for that ID.
+    pub fn renumber_tab(&mut self, old_id: usize) -> Option<usize> {
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == old_id)?;
+        self.tabs_created += 1;
+        tab.id = self.tabs_created;
+        Some(tab.id)
+    }
+
     pub fn add_tabs(&mut self, tabs: Vec<tab::Tab>, focused_tab: usize) {
         for tab in tabs {
             self.tabs_created += 1;

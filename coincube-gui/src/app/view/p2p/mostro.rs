@@ -2246,57 +2246,61 @@ pub(crate) fn validate_blossom_url(raw: &str) -> Result<(reqwest::Url, String), 
 /// Return `true` only when `ip` is a globally routable public address.
 pub(crate) fn is_globally_routable_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            if v4.is_unspecified()
-                || a == 0 // 0.0.0.0/8 "This network"
-                || v4.is_loopback() // 127.0.0.0/8
-                || v4.is_private() // 10/8, 172.16/12, 192.168/16
-                || v4.is_link_local() // 169.254.0.0/16
-                || v4.is_multicast() // 224.0.0.0/4
-                || v4.is_broadcast() // 255.255.255.255
-                || a >= 240 // 240.0.0.0/4 reserved
-                || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
-                || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
-                || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
-                || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
-                || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
-                || (a == 203 && b == 0 && c == 113)
-            // 203.0.113.0/24 TEST-NET-3
-            {
-                return false;
-            }
-            true
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_globally_routable_ip(std::net::IpAddr::V4(v4));
-            }
-            let segs = v6.segments();
-            // Only Global Unicast (2000::/3) is globally routable. This rejects
-            // unspecified (::), loopback (::1), ULA (fc00::/7), link-local (fe80::/10),
-            // site-local (fec0::/10), multicast (ff00::/8), NAT64 (64:ff9b::/96),
-            // discard-only (100::/64), and deprecated IPv4-compatible (::/96).
-            if (segs[0] & 0xe000) != 0x2000 {
-                return false;
-            }
-            // Reject non-public special-purpose allocations inside 2000::/3:
-            // documentation (2001:db8::/32, 3fff::/20), benchmarking (2001:2::/48),
-            // Teredo (2001:0::/32), ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28),
-            // and 6to4 (2002::/16, which can embed private IPv4 addresses).
-            if (segs[0] == 0x2001 && segs[1] == 0x0db8)
-                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
-                || (segs[0] == 0x2001 && segs[1] == 0x0000)
-                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010)
-                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020)
-                || segs[0] == 0x2002
-                || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000)
-            {
-                return false;
-            }
-            true
-        }
+        std::net::IpAddr::V4(v4) => is_globally_routable_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_globally_routable_ipv6(v6),
     }
+}
+
+fn is_globally_routable_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    if v4.is_unspecified()
+        || a == 0 // 0.0.0.0/8 "This network"
+        || v4.is_loopback() // 127.0.0.0/8
+        || v4.is_private() // 10/8, 172.16/12, 192.168/16
+        || v4.is_link_local() // 169.254.0.0/16
+        || v4.is_multicast() // 224.0.0.0/4
+        || v4.is_broadcast() // 255.255.255.255
+        || a >= 240 // 240.0.0.0/4 reserved
+        || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
+        || (a == 203 && b == 0 && c == 113)
+    // 203.0.113.0/24 TEST-NET-3
+    {
+        return false;
+    }
+    true
+}
+
+fn is_globally_routable_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_globally_routable_ip(std::net::IpAddr::V4(v4));
+    }
+    let segs = v6.segments();
+    // Only Global Unicast (2000::/3) is globally routable. This rejects
+    // unspecified (::), loopback (::1), ULA (fc00::/7), link-local (fe80::/10),
+    // site-local (fec0::/10), multicast (ff00::/8), NAT64 (64:ff9b::/96),
+    // discard-only (100::/64), and deprecated IPv4-compatible (::/96).
+    if (segs[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Reject non-public special-purpose allocations inside 2000::/3:
+    // documentation (2001:db8::/32, 3fff::/20), benchmarking (2001:2::/48),
+    // Teredo (2001:0::/32), ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28),
+    // and 6to4 (2002::/16, which can embed private IPv4 addresses).
+    if (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)
+        || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010)
+        || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020)
+        || segs[0] == 0x2002
+        || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000)
+    {
+        return false;
+    }
+    true
 }
 
 /// Configure a locked-down Blossom HTTP client builder pinned to pre-validated

@@ -88,14 +88,81 @@ use zeroize::Zeroizing;
 use crate::app::settings::CubeSettings;
 use crate::chain::{ChainId, ChainIdExt, RuntimeSupport};
 
+/// Selective scrub authority carried by a successfully opened Decoy slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoyScrubPolicy {
+    Hide,
+    Scrub,
+    /// A generation-bound slot can only scrub while its enrollment remains committed.
+    CommittedScrub(uuid::Uuid),
+    /// CCDC1 authenticates no policy. Activation must read the matching
+    /// pre-versioned enrollment before it can authorize a scrub.
+    LegacyEnrollment,
+}
+
+impl DecoyScrubPolicy {
+    fn for_slot(
+        scrub: Option<bool>,
+        scrub_enrollment: Option<uuid::Uuid>,
+        enrollment: Option<&crate::services::duress::DuressLocalState>,
+        decoy_cube_id: &str,
+    ) -> Self {
+        match scrub {
+            Some(true) => scrub_enrollment.map_or(Self::Scrub, Self::CommittedScrub),
+            Some(false) => Self::Hide,
+            None if enrollment.is_none_or(|st| Self::legacy_scrub_enrolled(st, decoy_cube_id)) => {
+                Self::LegacyEnrollment
+            }
+            None => Self::Hide,
+        }
+    }
+
+    fn legacy_scrub_enrolled(
+        st: &crate::services::duress::DuressLocalState,
+        decoy_cube_id: &str,
+    ) -> bool {
+        st.slot_enrollment.is_none()
+            && st.is_locally_armed()
+            && !st.arming
+            && st.decoy_cube_id.as_deref() == Some(decoy_cube_id)
+            && st.scrub_real_vaults_on_decoy
+    }
+
+    pub(crate) fn should_scrub(
+        self,
+        root: &Path,
+        enrollment: Option<&crate::services::duress::DuressLocalState>,
+        decoy_cube_id: &str,
+    ) -> bool {
+        match self {
+            Self::LegacyEnrollment => {
+                enrollment.is_some_and(|st| Self::legacy_scrub_enrolled(st, decoy_cube_id))
+            }
+            Self::Hide => false,
+            Self::Scrub => true,
+            Self::CommittedScrub(id) => {
+                crate::services::duress::slot_enrollment_committed(root, id)
+            }
+        }
+    }
+}
+
 /// Classification of a submitted PIN at Cube unlock.
 pub enum PinOutcome {
     /// Correct. Carries the signer that verifying the PIN already produced —
     /// re-deriving it would mean a second 831 ms Argon2 pass.
     Unlock(Box<MasterSigner>),
-    /// The Cube's duress PIN. The caller activates duress; it must not be told
-    /// anything more than this.
+    /// The Cube's legacy v1 duress PIN. The caller activates duress; it must
+    /// not be told anything more than this.
     Duress,
+    /// The Cube's Duress v2 Decoy PIN. Carries the Decoy Cube's ID and
+    /// reconstructed [`MasterSigner`] so the caller can enter Stealth Decoy
+    /// Session Mode without ever showing a duress screen.
+    DecoyUnlock {
+        decoy_cube_id: String,
+        scrub: DecoyScrubPolicy,
+        signer: Box<MasterSigner>,
+    },
     /// Neither.
     Wrong,
 }
@@ -106,6 +173,11 @@ impl std::fmt::Debug for PinOutcome {
         match self {
             Self::Unlock(_) => write!(f, "Unlock(<signer>)"),
             Self::Duress => write!(f, "Duress"),
+            Self::DecoyUnlock { decoy_cube_id, .. } => f
+                .debug_struct("DecoyUnlock")
+                .field("decoy_cube_id", decoy_cube_id)
+                .field("signer", &"<redacted>")
+                .finish(),
             Self::Wrong => write!(f, "Wrong"),
         }
     }
@@ -410,6 +482,23 @@ fn master_seed_creation_distance(
 const MASTER_SEED_CREATION_WINDOW_SECS: i64 = 2;
 
 /// Does this Cube need a PIN? Answered from the seed file, not from settings.
+/// Whether listing this Cube's seed folder failed for a reason other than the
+/// folder being absent: `read_dir` itself erred (permission denied, say), or
+/// an entry could not be read. [`master_seed_path`] reports both as "no seed",
+/// so a caller that must tell a missing seed from an unreadable folder (the
+/// duress arm status) asks here. A passkey Cube or a dormant chain has no seed
+/// folder to read and answers `false`.
+pub fn seed_folder_discovery_failed(loc: &CubeLocation) -> bool {
+    if loc.is_passkey || loc.dormant_reason().is_some() {
+        return false;
+    }
+    let folder = seed_folder(loc.datadir_root, loc.chain);
+    match std::fs::read_dir(&folder) {
+        Ok(entries) => entries.into_iter().any(|entry| entry.is_err()),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 pub fn pin_requirement(loc: &CubeLocation) -> PinRequirement {
     // A passkey Cube has no PIN on any chain, so this is answered before the
     // dormant check below. Failing closed to `Required` there assumes a PIN
@@ -460,6 +549,14 @@ pub fn seed_file_version(loc: &CubeLocation) -> Option<u8> {
 /// already returns immediately when no marker exists, which is why an unarmed
 /// Cube is cheaper; that one is deliberate and documented there.
 pub fn unlock_blocking(loc: &CubeLocation, pin: &str) -> Result<PinOutcome, UnlockError> {
+    unlock_with_slot(loc, pin, None)
+}
+
+fn unlock_with_slot(
+    loc: &CubeLocation,
+    pin: &str,
+    captured_slot: Option<&[u8]>,
+) -> Result<PinOutcome, UnlockError> {
     // Before the keystore, before any file: a chain this build cannot run is
     // refused outright. Nothing below may run for it — not the seed trial
     // decrypt, not the marker check, and certainly not a returned signer.
@@ -484,17 +581,52 @@ pub fn unlock_blocking(loc: &CubeLocation, pin: &str) -> Result<PinOutcome, Unlo
         }
     }
 
-    // 2. The duress marker. Identical cost, so a wrong PIN and a duress PIN
-    //    take the same time whichever way this goes.
-    if marker::verify(
-        loc.datadir_root,
-        loc.chain,
-        loc.cube_id,
-        loc.duress_slot_file,
-        pin,
-        secret.as_ref(),
-    ) {
-        return Ok(PinOutcome::Duress);
+    // 2. The second slot (legacy duress marker or Duress v2 decoy slot).
+    //    Identical cost, so a wrong PIN and a duress/decoy PIN take the same
+    //    time whichever way this goes.
+    // A legacy Decoy slot carries no policy. Snapshot the previous enrollment
+    // before reading the slot: re-arming publishes all policy-bearing slots
+    // before updating the state file, and a PIN proof may arrive after that.
+    let legacy_policy = crate::services::duress::DuressLocalState::load(loc.datadir_root).ok();
+    let slot = match captured_slot {
+        Some(bytes) => marker::open_bytes(
+            loc.datadir_root,
+            loc.chain,
+            loc.cube_id,
+            pin,
+            secret.as_ref(),
+            bytes,
+        ),
+        None => marker::open(
+            loc.datadir_root,
+            loc.chain,
+            loc.cube_id,
+            loc.duress_slot_file,
+            pin,
+            secret.as_ref(),
+        ),
+    };
+    match slot {
+        Some(marker::MarkerMatch::LegacyMarker) => return Ok(PinOutcome::Duress),
+        Some(marker::MarkerMatch::Decoy {
+            decoy_cube_id,
+            scrub,
+            scrub_enrollment,
+            signer,
+        }) => {
+            let scrub = DecoyScrubPolicy::for_slot(
+                scrub,
+                scrub_enrollment,
+                legacy_policy.as_ref(),
+                &decoy_cube_id,
+            );
+            return Ok(PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                scrub,
+                signer,
+            });
+        }
+        None => {}
     }
 
     // 3. Nothing matched. A Cube with no PIN-protected seed reports that
@@ -1629,8 +1761,7 @@ mod tests {
                 "app::describe_rollback",
                 crate::app::describe_rollback(
                     "Couldn't arm.".to_string(),
-                    vec!["Primary".to_string()],
-                    vec!["Backup".to_string()],
+                    &["Primary".to_string(), "Backup".to_string()],
                 ),
             ),
         ];
@@ -3462,6 +3593,158 @@ mod chain_identity_tests {
         assert_eq!(loc.dormant_reason(), None);
         assert!(master_seed_path(&loc).is_some());
         assert_eq!(pin_requirement(&loc), PinRequirement::Required);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn runtime_test_pin(offset: u8) -> Zeroizing<String> {
+        Zeroizing::new(format!(
+            "{}{}{}{}",
+            (offset % 9) + 1,
+            ((offset.wrapping_add(3)) % 9) + 1,
+            ((offset.wrapping_add(5)) % 9) + 1,
+            ((offset.wrapping_add(7)) % 9) + 1
+        ))
+    }
+
+    #[test]
+    fn unresolved_legacy_scrub_requires_matching_completed_local_enrollment() {
+        let mut st = crate::services::duress::DuressLocalState {
+            enrolled: true,
+            decoy_cube_id: Some("decoy".into()),
+            scrub_real_vaults_on_decoy: true,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = DecoyScrubPolicy::LegacyEnrollment;
+        assert!(legacy.should_scrub(dir.path(), Some(&st), "decoy"));
+        assert!(!legacy.should_scrub(dir.path(), Some(&st), "other"));
+        assert_eq!(
+            DecoyScrubPolicy::for_slot(Some(false), None, Some(&st), "decoy"),
+            DecoyScrubPolicy::Hide
+        );
+        st.arming = true;
+        assert!(!legacy.should_scrub(dir.path(), Some(&st), "decoy"));
+        st.arming = false;
+        st.locally_armed = Some(false);
+        assert!(!legacy.should_scrub(dir.path(), Some(&st), "decoy"));
+    }
+
+    #[test]
+    fn unlock_blocking_and_throttle_classify_dual_slot_decoy_unlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-unlock-decoy-slot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::signing_only();
+        let real_signer = MasterSigner::generate(Network::Bitcoin).unwrap();
+        let real_fp = real_signer.fingerprint(&secp);
+        let decoy_signer = MasterSigner::generate(Network::Bitcoin).unwrap();
+        let decoy_fp = decoy_signer.fingerprint(&secp);
+        let decoy_mnemonic = decoy_signer.mnemonic_str();
+
+        let real_pin = runtime_test_pin(1);
+        let decoy_pin = runtime_test_pin(4);
+        let wrong_pin = runtime_test_pin(8);
+        assert_ne!(*real_pin, *decoy_pin);
+        assert_ne!(*real_pin, *wrong_pin);
+        assert_ne!(*decoy_pin, *wrong_pin);
+
+        let cube_id = "cube-dual-slot-real";
+        let decoy_id = "cube-dual-slot-decoy";
+        let ts = 1_700_000_000i64;
+        real_signer
+            .store_encrypted(
+                &dir,
+                Network::Bitcoin,
+                &secp,
+                Some((format!("{}{}", MASTER_SEED_LABEL, ts), ts)),
+                &real_pin,
+                cube_id,
+                None,
+            )
+            .unwrap();
+
+        let slot = marker::new_file_name(ts);
+        marker::write_decoy_slot(
+            &dir,
+            ChainId::Bitcoin,
+            cube_id,
+            &slot,
+            &decoy_pin,
+            None,
+            decoy_id,
+            &decoy_mnemonic,
+            None,
+        )
+        .unwrap();
+
+        let mut cube = CubeSettings::new("Real".to_string(), ChainId::Bitcoin);
+        cube.id = cube_id.to_string();
+        cube.created_at = ts;
+        cube.master_signer_fingerprint = Some(real_fp);
+        cube.duress_slot_file = Some(slot);
+        let loc = CubeLocation::new(&dir, &cube);
+
+        // Real PIN -> PinOutcome::Unlock with real master fingerprint.
+        match unlock_blocking(&loc, &real_pin).unwrap() {
+            PinOutcome::Unlock(signer) => assert_eq!(signer.fingerprint(&secp), real_fp),
+            other => panic!("expected Unlock, got {:?}", other),
+        }
+
+        // Decoy PIN -> PinOutcome::DecoyUnlock with decoy_cube_id and decoy master fingerprint.
+        match unlock_blocking(&loc, &decoy_pin).unwrap() {
+            PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                scrub,
+                signer,
+            } => {
+                assert_eq!(scrub, DecoyScrubPolicy::Hide);
+                assert_eq!(decoy_cube_id, decoy_id);
+                assert_eq!(signer.fingerprint(&secp), decoy_fp);
+            }
+            other => panic!("expected DecoyUnlock, got {:?}", other),
+        }
+
+        // Wrong PIN -> PinOutcome::Wrong.
+        assert!(matches!(
+            unlock_blocking(&loc, &wrong_pin).unwrap(),
+            PinOutcome::Wrong
+        ));
+
+        // throttle::classify_regular_pin maps DecoyUnlock to Wrong (and charges throttle).
+        let regular_attempt = throttle::classify_regular_pin(&dir, &loc, &decoy_pin).unwrap();
+        assert!(
+            matches!(
+                regular_attempt,
+                throttle::PinAttempt::Classified(PinOutcome::Wrong)
+            ),
+            "classify_regular_pin must map DecoyUnlock to Wrong"
+        );
+        // A second failure is charged on the regular-PIN path.
+        let _ = throttle::classify_regular_pin(&dir, &loc, &wrong_pin).unwrap();
+
+        assert!(throttle::ThrottleState::load(&dir).has_failures(cube_id));
+
+        // throttle::classify_pin returns DecoyUnlock AND clears the failure counter.
+        let decoy_attempt = throttle::classify_pin(&dir, &loc, &decoy_pin).unwrap();
+        match decoy_attempt {
+            throttle::PinAttempt::Classified(PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                scrub,
+                signer,
+            }) => {
+                assert_eq!(scrub, DecoyScrubPolicy::Hide);
+                assert_eq!(decoy_cube_id, decoy_id);
+                assert_eq!(signer.fingerprint(&secp), decoy_fp);
+            }
+            _ => panic!("expected Classified(DecoyUnlock)"),
+        }
+        assert!(!throttle::ThrottleState::load(&dir).has_failures(cube_id));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -29,6 +29,7 @@ use super::cipher::DeviceKey;
 use super::drain::DuressDrainer;
 use super::journal::WipeJournal;
 use super::queue::DuressQueue;
+use super::shred::{crypto_shred_real_cubes, KeystoreShredder};
 use super::wipe::CubeWiper;
 use super::{DuressEvent, DuressLocalState, PendingActivation};
 
@@ -57,16 +58,26 @@ pub trait DuressTrigger: Send + Sync + 'static {
 impl DuressTrigger for crate::services::coincube::CoincubeClient {
     async fn trigger(&self, account_id: &str, duress_code: &str) -> Result<(), TriggerError> {
         use crate::services::coincube::CoincubeError;
-        match self.trigger_duress_with_code(account_id, duress_code).await {
-            Ok(_) => Ok(()),
-            Err(CoincubeError::Network(_)) | Err(CoincubeError::RateLimited { .. }) => {
+        match self
+            .trigger_duress_silent_or_fallback(account_id, duress_code)
+            .await
+        {
+            Ok(()) => Ok(()),
+            // Network, 429, 5xx, and malformed/non-ok 200 envelopes (e.g. a
+            // Wi-Fi captive portal intercepting the request with HTML) are all
+            // retriable so the drainer never drops a pending lock prematurely.
+            Err(CoincubeError::Network(_))
+            | Err(CoincubeError::RateLimited { .. })
+            | Err(CoincubeError::Parse(_))
+            | Err(CoincubeError::Api(_)) => Err(TriggerError::Retriable),
+            Err(CoincubeError::Unsuccessful(info))
+                if matches!(info.status_code, 300..=399 | 404 | 405 | 408 | 429)
+                    || info.status_code >= 500 =>
+            {
                 Err(TriggerError::Retriable)
             }
-            Err(CoincubeError::Unsuccessful(info)) if info.status_code >= 500 => {
-                Err(TriggerError::Retriable)
-            }
-            // 4xx (other than 429, handled above), parse errors, etc. — the
-            // server will never accept this request; stop retrying.
+            // Definitive client rejections from the fallback route (400, 401,
+            // 403, 409, 410, 422, etc.) — stop retrying.
             Err(_) => Err(TriggerError::Terminal),
         }
     }
@@ -129,6 +140,12 @@ pub struct DuressOrchestrator {
     cipher: Option<DeviceKey>,
     client: Arc<dyn DuressTrigger>,
     event_tx: Option<UnboundedSender<DuressEvent>>,
+    /// Optional instant crypto-shredder invoked right before file wiping so
+    /// real Cubes' v3 seeds become unrecoverable immediately. Defaults to
+    /// `None` in [`Self::new`] so unit tests never touch the host OS keychain;
+    /// production builds attach [`OsKeystoreShredder`](super::shred::OsKeystoreShredder)
+    /// via [`Self::with_shredder`].
+    shredder: Option<Arc<dyn KeystoreShredder>>,
 }
 
 impl DuressOrchestrator {
@@ -152,7 +169,15 @@ impl DuressOrchestrator {
             cipher,
             client,
             event_tx,
+            shredder: None,
         }
+    }
+
+    /// Configures an instant crypto-shredder to run immediately before file
+    /// wiping during activation.
+    pub fn with_shredder(mut self, shredder: Arc<dyn KeystoreShredder>) -> Self {
+        self.shredder = Some(shredder);
+        self
     }
 
     /// Activates duress: durably records intent, kicks off the server POST in
@@ -180,6 +205,25 @@ impl DuressOrchestrator {
     /// reconcile finishes it); the caller locks into the cryptic screen either
     /// way.
     pub async fn activate(&mut self, account_id: Option<String>) -> Result<(), DuressError> {
+        self.activate_with_journal_retention(account_id, false)
+            .await
+    }
+
+    /// Like [`Self::activate`], with explicit control over whether
+    /// [`WIPE_JOURNAL_FILE`](super::journal::WIPE_JOURNAL_FILE) must be kept
+    /// pending after the wipe succeeds.
+    ///
+    /// Pass `keep_journal = true` when a stopping daemon or Tor subprocess
+    /// timed out and may still flush files after this wipe pass completes; the
+    /// wipe still destroys every quiescent target immediately, while retaining
+    /// [`WIPE_JOURNAL_FILE`](super::journal::WIPE_JOURNAL_FILE) guarantees the
+    /// next launch performs a clean sweep before unlocking. The journal is also
+    /// retained if persisting `active = true` fails.
+    pub async fn activate_with_journal_retention(
+        &mut self,
+        account_id: Option<String>,
+        keep_journal: bool,
+    ) -> Result<(), DuressError> {
         // Prefer the explicitly-threaded account id; fall back to the enrolled
         // id in local state so a failed read at PIN-entry time can't silently
         // drop the server lock. Warn (don't fail) if the two ever diverge — they
@@ -189,7 +233,7 @@ impl DuressOrchestrator {
             if passed != enrolled {
                 // Don't log the raw account ids — keep identifiers out of
                 // warn-level logs (which surface in support bundles); the values
-                // live in duress-state.json if ever needed for debugging. This is
+                // live in `DURESS_STATE_FILE` if ever needed for debugging. This is
                 // a should-never-happen divergence (one Connect account per
                 // desktop); we proceed with the explicitly-threaded value.
                 log::warn!(
@@ -199,35 +243,7 @@ impl DuressOrchestrator {
             }
         }
         let account_id = account_id.or(enrolled);
-
-        // 1. Journal marker FIRST. Fast, local, durable. The recorded account id
-        //    lets the launch-time reconcile finish an interrupted wipe, so it's
-        //    the crash-recovery anchor — retry it on a transient error. A total
-        //    failure is logged distinctly but never fatal: the wipe (step 4)
-        //    still runs (showing Cube data after a duress trigger is worse than a
-        //    non-recoverable partial wipe), but operators must know that an
-        //    interrupted wipe will NOT be auto-completed on next launch.
-        let mut journaled = false;
-        for attempt in 1..=JOURNAL_RETRIES {
-            match self
-                .journal
-                .mark_pending_activation(account_id.as_deref().unwrap_or(""))
-            {
-                Ok(()) => {
-                    journaled = true;
-                    break;
-                }
-                Err(e) => log::error!(
-                    "duress: wipe-journal write attempt {attempt}/{JOURNAL_RETRIES} failed: {e}"
-                ),
-            }
-        }
-        if !journaled {
-            log::error!(
-                "duress: wipe journal could not be persisted; the wipe will still run, but an \
-                 interrupted wipe will NOT be auto-completed on next launch"
-            );
-        }
+        self.mark_activation_pending(account_id.as_deref());
 
         // 2 + 3. Connect tiers only — a Some account AND a stored code. Durably
         //    enqueue the *encrypted* code (never plaintext) BEFORE the wipe, then
@@ -252,14 +268,137 @@ impl DuressOrchestrator {
             .filter(|_| self.local_state.duress_code.is_some());
         self.enqueue_connect_activation(account_id.as_ref());
 
-        // 4. Wipe (anchor) — runs IN PARALLEL with the POST above; starts
+        let state_saved = self.persist_active_lock(sent_to.as_deref());
+        self.shred_real_cube_secrets();
+        let wipe_result = self.wipe_with_retries(!keep_journal && state_saved);
+
+        // 6. Transition UI to the cryptic activation screen.
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(DuressEvent::Activated);
+        }
+
+        wipe_result
+    }
+
+    fn mark_activation_pending(&self, account_id: Option<&str>) {
+        // 1. Journal marker FIRST. Fast, local, durable. The recorded account id
+        //    lets the launch-time reconcile finish an interrupted wipe, so it's
+        //    the crash-recovery anchor — retry it on a transient error. A total
+        //    failure is logged distinctly but never fatal: the wipe (step 4)
+        //    still runs (showing Cube data after a duress trigger is worse than a
+        //    non-recoverable partial wipe), but operators must know that an
+        //    interrupted wipe will NOT be auto-completed on next launch.
+        let mut journaled = false;
+        for attempt in 1..=JOURNAL_RETRIES {
+            match self
+                .journal
+                .mark_pending_activation(account_id.unwrap_or(""))
+            {
+                Ok(()) => {
+                    journaled = true;
+                    break;
+                }
+                Err(e) => log::error!(
+                    "duress: wipe-journal write attempt {attempt}/{JOURNAL_RETRIES} failed: {e}"
+                ),
+            }
+        }
+        if !journaled {
+            log::error!(
+                "duress: wipe journal could not be persisted; the wipe will still run, but an \
+                 interrupted wipe will NOT be auto-completed on next launch"
+            );
+        }
+    }
+
+    fn persist_active_lock(&mut self, sent_to: Option<&str>) -> bool {
+        // 4. Persist active state BEFORE wiping (the file survives the wipe, so
+        //    even a crash or power-pull mid-wipe leaves the device locked into
+        //    the cryptic screen on relaunch). Logged-not-fatal: the journal
+        //    also guards an interrupted wipe and `complete_pending_wipe` re-arms
+        //    `active = true` on launch.
+        //
+        //    Only the state-file lock, so another writer's load and save
+        //    cannot straddle this one: a wipe never waits on another duress
+        //    operation.
+        //
+        //    The state is read again here, under that lock. `local_state` was
+        //    read before activation started, and an enrollment, a disarm or a
+        //    device registration may have saved since; writing the older copy
+        //    back would undo theirs. If the read fails, the copy in hand is
+        //    saved instead: the device must come back locked whatever else is
+        //    lost.
+        //
+        //    What was read again may name another enrolling account, or
+        //    none, and so may a later save. The server-side lock is on the
+        //    account the activation above was sent to, so the lock records
+        //    that account and stays judged by it.
+        let _file = super::lock_state_file();
+        match DuressLocalState::load(&self.data_dir) {
+            Ok(current) => self.local_state = current,
+            Err(e) => log::error!(
+                "duress: re-reading duress state before persisting the lock failed; \
+                 saving the copy read before the wipe: {e}"
+            ),
+        }
+        self.local_state.active = true;
+        self.local_state.wipe_pending = true;
+        // A loud lock replaces any recorded Decoy Session: launch routes a
+        // decoy session before the lock, so leaving the flag set would reopen
+        // Decoy Home, skip the lock screen and leave the wipe unfinished.
+        self.local_state.decoy_session_active = false;
+        self.local_state.record_local_lock(sent_to);
+        self.local_state.last_activation_attempt = Some(Utc::now());
+        match self.local_state.save(&self.data_dir) {
+            Ok(()) => true,
+            Err(e) => {
+                log::error!("duress: failed to persist active state: {e}");
+                false
+            }
+        }
+    }
+
+    fn shred_real_cube_secrets(&self) {
+        // 4.5. Instant crypto-shred (Layer 1): delete OS keystore device secrets
+        //      for all real Cubes right BEFORE file deletion starts so v3 seeds
+        //      become cryptographically unrecoverable immediately, even if power
+        //      is pulled mid-wipe. Best-effort: log failures and never block
+        //      file wiping if the OS keychain is locked. Strictly preserves
+        //      `decoy_cube_id`.
+        if let Some(shredder) = &self.shredder {
+            let (report, discovery_incomplete) = crypto_shred_real_cubes(
+                &self.data_dir,
+                self.local_state.decoy_cube_id.as_deref(),
+                &self.local_state.armed_cube_ids,
+                shredder.as_ref(),
+            );
+            if discovery_incomplete {
+                log::warn!(
+                    "duress: cube discovery for crypto-shred was incomplete; shredded {} cube(s)",
+                    report.shredded_cube_ids.len()
+                );
+            }
+            if !report.all_succeeded() {
+                for (_, err) in &report.failed_cube_ids {
+                    log::error!(
+                        "duress: crypto-shred failed for a cube (proceeding with file wipe): {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn wipe_with_retries(&mut self, clear_journal: bool) -> Result<(), DuressError> {
+        // 5. Wipe (anchor) — runs IN PARALLEL with the POST above; starts
         //    immediately and is never gated on any network condition. Retry so a
         //    transient lock/IO error doesn't leave Cube seeds or PIN material on
-        //    disk.
+        //    disk. Keep `WIPE_JOURNAL_FILE` and `wipe_pending` pending if the
+        //    caller requested retention (e.g. a sibling daemon was still
+        //    stopping) OR if saving `active = true` failed.
         let mut wiped = false;
         let mut last_err = None;
         for attempt in 1..=WIPE_RETRIES {
-            match self.wipe.execute_atomic() {
+            match self.wipe.execute_with_journal_policy(clear_journal) {
                 Ok(()) => {
                     wiped = true;
                     break;
@@ -270,45 +409,8 @@ impl DuressOrchestrator {
                 }
             }
         }
-
-        // 5. Persist active state (the file survives the wipe, so on relaunch we
-        //    route straight to the cryptic screen). Logged-not-fatal: the journal
-        //    already guards an interrupted wipe.
-        //
-        //    Only the state-file lock, so another writer's load and save
-        //    cannot straddle this one: a wipe never waits on another duress
-        //    operation.
-        //
-        //    The state is read again here, under that lock. `local_state` was
-        //    read before the wipe, and an enrollment, a disarm or a device
-        //    registration may have saved since; writing the older copy back
-        //    would undo theirs. If the read fails, the copy in hand is saved
-        //    instead: the device must come back locked whatever else is lost.
-        //
-        //    What was read again may name another enrolling account, or
-        //    none, and so may a later save. The server-side lock is on the
-        //    account the activation above was sent to, so the lock records
-        //    that account and stays judged by it.
-        {
-            let _file = super::lock_state_file();
-            match DuressLocalState::load(&self.data_dir) {
-                Ok(current) => self.local_state = current,
-                Err(e) => log::error!(
-                    "duress: re-reading duress state before persisting the lock failed; \
-                     saving the copy read before the wipe: {e}"
-                ),
-            }
-            self.local_state.active = true;
-            self.local_state.record_local_lock(sent_to.as_deref());
-            self.local_state.last_activation_attempt = Some(Utc::now());
-            if let Err(e) = self.local_state.save(&self.data_dir) {
-                log::error!("duress: failed to persist active state: {e}");
-            }
-        }
-
-        // 6. Transition UI to the cryptic activation screen.
-        if let Some(tx) = &self.event_tx {
-            let _ = tx.send(DuressEvent::Activated);
+        if wiped && clear_journal {
+            self.clear_wipe_pending();
         }
 
         match (wiped, last_err) {
@@ -316,6 +418,25 @@ impl DuressOrchestrator {
             (false, Some(e)) => Err(DuressError::Io(e)),
             // Unreachable: WIPE_RETRIES >= 1, so a non-wipe leaves an error.
             (false, None) => Ok(()),
+        }
+    }
+
+    fn clear_wipe_pending(&mut self) {
+        let _file = super::lock_state_file();
+        match DuressLocalState::load(&self.data_dir) {
+            Ok(mut current) => {
+                if current.wipe_pending {
+                    current.wipe_pending = false;
+                    if let Err(e) = current.save(&self.data_dir) {
+                        log::error!("duress: failed to clear wipe_pending after wipe: {e}");
+                    } else {
+                        self.local_state = current;
+                    }
+                }
+            }
+            Err(e) => {
+                log::error!("duress: re-reading duress state to clear wipe_pending failed: {e}");
+            }
         }
     }
 
@@ -637,7 +758,12 @@ mod tests {
         // the wipe is not gated on the network.
         h.orch.activate(Some("acct_3".to_string())).await.unwrap();
         assert!(!h.dir.join("bitcoin").join("data").exists());
-        assert!(DuressLocalState::load(&h.dir).unwrap().active);
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active);
+        assert!(
+            !state.wipe_pending,
+            "clean wipe must clear wipe_pending in DuressLocalState"
+        );
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 
@@ -696,7 +822,12 @@ mod tests {
         let mut h = build(Behavior::Ok);
         h.orch.activate(None).await.unwrap();
         assert!(!h.dir.join("bitcoin").join("data").exists());
-        assert!(DuressLocalState::load(&h.dir).unwrap().active);
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active);
+        assert!(
+            !state.wipe_pending,
+            "clean wipe must clear wipe_pending in DuressLocalState"
+        );
         assert_eq!(h.rx.recv().await, Some(DuressEvent::Activated));
         assert!(
             h.orch_queue_empty(),
@@ -704,6 +835,165 @@ mod tests {
         );
         // The trigger was never spawned/called.
         assert!(h.calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn activate_persists_active_lock_even_when_wipe_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut h = build(Behavior::Ok);
+        let blocked_dir = h.dir.join("blocked");
+        let blocked_file = blocked_dir.join("locked.db");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        std::fs::write(&blocked_file, b"LOCKED").unwrap();
+        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        h.orch.wipe = CubeWiper::new(vec![blocked_file], h.orch.journal.clone());
+
+        let res = h.orch.activate(Some("acct_fail".to_string())).await;
+        let _ = std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o700));
+        assert!(res.is_err(), "blocked wipe target returns an error");
+
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(
+            state.active,
+            "active = true must be persisted before/despite a failed wipe"
+        );
+        assert_eq!(state.lock_account(), Some("acct_fail"));
+        assert!(h.orch.journal.is_pending(), "journal remains pending");
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn activate_with_journal_retention_wipes_targets_while_keeping_journal_pending() {
+        let mut h = build(Behavior::Ok);
+        h.orch
+            .activate_with_journal_retention(Some("acct_slow_daemon".to_string()), true)
+            .await
+            .unwrap();
+
+        assert!(
+            !h.dir.join("bitcoin").join("data").exists(),
+            "quiescent targets must still be obliterated immediately"
+        );
+        let state = DuressLocalState::load(&h.dir).unwrap();
+        assert!(state.active, "active = true must be persisted");
+        assert!(
+            state.wipe_pending,
+            "wipe_pending must stay true when keep_journal = true"
+        );
+        assert!(
+            h.orch.journal.is_pending(),
+            "journal must stay pending when keep_journal = true (e.g. slow-stopping sibling daemon)"
+        );
+        assert_eq!(
+            h.orch.journal.pending_account_id().as_deref(),
+            Some("acct_slow_daemon")
+        );
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn activate_with_shredder_shreds_real_cubes_before_wipe_preserves_decoy_and_survives_shred_error(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RecordingShredder {
+            wallet_db: PathBuf,
+            settings_path: PathBuf,
+            shredded: Mutex<Vec<String>>,
+            all_calls_preceded_wipe: AtomicBool,
+            fail_cube_id: String,
+        }
+
+        impl KeystoreShredder for RecordingShredder {
+            fn delete_device_secret(&self, cube_id: &str) -> Result<(), String> {
+                // Both Cube data and settings.json must STILL exist when
+                // crypto-shred runs — proving shredding happens BEFORE wipe.
+                if !self.wallet_db.exists() || !self.settings_path.exists() {
+                    self.all_calls_preceded_wipe.store(false, Ordering::SeqCst);
+                }
+                self.shredded.lock().unwrap().push(cube_id.to_string());
+                if cube_id == self.fail_cube_id {
+                    Err("simulated locked keychain".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let mut h = build(Behavior::Ok);
+        let settings_path = h.dir.join("bitcoin").join("settings.json");
+        std::fs::write(
+            &settings_path,
+            serde_json::to_vec(&serde_json::json!({
+                "cubes": [
+                    { "id": "real-cube-1", "name": "Real 1" },
+                    { "id": "decoy-cube", "name": "Decoy" },
+                    { "id": "real-cube-err", "name": "Real Err" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Include an extra armed cube ID not in settings.json and designate decoy_cube_id.
+        h.orch.local_state.decoy_cube_id = Some("decoy-cube".to_string());
+        h.orch.local_state.armed_cube_ids = vec!["armed-only-cube".to_string()];
+        h.orch.local_state.save(&h.dir).unwrap();
+
+        // Wipe both data/ and settings.json so we prove shredding ran before either was wiped.
+        h.orch.wipe = CubeWiper::new(
+            vec![h.dir.join("bitcoin").join("data"), settings_path.clone()],
+            h.orch.journal.clone(),
+        );
+
+        let wallet_db = h
+            .dir
+            .join("bitcoin")
+            .join("data")
+            .join("cube_a")
+            .join("wallet.db");
+        let shredder = Arc::new(RecordingShredder {
+            wallet_db: wallet_db.clone(),
+            settings_path: settings_path.clone(),
+            shredded: Mutex::new(Vec::new()),
+            all_calls_preceded_wipe: AtomicBool::new(true),
+            fail_cube_id: "real-cube-err".to_string(),
+        });
+        h.orch = h.orch.with_shredder(shredder.clone());
+
+        // Activation must succeed (file wipe completes) despite shredder error on real-cube-err.
+        h.orch
+            .activate_with_journal_retention(Some("acct_shred".to_string()), false)
+            .await
+            .unwrap();
+
+        assert!(
+            shredder.all_calls_preceded_wipe.load(Ordering::SeqCst),
+            "crypto-shred must run BEFORE file wiping starts"
+        );
+        let called = shredder.shredded.lock().unwrap().clone();
+        assert_eq!(
+            called,
+            vec!["real-cube-1", "real-cube-err", "armed-only-cube"],
+            "all real cubes (discovered + armed) must be shredded in order"
+        );
+        assert!(
+            !called.iter().any(|id| id == "decoy-cube"),
+            "decoy_cube_id must NEVER be shredded"
+        );
+        assert!(
+            !wallet_db.exists(),
+            "file wipe must still complete after shred error"
+        );
+        assert!(
+            !settings_path.exists(),
+            "settings.json must be wiped after shred"
+        );
+        assert!(!h.orch.journal.is_pending());
+
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 

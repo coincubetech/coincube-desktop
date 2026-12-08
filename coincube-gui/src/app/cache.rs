@@ -532,6 +532,27 @@ pub struct Cache {
     /// Held here so the Recovery-Kit status load can reconcile the persisted
     /// flag against the server without re-reading settings.json on every load.
     pub recovery_kit_password_backed_up: bool,
+    /// Mirrors `CubeSettings::recovery_kit_file`: the kit file last saved
+    /// from this device. The Settings badge reads it beside Connect's status,
+    /// so a kit that exists only as a file still counts.
+    pub recovery_kit_file: Option<crate::app::settings::RecoveryKitFileRecord>,
+    /// Mirrors `CubeSettings::recovery_kit_connect_holds`: what the copies on
+    /// Connect hold, as this build last learned it. `None` until then. Held
+    /// here so the status load can reconcile it without re-reading
+    /// settings.json.
+    pub recovery_kit_connect_holds: Option<crate::app::settings::ConnectKitHolds>,
+    /// Whether this Cube's creation uploaded a Recovery Kit that held the
+    /// seed (`CubeSettings::creation_recovery_kit`). Until this build has
+    /// learned what Connect holds, that is the only sign of the kit.
+    pub created_with_recovery_kit: bool,
+    /// Whether this Cube unlocks with a passkey. A passkey Cube's older kits
+    /// held a descriptor and no seed, so the badge trusts their digest less.
+    pub passkey_cube: bool,
+    /// Mirrors `CubeSettings::is_connect_registered` as of the last read of
+    /// settings.json. Connect can hold a kit for a registered Cube that this
+    /// device has no sign of, so the badge does not read "No kit" for one
+    /// before Connect has answered.
+    pub connect_registered: bool,
     /// Connect gRPC base URL, populated once `Message::ConnectStreamReady`
     /// fires after login. `None` until then or for local-daemon installs
     /// — the Keychain "Sign via Keychain" button stays disabled while
@@ -669,6 +690,11 @@ impl std::default::Default for Cache {
             recovery_kit_last_backed_up_descriptor_fingerprint: None,
             recovery_kit_last_backed_up_keychain_descriptor_fingerprint: None,
             recovery_kit_password_backed_up: false,
+            recovery_kit_file: None,
+            recovery_kit_connect_holds: None,
+            created_with_recovery_kit: false,
+            passkey_cube: false,
+            connect_registered: false,
             connect_grpc_url: None,
             connect_base_url: None,
             connect_served: false,

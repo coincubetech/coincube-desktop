@@ -220,6 +220,176 @@ mod seed_export_duress_gui_tests {
     }
 
     #[test]
+    fn verified_decoy_unlock_from_secondary_pin_sheet_seals_window_without_duress_screen() {
+        let result = std::thread::Builder::new()
+            .name("decoy-unlock-global-seal".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _enter = runtime.enter();
+                let _guard = crate::app::session::test_guard();
+                let path = std::env::temp_dir()
+                    .join(format!("decoy-global-seal-{}", uuid::Uuid::new_v4()));
+                let (source, _) = crate::app::shell_tests::bitcoin_app(&path);
+                let root = source.datadir().clone();
+                let real_cube_id = source.cube_settings().id.clone();
+                let chain = source.cube_settings().network;
+
+                // Write settings.json containing both the Real Cube and Decoy Cube.
+                let mut decoy = crate::app::settings::CubeSettings::new_with_raw_id(
+                    "decoy-seal-cube".into(),
+                    "Spending".into(),
+                    chain,
+                );
+                let decoy_signer = Box::new(
+                    coincube_core::signer::MasterSigner::generate(chain.bitcoin_network()).unwrap(),
+                );
+                let decoy_fp = decoy_signer.fingerprint(
+                    &coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::signing_only(),
+                );
+                decoy.master_signer_fingerprint = Some(decoy_fp);
+                let btc_dir = path.join(chain.dir_name());
+                std::fs::create_dir_all(&btc_dir).unwrap();
+                std::fs::write(
+                    btc_dir.join(crate::app::settings::SETTINGS_FILE_NAME),
+                    serde_json::to_vec_pretty(&crate::app::settings::Settings {
+                        cubes: vec![source.cube_settings().clone(), decoy],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+                let (home, startup) = home::Home::new_for_chain(root, None);
+                drop(startup);
+                let (mut gui, pane_id) = GUI::reviewer_split_app_home_gui(source, home);
+                let sibling_pane = gui.focus.unwrap();
+                let generation = gui.panes.get(pane_id).unwrap().tabs[0]
+                    .app_generation_token()
+                    .unwrap();
+
+                // Open a sibling tab in the other pane, plus preferences_sheet and connect_sheet,
+                // plus an active Real Cube session.
+                let (mut revealing, _) = crate::app::shell_tests::bitcoin_app(&path);
+                revealing.reviewer_show_seed_phrase_for_test();
+                let pane = gui.panes.get_mut(sibling_pane).unwrap();
+                pane.tabs.push(tab::Tab::new(3, tab::State::App(revealing)));
+                pane.focused_tab = 1;
+                gui.preferences_sheet = Some(PreferencesSheet {
+                    origin: OverlayOrigin {
+                        pane: pane_id,
+                        tab_id: 1,
+                        source: tab::PreferencesSource::Home,
+                        focus: None,
+                    },
+                    page: PreferencesPageState::default(),
+                    worldview_changed: None,
+                    about: about::AboutState::default(),
+                    diagnostics: diagnostics::DiagnosticsState::load(
+                        &gui.config.coincube_directory,
+                    ),
+                });
+                // A current Connect Sheet too, so the assertion below fails
+                // if activation stops clearing it.
+                gui.connect_sheet = Some(ConnectSheet {
+                    origin: OverlayOrigin {
+                        pane: pane_id,
+                        tab_id: 1,
+                        source: tab::PreferencesSource::Home,
+                        focus: None,
+                    },
+                    page: ConnectSheetPage::Sections(ConnectSheetSection::Account),
+                });
+                let real_pin = format!("{:06}", (std::process::id() % 899_999) + 100_000);
+                crate::app::session::open(
+                    "foreground-seed-reveal",
+                    zeroize::Zeroizing::new(real_pin),
+                );
+
+                let proof = crate::pin_entry::VerifiedDecoyUnlock::for_test(
+                    path.clone(),
+                    real_cube_id,
+                    chain,
+                    "decoy-seal-cube".into(),
+                    None,
+                    crate::services::unlock::DecoyScrubPolicy::Hide,
+                    decoy_signer,
+                );
+                let pending = gui.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(
+                        1,
+                        tab::Message::AppAsync(
+                            generation,
+                            Box::new(tab::Message::Run(AppMessage::View(
+                                crate::app::view::Message::DuressActivateDecoy(proof),
+                            ))),
+                        ),
+                    ),
+                ));
+
+                // All sibling tabs, sibling panes, and overlay sheets MUST be sealed
+                // immediately — NEVER showing State::DuressActive!
+                let pane = gui.panes.get(pane_id).unwrap();
+                assert_eq!(
+                    pane.tabs.len(),
+                    1,
+                    "sibling tabs must be closed on decoy unlock"
+                );
+                assert_eq!(gui.panes.iter().count(), 1, "sibling panes must be closed");
+                assert!(
+                    !matches!(pane.tabs[0].state, tab::State::DuressActive(_)),
+                    "decoy unlock must NEVER enter State::DuressActive"
+                );
+                assert!(
+                    !matches!(pane.tabs[0].state, tab::State::App(_)),
+                    "Real Cube App tab must be immediately hidden on decoy unlock"
+                );
+                assert!(gui.preferences_sheet.is_none());
+                assert!(gui.connect_sheet.is_none());
+                assert!(
+                    crate::app::session::pin_for("foreground-seed-reveal").is_none(),
+                    "prior Real Cube session must be closed"
+                );
+                assert!(
+                    crate::app::session::unlocked_signer("decoy-seal-cube", decoy_fp).is_some(),
+                    "Decoy Cube unlocked signer must survive sealing"
+                );
+
+                // Remote DuressLockRemote echo during active Decoy Session must be ignored.
+                drop(gui.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(
+                        1,
+                        tab::Message::Run(AppMessage::View(
+                            crate::app::view::Message::DuressLockRemote,
+                        )),
+                    ),
+                )));
+                assert!(
+                    !matches!(
+                        gui.panes.get(pane_id).unwrap().tabs[0].state,
+                        tab::State::DuressActive(_)
+                    ),
+                    "remote duress echo during Decoy Session must NEVER switch to DuressActive"
+                );
+
+                drop(pending);
+                crate::app::session::close();
+                drop(gui);
+                std::fs::remove_dir_all(path).ok();
+            })
+            .unwrap()
+            .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
     fn unlock_duress_hides_foreground_seed_reveal_before_wipe_task_runs() {
         let result = std::thread::Builder::new()
             .name("unlock-duress-immediate-global-seal".into())
@@ -1014,6 +1184,10 @@ pub enum Key {
 pub enum Message {
     CtrlC,
     Tick,
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    QaRecoveryProbe,
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    QaRecoveryLayout(u64, crate::qa_recovery_controls::Layout),
     FontLoaded(Result<(), iced::font::Error>),
     Pane(pane_grid::Pane, pane::Message),
     KeyPressed(Key),
@@ -1167,7 +1341,9 @@ fn route_guarded_tab_result(
 fn is_seed_export_trial_result(message: &tab::Message) -> bool {
     matches!(
         message,
-        tab::Message::Run(AppMessage::View(crate::app::view::Message::Settings(
+        tab::Message::Run(AppMessage::View(crate::app::view::Message::Home(
+            crate::app::view::HomeMessage::OtherCubePinChecked(_)
+        ))) | tab::Message::Run(AppMessage::View(crate::app::view::Message::Settings(
             crate::app::view::SettingsMessage::BackupMasterSeed(
                 crate::app::view::BackupWalletMessage::PinVerifiedAttempt(..)
             ) | crate::app::view::SettingsMessage::RecoveryKit(
@@ -1310,6 +1486,128 @@ impl GUI {
         task.map(move |message| Message::Pane(target_pane, pane::Message::tab(target_tab, message)))
     }
 
+    fn route_verified_decoy_unlock(
+        &mut self,
+        pane_id: pane_grid::Pane,
+        tab_id: usize,
+        proof: crate::pin_entry::VerifiedDecoyUnlock,
+    ) -> Task<Message> {
+        let (root, cube_id, chain) = proof.origin();
+        if cube_id.is_empty()
+            || !crate::chain::same_path(root, self.config.coincube_directory.path())
+        {
+            return Task::none();
+        }
+        let (target_pane, target_tab) = self.emergency_decoy_target(pane_id, tab_id, root, chain);
+        let (admitted, task) = self
+            .panes
+            .get_mut(target_pane)
+            .unwrap()
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == target_tab)
+            .unwrap()
+            .activate_verified_decoy_unlock(proof);
+        let mut target_tab = target_tab;
+        if admitted {
+            // The window-hold tab ignores every close request. Once it hosts
+            // the Decoy Session it is an ordinary tab, so give it a normal ID
+            // and route its startup task there.
+            if target_tab == usize::MAX {
+                if let Some(id) = self
+                    .panes
+                    .get_mut(target_pane)
+                    .and_then(|pane| pane.renumber_tab(usize::MAX))
+                {
+                    target_tab = id;
+                }
+            }
+            self.seal_decoy_session_surface(target_pane, target_tab);
+        }
+        task.map(move |message| Message::Pane(target_pane, pane::Message::tab(target_tab, message)))
+    }
+
+    /// Selects a live target tab for Stealth Decoy Session activation. Unlike
+    /// [`Self::emergency_duress_target`], if no tab exists it installs a
+    /// neutral [`tab::State::Home`] tab — NEVER [`tab::State::DuressActive`].
+    fn emergency_decoy_target(
+        &mut self,
+        pane_id: pane_grid::Pane,
+        tab_id: usize,
+        root: &std::path::Path,
+        chain: crate::chain::ChainId,
+    ) -> (pane_grid::Pane, usize) {
+        if self
+            .panes
+            .get(pane_id)
+            .is_some_and(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+        {
+            return (pane_id, tab_id);
+        }
+        let mut target = self
+            .panes
+            .iter()
+            .find_map(|(id, pane)| pane.tabs.first().map(|tab| (*id, tab.id)));
+        if target.is_none() {
+            let datadir = CoincubeDirectory::new(root.to_path_buf());
+            let (home, _unused_cmd) =
+                crate::home::Home::new(datadir, Some(chain.bitcoin_network()));
+            let state = tab::State::Home(home);
+            let other_pane = self.panes.iter().next().map(|(id, _)| *id);
+            if let Some(pane) = self.panes.get_mut(pane_id) {
+                let emergency_id = usize::MAX;
+                pane.tabs.push(tab::Tab::new(emergency_id, state));
+                pane.focused_tab = pane.tabs.len() - 1;
+                target = Some((pane_id, emergency_id));
+            } else if let Some(other_id) = other_pane {
+                let pane = self.panes.get_mut(other_id).expect("pane still exists");
+                let emergency_id = usize::MAX;
+                pane.tabs.push(tab::Tab::new(emergency_id, state));
+                pane.focused_tab = pane.tabs.len() - 1;
+                target = Some((other_id, emergency_id));
+            } else {
+                let (panes, new_pane) = pane_grid::State::new(pane::Pane::new_with_tab(state));
+                self.panes = panes;
+                self.focus = Some(new_pane);
+                target = Some((new_pane, 1));
+            }
+        }
+        target.expect("emergency decoy target was installed")
+    }
+
+    /// Seals the window immediately after an admitted Stealth Decoy Session
+    /// unlock: closes all sibling tabs across all panes, closes empty panes,
+    /// clears `preferences_sheet` and `connect_sheet`, and focuses the target
+    /// Decoy Session tab.
+    ///
+    /// Prior Real Cube session secrets were already cleared by
+    /// `app::session::close()` inside `Tab::activate_decoy_session` BEFORE
+    /// storing the Decoy Cube's unlocked signer, so this method intentionally
+    /// does NOT call `app::session::close()` again.
+    fn seal_decoy_session_surface(&mut self, pane_id: pane_grid::Pane, tab_id: usize) {
+        let mut empty_panes = Vec::new();
+        for (&other_id, pane) in self.panes.iter_mut() {
+            pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
+            if other_id != pane_id && pane.tabs.is_empty() {
+                empty_panes.push(other_id);
+            }
+        }
+        for empty in empty_panes {
+            self.panes.close(empty);
+        }
+        if let Some(pane) = self.panes.get_mut(pane_id) {
+            pane.focused_tab = pane
+                .tabs
+                .iter()
+                .position(|tab| tab.id == tab_id)
+                .unwrap_or(0);
+        }
+        self.focus = Some(pane_id);
+        self.preferences_sheet = None;
+        self.connect_sheet = None;
+        self.publish_preferences_sheet();
+    }
+
     fn emergency_duress_target(
         &mut self,
         pane_id: pane_grid::Pane,
@@ -1380,7 +1678,7 @@ impl GUI {
         }
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
-            pane.close_tabs_matching(|tab| other_id != pane_id || tab.id != tab_id);
+            pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
             if other_id != pane_id && pane.tabs.is_empty() {
                 empty_panes.push(other_id);
             }
@@ -1430,6 +1728,10 @@ impl GUI {
     }
 
     pub fn title(&self) -> String {
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if let Some(title) = crate::qa_recovery_controls::title() {
+            return title.to_owned();
+        }
         match cfg!(debug_assertions) {
             true => format!("COINCUBE v{} (development)", env!("CARGO_PKG_VERSION")),
             false => format!("COINCUBE v{}", env!("CARGO_PKG_VERSION")),
@@ -2331,6 +2633,13 @@ impl GUI {
     /// compared must stay English: build it in `Language::English` or keep it
     /// a code and localize it at display.
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if !matches!(
+            &message,
+            Message::QaRecoveryProbe | Message::QaRecoveryLayout(..)
+        ) {
+            crate::qa_recovery_controls::invalidate_layout();
+        }
         let (language, worldview) = (self.language(), self.worldview());
         coincube_ui::locale::render_in(language, || {
             coincube_ui::worldview_copy::render_in(worldview, || self.update_in_language(message))
@@ -2456,6 +2765,18 @@ impl GUI {
                 unreachable!()
             };
             return Break(self.route_verified_seed_export_duress(pane_id, tab_id, proof));
+        }
+        if let tab::Message::Run(AppMessage::View(
+            crate::app::view::Message::DuressActivateDecoy(_),
+        )) = message.as_ref()
+        {
+            let tab::Message::Run(AppMessage::View(
+                crate::app::view::Message::DuressActivateDecoy(proof),
+            )) = *message
+            else {
+                unreachable!()
+            };
+            return Break(self.route_verified_decoy_unlock(pane_id, tab_id, proof));
         }
         let current = self
             .panes
@@ -2725,6 +3046,42 @@ impl GUI {
                 _ => unreachable!(),
             };
             return Break(self.route_verified_unlock_duress(pane_id, tab_id, proof));
+        }
+        if matches!(
+            &message,
+            Message::Pane(_, pane::Message::Tab(_, inner))
+                if matches!(
+                    inner.as_ref(),
+                    tab::Message::PinEntry(
+                        crate::pin_entry::Message::Classified(_, Ok(crate::pin_entry::Verdict::DecoyUnlock(_)))
+                            | crate::pin_entry::Message::ForkClassified(_, Ok(crate::pin_entry::Verdict::DecoyUnlock(_)))
+                            | crate::pin_entry::Message::DecoyUnlockDetected(_)
+                    ) | tab::Message::Run(AppMessage::View(
+                        crate::app::view::Message::DuressActivateDecoy(_)
+                    ))
+                )
+        ) {
+            let Message::Pane(pane_id, pane::Message::Tab(tab_id, inner)) = message else {
+                unreachable!()
+            };
+            let proof = match *inner {
+                tab::Message::PinEntry(
+                    crate::pin_entry::Message::Classified(
+                        _,
+                        Ok(crate::pin_entry::Verdict::DecoyUnlock(proof)),
+                    )
+                    | crate::pin_entry::Message::ForkClassified(
+                        _,
+                        Ok(crate::pin_entry::Verdict::DecoyUnlock(proof)),
+                    )
+                    | crate::pin_entry::Message::DecoyUnlockDetected(proof),
+                )
+                | tab::Message::Run(AppMessage::View(
+                    crate::app::view::Message::DuressActivateDecoy(proof),
+                )) => proof,
+                _ => unreachable!(),
+            };
+            return Break(self.route_verified_decoy_unlock(pane_id, tab_id, proof));
         }
         Continue(message)
     }
@@ -3529,6 +3886,14 @@ impl GUI {
                 crate::app::view::Message::DuressLockRemote
             ))
         );
+        if remote
+            && crate::services::duress::decoy::active_decoy_cube_id(
+                self.config.coincube_directory.path(),
+            )
+            .is_some()
+        {
+            return Task::none();
+        }
         let result = {
             let Some(pane) = self.panes.get_mut(pane_id) else {
                 return Task::none();
@@ -4389,6 +4754,59 @@ impl GUI {
             }
             Message::ConnectSheet(message) => self.connect_sheet_message(message),
             Message::Tick => self.handle_tick(),
+            #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+            Message::QaRecoveryProbe => {
+                let generation = crate::qa_recovery_controls::layout_generation();
+                let (stage, chain) = self.qa_public_recovery_view();
+                let protected_kit = self.qa_protected_kit();
+                let (stage, chain, kit_restore, pin_cube) = match protected_kit {
+                    Some((chain, kit)) => (kit.stage(), Some(chain), Some(kit), None),
+                    None => match self.qa_restore_pin_cube() {
+                        Some((chain, cube)) => (
+                            crate::qa_recovery_controls::Stage::RestorePinSetup,
+                            Some(chain),
+                            None,
+                            Some(cube),
+                        ),
+                        None => (stage, chain, None, None),
+                    },
+                };
+                let spend_export = self.qa_restored_spend_export();
+                let (stage, chain, spend_export) = match spend_export {
+                    Some((chain, spend)) => (
+                        crate::qa_recovery_controls::Stage::RestoreSpendExport,
+                        Some(chain),
+                        Some(spend),
+                    ),
+                    None => (stage, chain, None),
+                };
+                let preferences = self.preferences.accepted().map(|accepted| {
+                    (
+                        accepted.preferences.developer_mode,
+                        accepted.preferences.bitcoin_blake2b_beta,
+                    )
+                });
+                crate::qa_recovery_controls::collect(
+                    stage,
+                    self.scale_factor(),
+                    preferences,
+                    chain,
+                    kit_restore,
+                    pin_cube,
+                    spend_export,
+                )
+                .map(move |layout| Message::QaRecoveryLayout(generation, layout))
+            }
+            #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+            Message::QaRecoveryLayout(generation, layout) => {
+                if generation != crate::qa_recovery_controls::layout_generation() {
+                    return Task::none();
+                }
+                if let Err(error) = crate::qa_recovery_controls::publish(layout) {
+                    tracing::warn!(%error, "Could not publish public QA control layout");
+                }
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -4427,6 +4845,13 @@ impl GUI {
                 }
             }),
         ];
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if crate::qa_recovery_controls::active() {
+            vec.push(
+                iced::time::every(crate::qa_recovery_controls::INTERVAL)
+                    .map(|_| Message::QaRecoveryProbe),
+            );
+        }
         let visible_pane = self
             .panes
             .iter()
@@ -4450,7 +4875,96 @@ impl GUI {
             Some(until) if Instant::now() < until => zoom_pill(self.current_zoom()),
             _ => iced::widget::Space::new().into(),
         };
-        iced::widget::stack![self.screen(), pill].into()
+        let screen = iced::widget::stack![self.screen(), pill].into();
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        if crate::qa_recovery_controls::active() {
+            return crate::qa_recovery_controls::view(screen);
+        }
+        screen
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_public_recovery_view(
+        &self,
+    ) -> (crate::qa_recovery_controls::Stage, Option<&'static str>) {
+        use crate::qa_recovery_controls::Stage;
+        let tab = self
+            .visible_pane()
+            .and_then(|(_, pane)| pane.tabs.get(pane.focused_tab));
+        if let Some(sheet) = &self.connect_sheet {
+            if self.overlay_origin_is_current(&sheet.origin)
+                && matches!(tab.map(|tab| &tab.state), Some(tab::State::Home(home))
+                    if matches!(home.qa_public_recovery_stage(), Stage::RestoreHub)
+                        && home.qa_public_recovery_chain() == Some("bitcoin_blake2b_testnet4"))
+            {
+                let signed_in = tab.is_some_and(|tab| {
+                    matches!(&tab.state,
+                    tab::State::Home(home) if home.connect_account.is_authenticated())
+                });
+                return (
+                    if signed_in {
+                        Stage::RestoreConnectSignedIn
+                    } else {
+                        Stage::RestoreConnectSignIn
+                    },
+                    Some("bitcoin_blake2b_testnet4"),
+                );
+            }
+            return (Stage::Unavailable, None);
+        }
+        if let Some(sheet) = &self.preferences_sheet {
+            if self.overlay_origin_is_current(&sheet.origin) {
+                return (Stage::Preferences, None);
+            }
+        }
+        match tab.map(|tab| &tab.state) {
+            Some(tab::State::Home(home)) => (
+                home.qa_public_recovery_stage(),
+                home.qa_public_recovery_chain(),
+            ),
+            Some(tab::State::Installer(installer)) if installer.qa_blake2b_connect_kit_open() => {
+                (Stage::RestoreConnectKit, Some("bitcoin_blake2b_testnet4"))
+            }
+            _ => (Stage::Unavailable, None),
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_protected_kit(&self) -> Option<(&'static str, crate::qa_recovery_controls::KitRestore)> {
+        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+            return None;
+        }
+        let (_, pane) = self.visible_pane()?;
+        match &pane.tabs.get(pane.focused_tab)?.state {
+            tab::State::Installer(installer) => installer.qa_protected_kit(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_restore_pin_cube(&self) -> Option<(&'static str, &str)> {
+        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+            return None;
+        }
+        let (_, pane) = self.visible_pane()?;
+        match &pane.tabs.get(pane.focused_tab)?.state {
+            tab::State::Installer(installer) => installer.qa_restore_pin_cube(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    fn qa_restored_spend_export(
+        &self,
+    ) -> Option<(&'static str, crate::qa_recovery_controls::SpendExport)> {
+        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+            return None;
+        }
+        let (_, pane) = self.visible_pane()?;
+        match &pane.tabs.get(pane.focused_tab)?.state {
+            tab::State::App(app) => app.qa_self_transfer_export(),
+            _ => None,
+        }
     }
 
     fn screen(&self) -> Element<Message> {

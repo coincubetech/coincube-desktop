@@ -120,6 +120,19 @@ pub mod integration {
         }
 
         #[test]
+        fn ordinary_recovery_uses_an_independent_fallback_without_credentials() {
+            let config = recovery_esplora_config(ChainId::Testnet4, "synthetic-token");
+            assert_eq!(config.addr, "https://mempool.space/testnet4/api");
+            assert_eq!(
+                config.fallback_addr.as_deref(),
+                Some("https://blockstream.info/testnet4/api")
+            );
+            assert!(config.token.is_none() && config.fallback_token.is_none());
+            assert!(config.secondary_fallback_addr.is_none());
+            assert!(config.secondary_fallback_token.is_none());
+        }
+
+        #[test]
         fn public_and_blake2b_defaults_are_unchanged() {
             for chain in [
                 ChainId::Bitcoin,
@@ -337,16 +350,13 @@ pub(crate) fn public_esplora_url(network: bitcoin::Network) -> String {
 /// endpoint is also throttled.
 ///
 /// Returns `None` for networks where blockstream doesn't publish a
-/// public Esplora (signet, testnet4, regtest); those flows just skip
+/// public Esplora (signet, regtest); those flows just skip
 /// straight from mempool to the Connect backstop.
 pub(crate) fn public_esplora_fallback_url(network: bitcoin::Network) -> Option<String> {
     match network {
         bitcoin::Network::Bitcoin => Some("https://blockstream.info/api".to_string()),
         bitcoin::Network::Testnet => Some("https://blockstream.info/testnet/api".to_string()),
-        // Blockstream doesn't host signet / testnet4 / regtest. Returning
-        // None means the daemon's provider chain shrinks to
-        // mempool → Connect for these networks, which matches the
-        // previous behaviour exactly.
+        bitcoin::Network::Testnet4 => Some("https://blockstream.info/testnet4/api".to_string()),
         _ => None,
     }
 }
@@ -445,12 +455,13 @@ use crate::{
 pub use claim::ClaimSource;
 pub use descriptor::{KeySource, KeySourceKind, KeychainKeyOwner, PathKind, PathSequence};
 pub use message::Message;
+pub use step::KitFileSource;
 use step::{
     BackupDescriptor, BackupMnemonic, ChooseDescriptorTemplate, ClaimOverview, CoincubeConnectStep,
     DefineDescriptor, DefineNode, DescriptorTemplateDescription, Final, ImportDescriptor,
     InheritanceRestoreStep, InternalBitcoindStep, OwnerKeychainRestoreStep, RecoverMnemonic,
-    RecoveryKitRestoreStep, RegisterDescriptor, RestorePinSetupStep, RestoreScope,
-    SelectBitcoindTypeStep, Step, WalletAlias,
+    RecoveryKitFileRestoreStep, RecoveryKitRestoreStep, RegisterDescriptor, RestorePinSetupStep,
+    RestoreScope, SelectBitcoindTypeStep, Step, WalletAlias,
 };
 
 #[derive(Debug, Clone)]
@@ -469,6 +480,20 @@ pub enum UserFlow {
     /// falls back to the picker.
     RestoreFromRecoveryKit {
         cube_uuid: Option<String>,
+    },
+    /// Full install restore from a Recovery Kit file (`.cubekit`) and its
+    /// recovery password. Needs no Connect session and makes no Connect
+    /// call: the installer is built without a client and has no Connect
+    /// step. The flow is: RecoveryKitFileRestore → RestorePinSetup → node
+    /// setup (a kit with a Vault only) → WalletAlias → Final.
+    ///
+    /// `kit` is the picked file, still encrypted. The Launcher has already
+    /// read its header.
+    RestoreFromRecoveryKitFile {
+        kit: KitFileSource,
+        /// The plan's Cube limit, which the kit file step checks against
+        /// this network's Cubes once the kit opens.
+        limit: crate::installer::step::recovery_kit_file_restore::KitFileCubeLimit,
     },
     /// W15 — restore the Wallet Descriptor only, from a running
     /// Cube. Assumes the Cube's seed is already on disk (the user
@@ -519,6 +544,8 @@ pub enum UserFlow {
 pub enum RestorePath {
     /// Restore from Cube Recovery Kit.
     Kit,
+    /// Restore from a Recovery Kit file.
+    KitFile,
     /// Recover with phone (the owner's Keychain).
     Phone,
 }
@@ -530,6 +557,8 @@ pub enum RestoreDestination {
     Overview,
     ImportBitcoin,
     Kit,
+    /// Restore from a Recovery Kit file, at its file step.
+    KitFile,
     Phone,
 }
 
@@ -548,6 +577,7 @@ impl RestorePath {
     fn of(flow: &UserFlow) -> Option<Self> {
         match flow {
             UserFlow::RestoreFromRecoveryKit { .. } => Some(Self::Kit),
+            UserFlow::RestoreFromRecoveryKitFile { .. } => Some(Self::KitFile),
             UserFlow::RecoverOwnCubeWithPhone {
                 full_cube: true, ..
             } => Some(Self::Phone),
@@ -558,6 +588,7 @@ impl RestorePath {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Kit => localized_copy("Restore from Cube Recovery Kit"),
+            Self::KitFile => localized_copy("Restore from a Recovery Kit file"),
             Self::Phone => localized_copy("Recover with phone"),
         }
     }
@@ -565,7 +596,25 @@ impl RestorePath {
     pub(crate) fn steps(self) -> &'static [&'static str] {
         match self {
             Self::Kit => &["Cube", "Password", "PIN", "Done"],
+            Self::KitFile => &["File", "Password", "PIN", "Done"],
             Self::Phone => &["Cube", "Approve", "PIN", "Done"],
+        }
+    }
+
+    /// The stepper's labels in the accepted language. [`Self::steps`] names
+    /// the steps and stays English: [`Self::index`] looks a step up by it.
+    pub(crate) fn step_labels(self) -> &'static [&'static str] {
+        match (coincube_ui::locale::language(), self) {
+            (coincube_ui::locale::Language::Spanish, Self::Kit) => {
+                &["Cube", "Contraseña", "PIN", "Listo"]
+            }
+            (coincube_ui::locale::Language::Spanish, Self::KitFile) => {
+                &["Archivo", "Contraseña", "PIN", "Listo"]
+            }
+            (coincube_ui::locale::Language::Spanish, Self::Phone) => {
+                &["Cube", "Aprobar", "PIN", "Listo"]
+            }
+            _ => self.steps(),
         }
     }
 
@@ -693,6 +742,9 @@ pub struct Installer {
     restore: Option<(RestorePath, crate::chain::ChainId)>,
     /// The path list row that left the restore, for the Launcher to open.
     restore_exit: Option<RestoreDestination>,
+    /// The Cube already on this device that a kit file restore left for,
+    /// for the Launcher to open.
+    restore_open_cube: Option<String>,
     /// Create Vault from inside an open Cube, drawn under its own heading
     /// and stepper. Bitcoin Blake2b keeps the installer's layout.
     create_vault: bool,
@@ -732,6 +784,55 @@ pub struct Installer {
 }
 
 impl Installer {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_blake2b_connect_kit_open(&self) -> bool {
+        matches!(
+            self.restore,
+            Some((
+                RestorePath::Kit,
+                crate::chain::ChainId::BitcoinBlake2bTestnet4
+            ))
+        ) && self.steps.get(self.current).is_some_and(|step| {
+            matches!(
+                step.restore_stage(),
+                Some(RestoreStage::SignIn | RestoreStage::Cube | RestoreStage::Password)
+            )
+        })
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_protected_kit(
+        &self,
+    ) -> Option<(&'static str, crate::qa_recovery_controls::KitRestore)> {
+        use crate::chain::ChainId;
+
+        let chain = match self.restore? {
+            (RestorePath::KitFile, ChainId::Testnet4) => "testnet4",
+            (RestorePath::Kit, ChainId::BitcoinBlake2bTestnet4) => "bitcoin_blake2b_testnet4",
+            _ => return None,
+        };
+        Some((chain, self.steps.get(self.current)?.qa_kit_restore()?))
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_restore_pin_cube(&self) -> Option<(&'static str, &str)> {
+        use crate::chain::ChainId;
+
+        let chain = match self.restore? {
+            (RestorePath::KitFile, ChainId::Testnet4) => "testnet4",
+            (RestorePath::Kit, ChainId::BitcoinBlake2bTestnet4) => "bitcoin_blake2b_testnet4",
+            _ => return None,
+        };
+        if self.steps.get(self.current)?.restore_stage() != Some(RestoreStage::Pin)
+            || self.context.restore_source != Some(context::RestoreSource::PasswordKit)
+            || self.context.recovered_signer.is_none()
+            || self.context.descriptor.is_none()
+        {
+            return None;
+        }
+        Some((chain, self.context.cube_id.as_deref()?))
+    }
+
     fn previous(&mut self) -> Task<Message> {
         #[cfg(feature = "mcp-proposals")]
         if let Some(session) = &self.context.mcp_proposal {
@@ -766,9 +867,22 @@ impl Installer {
         Task::none()
     }
 
+    /// Whether this installer creates a Vault inside an open Cube: Create
+    /// Vault, not a restore, claim or proposal. Its first open offers
+    /// "Update your Recovery Kit" (CDSK-34).
+    pub(crate) fn creates_vault(&self) -> bool {
+        self.create_vault
+    }
+
     /// The path list row that left a restore, taken once by the Launcher.
     pub fn take_restore_exit(&mut self) -> Option<RestoreDestination> {
         self.restore_exit.take()
+    }
+
+    /// The id of the Cube a kit file restore found already on this device
+    /// and left to open, if it did.
+    pub fn take_restore_open_cube(&mut self) -> Option<String> {
+        self.restore_open_cube.take()
     }
 
     /// Public identifier of the generated Cube master signer.
@@ -961,6 +1075,10 @@ impl Installer {
         coincube_client: Option<crate::services::coincube::CoincubeClient>,
     ) -> Result<(Installer, Task<Message>), Error> {
         let network = chain.bitcoin_network();
+        // A kit file restore runs without Connect whatever session the
+        // caller holds: it is handed no client, so no step can call out.
+        let coincube_client = coincube_client
+            .filter(|_| !matches!(user_flow, UserFlow::RestoreFromRecoveryKitFile { .. }));
         // Cube Key uses the Cube master and the descriptor's ordinary BIP32
         // paths. Developer mode changes visibility, never the signing seed.
         let master =
@@ -1057,6 +1175,7 @@ impl Installer {
         let mut installer = Installer {
             restore,
             restore_exit: None,
+            restore_open_cube: None,
             create_vault,
             navigation_error: None,
             claim_target_saved: false,
@@ -1183,6 +1302,27 @@ impl Installer {
                         SelectBitcoindTypeStep::new().into(),
                         InternalBitcoindStep::new(&context.coincube_directory).into(),
                         DefineNode::new(crate::node::NodeType::Esplora).into(),
+                        WalletAlias::default().into(),
+                        Final::restored().into(),
+                    ],
+                    // Kit file restore: the same shape as W13 without
+                    // Connect. There is no Connect step, so a kit with a
+                    // Vault goes to the node choice every local Vault
+                    // makes, and a seed-only kit skips straight to Final.
+                    UserFlow::RestoreFromRecoveryKitFile { kit, limit } => vec![
+                        RecoveryKitFileRestoreStep::new(
+                            kit,
+                            chain,
+                            context.coincube_directory.network_directory(chain),
+                            limit,
+                        )
+                        .into(),
+                        // As for W13: after the kit is open, before anything
+                        // is written.
+                        RestorePinSetupStep::new().into(),
+                        SelectBitcoindTypeStep::new().into(),
+                        InternalBitcoindStep::new(&context.coincube_directory).into(),
+                        DefineNode::default().into(),
                         WalletAlias::default().into(),
                         Final::restored().into(),
                     ],
@@ -1473,7 +1613,11 @@ impl Installer {
                 .unwrap_or(true)
             && matches!(
                 message,
-                Message::Next | Message::Previous | Message::BackToApp(..) | Message::Install
+                Message::Next
+                    | Message::Previous
+                    | Message::BackToApp(..)
+                    | Message::Install
+                    | Message::RestorePinSetup(message::RestorePinSetupMsg::Submit)
             )
         {
             return Task::none();
@@ -1492,9 +1636,26 @@ impl Installer {
                 Task::none()
             }
             Message::Next => self.next(),
+            Message::RestorePinSetup(message::RestorePinSetupMsg::Submit) => {
+                // Handle the PIN submit in this update. A queued second submit
+                // must stay bound to the PIN step after the first advances.
+                if self.steps[self.current].restore_stage() == Some(RestoreStage::Pin) {
+                    self.next()
+                } else {
+                    Task::none()
+                }
+            }
             Message::Previous => self.previous(),
             Message::LeaveRestore(destination) => {
                 self.restore_exit = Some(destination);
+                Task::done(Message::BackToApp(self.network))
+            }
+            Message::OpenExistingCube(cube_id) => {
+                // Only a restore that has written nothing leaves this way.
+                if self.restore.is_none() || self.context.recovered_signer.is_some() {
+                    return Task::none();
+                }
+                self.restore_open_cube = Some(cube_id);
                 Task::done(Message::BackToApp(self.network))
             }
             Message::Install => self.start_install(),
@@ -1844,6 +2005,13 @@ impl Installer {
                 path == RestorePath::Kit,
                 leave(RestoreDestination::Kit, path != RestorePath::Kit),
             ))
+            .push_maybe((!chain.is_blake2b()).then(|| {
+                restore_frame::nav_action(
+                    localized_copy("Recovery Kit file"),
+                    path == RestorePath::KitFile,
+                    leave(RestoreDestination::KitFile, path != RestorePath::KitFile),
+                )
+            }))
             .push_maybe(
                 crate::feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED.then(|| {
                     restore_frame::nav_action(
@@ -1857,7 +2025,8 @@ impl Installer {
             Column::new()
                 .spacing(20)
                 .padding([24, 28])
-                .push((!done).then(|| h2(path.title())))
+                // The kit file path's steps each carry their own title.
+                .push((!done && path != RestorePath::KitFile).then(|| h2(path.title())))
                 .push(content),
         )
         .width(Length::Fill)
@@ -1874,18 +2043,7 @@ impl Installer {
                 .into()
         });
         let region = restore_frame::region(
-            Some(restore_frame::step_rail(
-                match (coincube_ui::locale::language(), path) {
-                    (coincube_ui::locale::Language::Spanish, RestorePath::Kit) => {
-                        &["Cube", "Contraseña", "PIN", "Listo"]
-                    }
-                    (coincube_ui::locale::Language::Spanish, RestorePath::Phone) => {
-                        &["Cube", "Aprobar", "PIN", "Listo"]
-                    }
-                    _ => path.steps(),
-                },
-                active,
-            )),
+            Some(restore_frame::step_rail(path.step_labels(), active)),
             body,
             footer,
         );
@@ -4543,7 +4701,7 @@ mod chain_provider_tests {
     }
 
     #[test]
-    fn the_bitcoin_family_provider_chains_are_unchanged() {
+    fn bitcoin_family_provider_chains_have_independent_fallbacks() {
         // Mainnet: Connect primary, public fallbacks.
         let main = connect_esplora_config(ChainId::Bitcoin, "jwt");
         assert_eq!(main.addr, connect_url(ChainId::Bitcoin));
@@ -4556,11 +4714,17 @@ mod chain_provider_tests {
             Some("https://blockstream.info/api")
         );
         assert!(connect_esplora_config(bitcoin::Network::Bitcoin, "jwt") == main);
-        // A test network: public primary, Connect backstop.
+        // Testnet4: public providers first. Authenticate only to Connect.
         let t4 = connect_esplora_config(ChainId::Testnet4, "jwt");
         assert_eq!(t4.addr, "https://mempool.space/testnet4/api");
         assert_eq!(
             t4.fallback_addr.as_deref(),
+            Some("https://blockstream.info/testnet4/api")
+        );
+        assert!(t4.token.is_none() && t4.fallback_token.is_none());
+        assert_eq!(t4.secondary_fallback_token.as_deref(), Some("jwt"));
+        assert_eq!(
+            t4.secondary_fallback_addr.as_deref(),
             Some(connect_url(ChainId::Testnet4).as_str())
         );
     }
@@ -5371,6 +5535,519 @@ mod restore_frame_tests {
         });
         let shown = rendered_labels(vault.view()).await;
         assert!(!has(&shown, "Import or restore"), "{:?}", shown);
+    }
+}
+
+/// The kit file restore as the installer runs it: from the picked file to
+/// the PIN step, with no Connect client anywhere in it.
+#[cfg(test)]
+mod kit_file_restore_flow_tests {
+    use super::*;
+    use crate::chain::ChainId;
+    use crate::home::restore_frame::rendered_labels;
+    use crate::installer::message::RecoveryKitFileRestoreMsg;
+    use crate::installer::step::recovery_kit_file_restore::tests as fixtures;
+
+    fn root(tag: &str) -> CoincubeDirectory {
+        CoincubeDirectory::new(
+            std::env::temp_dir().join(format!("kit-file-flow-{tag}-{}", uuid::Uuid::new_v4())),
+        )
+    }
+
+    fn installer(root: &CoincubeDirectory, kit: KitFileSource) -> Installer {
+        installer_on(root, fixtures::CHAIN, kit)
+    }
+
+    fn installer_on(root: &CoincubeDirectory, chain: ChainId, kit: KitFileSource) -> Installer {
+        // Launched while signed in: the restore must still hold no client.
+        let mut client = crate::services::coincube::CoincubeClient::new();
+        client.set_token("synthetic-session-token");
+        Installer::try_new_for_chain(
+            root.clone(),
+            chain,
+            UserFlow::RestoreFromRecoveryKitFile {
+                kit,
+                limit: fixtures::roomy_limit(),
+            },
+            false,
+            None,
+            None,
+            None,
+            false,
+            Some(client),
+        )
+        .expect("a kit file restore starts with no Cube and no session")
+        .0
+    }
+
+    /// Runs a task to its messages, as the iced runtime would.
+    async fn outputs(task: Task<Message>) -> Vec<Message> {
+        use iced_runtime::futures::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        stream
+            .filter_map(|action| async move {
+                match action {
+                    iced_runtime::Action::Output(message) => Some(message),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await
+    }
+
+    /// Types `password`, presses Restore and delivers the result.
+    async fn open(installer: &mut Installer, password: &str) {
+        let _ = installer.update(Message::RecoveryKitFileRestore(
+            RecoveryKitFileRestoreMsg::PasswordEdited(zeroize::Zeroizing::new(password.into())),
+        ));
+        let opening = installer.update(Message::RecoveryKitFileRestore(
+            RecoveryKitFileRestoreMsg::SubmitPassword,
+        ));
+        let results = outputs(opening).await;
+        assert_eq!(results.len(), 1, "one result per attempt");
+        for message in results {
+            let _ = installer.update(message);
+        }
+    }
+
+    fn stage(installer: &Installer) -> Option<RestoreStage> {
+        installer.steps[installer.current].restore_stage()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_kit_reaches_the_pin_step_with_no_connect_client() {
+        let root = root("full");
+        let mut installer = installer(&root, fixtures::kit_source(fixtures::here(), true));
+        assert_eq!(
+            installer.restore.map(|(path, _)| path),
+            Some(RestorePath::KitFile)
+        );
+        assert!(installer.context.coincube_client.is_none());
+        assert!(!installer.context.connect_signed_in_at_launch);
+        assert_eq!(stage(&installer), Some(RestoreStage::Password));
+
+        // Drawn in Import or restore, at its Password step.
+        let shown = rendered_labels(installer.view()).await;
+        for label in [
+            "Import or restore",
+            "Restore from a Recovery Kit file",
+            "Recovery Kit file",
+            "File",
+            "Password",
+            "PIN",
+            "Done",
+            "Recovery password",
+            "Restore",
+        ] {
+            assert!(shown.iter().any(|l| l == label), "{:?}: {:?}", label, shown);
+        }
+
+        // Next does nothing until the kit is open.
+        let _ = installer.update(Message::Next);
+        assert_eq!(stage(&installer), Some(RestoreStage::Password));
+        assert!(installer.context.recovered_signer.is_none());
+
+        open(&mut installer, fixtures::password().as_str()).await;
+        let shown = rendered_labels(installer.view()).await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Ready to restore \"Family Cube\""),
+            "{:?}",
+            shown
+        );
+        assert!(
+            installer.context.recovered_signer.is_none(),
+            "not yet applied"
+        );
+
+        let _ = installer.update(Message::Next);
+        assert_eq!(stage(&installer), Some(RestoreStage::Pin));
+        let ctx = &installer.context;
+        assert!(ctx.recovered_signer.is_some() && ctx.installs_vault());
+        assert_eq!(ctx.cube_id.as_deref(), Some(fixtures::CUBE_UUID));
+        assert_eq!(ctx.cube_name.as_deref(), Some(fixtures::CUBE_NAME));
+        // Still no session, and none asked for: the flow has no Connect step.
+        assert!(ctx.coincube_client.is_none() && ctx.connect_jwt.is_none());
+        assert!(!ctx.use_coincube_connect);
+        // Nothing is on disk before the PIN is chosen.
+        assert!(!root.path().exists());
+
+        // Back from the PIN step undoes the restore.
+        let _ = installer.update(Message::Previous);
+        assert_eq!(stage(&installer), Some(RestoreStage::Password));
+        let ctx = &installer.context;
+        assert!(ctx.recovered_signer.is_none() && !ctx.installs_vault());
+        assert!(ctx.cube_id.is_none() && ctx.restore_source.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_matching_restore_pin_submit_advances_at_most_one_step() {
+        use crate::installer::message::{PinField, RestorePinSetupMsg};
+        use crate::pin_input::Message::DigitChanged;
+
+        let chain = ChainId::Testnet4;
+        let dir = root("pin-submit");
+        let mut installer = installer_on(&dir, chain, fixtures::kit_source(chain.api_str(), true));
+        open(&mut installer, fixtures::password().as_str()).await;
+        let _ = installer.update(Message::Next);
+        let pin_step = installer.current;
+        assert_eq!(stage(&installer), Some(RestoreStage::Pin));
+
+        let submit = Message::RestorePinSetup(RestorePinSetupMsg::Submit);
+        let _ = installer.update(submit.clone());
+        assert_eq!(installer.current, pin_step);
+
+        for (field, pin) in [(PinField::Entry, "1234"), (PinField::Confirm, "1235")] {
+            for (index, digit) in pin.chars().enumerate() {
+                let _ = installer.update(Message::RestorePinSetup(RestorePinSetupMsg::Pin(
+                    field,
+                    DigitChanged(index, digit.to_string()),
+                )));
+            }
+        }
+        let _ = installer.update(submit.clone());
+        assert_eq!(installer.current, pin_step);
+        assert!(installer.context.restore_pin.is_none());
+
+        let _ = installer.update(Message::RestorePinSetup(RestorePinSetupMsg::Pin(
+            PinField::Confirm,
+            DigitChanged(3, "4".into()),
+        )));
+        let _ = installer.update(submit.clone());
+        assert!(installer.current > pin_step);
+        assert!(installer
+            .context
+            .restore_pin
+            .as_deref()
+            .is_some_and(|pin| pin == "1234"));
+        let after = installer.current;
+        let _ = installer.update(submit);
+        assert_eq!(installer.current, after);
+        assert!(!dir.path().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_partial_kit_skips_every_vault_step() {
+        let root = root("partial");
+        let mut installer = installer(&root, fixtures::kit_source(fixtures::here(), false));
+        open(&mut installer, fixtures::password().as_str()).await;
+        let _ = installer.update(Message::Next);
+        assert_eq!(stage(&installer), Some(RestoreStage::Pin));
+        assert!(installer.context.recovered_signer.is_some());
+        assert!(!installer.context.installs_vault());
+        // After the PIN, only Final is left: no node choice, no Vault name.
+        let after_pin: Vec<bool> = installer.steps[installer.current + 1..]
+            .iter()
+            .map(|step| step.skip(&installer.context))
+            .collect();
+        assert_eq!(after_pin, [true, true, true, true, false]);
+        assert!(!root.path().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_kit_never_leaves_its_step_or_touches_the_context() {
+        let mut newer = fixtures::kit_json(fixtures::here(), true);
+        newer["version"] = 2.into();
+        let kits = [
+            (
+                "wrong password",
+                fixtures::kit_source(fixtures::here(), true),
+                true,
+            ),
+            (
+                "wrong network",
+                fixtures::kit_source(fixtures::elsewhere(), true),
+                false,
+            ),
+            (
+                "not a kit",
+                KitFileSource::new("notes.txt", b"not a kit".to_vec()),
+                false,
+            ),
+            (
+                "newer version",
+                KitFileSource::new("kit.cubekit", serde_json::to_vec(&newer).unwrap()),
+                false,
+            ),
+        ];
+        for (name, kit, type_wrong_password) in kits {
+            let root = root("refused");
+            let mut installer = installer(&root, kit);
+            if type_wrong_password {
+                open(&mut installer, "not the password").await;
+            }
+            for _ in 0..2 {
+                let _ = installer.update(Message::Next);
+            }
+            assert_eq!(installer.current, 0, "{}", name);
+            let ctx = &installer.context;
+            assert!(ctx.recovered_signer.is_none(), "{}", name);
+            assert!(
+                ctx.descriptor.is_none() && ctx.cube_id.is_none(),
+                "{}",
+                name
+            );
+            assert!(
+                ctx.restore_source.is_none() && ctx.restore_pin.is_none(),
+                "{}",
+                name
+            );
+            assert!(!root.path().exists(), "{}: nothing written", name);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cube_already_here_leaves_to_open_it_and_restores_nothing() {
+        let root = root("exists");
+        let network_dir = root.network_directory(fixtures::CHAIN);
+        std::fs::create_dir_all(root.path()).unwrap();
+        network_dir.init().unwrap();
+        let cube = crate::app::settings::CubeSettings::new_with_raw_id(
+            fixtures::CUBE_UUID.to_string(),
+            "My Cube".to_string(),
+            fixtures::CHAIN,
+        );
+        crate::app::settings::update_settings_file(&network_dir, |mut settings| {
+            settings.cubes.push(cube.clone());
+            Some(settings)
+        })
+        .await
+        .unwrap();
+        let settings_path = network_dir
+            .path()
+            .join(crate::app::settings::SETTINGS_FILE_NAME);
+        let before = std::fs::read(&settings_path).unwrap();
+
+        let mut installer = installer(&root, fixtures::kit_source(fixtures::here(), true));
+        open(&mut installer, fixtures::password().as_str()).await;
+        let shown = rendered_labels(installer.view()).await;
+        for label in ["\"My Cube\" is already on this device.", "Open it"] {
+            assert!(shown.iter().any(|l| l == label), "{:?}: {:?}", label, shown);
+        }
+        let _ = installer.update(Message::Next);
+        assert_eq!(installer.current, 0);
+        assert!(installer.context.recovered_signer.is_none());
+
+        // Open it leaves for the Launcher with the Cube to open.
+        let leaving =
+            outputs(installer.update(Message::OpenExistingCube(fixtures::CUBE_UUID.to_string())))
+                .await;
+        assert!(matches!(leaving.as_slice(), [Message::BackToApp(_)]));
+        assert_eq!(
+            installer.take_restore_open_cube().as_deref(),
+            Some(fixtures::CUBE_UUID)
+        );
+        assert_eq!(std::fs::read(&settings_path).unwrap(), before);
+        std::fs::remove_dir_all(root.path()).unwrap();
+    }
+
+    /// An installer at each state of the kit file restore, by name.
+    async fn states() -> Vec<(&'static str, Installer, CoincubeDirectory)> {
+        let here = |full| fixtures::kit_source(fixtures::here(), full);
+        let mut states = Vec::new();
+        let mut add = |name, installer: Installer, root: CoincubeDirectory| {
+            states.push((name, installer, root));
+        };
+
+        let dir = root("fit");
+        add("password", installer(&dir, here(true)), dir);
+
+        let dir = root("fit");
+        let mut wrong = installer(&dir, here(true));
+        open(&mut wrong, "not the password").await;
+        add("wrong-password", wrong, dir);
+
+        let dir = root("fit");
+        let mut decrypting = installer(&dir, here(true));
+        let _ = decrypting.update(Message::RecoveryKitFileRestore(
+            RecoveryKitFileRestoreMsg::PasswordEdited(fixtures::password()),
+        ));
+        drop(decrypting.update(Message::RecoveryKitFileRestore(
+            RecoveryKitFileRestoreMsg::SubmitPassword,
+        )));
+        add("decrypting", decrypting, dir);
+
+        for (name, full) in [("ready-full", true), ("ready-partial", false)] {
+            let dir = root("fit");
+            let mut ready = installer(&dir, here(full));
+            open(&mut ready, fixtures::password().as_str()).await;
+            add(name, ready, dir);
+        }
+
+        let dir = root("fit");
+        let mut imported = installer_on(&dir, ChainId::Bitcoin, fixtures::imported_kit_source());
+        open(&mut imported, fixtures::password().as_str()).await;
+        add("ready-imported", imported, dir);
+
+        let dir = root("fit");
+        record_cube(&dir, "Long-Name Family Savings Cube Number Two").await;
+        let mut exists = installer(&dir, here(true));
+        open(&mut exists, fixtures::password().as_str()).await;
+        add("exists", exists, dir);
+
+        let dir = root("fit");
+        let network_dir = dir.network_directory(fixtures::CHAIN);
+        std::fs::create_dir_all(dir.path()).unwrap();
+        network_dir.init().unwrap();
+        std::fs::write(
+            network_dir
+                .path()
+                .join(crate::app::settings::SETTINGS_FILE_NAME),
+            b"{ not settings",
+        )
+        .unwrap();
+        let mut unreadable = installer(&dir, here(true));
+        open(&mut unreadable, fixtures::password().as_str()).await;
+        add("cubes-unreadable", unreadable, dir);
+
+        let dir = root("fit");
+        add(
+            "wrong-network",
+            installer(&dir, fixtures::kit_source(fixtures::elsewhere(), true)),
+            dir,
+        );
+        let dir = root("fit");
+        add(
+            "not-a-kit",
+            installer(&dir, KitFileSource::new("notes.txt", b"no".to_vec())),
+            dir,
+        );
+        let mut newer = fixtures::kit_json(fixtures::here(), true);
+        newer["version"] = 2.into();
+        let dir = root("fit");
+        add(
+            "newer",
+            installer(
+                &dir,
+                KitFileSource::new("kit.cubekit", serde_json::to_vec(&newer).unwrap()),
+            ),
+            dir,
+        );
+        states
+    }
+
+    /// Records one Cube with the kits' id on the test network.
+    async fn record_cube(root: &CoincubeDirectory, name: &str) {
+        let network_dir = root.network_directory(fixtures::CHAIN);
+        std::fs::create_dir_all(root.path()).unwrap();
+        network_dir.init().unwrap();
+        let cube = crate::app::settings::CubeSettings::new_with_raw_id(
+            fixtures::CUBE_UUID.to_string(),
+            name.to_string(),
+            fixtures::CHAIN,
+        );
+        crate::app::settings::update_settings_file(&network_dir, |mut settings| {
+            settings.cubes.push(cube.clone());
+            Some(settings)
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Every step fits the smallest window, 1024×768, in both themes and
+    /// both languages; its Spanish screen shows no English; and its title
+    /// sits on one line.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_step_fits_the_smallest_window_in_both_themes_and_languages() {
+        use crate::app::view::shared::landing::capture;
+        use coincube_ui::locale::{render_in, Language};
+        use coincube_ui::theme::Theme;
+
+        const SIZE: (u32, u32) = (1024, 768);
+        // `inspect_full_window` lays the screen out 100 px short of the
+        // window, as the fit tests it follows do.
+        let (width, height) = (SIZE.0 as f32, (SIZE.1 - 100) as f32);
+        let titles = [
+            "Restore from a Recovery Kit file",
+            "Restaurar desde un archivo del Kit de recuperación",
+            "Ready to restore",
+            "Listo para restaurar",
+            "Decrypting your Recovery Kit…",
+            "Descifrando tu Kit de recuperación…",
+        ];
+        let states = states().await;
+        assert_eq!(states.len(), 11);
+        for (name, installer, root) in &states {
+            for (appearance, palette) in [("dark", Theme::dark()), ("light", Theme::light())] {
+                for language in [Language::English, Language::Spanish] {
+                    let scenario = format!("kit-file-{}-{}-{:?}", name, appearance, language);
+                    let shown = capture::inspect_full_window(
+                        &scenario,
+                        render_in(language, || installer.view()),
+                        SIZE,
+                        appearance,
+                        palette,
+                    );
+                    assert!(!shown.text.is_empty(), "{}", scenario);
+                    for (text, bounds) in &shown.text {
+                        assert!(
+                            bounds.x >= 0.0
+                                && bounds.x + bounds.width <= width
+                                && bounds.y + bounds.height <= height,
+                            "{}: {:?} at {:?} leaves the window",
+                            scenario,
+                            text,
+                            bounds
+                        );
+                    }
+                    // One title, on one line: 20 px type wraps to 40 or more.
+                    let headed: Vec<_> = shown
+                        .text
+                        .iter()
+                        .filter(|(text, _)| titles.iter().any(|title| text.starts_with(title)))
+                        .collect();
+                    assert_eq!(headed.len(), 1, "{}: {:?}", scenario, headed);
+                    assert!(
+                        headed[0].1.height < 40.0,
+                        "{}: the title wraps: {:?}",
+                        scenario,
+                        headed[0]
+                    );
+                    if language == Language::Spanish {
+                        shown.assert_spanish(&scenario);
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(root.path());
+        }
+    }
+
+    #[test]
+    fn the_kit_file_restore_is_closed_on_bitcoin_blake2b() {
+        for chain in [ChainId::BitcoinBlake2b, ChainId::BitcoinBlake2bTestnet4] {
+            let root = root("blake2b");
+            let built = Installer::try_new_for_chain(
+                root.clone(),
+                chain,
+                UserFlow::RestoreFromRecoveryKitFile {
+                    kit: fixtures::kit_source(chain.api_str(), true),
+                    limit: fixtures::roomy_limit(),
+                },
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+            );
+            assert!(built.is_err(), "{:?}", chain);
+            assert!(!root.path().exists());
+        }
+    }
+
+    #[test]
+    fn leaving_for_a_cube_is_refused_once_a_restore_is_applied() {
+        let root = root("guard");
+        let mut installer = installer(&root, fixtures::kit_source(fixtures::here(), true));
+        installer.context.recovered_signer = Some(Arc::new(Signer::new(
+            coincube_core::signer::MasterSigner::generate(fixtures::CHAIN.bitcoin_network())
+                .unwrap(),
+        )));
+        let _ = installer.update(Message::OpenExistingCube("any".into()));
+        assert!(installer.take_restore_open_cube().is_none());
     }
 }
 

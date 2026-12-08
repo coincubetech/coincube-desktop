@@ -240,6 +240,72 @@ pub fn validate_duress_pin(
     Ok(())
 }
 
+/// Validates the format of a Decoy Cube unlock PIN (4 ASCII digits).
+pub fn validate_decoy_pin_format(decoy_pin: &str) -> Result<(), String> {
+    if decoy_pin.is_empty() {
+        return Err("Enter the unlock PIN for your Decoy Cube.".to_string());
+    }
+    if decoy_pin.len() != 4 {
+        return Err("Decoy Cube unlock PIN must be exactly 4 digits.".to_string());
+    }
+    if !decoy_pin.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Decoy Cube unlock PIN must contain only digits.".to_string());
+    }
+    Ok(())
+}
+
+/// Validates a candidate duress PIN against both the open Cube's regular unlock
+/// PIN (when available) and the selected Decoy Cube's unlock PIN.
+///
+/// Used by the Duress v2 enrollment wizard (`require_regular_pin = true`,
+/// preserving the fail-closed rule when enrolling from an open Cube) and by
+/// the local-arming form (`require_regular_pin = false`, where no Cube may be
+/// open on the Home/Launcher surface — exact non-collision across every local
+/// Cube is still enforced by `duress_pin_collision_check_blocking`).
+pub fn validate_duress_pin_with_decoy(
+    duress_pin: &str,
+    confirm: &str,
+    regular_pin: Option<&str>,
+    decoy_pin: Option<&str>,
+    require_regular_pin: bool,
+) -> Result<(), String> {
+    if require_regular_pin {
+        validate_duress_pin(duress_pin, confirm, regular_pin)?;
+    } else {
+        if duress_pin.is_empty() {
+            return Err("Enter a duress PIN.".to_string());
+        }
+        if duress_pin.len() != 4 {
+            return Err("Duress PIN must be exactly 4 digits.".to_string());
+        }
+        if !duress_pin.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Duress PIN must contain only digits.".to_string());
+        }
+        if duress_pin != confirm {
+            return Err("The duress PINs don't match.".to_string());
+        }
+        if let Some(regular) = regular_pin {
+            if too_similar(duress_pin, regular) {
+                return Err(
+                    "That duress PIN is too close to this Cube's unlock PIN. Under pressure you \
+                     could type one meaning the other. Choose something clearly different."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if let Some(decoy) = decoy_pin.filter(|p| !p.is_empty()) {
+        if too_similar(duress_pin, decoy) {
+            return Err(
+                "That duress PIN is too close to your Decoy Cube's unlock PIN. Under pressure \
+                 you could type one meaning the other. Choose something clearly different."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Validates the all-clear passphrase: minimum length and distinctness from
 /// the duress PIN.
 pub fn validate_all_clear(passphrase: &str, duress_pin: &str) -> Result<(), String> {
@@ -252,30 +318,6 @@ pub fn validate_all_clear(passphrase: &str, duress_pin: &str) -> Result<(), Stri
     if too_similar(passphrase, duress_pin) {
         return Err(
             "Your all-clear passphrase must be clearly different from your duress PIN.".to_string(),
-        );
-    }
-    Ok(())
-}
-
-/// Validates the account-level duress CRK decryption password (Approach C,
-/// Tier 1 only): minimum length and distinctness from the duress PIN and
-/// all-clear passphrase.
-pub fn validate_duress_crk_password(
-    password: &str,
-    duress_pin: &str,
-    all_clear: &str,
-) -> Result<(), String> {
-    if password.chars().count() < MIN_ALL_CLEAR_LEN {
-        return Err(format!(
-            "Your duress recovery password must be at least {} characters.",
-            MIN_ALL_CLEAR_LEN
-        ));
-    }
-    if too_similar(password, duress_pin) || too_similar(password, all_clear) {
-        return Err(
-            "Your duress recovery password must be clearly different from your other \
-             credentials."
-                .to_string(),
         );
     }
     Ok(())
@@ -410,27 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn crk_password_distinct_from_everything() {
-        assert!(
-            validate_duress_crk_password("a-very-long-password", "5678", "all clear phrase")
-                .is_ok()
-        );
-        assert!(validate_duress_crk_password(
-            "all clear phrase here",
-            "5678",
-            "all clear phrase here"
-        )
-        .is_err());
-        // And to the distance rule, not only equality.
-        assert!(validate_duress_crk_password(
-            "all clear phrase her",
-            "5678",
-            "all clear phrase here"
-        )
-        .is_err());
-    }
-
-    #[test]
     fn generated_code_is_128_bit_hex() {
         let code = generate_duress_code();
         assert_eq!(code.len(), 32, "128 bits == 32 hex chars");
@@ -468,5 +489,88 @@ mod tests {
         let strong = estimate_entropy_bits("Aa1!Aa1!Aa1!");
         assert!(strong > weak);
         assert_eq!(estimate_entropy_bits(""), 0.0);
+    }
+
+    #[test]
+    fn decoy_pin_format_and_distance_validation() {
+        fn dyn_pin(seed: u128, salt: u128) -> String {
+            let v = seed.wrapping_mul(6364136223846793005).wrapping_add(salt);
+            format!(
+                "{}{}{}{}",
+                (v % 10),
+                ((v / 10) % 10),
+                ((v / 100) % 10),
+                ((v / 1000) % 10)
+            )
+        }
+        let seed = uuid::Uuid::new_v4().as_u128();
+        let regular_pin = dyn_pin(seed, 11);
+        let mut decoy_pin = dyn_pin(seed, 97);
+        let mut attempt = 1u128;
+        while too_similar(&decoy_pin, &regular_pin) {
+            decoy_pin = dyn_pin(seed, 97 + attempt);
+            attempt += 1;
+        }
+        let mut duress_pin = dyn_pin(seed, 503);
+        while too_similar(&duress_pin, &regular_pin) || too_similar(&duress_pin, &decoy_pin) {
+            duress_pin = dyn_pin(seed, 503 + attempt);
+            attempt += 1;
+        }
+
+        assert!(validate_decoy_pin_format("").is_err());
+        assert!(validate_decoy_pin_format("12").is_err());
+        assert!(validate_decoy_pin_format("12ab").is_err());
+        assert!(validate_decoy_pin_format(&decoy_pin).is_ok());
+
+        // Exact collision with decoy PIN is rejected.
+        let err = validate_duress_pin_with_decoy(
+            &decoy_pin,
+            &decoy_pin,
+            Some(&regular_pin),
+            Some(&decoy_pin),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("Decoy Cube"), "unexpected error: {}", err);
+
+        // Reversed decoy PIN is rejected even if distance >= 2.
+        let reversed_decoy: String = decoy_pin.chars().rev().collect();
+        assert!(validate_duress_pin_with_decoy(
+            &reversed_decoy,
+            &reversed_decoy,
+            Some(&regular_pin),
+            Some(&decoy_pin),
+            true,
+        )
+        .is_err());
+
+        // Distinct duress PIN passes both wizard (`require_regular_pin = true`)
+        // and local-arm (`require_regular_pin = false` with `None` regular PIN).
+        assert!(validate_duress_pin_with_decoy(
+            &duress_pin,
+            &duress_pin,
+            Some(&regular_pin),
+            Some(&decoy_pin),
+            true,
+        )
+        .is_ok());
+        assert!(validate_duress_pin_with_decoy(
+            &duress_pin,
+            &duress_pin,
+            None,
+            Some(&decoy_pin),
+            false,
+        )
+        .is_ok());
+
+        // Wizard still fails closed when regular PIN is missing.
+        assert!(validate_duress_pin_with_decoy(
+            &duress_pin,
+            &duress_pin,
+            None,
+            Some(&decoy_pin),
+            true,
+        )
+        .is_err());
     }
 }

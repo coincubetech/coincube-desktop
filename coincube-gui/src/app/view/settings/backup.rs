@@ -1,6 +1,7 @@
 //! Master-seed backup views, shared with Cube creation through a message mapper.
 //! Settings retains its page header while the focused flow replaces the rows.
-//! Flow: PinEntry → Intro → RecoveryPhrase → Verification → Completed.
+//! Settings' own steps live in `advanced.rs`; Cube creation still uses the
+//! intro, words and typed check here.
 
 use coincube_ui::locale::Text as CopyText;
 use coincube_ui::{
@@ -12,10 +13,8 @@ use iced::widget::{Column, Row, Space};
 use iced::{Alignment, Length};
 
 use super::page;
-use crate::app::state::settings::general::BackupSeedState;
 use crate::app::view::message::{BackupWalletMessage, Message, SettingsMessage};
 use crate::chain::{canonical_network_name, ChainId};
-use crate::pin_input::PinInput;
 
 fn wrap(msg: BackupWalletMessage) -> Message {
     Message::Settings(SettingsMessage::BackupMasterSeed(msg))
@@ -72,35 +71,6 @@ fn error_note<'a, M: 'a>(message: &'a str) -> Element<'a, M> {
             .style(|t| theme::design::text::tone(t, Tone::Bad)),
         None,
     )
-}
-
-/// Reuse the Launcher's compact PIN fields, including masking and digit focus.
-pub fn pin_entry_view<'a>(pin: &'a PinInput, error: Option<&'a str>) -> Element<'a, Message> {
-    let mut content = page::flow_intro(
-        CopyText::UnlockYourSeedPhrase.get(),
-        CopyText::EnterYourCubePinToUnlockAndDisplayYour.get(),
-    )
-    .push(
-        Column::new()
-            .spacing(8)
-            .push(design::label(CopyText::CubePin.get()))
-            .push(
-                pin.face_view()
-                    .map(|m| wrap(BackupWalletMessage::PinInput(m))),
-            ),
-    );
-    if let Some(error) = error {
-        content = content.push(error_note(error));
-    }
-    content
-        .push(actions(
-            CopyText::Cancel.get(),
-            CopyText::Unlock.get(),
-            pin.is_complete(),
-            BackupWalletMessage::VerifyPin,
-            wrap,
-        ))
-        .into()
 }
 
 /// Keep the acknowledgement explicit and preserve caller-specific notices.
@@ -250,24 +220,9 @@ pub fn verification_view<'a, M: Clone + 'a>(
         .into()
 }
 
-pub fn completed_view<M: Clone + 'static>(on: fn(BackupWalletMessage) -> M) -> Element<'static, M> {
-    flow(
-        CopyText::SeedPhraseConfirmed.get(),
-        CopyText::TheThreeWordCheckWasSavedForThisCube.get(),
-    )
-    .push(page::status(page::Status::Ok, CopyText::Confirmed.get()))
-    .push(page::rule())
-    .push(page::plain_button(
-        CopyText::BackToSettings.get(),
-        ActionKind::Primary,
-        Some(on(BackupWalletMessage::Complete)),
-    ))
-    .into()
-}
-
 pub fn passkey_reauth_view() -> Element<'static, Message> {
     flow(
-        CopyText::UnlockYourSeedPhrase.get(),
+        CopyText::UnlockYourRecoveryPhrase.get(),
         CopyText::ConfirmWithTouchIdToShowThisCubeS.get(),
     )
     .push(page::status(
@@ -284,7 +239,7 @@ pub fn passkey_reauth_view() -> Element<'static, Message> {
 }
 
 pub fn backup_error_view(message: &str) -> Element<'_, Message> {
-    flow(CopyText::CouldnTUnlockYourSeedPhrase.get(), "")
+    flow(CopyText::CouldnTUnlockYourRecoveryPhrase.get(), "")
         .push(error_note(message))
         .push(page::rule())
         .push(page::primary(
@@ -295,118 +250,61 @@ pub fn backup_error_view(message: &str) -> Element<'_, Message> {
         .into()
 }
 
-pub fn dispatch<'a>(
-    state: &'a BackupSeedState,
-    pin: &'a PinInput,
-    mnemonic: Option<&'a [String]>,
-    chain: ChainId,
-) -> Option<Element<'a, Message>> {
-    match state {
-        BackupSeedState::None => None,
-        BackupSeedState::PinEntry { error } => Some(pin_entry_view(pin, error.as_deref())),
-        BackupSeedState::Intro(checked) => Some(intro_view(*checked, None, wrap)),
-        BackupSeedState::RecoveryPhrase => Some(recovery_phrase_view(mnemonic?, chain, wrap)),
-        BackupSeedState::Verification {
-            word_indices,
-            word_inputs,
-            error,
-            saving,
-        } => Some(verification_view(
-            word_indices,
-            word_inputs,
-            error.as_deref(),
-            *saving,
-            wrap,
-        )),
-        BackupSeedState::Completed => Some(completed_view(wrap)),
-        BackupSeedState::PasskeyReauth => Some(passkey_reauth_view()),
-        BackupSeedState::Error(message) => Some(backup_error_view(message)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::view::shared::landing::capture;
 
-    /// Render every state using synthetic placeholders, including the minimum
-    /// desktop window and both palettes. The shared probe rejects text overflow.
+    /// Cube creation's intro, words and typed check fit the minimum desktop
+    /// window and a larger one, in both palettes, with every word and the
+    /// network visible. Settings' own steps are checked in `advanced.rs`.
     #[test]
-    fn seed_flow_fits_desktop_sizes_and_themes() {
-        let pin = PinInput::new();
+    fn creation_backup_steps_fit_desktop_sizes_and_themes() {
         // Deliberately not a mnemonic: no wallet material belongs in captures.
-        let words: Vec<String> = (1..=12).map(|i| format!("sample-{i:02}")).collect();
-        let states = [
-            ("pin", BackupSeedState::PinEntry { error: None }),
-            (
-                "pin-error",
-                BackupSeedState::PinEntry {
-                    error: Some("Incorrect PIN. Please try again.".into()),
-                },
-            ),
-            ("intro", BackupSeedState::Intro(false)),
-            ("intro-checked", BackupSeedState::Intro(true)),
-            ("words", BackupSeedState::RecoveryPhrase),
-            (
-                "verification",
-                BackupSeedState::Verification {
-                    word_indices: [2, 6, 11],
-                    word_inputs: Default::default(),
-                    error: None,
-                    saving: false,
-                },
-            ),
-            (
-                "verification-error",
-                BackupSeedState::Verification {
-                    word_indices: [2, 6, 11],
-                    word_inputs: Default::default(),
-                    error: Some(
-                        "Those words don't match. Check your written copy and try again.".into(),
-                    ),
-                    saving: false,
-                },
-            ),
-            (
-                "saving",
-                BackupSeedState::Verification {
-                    word_indices: [2, 6, 11],
-                    word_inputs: ["sample-02".into(), "sample-06".into(), "sample-11".into()],
-                    error: None,
-                    saving: true,
-                },
-            ),
-            ("complete", BackupSeedState::Completed),
-            ("passkey", BackupSeedState::PasskeyReauth),
-            (
-                "error",
-                BackupSeedState::Error(
-                    "Authentication was cancelled. You can try again from Backup & protection."
-                        .into(),
-                ),
-            ),
-        ];
+        let words: Vec<String> = (1..=12).map(|i| format!("sample-{:02}", i)).collect();
+        let indices = [2, 6, 11];
+        let empty: [String; 3] = Default::default();
+        let typed: [String; 3] = ["sample-02".into(), "sample-06".into(), "sample-11".into()];
         for (appearance, palette) in [
             ("dark", theme::Theme::dark()),
             ("light", theme::Theme::light()),
         ] {
             for size in [(1024, 768), (1440, 900)] {
-                for (name, state) in &states {
+                let steps: Vec<(&str, Element<'_, Message>)> =
+                    vec![
+                    ("intro", intro_view(false, None, wrap)),
+                    ("intro-checked", intro_view(true, None, wrap)),
+                    (
+                        // One of the longest canonical names, so the network
+                        // line is measured at its widest.
+                        "words",
+                        recovery_phrase_view(&words, ChainId::BitcoinBlake2bTestnet4, wrap),
+                    ),
+                    (
+                        "verification",
+                        verification_view(&indices, &empty, None, false, wrap),
+                    ),
+                    (
+                        "verification-error",
+                        verification_view(
+                            &indices,
+                            &empty,
+                            Some("Those words don't match. Check your written copy and try again."),
+                            false,
+                            wrap,
+                        ),
+                    ),
+                    ("saving", verification_view(&indices, &typed, None, true, wrap)),
+                ];
+                for (name, view) in steps {
                     let inspection = capture::inspect(
-                        &format!("seed-flow-{name}"),
-                        // One of the longest canonical names, so the network line is
-                        // measured at its widest.
-                        dispatch(state, &pin, Some(&words), ChainId::BitcoinBlake2bTestnet4)
-                            .unwrap(),
+                        &format!("creation-backup-{}", name),
+                        view,
                         size,
                         appearance,
                         palette,
                     );
-                    assert!(
-                        !inspection.text.is_empty(),
-                        "{} must show its instructions",
-                        name
-                    );
+                    assert!(!inspection.text.is_empty(), "{} shows nothing", name);
                     assert!(
                         inspection
                             .text
@@ -416,17 +314,11 @@ mod tests {
                         name,
                         size
                     );
-                    if name == &"words" {
+                    if name == "words" {
                         for word in &words {
-                            assert!(
-                                inspection.contains(word),
-                                "every numbered word must be visible"
-                            );
+                            assert!(inspection.contains(word), "every numbered word shows");
                         }
-                        assert!(
-                            inspection.contains("Bitcoin BLAKE2b · Testnet4"),
-                            "the words screen must name the Cube's network"
-                        );
+                        assert!(inspection.contains("Bitcoin BLAKE2b · Testnet4"));
                     }
                 }
             }

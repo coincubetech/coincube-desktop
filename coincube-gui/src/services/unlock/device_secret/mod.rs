@@ -16,12 +16,12 @@
 //! ask the keystore for the same item this code does. Do not let any security
 //! copy claim otherwise.
 //!
-//! # A duress wipe leaves the entry behind
+//! # Instant crypto-shred on duress activation
 //!
-//! Deliberately. After a wipe the seed file is gone, so the secret is inert
-//! either way, and adding a keystore write to the wipe path — a path that must
-//! not fail — buys nothing. Matches existing practice for the duress retry
-//! queue and `services/duress/cipher.rs`.
+//! Duress activation calls [`delete_for_cube`] (best-effort) right before file
+//! wiping so real Cubes' v3 seed files become cryptographically unrecoverable
+//! immediately, even if power is pulled before file deletion finishes. Failure
+//! to delete from a locked keystore never blocks the file wipe.
 
 #[cfg(target_os = "macos")]
 mod apple;
@@ -86,6 +86,21 @@ fn provision_lock() -> &'static Mutex<()> {
     L.get_or_init(|| Mutex::new(()))
 }
 
+/// Makes [`load_raw`]'s legacy fallback (read + [`copy_forward`]) and
+/// [`delete_for_cube`] mutually exclusive within this process.
+///
+/// Without it a read that overlaps a crypto-shred can read the legacy entry,
+/// let the shred delete both services, and then write the secret back under
+/// [`SERVICE`]: the shred reports success while the Cube's secret is present
+/// again. A separate mutex rather than [`provision_lock`], because
+/// [`get_or_create`] already holds that one around [`load_optional`] and
+/// `std` mutexes are not re-entrant. Lock order: [`provision_lock`] before
+/// this one; nothing takes them the other way round.
+fn legacy_copy_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
 /// Serialises provisioning **across processes** — two Coincube instances on one
 /// machine, or an app launched twice.
 ///
@@ -94,7 +109,8 @@ fn provision_lock() -> &'static Mutex<()> {
 /// sealed a seed file under the loser: an unopenable Cube, created by a race
 /// nobody would reproduce on demand.
 ///
-/// The lock file lives beside the other root-level state (`duress-*.json`,
+/// The lock file lives beside the other root-level state
+/// ([`DURESS_STATE_FILE`](crate::services::duress::DURESS_STATE_FILE),
 /// `unlock-throttle.json`) rather than inside a network directory, because the
 /// keyring is per-machine, not per-network.
 fn cross_process_guard(datadir_root: &Path) -> Result<std::fs::File, UnlockError> {
@@ -396,6 +412,13 @@ fn load_raw(cube_id: &str) -> Result<Option<Zeroizing<Vec<u8>>>, UnlockError> {
     if let Some(bytes) = backend::load(SERVICE, cube_id)? {
         return Ok(Some(bytes));
     }
+    // The legacy read and its forward copy run as one step against
+    // `delete_for_cube`, so a shred can never be followed by a copy that
+    // restores the secret.
+    let _legacy = legacy_copy_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = backend::load(SERVICE, cube_id)? {
+        return Ok(Some(bytes));
+    }
     let Some(legacy) = backend::load(LEGACY_SERVICE, cube_id)? else {
         return Ok(None);
     };
@@ -515,6 +538,27 @@ pub fn get_or_create(datadir_root: &Path, cube_id: &str) -> Result<DeviceSecret,
     Ok(secret)
 }
 
+/// Remove this Cube's device-secret entries from BOTH [`SERVICE`] and
+/// [`LEGACY_SERVICE`].
+///
+/// Deleting a non-existent entry (`NoEntry` / `errSecItemNotFound`) is
+/// `Ok(())`. If deleting [`SERVICE`] returns an error, [`LEGACY_SERVICE`] is
+/// STILL attempted before returning the first error so a legacy Tenshu-era
+/// entry is never spared.
+pub fn delete_for_cube(cube_id: &str) -> Result<(), UnlockError> {
+    let _legacy = legacy_copy_lock().lock().unwrap_or_else(|e| e.into_inner());
+    delete_for_cube_with(cube_id, backend::delete)
+}
+
+fn delete_for_cube_with(
+    cube_id: &str,
+    mut delete_fn: impl FnMut(&str, &str) -> Result<(), UnlockError>,
+) -> Result<(), UnlockError> {
+    let primary = delete_fn(SERVICE, cube_id);
+    let legacy = delete_fn(LEGACY_SERVICE, cube_id);
+    primary.and(legacy)
+}
+
 /// Remove this Cube's entry.
 ///
 /// # Nothing in the app calls this on abandoned creation
@@ -525,15 +569,11 @@ pub fn get_or_create(datadir_root: &Path, cube_id: &str) -> Result<DeviceSecret,
 /// creation leaves is 32 bytes keyed by a Cube id that will never exist again —
 /// inert, and cheaper to leave than to add a delete on a failure path.
 ///
-/// It is kept because the tests need it and because a deliberate "forget this
-/// Cube" action would want it. **Not** called by the duress wipe either — see
-/// the module docs for why a wipe deliberately leaves the entry behind.
-///
-/// Removes the legacy Tenshu-era entry too, so a forgotten Cube cannot come
-/// back through the [`load_raw`] fallback.
+/// Delegates to [`delete_for_cube`], removing both [`SERVICE`] and
+/// [`LEGACY_SERVICE`] so a forgotten or crypto-shredded Cube cannot come back
+/// through the [`load_raw`] fallback.
 pub fn delete(cube_id: &str) -> Result<(), UnlockError> {
-    backend::delete(SERVICE, cube_id)?;
-    backend::delete(LEGACY_SERVICE, cube_id)
+    delete_for_cube(cube_id)
 }
 
 #[cfg(test)]
@@ -853,5 +893,57 @@ mod tests {
             Err(UnlockError::DeviceSecretMissing)
         ));
         assert_eq!(load_optional(&cube_id).unwrap(), None);
+    }
+
+    #[test]
+    fn delete_for_cube_attempts_both_services_even_when_primary_errors() {
+        let mut calls = Vec::new();
+        let err = delete_for_cube_with("cube-1", |service, cube_id| {
+            calls.push((service.to_string(), cube_id.to_string()));
+            if service == SERVICE {
+                Err(UnlockError::KeystoreUnreachable(
+                    "primary error".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(
+            calls,
+            vec![
+                (SERVICE.to_string(), "cube-1".to_string()),
+                (LEGACY_SERVICE.to_string(), "cube-1".to_string()),
+            ]
+        );
+        assert!(matches!(err, UnlockError::KeystoreUnreachable(ref s) if s == "primary error"));
+
+        // When both fail, both are attempted and the first error is returned.
+        let mut calls_both = Vec::new();
+        let err_both = delete_for_cube_with("cube-2", |service, cube_id| {
+            calls_both.push((service.to_string(), cube_id.to_string()));
+            Err(UnlockError::KeystoreUnreachable(format!("fail:{service}")))
+        })
+        .unwrap_err();
+        assert_eq!(calls_both.len(), 2);
+        assert!(
+            matches!(err_both, UnlockError::KeystoreUnreachable(ref s) if s == &format!("fail:{SERVICE}"))
+        );
+
+        // When primary succeeds and legacy fails, the legacy error is returned.
+        let err_legacy = delete_for_cube_with("cube-3", |service, _cube_id| {
+            if service == LEGACY_SERVICE {
+                Err(UnlockError::KeystoreUnreachable("legacy error".to_string()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_legacy, UnlockError::KeystoreUnreachable(ref s) if s == "legacy error")
+        );
+
+        // When both succeed, Ok(()).
+        delete_for_cube_with("cube-4", |_service, _cube_id| Ok(())).unwrap();
     }
 }

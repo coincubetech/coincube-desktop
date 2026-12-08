@@ -13,7 +13,7 @@ use coincube_ui::{
 
 use crate::app::settings::CubeSettings;
 use crate::pin_input;
-use crate::services::unlock::{self, PinOutcome};
+use crate::services::unlock::{self, DecoyScrubPolicy, PinOutcome};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -93,6 +93,10 @@ pub enum Message {
     DuressDetected {
         account_id: Option<String>,
     },
+    /// The submitted PIN matched this Cube's Duress v2 **decoy** slot. Bubbles
+    /// up to the tab/GUI state machine, which enters Stealth Decoy Session Mode
+    /// (NEVER showing `State::DuressActive`).
+    DecoyUnlockDetected(VerifiedDecoyUnlock),
     /// The (blocking, ~831 ms) trial decryption finished off the UI thread.
     ///
     /// Carries only a classification, never the decrypted seed. Key material
@@ -107,6 +111,7 @@ pub enum Message {
 pub enum Verdict {
     Unlock,
     Duress(VerifiedUnlockDuress),
+    DecoyUnlock(VerifiedDecoyUnlock),
     Wrong,
 }
 
@@ -171,6 +176,126 @@ impl VerifiedUnlockDuress {
         chain: crate::chain::ChainId,
     ) -> Self {
         Self::from_classification(root, cube_id, chain, None)
+    }
+}
+
+/// One-use Duress v2 decoy-unlock proof minted only by a completed PIN trial
+/// that opened a `CCDC1\0` decoy slot. Stores the reconstructed signer inside
+/// a shared slot so Iced message cloning never duplicates mnemonic bytes.
+#[derive(Clone)]
+pub struct VerifiedDecoyUnlock {
+    root: std::path::PathBuf,
+    cube_id: String,
+    chain: crate::chain::ChainId,
+    decoy_cube_id: String,
+    account_id: Option<String>,
+    scrub: DecoyScrubPolicy,
+    signer: Arc<std::sync::Mutex<Option<Box<coincube_core::signer::MasterSigner>>>>,
+    claimed: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for VerifiedDecoyUnlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifiedDecoyUnlock(<redacted>)")
+    }
+}
+
+impl VerifiedDecoyUnlock {
+    pub(crate) fn from_verified_decoy(
+        root: std::path::PathBuf,
+        cube_id: String,
+        chain: crate::chain::ChainId,
+        decoy_cube_id: String,
+        account_id: Option<String>,
+        scrub: DecoyScrubPolicy,
+        signer: Box<coincube_core::signer::MasterSigner>,
+    ) -> Self {
+        Self::from_classification(
+            root,
+            cube_id,
+            chain,
+            decoy_cube_id,
+            account_id,
+            scrub,
+            signer,
+        )
+    }
+
+    fn from_classification(
+        root: std::path::PathBuf,
+        cube_id: String,
+        chain: crate::chain::ChainId,
+        decoy_cube_id: String,
+        account_id: Option<String>,
+        scrub: DecoyScrubPolicy,
+        signer: Box<coincube_core::signer::MasterSigner>,
+    ) -> Self {
+        Self {
+            root,
+            cube_id,
+            chain,
+            decoy_cube_id,
+            account_id,
+            scrub,
+            signer: Arc::new(std::sync::Mutex::new(Some(signer))),
+            claimed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn origin(&self) -> (&std::path::Path, &str, crate::chain::ChainId) {
+        (&self.root, &self.cube_id, self.chain)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn claim(
+        self,
+    ) -> Option<(
+        std::path::PathBuf,
+        String,
+        crate::chain::ChainId,
+        String,
+        Option<String>,
+        DecoyScrubPolicy,
+        Box<coincube_core::signer::MasterSigner>,
+    )> {
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let signer = self
+            .signer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()?;
+        Some((
+            self.root,
+            self.cube_id,
+            self.chain,
+            self.decoy_cube_id,
+            self.account_id,
+            self.scrub,
+            signer,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        root: std::path::PathBuf,
+        cube_id: String,
+        chain: crate::chain::ChainId,
+        decoy_cube_id: String,
+        account_id: Option<String>,
+        scrub: DecoyScrubPolicy,
+        signer: Box<coincube_core::signer::MasterSigner>,
+    ) -> Self {
+        Self::from_classification(
+            root,
+            cube_id,
+            chain,
+            decoy_cube_id,
+            account_id,
+            scrub,
+            signer,
+        )
     }
 }
 
@@ -260,6 +385,12 @@ impl PinEntry {
 
     pub fn cube(&self) -> &CubeSettings {
         &self.cube
+    }
+
+    /// Keeps the unlock spinner active while Stealth Decoy Session activation
+    /// finishes selective real-Cube teardown and opens the Decoy Cube directly.
+    pub(crate) fn keep_loading(&mut self) {
+        self.loading = true;
     }
 
     /// The loading view a submitted PIN puts up, without classifying one.
@@ -418,6 +549,10 @@ impl PinEntry {
                 let account_id = self.duress_account_id.clone();
                 Task::done(Message::DuressDetected { account_id })
             }
+            Message::Classified(_, Ok(Verdict::DecoyUnlock(proof))) => {
+                self.pin_input.clear();
+                Task::done(Message::DecoyUnlockDetected(proof))
+            }
             Message::Classified(_, Ok(Verdict::Wrong)) => {
                 self.loading = false;
                 let penalty = unlock::throttle::ThrottleState::load(&self.datadir_root)
@@ -440,11 +575,12 @@ impl PinEntry {
                 self.pin_input.clear();
                 Task::none()
             }
-            // `DuressDetected` is intercepted by the parent (tab state machine);
-            // if it ever reaches here it's a no-op.
+            // `DuressDetected` / `DecoyUnlockDetected` are intercepted by the
+            // parent (tab state machine); if they ever reach here they are no-ops.
             Message::Back
             | Message::PinVerified
             | Message::DuressDetected { .. }
+            | Message::DecoyUnlockDetected(_)
             | Message::ForkClassified(_, _) => Task::none(),
         }
     }
@@ -533,6 +669,21 @@ impl PinEntry {
                                 duress_account_id,
                             )))
                         }
+                        Ok(PinOutcome::DecoyUnlock {
+                            decoy_cube_id,
+                            scrub,
+                            signer,
+                        }) => Ok(Verdict::DecoyUnlock(
+                            VerifiedDecoyUnlock::from_classification(
+                                root,
+                                cube.id,
+                                cube.network,
+                                decoy_cube_id,
+                                duress_account_id,
+                                scrub,
+                                signer,
+                            ),
+                        )),
                         Ok(PinOutcome::Wrong) => Ok(Verdict::Wrong),
                         // Everything else — a missing seed, a missing
                         // keyring entry, an unreachable keychain — is an

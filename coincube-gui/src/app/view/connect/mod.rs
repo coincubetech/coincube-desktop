@@ -1592,15 +1592,17 @@ fn checking_duress_ux<'a>(status: DuressGateStatus) -> Element<'a, ConnectAccoun
     col.width(Length::Fill).into()
 }
 
-/// Duress enrollment eligibility gate (Phase 2, Task 2.1).
+/// Duress mode dashboard, status, and Recovery-Kit eligibility surface.
 ///
-/// Inside the Connect dashboard the user is already signed in, so the tiers
-/// reduce to Tier 1 (Connect + CRK) and Tier 2 (Connect, no CRK). The sovereign
-/// Tier 3 flow lives behind a separate entry (Phase 8). The interactive
-/// multi-step wizard (`duress_enroll.rs`) builds on the credential rules in
-/// `services::duress::enroll`; this surface explains eligibility and the
-/// credentials the user will set, and surfaces the Tier 2 BIG warning.
+/// Duress is a paid (Pro/Estate) feature gated behind a complete, server-verified
+/// Recovery Kit for every Vault Cube, with new enrollment currently held under
+/// `ENROLLMENT_ON_HOLD`. Existing enrollments continue to render armed/disarmed
+/// device status, recovery, and disable controls.
 fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
+    // Stealth Decoy Session: hide all duress status banners, badges, and controls.
+    if state.is_decoy_session_active() {
+        return Column::new().width(Length::Fill).into();
+    }
     // CDSK-4: new setup and its upsell are on hold for every plan. Existing
     // enrollment still exposes PIN status, recovery, and disable controls.
     if crate::services::duress::enroll::ENROLLMENT_ON_HOLD && !state.is_duress_enrolled() {
@@ -1618,6 +1620,12 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
     // Wizard takes over the panel while enrollment is in progress.
     if let Some(enroll) = &state.duress_enroll {
         return duress_enroll::enroll_ux(enroll);
+    }
+
+    // Local-arming form takes over the panel while arming new Real Cubes or a
+    // second desktop on an already-enrolled account.
+    if let Some(arm) = &state.duress_local_arm {
+        return duress_enroll::local_arm_ux(arm);
     }
 
     // The step-up re-auth dialog takes over the panel while a disable is in
@@ -1672,12 +1680,17 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
             )
             .push(iced::widget::Space::new().height(Length::Fixed(6.0)))
             .push(
-                text::p2_regular(localized_copy(
-                    "Unlocking any one Cube with your duress PIN wipes every Cube on this \
-                     device and signals Connect to lock your entire account — this locks all \
-                     of your Cubes, not just the one you opened. The device then shows a \
-                     dead-end screen until you clear duress from another trusted device.",
-                ))
+                text::p2_regular(match &state.duress_mode_summary {
+                    Some(summary) if summary.decoy_cube_id.is_some() => localized_copy(
+                        "Unlocking an armed PIN-protected Real Cube with your duress PIN opens your Decoy Cube and signals Connect to lock your account.",
+                    ),
+                    Some(_) => localized_copy(
+                        "Entering your duress PIN on an armed Cube wipes every Cube on this device and signals Connect to lock your account.",
+                    ),
+                    None => localized_copy(
+                        "A duress PIN on an armed device signals Connect to lock your account. Depending on the device's setup, it opens a Decoy Cube or wipes the local Cubes.",
+                    ),
+                })
                 .width(Length::Fill)
                 .style(theme::text::secondary),
             )
@@ -1710,19 +1723,33 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
         .as_ref()
         .map(|s| s.active)
         .unwrap_or(false);
-    let locally_armed = state.duress_locally_armed;
-
-    if locally_armed {
-        col = append_locally_armed_duress(state, col, duress_active);
-    } else if server_enrolled {
-        // Enrolled on the account but not armed on THIS device (set up on
-        // another device, or a local persist that didn't complete). Be honest:
-        // the duress PIN does nothing here. No setup CTA — re-enrolling an
-        // already-enrolled account is rejected server-side, and this device
-        // can't arm without the duress PIN it never had.
-        col = append_other_device_duress(col, duress_active);
-    } else {
-        col = append_duress_setup(state, col);
+    match state.duress_arm_status {
+        crate::app::LocalDuressArmStatus::Armed { has_unarmed_cubes } => {
+            col = append_locally_armed_duress(state, col, duress_active, has_unarmed_cubes);
+        }
+        crate::app::LocalDuressArmStatus::Unknown if server_enrolled => {
+            // Local state or Cube settings could not be read: never tell the
+            // user that entering their duress PIN will not trigger a wipe.
+            col = append_unknown_local_duress(col, duress_active);
+        }
+        crate::app::LocalDuressArmStatus::Unarmed if server_enrolled => {
+            // Enrolled on the account but confirmed not armed on THIS device
+            // (set up on another device, or a local persist that didn't
+            // complete). Be honest: the duress PIN does nothing here. No setup
+            // CTA — re-enrolling an already-enrolled account is rejected
+            // server-side, and this device can't arm without the duress PIN it
+            // never had.
+            col = append_other_device_duress(col, duress_active);
+        }
+        crate::app::LocalDuressArmStatus::Unknown => {
+            // Local state could not be verified and the server has not
+            // confirmed account enrollment; surface uncertainty without
+            // showing an unconfirmed disable control.
+            col = append_unknown_local_duress(col, true);
+        }
+        crate::app::LocalDuressArmStatus::Unarmed => {
+            col = append_duress_setup(state, col);
+        }
     }
 
     // Emergency contacts (Estate Notifications — PR 1). Rendered below the
@@ -2288,25 +2315,79 @@ fn append_locally_armed_duress<'a>(
     state: &'a ConnectAccountPanel,
     mut col: Column<'a, ConnectAccountMessage>,
     duress_active: bool,
+    has_unarmed_cubes: bool,
 ) -> Column<'a, ConnectAccountMessage> {
-    col = col.push(
-        Column::new()
-            .push(
-                text::p1_bold(localized_copy("Duress mode is enabled")).style(theme::text::success),
+    let decoy_summary = state
+        .duress_mode_summary
+        .as_ref()
+        .filter(|s| s.decoy_cube_id.is_some());
+
+    let mut status_col = Column::new()
+        .push(text::p1_bold(localized_copy("Duress mode is enabled")).style(theme::text::success))
+        .push(iced::widget::Space::new().height(Length::Fixed(8.0)));
+
+    if let Some(summary) = decoy_summary {
+        let decoy_label = summary
+            .decoy_cube_name
+            .as_deref()
+            .or(summary.decoy_cube_id.as_deref())
+            .unwrap_or("Decoy Cube");
+        let behavior_copy = if summary.scrub_real_vaults_on_decoy {
+            "On decoy unlock, Real Cubes are crypto-shredded from the system keychain and \
+             unlinked in the background while your Decoy Cube stays open."
+        } else {
+            "On decoy unlock, Real Cubes are hidden silently in a Stealth Decoy Session while \
+             your Decoy Cube opens normally."
+        };
+        let arm_copy = if has_unarmed_cubes {
+            format!(
+                "Decoy Mode is armed on PIN-protected Real Cubes that existed when you armed this device, but \
+                 newly created PIN-protected Real Cubes are not armed yet. Decoy Cube: {decoy_label}. \
+                 {behavior_copy}"
             )
-            .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
-            .push(
-                text::p2_regular(localized_copy(
-                    "Your duress PIN is armed on every Cube on this device. Entering it \
-                         at any Cube's unlock screen triggers a duress wipe and locks your \
-                         account.",
-                ))
+        } else {
+            format!(
+                "Decoy Mode is armed on every PIN-protected Real Cube on this device. Decoy Cube: \
+                 {decoy_label}. {behavior_copy}"
+            )
+        };
+        status_col = status_col.push(
+            text::p2_regular(arm_copy)
                 .width(Length::Fill)
                 .style(theme::text::secondary),
+        );
+    } else {
+        let armed_copy = if has_unarmed_cubes {
+            localized_copy(
+                "Your duress PIN is armed on Cubes that existed when you enabled Duress Mode, \
+                 but Cubes created afterward are not armed. Entering your duress PIN on an \
+                 armed Cube triggers a duress wipe and locks your account.",
             )
-            .spacing(2)
-            .width(Length::Fill),
-    );
+        } else {
+            localized_copy(
+                "Your duress PIN is armed on every Cube on this device. Entering it \
+                 at any Cube's unlock screen triggers a duress wipe and locks your \
+                 account.",
+            )
+        };
+        status_col = status_col.push(
+            text::p2_regular(armed_copy)
+                .width(Length::Fill)
+                .style(theme::text::secondary),
+        );
+    }
+
+    if has_unarmed_cubes && !duress_active && !crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+        status_col = status_col
+            .push(iced::widget::Space::new().height(Length::Fixed(12.0)))
+            .push(
+                button::primary(None, localized_copy("Arm new Cubes on this device"))
+                    .width(Length::Fixed(260.0))
+                    .on_press(ConnectAccountMessage::Duress(DuressMessage::StartLocalArm)),
+            );
+    }
+
+    col = col.push(status_col.spacing(2).width(Length::Fill));
 
     // Enrolled-state Recovery-Kit warning (master decision 6): if a Vault
     // Cube's kit is incomplete — e.g. a Vault created *after* enrollment,
@@ -2329,22 +2410,25 @@ fn append_locally_armed_duress<'a>(
     col
 }
 
-fn append_other_device_duress<'a>(
+fn append_unknown_local_duress<'a>(
     mut col: Column<'a, ConnectAccountMessage>,
     duress_active: bool,
 ) -> Column<'a, ConnectAccountMessage> {
     col = col.push(
         Column::new()
             .push(
-                text::p1_bold(localized_copy("Duress mode is enabled on your account"))
-                    .style(theme::text::primary),
+                text::p1_bold(localized_copy(
+                    "Could not verify local duress status on this device",
+                ))
+                .style(theme::text::warning),
             )
             .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
             .push(
                 text::p2_regular(localized_copy(
-                    "It was set up on another device, so it is not armed on this one — \
-                         entering your duress PIN here will not trigger a wipe. Manage duress \
-                         mode from the device where you enabled it.",
+                    "Local duress settings or Cube configuration could not be read, so \
+                     COINCUBE cannot confirm whether your duress PIN is armed on this \
+                     device. Do not assume entering your duress PIN here is safe until \
+                     local settings are readable again.",
                 ))
                 .width(Length::Fill)
                 .style(theme::text::secondary),
@@ -2352,6 +2436,53 @@ fn append_other_device_duress<'a>(
             .spacing(2)
             .width(Length::Fill),
     );
+
+    if !duress_active {
+        col = append_duress_disable_controls(col);
+    }
+
+    col
+}
+
+fn append_other_device_duress<'a>(
+    mut col: Column<'a, ConnectAccountMessage>,
+    duress_active: bool,
+) -> Column<'a, ConnectAccountMessage> {
+    let mut section = Column::new()
+        .push(
+            text::p1_bold(localized_copy("Duress mode is enabled on your account"))
+                .style(theme::text::primary),
+        )
+        .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
+        .push(
+            text::p2_regular(if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+                localized_copy(
+                    "It was set up on another device, so it is not armed on this one — \
+                     entering your duress PIN here will not trigger a wipe. Manage duress \
+                     mode from the device where you enabled it.",
+                )
+            } else {
+                localized_copy(
+                    "It was set up on another device, so it is not armed on this one — \
+                     entering your duress PIN here will not open your Decoy Cube or lock your \
+                     account. Arm this device below to protect local Cubes here too.",
+                )
+            })
+            .width(Length::Fill)
+            .style(theme::text::secondary),
+        );
+
+    if !duress_active && !crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+        section = section
+            .push(iced::widget::Space::new().height(Length::Fixed(12.0)))
+            .push(
+                button::primary(None, localized_copy("Arm this device"))
+                    .width(Length::Fixed(200.0))
+                    .on_press(ConnectAccountMessage::Duress(DuressMessage::StartLocalArm)),
+            );
+    }
+
+    col = col.push(section.spacing(2).width(Length::Fill));
 
     // Duress can still be turned off account-wide from here (the server
     // disable propagates to every device); this one just has no local PIN
@@ -2416,11 +2547,6 @@ fn append_duress_setup<'a>(
                     ))
                     .width(Length::Fill)
                     .style(theme::text::secondary),
-                )
-                .push(
-                    text::p2_regular(localized_copy("• A duress recovery-kit password — covers all your Cubes."))
-                        .width(Length::Fill)
-                        .style(theme::text::secondary),
                 )
                 .push(
                     text::p2_regular(localized_format!("• An unlock delay: {}.", "• Un retraso de desbloqueo: {}.", delays))
@@ -5852,7 +5978,9 @@ mod renewal_banner_tests {
         assert!(account.show_duress());
         let _ = duress_ux(&account);
 
-        account.duress_locally_armed = true;
+        account.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
         account.duress_state = Some(crate::services::coincube::DuressState {
             active: false,
             unlock_at: None,
@@ -5861,7 +5989,7 @@ mod renewal_banner_tests {
         });
         let _ = duress_ux(&account);
 
-        account.duress_locally_armed = false;
+        account.duress_arm_status = crate::app::LocalDuressArmStatus::Unarmed;
         account.duress_state = Some(crate::services::coincube::DuressState {
             active: true,
             unlock_at: None,
@@ -5945,7 +6073,13 @@ mod renewal_banner_tests {
         for locally_armed in [false, true] {
             let mut account = dashboard_panel();
             account.plan.as_mut().unwrap().entitlements.duress = true;
-            account.duress_locally_armed = locally_armed;
+            account.duress_arm_status = if locally_armed {
+                crate::app::LocalDuressArmStatus::Armed {
+                    has_unarmed_cubes: false,
+                }
+            } else {
+                crate::app::LocalDuressArmStatus::Unarmed
+            };
             account.duress_state = Some(crate::services::coincube::DuressState {
                 active: false,
                 unlock_at: None,
@@ -5969,6 +6103,205 @@ mod renewal_banner_tests {
     }
 
     #[test]
+    fn second_desktop_and_unarmed_new_cubes_render_honest_arming_copy() {
+        use crate::app::view::shared::landing::capture;
+
+        // Second desktop: account is enrolled and this device registered a
+        // Connect code (`this_device_registered: true`), but no local Cube
+        // slots were armed (`LocalDuressArmStatus::Unarmed`).
+        let mut second = dashboard_panel();
+        second.plan.as_mut().unwrap().entitlements.duress = true;
+        second.duress_arm_status = crate::app::LocalDuressArmStatus::Unarmed;
+        second.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+        let second_view = capture::inspect_wide_content(
+            "duress-second-desktop",
+            duress_ux(&second),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(second_view.contains("set up on another device"));
+        assert!(second_view.contains("not armed on this one"));
+        assert!(!second_view.contains("armed on every Cube on this device"));
+
+        // First desktop after creating a new Cube post-enrollment: must NOT
+        // claim "armed on every Cube on this device".
+        let mut partial = dashboard_panel();
+        partial.plan.as_mut().unwrap().entitlements.duress = true;
+        partial.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: true,
+        };
+        partial.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+        let partial_view = capture::inspect_wide_content(
+            "duress-partial-cubes",
+            duress_ux(&partial),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(partial_view.contains("Cubes created afterward are not armed"));
+        assert!(!partial_view.contains("armed on every Cube on this device"));
+
+        // Unreadable local duress/settings state (`LocalDuressArmStatus::Unknown`):
+        // must surface uncertainty and NEVER claim entering the duress PIN will
+        // not trigger a wipe.
+        let mut unknown = dashboard_panel();
+        unknown.plan.as_mut().unwrap().entitlements.duress = true;
+        unknown.duress_arm_status = crate::app::LocalDuressArmStatus::Unknown;
+        unknown.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+        let unknown_view = capture::inspect_wide_content(
+            "duress-unknown-local",
+            duress_ux(&unknown),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(unknown_view.contains("Could not verify local duress status"));
+        assert!(unknown_view.contains("Disable Duress Mode"));
+        assert!(!unknown_view.contains("will not trigger a wipe"));
+        assert!(!unknown_view.contains("not armed on this one"));
+    }
+
+    #[test]
+    fn decoy_mode_status_copy_names_decoy_cube_and_behavior_in_both_themes() {
+        use crate::app::view::shared::landing::capture;
+
+        for (scrub, expected_behavior) in [
+            (false, "hidden silently in a Stealth Decoy Session"),
+            (true, "crypto-shredded from the system keychain"),
+        ] {
+            for has_unarmed_cubes in [false, true] {
+                let mut account = dashboard_panel();
+                account.plan.as_mut().unwrap().entitlements.duress = true;
+                account.duress_arm_status =
+                    crate::app::LocalDuressArmStatus::Armed { has_unarmed_cubes };
+                account.duress_mode_summary = Some(crate::app::LocalDuressModeSummary {
+                    decoy_cube_id: Some("decoy-spark".to_string()),
+                    decoy_cube_name: Some("Everyday Spark".to_string()),
+                    scrub_real_vaults_on_decoy: scrub,
+                });
+                account.duress_state = Some(crate::services::coincube::DuressState {
+                    active: false,
+                    unlock_at: None,
+                    enrolled: true,
+                    this_device_registered: true,
+                });
+                for (appearance, theme) in [
+                    ("dark", theme::Theme::dark()),
+                    ("light", theme::Theme::light()),
+                ] {
+                    let view = capture::inspect_wide_content(
+                        "duress-decoy-mode-status",
+                        duress_ux(&account),
+                        (1024, 768),
+                        appearance,
+                        theme,
+                        711,
+                    );
+                    assert!(
+                        view.contains("Decoy Cube: Everyday Spark"),
+                        "missing Decoy Cube name ({}, scrub={}, unarmed={})",
+                        appearance,
+                        scrub,
+                        has_unarmed_cubes
+                    );
+                    assert!(
+                        view.contains(expected_behavior),
+                        "missing behavior copy ({}, scrub={})",
+                        appearance,
+                        scrub
+                    );
+                    if has_unarmed_cubes {
+                        assert!(view
+                            .contains("newly created PIN-protected Real Cubes are not armed yet"));
+                    } else {
+                        assert!(
+                            view.contains("Decoy Mode is armed on every PIN-protected Real Cube")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn connect_panel_hides_duress_ui_during_decoy_session() {
+        use crate::app::view::shared::landing::capture;
+
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-connect-decoy-hide-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut account = dashboard_panel();
+        account.duress_datadir_override = Some(dir.clone());
+        account.plan.as_mut().unwrap().entitlements.duress = true;
+        account.features.as_mut().unwrap().duress_enabled = Some(true);
+        account.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
+        account.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+
+        assert!(account.show_duress());
+
+        let decoy_state = crate::services::duress::DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_cube_id: Some("decoy-1".to_string()),
+            decoy_session_active: true,
+            ..Default::default()
+        };
+        decoy_state.save(&dir).unwrap();
+
+        assert!(
+            !account.show_duress(),
+            "ConnectAccountPanel::show_duress must return false during Decoy Session"
+        );
+        let view = capture::inspect_wide_content(
+            "duress-decoy-session-hidden",
+            duress_ux(&account),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(
+            !view.contains("Duress")
+                && !view.contains("duress")
+                && !view.contains("Disable Duress Mode"),
+            "duress_ux must render zero duress telltales during Decoy Session"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn duress_status_fits_compact_connect_in_both_themes() {
         use crate::app::view::shared::landing::capture;
 
@@ -5977,7 +6310,9 @@ mod renewal_banner_tests {
         account.plan.as_mut().unwrap().entitlements.duress = true;
         account.plan.as_mut().unwrap().entitlements.duress_alerts = true;
         account.features.as_mut().unwrap().duress_enabled = Some(true);
-        account.duress_locally_armed = true;
+        account.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
         account.duress_state = Some(crate::services::coincube::DuressState {
             active: false,
             unlock_at: None,

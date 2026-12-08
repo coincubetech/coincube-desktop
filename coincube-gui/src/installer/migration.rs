@@ -424,7 +424,7 @@ addr = "{addr}"
     fn review_repair_two_tier_without_public_fallback_persists_only_poll_change() {
         let mut observed = Vec::new();
         let mut expected = Vec::new();
-        for (network, name) in [(Network::Signet, "signet"), (Network::Testnet4, "testnet4")] {
+        for (network, name) in [(Network::Signet, "signet"), (Network::Regtest, "regtest")] {
             for interval in [30, 299, 300, 600, 900] {
                 let p = fresh_path();
                 let original = format!(
@@ -741,6 +741,15 @@ addr = "127.0.0.1:8332"
     /// `secondary_fallback`, preserving its JWT.
     #[test]
     fn migrates_two_tier_to_three_tier_inserting_blockstream() {
+        check_two_tier_upgrade(Network::Bitcoin, "bitcoin", "https://blockstream.info/api");
+        check_two_tier_upgrade(
+            Network::Testnet4,
+            "testnet4",
+            "https://blockstream.info/testnet4/api",
+        );
+    }
+
+    fn check_two_tier_upgrade(network: Network, name: &str, public_fallback: &str) {
         let p = fresh_path();
         let two_tier = format!(
             r#"
@@ -748,7 +757,7 @@ data_directory = "/tmp/whatever"
 log_level = "debug"
 
 [bitcoin_config]
-network = "bitcoin"
+network = "{name}"
 poll_interval_secs = 30
 
 [esplora_config]
@@ -756,8 +765,8 @@ addr = "{primary}"
 fallback_addr = "{connect}"
 fallback_token = "jwt-token-here"
 "#,
-            primary = super::super::public_esplora_url(Network::Bitcoin),
-            connect = super::super::connect_url(Network::Bitcoin),
+            primary = super::super::public_esplora_url(network),
+            connect = super::super::connect_url(network),
         );
         std::fs::write(&p, two_tier).expect("seed");
 
@@ -776,12 +785,12 @@ fallback_token = "jwt-token-here"
 
         assert_eq!(
             esplora.get("addr").and_then(|v| v.as_str()),
-            Some(super::super::public_esplora_url(Network::Bitcoin).as_str()),
+            Some(super::super::public_esplora_url(network).as_str()),
             "primary stays at mempool.space",
         );
         assert_eq!(
             esplora.get("fallback_addr").and_then(|v| v.as_str()),
-            super::super::public_esplora_fallback_url(Network::Bitcoin).as_deref(),
+            Some(public_fallback),
             "fallback must now be blockstream.info",
         );
         assert!(
@@ -792,7 +801,7 @@ fallback_token = "jwt-token-here"
             esplora
                 .get("secondary_fallback_addr")
                 .and_then(|v| v.as_str()),
-            Some(super::super::connect_url(Network::Bitcoin).as_str()),
+            Some(super::super::connect_url(network).as_str()),
             "Connect URL must shift down to secondary_fallback_addr",
         );
         assert_eq!(
@@ -802,6 +811,8 @@ fallback_token = "jwt-token-here"
             Some("jwt-token-here"),
             "JWT must move from fallback_token to secondary_fallback_token",
         );
+        assert!(!migrate_esplora_config(&p).expect("idempotent"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), after);
 
         std::fs::remove_file(&p).ok();
     }
@@ -830,7 +841,7 @@ fallback_token = "jwt-token-here"
     }
 
     /// On a network where blockstream has no public Esplora
-    /// (signet / testnet4 / regtest), Case A still applies but the
+    /// (signet / regtest), Case A still applies but the
     /// result is only two-tier (mempool → Connect), with nothing
     /// in `secondary_fallback`. This matches the previous behaviour
     /// exactly for those networks — we don't synthesise a middle

@@ -55,7 +55,6 @@ pub struct DefineDescriptor {
     /// Only read to decide whether the replay-capability notice applies
     /// (Bitcoin Blake2b); `network` stays the encoding for key work.
     chain: crate::chain::ChainId,
-    use_taproot: bool,
 
     modal: Option<Box<dyn DescriptorEditModal>>,
     signer: Arc<Mutex<Signer>>,
@@ -87,7 +86,6 @@ impl DefineDescriptor {
         Self {
             network,
             chain: crate::chain::ChainId::from(network),
-            use_taproot: false,
             modal: None,
 
             signer,
@@ -138,14 +136,7 @@ impl DefineDescriptor {
     }
 
     fn valid(&self) -> bool {
-        !self.paths.iter().any(|path| {
-            !path.valid()
-                || (self.use_taproot
-                    && path
-                        .keys
-                        .iter()
-                        .any(|k| !k.as_ref().is_some_and(|k| k.source.is_compatible_taproot())))
-        }) && self.paths.len() >= 2
+        self.paths.len() >= 2 && self.paths.iter().all(Path::valid)
     }
 
     fn check_setup(&mut self) {
@@ -567,7 +558,6 @@ impl DefineDescriptor {
         let keys = self.keys();
         SelectKeySource::new_for_chain(
             self.chain,
-            self.use_taproot,
             actual_path,
             keys,
             self.accounts.clone(),
@@ -586,9 +576,6 @@ impl Step for DefineDescriptor {
     fn load_context(&mut self, ctx: &Context) {
         self.chain = ctx.bitcoin_config.chain;
         self.network = ctx.bitcoin_config.network;
-        if self.chain.is_blake2b() {
-            self.use_taproot = false;
-        }
         #[cfg(feature = "mcp-proposals")]
         if let Some(proposal) = &ctx.mcp_proposal {
             if self.paths.is_empty() {
@@ -615,7 +602,6 @@ impl Step for DefineDescriptor {
                     Err(_) => self.error = Some("Wallet preparation expired or its public keys are invalid. Prepare a fresh proposal.".into()),
                 }
             }
-            self.use_taproot = false;
         } else {
             self.load_template(ctx.descriptor_template);
         }
@@ -632,15 +618,6 @@ impl Step for DefineDescriptor {
         match message {
             Message::Close => {
                 self.modal = None;
-            }
-            Message::CreateTaprootDescriptor(use_taproot) => {
-                if use_taproot && self.chain.is_blake2b() {
-                    self.error =
-                        Some("Taproot creation is unavailable for Bitcoin Blake2b".to_string());
-                    return Task::none();
-                }
-                self.use_taproot = use_taproot;
-                self.check_setup();
             }
             Message::DefineDescriptor(message::DefineDescriptor::ChangeTemplate(template)) => {
                 self.descriptor_template = template;
@@ -714,7 +691,7 @@ impl Step for DefineDescriptor {
     }
 
     fn apply(&mut self, ctx: &mut Context) -> bool {
-        if ctx.bitcoin_config.chain != self.chain || (self.chain.is_blake2b() && self.use_taproot) {
+        if ctx.bitcoin_config.chain != self.chain {
             self.error = Some("Descriptor chain or type is unsupported".to_string());
             return false;
         }
@@ -771,11 +748,8 @@ impl Step for DefineDescriptor {
             PathInfo::Multi(self.paths[0].threshold, spending_keys)
         };
 
-        let policy = match if self.use_taproot {
-            CoincubePolicy::new(spending_keys, recovery_paths)
-        } else {
-            CoincubePolicy::new_legacy(spending_keys, recovery_paths)
-        } {
+        // Generate P2WSH for new Vaults. Restore parses the original descriptor separately.
+        let policy = match CoincubePolicy::new_legacy(spending_keys, recovery_paths) {
             Ok(policy) => policy,
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -797,8 +771,6 @@ impl Step for DefineDescriptor {
             DescriptorTemplate::SimpleInheritance => {
                 view::editor::template::inheritance::inheritance_template(
                     progress,
-                    self.use_taproot,
-                    !self.chain.is_blake2b(),
                     &self.paths[0],
                     &self.paths[1],
                     self.valid(),
@@ -807,8 +779,6 @@ impl Step for DefineDescriptor {
             DescriptorTemplate::MultisigSecurity => {
                 view::editor::template::multisig_security_wallet::multisig_security_template(
                     progress,
-                    self.use_taproot,
-                    !self.chain.is_blake2b(),
                     &self.paths[0],
                     &self.paths[1],
                     self.valid(),
@@ -819,8 +789,6 @@ impl Step for DefineDescriptor {
             DescriptorTemplate::ExpandingMultisigInheritanceRecovery => {
                 view::editor::template::multisig_security_wallet::expanding_multisig_inheritance_template(
                     progress,
-                    self.use_taproot,
-                    !self.chain.is_blake2b(),
                     &self.paths[0],
                     &self.paths[1],
                     &self.paths[2],
@@ -830,8 +798,6 @@ impl Step for DefineDescriptor {
             DescriptorTemplate::TwoOfThreeInheritance => {
                 view::editor::template::inheritance::two_of_three_inheritance_template(
                     progress,
-                    self.use_taproot,
-                    !self.chain.is_blake2b(),
                     &self.paths[0],
                     &self.paths[1],
                     self.valid(),
@@ -840,8 +806,6 @@ impl Step for DefineDescriptor {
             DescriptorTemplate::MultisigInheritanceRecovery => {
                 view::editor::template::multisig_security_wallet::multisig_inheritance_recovery_template(
                     progress,
-                    self.use_taproot,
-                    !self.chain.is_blake2b(),
                     &self.paths[0],
                     &self.paths[1],
                     &self.paths[2],
@@ -851,8 +815,6 @@ impl Step for DefineDescriptor {
             DescriptorTemplate::Custom => {
                 view::editor::template::custom::custom_template(
                     progress,
-                    self.use_taproot,
-                    !self.chain.is_blake2b(),
                     &self.paths[0],
                     &mut self.paths[1..]
                         .iter()
@@ -1131,12 +1093,8 @@ mod tests {
         );
     }
 
-    /// Taproot stays refused on Bitcoin Blake2b, whether asked for by message
-    /// or left over in the editor's state. Every key source this enum knows is
-    /// now allowed there (see `creation_gate_on_bitcoin_blake2b_allows_every_key_source`),
-    /// so no source is left to refuse from stale state.
     #[test]
-    fn fork_descriptor_refuses_taproot_messages_and_stale_state() {
+    fn fork_descriptor_opens_border_wallet_wizard() {
         for chain in [
             crate::chain::ChainId::BitcoinBlake2b,
             crate::chain::ChainId::BitcoinBlake2bTestnet4,
@@ -1145,15 +1103,10 @@ mod tests {
             let signer = Arc::new(Mutex::new(
                 Signer::generate(chain.bitcoin_network()).unwrap(),
             ));
-            let mut ctx = Context::new_for_chain(chain, dir.clone(), None, None);
+            let ctx = Context::new_for_chain(chain, dir.clone(), None, None);
             let mut step = DefineDescriptor::new(chain.bitcoin_network(), signer);
-            step.use_taproot = true;
             step.load_context(&ctx);
-            assert!(!step.use_taproot);
             let mut hws = HardwareWallets::new(dir, chain.bitcoin_network());
-            let _ = step.update(&mut hws, Message::CreateTaprootDescriptor(true));
-            assert!(!step.use_taproot);
-            assert!(step.error.is_some());
             let task = step.update(
                 &mut hws,
                 Message::DefineDescriptor(message::DefineDescriptor::OpenBorderWalletWizard(vec![
@@ -1165,14 +1118,6 @@ mod tests {
             assert!(into_stream(task).is_none());
             assert!(step.error.is_none());
             assert!(step.modal.is_some());
-            step.modal = None;
-            step.use_taproot = true;
-            assert!(!step.apply(&mut ctx));
-            assert_eq!(
-                step.error.as_deref(),
-                Some("Descriptor chain or type is unsupported")
-            );
-            assert!(ctx.descriptor.is_none());
         }
     }
 
@@ -1657,12 +1602,8 @@ mod tests {
         });
     }
 
-    /// The descriptor-kind selector round-trips: P2WSH is the default, picking
-    /// Taproot compiles creation output to `tr(...)`, and picking P2WSH back
-    /// returns it to `wsh(...)`. This replaces the no-op assertion that stood
-    /// while creation was P2WSH-only for BIP-110 rule-7 reasons.
     #[tokio::test]
-    async fn test_define_descriptor_kind_round_trips() {
+    async fn test_define_descriptor_creates_p2wsh() {
         let mut ctx = Context::new(
             Network::Signet,
             CoincubeDirectory::new(PathBuf::from_str("/").unwrap()),
@@ -1674,15 +1615,6 @@ mod tests {
             Arc::new(Mutex::new(Signer::generate(Network::Signet).unwrap())),
         ));
         sandbox.load(&ctx).await;
-
-        // P2WSH is the default; the selector moves it and moves it back.
-        sandbox.check(|step| assert!(!step.use_taproot));
-        sandbox.update(Message::CreateTaprootDescriptor(true)).await;
-        sandbox.check(|step| assert!(step.use_taproot));
-        sandbox
-            .update(Message::CreateTaprootDescriptor(false))
-            .await;
-        sandbox.check(|step| assert!(!step.use_taproot));
 
         // Primary key: generated master key.
         sandbox
@@ -1737,29 +1669,13 @@ mod tests {
             .update(SelectKeySource::route(key::SelectKeySourceMessage::Next))
             .await;
 
-        // Left on the default, creation compiles to P2WSH.
         sandbox.check(|step| {
             assert!(step.modal.is_none());
-            assert!(!step.use_taproot);
             assert!((step).apply(&mut ctx));
             let desc = ctx.descriptor.as_ref().unwrap().to_string();
             assert!(
                 desc.starts_with("wsh("),
-                "the default must produce a P2WSH descriptor, got: {}",
-                desc
-            );
-        });
-
-        // Switched to Taproot, the same paths compile to `tr(...)` — the
-        // capability the P2WSH-only period removed from the creation flow.
-        sandbox.update(Message::CreateTaprootDescriptor(true)).await;
-        sandbox.check(|step| {
-            assert!(step.use_taproot);
-            assert!((step).apply(&mut ctx));
-            let desc = ctx.descriptor.as_ref().unwrap().to_string();
-            assert!(
-                desc.starts_with("tr("),
-                "picking Taproot must produce a Taproot descriptor, got: {}",
+                "new Vaults must use a P2WSH descriptor, got: {}",
                 desc
             );
         });

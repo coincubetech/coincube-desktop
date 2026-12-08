@@ -647,6 +647,30 @@ pub async fn update_connect_cache_for_login_with_scrub_epoch(
     .await
 }
 
+fn parse_cache_for_update(
+    file_content: &[u8],
+    guarded: bool,
+) -> Result<ConnectCache, ConnectCacheError> {
+    let cache = if file_content.is_empty() {
+        ConnectCache::default()
+    } else {
+        match serde_json::from_slice::<ConnectCache>(file_content) {
+            Ok(cache) => cache,
+            Err(e) => {
+                if guarded {
+                    return Err(ConnectCacheError::ReadingFile(format!(
+                        "Parsing guarded Connect cache: {e}"
+                    )));
+                }
+                tracing::warn!("Something wrong with Connect cache file: {:?}", e);
+                tracing::warn!("Connect cache file is reset");
+                ConnectCache::default()
+            }
+        }
+    };
+    Ok(cache)
+}
+
 async fn update_connect_cache_inner(
     network_dir: &NetworkDirectory,
     current_tokens: &AccessTokenResponse,
@@ -694,23 +718,7 @@ async fn update_connect_cache_inner(
         .await
         .map_err(|e| ConnectCacheError::ReadingFile(format!("Reading file content: {}", e)))?;
 
-    let mut cache = if file_content.is_empty() {
-        ConnectCache::default()
-    } else {
-        match serde_json::from_slice::<ConnectCache>(&file_content) {
-            Ok(cache) => cache,
-            Err(e) => {
-                if guard.is_some() {
-                    return Err(ConnectCacheError::ReadingFile(format!(
-                        "Parsing guarded Connect cache: {e}"
-                    )));
-                }
-                tracing::warn!("Something wrong with Connect cache file: {:?}", e);
-                tracing::warn!("Connect cache file is reset");
-                ConnectCache::default()
-            }
-        }
-    };
+    let mut cache = parse_cache_for_update(&file_content, guard.is_some())?;
 
     let guarded = guard.is_some();
     validate_cache_update_guard(&cache, email, guard)?;
@@ -753,6 +761,14 @@ async fn update_connect_cache_inner(
         .set_len(content.len() as u64)
         .await
         .map_err(|e| ConnectCacheError::WritingFile(format!("Failed to truncate file: {}", e)))?;
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    crate::qa_recovery_controls::publish_active_connect_issuer(
+        network_dir.path(),
+        cache
+            .active_account()
+            .map(|account| account.tokens.access_token.as_str()),
+    );
 
     Ok(tokens)
 }
@@ -1061,6 +1077,13 @@ async fn clear_tokens_locked(
         .set_len(content.len() as u64)
         .await
         .map_err(|e| ConnectCacheError::WritingFile(format!("Failed to truncate file: {}", e)))?;
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    crate::qa_recovery_controls::publish_active_connect_issuer(
+        network_dir.path(),
+        cache
+            .active_account()
+            .map(|account| account.tokens.access_token.as_str()),
+    );
     Ok(true)
 }
 

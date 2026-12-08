@@ -55,6 +55,19 @@ impl App {
         )
     }
 
+    /// Backup › Advanced › Vault descriptor. Reads the loaded Vault and
+    /// touches no Recovery Kit record.
+    pub(super) fn route_vault_descriptor(
+        &mut self,
+        msg: view::VaultDescriptorMessage,
+    ) -> Task<Message> {
+        crate::app::state::settings::vault_descriptor::update(
+            &mut self.panels.global_settings.vault_descriptor,
+            msg,
+            self.wallet.as_deref(),
+        )
+    }
+
     pub(super) fn route_recovery_alerts(
         &mut self,
         msg: view::RecoveryAlertsMessage,
@@ -255,5 +268,76 @@ impl App {
                     .to_string(),
             ))),
         }
+    }
+}
+
+/// Vault creation's "Update your Recovery Kit" (CDSK-34).
+impl App {
+    /// Offer "Update your Recovery Kit" over the Vault this Cube has just
+    /// gained, when a kit doesn't hold it yet. Called once, on the Vault's
+    /// first open after Create Vault. The Vault is already created and
+    /// running; the step only adds to the Cube's kits.
+    pub fn open_vault_kit_update(&mut self) {
+        if self.vault_kit.is_some() {
+            return;
+        }
+        let Some(wallet) = self.wallet.as_deref() else {
+            return;
+        };
+        self.vault_kit = vault_kit::VaultKit::offer(&self.cube_settings, wallet).map(Box::new);
+    }
+
+    fn vault_kit_tier(&self) -> settings::global::AccountTier {
+        use settings::global::GlobalSettings;
+        GlobalSettings::load_account_tier(&GlobalSettings::path(&self.cache.datadir_path))
+    }
+
+    pub(super) fn route_vault_kit(&mut self, msg: vault_kit::VaultKitMessage) -> Task<Message> {
+        let client = self.authenticated_coincube_client();
+        let account = client
+            .as_ref()
+            .and(self.panels.connect.account.user.as_ref())
+            .map(|user| user.id);
+        let server_cube_id = self.panels.connect.cube.server_cube_id;
+        let tier = self.vault_kit_tier();
+        let Some(kit) = self.vault_kit.as_mut() else {
+            return Task::none();
+        };
+        let task = kit.update(
+            msg,
+            &vault_kit::VaultKitContext {
+                cache: &self.cache,
+                cube: &self.cube_settings,
+                client,
+                account,
+                server_cube_id,
+                tier,
+            },
+        );
+        if kit.closed() {
+            // Skipped or done: back to the Vault. Whatever was saved is
+            // already recorded; a skip wrote nothing.
+            self.vault_kit = None;
+        }
+        task
+    }
+
+    pub(super) fn vault_kit_view(&self) -> Option<Element<'_, view::Message>> {
+        let kit = self.vault_kit.as_deref()?;
+        let connect_able = matches!(
+            self.vault_kit_tier(),
+            settings::global::AccountTier::Pro | settings::global::AccountTier::Estate
+        ) && self.authenticated_coincube_client().is_some()
+            && self.panels.connect.cube.server_cube_id.is_some();
+        Some(kit.view(
+            &self.cube_settings.name,
+            self.cube_settings.network,
+            self.vault_kit_tier(),
+            connect_able,
+            matches!(
+                self.cache.theme_mode,
+                coincube_ui::theme::palette::ThemeMode::Light
+            ),
+        ))
     }
 }
