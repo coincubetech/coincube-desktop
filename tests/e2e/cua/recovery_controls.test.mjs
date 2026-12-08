@@ -310,3 +310,35 @@ test('waits through a normal native foreground tick after the picker appears', a
   }), select, clocks), /UNVERIFIED/);
   assert.equal(elapsed, 400);
 });
+
+
+test('a late foreground receipt cannot extend the native picker deadline', async () => {
+  let elapsed = 0;
+  await assert.rejects(waitForNativeKitPicker(async () => 17, async () => {
+    elapsed = 4001;
+    return {written_unix_ms: elapsed, captured_unix_ms: elapsed, owns_foreground: true,
+      layout: {stage: 'restore_kit_file', chain: 'testnet4'}};
+  }, value => value, {
+    wallNow: () => elapsed,
+    monotonicNow: () => elapsed,
+    pause: async milliseconds => { elapsed += milliseconds; },
+  }), /GUI_RECOVERY_NATIVE_PICKER_UNVERIFIED/);
+});
+
+test('a modal that changes during the native foreground wait refuses input', async () => {
+  let elapsed = 0;
+  let obsolete = false;
+  const observe = async () => (obsolete ? null : 17);
+  const select = target => { if (target === null) throw Error('picker changed'); return target; };
+  const sample = async () => {
+    if (elapsed >= 400) obsolete = true;
+    const captured = obsolete ? elapsed : 0;
+    return {written_unix_ms: captured, captured_unix_ms: captured, owns_foreground: true,
+      layout: {stage: 'restore_kit_file', chain: 'testnet4'}};
+  };
+  await assert.rejects(waitForNativeKitPicker(observe, sample, select, {
+    wallNow: () => elapsed,
+    monotonicNow: () => elapsed,
+    pause: async milliseconds => { elapsed += milliseconds; },
+  }), /picker changed/);
+});

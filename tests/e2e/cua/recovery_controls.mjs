@@ -174,11 +174,14 @@ export async function waitForNativeKitPicker(observe, sample, select, {
   pause = delay,
 } = {}) {
   const deadline = monotonicNow() + FOREGROUND_WAIT_MS;
+  function requirePickerOwner(receipt) {
+    requireControl(receipt.owns_foreground && receipt.layout.stage === 'restore_kit_file' &&
+      receipt.layout.chain === 'testnet4');
+  }
   while (monotonicNow() < deadline) {
     const ax = await observe();
-    let target;
     try {
-      target = select(ax);
+      select(ax);
     } catch {
       await pause(OBSERVATION_POLL_MS);
       continue;
@@ -186,10 +189,17 @@ export async function waitForNativeKitPicker(observe, sample, select, {
     const checkedAt = wallNow();
     while (monotonicNow() < deadline) {
       const receipt = await sample();
+      if (monotonicNow() >= deadline) break;
       if (receipt.captured_unix_ms > checkedAt) {
-        requireControl(receipt.owns_foreground && receipt.layout.stage === 'restore_kit_file' &&
-          receipt.layout.chain === 'testnet4');
-        if (freshForeground(receipt, checkedAt, wallNow())) return target;
+        requirePickerOwner(receipt);
+        if (freshForeground(receipt, checkedAt, wallNow())) {
+          // The panel may have changed while waiting for another native tick.
+          const target = select(await observe());
+          const latest = await sample();
+          if (monotonicNow() >= deadline) break;
+          requirePickerOwner(latest);
+          if (freshForeground(latest, checkedAt, wallNow())) return target;
+        }
       }
       await pause(OBSERVATION_POLL_MS);
     }
