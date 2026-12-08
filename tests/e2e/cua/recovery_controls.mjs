@@ -174,11 +174,20 @@ function nativeKitOpenPanel(ax) {
   return panel;
 }
 
+function axAttribute(tail, key) {
+  if (typeof tail !== 'string') return undefined;
+  const prefix = `${key}: `;
+  const matches = tail.split(/, (?=[A-Z][A-Za-z0-9]*: |[dD][iI][sS][aA][bB][lL][eE][dD](?:, |$))/)
+    .filter(part => part.startsWith(prefix))
+    .map(part => part.slice(prefix.length));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 export function nativeOpenSelection(ax, file) {
   const panel = nativeKitOpenPanel(ax);
   const rows = panel.split('\n').filter(line => /^\s+\d+ text field \(selected(?:, settable)?\)/.test(line));
-  const match = rows[0]?.match(/\) URL: ([^,]+)(?:,|$)/);
-  requireControl(rows.length === 1 && match?.[1] === pathToFileURL(file).href);
+  const tail = rows[0] && /^\s+\d+ text field \(selected(?:, settable)?\) (.+)$/.exec(rows[0])?.[1];
+  requireControl(rows.length === 1 && axAttribute(tail, 'URL') === pathToFileURL(file).href);
   return nativeExportControl(panel, 'OKButton', 'button');
 }
 
@@ -188,9 +197,9 @@ export function nativeKitPathField(ax, expectedPath) {
   const panel = nativeModal(parent, 'GoToWindow', 'sheet', sheet);
   const index = nativeExportControl(panel, 'PathTextField', 'text field');
   if (expectedPath !== undefined) {
-    const row = panel.split('\n').find(line => line.trimStart().startsWith(`${index} text field `));
-    const value = row?.match(/(?:^|, | )Value: (.*), ID: PathTextField(?:,|$)/)?.[1];
-    requireControl(value === expectedPath);
+    const rows = panel.split('\n').filter(line => line.trimStart().startsWith(`${index} text field `));
+    const tail = rows.length === 1 ? /^\s*\d+ text field (?:\([^)]*\) )?(.+)$/.exec(rows[0])?.[1] : undefined;
+    requireControl(axAttribute(tail, 'ID') === 'PathTextField' && axAttribute(tail, 'Value') === expectedPath);
   }
   return index;
 }
@@ -208,6 +217,7 @@ export async function waitForNativeKitPicker(observe, sample, select, {
   }
   while (monotonicNow() < deadline) {
     const ax = await observe();
+    if (monotonicNow() >= deadline) break;
     try {
       select(ax);
     } catch {
@@ -223,10 +233,21 @@ export async function waitForNativeKitPicker(observe, sample, select, {
         if (freshForeground(receipt, checkedAt, wallNow())) {
           // The panel may have changed while waiting for another native tick.
           const target = select(await observe());
-          const latest = await sample();
+          if (monotonicNow() >= deadline) break;
+          const confirmedAt = wallNow();
+          let latest = await sample();
           if (monotonicNow() >= deadline) break;
           requirePickerOwner(latest);
           if (freshForeground(latest, checkedAt, wallNow())) return target;
+          while (monotonicNow() < deadline) {
+            await pause(OBSERVATION_POLL_MS);
+            if (monotonicNow() >= deadline) break;
+            latest = await sample();
+            if (monotonicNow() >= deadline) break;
+            requirePickerOwner(latest);
+            if (freshForeground(latest, confirmedAt, wallNow())) return target;
+          }
+          break;
         }
       }
       await pause(OBSERVATION_POLL_MS);

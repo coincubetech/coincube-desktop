@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { freshForeground, matchesProtectedSpend, nativeExportControl, nativeKitPathField, nativeOpenSelection, nativeSavePanel, observedAfterAction, observedTransition, requestFixtureActivation, sameProtectedKit, validReceipt, waitForForeground, waitForNativeKitPicker } from './recovery_controls.mjs';
 
@@ -429,6 +430,17 @@ test('requires the exact selected file in the native Open sheet', () => {
   assert.throws(() => nativeOpenSelection(ax.replace(' URL: ', ' Description: URL: '), kit));
   assert.throws(() => nativeOpenSelection(ax + '\n  79 sheet ID: GoToWindow', kit));
 
+  const commaKit = '/private/tmp/case, 1/testnet4/gui-full.cubekit';
+  const commaUrl = pathToFileURL(commaKit).href;
+  const openPanel = body => ['Window: "Open", App: COINCUBE QA.', '0 sheet ID: open-panel', body, '  78 button Open, ID: OKButton'].join('\n');
+  assert.equal(nativeOpenSelection(openPanel(`  37 text field (selected, settable) URL: ${commaUrl}, Value: gui-full.cubekit`), commaKit), 78);
+  assert.equal(nativeOpenSelection(openPanel(`  37 text field (selected, settable) ID: NameField, URL: ${commaUrl}, Value: gui-full.cubekit`), commaKit), 78);
+  assert.equal(nativeOpenSelection(openPanel(`  37 text field (selected, settable) Value: gui-full.cubekit, URL: ${commaUrl}`), commaKit), 78);
+  const tightCommaKit = '/private/tmp/case,1/testnet4/gui-full.cubekit';
+  const tightCommaUrl = pathToFileURL(tightCommaKit).href;
+  assert.equal(nativeOpenSelection(openPanel(`  37 text field (selected) ID: NameField, URL: ${tightCommaUrl}, Value: gui-full.cubekit`), tightCommaKit), 78);
+  assert.throws(() => nativeOpenSelection(openPanel(`  37 text field (selected, settable) URL: ${commaUrl.replace(',', '%2C')}, Value: gui-full.cubekit`), commaKit));
+  assert.throws(() => nativeOpenSelection(openPanel(`  37 text field (selected, settable) URL: file:///private/tmp/other/gui-full.cubekit, Value: gui-full.cubekit, URL: ${commaUrl}`), commaKit));
 });
 
 
@@ -437,6 +449,14 @@ test('Go To Folder uses one field inside the bound sheet and reads back the exac
   const field = `2 text field (settable) Value: ${kit}, ID: PathTextField`;
   const sheet = ['Window: "", App: COINCUBE QA.', '0 sheet ID: GoToWindow'].join('\n');
   assert.equal(nativeKitPathField(sheet + '\n  ' + field, kit), 2);
+  assert.equal(nativeKitPathField(sheet + `\n  2 text field (settable) ID: PathTextField, Value: ${kit}`, kit), 2);
+  assert.equal(nativeKitPathField(sheet + `\n  2 text field (settable) ID: PathTextField, Value: ${kit}, Placeholder: Path`, kit), 2);
+  assert.equal(nativeKitPathField(sheet + `\n  2 text field ID: PathTextField, Value: ${kit}`, kit), 2);
+  const commaKit = '/private/tmp/case, 1/testnet4/gui-full.cubekit';
+  assert.equal(nativeKitPathField(sheet + `\n  2 text field (settable) ID: PathTextField, Value: ${commaKit}`, commaKit), 2);
+  assert.equal(nativeKitPathField(sheet + `\n  2 text field (settable) Value: ${commaKit}, ID: PathTextField`, commaKit), 2);
+  assert.throws(() => nativeKitPathField(sheet + `\n  2 text field (settable) ID: PathTextField, Description: Value: ${kit}`, kit));
+  assert.throws(() => nativeKitPathField(sheet + `\n  2 text field (settable) ID: PathTextField, Value: /other, Value: ${kit}`, kit));
   assert.throws(() => nativeKitPathField(sheet + '\n' + field, kit));
   assert.throws(() => nativeKitPathField(sheet + '\n  ' + field.replace(kit, kit + '.wrong'), kit));
   assert.throws(() => nativeKitPathField(sheet + '\n  ' + field + '\n  ' + field.replace('2 ', '3 '), kit));
@@ -510,4 +530,83 @@ test('a modal that changes during the native foreground wait refuses input', asy
     monotonicNow: () => elapsed,
     pause: async milliseconds => { elapsed += milliseconds; },
   }), /picker changed/);
+});
+
+test('waits for a post-AX foreground tick when observe exceeds the sample age cap', async () => {
+  let elapsed = 0;
+  let observations = 0;
+  const observe = async () => {
+    observations++;
+    elapsed += 200;
+    return 17;
+  };
+  const sample = async () => {
+    const tick = Math.floor(elapsed / 400) * 400;
+    return {
+      written_unix_ms: tick,
+      captured_unix_ms: tick,
+      owns_foreground: true,
+      layout: {stage: 'restore_kit_file', chain: 'testnet4'},
+    };
+  };
+  const target = await waitForNativeKitPicker(observe, sample, value => value, {
+    wallNow: () => elapsed,
+    monotonicNow: () => elapsed,
+    pause: async milliseconds => { elapsed += milliseconds; },
+  });
+  assert.equal(target, 17);
+  assert.equal(observations, 2);
+  assert.equal(elapsed, 800);
+});
+
+test('rejects promptly if foreground drops or ticks stall during post-AX picker confirmation', async () => {
+  let droppedElapsed = 0;
+  await assert.rejects(
+    waitForNativeKitPicker(
+      async () => { droppedElapsed += 200; return 17; },
+      async () => {
+        const tick = Math.floor(droppedElapsed / 400) * 400;
+        return {
+          written_unix_ms: tick,
+          captured_unix_ms: tick,
+          owns_foreground: droppedElapsed < 640,
+          layout: {stage: 'restore_kit_file', chain: 'testnet4'},
+        };
+      },
+      value => value,
+      {
+        wallNow: () => droppedElapsed,
+        monotonicNow: () => droppedElapsed,
+        pause: async milliseconds => { droppedElapsed += milliseconds; },
+      },
+    ),
+    /GUI_RECOVERY_PUBLIC_CONTROL_UNVERIFIED/,
+  );
+  assert.equal(droppedElapsed, 640);
+
+  let stalledElapsed = 0;
+  let stalledObservations = 0;
+  await assert.rejects(
+    waitForNativeKitPicker(
+      async () => { stalledObservations++; stalledElapsed += 200; return 17; },
+      async () => {
+        const tick = stalledElapsed >= 400 ? 400 : 0;
+        return {
+          written_unix_ms: tick,
+          captured_unix_ms: tick,
+          owns_foreground: true,
+          layout: {stage: 'restore_kit_file', chain: 'testnet4'},
+        };
+      },
+      value => value,
+      {
+        wallNow: () => stalledElapsed,
+        monotonicNow: () => stalledElapsed,
+        pause: async milliseconds => { stalledElapsed += milliseconds; },
+      },
+    ),
+    /GUI_RECOVERY_NATIVE_PICKER_UNVERIFIED/,
+  );
+  assert.equal(stalledObservations, 2);
+  assert.equal(stalledElapsed, 4000);
 });
