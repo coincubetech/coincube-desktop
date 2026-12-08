@@ -29,7 +29,6 @@ fn fixed_recovery_path<'a>(
     color: iced::Color,
     title: &'static str,
     key_label: &'static str,
-    use_taproot: bool,
     prerequisite_keys: &[Option<Key>],
 ) -> Element<'a, Message> {
     path(
@@ -44,17 +43,7 @@ fn fixed_recovery_path<'a>(
             .enumerate()
             .map(|(index, key)| {
                 if let Some(key) = key {
-                    defined_key(
-                        &key.name,
-                        color,
-                        key_label.to_string(),
-                        if use_taproot && !key.source.is_compatible_taproot() {
-                            Some("This device does not support Taproot")
-                        } else {
-                            None
-                        },
-                        true,
-                    )
+                    defined_key(&key.name, color, key_label.to_string(), true)
                 } else {
                     undefined_key(
                         color,

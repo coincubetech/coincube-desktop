@@ -62,7 +62,6 @@ pub enum Message {
         Option<settings::WalletId>,
         Result<Option<settings::WalletSettings>, Error>,
     ),
-    CreateTaprootDescriptor(bool),
     FocusAction(iced::advanced::widget::Id),
     SelectDescriptorTemplate(context::DescriptorTemplate),
     SelectBitcoindType(SelectBitcoindTypeMsg),
