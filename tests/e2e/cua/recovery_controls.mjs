@@ -168,8 +168,14 @@ function nativeModal(ax, id, roles, index = 0) {
   return [lines.find(line => line.startsWith('Window: ')), ...lines.slice(root, end)].join('\n');
 }
 
-export function nativeOpenSelection(ax, file) {
+function nativeKitOpenPanel(ax) {
   const panel = nativeModal(ax, 'open-panel', ['standard window', 'sheet']);
+  requireControl(!panel.split('\n').some(line => /^[ \t]+\d+ sheet\b.* ID: GoToWindow(?:,|$)/.test(line)));
+  return panel;
+}
+
+export function nativeOpenSelection(ax, file) {
+  const panel = nativeKitOpenPanel(ax);
   const rows = panel.split('\n').filter(line => /^\s+\d+ text field \(selected(?:, settable)?\)/.test(line));
   const match = rows[0]?.match(/\) URL: ([^,]+)(?:,|$)/);
   requireControl(rows.length === 1 && match?.[1] === pathToFileURL(file).href);
@@ -411,7 +417,7 @@ export async function bindPublicRecoveryControls({cua, profile, pid}) {
       requireControl(before?.layout.controls[role]?.focused === true);
       fileSelectionAttempted = true;
       await app.pressKey('Return');
-      await picker(ax => nativeModal(ax, 'open-panel', ['sheet', 'standard window']));
+      await picker(nativeKitOpenPanel);
       await app.pressKey('super+shift+g');
       await app.setValue(await picker(ax => nativeKitPathField(ax)), file);
       await picker(ax => nativeKitPathField(ax, file));

@@ -427,6 +427,7 @@ test('requires the exact selected file in the native Open sheet', () => {
   assert.throws(() => nativeOpenSelection(ax + '\n' + row, kit));
   assert.throws(() => nativeOpenSelection(ax.replace('  78 button', '78 button'), kit));
   assert.throws(() => nativeOpenSelection(ax.replace(' URL: ', ' Description: URL: '), kit));
+  assert.throws(() => nativeOpenSelection(ax + '\n  79 sheet ID: GoToWindow', kit));
 
 });
 
