@@ -867,6 +867,39 @@ pub fn duress_tier1_gate_blocked(cubes: Option<&[DuressCube]>) -> bool {
     cubes.is_none_or(duress_gate_blocked)
 }
 
+/// Whether turning on "Scrub real Vaults on decoy unlock" must be refused
+/// for this device. The scrub crypto-shreds every Cube on this device except
+/// the Decoy Cube, so each of those needs a complete Recovery Kit first, or
+/// its seed is gone for good. Unlike the enrollment gate, a vaultless Cube
+/// counts too: its seed is destroyed all the same.
+///
+/// `local_cubes` is this device's Cubes (the arm form's candidates), so a
+/// Cube created after enrollment is covered. Fails closed when the checklist
+/// hasn't loaded, or when a local Cube is missing from it.
+pub fn duress_scrub_kit_gate_blocked(
+    cubes: Option<&[DuressCube]>,
+    local_cubes: &[DecoyCandidate],
+    decoy_cube_id: &str,
+) -> bool {
+    let Some(cubes) = cubes else {
+        return true;
+    };
+    local_cubes
+        .iter()
+        .filter(|local| local.cube_id != decoy_cube_id)
+        .any(|local| {
+            !cubes.iter().any(|c| {
+                c.uuid.as_deref() == Some(local.cube_id.as_str())
+                    && c.completeness() == CubeBackupCompleteness::Complete
+            })
+        })
+}
+
+/// Shown when the scrub is refused by [`duress_scrub_kit_gate_blocked`].
+pub const DURESS_SCRUB_NEEDS_KIT: &str = "Make a Recovery Kit for each of your other Cubes before \
+     turning on scrubbing. Scrubbing erases those Cubes from this device, and without a Kit their \
+     Master Seed Phrase can't be recovered.";
+
 /// State for the Contacts section within ConnectAccountPanel.
 pub struct ContactsState {
     pub step: ContactsStep,
@@ -7038,7 +7071,8 @@ impl ConnectAccountPanel {
             error: None,
             attempt: 0,
         });
-        iced::Task::none()
+        // The scrub Kit check reads this checklist, so make it current.
+        self.reload_duress_cubes()
     }
 
     fn submit_duress_local_arm(&mut self) -> iced::Task<Message> {
@@ -7084,6 +7118,18 @@ impl ConnectAccountPanel {
             arm.error = Some("Select a Decoy Cube before arming this device.".to_string());
             return iced::Task::none();
         };
+        // Robert's decision (Dec 8): refuse the scrub, rather than arm it,
+        // while any other Cube on this device lacks a complete Recovery Kit.
+        if arm.scrub_real_vaults_on_decoy
+            && duress_scrub_kit_gate_blocked(
+                self.duress_cubes.as_deref(),
+                &arm.decoy_candidates,
+                &decoy_cube_id,
+            )
+        {
+            arm.error = Some(DURESS_SCRUB_NEEDS_KIT.to_string());
+            return self.reload_duress_cubes();
+        }
         let Some(root) = root_opt else {
             arm.error = Some(
                 "COINCUBE Desktop can't read its data folder right now. Restart the app and try \
@@ -11584,6 +11630,69 @@ mod duress_enroll_tests {
             duress_kit_halves(&kit_status(false, false, &["mystery"])),
             (false, false)
         );
+    }
+
+    fn scrub_gate_cube(uuid: &str, has_vault: bool, halves: (bool, bool)) -> DuressCube {
+        DuressCube {
+            server_id: 1,
+            uuid: Some(uuid.to_string()),
+            name: uuid.to_string(),
+            has_recovery_kit: halves.0 || halves.1,
+            halves: Some(halves),
+            has_vault: Some(has_vault),
+            is_passkey: Some(false),
+            local: true,
+        }
+    }
+
+    fn scrub_gate_local(cube_id: &str) -> DecoyCandidate {
+        DecoyCandidate {
+            cube_id: cube_id.to_string(),
+            name: cube_id.to_string(),
+            has_vault: false,
+            is_passkey: false,
+            pin_protected: true,
+        }
+    }
+
+    #[test]
+    fn scrub_is_refused_until_every_other_local_cube_has_a_complete_kit() {
+        let local = [scrub_gate_local("decoy"), scrub_gate_local("real")];
+
+        // The checklist hasn't loaded: fail closed.
+        assert!(duress_scrub_kit_gate_blocked(None, &local, "decoy"));
+
+        // A Real Vault Cube with only its seed backed up: refused.
+        let cubes = [scrub_gate_cube("real", true, (true, false))];
+        assert!(duress_scrub_kit_gate_blocked(Some(&cubes), &local, "decoy"));
+
+        // A vaultless Real Cube with no Kit is refused too (the enrollment
+        // gate lets it through, but the scrub would still erase its seed).
+        let cubes = [scrub_gate_cube("real", false, (false, false))];
+        assert!(duress_scrub_kit_gate_blocked(Some(&cubes), &local, "decoy"));
+
+        // A local Cube missing from the checklist can't be checked: refused.
+        assert!(duress_scrub_kit_gate_blocked(Some(&[]), &local, "decoy"));
+
+        // Complete Kits on every other Cube: allowed. The Decoy Cube itself
+        // is never scrubbed, so its Kit doesn't matter.
+        let cubes = [
+            scrub_gate_cube("real", true, (true, true)),
+            scrub_gate_cube("decoy", false, (false, false)),
+        ];
+        assert!(!duress_scrub_kit_gate_blocked(
+            Some(&cubes),
+            &local,
+            "decoy"
+        ));
+
+        // A vaultless Real Cube needs only its seed.
+        let cubes = [scrub_gate_cube("real", false, (true, false))];
+        assert!(!duress_scrub_kit_gate_blocked(
+            Some(&cubes),
+            &local,
+            "decoy"
+        ));
     }
 
     /// A registered recipient with nothing sealed carries no restorable
