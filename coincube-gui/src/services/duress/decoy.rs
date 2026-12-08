@@ -189,88 +189,65 @@ const NON_CHAIN_ROOT_DIRS: &[&str] = &[
     "connect",
 ];
 
-/// Verified against the live catalog before its Real Cube secrets were shredded.
-pub(crate) struct SelectiveShred {
-    decoy_chain: ChainId,
-    decoy_settings: CubeSettings,
-    decoy_master_seed_name: Option<String>,
-    decoy_fp: coincube_core::miniscript::bitcoin::bip32::Fingerprint,
-    shred_report: CryptoShredReport,
-    discovery_incomplete: bool,
-}
-
-/// Both the immediate shred and every filesystem scrub (including recovery)
-/// must recheck the Decoy: a Vault can acquire a separate local signer after
-/// the slots were sealed. Deleting that signer would make a subsequent
-/// eligibility check falsely pass.
-pub(crate) fn shred_for_decoy_scrub(
-    root: &Path,
-    decoy_cube_id: &str,
-    extra_known_cube_ids: &[String],
-    shredder: &dyn KeystoreShredder,
-) -> Result<SelectiveShred, String> {
-    let (decoy_chain, decoy_settings) = find_decoy_cube(root, decoy_cube_id)
-        .filter(|(chain, cube)| *chain == cube.network)
-        .ok_or_else(|| "Could not locate the Decoy Cube in its chain's catalog.".to_string())?;
-    let decoy_loc = unlock::CubeLocation::new(root, &decoy_settings);
-    let decoy_master_seed_name = unlock::master_seed_path(&decoy_loc)
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-    let decoy_fp = decoy_settings
-        .master_signer_fingerprint
-        .or_else(|| {
-            decoy_master_seed_name
-                .as_deref()
-                .and_then(|name| MnemonicFileName::from_str(name).ok())
-                .map(|parsed| parsed.fingerprint)
-        })
-        .ok_or_else(|| "Could not identify the Decoy Cube's master signer.".to_string())?;
-    validate_direct_signers(root, &decoy_settings, decoy_fp)?;
-    let (shred_report, discovery_incomplete) =
-        crypto_shred_real_cubes(root, Some(decoy_cube_id), extra_known_cube_ids, shredder);
-    Ok(SelectiveShred {
-        decoy_chain,
-        decoy_settings,
-        decoy_master_seed_name,
-        decoy_fp,
-        shred_report,
-        discovery_incomplete,
-    })
-}
-
-/// Selectively crypto-shreds and scrubs Real Cubes only after verifying the
-/// Decoy Cube and its signers. An incomplete report retains the recovery
-/// markers for a later pass.
+/// Shred the OS secrets of known Real Cubes by Cube ID immediately. The
+/// filesystem scrub additionally requires a verified Decoy signer inventory.
 pub fn scrub_real_cubes_preserving_decoy(
     root: &Path,
     decoy_cube_id: &str,
     extra_known_cube_ids: &[String],
     shredder: &dyn KeystoreShredder,
 ) -> SelectiveScrubReport {
+    // 1. Always crypto-shred all non-decoy Cubes FIRST so their v3 seeds are
+    //    cryptographically unrecoverable immediately, even if local settings
+    //    cannot be read or power is pulled mid-scrub.
+    let (shred_report, discovery_incomplete) =
+        crypto_shred_real_cubes(root, Some(decoy_cube_id), extra_known_cube_ids, shredder);
+
     let mut report = SelectiveScrubReport {
-        shred_report: CryptoShredReport::default(),
+        shred_report,
         scrubbed_paths: Vec::new(),
         preserved_decoy_cube_id: decoy_cube_id.to_string(),
-        incomplete: false,
+        incomplete: discovery_incomplete,
         errors: Vec::new(),
     };
-    let SelectiveShred {
-        decoy_chain,
-        decoy_settings,
-        decoy_master_seed_name,
-        decoy_fp,
-        shred_report,
-        discovery_incomplete,
-    } = match shred_for_decoy_scrub(root, decoy_cube_id, extra_known_cube_ids, shredder) {
-        Ok(shred) => shred,
-        Err(reason) => {
-            report.incomplete = true;
-            report.errors.push(reason);
-            return report;
-        }
+
+    // 2. Locate the Decoy Cube's chain + metadata before deleting any files.
+    let Some((decoy_chain, decoy_settings)) =
+        find_decoy_cube(root, decoy_cube_id).filter(|(chain, cube)| *chain == cube.network)
+    else {
+        report.incomplete = true;
+        report.errors.push(
+            "decoy cube not found in settings.json; skipping filesystem scrub to protect decoy"
+                .to_string(),
+        );
+        return report;
     };
-    report.shred_report = shred_report;
-    report.incomplete = discovery_incomplete;
+
+    // Collect every file/directory identity belonging to the Decoy Cube.
+    let decoy_loc = unlock::CubeLocation::new(root, &decoy_settings);
+    let decoy_master_seed_name = unlock::master_seed_path(&decoy_loc)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     let decoy_slot_name = decoy_settings.duress_slot_file.clone();
+    let decoy_fp = decoy_settings.master_signer_fingerprint.or_else(|| {
+        decoy_master_seed_name
+            .as_deref()
+            .and_then(|name| MnemonicFileName::from_str(name).ok())
+            .map(|parsed| parsed.fingerprint)
+    });
+    // A Vault may acquire another local signer after enrollment. Until its
+    // signer inventory is verified, leave every file in place for recovery.
+    let Some(decoy_fp) = decoy_fp else {
+        report.incomplete = true;
+        report
+            .errors
+            .push("Could not identify the Decoy Cube's master signer.".into());
+        return report;
+    };
+    if let Err(reason) = validate_direct_signers(root, &decoy_settings, decoy_fp) {
+        report.incomplete = true;
+        report.errors.push(reason);
+        return report;
+    }
     let decoy_wallet_is_legacy = decoy_settings
         .vault_wallet_id
         .as_ref()
@@ -868,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn an_armed_decoy_that_gains_a_local_vault_signer_defers_shred_and_recovery() {
+    fn changed_decoy_signers_preserve_files_while_real_keystore_secrets_are_shredded() {
         use crate::app::settings::WalletId;
         use coincube_core::descriptors::CoincubeDescriptor;
         use coincube_core::miniscript::bitcoin::{
@@ -949,7 +926,6 @@ mod tests {
         journal.mark_pending_selective("").unwrap();
         let shredder = RecordingShredder::new();
 
-        assert!(shred_for_decoy_scrub(root, &decoy.id, &state.armed_cube_ids, &shredder).is_err());
         let scrub =
             scrub_real_cubes_preserving_decoy(root, &decoy.id, &state.armed_cube_ids, &shredder);
         assert!(!scrub.is_clean());
@@ -957,7 +933,13 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.contains("separate local signing key")));
-        assert!(shredder.calls().is_empty());
+        assert_eq!(shredder.calls(), vec![real.id.clone()]);
+        assert_eq!(scrub.shred_report.shredded_cube_ids, vec![real.id.clone()]);
+        assert_eq!(
+            scrub.shred_report.preserved_cube_ids,
+            vec![decoy.id.clone()]
+        );
+        assert!(scrub.scrubbed_paths.is_empty());
         let (screen, _) = crate::gui::tab::State::new(data, Some(Network::Regtest));
         assert!(matches!(screen, crate::gui::tab::State::Home(_)));
         assert_eq!(std::fs::read(hot_seed).unwrap(), ciphertext);
@@ -1229,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_decoy_defers_the_entire_selective_scrub() {
+    fn scrub_fails_safe_when_decoy_not_found_and_still_shreds_extra_real_cubes() {
         let root = temp_dir("missing-decoy");
         let seed_path = root.join("bitcoin").join("mnemonics").join("some-seed.txt");
         let spark_path = root.join("spark").join("22222222").join("spark.db");
@@ -1247,7 +1229,13 @@ mod tests {
         assert!(report.incomplete);
         assert!(!report.is_clean());
         assert!(!report.errors.is_empty());
-        assert!(shredder.calls().is_empty());
+        // Crypto-shred still ran on all real cubes while strictly preserving decoy!
+        assert_eq!(shredder.calls(), vec!["real-armed-1", "real-armed-2"]);
+        assert_eq!(
+            report.shred_report.preserved_cube_ids,
+            vec!["missing-decoy"]
+        );
+        // mnemonics/ and spark/ were NOT blindly wiped!
         assert!(seed_path.exists());
         assert!(spark_path.exists());
 
