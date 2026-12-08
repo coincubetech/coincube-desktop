@@ -635,6 +635,7 @@ pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
 /// so NTFS flushes the rename metadata as well as the already-synced contents.
 #[cfg(windows)]
 pub(crate) fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+    use std::convert::TryFrom;
     use std::mem::{offset_of, size_of, size_of_val};
     use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
     use windows::{
