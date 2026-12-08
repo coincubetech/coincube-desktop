@@ -479,6 +479,9 @@ pub enum Message {
     /// One message from the live Connect realtime stream subscription.
     /// Routed to the active vault PSBT modal in PR B; PR A logs only.
     ConnectStream(crate::services::connect::grpc::ConnectStreamMessage),
+    /// A computer removal that waited for the stream's token lock has read
+    /// its tokens. Only the waiting removal with this id handles it.
+    ConnectDeviceRevocationRead(u64),
     /// The wait between automatic renewal attempts is over (C1).
     ConnectRenewalRetry,
     /// The stored signer device ids were discarded after Connect said this

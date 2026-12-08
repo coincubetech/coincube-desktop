@@ -340,27 +340,13 @@ impl App {
                     // out drops the stream.
                     Refusal::DeviceRevoked => {
                         log::warn!("[CONNECT] This computer was removed from the Connect account");
-                        // Its signer devices are revoked too, in every chain
-                        // folder: discard their ids so the next sign-in
-                        // registers afresh and none is replayed. Read the
-                        // account before the teardown below clears it.
-                        let scrub_target = self.connect_cache_scrub_target();
-                        self.record_connect_token_scrub(scrub_target);
-                        let discard = self.discard_connect_device_ids();
-                        // The stream is parked for good after this refusal
-                        // and waits for the App to drop it. The sign-out below
-                        // does that only when the panel was signed in; at
-                        // start-up the stream runs from the saved session
-                        // before the panel has authenticated, and on a removed
-                        // computer it never will. So drop it here.
-                        self.clear_connect_session_state();
-                        Task::batch([
-                            discard,
-                            Task::done(Message::ConnectSignedOutBy(SignedOutBy::ComputerRemoved)),
-                            Task::done(Message::View(view::Message::ConnectAccount(
-                                view::ConnectAccountMessage::SessionRevokedLogOut,
-                            ))),
-                        ])
+                        match self.stream_session_end_identity() {
+                            StreamSessionEnd::Known(identity) => {
+                                self.end_removed_computer_session(identity)
+                            }
+                            StreamSessionEnd::Wait(task) => task,
+                            StreamSessionEnd::Superseded => Task::none(),
+                        }
                     }
                     // A server without reasons: renewing could undo a
                     // removal, so the user decides (Try again).
@@ -683,12 +669,182 @@ impl App {
         )
     }
 
+    /// The stream session a computer removal ends when the panel holds none:
+    /// at start-up only the stream's tokens name it. A refresh holds their
+    /// lock while it saves, so a busy lock is waited on: the wait reads the
+    /// tokens and answers with its own message, which only that removal
+    /// handles (`handle_device_revocation_read`). A refusal arriving while a
+    /// removal waits for the same stream handle is left to that wait; one for
+    /// a newer stream drops the older wait and ends the newer session.
+    fn stream_session_end_identity(&mut self) -> StreamSessionEnd {
+        if let Some(waiting) = &self.deferred_device_revocation {
+            if self.waits_for_current_stream(waiting) {
+                return StreamSessionEnd::Superseded;
+            }
+            log::info!("[CONNECT] A newer session replaced one whose removal was waiting");
+            self.deferred_device_revocation = None;
+        }
+        if self.panel_names_ending_session() {
+            return StreamSessionEnd::Known(None);
+        }
+        let Some(auth) = self.connect_auth.clone() else {
+            return StreamSessionEnd::Known(None);
+        };
+        if let Ok(tokens) = auth.try_read() {
+            return StreamSessionEnd::Known(Some(stream_tokens_identity(&tokens)));
+        }
+        let id = NEXT_DEVICE_REVOCATION_WAIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let account = &self.panels.connect.account;
+        self.deferred_device_revocation = Some(DeferredDeviceRevocation {
+            id,
+            auth: auth.clone(),
+            auth_epoch: account.auth_epoch(),
+            tokens: captured.clone(),
+        });
+        StreamSessionEnd::Wait(Task::perform(
+            async move {
+                let identity = stream_tokens_identity(&*auth.read().await);
+                *captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(identity);
+                Message::ConnectDeviceRevocationRead(id)
+            },
+            |message| message,
+        ))
+    }
+
+    /// A waiting computer removal's tokens were read. It ends its session
+    /// when this App is still on that stream handle and the panel either holds
+    /// no tokens yet or names the same session (for example after a cold-start
+    /// `RefreshSession` or `SessionLoaded`); a newer sign-in is kept.
+    pub(super) fn handle_device_revocation_read(&mut self, id: u64) -> Task<Message> {
+        let Some(waiting) = self
+            .deferred_device_revocation
+            .take_if(|waiting| waiting.id == id)
+        else {
+            return Task::none();
+        };
+        let Some(captured) = waiting
+            .tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        else {
+            return Task::none();
+        };
+        match self.revocation_identity_for_current_session(&waiting, captured) {
+            Some(identity) => self.end_removed_computer_session(Some(identity)),
+            None => {
+                log::info!("[CONNECT] A newer session replaced the removed one; keeping it");
+                Task::none()
+            }
+        }
+    }
+
+    fn panel_names_ending_session(&self) -> bool {
+        has_session_tokens(&self.panels.connect.account.ending_session_tokens())
+    }
+
+    fn waits_for_current_stream(&self, waiting: &DeferredDeviceRevocation) -> bool {
+        self.panels.connect.account.auth_epoch() == waiting.auth_epoch
+            && self
+                .connect_auth
+                .as_ref()
+                .is_some_and(|auth| Arc::ptr_eq(auth, &waiting.auth))
+    }
+
+    /// Returns the ending stream identity if `waiting` still refers to this
+    /// App's active session, or `None` if a newer session replaced it.
+    fn revocation_identity_for_current_session(
+        &self,
+        waiting: &DeferredDeviceRevocation,
+        captured: SessionEndTokens,
+    ) -> Option<SessionEndTokens> {
+        if !self.waits_for_current_stream(waiting) {
+            return None;
+        }
+        let panel_tokens = self.panels.connect.account.ending_session_tokens();
+        if !has_session_tokens(&panel_tokens) || session_tokens_match(&panel_tokens, &captured) {
+            return Some(captured);
+        }
+        // Only a same-session in-app refresh mutates `waiting.auth` in place,
+        // so a panel that already adopted the rotated tokens still matches it.
+        waiting
+            .auth
+            .try_read()
+            .ok()
+            .map(|tokens| stream_tokens_identity(&tokens))
+            .filter(|current| session_tokens_match(&panel_tokens, current))
+    }
+
+    /// Ends the session of a computer removed from the Connect account.
+    /// `stream_identity` names it when the panel holds no session.
+    fn end_removed_computer_session(
+        &mut self,
+        stream_identity: Option<SessionEndTokens>,
+    ) -> Task<Message> {
+        if let Some((access_token, refresh_token)) = stream_identity.clone() {
+            self.panels
+                .connect
+                .account
+                .retain_stream_session_end_tokens(access_token, refresh_token);
+        }
+        // Its signer devices are revoked too, in every chain folder: discard
+        // their ids so the next sign-in registers afresh and none is
+        // replayed. Read the account before the teardown below clears it.
+        let scrub_target = self.connect_cache_scrub_target(
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+        );
+        if let (None, Some(target)) = (&stream_identity, &scrub_target) {
+            self.panels
+                .connect
+                .account
+                .retain_stream_session_end_tokens(
+                    target.ending_access_token.clone(),
+                    target.ending_refresh_token.clone(),
+                );
+        }
+        self.record_connect_token_scrub(scrub_target);
+        let discard = self.discard_connect_device_ids();
+        // The stream is parked for good after this refusal and waits for the
+        // App to drop it. The sign-out below does that only when the panel
+        // was signed in; at start-up the stream runs from the saved session
+        // before the panel has authenticated, and on a removed computer it
+        // never will. So drop it here.
+        self.clear_connect_session_state();
+        Task::batch([
+            discard,
+            Task::done(Message::ConnectSignedOutBy(SignedOutBy::ComputerRemoved)),
+            Task::done(Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::SessionRevokedLogOut,
+            ))),
+        ])
+    }
+
     /// Capture the current Connect session's `(email, issuer, chains)` BEFORE
     /// `clear_connect_session_state` or panel `clear_session` drops them.
     /// Connect-served Cubes are strictly scoped to `[self.cache.chain()]` and
     /// their own `issuing_api(...)` (invariant I3 — never touching
     /// `bitcoin/connect.json` or another host's entry).
-    pub(super) fn connect_cache_scrub_target(&self) -> Option<ConnectCacheScrubTarget> {
+    pub(super) fn connect_cache_scrub_target(
+        &self,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) -> Option<ConnectCacheScrubTarget> {
+        let (mut ending_access_token, mut ending_refresh_token) =
+            self.panels.connect.account.ending_session_tokens();
+        // At start-up the stream runs on the saved session before the panel
+        // authenticates; that stream session is then the one ending.
+        if ending_access_token.is_none() && ending_refresh_token.is_none() {
+            if let Some(tokens) = self
+                .connect_auth
+                .as_ref()
+                .and_then(|auth| auth.try_read().ok())
+            {
+                ending_access_token = Some(tokens.access_token.clone()).filter(|t| !t.is_empty());
+                ending_refresh_token = Some(tokens.refresh_token.clone()).filter(|t| !t.is_empty());
+            }
+        }
         let email = self
             .connect_email
             .clone()
@@ -712,6 +868,9 @@ impl App {
             email,
             chains,
             issuer,
+            mode,
+            ending_access_token,
+            ending_refresh_token,
         })
     }
 
@@ -723,9 +882,11 @@ impl App {
     /// removal clears in-memory state.
     fn discard_connect_device_ids(&self) -> Task<Message> {
         use crate::services::connect::client::cache::{
-            clear_tokens_in_chain_folders, discard_device_id_in_chain_folders, DeviceIdDiscard,
+            discard_device_id_in_chain_folders, DeviceIdDiscard,
         };
-        let Some(target) = self.connect_cache_scrub_target() else {
+        let Some(target) = self.connect_cache_scrub_target(
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+        ) else {
             return Task::none();
         };
         Task::perform(
@@ -747,13 +908,7 @@ impl App {
                         ),
                     }
                 }
-                clear_tokens_in_chain_folders(
-                    &target.datadir,
-                    &target.email,
-                    target.chains,
-                    target.issuer.as_deref(),
-                )
-                .await;
+                target.clear_tokens().await;
             },
             |()| Message::ConnectDeviceIdsDiscarded,
         )
@@ -1298,10 +1453,12 @@ impl App {
         // field being bound to it.
         let network_dir = self.datadir.network_directory(self.cache.chain());
         // Capture the scrub epoch synchronously BEFORE spawning the async save
-        // so any sign-out, revocation, or teardown that runs while this task is
-        // in flight causes the locked write to abort instead of restoring tokens.
+        // so deliberate sign-out or a matching session-end aborts this write.
+        // Unrelated teardown cancels only this Cube's save via `cancelled`.
         let scrub_epoch =
             crate::services::connect::client::cache::current_token_scrub_epoch(&network_dir);
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.served_session_save_cancel = Some(cancelled.clone());
         // The entry records the host that issued this session, so its token,
         // device id and cursor are only ever used with that host.
         let issuer = crate::services::connect::client::cache::issuing_api(
@@ -1313,9 +1470,14 @@ impl App {
         let save = Task::perform(
             async move {
                 use crate::services::connect::client::cache::{
-                    persist_served_tokens_with_scrub_epoch, ConnectCache, ConnectCacheError,
+                    persist_served_tokens_with_session_guard, ConnectCache, ConnectCacheError,
                 };
                 let saved = async {
+                    if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(ConnectCacheError::Unexpected(
+                            "Connect Cube session ended before cache write started".into(),
+                        ));
+                    }
                     if crate::services::connect::client::cache::current_token_scrub_epoch(
                         &network_dir,
                     ) != scrub_epoch
@@ -1340,13 +1502,14 @@ impl App {
                         Err(ConnectCacheError::NotFound) => ConnectCache::default(),
                         Err(e) => return Err(e),
                     };
-                    persist_served_tokens_with_scrub_epoch(
+                    persist_served_tokens_with_session_guard(
                         &network_dir,
                         &email,
                         &tokens,
                         &snapshot,
                         issuer.as_deref(),
                         scrub_epoch,
+                        &cancelled,
                     )
                     .await
                 }
@@ -1386,9 +1549,11 @@ impl App {
             return Task::none();
         }
         if !saved {
+            self.served_session_save_cancel = None;
             self.served_session = ServedSession::Failed;
             return self.set_signer_pipeline_start(cache::SignerPipelineStart::Failed);
         }
+        self.served_session_save_cancel = None;
         self.served_session = ServedSession::Saved {
             email: email.clone(),
             refresh_token: tokens.refresh_token.clone(),
@@ -1404,7 +1569,9 @@ impl App {
     /// may refuse the cancel too, and the server lets them expire.
     fn end_served_session(&mut self, reason: String) -> Task<Message> {
         log::warn!("[CONNECT GRPC] This Cube's Connect session ended: {reason}");
-        let scrub_target = self.connect_cache_scrub_target();
+        let scrub_target = self.connect_cache_scrub_target(
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+        );
         self.record_connect_token_scrub(scrub_target.clone());
         let scrub = scrub_target
             .map(ConnectCacheScrubTarget::into_task)
@@ -1420,13 +1587,63 @@ impl App {
             _ => Task::none(),
         };
         if self.requires_connect() {
-            self.invalidate_fork_session();
+            self.invalidate_fork_session(
+                crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+            );
         } else {
             // It keeps the reopen notice (`revoke_local_connect_services`).
-            self.revoke_local_connect_services();
+            self.revoke_local_connect_services(
+                crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+            );
         }
         Task::batch([cancel, scrub])
     }
+}
+
+type SessionEndTokens = (Option<String>, Option<String>);
+
+fn stream_tokens_identity(
+    tokens: &crate::services::connect::client::auth::AccessTokenResponse,
+) -> SessionEndTokens {
+    (
+        Some(tokens.access_token.clone()).filter(|t| !t.is_empty()),
+        Some(tokens.refresh_token.clone()).filter(|t| !t.is_empty()),
+    )
+}
+
+fn has_session_tokens(tokens: &SessionEndTokens) -> bool {
+    tokens.0.is_some() || tokens.1.is_some()
+}
+
+fn session_tokens_match(a: &SessionEndTokens, b: &SessionEndTokens) -> bool {
+    let access_matches =
+        a.0.as_deref()
+            .zip(b.0.as_deref())
+            .is_some_and(|(lhs, rhs)| !lhs.is_empty() && lhs == rhs);
+    let refresh_matches =
+        a.1.as_deref()
+            .zip(b.1.as_deref())
+            .is_some_and(|(lhs, rhs)| !lhs.is_empty() && lhs == rhs);
+    access_matches || refresh_matches
+}
+
+enum StreamSessionEnd {
+    /// The stream's ending tokens, or `None` when the panel names the session.
+    Known(Option<SessionEndTokens>),
+    Wait(Task<Message>),
+    Superseded,
+}
+
+static NEXT_DEVICE_REVOCATION_WAIT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// A computer removal waiting for the stream's token lock, with the session
+/// it arrived for and the tokens its wait read.
+pub(super) struct DeferredDeviceRevocation {
+    id: u64,
+    auth: Arc<tokio::sync::RwLock<crate::services::connect::client::auth::AccessTokenResponse>>,
+    auth_epoch: u64,
+    tokens: Arc<std::sync::Mutex<Option<SessionEndTokens>>>,
 }
 
 #[derive(Clone)]
@@ -1435,14 +1652,47 @@ pub(super) struct ConnectCacheScrubTarget {
     pub(super) email: String,
     pub(super) chains: Vec<crate::chain::ChainId>,
     pub(super) issuer: Option<String>,
+    pub(super) mode: crate::app::state::connect::ConnectSessionEndMode,
+    pub(super) ending_access_token: Option<String>,
+    pub(super) ending_refresh_token: Option<String>,
 }
 
 impl ConnectCacheScrubTarget {
+    async fn clear_tokens(self) {
+        match self.mode {
+            crate::app::state::connect::ConnectSessionEndMode::DeliberateSignOut => {
+                crate::services::connect::client::cache::clear_tokens_in_chain_folders(
+                    &self.datadir,
+                    &self.email,
+                    self.chains,
+                    self.issuer.as_deref(),
+                )
+                .await;
+            }
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded => {
+                crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_session_end(
+                    &self.datadir,
+                    Some(&self.email),
+                    self.chains,
+                    self.issuer.as_deref(),
+                    self.ending_access_token.as_deref(),
+                    self.ending_refresh_token.as_deref(),
+                )
+                .await;
+            }
+            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession => {}
+        }
+    }
+
     pub(super) fn bump_epoch(&self) {
-        crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
-            &self.datadir,
-            self.chains.iter().copied(),
-        );
+        // Session-end must compare under the cache lock before invalidating
+        // pending writes. Only deliberate sign-out invalidates them eagerly.
+        if self.mode == crate::app::state::connect::ConnectSessionEndMode::DeliberateSignOut {
+            crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
+                &self.datadir,
+                self.chains.iter().copied(),
+            );
+        }
     }
 
     pub(super) fn into_task(self) -> Task<Message> {
@@ -1450,16 +1700,7 @@ impl ConnectCacheScrubTarget {
     }
 
     pub(crate) fn into_discard_task<M: Send + 'static>(self) -> Task<M> {
-        Task::future(async move {
-            crate::services::connect::client::cache::clear_tokens_in_chain_folders(
-                &self.datadir,
-                &self.email,
-                self.chains,
-                self.issuer.as_deref(),
-            )
-            .await;
-        })
-        .discard()
+        Task::future(self.clear_tokens()).discard()
     }
 }
 

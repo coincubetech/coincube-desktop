@@ -882,7 +882,7 @@ impl Home {
         self.network
     }
 
-    /// A sibling tab has just accepted a Connect login or token refresh.
+    /// A sibling tab has just accepted a Connect login.
     /// Reuse that accepted bearer instead of starting another keyring refresh:
     /// concurrent refreshes can rotate the token while a Cube is opening.
     /// The session is replaced even when the sibling signed in to the account
@@ -904,9 +904,12 @@ impl Home {
         )
     }
 
-    pub(crate) fn on_global_connect_logout(&mut self) -> Task<Message> {
+    pub(crate) fn on_global_connect_logout(
+        &mut self,
+        mode: app::state::connect::ConnectSessionEndMode,
+    ) -> Task<Message> {
         self.connect_account.invalidate_auth();
-        map_connect_task(self.connect_account.log_out_locally())
+        map_connect_task(self.connect_account.log_out_locally(mode))
     }
 
     /// Refresh persisted completion/reorg changes when returning to the list,
@@ -2783,18 +2786,32 @@ impl Home {
             self.leave_recovery_services();
             self.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::PlanBilling);
         }
-        let explicit_logout = matches!(
-            &msg,
-            ConnectAccountMessage::LogOut | ConnectAccountMessage::SessionRevokedLogOut
-        );
+        let deliberate_sign_out = matches!(&msg, ConnectAccountMessage::LogOut);
+        let explicit_logout =
+            deliberate_sign_out || matches!(&msg, ConnectAccountMessage::SessionRevokedLogOut);
         let email_before = self.connect_account.session_email();
+        let (ending_access_token, ending_refresh_token) =
+            self.connect_account.ending_session_tokens();
         let gen_before = self.connect_account.session_generation();
-        if explicit_logout {
+        if deliberate_sign_out {
             self.connect_account.forget_shared_session_for_logout();
+        } else if explicit_logout {
+            self.connect_account.forget_shared_session_for_session_end();
         }
         let was_authenticated = self.connect_account.is_authenticated();
         let account_before = self.launcher_account_key();
         let task = map_connect_task(self.connect_account.update_message(msg));
+        // `clear_session` records the mode it actually applied. A message that
+        // does not tear the session down leaves this empty, and the message
+        // inference below is the same fallback Home used before.
+        let session_end_mode =
+            self.connect_account
+                .take_session_end_mode()
+                .unwrap_or(if deliberate_sign_out {
+                    app::state::connect::ConnectSessionEndMode::DeliberateSignOut
+                } else {
+                    app::state::connect::ConnectSessionEndMode::SessionEnded
+                });
         let now_authenticated = self.connect_account.is_authenticated();
         let panel_session_cleared = self.connect_account.session_generation() != gen_before
             && self.connect_account.session_email().is_none()
@@ -2803,18 +2820,36 @@ impl Home {
             && (was_authenticated || explicit_logout || panel_session_cleared)
         {
             let datadir = self.datadir_path.clone();
-            crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
-                &datadir,
-                crate::chain::ChainId::ALL,
-            );
-            Task::future(async move {
-                crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_email_or_active(
+            if deliberate_sign_out {
+                crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
                     &datadir,
-                    email_before.as_deref(),
                     crate::chain::ChainId::ALL,
-                    None,
-                )
-                .await;
+                );
+            }
+            Task::future(async move {
+                match session_end_mode {
+                    app::state::connect::ConnectSessionEndMode::DeliberateSignOut => {
+                        crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_email_or_active(
+                            &datadir,
+                            email_before.as_deref(),
+                            crate::chain::ChainId::ALL,
+                            None,
+                        )
+                        .await;
+                    }
+                    app::state::connect::ConnectSessionEndMode::SessionEnded => {
+                        crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_session_end(
+                            &datadir,
+                            email_before.as_deref(),
+                            crate::chain::ChainId::ALL,
+                            None,
+                            ending_access_token.as_deref(),
+                            ending_refresh_token.as_deref(),
+                        )
+                        .await;
+                    }
+                    app::state::connect::ConnectSessionEndMode::PreserveSavedSession => {}
+                }
             })
             .discard()
         } else {
@@ -21361,6 +21396,14 @@ mod chain_identity_open_tests {
         let (mut home, _) = Home::new(datadir, None);
         assert!(home.connect_account.user.is_none());
         assert!(home.connect_account.session_email().is_none());
+        // Cold start restores by refreshing the saved session; Connect then
+        // refuses it. The refresh token identifies the session that ended.
+        drop(
+            home.connect_account
+                .update_message(ConnectAccountMessage::RefreshSession {
+                    refresh_token: seeded.refresh_token.clone(),
+                }),
+        );
 
         let task = home.update(Message::View(ViewMessage::ConnectAccount(
             ConnectAccountMessage::SessionRevokedLogOut,
@@ -21379,6 +21422,66 @@ mod chain_identity_open_tests {
         assert!(acct.tokens.access_token.is_empty());
         assert!(acct.tokens.refresh_token.is_empty());
         assert_eq!(acct.tokens.expires_at, 0);
+    }
+
+    /// An admitted Home refuses a replacement login with `PreserveSavedSession`.
+    /// That clear must not scrub a `connect.json` whose tokens match the panel.
+    #[tokio::test]
+    async fn admitted_home_preserves_matching_connect_cache_on_replacement_refusal() {
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{update_connect_cache, CacheAccountAction, ConnectCache},
+        };
+        use iced::futures::StreamExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let btc_dir = datadir.network_directory(crate::chain::ChainId::Bitcoin);
+        std::fs::create_dir_all(btc_dir.path()).unwrap();
+
+        let seeded = AccessTokenResponse {
+            access_token: format!("tok-{}", uuid::Uuid::new_v4()),
+            refresh_token: format!("ref-{}", uuid::Uuid::new_v4()),
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+        };
+        update_connect_cache(
+            &btc_dir,
+            &seeded,
+            "admitted@example.invalid",
+            CacheAccountAction::NewLogin,
+        )
+        .await
+        .unwrap();
+
+        let (mut home, _) = Home::new(datadir, None);
+        let mut client = CoincubeClient::new();
+        client.set_token(&seeded.access_token);
+        home.connect_account.install_admitted_client(client);
+
+        let task = home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::RefreshSession {
+                refresh_token: seeded.refresh_token.clone(),
+            },
+        )));
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while stream.next().await.is_some() {}
+        }
+
+        assert!(home.connect_account.client.token().is_none());
+        assert!(home.connect_account.requires_authenticated_reopen());
+        let after = ConnectCache::from_file(&btc_dir).unwrap();
+        let acct = after
+            .accounts
+            .iter()
+            .find(|a| a.email == "admitted@example.invalid")
+            .unwrap();
+        assert_eq!(acct.tokens.access_token, seeded.access_token);
+        assert_eq!(acct.tokens.refresh_token, seeded.refresh_token);
+        assert_eq!(acct.tokens.expires_at, seeded.expires_at);
+        assert_eq!(
+            after.active_email.as_deref(),
+            Some("admitted@example.invalid")
+        );
     }
 
     #[test]

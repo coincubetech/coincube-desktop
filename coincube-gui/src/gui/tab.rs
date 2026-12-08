@@ -2508,8 +2508,10 @@ fn bitcoin_wallet_settings_for_cube(
 /// A Connect authentication change `GUI::update` broadcasts to every tab.
 #[derive(Clone)]
 pub enum AuthChange {
-    /// A log-out from any tab.
+    /// A deliberate sign-out from any tab.
     LogOut,
+    /// Connect ended the session; scrub only credentials that still match it.
+    SessionEnded,
     /// A login or refresh result (`SetSession`) from any tab, for this
     /// Connect user.
     SignIn {
@@ -2522,6 +2524,7 @@ impl std::fmt::Debug for AuthChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LogOut => f.write_str("LogOut"),
+            Self::SessionEnded => f.write_str("SessionEnded"),
             Self::SignIn { user_id, .. } => f
                 .debug_struct("SignIn")
                 .field("user_id", user_id)
@@ -3056,6 +3059,21 @@ impl Tab {
         originated: bool,
         capability_revoked: bool,
     ) -> Task<Message> {
+        let clear_mode = if capability_revoked {
+            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
+        } else {
+            match &change {
+                AuthChange::LogOut => {
+                    crate::app::state::connect::ConnectSessionEndMode::DeliberateSignOut
+                }
+                AuthChange::SessionEnded => {
+                    crate::app::state::connect::ConnectSessionEndMode::SessionEnded
+                }
+                AuthChange::SignIn { .. } => {
+                    crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
+                }
+            }
+        };
         // A local Bitcoin Blake2b App follows the account as a Bitcoin App
         // does (Desktop plan PR 5): it stays open, keeps its own Connect
         // session, and its in-flight work is not cancelled. A revoked feature
@@ -3069,7 +3087,7 @@ impl Tab {
                 }
             }
         }
-        if !capability_revoked && self.clear_local_fork_auth(originated) {
+        if !capability_revoked && self.clear_local_fork_auth(originated, clear_mode) {
             return Task::none();
         }
         self.fork_session_generation = self.fork_session_generation.wrapping_add(1);
@@ -3079,8 +3097,13 @@ impl Tab {
         let mut replacement = None;
         match &mut self.state {
             State::App(app) if app.cube_settings().network.is_blake2b() => {
-                let (home, task) =
-                    Self::invalidate_fork_app(app, &change, originated, capability_revoked);
+                let (home, task) = Self::invalidate_fork_app(
+                    app,
+                    &change,
+                    originated,
+                    capability_revoked,
+                    clear_mode,
+                );
                 command = task;
                 replacement = Some(State::Home(home));
             }
@@ -3145,10 +3168,11 @@ impl Tab {
         change: &AuthChange,
         originated: bool,
         capability_revoked: bool,
+        clear_mode: crate::app::state::connect::ConnectSessionEndMode,
     ) -> (Home, Task<Message>) {
         let cube = app.cube_settings().clone();
         let datadir = app.datadir().clone();
-        app.invalidate_fork_session();
+        app.invalidate_fork_session(clear_mode);
         let scrub = app.take_pending_connect_token_scrub();
         app::session::close_cube(&cube.id);
         // Dropping the fork App drops signing/export panels and its
@@ -3179,10 +3203,17 @@ impl Tab {
             AuthChange::SignIn { token, .. } if !originated => {
                 home.adopt_connect_session(token).map(Message::Launch)
             }
-            AuthChange::LogOut if !originated => {
-                home.on_global_connect_logout().map(Message::Launch)
-            }
-            AuthChange::LogOut => {
+            AuthChange::LogOut if !originated => home
+                .on_global_connect_logout(
+                    crate::app::state::connect::ConnectSessionEndMode::DeliberateSignOut,
+                )
+                .map(Message::Launch),
+            AuthChange::SessionEnded if !originated => home
+                .on_global_connect_logout(
+                    crate::app::state::connect::ConnectSessionEndMode::SessionEnded,
+                )
+                .map(Message::Launch),
+            AuthChange::LogOut | AuthChange::SessionEnded => {
                 home.connect_account.invalidate_auth();
                 Task::none()
             }
@@ -3210,7 +3241,11 @@ impl Tab {
         (home, startup.map(Message::Launch))
     }
 
-    fn clear_local_fork_auth(&mut self, originated: bool) -> bool {
+    fn clear_local_fork_auth(
+        &mut self,
+        originated: bool,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) -> bool {
         match &mut self.state {
             // Only a Cube opened Connect-served and since promoted to its
             // managed node: it loses its Connect services and keeps its node
@@ -3218,7 +3253,7 @@ impl Tab {
             State::App(app)
                 if app.cube_settings().network.is_blake2b() && !app.requires_connect() =>
             {
-                app.on_local_auth_change(originated);
+                app.on_local_auth_change(originated, mode);
                 true
             }
             State::Loader(loader)
@@ -15167,30 +15202,11 @@ mod launcher_sibling_sign_in_tests {
             cache::{update_connect_cache, CacheAccountAction, ConnectCache},
         };
 
-        for request in ["deletion status", "deletion request", "your name"] {
-            let root = temp_root("late-401");
-            let btc_dir = CoincubeDirectory::new(root.clone()).network_directory(ChainId::Bitcoin);
-            std::fs::create_dir_all(btc_dir.path()).unwrap();
-            let sibling_session = AccessTokenResponse {
-                access_token: "sibling-bearer".into(),
-                refresh_token: "sibling-refresh".into(),
-                expires_at: chrono::Utc::now().timestamp() + 3600,
-            };
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(update_connect_cache(
-                    &btc_dir,
-                    &sibling_session,
-                    "fixture@example.invalid",
-                    CacheAccountAction::NewLogin,
-                ))
-                .unwrap();
-            let mut tab = enrolling_home_tab(&root, 7);
-
-            let account = &mut home(&mut tab).connect_account;
-            let refused = match request {
+        fn session_ended(
+            request: &str,
+            account: &mut crate::app::state::connect::ConnectAccountPanel,
+        ) -> ConnectAccountMessage {
+            match request {
                 "deletion status" => {
                     let seq = account.delete_account.open();
                     ConnectAccountMessage::DeleteAccount(DeleteAccountMessage::StatusLoaded(
@@ -15221,7 +15237,32 @@ mod launcher_sibling_sign_in_tests {
                         seq,
                     ))
                 }
+            }
+        }
+
+        for request in ["deletion status", "deletion request", "your name"] {
+            let root = temp_root("late-401");
+            let btc_dir = CoincubeDirectory::new(root.clone()).network_directory(ChainId::Bitcoin);
+            std::fs::create_dir_all(btc_dir.path()).unwrap();
+            let sibling_session = AccessTokenResponse {
+                access_token: "sibling-bearer".into(),
+                refresh_token: "sibling-refresh".into(),
+                expires_at: chrono::Utc::now().timestamp() + 3600,
             };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(update_connect_cache(
+                    &btc_dir,
+                    &sibling_session,
+                    "fixture@example.invalid",
+                    CacheAccountAction::NewLogin,
+                ))
+                .unwrap();
+            let mut tab = enrolling_home_tab(&root, 7);
+
+            let refused = session_ended(request, &mut home(&mut tab).connect_account);
 
             sign_in(&mut tab, 7, "sibling-bearer");
             drop(drain(home(&mut tab).update(home::Message::View(
@@ -15253,6 +15294,32 @@ mod launcher_sibling_sign_in_tests {
                 request
             );
             assert_eq!(entry.tokens.refresh_token, "sibling-refresh", "{}", request);
+
+            // Positive control: the same refusal still ends and scrubs the
+            // session when it belongs to Home's current bearer.
+            let refused = session_ended(request, &mut home(&mut tab).connect_account);
+            drop(drain(home(&mut tab).update(home::Message::View(
+                home::ViewMessage::ConnectAccount(refused),
+            ))));
+            assert!(
+                matches!(
+                    home(&mut tab).connect_account.step,
+                    ConnectFlowStep::Login { .. }
+                ),
+                "{}: the matching session was not signed out",
+                request
+            );
+            let saved = ConnectCache::from_file(&btc_dir).unwrap();
+            let entry = saved
+                .accounts
+                .iter()
+                .find(|a| a.email == "fixture@example.invalid")
+                .unwrap();
+            assert!(
+                entry.tokens.access_token.is_empty() && entry.tokens.refresh_token.is_empty(),
+                "{}: the matching saved session was not scrubbed",
+                request
+            );
             let _ = std::fs::remove_dir_all(root);
         }
     }
