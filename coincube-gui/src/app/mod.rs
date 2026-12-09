@@ -8418,36 +8418,48 @@ impl App {
         }
     }
 
-    fn route_connect_panel_message(&mut self, msg: Message) -> Task<Message> {
-        let mut committed_login = None;
-        if let Message::View(view::Message::ConnectAccount(
+    fn current_connect_login_commit(
+        &self,
+        msg: &Message,
+    ) -> Result<Option<(crate::services::coincube::LoginResponse, bool)>, u64> {
+        let Message::View(view::Message::ConnectAccount(
             view::ConnectAccountMessage::AuthCommitAccepted {
                 login,
                 epoch,
                 refreshed,
             },
-        )) = &msg
-        {
-            let network_dir = self
-                .cache
-                .datadir_path
-                .network_directory(self.cache.chain());
-            let still_current =
-                crate::services::connect::client::cache::ConnectCache::from_file(&network_dir)
-                    .ok()
-                    .and_then(|cache| cache.active_account().cloned())
-                    .is_some_and(|account| {
+        )) = msg
+        else {
+            return Ok(None);
+        };
+        let network_dir = self
+            .cache
+            .datadir_path
+            .network_directory(self.cache.chain());
+        let still_current =
+            crate::services::connect::client::cache::ConnectCache::from_file(&network_dir)
+                .is_ok_and(|cache| {
+                    cache.active_account().is_some_and(|account| {
                         account.email == login.user.email
                             && account.tokens.access_token == login.token
                             && account.tokens.refresh_token == login.refresh_token
-                    });
-            if !still_current {
+                    })
+                });
+        if !still_current {
+            return Err(*epoch);
+        }
+        Ok(Some((login.clone(), *refreshed)))
+    }
+
+    fn route_connect_panel_message(&mut self, msg: Message) -> Task<Message> {
+        let committed_login = match self.current_connect_login_commit(&msg) {
+            Ok(login) => login,
+            Err(epoch) => {
                 return Task::done(Message::View(view::Message::ConnectAccount(
-                    view::ConnectAccountMessage::AuthCommitRejected { epoch: *epoch },
+                    view::ConnectAccountMessage::AuthCommitRejected { epoch },
                 )));
             }
-            committed_login = Some((login.clone(), *refreshed));
-        }
+        };
         // A local fork Cube's account panel is an ordinary one, except
         // while it still holds the session the Cube was opened with
         // (`fork_connect_client`). Resetting that here, before the
@@ -8459,7 +8471,7 @@ impl App {
         // so `clear_session` treats the saved sign-in as this Cube's and
         // deletes it. Left in opening-session mode it would keep the keyring
         // entry, and the next `Init` or launch would sign the user back in.
-        let signing_out = matches!(
+        let explicit_logout = matches!(
             &msg,
             Message::View(view::Message::ConnectAccount(
                 view::ConnectAccountMessage::LogOut
@@ -8472,19 +8484,12 @@ impl App {
         // `update_dispatch` then blocks.
         if self.cache.chain().is_blake2b()
             && !self.cache.connect_served
-            && (self.fork_connect_client.is_none() || signing_out)
+            && (self.fork_connect_client.is_none() || explicit_logout)
         {
             self.panels.connect.account.use_local_backend();
         }
         let was_authenticated = self.cache.connect_authenticated;
         let previous_server_cube_id = self.panels.connect.cube.server_cube_id;
-        let explicit_logout = matches!(
-            &msg,
-            Message::View(view::Message::ConnectAccount(
-                view::ConnectAccountMessage::LogOut
-                    | view::ConnectAccountMessage::SessionRevokedLogOut
-            ))
-        );
         // The two completions that establish a session in this tab —
         // a login or refresh result, and the user it loads — carry the
         // authentication epoch of the operation that produced them.
