@@ -1105,7 +1105,8 @@ impl PsbtState {
             if !sign.display_modal
                 && !sign.is_signing()
                 && !sign.has_unsaved_signature()
-                && !sign.keychain_persistence_pending())
+                && !sign.keychain_persistence_pending()
+                && !sign.keychain.as_ref().is_some_and(|flow| flow.creating_request()))
         {
             self.modal = None;
             self.checked_mobile_requests = false;
@@ -9711,6 +9712,10 @@ mod tests {
             let mobile = sign.keychain.as_ref().unwrap();
             assert!(mobile.has_uncollected_requests());
             assert!(!mobile.pending()[0].cancel_requested);
+            // A temporary dialog cannot detach the only owner of the reply
+            // before the create RPC has returned the session identifier.
+            state.park_hidden_signing_picker();
+            assert!(matches!(&state.modal, Some(PsbtModal::Sign(_))));
         }
 
         fn focus_daemon() -> Arc<dyn Daemon + Sync + Send> {

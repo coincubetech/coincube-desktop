@@ -796,6 +796,13 @@ impl KeychainSignModal {
             })
     }
 
+    /// The create reply can still be the first record of a request.
+    pub(super) fn creating_request(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|row| row.status == PendingSessionStatus::Creating)
+    }
+
     /// Keep explicitly cancelled rows mounted until their RPCs finish.
     pub fn has_undrained_sessions(&self) -> bool {
         // Idle rows never started a session, so there is nothing to drain for
