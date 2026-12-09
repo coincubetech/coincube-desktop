@@ -9908,6 +9908,11 @@ fn passkey_delete_message(error: &crate::services::passkey::PasskeyError) -> Str
             "This copy of COINCUBE can't run the Touch ID check, so this Cube was not \
              deleted. Reinstall COINCUBE from an official release, then try again."
         }
+        // macOS 14: trying again can't help, so the copy doesn't suggest it.
+        PasskeyError::PlatformUnsupported => {
+            "This Mac can't run the passkey check, because passkeys need macOS 15 or \
+             later, so this Cube was not deleted. Delete it from a Mac with macOS 15."
+        }
         _ => "Couldn't complete the passkey check, so this Cube was not deleted. Try again.",
     }
     .to_string()
@@ -15862,6 +15867,63 @@ mod tests {
         }
     }
 
+    /// macOS 14 (passkey API stubbed off): Delete still requires the passkey
+    /// check, which can't run here, so the Cube stays, with the macOS 15 copy.
+    /// No ceremony starts and there is no type-the-name way around it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn passkey_cube_delete_stays_blocked_without_passkey_api() {
+        let _platform = feature_flags::test_override::passkey_platform(false);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
+        let root =
+            std::env::temp_dir().join(format!("delete-passkey-macos14-{}", uuid::Uuid::new_v4()));
+        let network_dir = CoincubeDirectory::new(root.clone()).network_directory(ChainId::Bitcoin);
+        let mut cube =
+            CubeSettings::new_with_raw_id("macos14".into(), "Travel".into(), ChainId::Bitcoin);
+        cube.passkey_metadata = Some(settings::PasskeyMetadata {
+            credential_id: "Y3JlZGVudGlhbA==".into(),
+            rp_id: "coincube.io".into(),
+            created_at: 0,
+            label: None,
+        });
+        let listed = cube.clone();
+        Handle::current()
+            .block_on(settings::update_settings_file(&network_dir, |mut s| {
+                s.cubes.push(listed);
+                Some(s)
+            }))
+            .unwrap();
+        let mut modal = DeleteCubeModal::new(
+            cube.clone(),
+            network_dir.clone(),
+            root.clone(),
+            None,
+            None,
+            false,
+        );
+        let _ = modal.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::Confirm(cube.id.clone()),
+        )));
+        assert!(!modal.deleted);
+        assert_eq!(modal.passkey_attempt, None, "no ceremony may start");
+        assert_eq!(
+            modal.passkey_error.as_deref(),
+            Some(
+                "This Mac can't run the passkey check, because passkeys need macOS 15 or \
+                 later, so this Cube was not deleted. Delete it from a Mac with macOS 15."
+            )
+        );
+        assert!(settings::Settings::from_file(&network_dir)
+            .map(|s| s.cubes.iter().any(|c| c.id == "macos14"))
+            .unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn modal_views_and_non_destructive_modal_updates_build() {
         let cube = cube("local-a", "Local A", Network::Bitcoin);
@@ -19313,6 +19375,48 @@ mod tests {
                 .any(|(id, _)| *id == Id::new("tenshu.create:cube-submit"));
             assert_eq!(submit_enabled, complete_pin);
         }
+    }
+
+    /// macOS 14 (passkey API stubbed off through the platform capability, not
+    /// the creation override): Create Cube is the existing PIN-only form, with
+    /// no Passkey/PIN switch, no Passkey step and no explanation.
+    #[test]
+    fn create_cube_form_is_pin_only_without_the_passkey_platform_api() {
+        use crate::app::view::shared::landing::capture;
+        let _platform = feature_flags::test_override::passkey_platform(false);
+        assert!(!feature_flags::passkey_creation_available());
+        let dir = tmp_datadir("passkey-platform-unsupported");
+        let mut home = home_with_datadir(&dir);
+        drop(home.update(Message::View(ViewMessage::ShowCreateCube(true))));
+        assert!(!home.passkey_mode);
+        home.create_cube_name.value = "Savings".to_string();
+        let form = capture::inspect_full_window(
+            "passkey-platform-unsupported",
+            home.creation_form(true).map(Message::View),
+            (1440, 900),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(form.contains("Enter PIN:"));
+        assert!(form.contains("Confirm PIN:"));
+        assert!(!form.contains("Unlock method:"));
+        assert!(!form.contains("Passkey"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A passkey Cube can't be deleted on macOS 14: the passkey check can't
+    /// run, so the delete stays blocked with copy that says why and doesn't
+    /// suggest trying again.
+    #[test]
+    fn passkey_delete_refusal_without_passkey_api_names_macos_15() {
+        let message =
+            passkey_delete_message(&crate::services::passkey::PasskeyError::PlatformUnsupported);
+        assert_eq!(
+            message,
+            "This Mac can't run the passkey check, because passkeys need macOS 15 or later, \
+             so this Cube was not deleted. Delete it from a Mac with macOS 15."
+        );
+        assert!(!message.to_lowercase().contains("try again"));
     }
 
     #[test]

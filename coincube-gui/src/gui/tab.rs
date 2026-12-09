@@ -3459,6 +3459,11 @@ impl Tab {
                 crate::services::unlock::creation_gate::not_a_backup_copy(cube.is_passkey_cube())
             ));
         }
+        // macOS 14 has no passkey API: refuse here, before any ceremony or
+        // PRF call, with copy that names macOS 15 rather than the passkey.
+        if cube.is_passkey_cube() && !crate::feature_flags::passkey_platform_supported() {
+            return Err(crate::services::passkey::PasskeyError::PlatformUnsupported.user_message());
+        }
         if cube.is_passkey_cube() && !crate::feature_flags::PASSKEY_ENABLED {
             return Err("This Cube is unlocked with a passkey, and passkey unlock is turned off in this build. Restore it from your Recovery Kit and its recovery password, or use a build with COINCUBE_ENABLE_PASSKEY set.".into());
         }
@@ -4679,6 +4684,12 @@ impl Tab {
         // what is true and stop, rather than open a Cube whose
         // unlock path this build has deliberately turned off.
         let passkey_cube = cube.is_passkey_cube();
+        // A Mac without the passkey API (macOS 14) can never run this Cube's
+        // ceremony. Stop before the passkey screen, naming the real cause.
+        if passkey_cube && !crate::feature_flags::passkey_platform_supported() {
+            l.set_error(crate::services::passkey::PasskeyError::PlatformUnsupported.user_message());
+            return Break(Task::none());
+        }
         if passkey_cube && !crate::feature_flags::PASSKEY_ENABLED {
             l.set_error(
                 "This Cube is unlocked with a passkey, and passkey unlock is \
@@ -10830,6 +10841,51 @@ mod migration_warning_tests {
         assert_eq!(error, None);
     }
 
+    /// macOS 14 (no passkey API, stubbed here): a passkey Cube is refused at
+    /// both open guards with `PasskeyError::PlatformUnsupported`'s copy, and
+    /// never reaches the passkey screen, its ceremony or a PRF call.
+    #[test]
+    fn passkey_cube_open_is_refused_with_platform_unsupported_without_passkey_api() {
+        let _platform = crate::feature_flags::test_override::passkey_platform(false);
+        let expected = crate::services::passkey::PasskeyError::PlatformUnsupported.user_message();
+        let cube =
+            cube_on(crate::chain::ChainId::Signet).with_passkey(app::settings::PasskeyMetadata {
+                credential_id: "Y3JlZC1pZA==".to_string(),
+                rp_id: "coincube.io".to_string(),
+                created_at: 1_786_122_245,
+                label: None,
+            });
+
+        // The admission guard GUI runs before it leaves the Launcher.
+        let tab = non_app_tab();
+        let datadir = match &tab.state {
+            State::Home(home) => home.datadir_path.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            tab.validate_home_exit(&home::Message::Run(
+                datadir,
+                app::config::Config::new(false),
+                crate::chain::ChainId::Signet,
+                cube.clone(),
+            )),
+            Err(expected.clone())
+        );
+
+        // The open path itself.
+        let (state, error) = open_from_home(cube.clone(), crate::chain::ChainId::Signet);
+        assert_eq!(state, "Home", "no passkey unlock screen on macOS 14");
+        assert_eq!(error, Some(expected));
+
+        // A PIN Cube on the same Mac is untouched.
+        let (state, error) = open_from_home(
+            cube_on(crate::chain::ChainId::Signet),
+            crate::chain::ChainId::Signet,
+        );
+        assert_eq!(state, "PinEntry");
+        assert_eq!(error, None);
+    }
+
     /// Opening a passkey Cube from the Launcher raises the system prompt by
     /// itself: the open task carries `Begin`, so the user is not left on a
     /// face whose only job is to be pressed again. The task is inspected, not
@@ -10838,6 +10894,8 @@ mod migration_warning_tests {
     fn a_launcher_opened_passkey_cube_raises_its_prompt_at_once() {
         use iced_runtime::futures::futures::StreamExt;
 
+        // A Mac with the passkey API; the behaviour this test pins is unchanged.
+        let _platform = crate::feature_flags::test_override::passkey_platform(true);
         let cube =
             cube_on(crate::chain::ChainId::Signet).with_passkey(app::settings::PasskeyMetadata {
                 credential_id: "Y3JlZC1pZA==".to_string(),

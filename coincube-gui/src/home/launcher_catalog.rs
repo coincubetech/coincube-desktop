@@ -706,7 +706,10 @@ impl Home {
                     key: row.key.clone(),
                     name: row.name.clone(),
                     status: if row.actionable {
-                        super::launcher_presenter::unlock_prompt(row.cube)
+                        super::launcher_presenter::unlock_prompt(
+                            row.cube,
+                            crate::feature_flags::passkey_platform_supported(),
+                        )
                     } else {
                         "Unavailable on this network"
                     },

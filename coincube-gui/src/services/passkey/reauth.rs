@@ -170,6 +170,11 @@ pub fn begin(
 
     use crate::services::passkey::macos::{NativeOutcome, NativePasskeyCeremony};
 
+    // macOS 14 has no passkey API. Refuse before touching the ceremony; the
+    // native layer checks again, because there a missing class is a crash.
+    if !crate::feature_flags::passkey_platform_supported() {
+        return Err(PasskeyError::PlatformUnsupported);
+    }
     let Some(meta) = cube.passkey_metadata.as_ref() else {
         return Err(PasskeyError::CredentialNotFound(
             "this Cube has no passkey metadata".to_string(),
