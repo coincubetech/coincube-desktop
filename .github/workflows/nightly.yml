@@ -503,15 +503,16 @@ jobs:
             --icon-size 128 \
             --icon "COINCUBE.app" 175 120 \
             --app-drop-link 425 120 \
-            "coincube-desktop-${{ env.COINCUBE_VERSION }}-${{ matrix.target }}.dmg" \
+            "coincube-desktop-${{ env.COINCUBE_VERSION }}-nightly-${{ env.BUILD_TAG }}-${{ matrix.target }}.dmg" \
             COINCUBE.app
 
       - name: Upload macOS artifact
         if: matrix.platform == 'macos'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: coincube-desktop-nightly-${{ env.BUILD_TAG }}-${{ matrix.target }}
-          path: coincube-desktop-${{ env.COINCUBE_VERSION }}-${{ matrix.target }}.dmg
+          path: coincube-desktop-${{ env.COINCUBE_VERSION }}-nightly-${{ env.BUILD_TAG }}-${{ matrix.target }}.dmg
+          archive: false
+          if-no-files-found: error
 
       - name: Cleanup secrets
         if: matrix.platform == 'macos' && always()
