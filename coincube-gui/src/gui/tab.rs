@@ -10191,6 +10191,27 @@ mod duress_wipe_target_tests {
         use coincube_core::miniscript::bitcoin::{self, bip32::Fingerprint};
         use coincube_core::signer::MASTER_SEED_LABEL;
 
+        // The production scrub waits on the process-wide daemon registry.
+        // Run just this fixture in a child so other tests' stops cannot
+        // exhaust that wait before this fixture checks the launch.
+        const CHILD: &str = "COINCUBE_DECOY_SCRUB_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test_name = "gui::tab::duress_wipe_target_tests::activate_decoy_session_with_scrub_shreds_real_seed_immediately_and_gates_launch_on_scrub_complete";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name, "--nocapture", "--color", "never"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the isolated Decoy Cube regression");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "isolated Decoy Cube regression failed: {}\n{}",
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let _session_guard = crate::app::session::test_guard();
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!(
