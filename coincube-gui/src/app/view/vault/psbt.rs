@@ -2798,12 +2798,24 @@ fn signing_path_card(path: SigningPath, action_scope: u64) -> Element<'static, M
 /// The unified signing picker: spending-path cards (primary + recovery), each
 /// listing its keys with per-key signability, mirroring the vault-creation
 /// "Set keys" layout.
+#[cfg(test)]
 pub fn sign_action<'a>(
     chain: crate::chain::ChainId,
     action_scope: u64,
     paths: Vec<SigningPath>,
     keychain_notices: Vec<String>,
     error: Option<String>,
+) -> Element<'a, Message> {
+    sign_action_with_cancel(chain, action_scope, paths, keychain_notices, error, false)
+}
+
+pub fn sign_action_with_cancel<'a>(
+    chain: crate::chain::ChainId,
+    action_scope: u64,
+    paths: Vec<SigningPath>,
+    keychain_notices: Vec<String>,
+    error: Option<String>,
+    cancel_mobile: bool,
 ) -> Element<'a, Message> {
     let mut col = Column::new().spacing(15).width(Length::Fill).push(
         Row::new()
@@ -2828,6 +2840,15 @@ pub fn sign_action<'a>(
     }
     for path in paths {
         col = col.push(signing_path_card(path, action_scope));
+    }
+    if cancel_mobile {
+        col = col.push(
+            secondary_action(
+                action_id(action_scope, "picker.cancel-mobile"),
+                localized_copy("Cancel Mobile requests"),
+            )
+            .on_press(Message::Spend(SpendTxMessage::CancelKeychainSign)),
+        );
     }
     card::simple(scrollable(col.padding(5)))
         // Wide enough that long device names, the per-path key rows and their

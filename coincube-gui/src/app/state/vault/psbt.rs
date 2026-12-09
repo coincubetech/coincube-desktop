@@ -168,6 +168,7 @@ pub struct PsbtState {
     pub back_to_activity: bool,
     /// A direct signer choice may remove the focused row when its result lands.
     signer_focus_return: bool,
+    checked_mobile_requests: bool,
     pub wallet: Arc<Wallet>,
     pub desc_policy: Option<CoincubePolicy>,
     pub tx: SpendTx,
@@ -295,6 +296,7 @@ impl PsbtState {
             action_scope: NEXT_PSBT_ACTION_SCOPE.fetch_add(1, Ordering::Relaxed),
             back_to_activity: false,
             signer_focus_return: false,
+            checked_mobile_requests: false,
             desc_policy: wallet.policy(),
             wallet,
             labels_edited: LabelsEdited::default(),
@@ -987,7 +989,49 @@ impl PsbtState {
             was_picker,
             was_unavailable,
         );
-        Task::batch([task, pipeline, requalify, picker, recheck, dialog, focus])
+        let resume = self.resume_mobile_signing(cache);
+        Task::batch([
+            task, pipeline, requalify, picker, recheck, dialog, focus, resume,
+        ])
+    }
+
+    /// A saved draft owns its pending Mobile requests even while its
+    /// signing view is closed. Reading them needs no signer discovery.
+    pub(super) fn resume_mobile_signing(&mut self, cache: &Cache) -> Task<Message> {
+        if self.checked_mobile_requests
+            || self.modal.is_some()
+            || !self.saved
+            || self.tx.status != SpendStatus::Pending
+            || self.split_key_refusal(cache).is_some()
+            || cache.connect_transport_key.is_none()
+        {
+            return Task::none();
+        }
+        let Some(mut keychain) = make_keychain_if_ready(cache, &self.wallet, &self.tx.psbt) else {
+            return Task::none();
+        };
+        self.checked_mobile_requests = true;
+        if !keychain.restore_requests() {
+            return Task::none();
+        }
+        let poll = keychain.poll_pending_sessions();
+        let mut sign = SignModal::new(
+            self.tx.signers(),
+            self.wallet.clone(),
+            cache.datadir_path.clone(),
+            cache.network,
+            self.saved,
+            self.tx.recovery_timelock(),
+            Some(keychain),
+            true,
+        )
+        .with_connect_account(ConnectAccountStatus::from_cache(cache))
+        .with_connect_served(cache.connect_served)
+        .with_signature_saves(self.signature_saves.clone());
+        sign.display_modal = false;
+        sign.mobile_recovery_only = true;
+        self.modal = Some(PsbtModal::Sign(sign));
+        poll
     }
 
     /// An open picker follows the Cube's signer pipeline as it comes up from
@@ -1054,7 +1098,23 @@ impl PsbtState {
         }
     }
 
+    /// The readback can be resumed after another dialog closes. Keep an
+    /// active local signing or saving operation mounted until its reply.
+    fn park_hidden_signing_picker(&mut self) {
+        if matches!(self.modal.as_ref(), Some(PsbtModal::Sign(sign))
+            if !sign.display_modal
+                && !sign.is_signing()
+                && !sign.has_unsaved_signature()
+                && !sign.keychain_persistence_pending()
+                && !sign.keychain.as_ref().is_some_and(|flow| flow.creating_request()))
+        {
+            self.modal = None;
+            self.checked_mobile_requests = false;
+        }
+    }
+
     fn open_psbt_export(&mut self) -> Task<Message> {
+        self.park_hidden_signing_picker();
         if self.modal.is_none() {
             if let Err(reason) = enforce_legacy_signature_policy(
                 uses_unified_signatures(&self.wallet),
@@ -1079,6 +1139,7 @@ impl PsbtState {
     }
 
     fn open_psbt_import(&mut self, daemon: &Arc<dyn Daemon + Sync + Send>) -> Task<Message> {
+        self.park_hidden_signing_picker();
         if self.modal.is_none() {
             let modal = VaultExportModal::new(
                 Some(daemon.clone()),
@@ -1129,31 +1190,19 @@ impl PsbtState {
 
     fn dismiss_psbt_modal(&mut self) -> Task<Message> {
         // Dismissing the unified signing picker. A local
-        // hardware/master/border op in flight just hides the picker
-        // (keeping the device-confirmation state). Otherwise cancel
-        // any in-flight Keychain sessions server-side — otherwise
-        // signers keep seeing the request until its 24h TTL elapses.
-        // `cancel_all()` cancels sessions that already have an id;
-        // entries whose `CreateSigningSession` RPC is still in flight
-        // are cancelled later once their `SessionCreated` lands, which
-        // needs the picker to stay mounted. So when sessions are still
-        // undrained we keep the picker mounted-but-hidden — it
-        // self-closes via `Message::Updated(Ok)` once they all reach a
-        // terminal state (see `should_close_after_dismiss`).
         if let Some(PsbtModal::Sign(sign)) = &mut self.modal {
-            if sign.is_signing() {
-                // A local device op is awaiting confirmation — just
-                // hide the picker, keeping it mounted so the op's
-                // result still lands. Any keychain sessions keep
-                // running and are drained on the next close.
+            if sign.is_signing()
+                || sign
+                    .keychain
+                    .as_ref()
+                    .is_some_and(|k| k.has_uncollected_requests())
+            {
+                // Close hides the view. Cancel Mobile requests is a separate action.
                 sign.display_modal = false;
-                return Task::none();
-            }
-            let (cancel, keep) = sign.begin_dismiss();
-            if !keep {
+            } else {
                 self.modal = None;
             }
-            return cancel;
+            return Task::none();
         }
 
         // Any other modal (save / broadcast / export / keychain
@@ -1179,8 +1228,14 @@ impl PsbtState {
         daemon: Arc<dyn Daemon + Sync + Send>,
         cache: &Cache,
     ) -> Task<Message> {
-        if let Some(PsbtModal::Sign(SignModal { display_modal, .. })) = &mut self.modal {
-            *display_modal = true;
+        if let Some(PsbtModal::Sign(sign)) = &mut self.modal {
+            sign.display_modal = true;
+            if std::mem::take(&mut sign.mobile_recovery_only) {
+                return sign
+                    .keychain
+                    .as_ref()
+                    .map_or_else(Task::none, |flow| flow.launch());
+            }
             return Task::none();
         }
         self.signer_focus_return = false;
@@ -1567,6 +1622,16 @@ impl PsbtState {
                 ))));
             }
             Message::View(view::Message::Spend(view::SpendTxMessage::Delete)) => {
+                if matches!(self.modal.as_ref(), Some(PsbtModal::Sign(sign))
+                    if !sign.display_modal && sign.can_cancel_mobile_signing())
+                {
+                    return Task::done(Message::View(view::Message::ShowError(
+                        coincube_ui::localized_format!(
+                            "Cancel the pending Mobile signing requests before deleting this draft.",
+                            "Cancela las solicitudes de firma pendientes de Mobile antes de eliminar este borrador."
+                        )
+                    )));
+                }
                 if self.modal.is_none() && self.saved {
                     self.delete = view::vault::psbt::DeleteState::Confirming;
                 }
@@ -2012,6 +2077,19 @@ fn build_keychain_if_ready(
     Option<super::keychain_sign::KeychainSignModal>,
     Task<Message>,
 ) {
+    let Some(mut modal) = make_keychain_if_ready(cache, wallet, psbt) else {
+        return (None, Task::none());
+    };
+    modal.restore_requests();
+    let launch = modal.launch();
+    (Some(modal), launch)
+}
+
+fn make_keychain_if_ready(
+    cache: &Cache,
+    wallet: &Arc<Wallet>,
+    psbt: &Psbt,
+) -> Option<super::keychain_sign::KeychainSignModal> {
     // An imported wallet has no Mobile key, and the flow refuses it:
     // launching it would only show that refusal in the picker. A Vault
     // recorded with no Mobile key still launches it, because the record
@@ -2026,7 +2104,7 @@ fn build_keychain_if_ready(
     // configured API by fallback.
     let base_url = cache.connect_api_base_url();
     if wallet.is_imported() || !keychain_connect_missing(cache).is_empty() || base_url.is_none() {
-        return (None, Task::none());
+        return None;
     }
     let grpc_url = cache.connect_grpc_url.clone().expect("checked above");
     let tokens = cache.connect_tokens.clone().expect("checked above");
@@ -2048,9 +2126,9 @@ fn build_keychain_if_ready(
         psbt.clone(),
         cache.connect_transport_key.clone(),
     )
-    .with_stream_health(cache.connect_stream_status);
-    let launch = modal.launch();
-    (Some(modal), launch)
+    .with_stream_health(cache.connect_stream_status)
+    .with_journal(cache);
+    Some(modal)
 }
 
 impl Modal for KeychainUnavailableModal {
@@ -2452,6 +2530,7 @@ pub struct SignModal {
     /// descriptor) so the user can be prompted to sign in on click — and
     /// always `None` for an imported wallet.
     keychain: Option<super::keychain_sign::KeychainSignModal>,
+    mobile_recovery_only: bool,
     /// Whether this picker offers Keychain signing at all. `true` for the
     /// vault PSBT flow; `false` for contexts that sign locally only (e.g. the
     /// Home send-to-self transfer), which suppresses keychain rows entirely
@@ -2521,6 +2600,7 @@ impl SignModal {
             recovery_timelock,
             border_wallet_recon: None,
             keychain,
+            mobile_recovery_only: false,
             keychain_enabled,
             connect_account: ConnectAccountStatus::SignedOut,
             pipeline_start: crate::app::cache::SignerPipelineStart::Idle,
@@ -2690,6 +2770,12 @@ impl SignModal {
         (cancel, keep)
     }
 
+    fn can_cancel_mobile_signing(&self) -> bool {
+        self.keychain
+            .as_ref()
+            .is_some_and(|flow| flow.has_uncollected_requests())
+    }
+
     /// True once the picker was dismissed (hidden) and its keychain sessions
     /// have all drained *and* no signed-PSBT capture (fetch or persist) is still
     /// in flight — the signal the panel uses to finally drop it.
@@ -2698,7 +2784,7 @@ impl SignModal {
             && self
                 .keychain
                 .as_ref()
-                .is_none_or(|k| !k.has_undrained_sessions() && !k.has_capture_in_flight())
+                .is_none_or(|k| !k.has_uncollected_requests() && !k.has_undrained_sessions())
     }
 
     /// True when this picker offers Mobile signing but the nested flow
@@ -3967,12 +4053,13 @@ impl Modal for SignModal {
                 let error = self.picker_notice();
                 modal::Modal::new(
                     content,
-                    view::vault::psbt::sign_action(
+                    view::vault::psbt::sign_action_with_cancel(
                         self.wallet.chain,
                         self.action_scope,
                         paths,
                         notices,
                         error,
+                        self.can_cancel_mobile_signing(),
                     ),
                 )
                 .on_blur(Some(view::Message::Spend(view::SpendTxMessage::Cancel)))
@@ -9595,6 +9682,40 @@ mod tests {
             // The synthetic fixture omits its Coin; see the Cancel test above.
             state.tx.status = SpendStatus::Pending;
             state
+        }
+
+        #[test]
+        fn closing_the_picker_keeps_the_mobile_request_running() {
+            use crate::app::state::vault::keychain_sign::tests::modal_with_live_session;
+
+            let mut state = pending_focus_state(fixture().psbt);
+            let cache = Cache::default();
+            let mut sign = SignModal::new(
+                state.tx.signers(),
+                state.wallet.clone(),
+                cache.datadir_path.clone(),
+                cache.network,
+                state.saved,
+                state.tx.recovery_timelock(),
+                Some(modal_with_live_session()),
+                true,
+            );
+            sign.display_modal = true;
+            state.modal = Some(PsbtModal::Sign(sign));
+
+            let _ = state.dismiss_psbt_modal();
+
+            let Some(PsbtModal::Sign(sign)) = &state.modal else {
+                panic!("the live request must remain attached to the draft");
+            };
+            assert!(!sign.display_modal);
+            let mobile = sign.keychain.as_ref().unwrap();
+            assert!(mobile.has_uncollected_requests());
+            assert!(!mobile.pending()[0].cancel_requested);
+            // A temporary dialog cannot detach the only owner of the reply
+            // before the create RPC has returned the session identifier.
+            state.park_hidden_signing_picker();
+            assert!(matches!(&state.modal, Some(PsbtModal::Sign(_))));
         }
 
         fn focus_daemon() -> Arc<dyn Daemon + Sync + Send> {
