@@ -9,7 +9,15 @@
 //! internal unified records travel as standard `PSBT_IN_PARTIAL_SIG` entries
 //! with the `ALL|UNIFIED` sighash byte (`coincube_core::psbt_unified`).
 
-use coincube_core::miniscript::bitcoin::psbt::Psbt;
+use coincube_core::miniscript::bitcoin::{
+    bip32::Fingerprint,
+    ecdsa,
+    hashes::Hash,
+    psbt::{Input, Psbt},
+    secp256k1::{Message, Secp256k1},
+    sighash::{EcdsaSighashType, SighashCache},
+    PublicKey, TxOut, Witness,
+};
 
 /// The capability a phone sends when it implements the signing identity
 /// contract (chain stated and checked on every session).
@@ -56,6 +64,117 @@ pub fn returned_wire_psbt(unified: bool, bytes: &[u8]) -> Result<Psbt, String> {
     } else {
         Psbt::deserialize(bytes).map_err(|e| e.to_string())
     }
+}
+
+/// Bitcoin Mobile wallets can finalize an input before returning its PSBT.
+/// Desktop retains its original PSBT and merges only signatures. Recover the
+/// target's verified signature from a native P2WSH witness when it was removed
+/// from the partial signatures by finalization.
+pub(crate) fn recover_mobile_witness_signatures(
+    local: &Psbt,
+    returned: &mut Psbt,
+    fingerprint: Fingerprint,
+) -> Result<(), String> {
+    if !returned
+        .inputs
+        .iter()
+        .any(|input| input.final_script_witness.is_some())
+    {
+        return Ok(());
+    }
+    if returned.unsigned_tx != local.unsigned_tx || returned.inputs.len() != local.inputs.len() {
+        return Err("The returned PSBT describes a different transaction.".into());
+    }
+
+    let mut sighashes = SighashCache::new(&local.unsigned_tx);
+    for (index, input) in returned.inputs.iter_mut().enumerate() {
+        let Some(witness) = input.final_script_witness.as_ref() else {
+            continue;
+        };
+        if input
+            .final_script_sig
+            .as_ref()
+            .is_some_and(|script| !script.is_empty())
+        {
+            return Err("Mobile finalized an input that is not native P2WSH.".into());
+        }
+        let prevout = local
+            .spend_utxo(index)
+            .map_err(|_| "The local PSBT is missing the spent output.")?;
+        let (pubkey, signature) = verify_mobile_witness_signature(
+            &mut sighashes,
+            index,
+            &local.inputs[index],
+            prevout,
+            witness,
+            fingerprint,
+        )?;
+        // Keep only the verified signature from this finalized input. Use the
+        // local transaction, derivations and scripts when merging.
+        *input = Input::default();
+        input.partial_sigs.insert(pubkey, signature);
+    }
+    Ok(())
+}
+
+fn verify_mobile_witness_signature(
+    sighashes: &mut SighashCache<&coincube_core::miniscript::bitcoin::Transaction>,
+    index: usize,
+    local: &Input,
+    prevout: &TxOut,
+    witness: &Witness,
+    fingerprint: Fingerprint,
+) -> Result<(PublicKey, ecdsa::Signature), String> {
+    let script = local
+        .witness_script
+        .as_ref()
+        .filter(|script| {
+            script.to_p2wsh() == prevout.script_pubkey && witness.last() == Some(script.as_bytes())
+        })
+        .ok_or("The Mobile witness does not match the local P2WSH script.")?;
+    let all = EcdsaSighashType::All;
+    if local
+        .sighash_type
+        .is_some_and(|requested| requested != all.into())
+    {
+        return Err("The local PSBT does not request SIGHASH_ALL.".into());
+    }
+    let digest = sighashes
+        .p2wsh_signature_hash(index, script, prevout.value, all)
+        .map_err(|_| "The local PSBT could not produce a signing digest.")?;
+    let message = Message::from_digest(digest.to_byte_array());
+    let secp = Secp256k1::verification_only();
+    let mut verified = None;
+    for signature in witness
+        .iter()
+        .take(witness.len().saturating_sub(1))
+        .filter_map(|item| ecdsa::Signature::from_slice(item).ok())
+        .filter(|signature| signature.sighash_type == all)
+    {
+        for (&public_key, _) in local
+            .bip32_derivation
+            .iter()
+            .filter(|(_, origin)| origin.0 == fingerprint)
+        {
+            if secp
+                .verify_ecdsa(&message, &signature.signature, &public_key)
+                .is_ok()
+            {
+                let candidate = (PublicKey::new(public_key), signature);
+                if verified.is_some_and(|found| found != candidate)
+                    || local
+                        .partial_sigs
+                        .get(&candidate.0)
+                        .is_some_and(|existing| existing != &signature)
+                {
+                    return Err("The Mobile witness contains conflicting signatures.".into());
+                }
+                verified = Some(candidate);
+            }
+        }
+    }
+    verified
+        .ok_or_else(|| "The Mobile witness has no valid signature from the requested key.".into())
 }
 
 #[cfg(test)]

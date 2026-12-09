@@ -79,7 +79,9 @@ const SESSION_POLL_INTERVAL_SECS: u64 = 4;
 
 // The wallet's signature format selects the wire codec, never remote bytes.
 // One codec for both Mobile signing rails (`crate::mobile_signing`).
-use crate::mobile_signing::{returned_wire_psbt, signing_wire_psbt};
+use crate::mobile_signing::{
+    recover_mobile_witness_signatures, returned_wire_psbt, signing_wire_psbt,
+};
 
 /// Per-Keychain-signer state tracked while the user waits for them to
 /// approve and sign on their phone.
@@ -1833,13 +1835,21 @@ impl KeychainSignModal {
                 return false;
             }
         };
-        match returned_wire_psbt(super::psbt::uses_unified_signatures(&self.wallet), &bytes) {
+        let unified = super::psbt::uses_unified_signatures(&self.wallet);
+        let parsed = returned_wire_psbt(unified, &bytes).and_then(|mut returned| {
+            if !unified {
+                let row = self
+                    .pending
+                    .iter()
+                    .find(|row| row.session_id == session_id)
+                    .ok_or("The Mobile signing request is no longer open.")?;
+                recover_mobile_witness_signatures(signed_psbt, &mut returned, row.fingerprint)?;
+            }
+            Ok(returned)
+        });
+        match parsed {
             Ok(psbt) => {
-                if let Err(e) = super::psbt::merge_signatures_pub(
-                    super::psbt::uses_unified_signatures(&self.wallet),
-                    signed_psbt,
-                    &psbt,
-                ) {
+                if let Err(e) = super::psbt::merge_signatures_pub(unified, signed_psbt, &psbt) {
                     // Nothing merged, nothing persisted: the row fails
                     // with the adapter's reason instead of the daemon
                     // refusing later.
@@ -4197,6 +4207,56 @@ pub(crate) mod tests {
                 );
                 assert!(modal.pending[0].cancel_requested);
                 assert_refused(&modal, &tx, &before, "cancelled");
+            }
+        }
+
+        #[test]
+        fn finalized_bitcoin_mobile_response_merges_only_the_verified_target_signature() {
+            use coincube_core::miniscript::bitcoin::Witness;
+
+            let f = fixture();
+            let key = Arc::new(test_transport_key());
+            let signed = legacy(&f.psbt, &f.signers[0]);
+            let (pubkey, signature) = signed.inputs[0].partial_sigs.iter().next().unwrap();
+            let fingerprint = f.psbt.inputs[0].bip32_derivation[&pubkey.inner].0;
+            let script = f.psbt.inputs[0].witness_script.as_ref().unwrap();
+            let mut returned = sparse(&signed);
+            returned.inputs[0].partial_sigs.clear();
+            returned.inputs[0].final_script_witness = Some(Witness::from_slice(&[
+                signature.to_vec(),
+                script.as_bytes().to_vec(),
+            ]));
+
+            let mut modal = modal_on(&f, ChainId::Bitcoin, &f.psbt, &key);
+            modal.pending[0].fingerprint = fingerprint;
+            let mut local = f.psbt.clone();
+            assert!(modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut local,
+                Ok(returned.serialize()),
+            ));
+            let mut expected = f.psbt.clone();
+            expected.inputs[0].partial_sigs.insert(*pubkey, *signature);
+            assert_eq!(local, expected);
+
+            let mut wrong_transaction = returned.clone();
+            wrong_transaction.unsigned_tx.output[0].value = Amount::from_sat(40_001);
+            let mut bad_signature = signature.to_vec();
+            let last_der_byte = bad_signature.len() - 2;
+            bad_signature[last_der_byte] ^= 1;
+            let mut invalid = returned;
+            invalid.inputs[0].final_script_witness = Some(Witness::from_slice(&[
+                bad_signature,
+                script.as_bytes().to_vec(),
+            ]));
+            for refused in [wrong_transaction, invalid] {
+                let mut local = f.psbt.clone();
+                assert!(!modal.merge_fetched_signature(
+                    SESSION_ID,
+                    &mut local,
+                    Ok(refused.serialize()),
+                ));
+                assert_eq!(local, f.psbt);
             }
         }
 
