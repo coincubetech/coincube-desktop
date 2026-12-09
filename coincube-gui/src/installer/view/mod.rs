@@ -2539,6 +2539,8 @@ pub(super) fn layout_start<'a>(
     )
 }
 
+const FOOTER_BUTTON_WIDTH: f32 = 112.0;
+
 #[allow(clippy::too_many_arguments)]
 fn titled_layout<'a>(
     progress: (usize, usize),
@@ -2556,7 +2558,11 @@ fn titled_layout<'a>(
         // and path list leave it.
         let back = previous_message.map(|message| {
             button::secondary(Some(icon::previous_icon()), CopyText::Back.get())
-                .width(Length::Shrink)
+                .width(if actions.is_some() {
+                    Length::Fixed(FOOTER_BUTTON_WIDTH)
+                } else {
+                    Length::Shrink
+                })
                 .on_press(message)
         });
         // The frame already heads the page with the path's title. The step's
