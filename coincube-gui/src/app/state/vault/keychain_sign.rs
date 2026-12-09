@@ -4212,7 +4212,7 @@ pub(crate) mod tests {
 
         #[test]
         fn finalized_bitcoin_mobile_response_merges_only_the_verified_target_signature() {
-            use coincube_core::miniscript::bitcoin::Witness;
+            use coincube_core::miniscript::{bitcoin::Witness, psbt::PsbtExt};
 
             let f = fixture();
             let key = Arc::new(test_transport_key());
@@ -4220,12 +4220,18 @@ pub(crate) mod tests {
             let (pubkey, signature) = signed.inputs[0].partial_sigs.iter().next().unwrap();
             let fingerprint = f.psbt.inputs[0].bip32_derivation[&pubkey.inner].0;
             let script = f.psbt.inputs[0].witness_script.as_ref().unwrap();
-            let mut returned = sparse(&signed);
-            returned.inputs[0].partial_sigs.clear();
-            returned.inputs[0].final_script_witness = Some(Witness::from_slice(&[
-                signature.to_vec(),
-                script.as_bytes().to_vec(),
-            ]));
+            let mut finalized = signed.clone();
+            finalized.inputs[0].partial_sigs.extend(
+                legacy(&f.psbt, &f.signers[1]).inputs[0]
+                    .partial_sigs
+                    .clone(),
+            );
+            finalized
+                .finalize_mut(&secp256k1::Secp256k1::verification_only())
+                .unwrap();
+            let returned = sparse(&finalized);
+            assert!(returned.inputs[0].partial_sigs.is_empty());
+            assert!(returned.inputs[0].final_script_witness.is_some());
 
             let mut modal = modal_on(&f, ChainId::Bitcoin, &f.psbt, &key);
             modal.pending[0].fingerprint = fingerprint;
@@ -4238,6 +4244,20 @@ pub(crate) mod tests {
             let mut expected = f.psbt.clone();
             expected.inputs[0].partial_sigs.insert(*pubkey, *signature);
             assert_eq!(local, expected);
+
+            let mut mismatched_prevout = f.psbt.clone();
+            mismatched_prevout.inputs[0]
+                .witness_utxo
+                .as_mut()
+                .unwrap()
+                .value = Amount::from_sat(1);
+            let before = mismatched_prevout.clone();
+            assert!(!modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut mismatched_prevout,
+                Ok(returned.serialize()),
+            ));
+            assert_eq!(mismatched_prevout, before);
 
             let mut wrong_transaction = returned.clone();
             wrong_transaction.unsigned_tx.output[0].value = Amount::from_sat(40_001);

@@ -98,14 +98,18 @@ pub(crate) fn recover_mobile_witness_signatures(
         {
             return Err("Mobile finalized an input that is not native P2WSH.".into());
         }
-        let prevout = local
-            .spend_utxo(index)
-            .map_err(|_| "The local PSBT is missing the spent output.")?;
+        let local_input = &local.inputs[index];
+        let prevout = coincube_core::spend::authenticate_previous_output(
+            &local.unsigned_tx.input[index].previous_output,
+            local_input.non_witness_utxo.as_ref(),
+            local_input.witness_utxo.as_ref(),
+        )
+        .map_err(|error| format!("The local PSBT's spent output could not be verified: {error}"))?;
         let (pubkey, signature) = verify_mobile_witness_signature(
             &mut sighashes,
             index,
-            &local.inputs[index],
-            prevout,
+            local_input,
+            &prevout,
             witness,
             fingerprint,
         )?;
