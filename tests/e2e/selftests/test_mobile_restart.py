@@ -28,7 +28,7 @@ def msg(*pairs):
     return bytes(result)
 
 
-def wire(entry, signed, signer=b"50"):
+def wire(entry, signed, signer=b"50", recipient=b""):
     envelope = msg((2, b"\x02" + bytes(32)), (3, bytes(12)), (4, bytes(17)))
     sealed = msg((1, b"50")) + envelope
     target = msg((1, b"50"), (2, b"abcdef12"), (3, b"2"))
@@ -36,7 +36,8 @@ def wire(entry, signed, signer=b"50"):
                   (4, b"1"), (5, b"12345678"), (9, target), (10, 6 if signed else 2),
                   (13, b"40"), (17, 2), (18, sealed), (20, sealed), (21, b"testnet4"))
     if signed:
-        session += msg((15, msg((1, signer), (3, b"2"), (5, envelope))))
+        signature_envelope = msg((1, recipient)) + envelope if recipient else envelope
+        session += msg((15, msg((1, signer), (3, b"2"), (5, signature_envelope))))
     return msg((1, session))
 
 
@@ -50,6 +51,9 @@ def test_connect_progress_is_bound_to_encrypted_emulator_submission():
     entry = binding()
     assert restart.session_status(wire(entry, False), entry, "40", "12345678") is False
     assert restart.session_status(wire(entry, True), entry, "40", "12345678") is True
+    assert restart.session_status(wire(entry, True, recipient=b"40"), entry, "40", "12345678") is True
+    with pytest.raises(Failed, match="SUBMISSION"):
+        restart.session_status(wire(entry, True, recipient=b"41"), entry, "40", "12345678")
     with pytest.raises(Failed, match="SUBMISSION"):
         restart.session_status(wire(entry, True, signer=b"51"), entry, "40", "12345678")
     with pytest.raises(Failed, match="SESSION_BINDING"):

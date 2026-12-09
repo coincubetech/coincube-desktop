@@ -81,9 +81,10 @@ def fields(data):
     return result
 
 
-def envelope(raw, recipient):
+def envelope(raw, *recipients):
     value = fields(raw)
-    return (value.get(1, [b""]) == [recipient] and len(value.get(2, [])) == 1
+    return (len(value.get(1, [b""])) == 1 and value.get(1, [b""])[0] in recipients
+            and len(value.get(2, [])) == 1
             and len(value[2][0]) == 33 and len(value.get(3, [])) == 1
             and len(value[3][0]) == 12 and len(value.get(4, [])) == 1
             and len(value[4][0]) > 16)
@@ -116,7 +117,7 @@ def session_status(raw, entry, creator, descriptor_id):
     require(session.get(10) == [6] and len(submissions) == 1, "COMPLETED_SESSION")
     signature = fields(submissions[0])
     require(signature.get(1) == [device] and signature.get(3) == [key_id] and 2 not in signature
-            and len(signature.get(5, [])) == 1 and envelope(signature[5][0], b""), "SUBMISSION")
+            and len(signature.get(5, [])) == 1 and envelope(signature[5][0], b"", creator.encode()), "SUBMISSION")
     return True
 
 
