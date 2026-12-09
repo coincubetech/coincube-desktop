@@ -35,9 +35,12 @@ def test_recovered_attach_refuses_other_pixel_before_binding(monkeypatch, tmp_pa
         bind_phone=lambda *args: pytest.fail("A different Pixel must not pin the signing process."),
     )
     config = {"apk": "/fixture/app.apk", "sdk": "/fixture/sdk"}
+    attachment = android_phone.attach_android(config, strict, expected_device="a" * 64)
+    reached_signing_body = False
     with pytest.raises(Blocked) as error:
-        with android_phone.attach_android(config, strict, expected_device="a" * 64):
-            pytest.fail("A different Pixel must not reach the recovered signing body.")
+        with attachment:
+            reached_signing_body = True
+    assert not reached_signing_body, "A different Pixel must not reach the recovered signing body."
     assert error.value.code == "ANDROID_USB_CHANGED"
 
 

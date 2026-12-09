@@ -377,6 +377,14 @@ impl Account {
         !self.tokens.access_token.is_empty() || !self.tokens.refresh_token.is_empty()
     }
 
+    fn matches_ending_tokens(&self, access: Option<&str>, refresh: Option<&str>) -> bool {
+        let access_matches =
+            access.is_some_and(|ending| !ending.is_empty() && self.tokens.access_token == ending);
+        let refresh_matches =
+            refresh.is_some_and(|ending| !ending.is_empty() && self.tokens.refresh_token == ending);
+        access_matches || refresh_matches
+    }
+
     /// Whether this entry's session, device id and cursor were issued by the
     /// API that [`issuing_api`] records as `api`. A token, a device id or a
     /// cursor is only ever used with the host that issued it.
@@ -1007,15 +1015,12 @@ async fn clear_tokens_locked(
     let mut cache = serde_json::from_slice::<ConnectCache>(&file_content)
         .map_err(|e| ConnectCacheError::ReadingFile(format!("Parsing cache file: {}", e)))?;
 
-    let target_email = match email {
-        Some(email) => email.to_string(),
-        None => match cache.active_account() {
-            Some(account) => account.email.clone(),
-            None => match cache.active_email.clone() {
-                Some(email) => email,
-                None => return Ok(false),
-            },
-        },
+    let Some(target_email) = email
+        .map(str::to_owned)
+        .or_else(|| cache.active_account().map(|account| account.email.clone()))
+        .or_else(|| cache.active_email.clone())
+    else {
+        return Ok(false);
     };
 
     let Some(account) = cache
@@ -1027,17 +1032,7 @@ async fn clear_tokens_locked(
     };
 
     if let Some((ending_access, ending_refresh)) = ending_tokens {
-        let access_matches = ending_access.is_some_and(|ending| {
-            !ending.is_empty()
-                && !account.tokens.access_token.is_empty()
-                && account.tokens.access_token == ending
-        });
-        let refresh_matches = ending_refresh.is_some_and(|ending| {
-            !ending.is_empty()
-                && !account.tokens.refresh_token.is_empty()
-                && account.tokens.refresh_token == ending
-        });
-        if !access_matches && !refresh_matches {
+        if !account.matches_ending_tokens(ending_access, ending_refresh) {
             return Ok(false);
         }
         // Compare and invalidate pending writes under the same write lock.
@@ -1045,10 +1040,7 @@ async fn clear_tokens_locked(
     }
 
     let mut changed = false;
-    if !account.tokens.access_token.is_empty()
-        || !account.tokens.refresh_token.is_empty()
-        || account.tokens.expires_at != 0
-        || account.reregister_claim.is_some()
+    if account.has_tokens() || account.tokens.expires_at != 0 || account.reregister_claim.is_some()
     {
         account.tokens.access_token.clear();
         account.tokens.refresh_token.clear();

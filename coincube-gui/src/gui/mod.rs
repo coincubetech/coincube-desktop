@@ -9160,45 +9160,8 @@ mod stale_session_compare_and_clear_tests {
             runtime().block_on(async {
                 for from_app in [true, false] {
                     for (ending_access, is_stale) in [(STALE_ACCESS, true), (NEW_ACCESS, false)] {
-                        let root = tempfile::tempdir().unwrap();
-                        seed_caches(root.path());
-                        store_saved_session();
-                        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
-                        let epochs: Vec<_> = ChainId::ALL
-                            .iter()
-                            .map(|chain| {
-                                crate::services::connect::client::cache::current_token_scrub_epoch(
-                                    &datadir.network_directory(*chain),
-                                )
-                            })
-                            .collect();
-                        let mut gui = if from_app {
-                            app_home_gui(root.path(), ending_access)
-                        } else {
-                            home_pair_gui(root.path(), ending_access)
-                        };
-                        let task = if from_app {
-                            gui.reviewer_account(1, ConnectAccountMessage::SessionRevokedLogOut)
-                        } else {
-                            gui.reviewer_home_account(1, ConnectAccountMessage::SessionRevokedLogOut)
-                        };
-                        drain(task).await;
-                        for (chain, epoch) in ChainId::ALL.iter().copied().zip(epochs) {
-                            let dir = datadir.network_directory(chain);
-                            let refreshed = AccessTokenResponse {
-                                access_token: "rotated-access".into(),
-                                refresh_token: "rotated-refresh".into(),
-                                expires_at: 3000,
-                            };
-                            let result = crate::services::connect::client::cache::persist_refreshed_tokens_with_scrub_epoch(
-                                &dir, EMAIL, NEW_REFRESH, &refreshed, epoch,
-                            )
+                        check_pending_refresh_after_session_end(from_app, ending_access, is_stale)
                             .await;
-                            assert_eq!(result.is_ok(), is_stale, "app={from_app} {chain:?}: {result:?}");
-                            let saved = Account::from_cache(&dir, EMAIL).unwrap().unwrap().tokens;
-                            assert_eq!(saved.access_token, if is_stale { "rotated-access" } else { "" });
-                        }
-                        drop(gui);
                     }
                 }
                 app::state::connect::delete_connect_secret(
@@ -9206,6 +9169,64 @@ mod stale_session_compare_and_clear_tests {
                 );
             });
         });
+    }
+
+    async fn check_pending_refresh_after_session_end(
+        from_app: bool,
+        ending_access: &str,
+        is_stale: bool,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        seed_caches(root.path());
+        store_saved_session();
+        let datadir = CoincubeDirectory::new(root.path().to_path_buf());
+        let epochs: Vec<_> = ChainId::ALL
+            .iter()
+            .map(|chain| {
+                crate::services::connect::client::cache::current_token_scrub_epoch(
+                    &datadir.network_directory(*chain),
+                )
+            })
+            .collect();
+        let mut gui = if from_app {
+            app_home_gui(root.path(), ending_access)
+        } else {
+            home_pair_gui(root.path(), ending_access)
+        };
+        let task = if from_app {
+            gui.reviewer_account(1, ConnectAccountMessage::SessionRevokedLogOut)
+        } else {
+            gui.reviewer_home_account(1, ConnectAccountMessage::SessionRevokedLogOut)
+        };
+        drain(task).await;
+        for (chain, epoch) in ChainId::ALL.iter().copied().zip(epochs) {
+            let dir = datadir.network_directory(chain);
+            let refreshed = AccessTokenResponse {
+                access_token: "rotated-access".into(),
+                refresh_token: "rotated-refresh".into(),
+                expires_at: 3000,
+            };
+            let result =
+                crate::services::connect::client::cache::persist_refreshed_tokens_with_scrub_epoch(
+                    &dir,
+                    EMAIL,
+                    NEW_REFRESH,
+                    &refreshed,
+                    epoch,
+                )
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                is_stale,
+                "app={from_app} {chain:?}: {result:?}"
+            );
+            let saved = Account::from_cache(&dir, EMAIL).unwrap().unwrap().tokens;
+            assert_eq!(
+                saved.access_token,
+                if is_stale { "rotated-access" } else { "" }
+            );
+        }
+        drop(gui);
     }
 
     #[test]
@@ -9368,21 +9389,7 @@ mod stale_session_compare_and_clear_tests {
                         ),
                     ));
                     drop(persisting);
-                    let mut pending = vec![task];
-                    while let Some(task) = pending.pop() {
-                        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
-                            continue;
-                        };
-                        while let Some(action) = stream.next().await {
-                            if let iced_runtime::Action::Output(message) = action {
-                                if GUI::reviewer_is_account_message(&message)
-                                    || reviewer_is_stream_message(&message)
-                                {
-                                    pending.push(gui.update(message));
-                                }
-                            }
-                        }
-                    }
+                    drain_gui_removal(&mut gui, task).await;
                     assert_eq!(saved_session_is_present(), is_stale, "{ending_access}");
                     assert_home_is_signed_in(&gui, 1, is_stale);
                     assert_caches(root.path(), is_stale);
@@ -9510,7 +9517,6 @@ mod stale_session_compare_and_clear_tests {
                     ));
                     let epoch = app.connect_sheet_account().auth_epoch();
 
-                    let mut held_read = None;
                     match transition {
                         Transition::ColdStartRefresh => {
                             drop(app.update(AppMessage::View(
@@ -9585,12 +9591,7 @@ mod stale_session_compare_and_clear_tests {
                             // `ConnectDeviceRevocationRead` is delivered.
                             drop(persisting);
                             let mut stream = iced_runtime::task::into_stream(deferred).unwrap();
-                            while let Some(action) = stream.next().await {
-                                if let iced_runtime::Action::Output(message) = action {
-                                    held_read = Some(message);
-                                    break;
-                                }
-                            }
+                            let held_read = next_app_output(&mut stream).await;
                             assert!(held_read.is_some(), "{:?}", transition);
                             let rotated_access = "rotated-same-access";
                             let rotated_refresh = "rotated-same-refresh";
@@ -9642,7 +9643,7 @@ mod stale_session_compare_and_clear_tests {
                                     },
                                 ),
                             )));
-                            drain_removal(&mut app, held_read.take().unwrap()).await;
+                            drain_removal(&mut app, held_read.unwrap()).await;
                             assert!(!saved_session_is_present(), "{:?}", transition);
                             assert_caches(root.path(), false);
                             assert!(
@@ -9662,29 +9663,7 @@ mod stale_session_compare_and_clear_tests {
                         }
                     }
 
-                    let mut pending = vec![deferred];
-                    while let Some(task) = pending.pop() {
-                        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
-                            continue;
-                        };
-                        while let Ok(Some(action)) =
-                            tokio::time::timeout(std::time::Duration::from_secs(20), stream.next())
-                                .await
-                        {
-                            if let iced_runtime::Action::Output(
-                                message @ (AppMessage::ConnectStream(_)
-                                | AppMessage::ConnectDeviceRevocationRead(_)
-                                | AppMessage::View(
-                                    crate::app::view::Message::ConnectAccount(
-                                        ConnectAccountMessage::SessionRevokedLogOut,
-                                    ),
-                                )),
-                            ) = action
-                            {
-                                pending.push(app.update(message));
-                            }
-                        }
-                    }
+                    drain_removal_tasks(&mut app, deferred).await;
 
                     assert!(!saved_session_is_present(), "{:?}", transition);
                     assert_caches(root.path(), false);
@@ -9799,40 +9778,7 @@ mod stale_session_compare_and_clear_tests {
                     }
 
                     drop(persisting);
-                    let mut emitted_computer_removed = false;
-                    let mut pending = vec![deferred];
-                    while let Some(task) = pending.pop() {
-                        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
-                            continue;
-                        };
-                        while let Ok(Some(action)) =
-                            tokio::time::timeout(std::time::Duration::from_secs(20), stream.next())
-                                .await
-                        {
-                            if let iced_runtime::Action::Output(message) = action {
-                                if matches!(
-                                    message,
-                                    AppMessage::ConnectSignedOutBy(
-                                        crate::app::SignedOutBy::ComputerRemoved
-                                    )
-                                ) {
-                                    emitted_computer_removed = true;
-                                }
-                                if matches!(
-                                    message,
-                                    AppMessage::ConnectStream(_)
-                                        | AppMessage::ConnectDeviceRevocationRead(_)
-                                        | AppMessage::View(
-                                            crate::app::view::Message::ConnectAccount(
-                                                ConnectAccountMessage::SessionRevokedLogOut,
-                                            )
-                                        )
-                                ) {
-                                    pending.push(app.update(message));
-                                }
-                            }
-                        }
-                    }
+                    let emitted_computer_removed = drain_removal_tasks(&mut app, deferred).await;
 
                     assert!(
                         !emitted_computer_removed,
@@ -9909,15 +9855,9 @@ mod stale_session_compare_and_clear_tests {
                         NEW_REFRESH,
                     );
                     let mut deferred = iced_runtime::task::into_stream(deferred);
-                    let mut held_replay = None;
                     if capture_first {
                         drop(persisting);
-                        while let Some(action) = deferred.as_mut().unwrap().next().await {
-                            if let iced_runtime::Action::Output(message) = action {
-                                held_replay = Some(message);
-                                break;
-                            }
-                        }
+                        let held_replay = next_app_output(deferred.as_mut().unwrap()).await;
                         assert!(held_replay.is_some(), "the wait re-delivers once");
                         drain_removal(
                             &mut app,
@@ -9928,7 +9868,7 @@ mod stale_session_compare_and_clear_tests {
                             ),
                         )
                         .await;
-                        drain_removal(&mut app, held_replay.take().unwrap()).await;
+                        drain_removal(&mut app, held_replay.unwrap()).await;
                     } else {
                         drain_removal(
                             &mut app,
@@ -9941,10 +9881,8 @@ mod stale_session_compare_and_clear_tests {
                         .await;
                         drop(persisting);
                         if let Some(mut stream) = deferred.take() {
-                            while let Some(action) = stream.next().await {
-                                if let iced_runtime::Action::Output(message) = action {
-                                    drain_removal(&mut app, message).await;
-                                }
+                            while let Some(message) = next_app_output(&mut stream).await {
+                                drain_removal(&mut app, message).await;
                             }
                         }
                     }
@@ -9963,8 +9901,25 @@ mod stale_session_compare_and_clear_tests {
         });
     }
 
+    async fn next_app_output(
+        stream: &mut (impl iced::futures::Stream<Item = iced_runtime::Action<AppMessage>> + Unpin),
+    ) -> Option<AppMessage> {
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                return Some(message);
+            }
+        }
+        None
+    }
+
     async fn drain_removal(app: &mut app::App, message: AppMessage) {
-        let mut pending = vec![app.update(message)];
+        let task = app.update(message);
+        drain_removal_tasks(app, task).await;
+    }
+
+    async fn drain_removal_tasks(app: &mut app::App, task: Task<AppMessage>) -> bool {
+        let mut emitted_computer_removed = false;
+        let mut pending = vec![task];
         while let Some(task) = pending.pop() {
             let Some(mut stream) = iced_runtime::task::into_stream(task) else {
                 continue;
@@ -9972,19 +9927,46 @@ mod stale_session_compare_and_clear_tests {
             while let Ok(Some(action)) =
                 tokio::time::timeout(std::time::Duration::from_secs(20), stream.next()).await
             {
-                if let iced_runtime::Action::Output(
-                    message @ (AppMessage::ConnectStream(_)
-                    | AppMessage::ConnectDeviceRevocationRead(_)
-                    | AppMessage::View(crate::app::view::Message::ConnectAccount(
-                        ConnectAccountMessage::SessionRevokedLogOut,
-                    ))),
-                ) = action
-                {
+                let iced_runtime::Action::Output(message) = action else {
+                    continue;
+                };
+                emitted_computer_removed |= matches!(
+                    message,
+                    AppMessage::ConnectSignedOutBy(crate::app::SignedOutBy::ComputerRemoved)
+                );
+                if matches!(
+                    message,
+                    AppMessage::ConnectStream(_)
+                        | AppMessage::ConnectDeviceRevocationRead(_)
+                        | AppMessage::View(crate::app::view::Message::ConnectAccount(
+                            ConnectAccountMessage::SessionRevokedLogOut,
+                        ))
+                ) {
                     pending.push(app.update(message));
                 }
             }
         }
+        emitted_computer_removed
     }
+
+    async fn drain_gui_removal(gui: &mut GUI, task: Task<Message>) {
+        let mut pending = vec![task];
+        while let Some(task) = pending.pop() {
+            let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(message) = action {
+                    if GUI::reviewer_is_account_message(&message)
+                        || reviewer_is_stream_message(&message)
+                    {
+                        pending.push(gui.update(message));
+                    }
+                }
+            }
+        }
+    }
+
     fn reviewer_is_stream_message(message: &Message) -> bool {
         matches!(message, Message::Pane(_, pane::Message::Tab(_, inner))
         if matches!(GUI::reviewer_unwrap_guarded_message(inner),

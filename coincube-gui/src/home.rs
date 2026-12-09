@@ -2790,8 +2790,7 @@ impl Home {
         let explicit_logout =
             deliberate_sign_out || matches!(&msg, ConnectAccountMessage::SessionRevokedLogOut);
         let email_before = self.connect_account.session_email();
-        let (ending_access_token, ending_refresh_token) =
-            self.connect_account.ending_session_tokens();
+        let ending_tokens = self.connect_account.ending_session_tokens();
         let gen_before = self.connect_account.session_generation();
         if deliberate_sign_out {
             self.connect_account.forget_shared_session_for_logout();
@@ -2816,45 +2815,13 @@ impl Home {
         let panel_session_cleared = self.connect_account.session_generation() != gen_before
             && self.connect_account.session_email().is_none()
             && self.connect_account.client.token().is_none();
-        let scrub_cache = if !now_authenticated
-            && (was_authenticated || explicit_logout || panel_session_cleared)
-        {
-            let datadir = self.datadir_path.clone();
-            if deliberate_sign_out {
-                crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
-                    &datadir,
-                    crate::chain::ChainId::ALL,
-                );
-            }
-            Task::future(async move {
-                match session_end_mode {
-                    app::state::connect::ConnectSessionEndMode::DeliberateSignOut => {
-                        crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_email_or_active(
-                            &datadir,
-                            email_before.as_deref(),
-                            crate::chain::ChainId::ALL,
-                            None,
-                        )
-                        .await;
-                    }
-                    app::state::connect::ConnectSessionEndMode::SessionEnded => {
-                        crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_session_end(
-                            &datadir,
-                            email_before.as_deref(),
-                            crate::chain::ChainId::ALL,
-                            None,
-                            ending_access_token.as_deref(),
-                            ending_refresh_token.as_deref(),
-                        )
-                        .await;
-                    }
-                    app::state::connect::ConnectSessionEndMode::PreserveSavedSession => {}
-                }
-            })
-            .discard()
-        } else {
-            Task::none()
-        };
+        let scrub_cache = self.scrub_launcher_connect_cache(
+            !now_authenticated && (was_authenticated || explicit_logout || panel_session_cleared),
+            deliberate_sign_out,
+            session_end_mode,
+            email_before,
+            ending_tokens,
+        );
         let task = Task::batch([task, scrub_cache]);
         let task = self.refresh_launcher_cubes_after_account_change(task, account_before);
         self.refresh_displayed_networks();
@@ -2877,6 +2844,53 @@ impl Home {
         }
 
         task
+    }
+
+    fn scrub_launcher_connect_cache(
+        &self,
+        should_scrub: bool,
+        deliberate_sign_out: bool,
+        session_end_mode: app::state::connect::ConnectSessionEndMode,
+        email: Option<String>,
+        (ending_access_token, ending_refresh_token): (Option<String>, Option<String>),
+    ) -> Task<Message> {
+        if !should_scrub {
+            return Task::none();
+        }
+
+        let datadir = self.datadir_path.clone();
+        if deliberate_sign_out {
+            crate::services::connect::client::cache::bump_token_scrub_epoch_for_chains(
+                &datadir,
+                crate::chain::ChainId::ALL,
+            );
+        }
+        Task::future(async move {
+            match session_end_mode {
+                app::state::connect::ConnectSessionEndMode::DeliberateSignOut => {
+                    crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_email_or_active(
+                        &datadir,
+                        email.as_deref(),
+                        crate::chain::ChainId::ALL,
+                        None,
+                    )
+                    .await;
+                }
+                app::state::connect::ConnectSessionEndMode::SessionEnded => {
+                    crate::services::connect::client::cache::clear_tokens_in_chain_folders_for_session_end(
+                        &datadir,
+                        email.as_deref(),
+                        crate::chain::ChainId::ALL,
+                        None,
+                        ending_access_token.as_deref(),
+                        ending_refresh_token.as_deref(),
+                    )
+                    .await;
+                }
+                app::state::connect::ConnectSessionEndMode::PreserveSavedSession => {}
+            }
+        })
+        .discard()
     }
 
     fn refresh_launcher_cubes_after_account_change(
