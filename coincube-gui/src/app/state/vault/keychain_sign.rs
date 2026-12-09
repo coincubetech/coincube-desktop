@@ -2111,20 +2111,26 @@ impl KeychainSignModal {
             }
         };
         let unified = super::psbt::uses_unified_signatures(&self.wallet);
+        let is_taproot = self.wallet.main_descriptor.is_taproot();
         let parsed = returned_wire_psbt(unified, &bytes)
             .map_err(|error| format!("Malformed signed PSBT from API: {error}"))
             .and_then(|mut returned| {
-                if !unified && !self.wallet.main_descriptor.is_taproot() {
+                if !unified {
                     let row = self
                         .pending
                         .iter()
                         .find(|row| row.session_id == session_id)
                         .ok_or_else(|| INVALID_MOBILE_WITNESS.to_string())?;
-                    recover_mobile_witness_signatures(signed_psbt, &mut returned, row.fingerprint)
-                        .map_err(|error| {
-                            tracing::debug!(%error, "Mobile witness readback refused");
-                            INVALID_MOBILE_WITNESS.to_string()
-                        })?;
+                    recover_mobile_witness_signatures(
+                        signed_psbt,
+                        &mut returned,
+                        row.fingerprint,
+                        is_taproot,
+                    )
+                    .map_err(|error| {
+                        tracing::debug!(%error, "Mobile witness readback refused");
+                        INVALID_MOBILE_WITNESS.to_string()
+                    })?;
                 }
                 Ok(returned)
             });
@@ -4665,6 +4671,424 @@ pub(crate) mod tests {
                 ));
                 assert_eq!(local, f.psbt);
             }
+        }
+
+        #[test]
+        fn finalized_taproot_key_path_mobile_response_recovers_verified_signature() {
+            use crate::app::state::vault::test_support::unified::signer as test_signer;
+            use coincube_core::{
+                descriptors::{CoincubeDescriptor, CoincubePolicy, PathInfo},
+                miniscript::{
+                    bitcoin::{
+                        absolute, bip32,
+                        hashes::Hash,
+                        key::TapTweak,
+                        psbt::PsbtSighashType,
+                        sighash::{Prevouts, SighashCache, TapSighashType},
+                        taproot, transaction, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+                        TxOut, Witness,
+                    },
+                    descriptor::{DerivPaths, DescriptorMultiXKey, DescriptorPublicKey, Wildcard},
+                    psbt::PsbtExt,
+                },
+            };
+
+            let secp = secp256k1::Secp256k1::new();
+            let primary_signer = test_signer(31);
+            let recovery_signer = test_signer(32);
+            let make_key = |s: &coincube_core::signer::MasterSigner, branch: u32| {
+                let origin = bip32::DerivationPath::from(vec![
+                    bip32::ChildNumber::from_hardened_idx(86).unwrap(),
+                    bip32::ChildNumber::from_hardened_idx(branch).unwrap(),
+                ]);
+                DescriptorPublicKey::MultiXPub(DescriptorMultiXKey {
+                    origin: Some((s.fingerprint(&secp), origin.clone())),
+                    xkey: s.xpub_at(&origin, &secp),
+                    derivation_paths: DerivPaths::new(vec![
+                        bip32::DerivationPath::from_str("m/0").unwrap(),
+                        bip32::DerivationPath::from_str("m/1").unwrap(),
+                    ])
+                    .unwrap(),
+                    wildcard: Wildcard::Unhardened,
+                })
+            };
+            let policy = CoincubePolicy::new(
+                PathInfo::Single(make_key(&primary_signer, 0)),
+                [(46, PathInfo::Single(make_key(&recovery_signer, 1)))]
+                    .iter()
+                    .cloned()
+                    .collect(),
+            )
+            .unwrap();
+            let descriptor = CoincubeDescriptor::new(policy);
+            assert!(descriptor.is_taproot());
+
+            let derived = descriptor.receive_descriptor().derive(3.into(), &secp);
+            let prev_output = TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: derived.script_pubkey(),
+            };
+            let previous_tx = Transaction {
+                version: transaction::Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::null(),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence(7),
+                    witness: Witness::new(),
+                }],
+                output: vec![prev_output.clone()],
+            };
+            let unsigned_tx = Transaction {
+                version: transaction::Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: previous_tx.compute_txid(),
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(40_000),
+                    script_pubkey: ScriptBuf::new_p2wsh(&ScriptBuf::new().wscript_hash()),
+                }],
+            };
+            let mut psbt = Psbt::from_unsigned_tx(unsigned_tx).unwrap();
+            derived.update_psbt_in(&mut psbt.inputs[0]);
+            psbt.inputs[0].non_witness_utxo = Some(previous_tx);
+            psbt.inputs[0].witness_utxo = Some(prev_output.clone());
+
+            let f = Fixture {
+                descriptor,
+                signers: vec![primary_signer, recovery_signer],
+                psbt,
+            };
+            let key = Arc::new(test_transport_key());
+            let primary_fp = f.signers[0].fingerprint(&secp);
+            let recovery_fp = f.signers[1].fingerprint(&secp);
+
+            let signed = legacy(&f.psbt, &f.signers[0]);
+            let expected_sig = signed.inputs[0].tap_key_sig.unwrap();
+            let mut finalized = signed.clone();
+            finalized
+                .finalize_mut(&secp256k1::Secp256k1::verification_only())
+                .unwrap();
+            let returned = sparse(&finalized);
+            assert!(returned.inputs[0].tap_key_sig.is_none());
+            assert!(returned.inputs[0].tap_script_sigs.is_empty());
+            assert!(returned.inputs[0].final_script_witness.is_some());
+
+            // Finalized key-path response recovers tap_key_sig cleanly.
+            let mut modal = modal_on(&f, ChainId::Bitcoin, &f.psbt, &key);
+            modal.pending[0].fingerprint = primary_fp;
+            let mut local = f.psbt.clone();
+            assert!(modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut local,
+                Ok(returned.serialize()),
+            ));
+            let mut expected = f.psbt.clone();
+            expected.inputs[0].tap_key_sig = Some(expected_sig);
+            assert_eq!(local, expected);
+
+            // Unfinalized Taproot response still merges cleanly.
+            let mut local_unfinalized = f.psbt.clone();
+            assert!(modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut local_unfinalized,
+                Ok(sparse(&signed).serialize()),
+            ));
+            assert_eq!(local_unfinalized, expected);
+
+            // Explicit SIGHASH_ALL (65-byte Schnorr signature) is accepted when
+            // sighash_type is unset or SIGHASH_ALL, and refused when SIGHASH_DEFAULT
+            // is requested.
+            let internal_key = f.psbt.inputs[0].tap_internal_key.unwrap();
+            let (_, (_, deriv_path)) = &f.psbt.inputs[0].tap_key_origins[&internal_key];
+            let privkey = f.signers[0].xpriv_at(deriv_path, &secp).to_priv();
+            let tweaked_keypair = secp256k1::Keypair::from_secret_key(&secp, &privkey.inner)
+                .tap_tweak(&secp, f.psbt.inputs[0].tap_merkle_root)
+                .to_keypair();
+            let make_key_path_witness = |sighash_type: TapSighashType| {
+                let mut cache = SighashCache::new(&f.psbt.unsigned_tx);
+                let digest = cache
+                    .taproot_key_spend_signature_hash(
+                        0,
+                        &Prevouts::All(std::slice::from_ref(&prev_output)),
+                        sighash_type,
+                    )
+                    .unwrap();
+                let sig = taproot::Signature {
+                    signature: secp.sign_schnorr_no_aux_rand(
+                        &secp256k1::Message::from_digest(digest.to_byte_array()),
+                        &tweaked_keypair,
+                    ),
+                    sighash_type,
+                };
+                let mut psbt_ret = sparse(&f.psbt);
+                psbt_ret.inputs[0].final_script_witness =
+                    Some(Witness::from_slice(&[sig.to_vec()]));
+                (psbt_ret, sig)
+            };
+            let (all_returned, all_sig) = make_key_path_witness(TapSighashType::All);
+            let mut local_all = f.psbt.clone();
+            assert!(modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut local_all,
+                Ok(all_returned.serialize()),
+            ));
+            assert_eq!(local_all.inputs[0].tap_key_sig, Some(all_sig));
+
+            let mut default_only_local = f.psbt.clone();
+            default_only_local.inputs[0].sighash_type =
+                Some(PsbtSighashType::from(TapSighashType::Default));
+            let before = default_only_local.clone();
+            assert!(!modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut default_only_local,
+                Ok(all_returned.serialize()),
+            ));
+            assert_eq!(default_only_local, before);
+            assert!(modal.pending[0].signature_refused());
+
+            // Wrong requested fingerprint cannot claim the internal key's witness.
+            let mut wrong_fp_modal = modal_on(&f, ChainId::Bitcoin, &f.psbt, &key);
+            wrong_fp_modal.pending[0].fingerprint = recovery_fp;
+            let mut local_wrong_fp = f.psbt.clone();
+            assert!(!wrong_fp_modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut local_wrong_fp,
+                Ok(returned.serialize()),
+            ));
+            assert_eq!(local_wrong_fp, f.psbt);
+            assert!(wrong_fp_modal.pending[0].signature_refused());
+
+            // Mismatched prevout must refuse.
+            let mut mismatched_prevout = f.psbt.clone();
+            mismatched_prevout.inputs[0]
+                .witness_utxo
+                .as_mut()
+                .unwrap()
+                .value = Amount::from_sat(1);
+            let before = mismatched_prevout.clone();
+            assert!(!modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut mismatched_prevout,
+                Ok(returned.serialize()),
+            ));
+            assert_eq!(mismatched_prevout, before);
+            assert!(modal.pending[0].signature_refused());
+
+            // Conflicting existing tap_key_sig must refuse.
+            let mut conflicting_local = f.psbt.clone();
+            conflicting_local.inputs[0].tap_key_sig = Some(all_sig);
+            let before = conflicting_local.clone();
+            assert!(!modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut conflicting_local,
+                Ok(returned.serialize()),
+            ));
+            assert_eq!(conflicting_local, before);
+            assert!(modal.pending[0].signature_refused());
+
+            // Wrong tx, tampered sig, Taproot annex, non-empty scriptSig, and
+            // unsupported sighash must all refuse with INVALID_MOBILE_WITNESS.
+            let mut wrong_tx = returned.clone();
+            wrong_tx.unsigned_tx.output[0].value = Amount::from_sat(40_001);
+
+            let mut bad_sig_bytes = expected_sig.to_vec();
+            bad_sig_bytes[0] ^= 1;
+            let mut tampered = returned.clone();
+            tampered.inputs[0].final_script_witness = Some(Witness::from_slice(&[bad_sig_bytes]));
+
+            let mut with_annex = returned.clone();
+            with_annex.inputs[0].final_script_witness = Some(Witness::from_slice(&[
+                expected_sig.to_vec(),
+                vec![0x50, 0x00],
+            ]));
+
+            let mut with_script_sig = returned.clone();
+            with_script_sig.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+
+            let (none_sighash, _) = make_key_path_witness(TapSighashType::None);
+
+            for refused in [
+                wrong_tx,
+                tampered,
+                with_annex,
+                with_script_sig,
+                none_sighash,
+            ] {
+                let mut check_modal = modal_on(&f, ChainId::Bitcoin, &f.psbt, &key);
+                check_modal.pending[0].fingerprint = primary_fp;
+                let mut local = f.psbt.clone();
+                assert!(!check_modal.merge_fetched_signature(
+                    SESSION_ID,
+                    &mut local,
+                    Ok(refused.serialize()),
+                ));
+                assert_eq!(local, f.psbt);
+                assert!(check_modal.pending[0].signature_refused());
+                assert_eq!(
+                    check_modal.pending[0].error.as_deref(),
+                    Some(INVALID_MOBILE_WITNESS)
+                );
+            }
+        }
+
+        #[test]
+        fn finalized_taproot_script_path_mobile_response_merges_only_verified_target_signature() {
+            use crate::app::state::vault::test_support::unified::taproot_fixture;
+            use coincube_core::miniscript::{
+                bitcoin::{Sequence, Witness},
+                psbt::PsbtExt,
+            };
+
+            let secp = secp256k1::Secp256k1::new();
+            let f = taproot_fixture();
+            assert!(f.descriptor.is_taproot());
+            let key = Arc::new(test_transport_key());
+            let fp0 = f.signers[0].fingerprint(&secp);
+            let fp2 = f.signers[2].fingerprint(&secp);
+
+            // 2-of-3 primary Taproot script leaf finalized by signers[0] + signers[1]:
+            // recovery for signers[0] must merge ONLY signers[0]'s signature.
+            let signed0 = legacy(&f.psbt, &f.signers[0]);
+            let signed1 = legacy(&f.psbt, &f.signers[1]);
+            let (&(pk0, leaf0), &sig0) = signed0.inputs[0].tap_script_sigs.iter().next().unwrap();
+            let mut finalized = signed0.clone();
+            finalized.inputs[0]
+                .tap_script_sigs
+                .extend(signed1.inputs[0].tap_script_sigs.clone());
+            finalized.finalize_mut(&secp).unwrap();
+            let returned = sparse(&finalized);
+            assert!(returned.inputs[0].tap_script_sigs.is_empty());
+            assert!(returned.inputs[0].tap_key_sig.is_none());
+            assert!(returned.inputs[0].final_script_witness.is_some());
+
+            let mut modal = modal_on(&f, ChainId::Bitcoin, &f.psbt, &key);
+            modal.pending[0].fingerprint = fp0;
+            let mut local = f.psbt.clone();
+            assert!(modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut local,
+                Ok(returned.serialize()),
+            ));
+            let mut expected = f.psbt.clone();
+            expected.inputs[0]
+                .tap_script_sigs
+                .insert((pk0, leaf0), sig0);
+            assert_eq!(local, expected);
+
+            // 1-of-1 recovery Taproot script leaf finalized after one Mobile signature.
+            let mut recovery_psbt = f.psbt.clone();
+            recovery_psbt.unsigned_tx.input[0].sequence = Sequence::from_height(46);
+            let signed_recovery = legacy(&recovery_psbt, &f.signers[2]);
+            let mut finalized_recovery = signed_recovery.clone();
+            finalized_recovery.finalize_mut(&secp).unwrap();
+            let returned_recovery = sparse(&finalized_recovery);
+            assert!(returned_recovery.inputs[0].tap_script_sigs.is_empty());
+            assert!(returned_recovery.inputs[0].final_script_witness.is_some());
+            let mut recovery_modal = modal_on(&f, ChainId::Bitcoin, &recovery_psbt, &key);
+            recovery_modal.pending[0].fingerprint = fp2;
+            let mut local_recovery = recovery_psbt.clone();
+            assert!(recovery_modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut local_recovery,
+                Ok(returned_recovery.serialize()),
+            ));
+            assert_eq!(local_recovery.inputs[0].tap_script_sigs.len(), 1);
+            let ((rec_pk, rec_leaf), rec_sig) = local_recovery.inputs[0]
+                .tap_script_sigs
+                .iter()
+                .next()
+                .unwrap();
+            assert_eq!(
+                signed_recovery.inputs[0]
+                    .tap_script_sigs
+                    .get(&(*rec_pk, *rec_leaf)),
+                Some(rec_sig)
+            );
+            assert!(local_recovery.inputs[0].final_script_witness.is_none());
+
+            // Wrong signer (fp2 did not sign the 2-of-3 finalized primary witness) must refuse.
+            let mut wrong_signer = modal_on(&f, ChainId::Bitcoin, &f.psbt, &key);
+            wrong_signer.pending[0].fingerprint = fp2;
+            let mut local_wrong = f.psbt.clone();
+            assert!(!wrong_signer.merge_fetched_signature(
+                SESSION_ID,
+                &mut local_wrong,
+                Ok(returned.serialize()),
+            ));
+            assert_eq!(local_wrong, f.psbt);
+            assert!(wrong_signer.pending[0].signature_refused());
+
+            // Tampered script-path signature and tampered control block must refuse.
+            let orig_witness = returned.inputs[0].final_script_witness.as_ref().unwrap();
+            let mut items: Vec<Vec<u8>> = orig_witness.iter().map(|s| s.to_vec()).collect();
+            let mut tampered_sig = returned.clone();
+            let stack_len = items.len() - 2;
+            for item in &mut items[..stack_len] {
+                if item.len() == 64 || item.len() == 65 {
+                    item[0] ^= 1;
+                }
+            }
+            tampered_sig.inputs[0].final_script_witness = Some(Witness::from_slice(&items));
+
+            let mut bad_cb_items: Vec<Vec<u8>> = orig_witness.iter().map(|s| s.to_vec()).collect();
+            bad_cb_items.last_mut().unwrap()[1] ^= 1;
+            let mut tampered_cb = returned.clone();
+            tampered_cb.inputs[0].final_script_witness = Some(Witness::from_slice(&bad_cb_items));
+
+            for refused in [tampered_sig, tampered_cb] {
+                let mut check_modal = modal_on(&f, ChainId::Bitcoin, &f.psbt, &key);
+                check_modal.pending[0].fingerprint = fp0;
+                let mut local = f.psbt.clone();
+                assert!(!check_modal.merge_fetched_signature(
+                    SESSION_ID,
+                    &mut local,
+                    Ok(refused.serialize()),
+                ));
+                assert_eq!(local, f.psbt);
+                assert!(check_modal.pending[0].signature_refused());
+            }
+
+            // Cross-script-type safety: a Taproot finalized witness fed to a P2WSH
+            // modal must be refused, and a P2WSH finalized witness fed to a Taproot
+            // modal must be refused.
+            let p2wsh = fixture();
+            let mut p2wsh_modal = modal_on(&p2wsh, ChainId::Bitcoin, &p2wsh.psbt, &key);
+            p2wsh_modal.pending[0].fingerprint = p2wsh.signers[0].fingerprint(&secp);
+            let mut p2wsh_local = p2wsh.psbt.clone();
+            assert!(!p2wsh_modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut p2wsh_local,
+                Ok(returned.serialize()),
+            ));
+            assert_eq!(p2wsh_local, p2wsh.psbt);
+            assert!(p2wsh_modal.pending[0].signature_refused());
+
+            let mut p2wsh_finalized = legacy(&p2wsh.psbt, &p2wsh.signers[0]);
+            p2wsh_finalized.inputs[0].partial_sigs.extend(
+                legacy(&p2wsh.psbt, &p2wsh.signers[1]).inputs[0]
+                    .partial_sigs
+                    .clone(),
+            );
+            p2wsh_finalized.finalize_mut(&secp).unwrap();
+            let p2wsh_returned = sparse(&p2wsh_finalized);
+            let mut taproot_modal = modal_on(&f, ChainId::Bitcoin, &f.psbt, &key);
+            taproot_modal.pending[0].fingerprint = fp0;
+            let mut taproot_local = f.psbt.clone();
+            assert!(!taproot_modal.merge_fetched_signature(
+                SESSION_ID,
+                &mut taproot_local,
+                Ok(p2wsh_returned.serialize()),
+            ));
+            assert_eq!(taproot_local, f.psbt);
+            assert!(taproot_modal.pending[0].signature_refused());
         }
 
         #[test]
