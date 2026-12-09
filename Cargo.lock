@@ -1650,7 +1650,7 @@ dependencies = [
 
 [[package]]
 name = "coincube-gui"
-version = "1.1.0-rc.2"
+version = "1.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
