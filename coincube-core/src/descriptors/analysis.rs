@@ -99,7 +99,9 @@ pub fn overlapping_public_keys(
 /// the xpub actually present), and whose derivation steps after the xpub are all
 /// unhardened. Public derivation cannot cross a hardened step, so account xpubs
 /// that pass cannot be derived from one another. A single key, an xpub without
-/// an origin, or any key that fails these checks makes the audit fail.
+/// an origin, or any key that fails these checks makes the audit fail. The one
+/// exception is a Taproot Vault's deterministic unspendable internal key, which
+/// belongs to no account and has no private key.
 pub fn keys_have_hardened_account_boundary(descriptor: &super::CoincubeDescriptor) -> bool {
     use miniscript::ForEachKey;
 
@@ -119,7 +121,12 @@ pub fn keys_have_hardened_account_boundary(descriptor: &super::CoincubeDescripto
                 .all(|path| path.into_iter().all(bip32::ChildNumber::is_normal))
     }
 
+    let unspendable = match &descriptor.multi_desc {
+        descriptor::Descriptor::Tr(tr) => unspendable_internal_xpub(tr),
+        _ => None,
+    };
     descriptor.multi_desc.for_each_key(|key| match key {
+        descriptor::DescriptorPublicKey::MultiXPub(xpub) if Some(xpub.xkey) == unspendable => true,
         descriptor::DescriptorPublicKey::Single(_) => false,
         descriptor::DescriptorPublicKey::XPub(xpub) => boundary_is_hardened(
             &xpub.origin,
@@ -1151,5 +1158,43 @@ mod key_overlap_tests {
             .unwrap();
         assert_ne!(short_origin, wsh, "the origin must have been shortened");
         assert!(!keys_have_hardened_account_boundary(&short_origin));
+    }
+
+    /// A Taproot Vault with a multisig primary path uses the deterministic
+    /// unspendable internal key, which has no origin. It must not fail the audit.
+    #[test]
+    fn audit_accepts_a_taproot_unspendable_internal_key() {
+        let secp = secp256k1::Secp256k1::new();
+        let key = |seed: u8, account: u32| -> descriptor::DescriptorPublicKey {
+            let path: bip32::DerivationPath = format!("m/48'/0'/{account}'/2'").parse().unwrap();
+            let master = bip32::Xpriv::new_master(bitcoin::Network::Bitcoin, &[seed; 32]).unwrap();
+            let public = bip32::Xpub::from_priv(&secp, &master.derive_priv(&secp, &path).unwrap());
+            format!("[{}/{path}]{public}/<0;1>/*", master.fingerprint(&secp))
+                .parse()
+                .unwrap()
+        };
+        let policy = |primary_account: u32| {
+            CoincubePolicy::new(
+                PathInfo::Multi(2, vec![key(1, primary_account), key(2, 0)]),
+                vec![(144, PathInfo::Single(key(3, 0)))]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let taproot = CoincubeDescriptor::new(policy(0));
+        assert!(taproot.is_taproot());
+        assert!(keys_have_hardened_account_boundary(&taproot));
+
+        // The exemption covers only the unspendable key, not the real ones.
+        let bad = taproot
+            .to_string()
+            .split('#')
+            .next()
+            .unwrap()
+            .replace("/48'/0'/0'/2']", "/48'/0'/0/2']");
+        let bad = CoincubeDescriptor::from_str(&bad).unwrap();
+        assert_ne!(bad, taproot, "the account step must have been unhardened");
+        assert!(!keys_have_hardened_account_boundary(&bad));
     }
 }
