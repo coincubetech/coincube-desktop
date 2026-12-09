@@ -22,8 +22,13 @@
 //! internal records for local storage. Import accepts older internal-form
 //! returns too, but rejects conflicting namespaces without a parse fallback.
 
+mod journal;
+
 use std::collections::HashMap;
+
+use self::journal::{Journal, Request};
 use std::sync::Arc;
+use uuid::Uuid;
 
 use coincube_core::miniscript::bitcoin::{bip32::Fingerprint, psbt::Psbt};
 use iced::{Subscription, Task};
@@ -76,6 +81,9 @@ use crate::{
 /// superseded, vault-scope mismatch, …). Kept conservative — the realtime
 /// stream is the primary channel; this just guarantees eventual delivery.
 const SESSION_POLL_INTERVAL_SECS: u64 = 4;
+const INVALID_MOBILE_WITNESS: &str =
+    "Mobile returned a signature that does not match this transaction.";
+type Draft<'a> = (&'a Arc<dyn Daemon + Sync + Send>, &'a Psbt);
 
 // The wallet's signature format selects the wire codec, never remote bytes.
 // One codec for both Mobile signing rails (`crate::mobile_signing`).
@@ -91,6 +99,8 @@ pub struct PendingSession {
     /// Backend `keys.id` — surfaced in error messages and used to
     /// resume a half-completed flow.
     pub key_id: u64,
+    vault_id: Option<u64>,
+    retry_target: Option<SignerTarget>,
     /// Descriptor master fingerprint — used to merge signatures back
     /// into the local PSBT via the existing `bip32_derivation` path.
     pub fingerprint: Fingerprint,
@@ -152,6 +162,14 @@ pub struct PendingSession {
     /// no longer "in flight", so manual dismissal — which only waits for active
     /// persistence — can proceed instead of hanging on the failed row.
     pub signed_psbt_persisting: bool,
+    /// Synchronizes the create callback's journal write with explicit cancellation.
+    cancelled_before_recording: Arc<std::sync::Mutex<RequestCreation>>,
+}
+
+#[derive(Debug, Default)]
+struct RequestCreation {
+    cancelled: bool,
+    recorded_session: Option<String>,
 }
 
 impl PendingSession {
@@ -171,10 +189,10 @@ impl PendingSession {
     /// afterwards changes what it returned.
     pub(super) fn signature_refused(&self) -> bool {
         matches!(self.status, PendingSessionStatus::Failed)
-            && self
-                .error
-                .as_deref()
-                .is_some_and(super::replay::is_signer_merge_refusal_copy)
+            && self.error.as_deref().is_some_and(|reason| {
+                reason == INVALID_MOBILE_WITNESS
+                    || super::replay::is_signer_merge_refusal_copy(reason)
+            })
     }
 }
 
@@ -411,6 +429,7 @@ pub struct KeychainSignModal {
     /// Resolved targets from `ResolveSigners`. Empty until that RPC
     /// returns; populated with one entry per Keychain signer.
     pending: Vec<PendingSession>,
+    journal: Option<Journal>,
     /// Resolved-but-unaddressable signers (e.g. owner with no device
     /// registered). Surfaced as a banner so the user knows why they
     /// can't proceed.
@@ -436,6 +455,65 @@ pub struct KeychainSignModal {
     /// path. Without this the modal would be dropped immediately and the
     /// just-created sessions would be orphaned server-side until TTL.
     dismissed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_request(
+    journal: &Journal,
+    cancellation: &std::sync::Mutex<RequestCreation>,
+    session: &SigningSession,
+    request_id: &str,
+    vault_id: u64,
+    fingerprint: Fingerprint,
+    key_id: u64,
+    device_id: String,
+) -> std::io::Result<bool> {
+    let parse_id = |value| Uuid::parse_str(value).map_err(std::io::Error::other);
+    let mut creation = cancellation.lock().expect("Mobile cancellation flag");
+    if creation.cancelled {
+        return Ok(false);
+    }
+    if session.request_id != request_id {
+        return Err(std::io::Error::other(
+            "Connect returned a different request ID",
+        ));
+    }
+    journal.save(&Request {
+        session_id: parse_id(&session.session_id)?,
+        request_id: parse_id(request_id)?,
+        vault_id,
+        fingerprint,
+        key_id,
+        device_id,
+    })?;
+    creation.recorded_session = Some(session.session_id.clone());
+    Ok(true)
+}
+
+fn saved_session_matches(
+    session: &SigningSession,
+    row: &PendingSession,
+    creator: &str,
+    creator_key: &[u8],
+) -> bool {
+    use crate::services::connect::grpc::connect_v1::PayloadScheme;
+
+    session.session_id == row.session_id
+        && session.request_id == row.request_id
+        && session.created_by_device_id == creator
+        && session.creator_transport_pubkey == creator_key
+        && session.payload_scheme == PayloadScheme::EciesV1 as i32
+        && session.vault_id.parse::<u64>().ok() == row.vault_id
+        && row.vault_id.is_some()
+        && session.targets.iter().any(|signer| {
+            signer.device_id == row.device_id
+                && signer.key_id.parse::<u64>().ok() == Some(row.key_id)
+                && signer.key_fingerprint.parse::<Fingerprint>().ok() == Some(row.fingerprint)
+        })
+        && session
+            .submitted_signatures
+            .iter()
+            .all(|signature| signature.device_id == row.device_id)
 }
 
 /// The session's stated chain must be exactly the Vault's, on every chain
@@ -502,6 +580,7 @@ impl KeychainSignModal {
             psbt,
             classified: None,
             pending: Vec::new(),
+            journal: None,
             unresolved: Vec::new(),
             error: None,
             stream_health: crate::app::ConnectionStatus::Connected,
@@ -516,6 +595,78 @@ impl KeychainSignModal {
     pub fn with_stream_health(mut self, status: crate::app::ConnectionStatus) -> Self {
         self.stream_health = status;
         self
+    }
+
+    pub(super) fn with_journal(mut self, cache: &crate::app::cache::Cache) -> Self {
+        self.journal = Some(Journal::new(
+            cache
+                .datadir_path
+                .network_directory(self.wallet.chain)
+                .path(),
+            &self.grpc_url,
+            &self.cube_uuid,
+            &self.desktop_device_id,
+            self.psbt.unsigned_tx.compute_txid(),
+        ));
+        self
+    }
+
+    /// Resume even if the old target no longer appears in ResolveSigners.
+    /// The session itself is authenticated again before merging its response.
+    pub(super) fn restore_requests(&mut self) -> bool {
+        let Some(journal) = &self.journal else {
+            return false;
+        };
+        let requests = match journal.read() {
+            Ok(requests) => requests,
+            Err(error) => {
+                tracing::warn!(%error, "Could not read pending Mobile requests");
+                return false;
+            }
+        };
+        for request in requests {
+            let session_id = request.session_id.to_string();
+            if self.pending.iter().any(|row| row.session_id == session_id) {
+                continue;
+            }
+            self.pending.push(PendingSession {
+                session_id,
+                key_id: request.key_id,
+                vault_id: Some(request.vault_id),
+                retry_target: None,
+                fingerprint: request.fingerprint,
+                device_id: request.device_id.clone(),
+                transport_pubkey: Vec::new(),
+                capabilities: Vec::new(),
+                request_id: request.request_id.to_string(),
+                label: self
+                    .wallet
+                    .keys_aliases
+                    .get(&request.fingerprint)
+                    .cloned()
+                    .unwrap_or_else(|| request.fingerprint.to_string()),
+                status: PendingSessionStatus::Pending,
+                error: None,
+                cancel_requested: false,
+                signed_psbt_persisted: false,
+                signed_psbt_fetching: false,
+                signed_psbt_merged: false,
+                signed_psbt_persisting: false,
+                cancelled_before_recording: Arc::default(),
+            });
+        }
+        if self.pending.is_empty() {
+            false
+        } else {
+            self.phase = Phase::Sessions;
+            true
+        }
+    }
+
+    fn forget_request(&self, session_id: &str) -> std::io::Result<()> {
+        self.journal
+            .as_ref()
+            .map_or(Ok(()), |journal| journal.remove(session_id))
     }
 
     pub fn pending(&self) -> &[PendingSession] {
@@ -634,12 +785,18 @@ impl KeychainSignModal {
             .any(|p| p.signed_psbt_fetching || p.signed_psbt_persisting)
     }
 
-    /// True while any pending session is non-terminal. After
-    /// `cancel_all()`, such entries still depend on the modal staying
-    /// mounted: empty-`session_id` rows are cancelled later by
-    /// `on_session_created`, and direct-cancel rows only flip to
-    /// `Cancelled` once their `SessionCancelled` reply lands. Dropping
-    /// the modal before they drain orphans the sessions server-side.
+    /// Any request that still needs its response or a local save.
+    pub(super) fn has_uncollected_requests(&self) -> bool {
+        self.has_capture_in_flight()
+            || self.pending.iter().any(|row| {
+                !row.status.is_idle()
+                    && !row.status.is_give_up()
+                    && !row.cancel_requested
+                    && !row.signature_captured()
+            })
+    }
+
+    /// Keep explicitly cancelled rows mounted until their RPCs finish.
     pub fn has_undrained_sessions(&self) -> bool {
         // Idle rows never started a session, so there is nothing to drain for
         // them — only rows with an actual in-flight/awaiting-cancel session
@@ -1034,9 +1191,25 @@ impl KeychainSignModal {
                     label
                 )
             });
+            if let Some(existing) = self
+                .pending
+                .iter_mut()
+                .find(|p| p.fingerprint == fingerprint)
+            {
+                existing.label = label;
+                if existing.device_id == target.device_id {
+                    existing.capabilities.clone_from(&target.capabilities);
+                    existing
+                        .transport_pubkey
+                        .clone_from(&target.transport_pubkey);
+                }
+                continue;
+            }
             self.pending.push(PendingSession {
                 session_id: String::new(), // populated by SessionCreated
                 key_id,
+                vault_id: self.vault_id,
+                retry_target: None,
                 fingerprint,
                 device_id: target.device_id.clone(),
                 transport_pubkey: target.transport_pubkey.clone(),
@@ -1054,6 +1227,7 @@ impl KeychainSignModal {
                 signed_psbt_fetching: false,
                 signed_psbt_merged: false,
                 signed_psbt_persisting: false,
+                cancelled_before_recording: Arc::default(),
             });
         }
     }
@@ -1063,10 +1237,15 @@ impl KeychainSignModal {
     /// paths (`request_signer`, `request_from_everyone`) and the failed-session
     /// `retry_signer`. The caller is responsible for having gated on the row's
     /// current status; this unconditionally (re)starts a session for it.
-    fn create_session_for(&mut self, index: usize) -> Task<Message> {
+    fn create_session_for(&mut self, index: usize, draft: Option<Draft<'_>>) -> Task<Message> {
         let Some(entry) = self.pending.get_mut(index) else {
             return Task::none();
         };
+        if let Some(target) = entry.retry_target.take() {
+            entry.device_id = target.device_id;
+            entry.transport_pubkey = target.transport_pubkey;
+            entry.capabilities = target.capabilities;
+        }
         let Some(descriptor) = self.wallet.inheritance_descriptor() else {
             entry.status = PendingSessionStatus::Failed;
             entry.error = Some("Imported wallets do not use Mobile signing.".into());
@@ -1114,6 +1293,14 @@ impl KeychainSignModal {
                 )
             });
         }
+        if let Some(journal) = &self.journal {
+            if let Err(error) = journal.remove(&entry.session_id) {
+                entry.status = PendingSessionStatus::Failed;
+                entry.error = Some(format!("Could not replace Mobile request: {error}"));
+                return Task::none();
+            }
+        }
+        entry.vault_id = self.vault_id;
         // Reset state to creating; clear any previous error and stale
         // cancel intent (an explicit request overrides a prior cancel-all
         // so the new session isn't auto-cancelled). A retried/re-requested
@@ -1123,6 +1310,8 @@ impl KeychainSignModal {
         entry.session_id.clear();
         entry.error = None;
         entry.cancel_requested = false;
+        entry.cancelled_before_recording = Arc::default();
+        let cancellation = entry.cancelled_before_recording.clone();
         entry.signed_psbt_persisted = false;
         entry.signed_psbt_fetching = false;
         entry.signed_psbt_merged = false;
@@ -1201,13 +1390,30 @@ impl KeychainSignModal {
         let network = self.wallet.chain.api_str().to_string();
         let capabilities = self.pending[index].capabilities.clone();
 
-        let vault_id = self.vault_id.unwrap_or(0).to_string();
+        let vault_id = self.vault_id.unwrap_or(0);
+        let journal = self.journal.clone();
         let descriptor_id = crate::app::wallet::descriptor_id_fingerprint(descriptor).to_string();
         let tokens = self.tokens.clone();
         let grpc_url = self.grpc_url.clone();
         let desktop_device_id = self.desktop_device_id.clone();
+        let draft = draft.map(|(daemon, psbt)| (daemon.clone(), psbt.clone()));
         Task::perform(
             async move {
+                // Save before notifying the signer so there is a draft to
+                // reopen. The daemon merges with any signatures already saved.
+                if let Some((daemon, psbt)) = draft {
+                    daemon
+                        .update_spend_tx(&psbt)
+                        .await
+                        .map_err(|error| OpError::new(format!("Could not save draft: {error}")))?;
+                }
+                if cancellation
+                    .lock()
+                    .expect("Mobile cancellation flag")
+                    .cancelled
+                {
+                    return Err(OpError::new("Mobile signing request was cancelled."));
+                }
                 let channel = crate::services::connect::grpc::create_channel(&grpc_url)
                     .await
                     .map_err(|e| OpError::new(format!("gRPC channel: {}", e)))?;
@@ -1218,8 +1424,8 @@ impl KeychainSignModal {
                 );
                 let req = CreateSigningSessionRequest {
                     network,
-                    request_id,
-                    vault_id,
+                    request_id: request_id.clone(),
+                    vault_id: vault_id.to_string(),
                     descriptor_id,
                     // Empty under ECIES_V1 — the real PSBT rides
                     // `psbt_envelopes`, sealed per target.
@@ -1243,7 +1449,7 @@ impl KeychainSignModal {
                         },
                     ],
                     targets: vec![crate::services::connect::grpc::connect_v1::SignerTarget {
-                        device_id,
+                        device_id: device_id.clone(),
                         key_fingerprint: fingerprint_as_str(&fingerprint),
                         key_id: key_id.to_string(),
                         // Echoed back so the server can pair target ↔ envelope
@@ -1260,10 +1466,38 @@ impl KeychainSignModal {
                     // Owner-branch signing; the heir recovery sweep sets this true.
                     is_recovery_spend: false,
                 };
-                client
+                let session = client
                     .create_signing_session(req)
                     .await
-                    .map_err(OpError::from_status)
+                    .map_err(OpError::from_status)?;
+                if let Some(journal) = journal {
+                    let recorded = save_request(
+                        &journal,
+                        &cancellation,
+                        &session,
+                        &request_id,
+                        vault_id,
+                        fingerprint,
+                        key_id,
+                        device_id,
+                    );
+                    let (reason, error) = match recorded {
+                        Ok(true) => return Ok(session),
+                        Ok(false) => (
+                            "user_cancelled",
+                            "Mobile signing request was cancelled.".to_string(),
+                        ),
+                        Err(error) => (
+                            "local_session_tracking_failed",
+                            format!("Could not save Mobile request: {error}"),
+                        ),
+                    };
+                    let _ = client
+                        .cancel_signing_session(session.session_id, reason.to_string())
+                        .await;
+                    return Err(OpError::new(error));
+                }
+                Ok(session)
             },
             move |r| Message::KeychainSign(KeychainSignMessage::SessionCreated(fingerprint, r)),
         )
@@ -1283,7 +1517,7 @@ impl KeychainSignModal {
 
     /// Request a signature from one specific idle keychain signer (the user
     /// clicked its row in the unified picker). No-op unless the row is `Idle`.
-    pub fn request_signer(&mut self, fingerprint: Fingerprint) -> Task<Message> {
+    fn request_signer(&mut self, fingerprint: Fingerprint, draft: Draft<'_>) -> Task<Message> {
         let Some(index) = self
             .pending
             .iter()
@@ -1291,13 +1525,13 @@ impl KeychainSignModal {
         else {
             return Task::none();
         };
-        self.create_session_for(index)
+        self.create_session_for(index, Some(draft))
     }
 
     /// Request a signature from every idle keychain signer at once — the
     /// explicit "Request from everyone" affordance. Preserves the original
     /// fan-out behaviour but triggered by the user rather than on launch.
-    pub fn request_from_everyone(&mut self) -> Task<Message> {
+    fn request_from_everyone(&mut self, draft: Draft<'_>) -> Task<Message> {
         let idle: Vec<usize> = self
             .pending
             .iter()
@@ -1307,7 +1541,7 @@ impl KeychainSignModal {
             .collect();
         let tasks: Vec<Task<Message>> = idle
             .into_iter()
-            .map(|i| self.create_session_for(i))
+            .map(|i| self.create_session_for(i, Some(draft)))
             .collect();
         Task::batch(tasks)
     }
@@ -1341,6 +1575,12 @@ impl KeychainSignModal {
             match result {
                 Ok(session) => {
                     let session_id = session.session_id.clone();
+                    if entry.cancel_requested && entry.session_id == session_id {
+                        return Task::none();
+                    }
+                    if !session.request_id.is_empty() && entry.request_id != session.request_id {
+                        return Task::none();
+                    }
                     entry.session_id = session_id.clone();
 
                     // The signer seals its signature to whichever key the server
@@ -1430,6 +1670,9 @@ impl KeychainSignModal {
         let Some((sid, reason)) = cancel_sid else {
             return Task::none();
         };
+        if let Err(error) = self.forget_request(&sid) {
+            tracing::warn!(%error, "Could not remove cancelled Mobile request");
+        }
         self.cancel_session_task(sid, reason)
     }
 
@@ -1509,7 +1752,7 @@ impl KeychainSignModal {
         // `SessionCompleted`, say) would take the row out of Failed and
         // fetch the same signature again, hiding the explanation and the
         // Retry button while it does.
-        if entry.signature_refused() {
+        if entry.cancel_requested || entry.signature_refused() {
             return Task::none();
         }
         use crate::services::connect::grpc::connect_v1::EventType;
@@ -1619,11 +1862,12 @@ impl KeychainSignModal {
         // discards partial signatures, so a result that raced in before
         // the cancel RPC's reply must not be merged/persisted. Clear the
         // in-flight flag so nothing else waits on this fetch.
-        if let Some(entry) = self.pending.iter_mut().find(|p| p.session_id == session_id) {
-            if entry.cancel_requested || matches!(entry.status, PendingSessionStatus::Cancelled) {
-                entry.signed_psbt_fetching = false;
-                return Task::none();
-            }
+        let Some(entry) = self.pending.iter_mut().find(|p| p.session_id == session_id) else {
+            return Task::none();
+        };
+        if entry.cancel_requested || entry.signature_captured() {
+            entry.signed_psbt_fetching = false;
+            return Task::none();
         }
         let resp = match result {
             Ok(r) => r,
@@ -1648,6 +1892,23 @@ impl KeychainSignModal {
                 entry.error = Some(message);
             }
             return self.cancel_session_task(session_id, "network_mismatch");
+        }
+        if self.journal.is_some() && !self.matches_saved_session(&session_id, &session) {
+            if let Some(entry) = self.pending.iter_mut().find(|p| p.session_id == session_id) {
+                entry.signed_psbt_fetching = false;
+                entry.status = PendingSessionStatus::Failed;
+                entry.error =
+                    Some("Connect returned a different Mobile signing request".to_string());
+            }
+            return Task::none();
+        }
+        let status = PendingSessionStatus::from_proto(session_status_from_i32(session.status));
+        if status.is_give_up() {
+            if let Err(error) = self.forget_request(&session_id) {
+                tracing::warn!(%error, "Could not remove ended Mobile request");
+            }
+            self.record_fetched_session_status(&session_id, &session, is_poll);
+            return Task::none();
         }
         if !self.record_fetched_session_status(&session_id, &session, is_poll) {
             return Task::none();
@@ -1762,6 +2023,16 @@ impl KeychainSignModal {
         Task::batch([persist, Task::done(Message::Reconcile)])
     }
 
+    fn matches_saved_session(&self, session_id: &str, session: &SigningSession) -> bool {
+        let Some(row) = self.pending.iter().find(|p| p.session_id == session_id) else {
+            return false;
+        };
+        let Some(key) = &self.transport_key else {
+            return false;
+        };
+        saved_session_matches(session, row, &self.desktop_device_id, &key.public_key())
+    }
+
     fn on_session_fetch_error(&mut self, session_id: &str, e: OpError, is_poll: bool) {
         if let Some(entry) = self.pending.iter_mut().find(|p| p.session_id == session_id) {
             // Always clear the in-flight flag — otherwise the poll/
@@ -1775,7 +2046,7 @@ impl KeychainSignModal {
             // tick can still deliver the signature. Only the
             // event-driven fetch (where a signature was just
             // announced) treats a fetch error as terminal.
-            if !is_poll {
+            if !is_poll && self.journal.is_none() {
                 entry.status = PendingSessionStatus::Failed;
                 entry.error = Some(e.message);
             }
@@ -1836,17 +2107,23 @@ impl KeychainSignModal {
             }
         };
         let unified = super::psbt::uses_unified_signatures(&self.wallet);
-        let parsed = returned_wire_psbt(unified, &bytes).and_then(|mut returned| {
-            if !unified {
-                let row = self
-                    .pending
-                    .iter()
-                    .find(|row| row.session_id == session_id)
-                    .ok_or("The Mobile signing request is no longer open.")?;
-                recover_mobile_witness_signatures(signed_psbt, &mut returned, row.fingerprint)?;
-            }
-            Ok(returned)
-        });
+        let parsed = returned_wire_psbt(unified, &bytes)
+            .map_err(|error| format!("Malformed signed PSBT from API: {error}"))
+            .and_then(|mut returned| {
+                if !unified && !self.wallet.main_descriptor.is_taproot() {
+                    let row = self
+                        .pending
+                        .iter()
+                        .find(|row| row.session_id == session_id)
+                        .ok_or_else(|| INVALID_MOBILE_WITNESS.to_string())?;
+                    recover_mobile_witness_signatures(signed_psbt, &mut returned, row.fingerprint)
+                        .map_err(|error| {
+                            tracing::debug!(%error, "Mobile witness readback refused");
+                            INVALID_MOBILE_WITNESS.to_string()
+                        })?;
+                }
+                Ok(returned)
+            });
         match parsed {
             Ok(psbt) => {
                 if let Err(e) = super::psbt::merge_signatures_pub(unified, signed_psbt, &psbt) {
@@ -1871,7 +2148,7 @@ impl KeychainSignModal {
             Err(e) => {
                 if let Some(entry) = self.pending.iter_mut().find(|p| p.session_id == session_id) {
                     entry.status = PendingSessionStatus::Failed;
-                    entry.error = Some(format!("Malformed signed PSBT from API: {}", e));
+                    entry.error = Some(e);
                 }
                 return false;
             }
@@ -1884,7 +2161,7 @@ impl KeychainSignModal {
     /// finds a submitted signature flows through the same fetch+merge+persist
     /// path as the event-driven case (via `on_session_fetched(.., is_poll =
     /// true)`), so a signature the desktop never heard about still lands.
-    fn poll_pending_sessions(&mut self) -> Task<Message> {
+    pub(super) fn poll_pending_sessions(&mut self) -> Task<Message> {
         let tokens = self.tokens.clone();
         let grpc_url = self.grpc_url.clone();
         let desktop_device_id = self.desktop_device_id.clone();
@@ -1971,8 +2248,9 @@ impl KeychainSignModal {
         let grpc_url = self.grpc_url.clone();
         let desktop_device_id = self.desktop_device_id.clone();
         let mut tasks = Vec::new();
+        let journal = self.journal.clone();
         for entry in self.pending.iter_mut() {
-            if entry.status.is_terminal() {
+            if entry.status.is_idle() || entry.signature_captured() || entry.status.is_give_up() {
                 continue;
             }
             // Flag the cancellation before spawning the cancel RPC so a
@@ -1980,14 +2258,29 @@ impl KeychainSignModal {
             // `SessionCancelled` reply lands) drops its fetched signature
             // instead of persisting work the user just cancelled.
             entry.cancel_requested = true;
-            if entry.session_id.is_empty() {
+            let mut creation = entry
+                .cancelled_before_recording
+                .lock()
+                .expect("Mobile cancellation flag");
+            creation.cancelled = true;
+            let sid = creation
+                .recorded_session
+                .take()
+                .unwrap_or_else(|| entry.session_id.clone());
+            if let Some(journal) = &journal {
+                if let Err(error) = journal.remove(&sid) {
+                    tracing::warn!(%error, "Could not remove cancelled Mobile request");
+                }
+            }
+            if sid.is_empty() {
                 // CreateSigningSession is still in flight — there's no
                 // session_id to cancel yet. The `cancel_requested` flag set
                 // above lets `on_session_created` cancel it the moment it
                 // lands, instead of letting it outlive this cancel-all.
                 continue;
             }
-            let sid = entry.session_id.clone();
+            entry.session_id.clone_from(&sid);
+            let event_sid = sid.clone();
             let tokens = tokens.clone();
             let grpc_url = grpc_url.clone();
             let desktop_device_id = desktop_device_id.clone();
@@ -2006,11 +2299,11 @@ impl KeychainSignModal {
                         .await
                         .map_err(OpError::from_status)
                 },
-                {
-                    let sid = entry.session_id.clone();
-                    move |r| {
-                        Message::KeychainSign(KeychainSignMessage::SessionCancelled(sid.clone(), r))
-                    }
+                move |r| {
+                    Message::KeychainSign(KeychainSignMessage::SessionCancelled(
+                        event_sid.clone(),
+                        r,
+                    ))
                 },
             ));
         }
@@ -2021,7 +2314,7 @@ impl KeychainSignModal {
     /// fresh `SigningSession` against the same `target_device_id` /
     /// `target_key_id`. The user must have manually addressed the
     /// underlying problem on the signer's device.
-    pub fn retry_signer(&mut self, index: usize) -> Task<Message> {
+    fn retry_signer(&mut self, index: usize, draft: Draft<'_>) -> Task<Message> {
         let Some(entry) = self.pending.get(index) else {
             return Task::none();
         };
@@ -2037,7 +2330,7 @@ impl KeychainSignModal {
         ) {
             return Task::none();
         }
-        self.create_session_for(index)
+        self.create_session_for(index, Some(draft))
     }
 }
 
@@ -2049,6 +2342,9 @@ impl KeychainSignModal {
     ) -> Task<Message> {
         match result {
             Ok(()) => {
+                if let Err(error) = self.forget_request(&session_id) {
+                    tracing::warn!(%error, "Could not remove saved Mobile request");
+                }
                 // The signed PSBT for this session is now merged
                 // and durably saved — mark the row so
                 // `check_all_done` can count it. This (not the
@@ -2145,13 +2441,13 @@ impl KeychainSignModal {
                 return self.cancel_all();
             }
             Message::View(view::Message::Spend(SpendTxMessage::RetryKeychainSigner(idx))) => {
-                return self.retry_signer(idx);
+                return self.retry_signer(idx, (&daemon, &tx.psbt));
             }
             Message::View(view::Message::Spend(SpendTxMessage::SelectKeychainSigner(fp))) => {
-                return self.request_signer(fp);
+                return self.request_signer(fp, (&daemon, &tx.psbt));
             }
             Message::View(view::Message::Spend(SpendTxMessage::RequestFromEveryone)) => {
-                return self.request_from_everyone();
+                return self.request_from_everyone((&daemon, &tx.psbt));
             }
             _ => {}
         }
@@ -2170,10 +2466,12 @@ impl Modal for KeychainSignModal {
         // completed-but-unfetched signature would be stranded with no retry.
         // Once captured we wait on the local persist, not the remote, so a
         // merged row stops polling. It self-stops once everyone has signed.
-        let needs_poll = matches!(self.phase, Phase::Sessions)
-            && self.pending.iter().any(|p| {
-                !p.status.is_give_up() && !p.signature_captured() && !p.session_id.is_empty()
-            });
+        let needs_poll = self.pending.iter().any(|p| {
+            !p.cancel_requested
+                && !p.status.is_give_up()
+                && !p.signature_captured()
+                && !p.session_id.is_empty()
+        });
         if needs_poll {
             iced::time::every(std::time::Duration::from_secs(SESSION_POLL_INTERVAL_SECS))
                 .map(|_| Message::KeychainSign(KeychainSignMessage::PollTick))
@@ -2624,6 +2922,8 @@ impl KeychainSignModal {
             .map(|(i, (fingerprint, status))| PendingSession {
                 session_id: format!("session-{i}"),
                 key_id: i as u64 + 1,
+                vault_id: None,
+                retry_target: None,
                 fingerprint: *fingerprint,
                 device_id: format!("device-{i}"),
                 transport_pubkey: Vec::new(),
@@ -2637,6 +2937,7 @@ impl KeychainSignModal {
                 signed_psbt_fetching: false,
                 signed_psbt_merged: false,
                 signed_psbt_persisting: false,
+                cancelled_before_recording: Arc::default(),
             })
             .collect();
         modal.phase = Phase::Sessions;
@@ -2907,7 +3208,7 @@ pub(crate) mod tests {
                 entry.request_id.clear();
                 entry.session_id.clear();
                 m.pending.push(entry);
-                let task = m.create_session_for(0);
+                let task = m.create_session_for(0, None);
                 assert!(
                     iced_runtime::task::into_stream(task).is_none(),
                     "{:?}/{}",
@@ -3153,7 +3454,7 @@ pub(crate) mod tests {
             let mut m = modal();
             m.wallet = Arc::new(wallet);
             m.pending.push(pending(PendingSessionStatus::Idle));
-            let task = m.create_session_for(0);
+            let task = m.create_session_for(0, None);
             assert!(iced_runtime::task::into_stream(task).is_none());
             assert_eq!(m.pending[0].status, PendingSessionStatus::Failed);
             assert_eq!(
@@ -3482,6 +3783,51 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn cancelling_before_session_created_is_handled_removes_the_saved_reference() {
+        let mut modal = modal_with_live_session();
+        let row = &mut modal.pending[0];
+        row.status = PendingSessionStatus::Creating;
+        row.session_id.clear();
+        let session_id = Uuid::new_v4().to_string();
+        let request_id = Uuid::new_v4().to_string();
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::new(
+            directory.path(),
+            "endpoint",
+            "cube",
+            "desktop",
+            modal.psbt.unsigned_tx.compute_txid(),
+        );
+        let session = SigningSession {
+            session_id: session_id.clone(),
+            request_id: request_id.clone(),
+            ..Default::default()
+        };
+        assert!(save_request(
+            &journal,
+            &row.cancelled_before_recording,
+            &session,
+            &request_id,
+            22,
+            row.fingerprint,
+            row.key_id,
+            row.device_id.clone()
+        )
+        .unwrap());
+        assert_eq!(journal.read().unwrap().len(), 1);
+        modal.journal = Some(journal.clone());
+
+        let _ = modal.cancel_all();
+
+        assert!(
+            journal.read().unwrap().is_empty(),
+            "must not resume after a restart"
+        );
+        assert!(modal.pending[0].cancel_requested);
+        assert_eq!(modal.pending[0].session_id, session_id);
+    }
+
     fn pending(status: PendingSessionStatus) -> PendingSession {
         PendingSession {
             capabilities: Vec::new(),
@@ -3489,6 +3835,8 @@ pub(crate) mod tests {
             request_id: "req-1".to_string(),
             transport_pubkey: TEST_TARGET_TRANSPORT_PUBKEY.to_vec(),
             key_id: 7,
+            vault_id: None,
+            retry_target: None,
             fingerprint: Fingerprint::from_str("f5acc2fd").unwrap(),
             device_id: "phone-1".to_string(),
             label: "Phone (you)".to_string(),
@@ -3499,6 +3847,7 @@ pub(crate) mod tests {
             signed_psbt_fetching: false,
             signed_psbt_merged: false,
             signed_psbt_persisting: false,
+            cancelled_before_recording: Arc::default(),
         }
     }
 
@@ -3518,7 +3867,7 @@ pub(crate) mod tests {
         row.transport_pubkey = Vec::new();
         m.pending = vec![row];
 
-        let _ = m.create_session_for(0);
+        let _ = m.create_session_for(0, None);
 
         assert_eq!(m.pending[0].status, PendingSessionStatus::Failed);
         let err = m.pending[0].error.as_deref().unwrap();
@@ -3537,7 +3886,7 @@ pub(crate) mod tests {
         m.transport_key = None;
         m.pending = vec![pending(PendingSessionStatus::Idle)];
 
-        let _ = m.create_session_for(0);
+        let _ = m.create_session_for(0, None);
 
         assert_eq!(m.pending[0].status, PendingSessionStatus::Failed);
         assert!(m.pending[0]
@@ -4436,6 +4785,108 @@ pub(crate) mod tests {
                     case
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn completed_mobile_signature_is_read_back_after_reopening_the_draft() {
+            let f = fixture();
+            let key = Arc::new(test_transport_key());
+            let mut unsigned = f.psbt.clone();
+            let previous = unsigned.inputs[0].witness_utxo.clone().unwrap();
+            let previous_tx = coincube_core::miniscript::bitcoin::Transaction {
+                version: coincube_core::miniscript::bitcoin::transaction::Version::TWO,
+                lock_time: coincube_core::miniscript::bitcoin::absolute::LockTime::ZERO,
+                input: vec![],
+                output: vec![previous],
+            };
+            unsigned.inputs[0].non_witness_utxo = Some(previous_tx.clone());
+            unsigned.unsigned_tx.input[0].previous_output =
+                coincube_core::miniscript::bitcoin::OutPoint::new(previous_tx.compute_txid(), 0);
+            let signed = legacy(&unsigned, &f.signers[0]);
+            let public_key = signed.inputs[0].partial_sigs.keys().next().unwrap();
+            let fingerprint = signed.inputs[0].bip32_derivation[&public_key.inner].0;
+            let directory = tempfile::tempdir().unwrap();
+            let journal = Journal::new(
+                directory.path(),
+                "endpoint",
+                "cube",
+                "desktop-device",
+                unsigned.unsigned_tx.compute_txid(),
+            );
+            let binding = Request {
+                session_id: Uuid::new_v4(),
+                request_id: Uuid::new_v4(),
+                vault_id: 22,
+                key_id: 7,
+                fingerprint,
+                device_id: "phone-1".into(),
+            };
+            let session_id = binding.session_id.to_string();
+            let request_id = binding.request_id.to_string();
+            journal.save(&binding).unwrap();
+            let mut reopened = modal_on(&f, ChainId::Testnet4, &unsigned, &key);
+            reopened.pending.clear();
+            reopened.journal = Some(journal.clone());
+            assert!(reopened.restore_requests());
+
+            let encoded =
+                seal_to_device(&key.public_key(), &request_id, &signed.serialize()).unwrap();
+            let session = SigningSession {
+                session_id: session_id.clone(),
+                request_id,
+                created_by_device_id: "desktop-device".into(),
+                creator_transport_pubkey: key.public_key().to_vec(),
+                payload_scheme: 2,
+                vault_id: "22".into(),
+                network: "testnet4".into(),
+                status: SessionStatus::Completed as i32,
+                targets: vec![SignerTarget {
+                    device_id: "phone-1".into(),
+                    key_id: "7".into(),
+                    key_fingerprint: fingerprint.to_string(),
+                    ..Default::default()
+                }],
+                submitted_signatures: vec![SubmittedSignature {
+                    device_id: "phone-1".into(),
+                    signature_envelope: Some(PayloadEnvelope {
+                        device_id: "desktop-device".into(),
+                        ephemeral_pubkey: encoded.ephemeral_pubkey,
+                        nonce: encoded.nonce,
+                        ciphertext: encoded.ciphertext,
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert!(reopened.matches_saved_session(&session_id, &session));
+            let mut other_device = session.clone();
+            other_device.created_by_device_id = "other-desktop".into();
+            assert!(!reopened.matches_saved_session(&session_id, &other_device));
+            let mut tx = spend_tx(&f, &unsigned);
+            let daemon: Arc<dyn Daemon + Sync + Send> =
+                Arc::new(crate::daemon::client::Coincubed::new(
+                    MockDaemon::new(vec![(
+                        Some(json!({"method":"updatespend","params":vec![signed.to_string()]})),
+                        Ok(json!({})),
+                    )])
+                    .run(),
+                ));
+            let task = reopened.on_session_fetched(
+                daemon,
+                &mut tx,
+                session_id.clone(),
+                Ok(GetSigningSessionResponse {
+                    session: Some(session),
+                }),
+                true,
+            );
+            assert_eq!(tx.psbt, signed);
+            assert_eq!(journal.read().unwrap().len(), 1);
+            let messages = drive(task).await;
+            assert!(messages.iter().any(|message| matches!(message,
+                Message::KeychainSign(KeychainSignMessage::Persisted { session_id: id, result: Ok(()) }) if id == &session_id)));
+            let _ = reopened.on_signature_persisted(session_id, Ok(()));
+            assert!(journal.read().unwrap().is_empty());
         }
 
         #[tokio::test]
