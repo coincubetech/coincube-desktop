@@ -1204,11 +1204,8 @@ impl KeychainSignModal {
                 .find(|p| p.fingerprint == fingerprint)
             {
                 existing.label = label;
-                if existing.device_id == target.device_id {
-                    existing.capabilities.clone_from(&target.capabilities);
-                    existing
-                        .transport_pubkey
-                        .clone_from(&target.transport_pubkey);
+                if existing.key_id == key_id {
+                    existing.retry_target = Some(target.clone());
                 }
                 continue;
             }
@@ -3352,6 +3349,40 @@ pub(crate) mod tests {
     // Primary signer `f5acc2fd`; recovery signer `8a64f2a9` behind a CSV.
     // Same fixture used by the `signers` classification tests.
     const RECOVERY_DESC: &str = "wsh(or_d(pk([f5acc2fd]tpubD6NzVbkrYhZ4YgUx2ZLNt2rLYAMTdYysCRzKoLu2BeSHKvzqPaBDvf17GeBPnExUVPkuBpx4kniP964e2MxyzzazcXLptxLXModSVCVEV1T/<0;1>/*),and_v(v:pkh([8a64f2a9]tpubD6NzVbkrYhZ4WmzFjvQrp7sDa4ECUxTi9oby8K4FZkd3XCBtEdKwUiQyYJaxiJo5y42gyDWEczrFpozEjeLxMPxjf2WtkfcbpUdfvNnozWF/<0;1>/*),older(10))))#d72le4dr";
+
+    #[test]
+    fn a_new_mobile_device_is_used_only_when_retrying_the_old_request() {
+        let mut modal = modal();
+        let row = pending(PendingSessionStatus::Expired);
+        let fingerprint = row.fingerprint;
+        let key_id = row.key_id;
+        let old_device = row.device_id.clone();
+        modal.pending.push(row);
+        let classified = classified_signers_fixture();
+        let required = classified
+            .required
+            .into_iter()
+            .map(|row| (row.fingerprint().to_string(), row))
+            .collect();
+        let target = SignerTarget {
+            device_id: "replacement-phone".into(),
+            key_fingerprint: fingerprint.to_string(),
+            key_id: key_id.to_string(),
+            transport_pubkey: TEST_TARGET_TRANSPORT_PUBKEY.to_vec(),
+            ..Default::default()
+        };
+        modal.append_resolved_signer_rows(&[target], &required);
+        assert_eq!(modal.pending.len(), 1);
+        assert_eq!(modal.pending[0].device_id, old_device);
+        assert_eq!(
+            modal.pending[0].retry_target.as_ref().unwrap().device_id,
+            "replacement-phone"
+        );
+
+        let _ = modal.create_session_for(0, None);
+        assert_eq!(modal.pending[0].device_id, "replacement-phone");
+        assert!(modal.pending[0].retry_target.is_none());
+    }
 
     fn classified_signers_fixture() -> ClassifiedSigners {
         use crate::services::coincube::VaultStatus;
