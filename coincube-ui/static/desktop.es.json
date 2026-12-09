@@ -3597,5 +3597,10 @@
   "on Spark": "en Spark",
   "cross-chain": "entre cadenas",
   "Getting your address…": "Obteniendo tu dirección…",
-  "Creating your invoice…": "Creando tu factura…"
+  "Creating your invoice…": "Creando tu factura…",
+  "Needs macOS 15": "Requiere macOS 15",
+  "Restore from Recovery Kit": "Restaurar con el Kit de recuperación",
+  "This Cube unlocks with a passkey, and passkeys need macOS 15 or later. Open it on a Mac with macOS 15, or restore it here from your Recovery Kit and its recovery password. The Cube itself is fine.": "Este Cube se desbloquea con una llave de acceso, y las llaves de acceso requieren macOS 15 o posterior. Ábrelo en un Mac con macOS 15, o restáuralo aquí con tu Kit de recuperación y su contraseña de recuperación. Tu Cube está intacto.",
+  "Passkeys need macOS 15 or later, so this Cube can't be secured with one. Your Cube was not created — create it with a PIN instead.": "Las llaves de acceso requieren macOS 15 o posterior, así que este Cube no se puede proteger con una. Tu Cube no se creó. Créalo con un PIN.",
+  "This Mac can't run the passkey check, because passkeys need macOS 15 or later, so this Cube was not deleted. Delete it from a Mac with macOS 15.": "Este Mac no puede hacer la comprobación con llave de acceso, porque las llaves de acceso requieren macOS 15 o posterior, así que el Cube no se eliminó. Elimínalo desde un Mac con macOS 15."
 }

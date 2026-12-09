@@ -155,8 +155,11 @@ fn is_missing_app_identifier(detail: &str) -> bool {
 ///
 /// Probing for the class turns that into a capability answer the caller can
 /// act on. It is checked before the request is built, so the failure arrives as
-/// [`super::PasskeyError::PrfNotSupported`] and reads as "this Mac can't do
-/// this" rather than as a lost Cube (**I12**).
+/// [`super::PasskeyError::PlatformUnsupported`] and reads as "passkeys need
+/// macOS 15" rather than as a lost Cube or a faulty passkey (**I12**).
+/// [`super::PasskeyError::PrfNotSupported`] stays for a passkey that answered
+/// without usable PRF output. UI code reads this through
+/// `feature_flags::passkey_platform_supported()`, which tests can override.
 ///
 /// The registration input class is the one probed: it appeared in the same SDK
 /// as the assertion input, and both ceremonies need both.
@@ -456,7 +459,7 @@ impl NativePasskeyCeremony {
         // Before anything is built: `setPrf:` below would be an unrecognised
         // selector on macOS 14, which crashes the app rather than failing.
         if !prf_supported() {
-            return Err(super::PasskeyError::PrfNotSupported.user_message());
+            return Err(super::PasskeyError::PlatformUnsupported.registration_message());
         }
 
         unsafe {
@@ -564,7 +567,7 @@ impl NativePasskeyCeremony {
         })?;
         // See `register`: on macOS 14 this is a crash, not a failure.
         if !prf_supported() {
-            return Err(super::PasskeyError::PrfNotSupported);
+            return Err(super::PasskeyError::PlatformUnsupported);
         }
         // A Cube whose stored credential id is empty has nothing to offer the
         // authenticator. That is the one case we can name with certainty, so it
