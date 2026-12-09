@@ -4,10 +4,7 @@ use coincube_core::descriptors::CoincubeDescriptor;
 /// New Vaults must use P2WSH on every chain, regardless of QA feature flags.
 /// Keep this policy out of the core parser: existing Taproot Vaults remain supported.
 pub(crate) fn validate_descriptor(descriptor: &CoincubeDescriptor) -> Result<(), &'static str> {
-    if matches!(
-        descriptor.receive_descriptor().as_descriptor_public_key(),
-        coincube_core::miniscript::Descriptor::Wsh(_)
-    ) {
+    if descriptor.is_p2wsh() {
         Ok(())
     } else {
         Err("New Vaults require a P2WSH (wsh) descriptor.")
@@ -484,6 +481,14 @@ mod policy_tests {
             )
             .unwrap(),
         );
+        let mut value = serde_json::to_value(&taproot).unwrap();
+        value["receive_desc"] = serde_json::to_value(&wsh).unwrap()["receive_desc"].clone();
+        let inconsistent: CoincubeDescriptor = serde_json::from_value(value).unwrap();
+        assert!(inconsistent.is_taproot());
+        assert!(matches!(
+            inconsistent.receive_descriptor().as_descriptor_public_key(),
+            coincube_core::miniscript::Descriptor::Wsh(_)
+        ));
         let root = tempfile::tempdir().unwrap();
         for chain in ChainId::ALL {
             let path = root.path().join(chain.dir_name());
@@ -491,6 +496,8 @@ mod policy_tests {
                 Context::new_for_chain(chain, CoincubeDirectory::new(path.clone()), None, None);
             ctx.descriptor = Some(wsh.clone());
             assert!(super::validate_install(&ctx).is_ok(), "{:?}", chain);
+            ctx.descriptor = Some(inconsistent.clone());
+            assert!(super::validate_install(&ctx).is_err(), "{:?}", chain);
             ctx.descriptor = Some(taproot.clone());
             assert!(super::validate_install(&ctx).is_err(), "{:?}", chain);
             let signer = Arc::new(Mutex::new(
