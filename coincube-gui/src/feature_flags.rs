@@ -349,10 +349,22 @@ mod tests {
         for value in ["1", "true", "TRUE", "yes", "YES"] {
             assert!(is_truthy(Some(value)), "{}", value);
         }
-        assert_eq!(
-            QUANTUM_HARDENING_ENABLED,
-            is_truthy(option_env!("COINCUBE_ENABLE_QUANTUM_HARDENING"))
-        );
+        // Default off: an unset build variable never enables the flag.
+        const {
+            assert!(
+                option_env!("COINCUBE_ENABLE_QUANTUM_HARDENING").is_some()
+                    || !QUANTUM_HARDENING_ENABLED
+            )
+        };
+        // The documented template ships the flag switched off.
+        let template = include_str!("../../.env.example")
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("COINCUBE_ENABLE_QUANTUM_HARDENING=")
+            })
+            .expect(".env.example documents COINCUBE_ENABLE_QUANTUM_HARDENING");
+        assert!(!is_truthy(Some(template.trim())), "{}", template);
     }
 
     #[test]

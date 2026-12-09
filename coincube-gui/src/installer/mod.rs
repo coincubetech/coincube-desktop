@@ -1058,7 +1058,7 @@ impl Installer {
             context.descriptor = Some(from_cube.descriptor.clone());
             // The source Cube's Vault already exists; a claim must reuse its
             // descriptor verbatim, so the P2WSH-only creation guard exempts it.
-            context.existing_vault_descriptor = true;
+            context.existing_vault_descriptor = Some(from_cube.descriptor.clone());
             context.wallet_alias = from_cube.default_target_alias();
             context.claim_source = Some((**from_cube).clone());
         }
@@ -1757,18 +1757,21 @@ impl Installer {
     fn handle_install_failure(&mut self, wallet_id: Option<WalletId>, e: Error) -> Task<Message> {
         #[cfg(feature = "mcp-proposals")]
         if self.context.mcp_proposal.is_some() {
-            self.finish_proposal_failure(if matches!(e, Error::CreationAdmission(_)) {
+            self.finish_proposal_failure(if matches!(
+                e,
+                Error::CreationAdmission(_) | Error::CreationPolicy(_)
+            ) {
                 "No new installation was admitted. Return to the launcher and prepare a fresh proposal. Inspect any prior admitted attempt before retrying."
             } else {
                 "Vault installation could not finish. Partial local data is retained. Return to the launcher and inspect the outcome before retrying."
             });
         }
         #[cfg(feature = "mcp-proposals")]
-        let may_cleanup =
-            self.context.mcp_proposal.is_none() && !matches!(e, Error::CreationAdmission(_));
+        let may_cleanup = self.context.mcp_proposal.is_none()
+            && !matches!(e, Error::CreationAdmission(_) | Error::CreationPolicy(_));
         #[cfg(not(feature = "mcp-proposals"))]
-        let may_cleanup = true;
-        // A rejected admission owns no wallet to delete. An admitted
+        let may_cleanup = !matches!(e, Error::CreationPolicy(_));
+        // A rejected admission or creation policy owns no wallet to delete. An admitted
         // proposal may have partial durable state: preserve it and its
         // tombstone for inspection rather than guessing at rollback.
         if let Some(wallet_id) = wallet_id.as_ref().filter(|_| may_cleanup) {
@@ -2805,7 +2808,7 @@ impl std::fmt::Display for Error {
             Self::CannotWriteToFile(e) => write!(f, "Failed to write to file: {}", e),
             Self::CannotCreateFile(e) => write!(f, "Failed to create file: {}", e),
             Self::Unexpected(e) => write!(f, "Unexpected: {}", e),
-            Self::CreationPolicy(e) => write!(f, "Vault creation not allowed: {}", e),
+            Self::CreationPolicy(e) => write!(f, "Can't create this Vault: {}", e),
             #[cfg(feature = "mcp-proposals")]
             Self::CreationAdmission(e) => write!(f, "Creation not admitted: {}", e),
             Self::HardwareWallet(e) => write!(f, "Hardware Wallet: {}", e),

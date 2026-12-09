@@ -218,8 +218,8 @@ impl Step for ImportDescriptor {
         ctx.hw_is_used = true;
         // descriptor forms for import or creation cannot be both empty or filled.
         if let Some(desc) = self.check_descriptor(self.network) {
+            ctx.existing_vault_descriptor = Some(desc.clone());
             ctx.descriptor = Some(desc);
-            ctx.existing_vault_descriptor = true;
         } else {
             return false;
         }
@@ -245,7 +245,7 @@ impl Step for ImportDescriptor {
         ctx.keychain_keys_recorded = false;
         ctx.backup = None;
         ctx.descriptor = None;
-        ctx.existing_vault_descriptor = false;
+        ctx.existing_vault_descriptor = None;
         ctx.wallet_alias = String::new();
     }
 

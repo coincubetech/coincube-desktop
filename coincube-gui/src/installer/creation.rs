@@ -7,7 +7,7 @@ pub(crate) fn validate_descriptor(descriptor: &CoincubeDescriptor) -> Result<(),
     if descriptor.is_p2wsh() {
         Ok(())
     } else {
-        Err("New Vaults require a P2WSH (wsh) descriptor.")
+        Err("new Vaults must use a P2WSH (wsh) descriptor. Existing Taproot Vaults can still be imported or restored.")
     }
 }
 
@@ -18,10 +18,10 @@ pub(crate) fn validate_descriptor(descriptor: &CoincubeDescriptor) -> Result<(),
 /// exemption follows the descriptor, not `restore_source`: a seed-only Recovery
 /// Kit sets that source and then has the user build a new Vault.
 pub(crate) fn validate_install(ctx: &super::Context) -> Result<(), super::Error> {
-    if ctx.existing_vault_descriptor {
-        return Ok(());
-    }
     if let Some(descriptor) = &ctx.descriptor {
+        if ctx.existing_vault_descriptor.as_ref() == Some(descriptor) {
+            return Ok(());
+        }
         validate_descriptor(descriptor)
             .map_err(|error| super::Error::CreationPolicy(error.to_string()))?;
     }
@@ -504,6 +504,11 @@ mod policy_tests {
             assert!(super::validate_install(&ctx).is_err(), "{:?}", chain);
             ctx.descriptor = Some(taproot.clone());
             assert!(super::validate_install(&ctx).is_err(), "{:?}", chain);
+            // An exemption recorded for one existing Vault never covers a
+            // different descriptor.
+            ctx.existing_vault_descriptor = Some(wsh.clone());
+            assert!(super::validate_install(&ctx).is_err(), "{:?}", chain);
+            ctx.existing_vault_descriptor = None;
             let signer = Arc::new(Mutex::new(
                 crate::signer::Signer::generate(chain.bitcoin_network()).unwrap(),
             ));

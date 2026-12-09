@@ -759,11 +759,11 @@ impl Step for DefineDescriptor {
 
         let descriptor = CoincubeDescriptor::new(policy);
         if let Err(error) = crate::installer::creation::validate_descriptor(&descriptor) {
-            self.error = Some(error.to_string());
+            self.error = Some(format!("Can't create this Vault: {error}"));
             return false;
         }
         ctx.descriptor = Some(descriptor);
-        ctx.existing_vault_descriptor = false;
+        ctx.existing_vault_descriptor = None;
         ctx.hw_is_used = hw_is_used;
         true
     }
@@ -1698,7 +1698,8 @@ mod tests {
                 Context::new_for_chain(chain, CoincubeDirectory::new(PathBuf::new()), None, None);
             // Stale provenance from an abandoned import, and a seed-only kit
             // restore that brought a signer but no Vault.
-            ctx.existing_vault_descriptor = true;
+            ctx.existing_vault_descriptor =
+                Some(crate::app::state::vault::test_support::unified::taproot_fixture().descriptor);
             ctx.restore_source = Some(crate::installer::context::RestoreSource::PasswordKit);
             let mut step = DefineDescriptor::new(
                 network,
@@ -1726,7 +1727,7 @@ mod tests {
                 step.paths[index].threshold = 1;
             }
             assert!(step.apply(&mut ctx), "{chain:?}: {:?}", step.error);
-            assert!(!ctx.existing_vault_descriptor);
+            assert!(ctx.existing_vault_descriptor.is_none());
             // The Cube was still rebuilt from that kit; the editor must not
             // erase the record the Home card and backup state read.
             assert_eq!(
