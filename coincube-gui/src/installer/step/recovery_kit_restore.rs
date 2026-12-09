@@ -840,6 +840,9 @@ impl StagedRestore {
 
         if let Some(d) = self.descriptor {
             ctx.descriptor = Some(d);
+            // A restored Vault already exists: the P2WSH-only creation guard
+            // must leave its descriptor, Taproot included, exactly as it was.
+            ctx.existing_vault_descriptor = true;
         }
         ctx.restore_source = restored_anything.then_some(source);
         // The rescan, by contrast, follows the descriptor and only the
@@ -868,6 +871,7 @@ impl StagedRestore {
     /// start a multi-hour scan of a chain the new wallet has no history on.
     pub(crate) fn revert_commit(ctx: &mut Context) {
         ctx.descriptor = None;
+        ctx.existing_vault_descriptor = false;
         ctx.restored_imported_wallet = None;
         ctx.restore_source = None;
         ctx.restored_wallet_birthday = None;

@@ -763,8 +763,7 @@ impl Step for DefineDescriptor {
             return false;
         }
         ctx.descriptor = Some(descriptor);
-        ctx.descriptor_imported = false;
-        ctx.restore_source = None;
+        ctx.existing_vault_descriptor = false;
         ctx.hw_is_used = hw_is_used;
         true
     }
@@ -1697,7 +1696,9 @@ mod tests {
             let network = chain.bitcoin_network();
             let mut ctx =
                 Context::new_for_chain(chain, CoincubeDirectory::new(PathBuf::new()), None, None);
-            ctx.descriptor_imported = true;
+            // Stale provenance from an abandoned import, and a seed-only kit
+            // restore that brought a signer but no Vault.
+            ctx.existing_vault_descriptor = true;
             ctx.restore_source = Some(crate::installer::context::RestoreSource::PasswordKit);
             let mut step = DefineDescriptor::new(
                 network,
@@ -1725,8 +1726,13 @@ mod tests {
                 step.paths[index].threshold = 1;
             }
             assert!(step.apply(&mut ctx), "{chain:?}: {:?}", step.error);
-            assert!(!ctx.descriptor_imported);
-            assert!(ctx.restore_source.is_none());
+            assert!(!ctx.existing_vault_descriptor);
+            // The Cube was still rebuilt from that kit; the editor must not
+            // erase the record the Home card and backup state read.
+            assert_eq!(
+                ctx.restore_source,
+                Some(crate::installer::context::RestoreSource::PasswordKit)
+            );
             assert!(ctx
                 .descriptor
                 .as_ref()
@@ -1734,6 +1740,16 @@ mod tests {
                 .to_string()
                 .starts_with("wsh("));
             assert!(crate::installer::creation::validate_install(&ctx).is_ok());
+
+            // The editor's output is a new Vault: neither leftover exempts a
+            // tr(...) descriptor at finalization.
+            ctx.descriptor =
+                Some(crate::app::state::vault::test_support::unified::taproot_fixture().descriptor);
+            assert!(
+                crate::installer::creation::validate_install(&ctx).is_err(),
+                "{:?}",
+                chain
+            );
         }
     }
 

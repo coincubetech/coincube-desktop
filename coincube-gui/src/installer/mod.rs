@@ -1056,6 +1056,9 @@ impl Installer {
             // file bound to a Cube id no Cube has, and nothing able to open it.
             context.cube_name = Some(from_cube.default_target_alias());
             context.descriptor = Some(from_cube.descriptor.clone());
+            // The source Cube's Vault already exists; a claim must reuse its
+            // descriptor verbatim, so the P2WSH-only creation guard exempts it.
+            context.existing_vault_descriptor = true;
             context.wallet_alias = from_cube.default_target_alias();
             context.claim_source = Some((**from_cube).clone());
         }

@@ -11,10 +11,14 @@ pub(crate) fn validate_descriptor(descriptor: &CoincubeDescriptor) -> Result<(),
     }
 }
 
-/// Enforce creation policy before any installation IO. Import and authenticated
-/// restore retain their original descriptor, including existing Taproot Vaults.
+/// Enforce creation policy before any installation IO.
+///
+/// A descriptor that belongs to an existing Vault (import, restore, claim) is
+/// installed verbatim, Taproot included. Everything else is a new Vault. The
+/// exemption follows the descriptor, not `restore_source`: a seed-only Recovery
+/// Kit sets that source and then has the user build a new Vault.
 pub(crate) fn validate_install(ctx: &super::Context) -> Result<(), super::Error> {
-    if ctx.descriptor_imported || ctx.restore_source.is_some() {
+    if ctx.existing_vault_descriptor {
         return Ok(());
     }
     if let Some(descriptor) = &ctx.descriptor {
@@ -516,27 +520,64 @@ mod policy_tests {
         }
     }
 
-    #[test]
-    fn finalization_preserves_existing_taproot_from_each_restore_source() {
-        let mut ctx = Context::new_for_chain(
+    fn taproot() -> CoincubeDescriptor {
+        crate::app::state::vault::test_support::unified::taproot_fixture().descriptor
+    }
+
+    fn bitcoin_ctx() -> Context {
+        Context::new_for_chain(
             ChainId::Bitcoin,
             CoincubeDirectory::new(std::env::temp_dir()),
             None,
             None,
-        );
-        ctx.descriptor =
-            Some(crate::app::state::vault::test_support::unified::taproot_fixture().descriptor);
+        )
+    }
+
+    #[test]
+    fn finalization_preserves_existing_taproot_from_each_restore_source() {
+        use crate::installer::step::recovery_kit_restore::StagedRestore;
+
         for source in [
             RestoreSource::PasswordKit,
             RestoreSource::KeychainSeal,
             RestoreSource::Inheritance,
         ] {
-            ctx.restore_source = Some(source);
-            assert!(super::validate_install(&ctx).is_ok());
+            let mut ctx = bitcoin_ctx();
+            StagedRestore {
+                descriptor: Some(taproot()),
+                signer: None,
+                birthday: None,
+            }
+            .commit(&mut ctx, source);
+            assert!(super::validate_install(&ctx).is_ok(), "{:?}", source);
+
+            // Backing out of the restore drops the exemption with the descriptor.
+            StagedRestore::revert_commit(&mut ctx);
+            assert!(super::validate_install(&ctx).is_ok(), "{:?}", source);
+            ctx.descriptor = Some(taproot());
+            assert!(super::validate_install(&ctx).is_err(), "{:?}", source);
         }
-        ctx.restore_source = None;
-        assert!(super::validate_install(&ctx).is_err());
-        ctx.descriptor = None;
+    }
+
+    /// A seed-only Recovery Kit restores a signer and no Vault. The Vault
+    /// built afterwards is new, so the kit's provenance must not exempt it.
+    #[test]
+    fn a_seed_only_restore_does_not_exempt_a_new_vault() {
+        use crate::installer::step::recovery_kit_restore::StagedRestore;
+
+        let mut ctx = bitcoin_ctx();
+        StagedRestore {
+            descriptor: None,
+            signer: Some(crate::signer::Signer::generate(ctx.network).unwrap()),
+            birthday: None,
+        }
+        .commit(&mut ctx, RestoreSource::PasswordKit);
+        assert_eq!(ctx.restore_source, Some(RestoreSource::PasswordKit));
         assert!(super::validate_install(&ctx).is_ok());
+        ctx.descriptor = Some(taproot());
+        assert!(matches!(
+            super::validate_install(&ctx),
+            Err(Error::CreationPolicy(_))
+        ));
     }
 }
