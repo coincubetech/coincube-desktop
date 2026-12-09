@@ -271,7 +271,6 @@ pub mod integration {
     }
 }
 mod context;
-#[cfg(feature = "mcp-proposals")]
 pub(crate) mod creation;
 mod decrypt;
 mod descriptor;
@@ -1695,6 +1694,9 @@ impl Installer {
     }
 
     fn start_install(&mut self) -> Task<Message> {
+        if let Err(error) = creation::validate_install(&self.context) {
+            return Task::done(Message::Installed(None, Err(error)));
+        }
         #[cfg(feature = "mcp-proposals")]
         if self.context.mcp_proposal.is_some() {
             if self.proposal_install_dispatched {
@@ -2291,6 +2293,7 @@ async fn install_local_wallet_with_seed_mode(
     signer: Arc<Mutex<Signer>>,
     seed_mode: SeedWriteMode,
 ) -> Result<WalletSettings, Error> {
+    creation::validate_install(&ctx)?;
     require_installable_chain(&ctx)?;
     #[cfg(feature = "mcp-proposals")]
     {
@@ -2749,6 +2752,7 @@ pub enum Error {
     CannotWriteToFile(String),
     CannotGetAvailablePort(String),
     Unexpected(String),
+    CreationPolicy(String),
     #[cfg(feature = "mcp-proposals")]
     CreationAdmission(String),
     HardwareWallet(async_hwi::Error),
@@ -2798,6 +2802,7 @@ impl std::fmt::Display for Error {
             Self::CannotWriteToFile(e) => write!(f, "Failed to write to file: {}", e),
             Self::CannotCreateFile(e) => write!(f, "Failed to create file: {}", e),
             Self::Unexpected(e) => write!(f, "Unexpected: {}", e),
+            Self::CreationPolicy(e) => write!(f, "Vault creation not allowed: {}", e),
             #[cfg(feature = "mcp-proposals")]
             Self::CreationAdmission(e) => write!(f, "Creation not admitted: {}", e),
             Self::HardwareWallet(e) => write!(f, "Hardware Wallet: {}", e),

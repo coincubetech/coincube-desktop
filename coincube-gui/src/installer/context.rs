@@ -84,6 +84,9 @@ pub struct Context {
     pub bitcoin_backend: Option<BitcoinBackend>,
     pub descriptor_template: DescriptorTemplate,
     pub descriptor: Option<CoincubeDescriptor>,
+    /// Set only by descriptor import, never by the creation editor. Allows an
+    /// existing Taproot Vault through finalization without relaxing new creation.
+    pub descriptor_imported: bool,
     /// Public imported-wallet metadata recovered from an authenticated Kit.
     /// The Cube seed is retained separately and never becomes an imported signer.
     pub restored_imported_wallet: Option<crate::services::recovery::ImportedDescriptorBlob>,
@@ -401,6 +404,7 @@ impl Context {
             recovered_signer: None,
             in_cube_fork_vault: false,
             restore_source: None,
+            descriptor_imported: false,
             restored_wallet_birthday: None,
             bitcoind_is_external: true,
             use_coincube_connect: false,

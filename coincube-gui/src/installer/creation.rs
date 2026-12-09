@@ -1,25 +1,58 @@
-//! Public-key assembly for a chain-bound MCP preparation. No signer, keystore or install access.
+//! Shared new-Vault creation policy and public-key assembly for MCP preparation.
+use coincube_core::descriptors::CoincubeDescriptor;
+
+/// New Vaults must use P2WSH on every chain, regardless of QA feature flags.
+/// Keep this policy out of the core parser: existing Taproot Vaults remain supported.
+pub(crate) fn validate_descriptor(descriptor: &CoincubeDescriptor) -> Result<(), &'static str> {
+    if matches!(
+        descriptor.receive_descriptor().as_descriptor_public_key(),
+        coincube_core::miniscript::Descriptor::Wsh(_)
+    ) {
+        Ok(())
+    } else {
+        Err("New Vaults require a P2WSH (wsh) descriptor.")
+    }
+}
+
+/// Enforce creation policy before any installation IO. Import and authenticated
+/// restore retain their original descriptor, including existing Taproot Vaults.
+pub(crate) fn validate_install(ctx: &super::Context) -> Result<(), super::Error> {
+    if ctx.descriptor_imported || ctx.restore_source.is_some() {
+        return Ok(());
+    }
+    if let Some(descriptor) = &ctx.descriptor {
+        validate_descriptor(descriptor)
+            .map_err(|error| super::Error::CreationPolicy(error.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mcp-proposals")]
 use super::{
     descriptor::{Key, KeySource},
     step::descriptor::editor::key::new_multixkey_from_xpub,
 };
+#[cfg(feature = "mcp-proposals")]
 use coincube_core::{
-    descriptors::{CoincubeDescriptor, CoincubePolicy, PathInfo},
+    descriptors::{CoincubePolicy, PathInfo},
     miniscript::{
         bitcoin::Network,
         descriptor::{DescriptorPublicKey, Wildcard},
     },
 };
+#[cfg(feature = "mcp-proposals")]
 use coincube_mcp::{
     proposal::{CreationInput, Store},
     Chain, Error, Reader, Request, Response,
 };
+#[cfg(feature = "mcp-proposals")]
 use std::{
     collections::{BTreeMap, HashSet},
     str::FromStr,
     sync::Arc,
 };
 
+#[cfg(feature = "mcp-proposals")]
 pub(crate) struct Validated {
     pub primary: Vec<Key>,
     pub recovery: Vec<Key>,
@@ -28,6 +61,7 @@ pub(crate) struct Validated {
 
 /// Parse only bare, origin-bearing public account keys. A supplied origin is
 /// unverified metadata, not evidence of a physical device or separate custody.
+#[cfg(feature = "mcp-proposals")]
 pub(crate) fn validate(input: &CreationInput) -> Result<Validated, Error> {
     if !input.valid() {
         return Err(Error::InvalidInput);
@@ -102,6 +136,7 @@ pub(crate) fn validate(input: &CreationInput) -> Result<Validated, Error> {
     // Round-trip through the same descriptor parser used for wallet installation.
     let descriptor =
         CoincubeDescriptor::from_str(&descriptor.to_string()).map_err(|_| Error::InvalidInput)?;
+    validate_descriptor(&descriptor).map_err(|_| Error::InvalidInput)?;
     Ok(Validated {
         primary,
         recovery,
@@ -110,10 +145,12 @@ pub(crate) fn validate(input: &CreationInput) -> Result<Validated, Error> {
 }
 
 /// Desktop reader for the new separately paired scope, with bounded CPU work.
+#[cfg(feature = "mcp-proposals")]
 pub(crate) struct CreationReader {
     store: Arc<Store>,
     slots: Arc<tokio::sync::Semaphore>,
 }
+#[cfg(feature = "mcp-proposals")]
 impl CreationReader {
     pub(crate) fn new(store: Arc<Store>) -> Self {
         Self {
@@ -122,6 +159,7 @@ impl CreationReader {
         }
     }
 }
+#[cfg(feature = "mcp-proposals")]
 impl Reader for CreationReader {
     fn read(
         &self,
@@ -150,7 +188,7 @@ impl Reader for CreationReader {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mcp-proposals"))]
 pub(crate) mod tests {
     use super::*;
     use coincube_core::miniscript::bitcoin::{
@@ -422,5 +460,76 @@ pub(crate) mod tests {
             .read(Request::PrepareCreation(input()))
             .await
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use crate::{
+        chain::ChainId,
+        dir::CoincubeDirectory,
+        installer::{context::RestoreSource, Context, Error, WalletId},
+    };
+    use coincube_core::descriptors::{CoincubeDescriptor, CoincubePolicy};
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn finalization_rejects_new_taproot_before_io_on_every_chain() {
+        let taproot = crate::app::state::vault::test_support::unified::taproot_fixture().descriptor;
+        let policy = taproot.policy();
+        let wsh = CoincubeDescriptor::new(
+            CoincubePolicy::new_legacy(
+                policy.primary_path().clone(),
+                policy.recovery_paths().clone(),
+            )
+            .unwrap(),
+        );
+        let root = tempfile::tempdir().unwrap();
+        for chain in ChainId::ALL {
+            let path = root.path().join(chain.dir_name());
+            let mut ctx =
+                Context::new_for_chain(chain, CoincubeDirectory::new(path.clone()), None, None);
+            ctx.descriptor = Some(wsh.clone());
+            assert!(super::validate_install(&ctx).is_ok(), "{:?}", chain);
+            ctx.descriptor = Some(taproot.clone());
+            assert!(super::validate_install(&ctx).is_err(), "{:?}", chain);
+            let signer = Arc::new(Mutex::new(
+                crate::signer::Signer::generate(chain.bitcoin_network()).unwrap(),
+            ));
+            let id = WalletId::generate(&taproot);
+            assert!(
+                matches!(
+                    crate::installer::install_local_wallet(ctx, id, signer).await,
+                    Err(Error::CreationPolicy(_))
+                ),
+                "{:?}",
+                chain
+            );
+            assert!(!path.exists(), "policy rejection must precede any writes");
+        }
+    }
+
+    #[test]
+    fn finalization_preserves_existing_taproot_from_each_restore_source() {
+        let mut ctx = Context::new_for_chain(
+            ChainId::Bitcoin,
+            CoincubeDirectory::new(std::env::temp_dir()),
+            None,
+            None,
+        );
+        ctx.descriptor =
+            Some(crate::app::state::vault::test_support::unified::taproot_fixture().descriptor);
+        for source in [
+            RestoreSource::PasswordKit,
+            RestoreSource::KeychainSeal,
+            RestoreSource::Inheritance,
+        ] {
+            ctx.restore_source = Some(source);
+            assert!(super::validate_install(&ctx).is_ok());
+        }
+        ctx.restore_source = None;
+        assert!(super::validate_install(&ctx).is_err());
+        ctx.descriptor = None;
+        assert!(super::validate_install(&ctx).is_ok());
     }
 }
