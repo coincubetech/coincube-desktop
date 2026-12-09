@@ -1490,6 +1490,36 @@ async fn cancelling_a_claim_restores_the_vault_the_source_cube_points_at() {
     let _ = std::fs::remove_dir_all(root.path());
 }
 
+/// A claim reuses an existing Vault's descriptor verbatim to reach its forked
+/// coins. It is not a new Vault, so an existing Taproot Vault must pass the
+/// P2WSH-only creation guard (CDSK-50).
+#[test]
+fn a_claim_of_an_existing_taproot_vault_passes_the_creation_guard() {
+    let _guard = crate::app::session::test_guard();
+    let (mut from_cube, _) = source("Taproot source");
+    from_cube.descriptor =
+        crate::app::state::vault::test_support::unified::taproot_fixture().descriptor;
+    assert!(from_cube.descriptor.is_taproot());
+    let mut context = Context::new_for_chain(
+        ChainId::BitcoinBlake2b,
+        temp_root("taproot-guard"),
+        None,
+        None,
+    );
+    // Without the claim, the same descriptor is a new Vault and is refused.
+    context.descriptor = Some(from_cube.descriptor.clone());
+    assert!(creation::validate_install(&context).is_err());
+
+    Installer::set_claim_context(
+        &mut context,
+        &UserFlow::ClaimBlake2b {
+            from_cube: Box::new(from_cube.clone()),
+        },
+    );
+    assert_eq!(context.descriptor.as_ref(), Some(&from_cube.descriptor));
+    assert!(creation::validate_install(&context).is_ok());
+}
+
 async fn tab_outputs(task: iced::Task<crate::gui::tab::Message>) -> Vec<crate::gui::tab::Message> {
     use iced_runtime::futures::futures::StreamExt;
     match iced_runtime::task::into_stream(task) {

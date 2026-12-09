@@ -137,6 +137,11 @@ pub const CUBE_MEMBERS_UI_ENABLED: bool = is_truthy(option_env!("COINCUBE_CUBE_M
 /// is hidden; the panel code still compiles but is unreachable via UI.
 pub const RECOVER_VAULT_ENABLED: bool = is_truthy(option_env!("COINCUBE_ENABLE_RECOVER_VAULT"));
 
+/// Enable quantum-hardening UX and spend behaviors in QA builds only.
+/// Defaults to false; existing Vault import, restore and spending remain available.
+pub const QUANTUM_HARDENING_ENABLED: bool =
+    is_truthy(option_env!("COINCUBE_ENABLE_QUANTUM_HARDENING"));
+
 /// Developer override for Cube → Settings → AI access (local MCP).
 ///
 /// AI access is normally switched **per account** by the Connect `ai_access`
@@ -334,6 +339,21 @@ pub const SPARK_SWAP: bool = true;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantum_hardening_requires_explicit_build_opt_in() {
+        assert!(!is_truthy(None));
+        for value in ["", "0", "false", "no", "on", "invalid"] {
+            assert!(!is_truthy(Some(value)), "{}", value);
+        }
+        for value in ["1", "true", "TRUE", "yes", "YES"] {
+            assert!(is_truthy(Some(value)), "{}", value);
+        }
+        assert_eq!(
+            QUANTUM_HARDENING_ENABLED,
+            is_truthy(option_env!("COINCUBE_ENABLE_QUANTUM_HARDENING"))
+        );
+    }
 
     #[test]
     fn is_truthy_accepts_known_values() {

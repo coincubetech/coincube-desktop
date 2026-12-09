@@ -219,6 +219,7 @@ impl Step for ImportDescriptor {
         // descriptor forms for import or creation cannot be both empty or filled.
         if let Some(desc) = self.check_descriptor(self.network) {
             ctx.descriptor = Some(desc);
+            ctx.existing_vault_descriptor = true;
         } else {
             return false;
         }
@@ -244,6 +245,7 @@ impl Step for ImportDescriptor {
         ctx.keychain_keys_recorded = false;
         ctx.backup = None;
         ctx.descriptor = None;
+        ctx.existing_vault_descriptor = false;
         ctx.wallet_alias = String::new();
     }
 
@@ -569,6 +571,44 @@ mod backup_chain_tests {
         );
         assert!(step.apply(&mut ctx));
         assert_eq!(ctx.descriptor.as_ref(), Some(&descriptor));
+        assert!(crate::installer::creation::validate_install(&ctx).is_ok());
+
+        // The Recovery Kit path parses and commits the original descriptor too,
+        // without going through the new-Vault editor or rewriting its script type.
+        let blob = crate::services::recovery::DescriptorBlob {
+            version: 1,
+            cube: crate::services::recovery::DescriptorBlobCube {
+                uuid: "taproot-restore-test".into(),
+                network: "bitcoin".into(),
+            },
+            vault: crate::services::recovery::DescriptorBlobVault {
+                name: "Existing Taproot Vault".into(),
+                descriptor: descriptor.to_string(),
+                change_descriptor: None,
+                signers: vec![],
+                birthday: Some(1_700_000_000),
+            },
+        };
+        let mut restored = Context::new_for_chain(
+            ChainId::Bitcoin,
+            CoincubeDirectory::new(std::env::temp_dir()),
+            None,
+            None,
+        );
+        crate::installer::step::recovery_kit_restore::stage_restore(
+            Network::Bitcoin,
+            crate::installer::step::recovery_kit_restore::RestoreScope::DescriptorOnly,
+            None,
+            Some(&blob),
+        )
+        .unwrap()
+        .commit(
+            &mut restored,
+            crate::installer::context::RestoreSource::PasswordKit,
+        );
+        assert_eq!(restored.descriptor.as_ref(), Some(&descriptor));
+        assert_eq!(restored.restored_wallet_birthday, Some(1_700_000_000));
+        assert!(crate::installer::creation::validate_install(&restored).is_ok());
     }
 
     #[test]
