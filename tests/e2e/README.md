@@ -23,6 +23,51 @@ Connect code through a native test adapter. It does not drive desktop widgets or
 assert the balance shown in Tenshu's window; those visual acceptance checks
 remain separate. The COINCUBE Mobile steps operate the actual iPhone interface.
 
+## Desktop restart after Mobile signing
+
+Use the strict runner's sign-only restart scenario with an ordinary Bitcoin
+Testnet4 Vault provisioned for a disposable Android emulator. Use a signed
+Desktop build containing #295 and its own private data directory. Launch
+Desktop with `--datadir <profile> --testnet4`, open the disposable Vault and
+save a fresh unsigned self-transfer. From the draft's signing view request
+the 1-of-1 signature from the emulator's enrolled Connect signer.
+
+```sh
+tests/e2e/run --qa-mobile-restart \
+  --desktop-app "$QA_APP" --app-sha256 "$QA_APP_BINARY_SHA256" \
+  --profile "$QA_PROFILE" --qa-account "$QA_EMAIL" \
+  --adb "$ANDROID_SDK_ROOT/platform-tools/adb" --emulator-binding "$QA_EMULATOR_BINDING" \
+  --fingerprint "$QA_SIGNER_FINGERPRINT" \
+  --txid "$QA_DRAFT_TXID" \
+  --receive-index "$QA_RECEIVE_INDEX" --change-index "$QA_CHANGE_INDEX" \
+  --max-fee-sats 500 --run-dir "$QA_RUN_DIR"
+```
+
+Keep the emulator enrollment binding in an owner-only JSON file (mode 600).
+Record it when you enroll and verify the signer on the disposable emulator.
+Include `version` (1), `qa_account`, `serial` (an `emulator-<port>` serial),
+`avd`, `android_id` (from `adb -s <serial> shell settings get secure android_id`),
+`connect_device_id` (the enrolled signer’s Connect device ID, as a decimal
+string), and `signer_fingerprint` (eight lowercase hex digits). Regenerate the
+binding if you re-enroll the signer or recreate the emulator.
+
+The runner finds the pending
+Desktop-created request for the supplied draft. Supply the same-Vault receive
+and change derivation indices used by the proposal. Use a fresh private run
+directory for each attempt. The runner pins the signed Desktop executable,
+unsigned proposal, emulator identity and encrypted request before approval.
+
+Follow the prompts to close the signing view and quit Desktop, then approve
+the request on the emulator after the runner verifies that Desktop is closed
+and that Connect has zero signatures. The runner waits for one bound emulator
+submission while Desktop remains closed and restarts the same Desktop build.
+Unlock the Cube and open the saved proposal in the GUI. Desktop reads back the
+signature when that proposal opens. The runner verifies that the saved draft
+reaches 1/1, independently verifies the signature and checks that Desktop
+consumed its original request reference. It writes a private checkpoint and
+prints the verified draft ID. The runner does not import a PSBT, stage a request
+reference, use a USB phone or broadcast the transaction.
+
 ## Android USB preflight
 
 ```sh
