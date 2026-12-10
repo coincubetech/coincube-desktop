@@ -4348,15 +4348,19 @@ mod tests {
             let overview = backup_overview(Some(&phone_only));
             assert!(overview.password.is_none() && overview.keychain.is_some());
             let card = recovery_kit_card_state(&overview, has_vault, false, true);
-            assert_eq!(card.title, "Recovery Kit backed up", "vault: {has_vault}");
+            assert_eq!(card.title, "Recovery Kit backed up", "vault: {}", has_vault);
             assert_eq!(card.primary_mode, RecoveryKitMode::Rotate);
 
             let page = backup_page(
                 &cache,
                 &kit_with(Some(phone_only)),
-                &format!("kit-phone-only-vault-{has_vault}"),
+                &format!("kit-phone-only-vault-{}", has_vault),
             );
-            assert!(page.contains("Protected by: Mobile"), "vault: {has_vault}");
+            assert!(
+                page.contains("Protected by: Mobile"),
+                "vault: {}",
+                has_vault
+            );
             for absent in [
                 "Protected by: Password",
                 "No kit",
@@ -4364,7 +4368,7 @@ mod tests {
                 "Set up Recovery Kit…",
                 "Finish backing up",
             ] {
-                assert!(!page.contains(absent), "vault: {has_vault}: {absent:?}");
+                assert!(!page.contains(absent), "vault: {}: {:?}", has_vault, absent);
             }
         }
 
@@ -4374,7 +4378,7 @@ mod tests {
         let page = backup_page(&cache, &kit_with(Some(both)), "kit-phone-and-password");
         assert!(page.contains("Protected by: Password · Mobile"));
         for absent in ["No kit", "Create Recovery Kit…", "Set up Recovery Kit…"] {
-            assert!(!page.contains(absent), "both: {absent:?}");
+            assert!(!page.contains(absent), "both: {:?}", absent);
         }
     }
 

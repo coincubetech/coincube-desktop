@@ -4385,11 +4385,12 @@ mod tests {
     /// is the seal's own time: RFC 3339, like the password path's, and now.
     fn assert_backed_up_just_now(updated_at: &str) {
         let at = chrono::DateTime::parse_from_rfc3339(updated_at)
-            .unwrap_or_else(|e| panic!("{updated_at:?} is not RFC 3339: {e}"));
+            .unwrap_or_else(|e| panic!("{:?} is not RFC 3339: {}", updated_at, e));
         let age = chrono::Utc::now().signed_duration_since(at);
         assert!(
             age >= chrono::Duration::seconds(-5) && age <= chrono::Duration::seconds(60),
-            "backed-up time {updated_at} is not the time of the seal"
+            "backed-up time {} is not the time of the seal",
+            updated_at
         );
     }
 
@@ -4426,7 +4427,10 @@ mod tests {
                     );
                     assert_backed_up_just_now(updated_at);
                 }
-                other => panic!("({seed}, {descriptor}): expected Completed, got {other:?}"),
+                other => panic!(
+                    "({}, {}): expected Completed, got {:?}",
+                    seed, descriptor, other
+                ),
             }
             assert!(!rk.also_phone_seal);
             assert!(rk.chained_password_halves.is_none());
@@ -4489,7 +4493,7 @@ mod tests {
                 assert!(*now_has_descriptor, "the phone half stored the descriptor");
                 assert_backed_up_just_now(updated_at);
             }
-            other => panic!("expected Completed, got {other:?}"),
+            other => panic!("expected Completed, got {:?}", other),
         }
         assert!(rk.chained_password_halves.is_none());
 
@@ -4541,7 +4545,7 @@ mod tests {
             ]
         };
         for flow in stale_flows() {
-            let before_flow = format!("{flow:?}");
+            let before_flow = format!("{:?}", flow);
             let mut cube = cube_with_vault();
             cube.recovery_kit_connect_holds = Some(settings::ConnectKitHolds::Nothing);
             let saved = SavedCube::new(cube);
@@ -4559,12 +4563,13 @@ mod tests {
             ] {
                 saved.send(&mut rk, RecoveryKitMessage::PhoneSealResult(res));
                 assert_eq!(format!("{:?}", rk.flow), before_flow);
-                assert!(rk.status.is_some(), "{before_flow}: status kept");
-                assert_eq!(rk.status_generation, generation, "{before_flow}");
+                assert!(rk.status.is_some(), "{}: status kept", before_flow);
+                assert_eq!(rk.status_generation, generation, "{}", before_flow);
                 assert_eq!(
                     saved.saved().recovery_kit_connect_holds,
                     Some(settings::ConnectKitHolds::Nothing),
-                    "{before_flow}: nothing persisted"
+                    "{}: nothing persisted",
+                    before_flow
                 );
             }
         }
