@@ -7,7 +7,10 @@ pub mod multisig_security_wallet;
 use iced::{alignment, widget::Space, Alignment, Length};
 
 use coincube_ui::{
-    component::text::{p1_regular, p2_regular, Text},
+    component::{
+        button,
+        text::{p1_regular, p2_regular, Text},
+    },
     theme,
     widget::{action::Action, *},
 };
@@ -17,7 +20,7 @@ use crate::installer::context::DescriptorTemplate;
 use crate::installer::{
     descriptor::{Key, Path, PathKind},
     message::{DefineDescriptor, DefineKey, DefinePath, Message},
-    view::{layout, layout_with_actions},
+    view::{layout, layout_with_actions, FOOTER_BUTTON_WIDTH},
 };
 
 use super::{defined_key, path, undefined_key};
@@ -70,8 +73,6 @@ fn fixed_recovery_path<'a>(
 
 /// Shared controls for configured policies; custom policies omit Customize.
 fn template_actions(valid: bool, allow_customization: bool) -> Element<'static, Message> {
-    use coincube_ui::component::button;
-
     let mut actions = Row::new().spacing(12).align_y(Alignment::Center).push(
         button::secondary(None, localized_copy("Clear All"))
             .width(Length::Shrink)
@@ -89,7 +90,7 @@ fn template_actions(valid: bool, allow_customization: bool) -> Element<'static, 
     actions
         .push(
             button::primary(None, localized_copy("Continue"))
-                .width(Length::Shrink)
+                .width(FOOTER_BUTTON_WIDTH)
                 .on_press_maybe(valid.then_some(Message::Next)),
         )
         .into()
@@ -227,13 +228,13 @@ pub(super) fn template_introduction(
             ),
         true,
         Some(Message::Previous),
-        Action::new(
+        button::primary_action(
             format!("tenshu.installer.vault.intro.{}.next", ui_instance),
-            Container::new(p2_regular(localized_copy("Next"))).center_x(Length::Shrink),
+            None,
+            localized_copy("Next"),
             Message::FocusAction,
         )
-        .style(theme::button::primary)
-        .padding([8, 24])
+        .width(FOOTER_BUTTON_WIDTH)
         .on_press(Message::Next)
         .into(),
     )
@@ -252,6 +253,30 @@ mod tests {
         },
         keyboard, mouse, Event, Rectangle, Size,
     };
+
+    #[test]
+    fn framed_policy_navigation_buttons_share_size_and_alignment() {
+        use crate::installer::view::FramedGuard;
+        use coincube_ui::locale::{render_in, Language};
+
+        let renderer = renderer();
+        let limits = widget_layout::Limits::new(Size::ZERO, Size::new(800.0, 768.0));
+        for language in [Language::English, Language::Spanish] {
+            let _frame = FramedGuard::enter("Create Vault");
+            let mut view = render_in(language, || {
+                inheritance::two_of_three_inheritance_description((2, 7), 42, true)
+            });
+            let mut tree = Tree::new(view.as_widget());
+            let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let footer = Layout::new(&node).children().last().expect("step footer");
+            let mut controls = footer.children();
+            let back = controls.next().expect("Back button").bounds();
+            let next = controls.last().expect("Next button").bounds();
+            assert!((back.width - next.width).abs() < 0.5);
+            assert!((back.height - next.height).abs() < 0.5);
+            assert!((back.y - next.y).abs() < 0.5);
+        }
+    }
 
     #[test]
     fn shared_actions_preserve_messages_and_continue_validity() {
