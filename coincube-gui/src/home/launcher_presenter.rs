@@ -4164,6 +4164,17 @@ mod tests {
         let _platform = crate::feature_flags::test_override::passkey_platform(false);
         let mut home = home_with_passkey_travel();
         home.catalog.mode = LauncherMode::Cubes;
+        // Add outer PIN peers so a dimmed peer label stays uncovered beside
+        // Travel's open face, matching `selected_floor_keeps_a_real_cube_and_its_peers_reachable`.
+        if let super::super::State::Cubes { cubes, .. } = &mut home.state {
+            for name in ["Studio", "Lab"] {
+                cubes.push(crate::app::settings::CubeSettings::new_with_raw_id(
+                    name.to_lowercase(),
+                    name.into(),
+                    ChainId::Bitcoin,
+                ));
+            }
+        }
         let selected = CubeCatalogKey {
             chain: ChainId::Bitcoin,
             cube_id: "second".into(),
