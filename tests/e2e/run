@@ -48,6 +48,13 @@ if not stamp.exists() or stamp.read_text() != digest:
     subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(requirements)], check=True)
     stamp.write_text(digest)
 
+if sys.argv[1:2] == ["--qa-mobile-restart"]:
+    if Path(sys.prefix) != venv:
+        os.execv(str(python), [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+    from harness.mobile_restart import main as mobile_restart
+
+    raise SystemExit(mobile_restart(sys.argv[2:]))
+
 if ("--qa-recovered-readback" in sys.argv[1:]
         or {"--qa-flow", "--qa-recovered-nodes"} <= set(sys.argv[1:])):
     if Path(sys.prefix) != venv:
