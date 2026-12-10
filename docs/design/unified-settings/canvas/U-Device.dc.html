@@ -1,0 +1,876 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings · This device</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@700&amp;family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+.tenshu{--bg:#161716;--panel:#202020;--rail:#111211;--ink:#f5f0e8;--muted:#b9bbb5;--line:#424242;--accent:#f3821d;--selected:#36291e;--good:#8bdfab;--warn:#f3b465;--bad:#ffad9b;--focus:#8fc1ff}
+.tenshu.light{--bg:#faf9f6;--panel:#ffffff;--rail:#ede8e0;--ink:#202020;--muted:#575a54;--line:#c4beb4;--selected:#f7e3cc;--good:#23613b;--warn:#77450b;--bad:#8f2e1d;--focus:#1d5fb8}
+.tenshu :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+@media (prefers-reduced-motion: reduce){.tenshu *{animation:none!important;transition:none!important}}
+.tenshu.reduced *{animation:none!important;transition:none!important}
+a{color:#f3821d}a:hover{color:#ff9a3f}
+
+/* scene tokens copied from V3-Launcher-Spin; the floor here is static (no transitions) */
+.tenshu{--floor:#1b1c1a;--floor-rule:#2b2c29;--face-t:#41423e;--face-l:#2e2f2c;--face-r:#262724;--edge-btc:rgba(243,130,29,.6);--edge-b2b:rgba(212,166,42,.6);--edge-test:rgba(185,187,181,.6);--shadow:rgba(0,0,0,.6);--on-accent:#1a1208;--skel:#2c2d2b;font-variant-numeric:tabular-nums}
+.tenshu.light{--floor:#efebe3;--floor-rule:#e0d9cd;--face-t:#e6e0d5;--face-l:#d6cfc2;--face-r:#c9c1b2;--edge-test:rgba(87,90,84,.6);--shadow:rgba(70,52,30,.3);--skel:#ece7de}
+.tenshu button,.tenshu input{font:inherit;color:inherit}
+.grow{flex:1}
+.muted{color:var(--muted)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+svg{flex:none}
+.demo-focus{outline:2px solid var(--focus);outline-offset:2px}
+
+/* top bar (as V3-Launcher-Spin) + universal toggles */
+.top{height:64px;flex:none;display:flex;align-items:center;gap:16px;padding:0 24px;border-bottom:1px solid var(--line);background:var(--rail);position:relative;z-index:8}
+.brand{display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px}
+.brand svg{width:20px;height:20px}
+.vsep{width:1px;height:20px;background:var(--line)}
+.tbtn{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 10px;border-radius:6px;border:1px solid transparent;background:none;cursor:pointer;font-size:13px;white-space:nowrap}
+.tbtn:hover{border-color:var(--line)}
+a.tbtn,a.tbtn:hover{color:var(--ink);text-decoration:none}
+.tbtn svg{width:16px;height:16px}
+.tbtn.on{background:var(--selected);border-color:var(--accent);font-weight:500}
+.tbtn.ico{width:32px;padding:0;justify-content:center}
+.tbtn.ico[aria-pressed="true"]{background:var(--selected);border-color:var(--accent)}
+/* Connect entry: "Connect · who" plus a small state word */
+.tbtn .dot{color:var(--muted)}
+.tbtn .stw{font-size:12px;font-weight:400;color:var(--muted)}
+
+/* static, dimmed Launcher floor behind the Connect layer */
+.stage{flex:1;min-height:0;position:relative;overflow:hidden}
+.backdrop{position:absolute;inset:0;opacity:.4;pointer-events:none;display:flex;flex-direction:column}
+.bfield{flex:1;position:relative}
+.floor{position:absolute;left:0;right:0;bottom:0;top:30%;background:var(--floor);clip-path:polygon(14% 0,86% 0,100% 100%,0 100%)}
+.floor::before{content:"";position:absolute;top:0;left:14%;right:14%;height:1px;background:var(--floor-rule)}
+.brow{position:absolute;left:0;right:0;top:84px;display:flex;justify-content:center;gap:40px}
+.cb{width:232px;height:344px;display:flex;flex-direction:column;align-items:center;padding-top:8px;box-sizing:border-box;--s:152px}
+.scene{position:relative;width:calc(var(--s) * 1.5);height:calc(var(--s) * 1.72);perspective:1100px}
+.shadow{position:absolute;left:50%;top:calc(47.5% + var(--s) * .5);width:calc(var(--s) * 1.45);height:calc(var(--s) * .62);transform:translate(-46%,-46%);border-radius:50%;background:var(--shadow);filter:blur(8px)}
+.cube{position:absolute;left:50%;top:47.5%;width:var(--s);height:var(--s);margin:calc(var(--s) / -2) 0 0 calc(var(--s) / -2);transform-style:preserve-3d;transform:rotateX(-35deg) rotateY(45deg)}
+.cube.btc{--edge:var(--edge-btc)}.cube.b2b{--edge:var(--edge-b2b)}.cube.test{--edge:var(--edge-test)}
+.f{position:absolute;inset:0;box-sizing:border-box;border:1.5px solid var(--edge);display:flex;align-items:center;justify-content:center;color:var(--ink);backface-visibility:hidden}
+.cube.test .f{border-style:dashed}
+.f.t{background:var(--face-t);transform:rotateX(90deg) translateZ(calc(var(--s) / 2))}
+.f.l{background:var(--face-l);transform:rotateY(-90deg) translateZ(calc(var(--s) / 2))}
+.f.r{background:var(--face-r);transform:translateZ(calc(var(--s) / 2))}
+.tc{display:flex;flex-direction:column;align-items:center;gap:6px;transform:rotate(45deg)}
+/* Bitcoin network mark: the supplied logo. Test network = 60% logo inside a dashed ring, plus the text tag */
+.bmk{display:inline-flex;align-items:center;justify-content:center;flex:none;width:calc(var(--s) * .34);height:calc(var(--s) * .34);box-sizing:border-box;border-radius:50%}
+.bmk img{display:block;width:100%;height:100%;border-radius:50%}
+.bmk.tn{border:1.5px dashed currentColor;padding:calc(var(--s) * .018)}
+.bmk.tn img{opacity:.6}
+.ftag{font-size:14px;font-weight:600;padding:0 .35em;border:1px solid var(--edge);border-radius:.3em;white-space:nowrap}
+.wi{width:38px;height:38px}
+.pad{width:54px;height:54px}
+.bnm{margin-top:auto;padding-bottom:10px;font-weight:600}
+.bbar{height:64px;flex:none;display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:0 24px;border-top:1px solid var(--line);background:var(--rail)}
+
+/* the App preferences layer: same 1040px surface as Connect */
+.sheet{position:absolute;left:200px;top:28px;width:1040px;bottom:28px;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 24px 64px -16px rgba(0,0,0,.55);overflow:hidden;z-index:4}
+.light .sheet{box-shadow:0 24px 64px -20px rgba(70,52,30,.35)}
+.shead{flex:none;display:flex;align-items:center;gap:16px;padding:18px 24px 18px 28px;border-bottom:1px solid var(--line)}
+.shead h1{margin:0;font-size:26px;font-weight:600;line-height:1.25}
+.shead p{margin:2px 0 0;font-size:13px;color:var(--muted)}
+.btn.close{gap:6px;padding:0 12px 0 10px}
+.sbody{flex:1;min-height:0;display:flex}
+.nav{width:232px;flex:none;box-sizing:border-box;padding:16px 12px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
+/* the 6px gap is wider than the ring (2px + 2px offset), and the focused/selected row paints above its neighbours */
+.ni{position:relative;z-index:0;display:flex;align-items:center;gap:10px;height:40px;padding:0 12px;border:0;border-radius:8px;background:none;cursor:pointer;font-size:14px;text-align:left}
+.ni[aria-current="page"]{z-index:1}
+.ni:focus-visible{z-index:2}
+.ni svg{width:18px;height:18px;color:var(--muted)}
+.ni:hover{background:var(--selected)}
+.ni[aria-current="page"]{background:var(--selected);font-weight:600}
+.ni[aria-current="page"] svg{color:var(--accent)}
+.navnote{margin:auto 12px 0;font-size:12px;color:var(--muted);line-height:1.4}
+.content{flex:1;min-width:0;overflow-y:auto;padding:28px 40px 40px}
+.sec{max-width:700px}
+.sec h2{margin:0 0 16px;font-size:20px;font-weight:600;line-height:1.3}
+.rows{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto 92px;align-items:center;column-gap:24px;min-height:64px;padding:14px 0;border-bottom:1px solid var(--line);box-sizing:border-box}
+.row .lbl{font-weight:500;display:block}
+.row .dsc{display:block;font-size:13px;color:var(--muted);margin-top:2px}
+.row .sys{display:block;font-size:12px;color:var(--muted);margin-top:6px}
+.row .ctl{display:flex;align-items:center;gap:8px;justify-self:end}
+.scope{justify-self:end;display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 6px;border:1px solid var(--line);border-radius:4px;font-size:12px;color:var(--muted);white-space:nowrap}
+.scope svg{width:12px;height:12px}
+.row.sub{grid-template-columns:minmax(0,1fr) auto 92px;min-height:48px;padding:10px 0 10px 20px;font-size:13px}
+.review{grid-column:1 / -1;margin:12px 0 2px;padding:14px 16px;border-radius:8px;background:var(--selected)}
+.review b{display:block;font-weight:600}
+.review ul{margin:6px 0 12px;padding-left:18px;font-size:13px}
+.review li{margin:2px 0}
+.acts{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.note{grid-column:1 / -1;margin:8px 0 0;font-size:12px;color:var(--muted)}
+.stt{display:inline-flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap}
+.stt svg{width:16px;height:16px}
+.tone-ok{color:var(--good)}.tone-muted{color:var(--muted)}
+.val{font-size:13px;white-space:nowrap}
+.mono{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:13px}
+/* segmented radio group: real radios, visually hidden, label is the target */
+.seg{display:inline-flex;margin:0;padding:2px;border:1px solid var(--line);border-radius:8px;gap:2px;min-inline-size:0}
+.seg input{position:absolute;opacity:0;width:1px;height:1px;margin:0}
+.seg label{position:relative;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px;border-radius:6px;border:1px solid transparent;cursor:pointer;font-size:13px;white-space:nowrap}
+.seg label svg{width:16px;height:16px}
+.seg label:hover{background:var(--selected)}
+.seg input:checked + label{background:var(--selected);border-color:var(--accent);font-weight:600}
+.seg input:focus-visible + label{outline:2px solid var(--focus);outline-offset:2px;z-index:1}
+/* switch: a real checkbox with role=switch */
+.sw{appearance:none;-webkit-appearance:none;flex:none;position:relative;width:40px;height:24px;margin:0;border-radius:12px;border:1px solid var(--muted);background:transparent;cursor:pointer;transition:background .15s}
+.sw::before{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform .15s}
+.sw:checked{background:var(--accent);border-color:var(--accent)}
+.sw:checked::before{transform:translateX(16px);background:var(--on-accent)}
+.swst{font-size:13px;color:var(--muted);min-width:24px}
+.btn{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--line);background:none;cursor:pointer;font-size:13px;font-weight:500;text-decoration:none;color:var(--ink);white-space:nowrap}
+.btn svg{width:16px;height:16px}
+.btn:hover{border-color:var(--muted);color:var(--ink)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn.primary:hover{background:#ff9a3f;border-color:#ff9a3f;color:var(--on-accent)}
+.shead .btn{height:36px;font-size:14px}
+.linkbtn{display:inline-flex;align-items:center;gap:6px;border:0;background:none;padding:2px 0;color:var(--ink);text-decoration:underline;text-decoration-color:var(--accent);text-underline-offset:3px;cursor:pointer;font-size:13px;white-space:nowrap}
+.linkbtn svg{width:14px;height:14px}
+a.linkbtn:hover,.linkbtn:hover{color:var(--ink)}
+.disc{display:inline-flex;align-items:center;gap:6px;border:0;background:none;padding:0;cursor:pointer;font-size:13px;color:var(--ink)}
+.disc svg{width:16px;height:16px;transition:transform .15s}
+.disc[aria-expanded="true"] svg{transform:rotate(90deg)}
+.foot{height:28px;flex:none;display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--muted);border-top:1px solid var(--line);background:var(--bg)}
+.coin-top{width:calc(var(--s) * .34);height:calc(var(--s) * .34)}
+a.brand{color:inherit;text-decoration:none;border-radius:6px}a.brand:hover{color:var(--acc-ink)}
+.cubebg{position:absolute;inset:0;opacity:.45;pointer-events:none;filter:saturate(.6)}
+/* shared top bar (Robert, 2026-10-29): the same bar on every screen, Launcher and Cube: 64px on the rail colour; on the right the hide-balances eye, the Connect account chip, then App preferences as an icon with a tooltip. tbx- names keep it clear of page classes. */
+.top{height:64px;padding:0 24px;gap:16px;background:var(--rail)}
+.tbx-r{display:flex;align-items:center;gap:8px;flex:none}
+.tbx-ico{position:relative;width:32px;height:32px;display:grid;place-items:center;padding:0;border:0;border-radius:8px;background:transparent;color:var(--muted);cursor:pointer;text-decoration:none}
+.tbx-ico:hover{background:var(--hover,rgba(245,240,232,.06));color:var(--ink)}
+.tbx-ico[aria-pressed="true"],.tbx-ico[aria-current="page"]{background:var(--selected);color:var(--ink)}
+.tbx-ico svg{width:16px;height:16px}
+.tbx-ico[data-tip]::after{content:attr(data-tip);position:absolute;top:calc(100% + 8px);right:0;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--muted);font-size:13px;font-weight:400;line-height:1.3;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .12s ease .25s;z-index:20}
+.tbx-ico[data-tip]:hover::after,.tbx-ico[data-tip]:focus-visible::after{opacity:1}
+.tbx-chip{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--ink);font:inherit;font-size:13px;white-space:nowrap;text-decoration:none;cursor:pointer}
+a.tbx-chip{color:var(--ink)}
+.tbx-chip:hover{background:var(--hover,rgba(245,240,232,.06))}
+.tbx-chip[aria-current="page"]{border-color:var(--accent);background:var(--selected)}
+.tbx-chip svg{width:16px;height:16px;flex:none}
+.tbx-chip .pi{color:var(--muted)}
+.tbx-st{display:inline-flex;align-items:center;gap:5px}
+.tbx-st.ok{color:var(--good)}.tbx-st.out{color:var(--muted)}.tbx-st.warn{color:var(--warn)}
+.tbx-mini{font-weight:600;color:var(--acc-ink,var(--accent))}
+
+/* Closer to Mobile V3 (Robert, 2026-11-25): one-colour wordmark; boxes have no outline; regions keep a quiet dividing line (ink at 10%, as Mobile); menu rows at medium weight; controls keep their outlines. */
+.tenshu{--rule:color-mix(in srgb,var(--ink) 10%,transparent)}
+.tenshu .top{border-bottom-color:var(--rule)}
+.tenshu .foot{border-top-color:var(--rule)}
+.tenshu .sheet{border:0}
+
+/* ---- V3 Phase 2, folded in from the study page (2026-11-26) ---- */
+/* Top bar as the app draws it: [eye, Connect, App preferences]. One Connect control: account glyph with a status light, Connect · account, a chevron; it opens a small panel. */
+.tenshu .chips{gap:8px}
+.tenshu .ccx{position:relative}
+.tenshu .ccx>summary{list-style:none;cursor:pointer}
+.tenshu .ccx>summary::-webkit-details-marker{display:none}
+.tenshu .chip.cc{gap:7px;padding:0 10px 0 10px}
+.tenshu .chip.cc b{font-weight:600}
+.tenshu .ccav{position:relative;width:20px;height:20px;display:grid;place-items:center;flex:none}
+.tenshu .ccav .lt,.tenshu .cpl .lt{position:absolute;top:-1px;right:-2px;width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 0 2px var(--panel)}
+.tenshu .ccsep,.tenshu .ccd{color:var(--muted)}
+.tenshu .ccd.si{color:var(--acc-ink);font-weight:600}
+.tenshu .cchev{color:var(--muted);transition:transform .15s}
+.tenshu .ccx[open] .cchev{transform:rotate(180deg)}
+.tenshu .cpanel{position:absolute;right:0;top:calc(100% + 6px);z-index:60;width:280px;padding:6px;border-radius:12px;background:var(--panel);box-shadow:0 12px 32px rgba(0,0,0,.35);text-align:left}
+.tenshu .cph{display:flex;flex-direction:column;gap:2px;padding:10px 10px 8px}
+.tenshu .cph b{font-weight:600;font-size:14px;word-break:break-all}
+.tenshu .cph span{color:var(--muted);font-size:13px}
+.tenshu .cpl{position:relative;display:flex;align-items:center;gap:8px;padding:2px 10px 10px 24px;font-size:13px;color:var(--muted)}
+.tenshu .cpl .lt{left:10px;right:auto;top:6px;box-shadow:none}
+.tenshu .cpr{height:1px;margin:0 4px 4px;background:var(--rule,var(--line))}
+.tenshu .cpa{display:block;padding:9px 10px;border-radius:8px;color:var(--ink);text-decoration:none;font-size:13px}
+.tenshu .cpa:hover{background:var(--hover,var(--selected))}
+/* Hide balances: neutral when on. */
+.tenshu .top .chips .eye[aria-pressed="true"]{border-color:transparent;background:color-mix(in srgb,var(--ink) 10%,transparent);color:var(--ink)}
+/* Sidebar backup strip: one line, a dot, no box. */
+.tenshu .attn{border:0;background:transparent;gap:9px;padding:8px 10px;font-size:13px}
+.tenshu .attn>svg,.tenshu .attn .st>svg{display:none}
+.tenshu .attn::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--warn);flex:none}
+.tenshu .attn .warn,.tenshu .attn .st{color:var(--ink);font-weight:500}
+.tenshu .attn .go{color:var(--muted);font-weight:400}
+.tenshu .attn:hover{background:var(--hover,var(--selected))}
+
+/* Launcher top bar, V3 (2026-11-26): wordmark ... [one Connect control, App preferences]. The Launcher has no balances eye and no "Signed in" chip. The Connect control is the in-Cube .chip.cc / details.ccx markup with lcx- names. */
+.tenshu{--acc-ink:#f59a45;--hover:rgba(245,240,232,.06)}
+.tenshu.light{--acc-ink:#a14d00;--hover:rgba(32,32,32,.05)}
+.tenshu .lcx{position:relative}
+.tenshu .lcx>summary{list-style:none;cursor:pointer}
+.tenshu .lcx>summary::-webkit-details-marker{display:none}
+.tenshu .lcc{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--ink);font-size:13px;line-height:1;white-space:nowrap;text-decoration:none;box-sizing:border-box}
+.tenshu a.lcc,.tenshu a.lcc:hover{color:var(--ink);text-decoration:none}
+.tenshu .lcc:hover{background:var(--hover)}
+.tenshu .lcc b{font-weight:600}
+.tenshu .lcc svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.tenshu .lcav{position:relative;width:20px;height:20px;display:grid;place-items:center;flex:none;color:var(--muted)}
+.tenshu .lcav .lt,.tenshu .lcpl .lt{position:absolute;top:-1px;right:-2px;width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 0 2px var(--rail)}
+.tenshu .lcsep,.tenshu .lcd{color:var(--muted)}
+.tenshu .lcd.si{color:var(--acc-ink);font-weight:600}
+.tenshu .lchev{color:var(--muted);transition:transform .15s}
+.tenshu .lcx[open] .lchev{transform:rotate(180deg)}
+.tenshu .lcpanel{position:absolute;right:0;top:calc(100% + 6px);z-index:60;width:280px;padding:6px;border-radius:12px;background:var(--panel);box-shadow:0 12px 32px rgba(0,0,0,.35);text-align:left;box-sizing:border-box}
+.tenshu .lcph{display:flex;flex-direction:column;gap:2px;padding:10px 10px 8px}
+.tenshu .lcph b{font-weight:600;font-size:14px;word-break:break-all}
+.tenshu .lcph span{color:var(--muted);font-size:13px}
+.tenshu .lcpl{position:relative;display:flex;align-items:center;gap:8px;padding:2px 10px 10px 24px;font-size:13px;color:var(--muted)}
+.tenshu .lcpl .lt{left:10px;right:auto;top:6px;box-shadow:none}
+.tenshu .lcpr{height:1px;margin:0 4px 4px;background:var(--rule,var(--line))}
+.tenshu .lcpa{display:block;padding:9px 10px;border-radius:8px;color:var(--ink);text-decoration:none;font-size:13px}
+.tenshu .lcpa:hover{background:var(--hover);color:var(--ink)}
+.tenshu .tbx-r{display:flex;align-items:center;gap:8px;flex:none}
+
+/* Bitcoin Worldview block: markup and look from WV-Appearance-Samurai/Suitcoiner/Luke (V3 Phase 1: no Artwork row) */
+.tenshu .wv,.tenshu .wv *{box-sizing:border-box}
+.wv{padding:18px 0 22px;border-bottom:1px solid var(--line);list-style:none}
+.wvhead{display:grid;grid-template-columns:minmax(0,1fr) 92px;column-gap:24px;align-items:start}
+.wvhead .lbl{font-weight:500;display:block}.wvhead .dsc{display:block;font-size:13px;color:var(--muted);margin-top:2px;max-width:60ch}
+.wvc{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:16px 0 0;padding:0;border:0;min-inline-size:0}
+.wvc input{position:absolute;opacity:0;width:1px;height:1px;margin:0}
+.wvc label{position:relative;display:flex;flex-direction:column;gap:2px;min-height:60px;padding:10px 14px;border:1px solid var(--line);border-radius:8px;cursor:pointer}
+.wvc label:hover{border-color:var(--muted)}
+.wvc .nm{font-weight:600;font-size:14px}
+.wvc .tg{font-size:13px;color:var(--muted)}
+.wvc input:checked + label{background:var(--selected);border-color:var(--accent)}
+.wvc input:checked + label .tg{color:var(--ink)}
+.wvc input:focus-visible + label{outline:2px solid var(--focus);outline-offset:2px}
+.wvc .ck{position:absolute;top:10px;right:10px;width:16px;height:16px;color:var(--acc-ink)}
+.wvp{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);margin-top:12px;border:1px solid var(--line);border-radius:10px;background:var(--rail)}
+.wvp>section{padding:16px 18px 18px}
+.wvp>section+section{border-left:1px solid var(--line)}
+.wvp h3{margin:0 0 12px;font-size:13px;font-weight:600;color:var(--muted)}
+.wvp p{margin:0}
+.nmrow{display:flex;flex-direction:column;gap:2px;padding:10px 0;border-top:1px solid var(--line)}
+.nmrow:first-of-type{border-top:0;padding-top:0}
+.nmrow .tech{font-size:12px;color:var(--muted)}
+.nmrow .disp{display:flex;align-items:baseline;gap:8px;font-size:17px;font-weight:600;line-height:1.3}
+.nmrow .disp.alias{color:var(--acc-ink)}
+.tick{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:12px;font-weight:500;color:var(--muted);padding:0 5px;border:1px solid var(--line);border-radius:4px;line-height:18px}
+.same{font-size:12px;font-weight:400;color:var(--muted)}
+.voice{font-size:15px;line-height:1.45;font-weight:500}
+.voice2{font-size:13px;color:var(--muted);margin-top:4px!important}
+.ex{display:grid;grid-template-columns:104px minmax(0,1fr);column-gap:12px;row-gap:8px;margin:14px 0 0;padding-top:14px;border-top:1px solid var(--line);font-size:13px}
+.ex dt{color:var(--muted)}
+.ex dd{margin:0;color:var(--ink)}
+.wvfoot{display:flex;align-items:flex-start;gap:8px;margin:12px 0 0;font-size:12px;color:var(--muted)}
+.wvfoot svg{width:14px;height:14px;margin-top:1px}
+.wvok{margin:10px 0 0;font-size:13px;color:var(--good)}
+/* Share with Mobile: full-width row (three actions) */
+.shr{padding:14px 0 16px;border-bottom:1px solid var(--line);list-style:none}
+.shr .lbl{font-weight:500;display:block}.shr .dsc{display:block;font-size:13px;color:var(--muted);margin-top:2px;max-width:60ch}
+.shr .sys{display:block;font-size:12px;color:var(--muted);margin-top:6px}
+.shr .stl{display:block;font-size:13px;margin-top:8px}
+.shr .acts{margin-top:10px}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+/* sheet-level notice (toast anatomy: panel fill, tone tile, title + one line, one action) */
+.nt{display:flex;align-items:flex-start;gap:12px;margin:0 0 20px;padding:12px 14px;border-radius:10px;background:var(--rail);max-width:700px;box-sizing:border-box}
+.nt .tile{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;flex:none;background:color-mix(in srgb,currentColor 14%,transparent)}
+.nt .tile svg{width:16px;height:16px}
+.nt.warn .tile{color:var(--warn)}.nt.bad .tile{color:var(--bad)}.nt.info .tile{color:var(--muted)}
+.nt b{display:block;font-weight:600;font-size:14px}
+.nt span{display:block;font-size:13px;color:var(--muted)}
+.nt .btn{margin-left:auto;flex:none}
+.sumbox{grid-column:1 / -1;margin:10px 0 0;padding:10px 12px;border-radius:8px;background:var(--rail);font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:12px;line-height:1.6;color:var(--muted);white-space:pre-line}
+.row .seg.ctl{flex-wrap:wrap}
+/* cc-buttons v1 */
+/* One button language (Robert, 2026-11-26).
+   In a bar (top bar, side menu, Launcher bottom bar): no outline. Buttons there are quiet, like the side menu rows:
+   hover is a light fill, an open menu keeps it, and the current item or an active filter has the selected fill.
+   In page content: every button is outlined (text or icon only), 1 px in the text colour (ink), radius 8px, as on Mobile; hover adds a light fill.
+   Primary is filled accent wherever it sits, once per view. Text links and the close x in a toast or dialog corner have no box. */
+.tenshu{--hover:rgba(245,240,232,.06)}
+.tenshu.light{--hover:rgba(32,32,32,.05)}
+.tenshu :is(.btn,.chip,.planbtn,.srcbtn,.keybtn,.tbtn,.pgbtn,.sb){border-radius:8px}
+.tenshu :is(.pill.out,.back,.sb){background:transparent;color:var(--ink)}
+.tenshu .phead .hact .back:not(:hover){background:transparent}
+.tenshu :is(.btn,.chip,.planbtn,.srcbtn,.keybtn,.tbtn,.pgbtn,.pill,.back,.sb):not(:is(.primary,.fill,.pri,.npri)):not(.danger):not(.on):not([aria-pressed="true"]):not(:is(.top,.side,.bottom) *){border:1px solid var(--ink)}
+.tenshu :is(.btn,.chip,.planbtn,.srcbtn,.keybtn,.tbtn,.pill,.back,.sb):not(:is(.primary,.fill,.pri,.npri,.danger)):not(.on):not([aria-pressed="true"]):not(:disabled):not(:is(.top,.side,.bottom) *):is(:hover,[aria-expanded="true"]){background:var(--hover);border-color:var(--ink)}
+.tenshu .btn.danger:not(:disabled):hover{background:var(--hover);color:var(--bad)}
+.tenshu .pgbtn:not([disabled]):hover{background:var(--hover);border-color:var(--ink)}
+.tenshu :is(.top,.side,.bottom) :is(.btn,.chip,.planbtn,.srcbtn,.keybtn,.tbtn,.tbx-ico,.eye,.sb):not(:is(.primary,.pri,.npri)){border:1px solid transparent;border-radius:8px;background:transparent}
+.tenshu :is(.top,.side,.bottom) :is(.btn,.chip,.planbtn,.srcbtn,.keybtn,.tbtn,.tbx-ico,.eye,.sb):not(:is(.primary,.pri,.npri)):not(:disabled):is(:hover,[aria-expanded="true"]){background:var(--hover);border-color:transparent;color:var(--ink)}
+.tenshu :is(.top,.side,.bottom) :is(.btn,.chip,.planbtn,.srcbtn,.keybtn,.tbtn,.tbx-ico,.eye,.sb):not(:is(.primary,.pri,.npri)):is(.on,[aria-pressed="true"],[aria-current="page"]){background:var(--selected);border-color:transparent;color:var(--ink)}
+.tenshu .top :is(.tbx-ico,.eye){width:32px;height:32px;box-sizing:border-box}
+.tenshu :is(.planbtn,.srcbtn,.keybtn){height:36px;padding:0 12px}
+/* Primary: filled accent with a 1 px accent edge, dark label. Hover brightens the fill; disabled dims it and hover does nothing. */
+.tenshu :is(.btn,.pill,.oprim):is(.primary,.fill,.pri,.npri),.tenshu .oprim{background:var(--accent);border:1px solid var(--accent);color:#1a1208}
+.tenshu :is(.btn,.pill):is(.primary,.fill,.pri,.npri):not(:disabled):hover,.tenshu .oprim:not(:disabled):hover{background:#ff9a3f;border-color:#ff9a3f;color:#1a1208}
+.tenshu :is(.btn,.pill,.oprim):disabled{opacity:.45;cursor:not-allowed}
+/* Content dropdowns, filter chips and small icon or text buttons follow the same outline. */
+.tenshu :is(.mx-chip,.netchip,.flip,.nmax,.tg){border:1px solid var(--ink)}
+.tenshu .nmax{border-radius:8px}
+.tenshu :is(.mx-chip,.netchip,.flip,.nmax,.tg):not(:disabled):is(:hover,[aria-expanded="true"]){border-color:var(--ink);background:var(--hover)}
+.tenshu .tg[aria-pressed="true"]{border-color:var(--ink);background:var(--selected)}
+/* Notices and toasts, option D (Robert, 2026-11-27): a warning or an error washes its panel 8% in its tone; no tone edge. Info and success stay plain. */
+.tenshu .nt.t-warn{--tone:var(--warn)} .tenshu .nt.t-bad{--tone:var(--bad)}
+.tenshu .nt:is(.t-warn,.t-bad){background:color-mix(in srgb,var(--tone) 8%,var(--panel))}
+.tenshu .nt .na{border-width:1px}
+.tenshu .cc-toast.t-warn.t-warn{border-color:var(--line);background:color-mix(in srgb,var(--warn) 8%,var(--panel))}
+.tenshu .cc-toast.t-bad.t-bad{border-color:var(--line);background:color-mix(in srgb,var(--bad) 8%,var(--panel))}
+
+/* unified Settings: area toggle (Cube, Spark, Vault | Connect, This device), same look as the in-cube scope switch */
+.u-tg{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--line);border-radius:8px;flex:none}
+.tenshu .u-tg .u-tb{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-family:inherit;font-size:13px;font-weight:500;line-height:1;cursor:pointer;text-decoration:none;white-space:nowrap}
+.tenshu .u-tg .u-tb:hover{background:var(--hover);color:var(--ink)}
+.tenshu .u-tg .u-tb[aria-current="page"]{background:var(--selected);color:var(--ink);font-weight:600}
+.tenshu .u-tg .u-tb:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.u-tg .u-tb svg{width:16px;height:16px;flex:none}
+.u-tdiv{width:1px;height:20px;margin:0 6px;background:var(--line);flex:none}
+.u-sub{margin:2px 0 0;font-size:13px;color:var(--muted)}
+
+/* Unified Settings: one frame for every area, so nothing moves when you switch */
+.tenshu .sheet,.tenshu .u-sheet{left:200px;top:28px;width:1040px;bottom:28px;border:0;border-radius:12px}
+.tenshu .shead,.tenshu .u-shead{box-sizing:border-box;height:88px;min-height:88px;padding:0 24px 0 28px;gap:16px;align-items:center;border-bottom:1px solid var(--line)}
+.tenshu .shead .grow,.tenshu .u-shead .grow{flex:1;min-width:0}
+.tenshu .shead h1,.tenshu .u-shead h1{margin:0;font-size:26px;font-weight:600;line-height:1.25;letter-spacing:0}
+.tenshu .shead .grow p,.tenshu .u-shead .grow p{margin:2px 0 0;font-size:13px;line-height:1.45;color:var(--muted)}
+.tenshu .shead .btn,.tenshu .u-shead .btn{height:36px;padding:0 12px 0 10px;gap:6px;font-size:14px}
+.tenshu .shead .btn svg,.tenshu .u-shead .btn svg{width:16px;height:16px}
+.tenshu .sbody,.tenshu .u-sbody{flex:1;min-height:0;display:flex}
+.tenshu .sbody>.nav,.tenshu .u-nav{width:232px;flex:none;box-sizing:border-box;padding:16px 12px;gap:6px;border-right:1px solid var(--line)}
+.tenshu .sbody>.nav .ni,.tenshu .u-nav .u-ni{height:40px;min-height:40px;padding:0 12px;gap:10px;font-size:14px;line-height:1.3}
+.tenshu .sbody>.content,.tenshu .u-content{flex:1;min-width:0;box-sizing:border-box;padding:28px 40px 40px}
+.tenshu .sbody .sec,.tenshu .u-content .pg{max-width:700px}
+.tenshu .sbody .sec>h2:first-child,.tenshu .sbody .sec>h3:first-child,.tenshu .u-content .u-sech{margin-top:0;font-size:20px;font-weight:600;line-height:1.3}
+.tenshu .u-content .u-sech{margin:0 0 16px}
+</style>
+</helmet>
+<div class="tenshu {{themeClass}} {{motionClass}}" style="width:1440px;height:900px;box-sizing:border-box;overflow:hidden;font-family:'IBM Plex Sans',system-ui,sans-serif;font-size:14px;line-height:1.45;color:var(--ink);background:var(--bg);display:flex;flex-direction:column">
+
+  <sc-if value="{{ atLauncher }}" hint-placeholder-val="{{ true }}">
+  <header class="top">
+    <a class="brand" href="{{ closeHref }}" title="{{ backTitle }}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"></path><path d="M4 7.5l8 4.5 8-4.5M12 12v9"></path></svg>
+      <span><span style="font-family:'Space Grotesk',sans-serif;font-weight:700;font-size:15px;line-height:1;letter-spacing:.08em;color:var(--ink)">COINCUBE</span></span>
+    </a>
+    <span class="grow"></span>
+    <div class="tbx-r"><sc-if value="{{ ccIn }}" hint-placeholder-val="{{ false }}"><details class="lcx"><summary class="lcc" aria-label="Connect account, alex@example.test, live updates on"><span class="lcav"><svg aria-hidden="true" viewBox="0 0 18 18"><circle cx="9" cy="6.5" r="3"/><path d="M3.5 15.5c.8-2.8 2.9-4.25 5.5-4.25s4.7 1.45 5.5 4.25"/></svg><i class="lt"></i></span><b>Connect</b><span class="lcsep" aria-hidden="true">·</span><span class="lcd">alex@example.test</span><svg class="lchev" aria-hidden="true" viewBox="0 0 18 18"><path d="m5 7 4 4 4-4"/></svg></summary><div class="lcpanel" role="menu"><div class="lcph"><b>alex@example.test</b><span>Signed in to COINCUBE | Connect</span></div><div class="lcpl"><i class="lt"></i>Live updates on this computer</div><div class="lcpr"></div><a class="lcpa" role="menuitem" href="U-Connect.dc.html">Connect account</a></div></details></sc-if><sc-if value="{{ ccOut }}" hint-placeholder-val="{{ true }}"><a class="lcc" href="P-SignIn.dc.html" aria-label="Connect: Sign in"><span class="lcav"><svg aria-hidden="true" viewBox="0 0 18 18"><circle cx="9" cy="6.5" r="3"/><path d="M3.5 15.5c.8-2.8 2.9-4.25 5.5-4.25s4.7 1.45 5.5 4.25"/></svg></span><b>Connect</b><span class="lcsep" aria-hidden="true">·</span><span class="lcd si">Sign in</span></a></sc-if><a class="tbx-ico" href="{{ closeHref }}" aria-label="Settings" title="Settings (⌘,)" aria-current="page" style="width:auto;display:inline-flex;align-items:center;gap:6px;padding:0 10px;height:32px;font-size:13px;font-weight:500;line-height:1;color:var(--ink);text-decoration:none;white-space:nowrap"><svg viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.25"/><circle cx="9" cy="9" r="5"/><path d="M9 2v2M9 14v2M2 9h2M14 9h2M4.05 4.05l1.41 1.41M12.54 12.54l1.41 1.41M4.05 13.95l1.41-1.41M12.54 5.46l1.41-1.41"/></svg><span>Settings</span></a></div>
+  </header>
+  </sc-if>
+
+  <main class="stage">
+    <sc-if value="{{ inCube }}" hint-placeholder-val="{{ false }}">
+    <div class="cubebg" aria-hidden="true"><dc-import name="P-Overview" hint-size="1440px,900px"></dc-import></div>
+    </sc-if>
+    <sc-if value="{{ atLauncher }}" hint-placeholder-val="{{ true }}">
+    <div class="backdrop" aria-hidden="true">
+      <div class="bfield">
+        <div class="floor"></div>
+        <div class="brow">
+          <sc-for list="{{ floorCubes }}" as="c" hint-placeholder-count="4">
+            <div class="cb">
+              <div class="scene">
+                <div class="shadow"></div>
+                <div class="cube {{ c.edge }}">
+                  <div class="f t"><div class="tc">
+                    <sc-if value="{{ c.isB2b }}" hint-placeholder-val="{{ false }}"><img class="mk coin-top" src="/_blob/4124e9ab63cb0f1a55feb4a66d16a09a" alt=""></sc-if>
+                    <sc-if value="{{ c.notB2b }}" hint-placeholder-val="{{ true }}"><span class="bmk {{ c.coinCls }}"><img src="/_blob/07fceaad453ee466ee6444b1a28f8075" alt=""></span></sc-if>
+                    <sc-if value="{{ c.hasTag }}" hint-placeholder-val="{{ false }}"><span class="ftag">{{ c.tag }}</span></sc-if>
+                  </div></div>
+                  <div class="f l"><svg class="wi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="{{ c.walletPath }}"></path></svg></div>
+                  <div class="f r"><svg class="pad" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 11h10v9H7zM9 11V8a3 3 0 0 1 6 0v3"></path></svg></div>
+                </div>
+              </div>
+              <span class="bnm">{{ c.name }}</span>
+            </div>
+          </sc-for>
+        </div>
+      </div>
+      <div class="bbar"><span class="btn">Create Cube</span><span class="btn">Import or restore Bitcoin wallet</span></div>
+    </div>
+    </sc-if>
+
+    <section class="sheet" aria-labelledby="ap-title">
+      <div class="shead">
+        <div class="grow">
+          <h1 id="ap-title">Settings</h1>
+          <p>These settings apply to this device, not to any Cube or account.</p>
+        </div>
+        <nav class="u-tg" aria-label="Settings area"><sc-if value="{{ inCube }}" hint-placeholder-val="{{ true }}"><a class="u-tb" href="U-Cube.dc.html" aria-current="{{ uCur.cube }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"></path></svg><span>Cube</span></a><a class="u-tb" href="U-Spark.dc.html" aria-current="{{ uCur.spark }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9"></path></svg><span>Spark</span></a><a class="u-tb" href="U-Vault.dc.html" aria-current="{{ uCur.vault }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5.5c0 4.3-3 7.6-7 9.5-4-1.9-7-5.2-7-9.5V6z"></path></svg><span>Vault</span></a><span class="u-tdiv" aria-hidden="true"></span></sc-if><a class="u-tb" href="{{ uConnectHref }}" aria-current="{{ uCur.connect }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0-7a3.5 3.5 0 1 0 0 7M5 20.5c.9-3.7 3.6-5.6 7-5.6s6.1 1.9 7 5.6"></path></svg><span>Connect</span></a><a class="u-tb" href="{{ uDeviceHref }}" aria-current="{{ uCur.device }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5h17v11h-17zM9 20h6M12 16v4"></path></svg><span>This device</span></a></nav>
+        <a class="btn close" href="{{ closeHref }}" aria-label="Close Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+          <span>Close</span>
+        </a>
+      </div>
+      <div class="sbody">
+        <nav class="nav" aria-label="App preference sections">
+          <sc-for list="{{ sections }}" as="n" hint-placeholder-count="6">
+            <button type="button" class="ni {{ n.cls }}" aria-current="{{ n.current }}" onClick="{{ n.pick }}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ n.icon }}"></path></svg>
+              <span>{{ n.label }}</span>
+            </button>
+          </sc-for>
+          
+        </nav>
+
+        <div class="content">
+
+          <!-- sheet-level states (preferences.rs:720-837) -->
+          <sc-if value="{{ ntOn }}" hint-placeholder-val="{{ false }}">
+            <div class="nt {{ nt.tone }}" role="status"><span class="tile"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ nt.icon }}"></path></svg></span><div><b>{{ nt.title }}</b><span>{{ nt.line }}</span></div><sc-if value="{{ nt.hasAct }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn" onClick="{{ nt.act }}">{{ nt.actLabel }}</button></sc-if></div>
+          </sc-if>
+
+          <!-- APPEARANCE: Theme, Language, Bitcoin Worldview, Share with Mobile, Zoom (V3 Phase 1: no Artwork row) -->
+          <sc-if value="{{ showAppearance }}" hint-placeholder-val="{{ true }}">
+            <div class="sec">
+              <h2>Appearance</h2>
+              <ul class="rows">
+                <li class="row">
+                  <span><span class="lbl" id="ap-theme-l">Theme</span><span class="dsc" id="ap-theme-d">Colors for the Launcher and every Cube on this device.</span><span class="sys">System is currently: {{ osThemeLabel }}</span></span>
+                  <fieldset class="seg ctl" aria-labelledby="ap-theme-l" aria-describedby="ap-theme-d">
+                    <sc-for list="{{ themeOpts }}" as="o" hint-placeholder-count="3">
+                      <input type="radio" name="ap-theme" id="{{ o.id }}" value="{{ o.value }}" checked="{{ o.checked }}" onChange="{{ o.pick }}">
+                      <label for="{{ o.id }}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ o.icon }}"></path></svg>{{ o.label }}</label>
+                    </sc-for>
+                  </fieldset>
+                  <span class="scope">This device</span>
+                </li>
+                <li class="row">
+                  <span><span class="lbl" id="ap-lang-l">Language</span><span class="dsc" id="ap-lang-d">Choose the display language for COINCUBE Desktop on this device.</span></span>
+                  <fieldset class="seg ctl" aria-labelledby="ap-lang-l" aria-describedby="ap-lang-d">
+                    <sc-for list="{{ langOpts }}" as="o" hint-placeholder-count="2">
+                      <input type="radio" name="ap-lang" id="{{ o.id }}" value="{{ o.value }}" checked="{{ o.checked }}" onChange="{{ o.pick }}">
+                      <label for="{{ o.id }}">{{ o.label }}</label>
+                    </sc-for>
+                  </fieldset>
+                  <span class="scope">This device</span>
+                </li>
+                <li class="wv">
+                  <div class="wvhead">
+                    <span><span class="lbl" id="wv-l">Bitcoin Worldview</span><span class="dsc" id="wv-d">Worldview Modes change how COINCUBE speaks: its network names and a few lines of wording. Your wallets, networks, and security settings remain unchanged.</span></span>
+                    <span class="scope">This device</span>
+                  </div>
+                  <fieldset class="wvc" aria-labelledby="wv-l" aria-describedby="wv-d">
+                    <sc-for list="{{ modeOpts }}" as="mo" hint-placeholder-count="3">
+                      <input type="radio" name="wv-mode" id="{{ mo.id }}" checked="{{ mo.checked }}" onChange="{{ mo.pick }}">
+                      <label for="{{ mo.id }}"><span class="nm">{{ mo.name }}</span><span class="tg">{{ mo.tagline }}</span><sc-if value="{{ mo.checked }}" hint-placeholder-val="{{ false }}"><svg class="ck" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M8 12.3l2.8 2.8L16.2 9.6"></path></svg></sc-if></label>
+                    </sc-for>
+                  </fieldset>
+                  <div class="wvp" aria-live="polite">
+                    <section aria-labelledby="wv-names">
+                      <h3 id="wv-names">Network names in {{ m.name }}</h3>
+                      <sc-for list="{{ m.names }}" as="r" hint-placeholder-count="1">
+                        <div class="nmrow">
+                          <span class="tech">{{ r.tech }}</span>
+                          <span class="disp {{ r.cls }}">{{ r.display }} <span class="tick">{{ r.ticker }}</span><sc-if value="{{ r.same }}" hint-placeholder-val="{{ true }}"><span class="same">Unchanged</span></sc-if></span>
+                        </div>
+                      </sc-for>
+                    </section>
+                    <section aria-labelledby="wv-ex">
+                      <h3 id="wv-ex">Example wording</h3>
+                      <p class="voice">{{ m.profile }}</p>
+                      <sc-if value="{{ m.hasConsensus }}" hint-placeholder-val="{{ false }}"><p class="voice2">{{ m.consensus }}</p></sc-if>
+                      <dl class="ex">
+                        <sc-for list="{{ m.lines }}" as="l" hint-placeholder-count="4">
+                          <dt>{{ l.where }}</dt><dd>{{ l.text }}</dd>
+                        </sc-for>
+                      </dl>
+                    </section>
+                  </div>
+                  <p class="wvfoot"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M12 11v5.5M12 7.8v.4"></path></svg><span>Signing, addresses, fees, errors and recovery steps always use plain wording and the technical network name, such as Bitcoin SHA-256 · Mainnet.</span></p>
+                  <sc-if value="{{ modeChanged }}" hint-placeholder-val="{{ false }}"><p class="wvok" role="status">{{ m.changed }}</p></sc-if>
+                </li>
+                <li class="shr">
+                  <div class="wvhead">
+                    <span><span class="lbl">Share with Mobile</span><span class="dsc">Once sharing is enabled, saved Worldview changes automatically update COINCUBE Mobile on your Connect account.</span><span class="stl {{ shareTone }}" role="status">{{ shareStatus }}</span></span>
+                    <span class="scope">This device</span>
+                  </div>
+                  <div class="acts">
+                    <button type="button" class="btn" disabled="{{ refreshOff }}" onClick="{{ shareRefresh }}">Refresh</button>
+                    <button type="button" class="btn" disabled="{{ publishOff }}" onClick="{{ sharePublish }}">Share saved selection</button>
+                    <button type="button" class="btn" disabled="{{ stopOff }}" onClick="{{ shareStop }}">Stop sharing</button>
+                  </div>
+                </li>
+                <li class="shr">
+                  <div class="wvhead">
+                    <span><span class="lbl" id="ap-zoom-l">Zoom</span><span class="dsc" id="ap-zoom-d">Text and controls in every window on this device.</span><span class="sys">Cmd + and Cmd − change it from any screen; Cmd 0 returns to 100%.</span></span>
+                    <span class="scope">This device</span>
+                  </div>
+                  <div class="acts">
+                  <fieldset class="seg" aria-labelledby="ap-zoom-l" aria-describedby="ap-zoom-d">
+                    <sc-for list="{{ zoomOpts }}" as="o" hint-placeholder-count="6">
+                      <input type="radio" name="ap-zoom" id="{{ o.id }}" value="{{ o.value }}" checked="{{ o.checked }}" onChange="{{ o.pick }}">
+                      <label for="{{ o.id }}">{{ o.label }}</label>
+                    </sc-for>
+                  </fieldset>
+                  </div>
+                </li>
+              </ul>
+            </div>
+          </sc-if>
+
+          <!-- LAUNCHER -->
+          <sc-if value="{{ showLauncher }}" hint-placeholder-val="{{ false }}">
+            <div class="sec">
+              <h2>Launcher</h2>
+              <ul class="rows">
+                <li class="row">
+                  <span><span class="lbl" id="ap-style-l">Launcher style</span><span class="dsc" id="ap-style-d">List is used automatically under reduced motion or when 3D rendering is unavailable.</span><span class="sys">{{ styleNow }}</span></span>
+                  <fieldset class="seg ctl" aria-labelledby="ap-style-l" aria-describedby="ap-style-d">
+                    <sc-for list="{{ styleOpts }}" as="o" hint-placeholder-count="2">
+                      <input type="radio" name="ap-style" id="{{ o.id }}" value="{{ o.value }}" checked="{{ o.checked }}" onChange="{{ o.pick }}">
+                      <label for="{{ o.id }}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ o.icon }}"></path></svg>{{ o.label }}</label>
+                    </sc-for>
+                  </fieldset>
+                  <span class="scope">This device</span>
+                </li>
+                <li class="row">
+                  <label for="ap-bd"><span class="lbl">Network activity</span><span class="dsc" id="ap-bd-d">Recent blocks, the mempool, fee rate, hashrate and the next halving behind the Cubes, for the network the Launcher is filtered to.</span></label>
+                  <span class="ctl"><span class="swst" aria-hidden="true">{{ bdWord }}</span><input type="checkbox" role="switch" class="sw" id="ap-bd" aria-describedby="ap-bd-d" checked="{{ bd }}" onChange="{{ toggleBd }}"></span>
+                  <span class="scope">This device</span>
+                </li>
+                <sc-if value="{{ bd }}" hint-placeholder-val="{{ true }}">
+                <li class="row">
+                  <span><span class="lbl" id="ap-src-l">Activity source</span><span class="dsc" id="ap-src-d">Automatic reads a local node that is already running, else COINCUBE | Connect, or mempool.space for the test networks Connect does not serve. The Launcher never starts a node.</span></span>
+                  <fieldset class="seg ctl" aria-labelledby="ap-src-l" aria-describedby="ap-src-d">
+                    <sc-for list="{{ srcOpts }}" as="o" hint-placeholder-count="3">
+                      <input type="radio" name="ap-src" id="{{ o.id }}" value="{{ o.value }}" checked="{{ o.checked }}" onChange="{{ o.pick }}">
+                      <label for="{{ o.id }}">{{ o.label }}</label>
+                    </sc-for>
+                  </fieldset>
+                  <span class="scope">This device</span>
+                </li>
+                </sc-if>
+              </ul>
+            </div>
+          </sc-if>
+
+          <!-- BALANCES & MOTION -->
+          <sc-if value="{{ showBalances }}" hint-placeholder-val="{{ false }}">
+            <div class="sec">
+              <h2>Balances &amp; motion</h2>
+              <ul class="rows">
+                <li class="row">
+                  <label for="ap-hide"><span class="lbl">Hide balances</span><span class="dsc" id="ap-hide-d">Amounts show as •••••• in every Cube. The eye in the top bar flips the same setting.</span></label>
+                  <span class="ctl"><span class="swst" aria-hidden="true">{{ hideWord }}</span><input type="checkbox" role="switch" class="sw" id="ap-hide" aria-describedby="ap-hide-d" checked="{{ hide }}" onChange="{{ toggleHide }}"></span>
+                  <span class="scope">This device</span>
+                </li>
+                <li class="row">
+                  <span><span class="lbl" id="ap-motion-l">Motion</span><span class="dsc" id="ap-motion-d">Reduced removes the Cube turn and other movement. Security checks never wait for animation.</span><span class="sys">System is currently: {{ osMotionLabel }}</span></span>
+                  <fieldset class="seg ctl" aria-labelledby="ap-motion-l" aria-describedby="ap-motion-d">
+                    <sc-for list="{{ motionOpts }}" as="o" hint-placeholder-count="2">
+                      <input type="radio" name="ap-motion" id="{{ o.id }}" value="{{ o.value }}" checked="{{ o.checked }}" onChange="{{ o.pick }}">
+                      <label for="{{ o.id }}">{{ o.label }}</label>
+                    </sc-for>
+                  </fieldset>
+                  <span class="scope">This device</span>
+                </li>
+              </ul>
+            </div>
+          </sc-if>
+
+          <!-- DEVELOPER -->
+          <sc-if value="{{ showDeveloper }}" hint-placeholder-val="{{ false }}">
+            <div class="sec">
+              <h2>Developer</h2>
+              <ul class="rows">
+                <li class="row">
+                  <label for="ap-dev"><span class="lbl">Developer mode</span><span class="dsc" id="ap-dev-d">Show test networks in the Cubes network dropdown.</span></label>
+                  <span class="ctl"><span class="swst" aria-hidden="true">{{ devWord }}</span><input type="checkbox" role="switch" class="sw" id="ap-dev" aria-describedby="ap-dev-d" checked="{{ dev }}" onChange="{{ toggleDev }}"></span>
+                  <span class="scope">This device</span>
+                </li>
+                <li class="row">
+                  <label for="ap-b2b"><span class="lbl">Bitcoin Blake2b</span><span class="dsc" id="ap-b2b-d">Show the Bitcoin Blake2b network in the Launcher, when creating Cubes and in Vault tools.</span></label>
+                  <span class="ctl"><span class="swst" aria-hidden="true">{{ b2bWord }}</span><input type="checkbox" role="switch" class="sw" id="ap-b2b" aria-describedby="ap-b2b-d" checked="{{ b2b }}" onChange="{{ toggleB2b }}"></span>
+                  <span class="scope">This device</span>
+                </li>
+              </ul>
+            </div>
+          </sc-if>
+
+          <!-- DIAGNOSTICS -->
+          <sc-if value="{{ showDiagnostics }}" hint-placeholder-val="{{ false }}">
+            <div class="sec">
+              <h2>Diagnostics</h2>
+              <ul class="rows">
+                <li class="row">
+                  <span><span class="lbl">Logs</span><span class="dsc">Log files can include your account email, file paths, addresses and transaction IDs. Review them before you share.</span></span>
+                  <span class="ctl">
+                    <button type="button" class="btn">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v10h-17z"></path></svg>
+                      <span>Open folder</span>
+                    </button>
+                    <button type="button" class="btn" onClick="{{ copySummary }}">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 8.5h11v11h-11zM15.5 8.5v-4h-11v11h4"></path></svg>
+                      <span>{{ copyLabel }}</span>
+                    </button>
+                  </span>
+                  <span class="scope">This device</span>
+                  <p class="sumbox" aria-label="Support summary">COINCUBE Desktop 1.0.0
+Vault daemon [VERSION]
+macOS [VERSION] · arm64
+Log files: [N] · [SIZE]</p>
+                </li>
+                <li class="row">
+                  <span><span class="lbl">Repair device registration</span><span class="dsc">For when Connect no longer recognises this device.</span></span>
+                  <span class="ctl"><button type="button" class="btn" aria-expanded="{{ repairExpanded }}" aria-controls="ap-repair" onClick="{{ askRepair }}">Repair…</button></span>
+                  <span class="scope">This device</span>
+                  <sc-if value="{{ repairOpen }}" hint-placeholder-val="{{ false }}">
+                    <div class="review" id="ap-repair" role="group" aria-label="Review device registration repair">
+                      <b>Re-register this device with Connect?</b>
+                      <ul>
+                        <li>Re-registers this device with your Connect account.</li>
+                        <li>Requires signing in to Connect first.</li>
+                        <li>Does not change any Cube, wallet or key.</li>
+                      </ul>
+                      <div class="acts"><button type="button" class="btn primary" onClick="{{ doRepair }}">Sign in and repair</button><button type="button" class="btn" onClick="{{ cancelRepair }}">Cancel</button></div>
+                    </div>
+                  </sc-if>
+                  <sc-if value="{{ repairAsked }}" hint-placeholder-val="{{ false }}"><p class="note" role="status">Opens Connect sign-in first. Nothing has changed yet.</p></sc-if>
+                </li>
+              </ul>
+            </div>
+          </sc-if>
+
+          <!-- ABOUT -->
+          <sc-if value="{{ showAbout }}" hint-placeholder-val="{{ false }}">
+            <div class="sec">
+              <h2>About</h2>
+              <ul class="rows">
+                <li class="row">
+                  <span><span class="lbl">COINCUBE Desktop version</span><span class="dsc">Installed on this device</span></span>
+                  <span class="ctl val">1.0.0</span>
+                  <span class="scope">This device</span>
+                </li>
+                <li class="row">
+                  <span><span class="lbl">Build provenance</span><span class="dsc">Which build this is, and whether it was reproduced</span></span>
+                  <span class="ctl val muted">Unavailable</span>
+                  <span class="scope">This device</span>
+                </li>
+                <li class="row">
+                  <span><button type="button" class="disc" aria-expanded="{{ verExpanded }}" aria-controls="ap-components" onClick="{{ toggleVersions }}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 7l5 5-5 5"></path></svg><span class="lbl">Component versions</span></button><span class="dsc">Wallet daemon and Spark bridge</span></span>
+                  <span class="ctl"></span>
+                  <span class="scope">This device</span>
+                </li>
+                <sc-if value="{{ versOpen }}" hint-placeholder-val="{{ false }}">
+                  <li class="row sub" id="ap-components"><span>Wallet daemon</span><span class="ctl val">[VERSION]</span><span class="scope">This device</span></li>
+                  <li class="row sub"><span>Spark bridge</span><span class="ctl val">[VERSION]</span><span class="scope">This device</span></li>
+                </sc-if>
+                <li class="row">
+                  <span><span class="lbl">Download Stats</span><span class="dsc">Public download counts for COINCUBE Desktop releases</span></span>
+                  <span class="ctl"><button type="button" class="linkbtn">View Download Stats<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 7l5 5-5 5"></path></svg></button></span>
+                  <span class="scope">This device</span>
+                </li>
+                <li class="row">
+                  <span><span class="lbl">Open-source licenses</span><span class="dsc">Licenses for the software COINCUBE Desktop is built on</span></span>
+                  <span class="ctl"><button type="button" class="linkbtn">View licenses<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 7l5 5-5 5"></path></svg></button></span>
+                  <span class="scope">This device</span>
+                </li>
+              </ul>
+            </div>
+          </sc-if>
+        </div>
+      </div>
+    </section>
+  </main>
+  <div class="foot">Concept prototype V3 · synthetic data · Settings is one sheet over the Launcher or a Cube; This device applies to this computer only</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"section":{"editor":"enum","options":["Appearance","Launcher","Balances &amp; motion","Developer","Diagnostics","About"],"default":"Appearance","section":"Review"},"worldview":{"editor":"enum","options":["samurai","suitcoiner","luke"],"default":"samurai","section":"Review"},"connect":{"editor":"enum","options":["signedOut","signedIn"],"default":"signedOut","section":"Review"},"sharing":{"editor":"enum","options":["auto","signedOut","checking","shared","notShared","refreshNeeded","conflict","locked","unavailable"],"default":"auto","section":"Review"},"sheetState":{"editor":"enum","options":["ready","loading","loadFailed","saveFailed"],"default":"ready","section":"Review"},"theme":{"editor":"enum","options":["dark","light"],"default":"dark","section":"Review"},"reducedMotion":{"editor":"boolean","default":false,"section":"Review"},"hideBalances":{"editor":"boolean","default":false,"section":"Review"},"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  // unified Settings (design): base values plus the area toggle
+  renderVals(){ const v=this._ubVals(); const P=this.props||{}; const ic=!!v.inCube; return Object.assign({}, v, { uCur:{cube:'false',spark:'false',vault:'false',connect:'false',device:'page'}, uConnectHref: ic?'U-Connect-InCube.dc.html':'U-Connect.dc.html', uDeviceHref: ic?'U-Device-InCube.dc.html':'U-Device.dc.html' }); }
+
+  constructor(p) {
+    super(p);
+    this.state = { lv: null };
+  }
+  _ubVals() {
+    // prototype-only: when a Cube is on screen this sheet overlays it and Close returns to it
+    const IN_CUBE = this.props.inCube === '1' || this.props.inCube === true;
+    // prototype-only: Developer mode (App preferences › Developer) is shared across artboards in localStorage
+    let DEV = false; try { DEV = localStorage.getItem('tenshu.proto.dev') === '1'; } catch (e) {}
+    let LSTYLE = 'cubes'; try { if (localStorage.getItem('tenshu.proto.launcher') === 'list') LSTYLE = 'list'; } catch (e) {}
+    let APPEAR = 'system'; try { const v = localStorage.getItem('tenshu.proto.theme'); if (v === 'light' || v === 'dark') APPEAR = v; } catch (e) {}
+    // prototype-only: the Bitcoin Blake2b device toggle (App preferences › Developer) is shared across artboards in localStorage
+    let B2B = false; try { B2B = localStorage.getItem('tenshu.proto.b2b') === '1'; } catch (e) {}
+    // prototype-only (design B): Launcher network activity and its source, shared with the Launcher artboards
+    let BD = true; try { BD = localStorage.getItem('tenshu.proto.backdrop') !== 'off'; } catch (e) {}
+    let SRC = 'auto'; try { SRC = localStorage.getItem('tenshu.proto.chainsrc') || 'auto'; } catch (e) {}
+    const P = this.props;
+    const L = { section: P.section ?? 'Appearance', os: P.theme ?? 'dark', osReduced: !!P.reducedMotion, hide: !!P.hideBalances, wv: P.worldview ?? 'samurai', cc: P.connect ?? 'signedOut', sheet: P.sheetState ?? 'ready', sh: P.sharing ?? 'auto' };
+    // the sharing lever implies the Connect state: signedOut signs out, any other value signs in
+    if (L.sh === 'signedOut') L.cc = 'signedOut'; else if (L.sh !== 'auto') L.cc = 'signedIn';
+    const key = [L.section, L.os, L.osReduced, L.hide, L.wv, L.cc, L.sheet, L.sh].join('|');
+    // a lever change resets live state to the lever values; otherwise live state wins
+    const s = this.state.lv !== key
+      ? { section: L.section, hide: L.hide, appearance: APPEAR, style: LSTYLE, testNets: false, motion: 'system', dev: DEV, review: null, copied: false, repairAsked: false, vers: false, wv: L.wv, wvChanged: false, lang: 'en', zoom: '100', share: L.sh === 'auto' || L.sh === 'signedOut' ? 'notShared' : L.sh }
+      : this.state;
+    const go = (patch) => this.setState(Object.assign({}, s, { lv: key }, patch));
+
+    const CIRC = 'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18';
+    const I = {
+      ok: CIRC + 'M8 12.3l2.8 2.8L16.2 9.6',
+      off: CIRC + 'M8.5 12h7',
+      eye: 'M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6',
+      sun: 'M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4',
+      moon: 'M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z',
+      monitor: 'M3.5 5h17v11h-17zM9 20h6M12 16v4',
+      half: CIRC + 'M12 3v18',
+      cube: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9',
+      list: 'M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.5M4.5 12h.5M4.5 17.5h.5',
+      code: 'M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5M13.5 5l-3 14',
+      pulse: 'M3 12h4l2.5-6 5 12 2.5-6h4',
+      info: CIRC + 'M12 11v5.5M12 7.8v.4',
+      vault: 'M12 3l7 3v5.5c0 4.3-3 7.6-7 9.5-4-1.9-7-5.2-7-9.5V6z',
+      bolt: 'M13 3L5 13.5h6L10 21l8-10.5h-6z'
+    };
+
+    // the theme lever acts as the OS setting; System follows it
+    try { const cur = localStorage.getItem('tenshu.proto.theme') || 'system'; if (cur !== s.appearance) { localStorage.setItem('tenshu.proto.theme', s.appearance); window.dispatchEvent(new CustomEvent('tenshu-proto')); } } catch (e) {}
+    const effTheme = s.appearance === 'system' ? L.os : s.appearance;
+    try { const want = s.style === 'list' ? 'list' : 'cubes'; if (localStorage.getItem('tenshu.proto.launcher') !== want) { localStorage.setItem('tenshu.proto.launcher', want); window.dispatchEvent(new CustomEvent('tenshu-proto')); } } catch (e) {}
+    const reduced = s.motion === 'reduced' || (s.motion === 'system' && L.osReduced);
+
+
+    // Bitcoin Worldview (preferences.rs worldview_row; voice lines coincube-ui/src/worldview_copy.rs; names chain.rs:295)
+    const SHA = 'Bitcoin SHA-256 · Mainnet', B2N = 'Bitcoin Blake2b · Mainnet';
+    const MODES = {
+      samurai: { name: 'Samurai', tagline: 'The Way of the Bitcoin', names: [[SHA, 'Bitcoin', 'BTC', true], [B2N, 'Bitcoin BLAKE2b', 'BTCB2', true]],
+        profile: 'Quiet discipline. Elegant simplicity. Tend to what is yours to control.', consensus: '', changed: 'Ideological neutrality restored.',
+        lines: [['Welcome', 'Welcome. Begin when you are ready.'], ['Empty Vault', 'Empty and ready. Fill it with patience.'], ['Payment sent', 'Sent with intention.'], ['Syncing', 'Patience is part of the way.']] },
+      suitcoiner: { name: 'Suitcoiner', tagline: 'The Market Has Spoken', names: [[SHA, 'Bitcoin', 'BTC', true], [B2N, 'LukeCoin', 'BTCB2', false]],
+        profile: 'Institutions are here. Number go up. Everything is fine.', consensus: 'Consensus by market capitalization.', changed: 'Institutional wisdom activated.',
+        lines: [['Welcome', 'Welcome, institutional-grade HODLer.'], ['Empty Vault', 'Time to stack some sats.'], ['Payment sent', 'The free market thanks you.'], ['Syncing', 'Consulting the market…']] },
+      luke: { name: 'Luke', tagline: 'No Spam Shall Pass', names: [[SHA, 'Spamcoin', 'BTC', false], [B2N, 'Bitcoin', 'XBT', false]],
+        profile: 'The rules are sacred. The ledger must remain pure.', consensus: 'Consensus is not a popularity contest.', changed: 'You have rejected the establishment.',
+        lines: [['Welcome', 'Welcome, sovereign individual.'], ['Empty Vault', 'No Spamcoin detected. Excellent.'], ['Payment sent', 'No JPEGs were required.'], ['Syncing', 'Consulting the ancient rules…']] }
+    };
+    const wvKey = MODES[s.wv] ? s.wv : 'samurai';
+    const MM = MODES[wvKey];
+    const m = {
+      name: MM.name, profile: MM.profile, consensus: MM.consensus, hasConsensus: !!MM.consensus, changed: MM.changed,
+      // the Bitcoin Blake2b row shows only when the Blake2b beta is on (App preferences › Developer)
+      names: MM.names.filter((r, i) => i === 0 || B2B).map(([tech, display, ticker, same]) => ({ tech, display, ticker, same, cls: same ? '' : 'alias' })),
+      lines: MM.lines.map(([where, text]) => ({ where, text }))
+    };
+    const signedIn = L.cc === 'signedIn';
+    // Share with Mobile (gui/worldview.rs:241-282 worldview_view; preferences.rs:496 worldview_sharing_row). V3 has no artwork,
+    // so the shared status names the mode only: "Shared with Mobile · {mode}" (the app today adds " · {art}")
+    const SHARE = {
+      checking: 'Checking or updating the shared selection\u2026',
+      shared: 'Shared with Mobile \u00b7 ' + MM.name,
+      notShared: 'No Worldview selection is shared with COINCUBE Mobile.',
+      refreshNeeded: 'Refresh to check the selection shared with COINCUBE Mobile.',
+      conflict: 'The shared selection changed. Refresh, then choose Share or Stop sharing again.',
+      locked: 'Sharing changes are unavailable while Connect is locked.',
+      unavailable: 'Couldn\u2019t confirm the shared selection. Refresh before trying again.'
+    };
+    // buttons as the app enables them: Refresh unless a request is pending; Share once a snapshot exists; Stop only while a selection is shared
+    const shareNow = SHARE[s.share] ? s.share : 'notShared';
+    const sharePending = shareNow === 'checking';
+    const shareSnapshot = shareNow !== 'refreshNeeded';
+    const shareLater = (to) => setTimeout(() => { const c = this.state; if (c && c.lv === key && c.share === 'checking') this.setState(Object.assign({}, c, { share: to })); }, 900);
+    const shareGo = (to) => { go({ share: 'checking' }); shareLater(to); };
+    const NT = {
+      loading: { tone: 'info', icon: CIRC + 'M12 7.5V12l3 2', title: 'Loading device preferences.', line: 'Amounts remain hidden until loading succeeds.', act: '' },
+      loadFailed: { tone: 'bad', icon: CIRC + 'M12 7.5v5.5M12 16.2v.3', title: 'Device preferences could not be loaded: [error]', line: 'Device preferences are unavailable. Retry the load before changing settings. Amounts stay hidden until you choose.', act: 'Retry load' },
+      saveFailed: { tone: 'warn', icon: CIRC + 'M12 7.5v5.5M12 16.2v.3', title: 'Could not save.', line: 'Your previous settings remain active. [error]', act: '' }
+    };
+    const ntCur = NT[L.sheet];
+    const SECS = [
+      ['Appearance', I.half], ['Launcher', I.cube], ['Balances & motion', I.eye],
+      ['Developer', I.code], ['Diagnostics', I.pulse], ['About', I.info]
+    ];
+    const sec = SECS.some((x) => x[0] === s.section) ? s.section : 'Appearance';
+    const sections = SECS.map(([label, icon]) => ({
+      label, icon,
+      current: sec === label ? 'page' : 'false',
+      // no focus ring on the selected row (Robert, 2026-10-29)
+      cls: '',
+      pick: () => go({ section: label })
+    }));
+
+    const radios = (name, cur, opts, field) => opts.map(([value, label, icon]) => ({
+      id: 'ap-' + name + '-' + value, value, label, icon: icon || '',
+      checked: cur === value,
+      pick: () => go({ [field]: value })
+    }));
+
+    const floorCubes = [
+      { name: 'Everyday', edge: 'btc', coinCls: '', tag: '', walletPath: I.vault },
+      { name: 'Blake workspace', edge: 'b2b', coinCls: '', tag: 'Blake2b', walletPath: I.vault },
+      { name: 'Lab', edge: 'test', coinCls: 'tn', tag: 'Testnet4', walletPath: I.vault },
+      { name: 'Archive', edge: 'btc', coinCls: '', tag: '', walletPath: I.bolt }
+    ].filter((c) => B2B || c.edge !== 'b2b').map((c) => Object.assign(c, { hasTag: !!c.tag, isB2b: c.edge === 'b2b', notB2b: c.edge !== 'b2b' }));
+
+    const listForced = reduced;
+    const styleNow = listForced
+      ? 'Showing List now: reduced motion is on.'
+      : (s.style === 'list' ? 'Showing List.' : 'Showing Cubes.');
+
+    return {
+      themeClass: this.props.forceTheme ? (this.props.forceTheme === 'light' ? 'light' : '') : (effTheme === 'light' ? 'light' : ''),
+      motionClass: reduced ? 'reduced' : '',
+      okPath: I.ok, offPath: I.off,
+      ccIn: signedIn, ccOut: !signedIn,
+      ntOn: !!ntCur, nt: ntCur ? { tone: ntCur.tone, icon: ntCur.icon, title: ntCur.title, line: ntCur.line, hasAct: !!ntCur.act, actLabel: ntCur.act, act: () => go({}) } : { tone: '', icon: '', title: '', line: '', hasAct: false, actLabel: '', act: () => {} },
+      langOpts: radios('lang', s.lang, [['en', 'English'], ['es', 'Español']], 'lang'),
+      zoomOpts: radios('zoom', s.zoom, [['80', '80%'], ['90', '90%'], ['100', '100%'], ['110', '110%'], ['125', '125%'], ['150', '150%']], 'zoom'),
+      modeOpts: Object.keys(MODES).map((k) => ({ id: 'wv-' + k, name: MODES[k].name, tagline: MODES[k].tagline, checked: k === wvKey, pick: () => go({ wv: k, wvChanged: true }) })),
+      m, modeChanged: !!s.wvChanged,
+      shareStatus: signedIn ? SHARE[shareNow] : 'Sign in to Connect to share with COINCUBE Mobile.',
+      shareTone: signedIn && shareNow === 'shared' ? 'tone-ok' : 'muted',
+      refreshOff: !signedIn || sharePending, publishOff: !signedIn || sharePending || !shareSnapshot, stopOff: !signedIn || sharePending || shareNow !== 'shared',
+      shareRefresh: () => shareGo(shareNow === 'shared' ? 'shared' : 'notShared'), sharePublish: () => shareGo('shared'), shareStop: () => shareGo('notShared'),
+      copyLabel: s.copied ? 'Copied' : 'Copy summary',
+      streamWord: signedIn ? 'On' : 'Unavailable', streamTone: signedIn ? 'tone-ok' : 'tone-muted', streamIcon: signedIn ? I.ok : I.off,
+      floorCubes, sections, inCube: IN_CUBE, atLauncher: !IN_CUBE, closeHref: IN_CUBE ? 'P-Overview.dc.html' : 'P-Launcher.dc.html', backTitle: IN_CUBE ? 'Back to the Cube' : 'Back to the Launcher',
+      // hide balances: one device-wide state shared by the top-bar eye and the switch
+      hide: !!s.hide,
+      hideWord: s.hide ? 'On' : 'Off',
+      hidePressed: String(!!s.hide),
+      hideTitle: s.hide ? 'Balances hidden on this device' : 'Hide balances on this device',
+      eyePath: s.hide ? I.eye + 'M4 4l16 16' : I.eye,
+      toggleHide: () => go({ hide: !s.hide }),
+      showAppearance: sec === 'Appearance',
+      osThemeLabel: L.os === 'light' ? 'Light' : 'Dark',
+      themeOpts: radios('theme', s.appearance, [['system', 'System', I.monitor], ['light', 'Light', I.sun], ['dark', 'Dark', I.moon]], 'appearance'),
+      showLauncher: sec === 'Launcher',
+      styleOpts: radios('style', s.style, [['cubes', 'Cubes', I.cube], ['list', 'List', I.list]], 'style'),
+      styleNow,
+      testNets: !!s.testNets,
+      testNetsWord: s.testNets ? 'On' : 'Off',
+      toggleTestNets: () => go({ testNets: !s.testNets }),
+      showBalances: sec === 'Balances & motion',
+      osMotionLabel: L.osReduced ? 'Reduced motion' : 'Full motion',
+      motionOpts: radios('motion', s.motion, [['system', 'Follow system'], ['reduced', 'Reduced']], 'motion'),
+      showDeveloper: sec === 'Developer',
+      dev: !!s.dev,
+      devWord: s.dev ? 'On' : 'Off',
+      toggleDev: () => { try { if (s.dev) localStorage.removeItem('tenshu.proto.dev'); else localStorage.setItem('tenshu.proto.dev', '1'); window.dispatchEvent(new CustomEvent('tenshu-proto')); } catch (e) {} go({ dev: !s.dev }); },
+      bd: BD, bdWord: BD ? 'On' : 'Off',
+      toggleBd: () => { try { if (BD) localStorage.setItem('tenshu.proto.backdrop', 'off'); else localStorage.removeItem('tenshu.proto.backdrop'); window.dispatchEvent(new CustomEvent('tenshu-proto')); } catch (e) {} go({}); },
+      srcOpts: [['auto', 'Automatic'], ['local', 'Local node'], ['connect', 'Connect']].map(([v, label]) => ({ id: 'ap-src-' + v, value: v, label, checked: SRC === v, pick: () => { try { localStorage.setItem('tenshu.proto.chainsrc', v); window.dispatchEvent(new CustomEvent('tenshu-proto')); } catch (e) {} go({}); } })),
+      b2b: B2B, b2bWord: B2B ? 'On' : 'Off',
+      toggleB2b: () => { try { if (B2B) localStorage.removeItem('tenshu.proto.b2b'); else localStorage.setItem('tenshu.proto.b2b', '1'); window.dispatchEvent(new CustomEvent('tenshu-proto')); } catch (e) {} go({}); },
+      showDiagnostics: sec === 'Diagnostics',
+      copied: !!s.copied,
+      copySummary: () => go({ copied: true }),
+      repairOpen: s.review === 'repair',
+      repairExpanded: String(s.review === 'repair'),
+      askRepair: () => go({ review: s.review === 'repair' ? null : 'repair', repairAsked: false }),
+      cancelRepair: () => go({ review: null }),
+      doRepair: () => go({ review: null, repairAsked: true }),
+      repairAsked: !!s.repairAsked && s.review !== 'repair',
+      showAbout: sec === 'About',
+      versOpen: !!s.vers,
+      verExpanded: String(!!s.vers),
+      toggleVersions: () => go({ vers: !s.vers })
+    };
+  }
+}
+</script>
+</body>
+</html>
