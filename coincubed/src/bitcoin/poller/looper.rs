@@ -946,8 +946,17 @@ fn record_poll_exposures(
         }
     }
     for coin in &updated_coins.received {
-        if let Some(at_rest) = exposure::taproot_at_rest_exposure(descs, coin, secp)? {
-            exposures.push(at_rest);
+        // A deposit the descriptor cannot derive must not stop the poll; it discloses nothing we
+        // can attribute to a wallet script, and `exposure_status` refuses to vouch for the wallet
+        // while it is unspent.
+        match exposure::taproot_at_rest_exposure(descs, coin, secp) {
+            Ok(Some(at_rest)) => exposures.push(at_rest),
+            Ok(None) => {}
+            Err(e) => log::warn!(
+                "Skipping the at-rest exposure check of new coin {}: {}",
+                coin.outpoint,
+                e
+            ),
         }
     }
     exposure::record_exposures(db_conn, descs, exposures, &updated_coins.received, secp)

@@ -300,7 +300,21 @@ pub fn record_exposures(
         if !seen.insert((coin.derivation_index, coin.is_change)) {
             continue;
         }
-        let derived = derive_coin_script(descs, coin.derivation_index, coin.is_change, secp)?;
+        // A coin the descriptor cannot derive (for example a hardened index) is not one of the
+        // wallet's scripts, so it cannot share their keys as far as we can tell. Skipping it keeps
+        // one bad coin from refusing every broadcast and stopping the poller; the status stays
+        // fail-closed because `exposure_status` refuses to compute while such a coin is unspent.
+        let derived = match derive_coin_script(descs, coin.derivation_index, coin.is_change, secp) {
+            Ok(derived) => derived,
+            Err(e) => {
+                log::warn!(
+                    "Skipping coin {} in the shared public-key check: {}",
+                    coin.outpoint,
+                    e
+                );
+                continue;
+            }
+        };
         if ledgered.contains(&derived.script_pubkey) {
             continue;
         }
@@ -675,6 +689,55 @@ mod tests {
             .any(|row| row.script_pubkey == w.script(9, false).script_pubkey
                 && row.source == ExposureSource::SharedPubkey
                 && row.first_exposed_txid == tx.compute_txid()));
+        w.done();
+    }
+
+    /// One coin the descriptor cannot derive (a hardened index) must not block
+    /// recording a disclosure, or the overlap propagation to the coins it can
+    /// derive. The status still refuses to vouch for the wallet.
+    #[test]
+    fn overlapping_pubkey_exposure_skips_underivable_coins() {
+        let w = wallet(shared_key_branches());
+        let spent = w.deposit(0, false, 10_000, 1);
+        w.deposit(3, true, 20_000, 2);
+        let tx = paying(w.script(5, false).script_pubkey, 7_000, 9);
+        let underivable = Coin {
+            outpoint: OutPoint::new(tx.compute_txid(), 0),
+            is_immature: false,
+            block_info: None,
+            amount: Amount::from_sat(7_000),
+            derivation_index: bip32::ChildNumber::from_hardened_idx(5).unwrap(),
+            is_change: false,
+            spend_txid: None,
+            spend_block: None,
+            is_from_self: false,
+        };
+        {
+            let mut conn = w.conn();
+            conn.new_txs(std::slice::from_ref(&tx));
+            conn.new_unspent_coins(&[underivable]);
+        }
+        let spend = w.spending(&[spent], 3);
+        let exposure = spend_exposure(
+            &w.descs,
+            &spent,
+            spend.compute_txid(),
+            ExposureSource::Broadcast,
+            &w.secp,
+        )
+        .unwrap();
+        // A new deposit that cannot be derived is skipped the same way.
+        let mut late = underivable;
+        late.outpoint.vout = 1;
+        record_exposures(&mut w.conn(), &w.descs, vec![exposure], &[late], &w.secp).unwrap();
+
+        let rows = w.rows();
+        assert_eq!(rows.len(), 2, "{:?}", rows);
+        assert!(rows
+            .iter()
+            .any(|row| row.script_pubkey == w.script(3, true).script_pubkey
+                && row.source == ExposureSource::SharedPubkey));
+        assert!(exposure_status(&mut w.conn(), &w.descs, &w.secp).is_err());
         w.done();
     }
 
