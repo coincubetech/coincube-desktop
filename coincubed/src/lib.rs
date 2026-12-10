@@ -4,6 +4,7 @@ pub mod config;
 pub mod connect;
 mod database;
 pub mod datadir;
+pub mod exposure;
 mod jsonrpc;
 #[cfg(feature = "test-utils")]
 pub mod mcp_test_fixture;

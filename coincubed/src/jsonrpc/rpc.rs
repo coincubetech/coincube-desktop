@@ -189,6 +189,7 @@ impl From<commands::CommandError> for Error {
             | commands::CommandError::RescanTrigger(..)
             | commands::CommandError::ChainTipUnavailable(..)
             | commands::CommandError::MempoolUnavailable(..)
+            | commands::CommandError::ExposureLedger(..)
             | commands::CommandError::ChangeReservation(
                 crate::database::ReservationError::Storage
                 | crate::database::ReservationError::Unsupported,

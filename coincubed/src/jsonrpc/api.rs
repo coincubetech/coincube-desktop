@@ -60,6 +60,10 @@ pub fn handle_request(control: &mut DaemonControl, req: Request) -> Result<Respo
             rbf_psbt(control, params)?
         }
         "getinfo" => serde_json::json!(&control.get_info()),
+        // Public-key exposure from the durable ledger: `clean`, `exposed`
+        // (amount, coin count and scripts) or `incomplete_history`, never a
+        // zero amount from a partial scan.
+        "getquantumreadiness" => serde_json::json!(&control.quantum_readiness()?),
         "requestsync" => {
             control.request_sync();
             // Fire-and-forget — the daemon kicks the poller and
@@ -144,4 +148,66 @@ pub fn handle_request(control: &mut DaemonControl, req: Request) -> Result<Respo
     };
 
     Ok(Response::success(req.id, result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        commands::quantum_readiness_tests::wallet, exposure::ExposureStatus, jsonrpc::rpc::ReqId,
+    };
+
+    fn quantum_readiness(control: &mut DaemonControl) -> serde_json::Value {
+        let response = handle_request(
+            control,
+            Request {
+                jsonrpc: "2.0".to_string(),
+                method: "getquantumreadiness".to_string(),
+                params: None,
+                id: ReqId::Num(1),
+            },
+        )
+        .unwrap();
+        serde_json::to_value(response).unwrap()["result"].clone()
+    }
+
+    /// CDSK-51: `getquantumreadiness` reports the computed exposure status,
+    /// and an incomplete history as such rather than as zero exposed.
+    #[test]
+    fn quantum_readiness_rpc_reports_the_computed_status() {
+        let mut w = wallet();
+        let spent = w.deposit(0, 5_000, 1);
+        w.deposit(0, 7_000, 2);
+        assert_eq!(
+            quantum_readiness(&mut w.control),
+            serde_json::json!({ "status": "incomplete_history" })
+        );
+        w.synced();
+        assert_eq!(
+            quantum_readiness(&mut w.control),
+            serde_json::json!({ "status": "clean" })
+        );
+        let spend_txid = w.spend_confirmed(&spent, 3);
+        let result = quantum_readiness(&mut w.control);
+        assert_eq!(result["status"], "exposed");
+        assert_eq!(result["amount_sat"], 7_000);
+        assert_eq!(result["coin_count"], 1);
+        assert_eq!(result["scripts"][0]["derivation_index"], 0);
+        assert_eq!(result["scripts"][0]["is_change"], false);
+        assert_eq!(result["scripts"][0]["exposure_source"], "confirmed_spend");
+        assert_eq!(
+            result["scripts"][0]["first_exposed_txid"],
+            spend_txid.to_string()
+        );
+        // The JSON decodes into the typed status a client uses.
+        let status: ExposureStatus = serde_json::from_value(result).unwrap();
+        assert!(matches!(
+            status,
+            ExposureStatus::Exposed {
+                amount_sat: 7_000,
+                coin_count: 1,
+                ..
+            }
+        ));
+    }
 }
