@@ -133,7 +133,9 @@ impl Session {
                 return Err(failed("Public keys differ from the assistant's immutable proposal. Prepare a fresh proposal before creating."));
             }
         }
-        if descriptor.is_taproot() || !descriptor.all_xpubs_net_is(self.chain.bitcoin_network()) {
+        if super::creation::validate_descriptor(descriptor).is_err()
+            || !descriptor.all_xpubs_net_is(self.chain.bitcoin_network())
+        {
             return Err(failed(
                 "This proposal requires P2WSH keys encoded for its chain.",
             ));

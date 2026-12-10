@@ -342,6 +342,7 @@ fn apply_imported_wallet_metadata(
     ctx.restored_imported_wallet = imported_blob;
     if let Some(imported) = &ctx.restored_imported_wallet {
         ctx.descriptor = None;
+        ctx.existing_vault_descriptor = None;
         ctx.restored_wallet_birthday = Some(imported.wallet.birthday);
         ctx.wallet_alias = imported.wallet.name.clone();
     }

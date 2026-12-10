@@ -271,7 +271,6 @@ pub mod integration {
     }
 }
 mod context;
-#[cfg(feature = "mcp-proposals")]
 pub(crate) mod creation;
 mod decrypt;
 mod descriptor;
@@ -1057,6 +1056,9 @@ impl Installer {
             // file bound to a Cube id no Cube has, and nothing able to open it.
             context.cube_name = Some(from_cube.default_target_alias());
             context.descriptor = Some(from_cube.descriptor.clone());
+            // The source Cube's Vault already exists; a claim must reuse its
+            // descriptor verbatim, so the P2WSH-only creation guard exempts it.
+            context.existing_vault_descriptor = Some(from_cube.descriptor.clone());
             context.wallet_alias = from_cube.default_target_alias();
             context.claim_source = Some((**from_cube).clone());
         }
@@ -1695,6 +1697,9 @@ impl Installer {
     }
 
     fn start_install(&mut self) -> Task<Message> {
+        if let Err(error) = creation::validate_install(&self.context) {
+            return Task::done(Message::Installed(None, Err(error)));
+        }
         #[cfg(feature = "mcp-proposals")]
         if self.context.mcp_proposal.is_some() {
             if self.proposal_install_dispatched {
@@ -1752,18 +1757,21 @@ impl Installer {
     fn handle_install_failure(&mut self, wallet_id: Option<WalletId>, e: Error) -> Task<Message> {
         #[cfg(feature = "mcp-proposals")]
         if self.context.mcp_proposal.is_some() {
-            self.finish_proposal_failure(if matches!(e, Error::CreationAdmission(_)) {
+            self.finish_proposal_failure(if matches!(
+                e,
+                Error::CreationAdmission(_) | Error::CreationPolicy(_)
+            ) {
                 "No new installation was admitted. Return to the launcher and prepare a fresh proposal. Inspect any prior admitted attempt before retrying."
             } else {
                 "Vault installation could not finish. Partial local data is retained. Return to the launcher and inspect the outcome before retrying."
             });
         }
         #[cfg(feature = "mcp-proposals")]
-        let may_cleanup =
-            self.context.mcp_proposal.is_none() && !matches!(e, Error::CreationAdmission(_));
+        let may_cleanup = self.context.mcp_proposal.is_none()
+            && !matches!(e, Error::CreationAdmission(_) | Error::CreationPolicy(_));
         #[cfg(not(feature = "mcp-proposals"))]
-        let may_cleanup = true;
-        // A rejected admission owns no wallet to delete. An admitted
+        let may_cleanup = !matches!(e, Error::CreationPolicy(_));
+        // A rejected admission or creation policy owns no wallet to delete. An admitted
         // proposal may have partial durable state: preserve it and its
         // tombstone for inspection rather than guessing at rollback.
         if let Some(wallet_id) = wallet_id.as_ref().filter(|_| may_cleanup) {
@@ -2291,6 +2299,7 @@ async fn install_local_wallet_with_seed_mode(
     signer: Arc<Mutex<Signer>>,
     seed_mode: SeedWriteMode,
 ) -> Result<WalletSettings, Error> {
+    creation::validate_install(&ctx)?;
     require_installable_chain(&ctx)?;
     #[cfg(feature = "mcp-proposals")]
     {
@@ -2749,6 +2758,7 @@ pub enum Error {
     CannotWriteToFile(String),
     CannotGetAvailablePort(String),
     Unexpected(String),
+    CreationPolicy(String),
     #[cfg(feature = "mcp-proposals")]
     CreationAdmission(String),
     HardwareWallet(async_hwi::Error),
@@ -2798,6 +2808,7 @@ impl std::fmt::Display for Error {
             Self::CannotWriteToFile(e) => write!(f, "Failed to write to file: {}", e),
             Self::CannotCreateFile(e) => write!(f, "Failed to create file: {}", e),
             Self::Unexpected(e) => write!(f, "Unexpected: {}", e),
+            Self::CreationPolicy(e) => write!(f, "Can't create this Vault: {}", e),
             #[cfg(feature = "mcp-proposals")]
             Self::CreationAdmission(e) => write!(f, "Creation not admitted: {}", e),
             Self::HardwareWallet(e) => write!(f, "Hardware Wallet: {}", e),

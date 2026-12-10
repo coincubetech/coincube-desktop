@@ -757,7 +757,13 @@ impl Step for DefineDescriptor {
             }
         };
 
-        ctx.descriptor = Some(CoincubeDescriptor::new(policy));
+        let descriptor = CoincubeDescriptor::new(policy);
+        if let Err(error) = crate::installer::creation::validate_descriptor(&descriptor) {
+            self.error = Some(format!("Can't create this Vault: {error}"));
+            return false;
+        }
+        ctx.descriptor = Some(descriptor);
+        ctx.existing_vault_descriptor = None;
         ctx.hw_is_used = hw_is_used;
         true
     }
@@ -1678,7 +1684,74 @@ mod tests {
                 "new Vaults must use a P2WSH descriptor, got: {}",
                 desc
             );
+            assert!(crate::installer::creation::validate_install(&ctx).is_ok());
         });
+    }
+
+    #[test]
+    fn editor_cannot_reuse_import_provenance_for_a_new_vault_on_any_chain() {
+        use coincube_core::miniscript::bitcoin::bip32::DerivationPath;
+
+        for chain in crate::chain::ChainId::ALL {
+            let network = chain.bitcoin_network();
+            let mut ctx =
+                Context::new_for_chain(chain, CoincubeDirectory::new(PathBuf::new()), None, None);
+            // Stale provenance from an abandoned import, and a seed-only kit
+            // restore that brought a signer but no Vault.
+            ctx.existing_vault_descriptor =
+                Some(crate::app::state::vault::test_support::unified::taproot_fixture().descriptor);
+            ctx.restore_source = Some(crate::installer::context::RestoreSource::PasswordKit);
+            let mut step = DefineDescriptor::new(
+                network,
+                Arc::new(Mutex::new(Signer::generate(network).unwrap())),
+            );
+            step.load_context(&ctx);
+            for index in 0..2 {
+                let signer = Signer::generate(network).unwrap();
+                let path = DerivationPath::from_str("m/48'/0'/0'/2'").unwrap();
+                let key = Key {
+                    source: KeySource::Manual,
+                    name: format!("Key {index}"),
+                    fingerprint: signer.fingerprint(),
+                    key: format!(
+                        "[{}/48'/0'/0'/2']{}",
+                        signer.fingerprint(),
+                        signer.get_extended_pubkey(&path)
+                    )
+                    .parse()
+                    .unwrap(),
+                    account: None,
+                };
+                step.keys.insert(key.fingerprint, key.clone());
+                step.paths[index].keys = vec![Some(key)];
+                step.paths[index].threshold = 1;
+            }
+            assert!(step.apply(&mut ctx), "{chain:?}: {:?}", step.error);
+            assert!(ctx.existing_vault_descriptor.is_none());
+            // The Cube was still rebuilt from that kit; the editor must not
+            // erase the record the Home card and backup state read.
+            assert_eq!(
+                ctx.restore_source,
+                Some(crate::installer::context::RestoreSource::PasswordKit)
+            );
+            assert!(ctx
+                .descriptor
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .starts_with("wsh("));
+            assert!(crate::installer::creation::validate_install(&ctx).is_ok());
+
+            // The editor's output is a new Vault: neither leftover exempts a
+            // tr(...) descriptor at finalization.
+            ctx.descriptor =
+                Some(crate::app::state::vault::test_support::unified::taproot_fixture().descriptor);
+            assert!(
+                crate::installer::creation::validate_install(&ctx).is_err(),
+                "{:?}",
+                chain
+            );
+        }
     }
 
     /// Bitcoin Blake2b Vault creation warns — without refusing — when a
