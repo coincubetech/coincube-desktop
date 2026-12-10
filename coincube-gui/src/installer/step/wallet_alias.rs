@@ -12,6 +12,16 @@ use crate::{
 #[derive(Default)]
 pub struct WalletAlias {
     wallet_alias: form::Value<String>,
+    names_cube: bool,
+}
+
+impl WalletAlias {
+    pub fn restore_cube() -> Self {
+        Self {
+            names_cube: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Step for WalletAlias {
@@ -27,6 +37,13 @@ impl Step for WalletAlias {
     }
 
     fn load_context(&mut self, ctx: &Context) {
+        if self.names_cube {
+            if self.wallet_alias.value.is_empty() {
+                self.wallet_alias.value = ctx.cube_name.clone().unwrap_or_else(|| "Cube".into());
+                self.wallet_alias.valid = true;
+            }
+            return;
+        }
         match (
             ctx.wallet_alias.is_empty(),
             self.wallet_alias.value.is_empty(),
@@ -49,7 +66,8 @@ impl Step for WalletAlias {
 
     fn update(&mut self, _hws: &mut HardwareWallets, message: Message) -> Task<Message> {
         if let Message::WalletAliasEdited(alias) = message {
-            self.wallet_alias.valid = alias.len() < WALLET_ALIAS_MAXIMUM_LENGTH;
+            self.wallet_alias.valid = alias.len() < WALLET_ALIAS_MAXIMUM_LENGTH
+                && (!self.names_cube || !alias.trim().is_empty());
             self.wallet_alias.value = alias;
         }
         Task::none()
@@ -60,12 +78,20 @@ impl Step for WalletAlias {
         _hws: &'a HardwareWallets,
         progress: (usize, usize),
     ) -> Element<'a, Message> {
+        if self.names_cube {
+            return view::restored_cube_name(progress, &self.wallet_alias);
+        }
         view::wallet_alias(progress, &self.wallet_alias)
     }
 
     fn apply(&mut self, ctx: &mut Context) -> bool {
         if self.wallet_alias.valid {
-            ctx.wallet_alias = self.wallet_alias.value.trim().to_string();
+            if self.names_cube {
+                ctx.cube_name = Some(self.wallet_alias.value.trim().to_owned());
+                ctx.wallet_alias = "Vault".into();
+            } else {
+                ctx.wallet_alias = self.wallet_alias.value.trim().to_string();
+            }
             true
         } else {
             false

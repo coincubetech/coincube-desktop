@@ -70,6 +70,33 @@ fn descriptor_entry<'a>(
         )
 }
 
+pub fn phrase_restore_descriptor<'a>(
+    progress: (usize, usize),
+    descriptor: &form::Value<String>,
+    wrong_network: bool,
+    error: Option<&String>,
+) -> Element<'a, Message> {
+    layout_with_actions(
+        progress,
+        "Vault descriptor",
+        Column::new()
+            .spacing(16)
+            .push(p2_regular(localized_format!(
+                "The Vault descriptor is public. It lists the Vault's keys and spending rules, not its secrets.",
+                "El descriptor del Vault es público. Enumera sus claves y reglas de gasto, no sus secretos."
+            )))
+            .push(descriptor_entry(descriptor, wrong_network))
+            .push(error.map(|e| card::error(localized_copy("Invalid descriptor"), e.to_owned()))),
+        true,
+        Some(Message::Previous),
+        button::primary(None, localized_copy("Continue"))
+            .on_press_maybe(
+                (!descriptor.value.is_empty() && descriptor.valid).then_some(Message::Next),
+            )
+            .into(),
+    )
+}
+
 pub fn import_descriptor<'a>(
     progress: (usize, usize),
     imported_descriptor: &form::Value<String>,
@@ -2260,11 +2287,40 @@ pub fn recover_mnemonic<'a>(
     recover: bool,
     error: Option<&'a String>,
 ) -> Element<'a, Message> {
+    recovery_phrase(progress, words, current, suggestions, recover, error, false)
+}
+
+pub fn required_recovery_phrase<'a>(
+    progress: (usize, usize),
+    words: &'a [(String, bool); 12],
+    current: usize,
+    suggestions: &'a [String],
+    error: Option<&'a String>,
+) -> Element<'a, Message> {
+    recovery_phrase(progress, words, current, suggestions, true, error, true)
+}
+
+fn recovery_phrase<'a>(
+    progress: (usize, usize),
+    words: &'a [(String, bool); 12],
+    current: usize,
+    suggestions: &'a [String],
+    recover: bool,
+    error: Option<&'a String>,
+    required: bool,
+) -> Element<'a, Message> {
     layout(
         progress,
-        "Import Mnemonic",
+        if required { "Recovery phrase" } else { "Import Mnemonic" },
         Column::new()
-            .push(text(localized_copy(prompt::RECOVER_MNEMONIC_HELP)))
+            .push(text(if required {
+                localized_format!(
+                    "Enter the 12 words of the Cube's recovery phrase. Next you'll add its Vault descriptor.",
+                    "Introduce las 12 palabras de la frase de recuperación del Cube. Después añadirás su descriptor del Vault."
+                )
+            } else {
+                localized_copy(prompt::RECOVER_MNEMONIC_HELP).to_owned()
+            }))
             .push(if recover {
                 Some(
                     Column::new()
@@ -2342,11 +2398,11 @@ pub fn recover_mnemonic<'a>(
             } else {
                 Row::new()
                     .spacing(10)
-                    .push(
+                    .push((!required).then(|| {
                         button::secondary(None, CopyText::Cancel.get())
                             .on_press(Message::ImportMnemonic(false))
-                            .width(Length::Fixed(200.0)),
-                    )
+                            .width(Length::Fixed(200.0))
+                    }))
                     .push(
                         if words.iter().any(|(_, valid)| !valid) || error.is_some() {
                             button::secondary(None, localized_copy("Next"))
@@ -2360,7 +2416,7 @@ pub fn recover_mnemonic<'a>(
             })
             .spacing(50),
         true,
-        Some(Message::Previous),
+        (!required).then_some(Message::Previous),
     )
 }
 
@@ -2416,6 +2472,39 @@ pub fn restore_pin_setup<'a>(
             ),
         true,
         Some(Message::Previous),
+    )
+}
+
+pub fn restored_cube_name<'a>(
+    progress: (usize, usize),
+    name: &form::Value<String>,
+) -> Element<'a, Message> {
+    layout_with_actions(
+        progress,
+        "Name the Cube",
+        Column::new()
+            .spacing(16)
+            .push(p2_regular(localized_format!(
+                "Name this Cube. Only you see the name, on this device.",
+                "Ponle un nombre a este Cube. Solo tú lo ves, en este dispositivo."
+            )))
+            .push(form::Form::new(
+                localized_copy("Cube name"),
+                name,
+                Message::WalletAliasEdited,
+            ))
+            .push(
+                p2_regular(localized_format!(
+                    "You can change it later in Settings. The Vault keeps the name “Vault”.",
+                    "Puedes cambiarlo más tarde en Ajustes. El Vault conserva el nombre «Vault»."
+                ))
+                .style(theme::text::secondary),
+            ),
+        true,
+        Some(Message::Previous),
+        button::primary(None, localized_copy("Restore"))
+            .on_press_maybe(name.valid.then_some(Message::Next))
+            .into(),
     )
 }
 

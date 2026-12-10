@@ -30,6 +30,7 @@ use crate::{
 };
 
 pub struct ImportDescriptor {
+    phrase_restore: bool,
     network: Network,
     wrong_network: bool,
     error: Option<String>,
@@ -42,6 +43,7 @@ pub struct ImportDescriptor {
 impl ImportDescriptor {
     pub fn new(network: Network) -> Self {
         Self {
+            phrase_restore: false,
             network,
             imported_descriptor: form::Value::default(),
             wrong_network: false,
@@ -49,6 +51,15 @@ impl ImportDescriptor {
             modal: ImportDescriptorModal::None,
             imported_backup: None,
             imported_aliases: None,
+        }
+    }
+
+    /// Paste-only entry for the local restore. Descriptor-file review is
+    /// separate work; this mode must not expose the legacy wallet backup UI.
+    pub fn phrase_restore(network: Network) -> Self {
+        Self {
+            phrase_restore: true,
+            ..Self::new(network)
         }
     }
 
@@ -147,11 +158,24 @@ impl ImportDescriptor {
 }
 
 impl Step for ImportDescriptor {
+    fn restore_stage(&self) -> Option<crate::installer::RestoreStage> {
+        self.phrase_restore
+            .then_some(crate::installer::RestoreStage::Descriptor)
+    }
+
     fn subscription(&self, hws: &HardwareWallets) -> Subscription<Message> {
         self.modal.subscriptions(hws)
     }
 
     fn update(&mut self, hws: &mut HardwareWallets, message: Message) -> Task<Message> {
+        if self.phrase_restore
+            && !matches!(
+                &message,
+                Message::DefineDescriptor(message::DefineDescriptor::ImportDescriptor(_))
+            )
+        {
+            return Task::none();
+        }
         let task = match message {
             Message::DefineDescriptor(message::DefineDescriptor::ImportDescriptor(desc)) => {
                 // If user manually change the descriptor, then the imported backup
@@ -215,7 +239,7 @@ impl Step for ImportDescriptor {
             return false;
         }
         // Set to true in order to force the registration process to be shown to user.
-        ctx.hw_is_used = true;
+        ctx.hw_is_used = !self.phrase_restore;
         // descriptor forms for import or creation cannot be both empty or filled.
         if let Some(desc) = self.check_descriptor(self.network) {
             ctx.descriptor = Some(desc);
@@ -252,6 +276,14 @@ impl Step for ImportDescriptor {
         _hws: &'a HardwareWallets,
         progress: (usize, usize),
     ) -> Element<'a, Message> {
+        if self.phrase_restore {
+            return view::phrase_restore_descriptor(
+                progress,
+                &self.imported_descriptor,
+                self.wrong_network,
+                self.error.as_ref(),
+            );
+        }
         let content = view::import_descriptor(
             progress,
             &self.imported_descriptor,

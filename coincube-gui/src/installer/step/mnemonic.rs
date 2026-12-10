@@ -60,6 +60,7 @@ pub struct RecoverMnemonic {
     error: Option<String>,
     skip: bool,
     recover: bool,
+    required: bool,
 }
 
 impl Default for RecoverMnemonic {
@@ -72,6 +73,17 @@ impl Default for RecoverMnemonic {
             error: None,
             skip: false,
             recover: false,
+            required: false,
+        }
+    }
+}
+
+impl RecoverMnemonic {
+    pub fn required() -> Self {
+        Self {
+            recover: true,
+            required: true,
+            ..Self::default()
         }
     }
 }
@@ -83,9 +95,17 @@ impl From<RecoverMnemonic> for Box<dyn Step> {
 }
 
 impl Step for RecoverMnemonic {
+    fn restore_stage(&self) -> Option<crate::installer::RestoreStage> {
+        self.required
+            .then_some(crate::installer::RestoreStage::Phrase)
+    }
+
     fn update(&mut self, _hws: &mut HardwareWallets, message: Message) -> Task<Message> {
         match message {
             Message::MnemonicWord(index, value) => {
+                if self.required {
+                    self.error = None;
+                }
                 if let Some((word, valid)) = self.words.get_mut(index) {
                     if value.len() >= 3 {
                         let suggestions = self.language.words_by_prefix(&value);
@@ -104,8 +124,8 @@ impl Step for RecoverMnemonic {
                     *word = value;
                 }
             }
-            Message::ImportMnemonic(recover) => self.recover = recover,
-            Message::Skip => {
+            Message::ImportMnemonic(recover) if !self.required => self.recover = recover,
+            Message::Skip if !self.required => {
                 self.skip = true;
                 return Task::perform(async {}, |_| Message::Next);
             }
@@ -115,6 +135,10 @@ impl Step for RecoverMnemonic {
     }
 
     fn apply(&mut self, ctx: &mut Context) -> bool {
+        if self.required && self.words.iter().any(|(_, valid)| !valid) {
+            self.error = Some(coincube_ui::locale::copy("Enter all 12 words.").to_owned());
+            return false;
+        }
         if self.skip {
             // If the user click previous, we dont want the skip to be set to true.
             self.skip = false;
@@ -159,11 +183,28 @@ impl Step for RecoverMnemonic {
         ctx.recovered_signer = Some(Arc::new(signer));
         true
     }
+
+    fn revert(&self, ctx: &mut Context) {
+        if self.required {
+            ctx.recovered_signer = None;
+            ctx.restore_pin = None;
+        }
+    }
+
     fn view<'a>(
         &'a self,
         _hws: &'a HardwareWallets,
         progress: (usize, usize),
     ) -> Element<'a, Message> {
+        if self.required {
+            return view::required_recovery_phrase(
+                progress,
+                &self.words,
+                self.current,
+                &self.suggestions,
+                self.error.as_ref(),
+            );
+        }
         view::recover_mnemonic(
             progress,
             &self.words,
