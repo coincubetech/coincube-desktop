@@ -233,10 +233,13 @@ fn append_contacts_error<'a>(
 }
 
 fn invite_card<'a>(invite: &'a Invite) -> Element<'a, ConnectAccountMessage> {
+    const ACTION_WIDTH: Length = Length::Fixed(112.0);
+
     let role_label = invite.role.to_string();
     let expiry_elem = expiry_element(&invite.expires_at);
 
     let info = Column::new()
+        .width(Length::Fill)
         .push(text::p1_regular(invite.invitee_email.as_str()).style(theme::text::primary))
         .push(
             Row::new()
@@ -249,20 +252,28 @@ fn invite_card<'a>(invite: &'a Invite) -> Element<'a, ConnectAccountMessage> {
 
     let invite_id = invite.id;
     let actions = Row::new()
-        .push(button::secondary(None, localized_copy("Resend")).on_press(
-            ConnectAccountMessage::Contacts(ContactsMessage::ResendInvite(invite_id)),
-        ))
-        .push(iced::widget::Space::new().width(Length::Fixed(8.0)))
-        .push(button::secondary(None, localized_copy("Revoke")).on_press(
-            ConnectAccountMessage::Contacts(ContactsMessage::RevokeInvite(invite_id)),
-        ))
+        .push(
+            button::secondary(None, localized_copy("Resend"))
+                .width(ACTION_WIDTH)
+                .on_press(ConnectAccountMessage::Contacts(
+                    ContactsMessage::ResendInvite(invite_id),
+                )),
+        )
+        .push(
+            button::secondary(None, localized_copy("Revoke"))
+                .width(ACTION_WIDTH)
+                .on_press(ConnectAccountMessage::Contacts(
+                    ContactsMessage::RevokeInvite(invite_id),
+                )),
+        )
+        .spacing(8)
         .align_y(Alignment::Center);
 
     container(
         Row::new()
             .push(info)
-            .push(iced::widget::Space::new().width(Length::Fill))
             .push(actions)
+            .spacing(12)
             .align_y(Alignment::Center)
             .padding(12),
     )
