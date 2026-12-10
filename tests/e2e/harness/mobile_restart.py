@@ -1,6 +1,7 @@
 """Live ordinary Testnet4 restart acceptance for an emulator-owned signer."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
+import fcntl
 import hashlib
 import io
 import json
@@ -8,10 +9,12 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -22,6 +25,8 @@ from .state import Blocked, Failed, Journal, private_read
 
 CHAIN = "testnet4"
 PACKAGE = "io.coincube.keychainApp"
+BOOTSTRAP_LOCK = ".coincube-bootstrap.lock"
+CLOSED_POLL_SECONDS = 0.1
 
 
 def require(condition, code):
@@ -166,6 +171,116 @@ def processes(executable, profile):
     return found[0] if found else None
 
 
+def _lstat_or_none(path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _open_bootstrap_lock(profile):
+    """Acquire Desktop's startup bootstrap flock (coincube-gui/src/dir.rs) read-only."""
+    parent_lock = profile.parent / BOOTSTRAP_LOCK
+    try:
+        using_parent = _lstat_or_none(parent_lock) is not None
+    except OSError:
+        raise Failed("RESTART_BOOTSTRAP_LOCK", "Mobile signature restart check failed: BOOTSTRAP_LOCK") from None
+    lock_path = parent_lock if using_parent else profile / BOOTSTRAP_LOCK
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Failed("RESTART_BOOTSTRAP_LOCK", "Mobile signature restart check failed: BOOTSTRAP_LOCK") from None
+    try:
+        try:
+            endpoint = os.lstat(lock_path)
+            opened = os.fstat(fd)
+        except OSError:
+            raise Failed("RESTART_BOOTSTRAP_LOCK", "Mobile signature restart check failed: BOOTSTRAP_LOCK") from None
+        require(stat.S_ISREG(endpoint.st_mode) and stat.S_ISREG(opened.st_mode)
+                and (endpoint.st_dev, endpoint.st_ino) == (opened.st_dev, opened.st_ino)
+                and endpoint.st_uid == os.getuid() and not (endpoint.st_mode & 0o077), "BOOTSTRAP_LOCK")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failed("RESTART_DESKTOP_CLOSED_UNSIGNED",
+                         "Mobile signature restart check failed: DESKTOP_CLOSED_UNSIGNED") from None
+        except OSError:
+            raise Failed("RESTART_BOOTSTRAP_LOCK", "Mobile signature restart check failed: BOOTSTRAP_LOCK") from None
+        return fd, lock_path, (opened.st_dev, opened.st_ino), parent_lock, using_parent
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def closed_window(executable, profile, poll_interval=CLOSED_POLL_SECONDS):
+    """Hold Desktop's bootstrap lock and continuously watch processes while closed."""
+    fd, lock_path, identity, parent_lock, using_parent = _open_bootstrap_lock(profile)
+    stop = threading.Event()
+    guard_lock = threading.Lock()
+    state = {"saw_desktop": False, "error": None}
+
+    def check_lock_intact():
+        try:
+            endpoint = _lstat_or_none(lock_path)
+            parent_appeared = not using_parent and _lstat_or_none(parent_lock) is not None
+        except OSError:
+            raise Failed("RESTART_BOOTSTRAP_LOCK", "Mobile signature restart check failed: BOOTSTRAP_LOCK") from None
+        require(endpoint is not None and stat.S_ISREG(endpoint.st_mode)
+                and (endpoint.st_dev, endpoint.st_ino) == identity
+                and endpoint.st_uid == os.getuid() and not (endpoint.st_mode & 0o077)
+                and not parent_appeared, "BOOTSTRAP_LOCK")
+
+    def sample(code=None, require_watcher=False):
+        with guard_lock:
+            if state["error"] is not None:
+                if code is not None:
+                    raise state["error"]
+                return
+            if state["saw_desktop"]:
+                if code is not None:
+                    raise Failed("RESTART_" + code, "Mobile signature restart check failed: " + code)
+                return
+            if require_watcher:
+                require(watcher.is_alive(), code)
+            try:
+                check_lock_intact()
+                pid = processes(executable, profile)
+            except BaseException as error:
+                state["error"] = error
+                stop.set()
+                if code is not None:
+                    raise
+                return
+            if pid is not None:
+                state["saw_desktop"] = True
+                stop.set()
+                if code is not None:
+                    raise Failed("RESTART_" + code, "Mobile signature restart check failed: " + code)
+
+    def watch():
+        while not stop.wait(poll_interval):
+            sample()
+
+    class Guard:
+        def check(self, code):
+            sample(code, require_watcher=True)
+
+    watcher = threading.Thread(target=watch, name="mobile-restart-closed-watch", daemon=True)
+    try:
+        sample("DESKTOP_CLOSED_UNSIGNED")
+        watcher.start()
+        yield Guard()
+    finally:
+        stop.set()
+        if watcher.is_alive():
+            watcher.join(timeout=2)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def proposal(db, txid):
     try:
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
@@ -201,6 +316,7 @@ def require_single_primary(wallet, fingerprint):
 
 def review_proposal(raw, descriptor, args):
     Descriptor, PSBT, Tx, TxOut, parse, bip143, _ = references()
+    from bip380.key import KeyPathKind
     try:
         stream = io.BytesIO(raw)
         psbt = PSBT().deserialize(stream)
@@ -208,7 +324,12 @@ def review_proposal(raw, descriptor, args):
                 and len(psbt.o) in (1, 2), "TRANSACTION")
         wallet = Descriptor.from_str(descriptor)
         signer = require_single_primary(wallet, args.fingerprint)
-        receive, change = wallet.singlepath_descriptors()[:2]
+        singlepaths = wallet.singlepath_descriptors()
+        require(signer.path is not None and signer.path.kind == KeyPathKind.WILDCARD_UNHARDENED
+                and len(signer.path.paths) == 2 and len(singlepaths) == 2
+                and signer.path.paths[0] != signer.path.paths[1]
+                and all(step < 0x80000000 for branch in signer.path.paths for step in branch), "PRIMARY_POLICY")
+        receive, change = singlepaths
         receive.derive(args.receive_index)
         change.derive(args.change_index)
         out_scripts = {bytes(receive.script_pubkey), bytes(change.script_pubkey)}
@@ -225,16 +346,17 @@ def review_proposal(raw, descriptor, args):
         require(0 < fee <= args.max_fee_sats, "FEE")
         matches = []
         for pubkey, origin in p[6].items():
-            if origin[:4].hex() != args.fingerprint:
+            if len(origin) < 4 or (len(origin) - 4) % 4 != 0 or origin[:4].hex() != args.fingerprint:
                 continue
             path = list(struct.unpack("<" + "I" * ((len(origin) - 4) // 4), origin[4:]))
             prefix = signer.origin.path
             suffix = path[len(prefix):]
-            if (path[:len(prefix)] != prefix or len(suffix) != 2 or suffix[0] not in (0, 1)
+            if (path[:len(prefix)] != prefix or len(suffix) < 2 or suffix[-1] >= 0x80000000
                     or suffix[:-1] not in signer.path.paths or signer.key.get_pubkey_from_path(suffix) != pubkey):
                 continue
-            source = wallet.singlepath_descriptors()[suffix[0]]
-            source.derive(suffix[1])
+            branch = signer.path.paths.index(suffix[:-1])
+            source = wallet.singlepath_descriptors()[branch]
+            source.derive(suffix[-1])
             if witness.scriptPubKey == bytes(source.script_pubkey) and script == bytes(source.script_sighash):
                 matches.append(pubkey)
         require(len(matches) == 1, "DESCRIPTOR_SIGNER")
@@ -317,23 +439,27 @@ def run(args, journal):
           file=sys.stderr, flush=True)
     wait_for(deadline, lambda: True if processes(executable, profile) is None else None,
              "Desktop did not exit before the deadline.")
-    require(private_read(reference) == entry_bytes and proposal(db, args.txid) == (baseline, descriptor)
-            and not submitted() and processes(executable, profile) is None, "DESKTOP_CLOSED_UNSIGNED")
-    journal.artifact("closed_unsigned", {"desktop_running": False, "submissions": 0})
-    print("Desktop is closed and Connect still has zero signatures. Approve the matching request on the emulator.",
-          file=sys.stderr, flush=True)
+    with closed_window(executable, profile) as closed:
+        require(private_read(reference) == entry_bytes and proposal(db, args.txid) == (baseline, descriptor)
+                and not submitted(), "DESKTOP_CLOSED_UNSIGNED")
+        closed.check("DESKTOP_CLOSED_UNSIGNED")
+        journal.artifact("closed_unsigned", {"desktop_running": False, "submissions": 0})
+        print("Desktop is closed and Connect still has zero signatures. Approve the matching request on the emulator.",
+              file=sys.stderr, flush=True)
 
-    def signed_while_closed():
-        require(processes(executable, profile) is None, "EARLY_RESTART")
-        ready = submitted()
-        require(processes(executable, profile) is None, "EARLY_RESTART")
-        return True if ready else None
+        def signed_while_closed():
+            closed.check("EARLY_RESTART")
+            ready = submitted()
+            closed.check("EARLY_RESTART")
+            return True if ready else None
 
-    wait_for(deadline, signed_while_closed, "No completed emulator submission was observed while Desktop was closed.")
-    emulator(args, binding)
-    require(private_read(reference) == entry_bytes and proposal(db, args.txid) == (baseline, descriptor)
-            and processes(executable, profile) is None, "DRAFT_BEFORE_RESTART")
-    journal.artifact("submitted_while_closed", {"desktop_running": False, "submissions": 1})
+        wait_for(deadline, signed_while_closed, "No completed emulator submission was observed while Desktop was closed.")
+        emulator(args, binding)
+        closed.check("DRAFT_BEFORE_RESTART")
+        require(private_read(reference) == entry_bytes and proposal(db, args.txid) == (baseline, descriptor),
+                "DRAFT_BEFORE_RESTART")
+        closed.check("DRAFT_BEFORE_RESTART")
+        journal.artifact("submitted_while_closed", {"desktop_running": False, "submissions": 1})
     command("/usr/bin/open", "-n", str(app), "--args", "--datadir", str(profile), "--testnet4")
     print("Desktop restarted. Unlock the disposable Cube and open the original proposal. The runner checks the saved signature automatically.",
           file=sys.stderr, flush=True)

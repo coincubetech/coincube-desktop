@@ -27,10 +27,13 @@ remain separate. The COINCUBE Mobile steps operate the actual iPhone interface.
 
 Use the strict runner's sign-only restart scenario with an ordinary Bitcoin
 Testnet4 Vault provisioned for a disposable Android emulator. Use a signed
-Desktop build containing #295 and its own private data directory. Launch
-Desktop with `--datadir <profile> --testnet4`, open the disposable Vault and
-save a fresh unsigned self-transfer. From the draft's signing view request
-the 1-of-1 signature from the emulator's enrolled Connect signer.
+Desktop build containing #295 and a private data directory (`QA_PROFILE`) that
+is an absolute, resolved, owner-only (mode 700) directory outside `~/Library`
+(and not `~`). Launch Desktop with `--datadir <profile> --testnet4`, open the
+disposable Vault and save a fresh unsigned self-transfer with exactly one input
+and a fee not exceeding `--max-fee-sats` (500 sats in the example below). From
+the draft's signing view request the 1-of-1 signature from the emulator's
+enrolled Connect signer.
 
 ```sh
 tests/e2e/run --qa-mobile-restart \
