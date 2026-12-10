@@ -313,6 +313,7 @@ fn style_tile<'a>(
 ) -> Element<'a, Message> {
     let selected = cache.cube_mark_style == style;
     let content = Column::new()
+        .width(Length::Fill)
         .spacing(6)
         .align_x(Alignment::Center)
         .push(cube_mark::cube_mark(
