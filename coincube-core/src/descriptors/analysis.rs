@@ -117,9 +117,10 @@ pub fn keys_have_hardened_account_boundary(descriptor: &super::CoincubeDescripto
         !origin.is_master()
             && origin.into_iter().all(bip32::ChildNumber::is_hardened)
             && usize::from(xkey.depth) == origin.len()
-            // The xpub records its own last derivation step: it must be the
-            // origin's last (hardened) step, so a mislabeled origin cannot
-            // pass off an unhardened child as a hardened account.
+            // The xpub records its own last derivation step: it must agree
+            // with the origin's last (hardened) step. This catches a
+            // mislabeled origin; it cannot detect a deliberately forged xpub,
+            // whose depth and child number are unauthenticated bytes.
             && origin.into_iter().last() == Some(&xkey.child_number)
             && derivations
                 .iter()
