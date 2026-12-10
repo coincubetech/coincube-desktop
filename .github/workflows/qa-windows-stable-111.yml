@@ -1,0 +1,208 @@
+name: Windows stable v1.1.1 installer QA
+
+on:
+  push:
+    branches: [codex/qa-windows-stable-111]
+
+permissions: {}
+
+jobs:
+  published-msi:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Identify clean Windows VM and download public MSI
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version), build $($os.BuildNumber), $($os.OSArchitecture)"
+          Write-Host "QA process session: $((Get-Process -Id $PID).SessionId)"
+          $bin = Join-Path $env:ProgramFiles 'COINCUBE\bin'
+          if (Test-Path $bin) { throw 'Existing COINCUBE installation detected' }
+          $qa = Join-Path $env:RUNNER_TEMP 'coincube-stable-111'
+          New-Item $qa -ItemType Directory | Out-Null
+          "QA_ROOT=$qa" >> $env:GITHUB_ENV
+          "QA_BIN=$bin" >> $env:GITHUB_ENV
+          $name = 'coincube-desktop-1.1.1-x86_64-pc-windows-msvc.msi'
+          $url = "https://github.com/coincubetech/coincube-desktop/releases/download/v1.1.1/$name"
+          "QA_MSI=$(Join-Path $qa $name)" >> $env:GITHUB_ENV
+          $env:QA_DOWNLOAD_URL = $url
+          $env:QA_DOWNLOAD_PATH = Join-Path $qa $name
+          $browserTest = @'
+          import os
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+
+          path = Path(os.environ["QA_DOWNLOAD_PATH"])
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch(channel="msedge")
+              page = browser.new_page(accept_downloads=True)
+              page.goto("about:blank")
+              link = page.get_by_role("link", name="Download")
+              page.evaluate("""url => {
+                  const link = document.createElement('a');
+                  link.textContent = 'Download';
+                  link.href = url;
+                  document.body.appendChild(link);
+              }""", os.environ["QA_DOWNLOAD_URL"])
+              with page.expect_download(timeout=90000) as download:
+                  link.click()
+              artifact = download.value
+              # Move within the volume so any browser-written NTFS streams survive.
+              artifact.path().replace(path)
+              browser.close()
+          '@
+          $browserCheck = Join-Path $qa 'download.py'
+          Set-Content -Path $browserCheck -Value $browserTest -Encoding utf8
+          $previous = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          try {
+            python -m pip install --quiet --disable-pip-version-check playwright==1.56.1
+            if ($LASTEXITCODE -eq 0) { python $browserCheck }
+          } finally {
+            $PSNativeCommandUseErrorActionPreference = $previous
+          }
+          if (-not (Test-Path $env:QA_DOWNLOAD_PATH)) {
+            Write-Warning 'Edge download failed. Falling back to an HTTPS download for the installer checks.'
+            Invoke-WebRequest -Uri $url -OutFile $env:QA_DOWNLOAD_PATH
+          } else {
+            Write-Host 'Public MSI downloaded by Microsoft Edge.'
+          }
+          $zone = Get-Content $env:QA_DOWNLOAD_PATH -Stream Zone.Identifier -ErrorAction SilentlyContinue
+          if ($zone -contains 'ZoneId=3') {
+            Write-Host 'MSI retains the Internet zone mark.'
+          } else {
+            Write-Warning 'MSI has no verified Internet zone mark. SmartScreen behavior remains untested.'
+          }
+          $hash = (Get-FileHash (Join-Path $qa $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '48a70e456fceeb2e3ef194bece30c7e282c5611c5474df8625d77fc1b8d49dd4') {
+            throw "Public MSI did not match the independently verified signed release manifest: $hash"
+          }
+          Write-Host "Published MSI SHA-256: $hash"
+      - name: Verify Windows trust and install the MSI
+        run: |
+          function Confirm-Publisher($path) {
+            $signature = Get-AuthenticodeSignature $path
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+              throw "Invalid or untimestamped Windows signature for ${path}: $($signature.Status) $($signature.StatusMessage)"
+            }
+            $publisher = $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
+            if ($publisher -cne 'COINCUBE TECHNOLOGY LLC') { throw "Unexpected publisher: $publisher" }
+            Write-Host "$(Split-Path $path -Leaf): Valid, timestamped, $publisher"
+          }
+          Confirm-Publisher $env:QA_MSI
+          $log = Join-Path $env:QA_ROOT 'install.log'
+          $install = Start-Process msiexec.exe -ArgumentList "/i `"$env:QA_MSI`" /qn /norestart /l*v `"$log`"" -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            Get-Content $log -Tail 60
+            throw "Windows Installer exited $($install.ExitCode)"
+          }
+          foreach ($name in 'coincube.exe', 'coincube-spark-bridge.exe', 'coincube-mcp.exe') {
+            Confirm-Publisher (Join-Path $env:QA_BIN $name)
+          }
+          $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object { $_.DisplayName -like 'COINCUBE*' -and $_.DisplayVersion -eq '1.1.1' }
+          if (-not $entry) { throw 'Windows did not register COINCUBE 1.1.1' }
+          Write-Host 'Windows Installer returned 0 and registered COINCUBE 1.1.1.'
+          "QA_INSTALLED=1" >> $env:GITHUB_ENV
+      - name: Launch the installed app and check its main window
+        if: ${{ !cancelled() && env.QA_INSTALLED == '1' }}
+        run: |
+          $data = Join-Path $env:QA_ROOT 'desktop-profile'
+          New-Item $data -ItemType Directory | Out-Null
+          $stderr = Join-Path $env:QA_ROOT 'desktop-stderr.txt'
+          $app = Start-Process (Join-Path $env:QA_BIN 'coincube.exe') -ArgumentList "--datadir `"$data`"" -RedirectStandardError $stderr -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            do {
+              Start-Sleep -Seconds 1
+              $app.Refresh()
+              if ($app.HasExited) { throw "Desktop quit during startup with exit code $($app.ExitCode)" }
+            } until ($app.MainWindowHandle -ne 0 -or [DateTime]::UtcNow -ge $deadline)
+            if ($app.MainWindowHandle -eq 0) { throw "Desktop process is alive in session $($app.SessionId) but no main window was observed." }
+            $null = $app.WaitForInputIdle(10000)
+            Start-Sleep -Seconds 5
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowHandle -eq 0 -or -not $app.Responding) {
+              throw 'Desktop main window did not stay responsive.'
+            }
+            Write-Host "Responsive Desktop window: '$($app.MainWindowTitle)' in session $($app.SessionId)"
+          } finally {
+            if (-not $app.HasExited) {
+              if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(5000)) { $app.Kill() }
+            }
+            if (Test-Path $stderr) { Get-Content $stderr -Tail 35 }
+          }
+      - name: Exercise the installed Spark bridge over STDIO
+        if: ${{ !cancelled() && env.QA_INSTALLED == '1' }}
+        run: |
+          $start = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:QA_BIN 'coincube-spark-bridge.exe'))
+          $start.UseShellExecute = $false
+          $start.RedirectStandardInput = $true
+          $start.RedirectStandardOutput = $true
+          $start.RedirectStandardError = $true
+          $bridge = [System.Diagnostics.Process]::Start($start)
+          try {
+            $bridge.StandardInput.WriteLine('{"type":"request","id":1,"method":"get_info","params":{}}')
+            $request = $bridge.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(15)).GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($request.type -cne 'response' -or $request.id -ne 1 -or $request.err.kind -cne 'not_connected') {
+              throw 'Spark bridge did not return the expected pre-initialization response.'
+            }
+            $bridge.StandardInput.WriteLine('{"type":"request","id":2,"method":"shutdown"}')
+            $response = $bridge.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(15)).GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($response.type -cne 'response' -or $response.id -ne 2 -or $response.ok.kind -cne 'shutdown') {
+              throw 'Spark bridge did not acknowledge protocol shutdown.'
+            }
+            $bridge.StandardInput.Close()
+            if (-not $bridge.WaitForExit(10000) -or $bridge.ExitCode -ne 0) { throw 'Spark bridge did not exit cleanly.' }
+            Write-Host 'Spark bridge started, handled requests, and exited cleanly. SDK connection was outside this offline check.'
+          } finally {
+            if (-not $bridge.HasExited) { $bridge.Kill() }
+            $bridge.Dispose()
+          }
+      - name: Exercise installed local MCP over STDIO and a Windows named pipe
+        if: ${{ !cancelled() && env.QA_INSTALLED == '1' }}
+        run: |
+          $deadline = [TimeSpan]::FromSeconds(12)
+          $nonce = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+          $credential = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+          $pipeName = "coincube-mcp-$PID-$nonce"
+          $pipe = [System.IO.Pipes.NamedPipeServerStream]::new($pipeName, 'InOut', 1, 'Byte', 'Asynchronous')
+          $start = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:QA_BIN 'coincube-mcp.exe'))
+          $start.UseShellExecute = $false
+          $start.RedirectStandardInput = $true
+          $start.RedirectStandardOutput = $true
+          $start.RedirectStandardError = $true
+          $start.Environment['COINCUBE_MCP_SOCKET'] = "\\.\pipe\$pipeName"
+          $start.Environment['COINCUBE_MCP_CREDENTIAL'] = $credential
+          $mcp = [System.Diagnostics.Process]::Start($start)
+          try {
+            $mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"qa","version":"1"}}}')
+            $initial = $mcp.StandardOutput.ReadLineAsync().WaitAsync($deadline).GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($initial.id -ne 1 -or $initial.result.serverInfo.name -cne 'coincube-mcp') { throw 'MCP initialization failed.' }
+            $mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+            $mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+            $tools = $mcp.StandardOutput.ReadLineAsync().WaitAsync($deadline).GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($tools.id -ne 2 -or 'coincube_list_wallets' -cnotin $tools.result.tools.name) { throw 'MCP wallet tool missing.' }
+            $mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coincube_list_wallets","arguments":{}}}')
+            $pipe.WaitForConnectionAsync().WaitAsync($deadline).GetAwaiter().GetResult()
+            $reader = [System.IO.StreamReader]::new($pipe)
+            $writer = [System.IO.StreamWriter]::new($pipe, [System.Text.UTF8Encoding]::new($false))
+            $wire = $reader.ReadLineAsync().WaitAsync($deadline).GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($wire.credential -cne $credential -or $wire.request.operation -cne 'List') { throw 'Unexpected named-pipe request.' }
+            $writer.Write('{"Ok":{"kind":"List","data":{"wallets":[{"wallet_id":"windows-installer-qa","display_name":"Fixture","wallet_type":"vault","network":"regtest"}]}}}' + "`n")
+            $writer.Flush()
+            $result = $mcp.StandardOutput.ReadLineAsync().WaitAsync($deadline).GetAwaiter().GetResult() | ConvertFrom-Json
+            if ($result.id -ne 3 -or $result.result.structuredContent.wallets[0].wallet_id -cne 'windows-installer-qa') {
+              throw 'MCP did not return the fixture wallet over STDIO.'
+            }
+            $mcp.StandardInput.Close()
+            if (-not $mcp.WaitForExit(8000) -or $mcp.ExitCode -ne 0) { throw 'MCP adapter did not exit cleanly.' }
+            Write-Host 'MCP initialized, listed tools, and returned the fixture wallet through authenticated Windows named-pipe IPC.'
+          } finally {
+            if (-not $mcp.HasExited) { $mcp.Kill() }
+            $mcp.Dispose()
+            $pipe.Dispose()
+          }
