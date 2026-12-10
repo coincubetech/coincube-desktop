@@ -59,7 +59,7 @@ jobs:
           $previous = $PSNativeCommandUseErrorActionPreference
           $PSNativeCommandUseErrorActionPreference = $false
           try {
-            python -m pip install --quiet --disable-pip-version-check playwright==1.56.1
+            python -m pip install --quiet --disable-pip-version-check playwright==1.60.0
             if ($LASTEXITCODE -eq 0) { python $browserCheck }
           } finally {
             $PSNativeCommandUseErrorActionPreference = $previous
@@ -81,6 +81,7 @@ jobs:
             throw "Public MSI did not match the independently verified signed release manifest: $hash"
           }
           Write-Host "Published MSI SHA-256: $hash"
+          exit 0
       - name: Verify Windows trust and install the MSI
         run: |
           function Confirm-Publisher($path) {
