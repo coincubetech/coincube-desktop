@@ -1300,10 +1300,12 @@ pub(super) fn details_svg(network: ChainId, light: bool, text: FaceText<'_>) -> 
     let _ = write!(
         svg,
         "<text x=\"28\" y=\"389\" font-size=\"12\" fill=\"{muted}\">Next step · {}</text></svg>",
-        if text.passkey {
+        if !text.passkey {
+            "PIN prompt"
+        } else if crate::feature_flags::passkey_platform_supported() {
             "Passkey prompt"
         } else {
-            "PIN prompt"
+            coincube_ui::locale::copy(super::launcher_presenter::NEEDS_MACOS_15)
         }
     );
     svg

@@ -48,6 +48,12 @@ jobs:
     # LTO release build + codesign/notarize; a healthy leg is well under this.
     timeout-minutes: 150
 
+    # Each macOS leg's minimum (matrix.macos_min) overrides the 15.0 default
+    # in .cargo/config.toml for Cargo, rustc and native dependency builds.
+    # Empty on Linux, where it is not read.
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
+
     strategy:
       matrix:
         include:
@@ -61,12 +67,16 @@ jobs:
             target: aarch64-apple-darwin
             platform: macos
             arch: arm64
+            macos_min: "15.0"
 
           # macOS Intel: run the signed artifacts natively before publishing.
           - os: macos-15-intel
             target: x86_64-apple-darwin
             platform: macos
             arch: x64
+            # Intel Macs stop at macOS 14; passkeys need 15, so this build
+            # runs PIN-only there (prf_supported() is false at runtime).
+            macos_min: "14.0"
 
     steps:
       - name: Checkout
@@ -222,6 +232,9 @@ jobs:
         run: |
           unzip contrib/release/macos/_coincube.zip
           sed -i '' "s/VERSION_PLACEHOLDER/${{ env.COINCUBE_VERSION }}/g" COINCUBE.app/Contents/Info.plist
+          # The template declares 15.0; stamp this leg's minimum so the bundle
+          # and its binaries agree (14.0 Intel, 15.0 Apple Silicon).
+          /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $MACOSX_DEPLOYMENT_TARGET" COINCUBE.app/Contents/Info.plist
 
           # Guard the checked-in bundle template before anything is copied
           # into it. A wrong CFBundleIdentifier desyncs the keychain access
@@ -288,7 +301,7 @@ jobs:
 
       - name: Verify macOS deployment targets
         if: matrix.platform == 'macos'
-        run: contrib/release/macos/check-deployment-target.sh COINCUBE.app
+        run: contrib/release/macos/check-deployment-target.sh COINCUBE.app "${{ matrix.macos_min }}"
 
       - name: Sign macOS app
         if: matrix.platform == 'macos'

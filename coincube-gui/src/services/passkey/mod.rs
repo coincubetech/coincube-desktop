@@ -83,6 +83,13 @@ pub const CEREMONY_BASE_URL: &str = non_empty_or(
 /// path on, an unset or empty RP id fails the build instead.
 pub const RP_ID: &str = non_empty_or(option_env!("COINCUBE_PASSKEY_RP_ID"), "localhost");
 
+/// Why a passkey Cube can't be opened on a Mac without the passkey PRF API
+/// (macOS 14). The launcher's open refusal and
+/// [`PasskeyError::PlatformUnsupported`]'s unlock message are this one string.
+pub const PLATFORM_UNSUPPORTED_UNLOCK: &str = "This Cube unlocks with a passkey, and passkeys \
+     need macOS 15 or later. Open it on a Mac with macOS 15, or restore it here from your \
+     Recovery Kit and its recovery password. The Cube itself is fine.";
+
 /// Errors that can occur during a passkey ceremony.
 ///
 /// # Invariant I12
@@ -115,11 +122,17 @@ pub enum PasskeyError {
     InvalidPrfOutput,
     /// The user cancelled the ceremony.
     Cancelled,
-    /// The PRF extension is not supported on this platform, or the credential
-    /// that answered was registered without it. Never derive a seed from
-    /// anything else in this case: it would produce a valid-looking wallet that
-    /// is not the user's.
+    /// The passkey answered but returned no usable PRF output: the credential
+    /// was registered without it, or the authenticator does not support it.
+    /// Never derive a seed from anything else in this case: it would produce a
+    /// valid-looking wallet that is not the user's.
     PrfNotSupported,
+    /// This OS has no passkey PRF API at all (macOS 14, where the Intel build
+    /// runs; passkeys need macOS 15). Decided by
+    /// `services::passkey::macos::prf_supported()`, never by a version string.
+    /// Raised before any ceremony starts, so it says nothing about the passkey
+    /// or the Cube, only about this Mac.
+    PlatformUnsupported,
     /// This Cube's credential could not be offered — the Cube has no stored
     /// credential id, or the platform authenticator has no such passkey.
     ///
@@ -178,6 +191,7 @@ impl PasskeyError {
                  from your Recovery Kit and its recovery password."
                     .to_string()
             }
+            Self::PlatformUnsupported => PLATFORM_UNSUPPORTED_UNLOCK.to_string(),
             Self::CredentialNotFound(_) => {
                 "This Mac couldn't find this Cube's passkey. Sign in to the Apple ID \
                  that created it (with iCloud Keychain on), or restore this Cube from \
@@ -247,6 +261,11 @@ impl PasskeyError {
                  create it with a PIN instead."
                     .to_string()
             }
+            Self::PlatformUnsupported => {
+                "Passkeys need macOS 15 or later, so this Cube can't be secured with one. \
+                 Your Cube was not created — create it with a PIN instead."
+                    .to_string()
+            }
             Self::CredentialNotFound(_) => {
                 "This Mac couldn't create a passkey. Check that you're signed in to your \
                  Apple ID with iCloud Keychain on, then try again — or create this Cube \
@@ -283,6 +302,10 @@ impl std::fmt::Display for PasskeyError {
             Self::InvalidPrfOutput => write!(f, "PRF output is not 32 bytes"),
             Self::Cancelled => write!(f, "Passkey ceremony was cancelled"),
             Self::PrfNotSupported => write!(f, "PRF extension is not supported on this platform"),
+            Self::PlatformUnsupported => write!(
+                f,
+                "this macOS has no passkey PRF API (passkeys need macOS 15 or later)"
+            ),
             Self::CredentialNotFound(detail) => {
                 write!(f, "This Cube's passkey was not available: {}", detail)
             }
@@ -570,6 +593,7 @@ mod tests {
         vec![
             PasskeyError::Cancelled,
             PasskeyError::PrfNotSupported,
+            PasskeyError::PlatformUnsupported,
             PasskeyError::CredentialNotFound("code 1004".to_string()),
             PasskeyError::AppIdentityMissing(
                 "The calling process does not have an application identifier.".to_string(),
@@ -684,6 +708,49 @@ mod tests {
             credential.registration_message()
         );
         assert_ne!(err.user_message(), credential.user_message());
+    }
+
+    /// macOS 14 has no passkey API. That is a fact about this Mac, not about
+    /// the passkey, so it keeps its own copy and never borrows
+    /// `PrfNotSupported`'s ("this passkey can't produce…").
+    #[test]
+    fn passkey_platform_unsupported_names_macos_15_not_the_passkey() {
+        let platform = PasskeyError::PlatformUnsupported;
+        assert_eq!(platform.user_message(), PLATFORM_UNSUPPORTED_UNLOCK);
+        assert_eq!(
+            platform.user_message(),
+            "This Cube unlocks with a passkey, and passkeys need macOS 15 or later. Open it \
+             on a Mac with macOS 15, or restore it here from your Recovery Kit and its \
+             recovery password. The Cube itself is fine."
+        );
+        assert_eq!(
+            platform.registration_message(),
+            "Passkeys need macOS 15 or later, so this Cube can't be secured with one. Your \
+             Cube was not created — create it with a PIN instead."
+        );
+        let prf = PasskeyError::PrfNotSupported;
+        assert_ne!(platform.user_message(), prf.user_message());
+        assert_ne!(platform.registration_message(), prf.registration_message());
+        assert!(!platform.user_message().contains("This passkey"));
+    }
+
+    /// Every string CDSK-42 added (macOS 14 passkey copy) has a Spanish entry
+    /// in `desktop.es.json`.
+    #[test]
+    fn passkey_macos_15_copy_has_spanish_entries() {
+        use coincube_ui::locale::{notice, render_in, Language};
+        for english in [
+            "Needs macOS 15".to_string(),
+            "Restore from Recovery Kit".to_string(),
+            PLATFORM_UNSUPPORTED_UNLOCK.to_string(),
+            PasskeyError::PlatformUnsupported.registration_message(),
+            "This Mac can't run the passkey check, because passkeys need macOS 15 or later, \
+             so this Cube was not deleted. Delete it from a Mac with macOS 15."
+                .to_string(),
+        ] {
+            let spanish = render_in(Language::Spanish, || notice(english.clone()));
+            assert_ne!(spanish, english, "no Spanish entry for {english:?}");
+        }
     }
 
     /// Cancelling is the most common failure and the one most likely to be

@@ -208,13 +208,68 @@ pub(super) fn lock_state(open: bool) -> &'static str {
     }
 }
 
-pub(super) fn unlock_prompt(cube: &crate::app::settings::CubeSettings) -> &'static str {
-    if cube.is_passkey_cube() {
+/// The Cube's next step on the launcher. `passkey_platform` is
+/// `feature_flags::passkey_platform_supported()`: without the passkey API
+/// (macOS 14) a passkey Cube reads "Needs macOS 15" instead.
+pub(super) fn unlock_prompt(
+    cube: &crate::app::settings::CubeSettings,
+    passkey_platform: bool,
+) -> &'static str {
+    if needs_newer_macos(cube, passkey_platform) {
+        localized_copy(NEEDS_MACOS_15)
+    } else if cube.is_passkey_cube() {
         "Passkey prompt"
     } else {
         "PIN prompt"
     }
 }
+
+/// The launcher hint for a passkey Cube on a Mac without the passkey API.
+pub(super) const NEEDS_MACOS_15: &str = "Needs macOS 15";
+
+/// A passkey Cube on a Mac whose OS has no passkey API (macOS 14). It stays
+/// selectable; its details explain why it won't open here and offer the
+/// Recovery Kit instead of Open.
+pub(super) fn needs_newer_macos(
+    cube: &crate::app::settings::CubeSettings,
+    passkey_platform: bool,
+) -> bool {
+    cube.is_passkey_cube() && !passkey_platform
+}
+
+/// The hint in the warn tone when it is "Needs macOS 15"; unchanged otherwise.
+fn prompt_tone<'a>(
+    text: iced::widget::Text<'a, theme::Theme>,
+    row: &launcher_catalog::LocalRow<'_>,
+) -> iced::widget::Text<'a, theme::Theme> {
+    if needs_newer_macos(row.cube, crate::feature_flags::passkey_platform_supported()) {
+        text.style(text_tone(design::Tone::Warn))
+    } else {
+        text
+    }
+}
+
+/// The message and the Restore action shown in place of Open for a passkey
+/// Cube on macOS 14, or `None` everywhere else.
+fn platform_refusal<'a>(
+    row: &launcher_catalog::LocalRow<'_>,
+) -> Option<(Element<'a, ViewMessage>, ViewMessage)> {
+    if !needs_newer_macos(row.cube, crate::feature_flags::passkey_platform_supported()) {
+        return None;
+    }
+    Some((
+        design::body(coincube_ui::locale::notice(
+            crate::services::passkey::PLATFORM_UNSUPPORTED_UNLOCK.to_string(),
+        ))
+        .style(text_tone(design::Tone::Warn))
+        .wrapping(Wrapping::WordOrGlyph)
+        .into(),
+        ViewMessage::RestoreFromRecoveryKit(row.cube.id.clone()),
+    ))
+}
+
+/// The Restore button's label.
+pub(super) const RESTORE_FROM_RECOVERY_KIT: &str = "Restore from Recovery Kit";
 
 fn text_tone(tone: design::Tone) -> impl Fn(&theme::Theme) -> iced::widget::text::Style {
     move |theme| theme::design::text::tone(theme, tone)
@@ -476,23 +531,45 @@ fn details<'a>(row: &launcher_catalog::LocalRow<'_>, light: bool) -> Element<'a,
         }));
     content = content.push(detail_line(
         localized_copy("Next step"),
-        design::body(unlock_prompt(row.cube)).into(),
+        prompt_tone(
+            design::body(unlock_prompt(
+                row.cube,
+                crate::feature_flags::passkey_platform_supported(),
+            )),
+            row,
+        )
+        .into(),
     ));
-    content = content.push(design::caption(localized_copy(
-        "The next screen checks access before this Cube opens.",
-    )));
+    // macOS 14 and a passkey Cube: say why it won't open here, and offer the
+    // Recovery Kit where Open was. The button keeps Open's id, so focus lands
+    // on the next step.
+    let (primary_label, primary_message) = match platform_refusal(row) {
+        Some((message, restore)) => {
+            content = content.push(message);
+            (localized_copy(RESTORE_FROM_RECOVERY_KIT), restore)
+        }
+        None => {
+            content = content.push(design::caption(localized_copy(
+                "The next screen checks access before this Cube opens.",
+            )));
+            (
+                localized_copy("Open"),
+                ViewMessage::RunCatalog(row.key.clone()),
+            )
+        }
+    };
     content = content.push(
         Row::new()
             .spacing(8)
             .push(
                 ActionButton::new(
                     launcher_catalog::details_open_id(&row.key),
-                    localized_copy("Open"),
+                    primary_label,
                     ActionKind::Primary,
                     focus,
                 )
                 .compact()
-                .on_press(ViewMessage::RunCatalog(row.key.clone())),
+                .on_press(primary_message),
             )
             .push(
                 ActionButton::new(
@@ -765,13 +842,20 @@ fn floor_details<'a>(
                 .into(),
             )
         }));
+    // macOS 14 and a passkey Cube: the reason, then Restore where Open was.
+    let refusal = platform_refusal(row);
+    let (primary_label, primary_message) = match &refusal {
+        Some((_, restore)) => (localized_copy(RESTORE_FROM_RECOVERY_KIT), restore.clone()),
+        None => ("Open", ViewMessage::RunFloorCatalog(row.key.clone())),
+    };
+    let facts = facts.push(refusal.map(|(message, _)| message));
     let actions = Row::new()
         .spacing(16)
         .align_y(Alignment::Center)
         .push(face_primary(
             launcher_catalog::details_open_id(&row.key),
-            "Open",
-            ViewMessage::RunFloorCatalog(row.key.clone()),
+            primary_label,
+            primary_message,
         ))
         .push(face_link(
             launcher_catalog::close_details_id(),
@@ -804,15 +888,18 @@ fn floor_details<'a>(
             .push(Space::new().height(Length::Fill))
             .push(actions)
             .push(Space::new().height(Length::Fixed(10.0)))
-            .push(face_words(
-                localized_format!(
-                    "Next step · {}",
-                    "Siguiente paso · {}",
-                    unlock_prompt(row.cube)
+            .push(prompt_tone(
+                face_words(
+                    localized_format!(
+                        "Next step · {}",
+                        "Siguiente paso · {}",
+                        unlock_prompt(row.cube, crate::feature_flags::passkey_platform_supported())
+                    ),
+                    12.0,
+                    font::REGULAR,
+                    true,
                 ),
-                12.0,
-                font::REGULAR,
-                true,
+                row,
             )),
     )
     .width(Length::Fixed(420.0))
@@ -1315,15 +1402,17 @@ fn floor_slot<'a>(
     dimmed: bool,
     closes_face: bool,
 ) -> Element<'a, ViewMessage> {
+    let passkey_platform = crate::feature_flags::passkey_platform_supported();
     let label = Container::new(floor_label(
         &launcher_catalog::PeerMark::Local(row.mark_seed.clone(), row.mark_style),
         &row.name,
         if row.actionable {
-            unlock_prompt(row.cube)
+            unlock_prompt(row.cube, passkey_platform)
         } else {
             localized_copy("Unavailable on this network")
         },
         dimmed,
+        row.actionable && needs_newer_macos(row.cube, passkey_platform),
     ))
     .width(Length::Fill)
     .center_x(Length::Fill);
@@ -1374,6 +1463,7 @@ fn floor_label<'a, M: 'static>(
     name: &str,
     state: &'static str,
     dimmed: bool,
+    warn: bool,
 ) -> Row<'a, M> {
     let avatar: Element<'a, M> = match mark {
         launcher_catalog::PeerMark::Local(seed, style) => {
@@ -1398,11 +1488,15 @@ fn floor_label<'a, M: 'static>(
                 theme.colors.shell.ink
             }),
         });
-    let state = iced::widget::text(state)
-        .size(13)
-        .style(|theme: &theme::Theme| iced::widget::text::Style {
+    // "Needs macOS 15" takes the warn tone; every other state stays muted.
+    let state = iced::widget::text(state).size(13);
+    let state = if warn {
+        state.style(text_tone(design::Tone::Warn))
+    } else {
+        state.style(|theme: &theme::Theme| iced::widget::text::Style {
             color: Some(theme.colors.shell.muted),
-        });
+        })
+    };
     Row::new()
         .spacing(8)
         .align_y(Alignment::Center)
@@ -2574,7 +2668,14 @@ fn floor_stage_labels<'a, M: 'a + 'static>(
         let label: Element<'a, M> = if selected {
             Space::new().into()
         } else {
-            floor_label(&peer.mark, &peer.name, peer.status, true).into()
+            floor_label(
+                &peer.mark,
+                &peer.name,
+                peer.status,
+                true,
+                peer.status == localized_copy(NEEDS_MACOS_15),
+            )
+            .into()
         };
         let covered = launcher_scene::overlaps(
             launcher_scene::bounds(
@@ -3806,6 +3907,7 @@ mod tests {
     #[test]
     fn cube_face_shows_unlock_route_without_inventing_backup_status() {
         use launcher_scene::{rest_face_svg, Face};
+        let _platform = crate::feature_flags::test_override::passkey_platform(true);
         let mut cube = crate::app::settings::CubeSettings::new_with_raw_id(
             "fixture".into(),
             "Fixture".into(),
@@ -3815,7 +3917,9 @@ mod tests {
         let attention = "M12 7.5v5.5";
         // No kit and no confirmed recovery phrase: the one warning.
         let no_kit = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
-        assert_eq!(unlock_prompt(&cube), "PIN prompt");
+        assert_eq!(unlock_prompt(&cube, true), "PIN prompt");
+        // A PIN Cube's hint does not depend on the passkey API.
+        assert_eq!(unlock_prompt(&cube, false), "PIN prompt");
         assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
         assert_eq!(launcher_gpu::marks(&cube).backup, BackupMark::Attention);
         assert!(no_kit.contains(lock) && no_kit.contains(attention));
@@ -3843,7 +3947,9 @@ mod tests {
             label: None,
         });
         let passkey = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
-        assert_eq!(unlock_prompt(&cube), "Passkey prompt");
+        assert_eq!(unlock_prompt(&cube, true), "Passkey prompt");
+        // macOS 14: no passkey API, so the hint names the requirement.
+        assert_eq!(unlock_prompt(&cube, false), "Needs macOS 15");
         assert!(!passkey.contains(lock));
     }
 
@@ -4037,8 +4143,147 @@ mod tests {
         }
     }
 
+    fn home_with_passkey_travel() -> Home {
+        let mut home = home_with_cubes();
+        if let super::super::State::Cubes { cubes, .. } = &mut home.state {
+            cubes[1].passkey_metadata = Some(crate::app::settings::PasskeyMetadata {
+                credential_id: "fixture".into(),
+                rp_id: "example.test".into(),
+                created_at: 0,
+                label: None,
+            });
+        }
+        home
+    }
+
+    /// macOS 14 (passkey API stubbed off), floor: the passkey Cube says
+    /// "Needs macOS 15", its face explains why and offers Restore where Open
+    /// was, and Restore sends the existing `RestoreFromRecoveryKit` for it.
+    #[test]
+    fn launcher_passkey_cube_without_passkey_api_needs_macos_15_and_offers_restore() {
+        let _platform = crate::feature_flags::test_override::passkey_platform(false);
+        let mut home = home_with_passkey_travel();
+        home.catalog.mode = LauncherMode::Cubes;
+        // Add outer PIN peers so a dimmed peer label stays uncovered beside
+        // Travel's open face, matching `selected_floor_keeps_a_real_cube_and_its_peers_reachable`.
+        if let super::super::State::Cubes { cubes, .. } = &mut home.state {
+            for name in ["Studio", "Lab"] {
+                cubes.push(crate::app::settings::CubeSettings::new_with_raw_id(
+                    name.to_lowercase(),
+                    name.into(),
+                    ChainId::Bitcoin,
+                ));
+            }
+        }
+        let selected = CubeCatalogKey {
+            chain: ChainId::Bitcoin,
+            cube_id: "second".into(),
+        };
+        let mounted = capture::inspect_full_window(
+            "cdsk42-floor-needs-macos-15",
+            floor_body(&home),
+            (1440, 900),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(mounted.contains("Needs macOS 15"));
+        assert!(!mounted.contains("Passkey prompt"));
+        assert!(mounted.contains(RESTORE_FROM_RECOVERY_KIT));
+        assert!(mounted.contains(crate::services::passkey::PLATFORM_UNSUPPORTED_UNLOCK));
+        // The PIN peer keeps its own hint.
+        assert!(mounted.contains("PIN prompt"));
+        assert!(mounted.has_focus(launcher_catalog::details_open_id(&selected)));
+
+        let restore = capture::activate(
+            floor_body(&home),
+            launcher_catalog::details_open_id(&selected),
+            (1440, 900),
+            false,
+        );
+        assert!(
+            matches!(
+                restore.as_slice(),
+                [ViewMessage::RestoreFromRecoveryKit(uuid)] if uuid == "second"
+            ),
+            "{:?}",
+            restore
+        );
+    }
+
+    /// The same Cube in the List: the row's details say "Needs macOS 15",
+    /// carry the explanation, and Restore emits `RestoreFromRecoveryKit`.
+    #[test]
+    fn launcher_list_passkey_cube_without_passkey_api_offers_restore() {
+        let _platform = crate::feature_flags::test_override::passkey_platform(false);
+        let home = home_with_passkey_travel();
+        let selected = CubeCatalogKey {
+            chain: ChainId::Bitcoin,
+            cube_id: "second".into(),
+        };
+        let mounted = capture::inspect_full_window(
+            "cdsk42-list-needs-macos-15",
+            list_body(&home),
+            (1440, 900),
+            "light",
+            theme::Theme::light(),
+        );
+        assert!(mounted.contains("Needs macOS 15"));
+        assert!(!mounted.contains("Passkey prompt"));
+        assert!(mounted.contains(RESTORE_FROM_RECOVERY_KIT));
+        assert!(mounted.contains(crate::services::passkey::PLATFORM_UNSUPPORTED_UNLOCK));
+        assert!(!mounted.contains("The next screen checks access before this Cube opens."));
+        let restore = capture::activate(
+            list_body(&home),
+            launcher_catalog::details_open_id(&selected),
+            (1440, 900),
+            false,
+        );
+        assert!(
+            matches!(
+                restore.as_slice(),
+                [ViewMessage::RestoreFromRecoveryKit(uuid)] if uuid == "second"
+            ),
+            "{:?}",
+            restore
+        );
+    }
+
+    /// With the passkey API (macOS 15+) the same Cube is unchanged: "Passkey
+    /// prompt" and Open, no Restore and no macOS message.
+    #[test]
+    fn launcher_passkey_cube_with_passkey_api_is_unchanged() {
+        let _platform = crate::feature_flags::test_override::passkey_platform(true);
+        let home = home_with_passkey_travel();
+        let selected = CubeCatalogKey {
+            chain: ChainId::Bitcoin,
+            cube_id: "second".into(),
+        };
+        let mounted = capture::inspect_full_window(
+            "cdsk42-list-passkey-prompt",
+            list_body(&home),
+            (1440, 900),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(mounted.contains("Passkey prompt"));
+        assert!(!mounted.contains("Needs macOS 15"));
+        assert!(!mounted.contains(RESTORE_FROM_RECOVERY_KIT));
+        let open = capture::activate(
+            list_body(&home),
+            launcher_catalog::details_open_id(&selected),
+            (1440, 900),
+            false,
+        );
+        assert!(
+            matches!(open.as_slice(), [ViewMessage::RunCatalog(key)] if key == &selected),
+            "{:?}",
+            open
+        );
+    }
+
     #[test]
     fn selected_floor_keeps_a_real_cube_and_its_peers_reachable() {
+        let _platform = crate::feature_flags::test_override::passkey_platform(true);
         let mut home = home_with_cubes();
         home.catalog.mode = LauncherMode::Cubes;
         if let super::super::State::Cubes { cubes, .. } = &mut home.state {

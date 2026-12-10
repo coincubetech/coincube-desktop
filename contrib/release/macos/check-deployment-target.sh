@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Check the actual packaged executables, not just the bundle's declaration.
+# The expected minimum is the second argument, 15.0 when omitted
+# (15.0 Apple Silicon, 14.0 Intel).
 set -euo pipefail
 
-app="${1:?usage: check-deployment-target.sh path/to/COINCUBE.app}"
-minimum=15.0
+app="${1:?usage: check-deployment-target.sh path/to/COINCUBE.app [minimum]}"
+minimum="${2:-15.0}"
 declared=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")
 if [ "$declared" != "$minimum" ]; then
     echo "bundle declares macOS $declared, expected $minimum" >&2
