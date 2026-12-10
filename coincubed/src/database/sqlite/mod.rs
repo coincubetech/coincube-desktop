@@ -4226,7 +4226,7 @@ CREATE TABLE labels (
             assert_eq!(conn.db_version(), DB_VERSION);
             // Migrating twice will be a no-op. No need to pass `bitcoin_txs` second time.
             maybe_apply_migration(&db_path, &[]).unwrap();
-            assert!(conn.db_version() == 10);
+            assert!(conn.db_version() == DB_VERSION);
 
             // Compare the `DbCoin`s with the expected values.
             let coins_post = conn.coins(&[], &[]);
