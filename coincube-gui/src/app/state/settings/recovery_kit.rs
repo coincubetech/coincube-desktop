@@ -479,6 +479,12 @@ pub struct RecoveryKit {
     /// `RecoveryProtectionMode::Both`; consumed in the `UploadResult` handler;
     /// cleared on `reset_flow`.
     pub also_phone_seal: bool,
+    /// "Both" protection mode: what the password upload stored
+    /// (`now_has_seed`, `now_has_descriptor`) before the chained phone seal
+    /// started, so the completion screen can report the union of both halves
+    /// once the phone half succeeds. Set only when the chain starts; taken by
+    /// the `PhoneSealResult` handler; cleared on `reset_flow`.
+    chained_password_halves: Option<(bool, bool)>,
 }
 
 impl RecoveryKit {
@@ -493,6 +499,7 @@ impl RecoveryKit {
             pin_attempt: None,
             nudge_on_next_status_load: false,
             also_phone_seal: false,
+            chained_password_halves: None,
         }
     }
 
@@ -503,6 +510,7 @@ impl RecoveryKit {
         self.pin.clear();
         self.pin_attempt = None;
         self.also_phone_seal = false;
+        self.chained_password_halves = None;
     }
 }
 
@@ -1031,6 +1039,7 @@ fn select_kit_protection(
         }
         RecoveryProtectionMode::Phone => {
             rk.also_phone_seal = false;
+            rk.chained_password_halves = None;
             start_phone_seal(
                 rk,
                 cache,
@@ -1090,9 +1099,25 @@ fn apply_phone_seal_result(
     if !matches!(rk.flow, RecoveryKitState::PhoneSealing { .. }) {
         return Task::none();
     }
+    // In "Both" mode the password half already uploaded; take what it
+    // stored so the completion screen reports both halves together.
+    let password_halves = rk.chained_password_halves.take();
     match res {
         Ok(outcome) => {
+            // End on the same "Recovery Kit backed up" screen the password
+            // path shows (CDSK-58). Dropping straight back to the card made
+            // the phone step look like it had failed, and the card's button
+            // reopened the chooser with "Use my phone" ready again. What the
+            // screen reports is what the seal actually stored, merged with the
+            // password half in "Both" mode.
+            let (password_seed, password_descriptor) = password_halves.unwrap_or((false, false));
+            let completed = RecoveryKitState::Completed {
+                updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                now_has_seed: outcome.has_seed || password_seed,
+                now_has_descriptor: outcome.has_descriptor || password_descriptor,
+            };
             rk.reset_flow();
+            rk.flow = completed;
             // The cached answer predates the seal. Until Connect answers again,
             // Settings and the Launcher both use the newly persisted record.
             rk.status = None;
@@ -1179,6 +1204,7 @@ fn apply_kit_upload_result(
             // the borrow before `start_phone_seal` reborrows `rk`).
             if rk.also_phone_seal {
                 rk.also_phone_seal = false;
+                rk.chained_password_halves = Some((now_has_seed, now_has_descriptor));
                 let (mode, mnemonic) = match &mut rk.flow {
                     RecoveryKitState::Uploading { pending } => {
                         (pending.mode, pending.mnemonic.take())
@@ -4353,6 +4379,200 @@ mod tests {
             Some(Holds::SeedAndDescriptor)
         );
         assert_eq!(after.recovery_kit_badge(), KitBadge::Full);
+    }
+
+    /// The "Last updated" time on a completion screen reached by a phone seal
+    /// is the seal's own time: RFC 3339, like the password path's, and now.
+    fn assert_backed_up_just_now(updated_at: &str) {
+        let at = chrono::DateTime::parse_from_rfc3339(updated_at)
+            .unwrap_or_else(|e| panic!("{:?} is not RFC 3339: {}", updated_at, e));
+        let age = chrono::Utc::now().signed_duration_since(at);
+        assert!(
+            age >= chrono::Duration::seconds(-5) && age <= chrono::Duration::seconds(60),
+            "backed-up time {} is not the time of the seal",
+            updated_at
+        );
+    }
+
+    #[test]
+    fn phone_seal_success_ends_on_completed_screen() {
+        // CDSK-58: "Use my phone" succeeded but dropped straight back to the
+        // card, whose button reopened the chooser with "Use my phone" ready
+        // again. It must end on the "Recovery Kit backed up" screen, reporting
+        // what the seal actually stored.
+        for (seed, descriptor) in [(true, true), (true, false), (false, true)] {
+            let saved = SavedCube::new(cube_with_vault());
+            let mut rk = RecoveryKit::new();
+            rk.flow = RecoveryKitState::PhoneSealing {
+                mode: RecoveryKitMode::Create,
+            };
+            saved.send(
+                &mut rk,
+                RecoveryKitMessage::PhoneSealResult(Ok(PhoneSealOutcome {
+                    has_seed: seed,
+                    has_descriptor: descriptor,
+                    descriptor_fingerprint: descriptor.then(|| "kc-fp".to_string()),
+                })),
+            );
+            match &rk.flow {
+                RecoveryKitState::Completed {
+                    updated_at,
+                    now_has_seed,
+                    now_has_descriptor,
+                } => {
+                    assert_eq!(
+                        (*now_has_seed, *now_has_descriptor),
+                        (seed, descriptor),
+                        "the screen reports what the seal stored"
+                    );
+                    assert_backed_up_just_now(updated_at);
+                }
+                other => panic!(
+                    "({}, {}): expected Completed, got {:?}",
+                    seed, descriptor, other
+                ),
+            }
+            assert!(!rk.also_phone_seal);
+            assert!(rk.chained_password_halves.is_none());
+            // The device record was still written, so the row that follows
+            // "Back to Settings" reads the phone copy even before Connect
+            // answers.
+            assert!(saved.saved().recovery_kit_connect_holds.is_some());
+
+            // "Back to Settings" leaves the wizard for the card.
+            saved.send(&mut rk, RecoveryKitMessage::DismissCompleted);
+            assert!(matches!(rk.flow, RecoveryKitState::None));
+        }
+    }
+
+    #[test]
+    fn both_mode_phone_seal_success_ends_on_completed_screen() {
+        // "Both": the password upload succeeds and chains the phone seal. Once
+        // the phone half succeeds, the wizard ends on the same completion
+        // screen, holding what either half stored.
+        let saved = SavedCube::new(cube_with_vault());
+        let mut rk = RecoveryKit::new();
+        rk.also_phone_seal = true;
+        rk.flow = RecoveryKitState::Uploading {
+            pending: sample_pending(),
+        };
+        saved.send(
+            &mut rk,
+            RecoveryKitMessage::UploadResult(Ok(RecoveryKitUploadOutcome {
+                updated_at: "2026-04-22T00:00:00Z".to_string(),
+                now_has_seed: true,
+                now_has_descriptor: false,
+                descriptor_fingerprint: None,
+            })),
+        );
+        // The chain went on to the phone half rather than ending on the
+        // password-only completion screen. (Signed out here, so its
+        // preflight stops it; the seal itself is driven below.)
+        assert!(!rk.also_phone_seal, "the chain was consumed");
+        assert!(!matches!(rk.flow, RecoveryKitState::Completed { .. }));
+        assert_eq!(rk.chained_password_halves, Some((true, false)));
+
+        rk.flow = RecoveryKitState::PhoneSealing {
+            mode: RecoveryKitMode::Create,
+        };
+        saved.send(
+            &mut rk,
+            RecoveryKitMessage::PhoneSealResult(Ok(PhoneSealOutcome {
+                has_seed: false,
+                has_descriptor: true,
+                descriptor_fingerprint: Some("kc-fp".to_string()),
+            })),
+        );
+        match &rk.flow {
+            RecoveryKitState::Completed {
+                updated_at,
+                now_has_seed,
+                now_has_descriptor,
+            } => {
+                assert!(*now_has_seed, "the password half stored the seed");
+                assert!(*now_has_descriptor, "the phone half stored the descriptor");
+                assert_backed_up_just_now(updated_at);
+            }
+            other => panic!("expected Completed, got {:?}", other),
+        }
+        assert!(rk.chained_password_halves.is_none());
+
+        // A later phone-only seal does not inherit the old password half.
+        rk.reset_flow();
+        rk.flow = RecoveryKitState::PhoneSealing {
+            mode: RecoveryKitMode::Rotate,
+        };
+        saved.send(
+            &mut rk,
+            RecoveryKitMessage::PhoneSealResult(Ok(PhoneSealOutcome {
+                has_seed: false,
+                has_descriptor: true,
+                descriptor_fingerprint: Some("kc-fp".to_string()),
+            })),
+        );
+        assert!(matches!(
+            rk.flow,
+            RecoveryKitState::Completed {
+                now_has_seed: false,
+                now_has_descriptor: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stale_phone_seal_result_leaves_flow_alone() {
+        // A seal result that lands after the user cancelled, finished, or
+        // started another flow must change nothing: no completion screen, no
+        // status reset, no settings write.
+        let stale_flows = || {
+            vec![
+                RecoveryKitState::None,
+                RecoveryKitState::ProtectionChoice {
+                    mode: RecoveryKitMode::Create,
+                    mnemonic: None,
+                    phone: PhoneKey::Absent,
+                    error: None,
+                },
+                RecoveryKitState::Completed {
+                    updated_at: "2026-04-22T00:00:00Z".to_string(),
+                    now_has_seed: true,
+                    now_has_descriptor: false,
+                },
+                RecoveryKitState::Error {
+                    message: "earlier failure".to_string(),
+                },
+            ]
+        };
+        for flow in stale_flows() {
+            let before_flow = format!("{:?}", flow);
+            let mut cube = cube_with_vault();
+            cube.recovery_kit_connect_holds = Some(settings::ConnectKitHolds::Nothing);
+            let saved = SavedCube::new(cube);
+            let mut rk = RecoveryKit::new();
+            rk.flow = flow;
+            rk.status = Some(status_complete());
+            let generation = rk.status_generation;
+            for res in [
+                Ok(PhoneSealOutcome {
+                    has_seed: true,
+                    has_descriptor: true,
+                    descriptor_fingerprint: Some("kc-fp".to_string()),
+                }),
+                Err("late failure".to_string()),
+            ] {
+                saved.send(&mut rk, RecoveryKitMessage::PhoneSealResult(res));
+                assert_eq!(format!("{:?}", rk.flow), before_flow);
+                assert!(rk.status.is_some(), "{}: status kept", before_flow);
+                assert_eq!(rk.status_generation, generation, "{}", before_flow);
+                assert_eq!(
+                    saved.saved().recovery_kit_connect_holds,
+                    Some(settings::ConnectKitHolds::Nothing),
+                    "{}: nothing persisted",
+                    before_flow
+                );
+            }
+        }
     }
 
     #[test]

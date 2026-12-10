@@ -4327,6 +4327,62 @@ mod tests {
     }
 
     #[test]
+    fn recovery_kit_row_shows_mobile_for_phone_only_status() {
+        // CDSK-58: after "Use my phone" and the status reload, Connect reports
+        // only the owner-self (phone) copy. The row must read it as a kit
+        // protected by Mobile, with nothing offering to create or set one up.
+        let ts = Some("2026-12-10T05:00:00Z");
+        let mut cache = signed_in_cache();
+        let cases = [
+            (
+                false,
+                status(false, false, None, Some(owner(&["seed"], ts))),
+            ),
+            (
+                true,
+                status(false, false, None, Some(owner(&["seed", "descriptor"], ts))),
+            ),
+        ];
+        for (has_vault, phone_only) in cases {
+            cache.has_vault = has_vault;
+            let overview = backup_overview(Some(&phone_only));
+            assert!(overview.password.is_none() && overview.keychain.is_some());
+            let card = recovery_kit_card_state(&overview, has_vault, false, true);
+            assert_eq!(card.title, "Recovery Kit backed up", "vault: {}", has_vault);
+            assert_eq!(card.primary_mode, RecoveryKitMode::Rotate);
+
+            let page = backup_page(
+                &cache,
+                &kit_with(Some(phone_only)),
+                &format!("kit-phone-only-vault-{}", has_vault),
+            );
+            assert!(
+                page.contains("Protected by: Mobile"),
+                "vault: {}",
+                has_vault
+            );
+            for absent in [
+                "Protected by: Password",
+                "No kit",
+                "Create Recovery Kit…",
+                "Set up Recovery Kit…",
+                "Finish backing up",
+            ] {
+                assert!(!page.contains(absent), "vault: {}: {:?}", has_vault, absent);
+            }
+        }
+
+        // "Both": the password kit and the phone copy.
+        cache.has_vault = true;
+        let both = status(true, true, ts, Some(owner(&["seed", "descriptor"], ts)));
+        let page = backup_page(&cache, &kit_with(Some(both)), "kit-phone-and-password");
+        assert!(page.contains("Protected by: Password · Mobile"));
+        for absent in ["No kit", "Create Recovery Kit…", "Set up Recovery Kit…"] {
+            assert!(!page.contains(absent), "both: {:?}", absent);
+        }
+    }
+
+    #[test]
     fn settings_shows_not_checked_for_a_kit_it_cannot_judge() {
         // A kit made on another device, a Vault, and no word from Connect.
         let mut cache = signed_out_cache();
