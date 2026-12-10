@@ -95,8 +95,9 @@ pub fn overlapping_public_keys(
 /// Audit that every key in `descriptor` sits behind a hardened account boundary.
 ///
 /// Each key must be an extended key whose origin path is non-empty and entirely
-/// hardened, whose depth equals that origin's length (so the origin describes
-/// the xpub actually present), and whose derivation steps after the xpub are all
+/// hardened, whose depth and own child number match that origin's length and
+/// last step (so the origin describes the xpub actually present), and whose
+/// derivation steps after the xpub are all
 /// unhardened. Public derivation cannot cross a hardened step, so account xpubs
 /// that pass cannot be derived from one another. A single key, an xpub without
 /// an origin, or any key that fails these checks makes the audit fail. The one
@@ -116,6 +117,10 @@ pub fn keys_have_hardened_account_boundary(descriptor: &super::CoincubeDescripto
         !origin.is_master()
             && origin.into_iter().all(bip32::ChildNumber::is_hardened)
             && usize::from(xkey.depth) == origin.len()
+            // The xpub records its own last derivation step: it must be the
+            // origin's last (hardened) step, so a mislabeled origin cannot
+            // pass off an unhardened child as a hardened account.
+            && origin.into_iter().last() == Some(&xkey.child_number)
             && derivations
                 .iter()
                 .all(|path| path.into_iter().all(bip32::ChildNumber::is_normal))
@@ -1158,6 +1163,23 @@ mod key_overlap_tests {
             .unwrap();
         assert_ne!(short_origin, wsh, "the origin must have been shortened");
         assert!(!keys_have_hardened_account_boundary(&short_origin));
+
+        // An xpub derived through an unhardened last step but labeled as
+        // hardened fails: the xpub's own child number gives the label away.
+        let mislabeled: CoincubeDescriptor = descriptor_at("m/48'/0'/0'/2", false)
+            .to_string()
+            .split('#')
+            .next()
+            .unwrap()
+            .replace("/48'/0'/0'/2]", "/48'/0'/0'/2']")
+            .parse()
+            .unwrap();
+        assert_ne!(
+            mislabeled,
+            descriptor_at("m/48'/0'/0'/2", false),
+            "the origin must now claim a hardened last step"
+        );
+        assert!(!keys_have_hardened_account_boundary(&mislabeled));
     }
 
     /// A Taproot Vault with a multisig primary path uses the deterministic

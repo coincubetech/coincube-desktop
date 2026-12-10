@@ -985,6 +985,7 @@ pub(crate) fn apply_password_kit(
     ctx.restored_imported_wallet = imported_blob;
     if let Some(imported) = &ctx.restored_imported_wallet {
         ctx.descriptor = None;
+        ctx.existing_vault_descriptor = None;
         ctx.restore_source = Some(RestoreSource::PasswordKit);
         ctx.restored_wallet_birthday = Some(imported.wallet.birthday);
         ctx.wallet_alias = imported.wallet.name.clone();
