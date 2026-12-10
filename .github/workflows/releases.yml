@@ -231,7 +231,8 @@ jobs:
         if: matrix.platform == 'macos'
         run: |
           unzip contrib/release/macos/_coincube.zip
-          sed -i '' "s/VERSION_PLACEHOLDER/${{ env.COINCUBE_VERSION }}/g" COINCUBE.app/Contents/Info.plist
+          bundle_version="${COINCUBE_VERSION%%-*}"
+          sed -i '' "s/VERSION_PLACEHOLDER/$bundle_version/g" COINCUBE.app/Contents/Info.plist
           # The template declares 15.0; stamp this leg's minimum so the bundle
           # and its binaries agree (14.0 Intel, 15.0 Apple Silicon).
           /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $MACOSX_DEPLOYMENT_TARGET" COINCUBE.app/Contents/Info.plist
@@ -1070,7 +1071,7 @@ jobs:
           compression-level: 0
 
   publish_release:
-    name: Verify draft and publish complete release
+    name: Verify staged GitHub release
     needs: checksums
     if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
@@ -1106,8 +1107,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ needs.checksums.outputs.version }}
         run: |
+          release_flags=(--draft)
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
           gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --draft --title "Coincube v$RELEASE_VERSION" \
+            --verify-tag "${release_flags[@]}" --title "Coincube v$RELEASE_VERSION" \
             --notes "Installers for Windows, macOS and Linux"
       - name: Verify assets downloaded from draft release
         env:
@@ -1119,7 +1124,9 @@ jobs:
             "draft-assets/SHA256SUMS-${RELEASE_VERSION}.txt.asc" \
             "draft-assets/SHA256SUMS-${RELEASE_VERSION}.txt"
           python3 contrib/release/verify-release-assets.py draft-assets "$RELEASE_VERSION"
-      - name: Publish verified release
+      # Candidates stay draft until the manual acceptance checks in docs/RELEASE.md pass.
+      - name: Publish verified stable release
+        if: ${{ !contains(needs.checksums.outputs.version, '-') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
@@ -1127,7 +1134,7 @@ jobs:
   verify_release:
     name: Verify published release signature and assets
     needs: [checksums, publish_release]
-    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/')
+    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/') && !contains(needs.checksums.outputs.version, '-')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

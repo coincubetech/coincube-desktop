@@ -1,6 +1,6 @@
 [package]
 name = "coincube-gui"
-version = "1.0.0"
+version = "1.1.1-rc1"
 readme = "README.md"
 description = "COINCUBE GUI - Secure Bitcoin wallet with multisig and inheritance"
 repository = "https://github.com/coincubetech/coincube"
@@ -321,3 +321,5 @@ InternalName = "Coincube"
 
 [package.metadata.wix]
 eula = false
+# cargo-wix needs a numeric prerelease component for MSI ProductVersion.
+version = "1.1.1-rc.1"

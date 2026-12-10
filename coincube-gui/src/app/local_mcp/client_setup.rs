@@ -272,15 +272,7 @@ mod tests {
         assert_eq!(manifest["name"], key);
         assert!(key.len() <= 17, "the manifest name is the host entry name");
         assert_eq!(manifest["display_name"], "COINCUBE 0f3a9c21");
-        let version = manifest["version"].as_str().unwrap();
-        assert!(
-            version.split('.').count() == 3
-                && version
-                    .split('.')
-                    .all(|part| part.bytes().all(|b| b.is_ascii_digit()) && !part.is_empty()),
-            "semver: {}",
-            version
-        );
+        assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
         assert!(manifest["description"]
             .as_str()
             .is_some_and(|d| !d.is_empty()));
