@@ -20,6 +20,7 @@ mod about;
 mod cache;
 mod diagnostics;
 pub mod pane;
+mod settings_sheet;
 pub mod tab;
 mod worldview;
 
@@ -1139,6 +1140,8 @@ pub struct GUI {
     system_reduces_motion: Option<bool>,
     preferences_sheet: Option<PreferencesSheet>,
     connect_sheet: Option<ConnectSheet>,
+    /// The unified Settings sheet and the area it last showed per place.
+    settings: settings_sheet::SettingsState,
     preferences: PreferencesOwner,
     zoom: ZoomState,
     worldview_sharing: worldview::Sharing,
@@ -1217,6 +1220,7 @@ pub enum Message {
         >,
     ),
     ConnectSheet(ConnectSheetMessage),
+    SettingsSheet(settings_sheet::Message),
     Preferences(SaveRequest, Result<PreferencesReceipt, String>),
     PreferencesAbout(about::AboutMessage),
 }
@@ -1605,6 +1609,7 @@ impl GUI {
         self.focus = Some(pane_id);
         self.preferences_sheet = None;
         self.connect_sheet = None;
+        self.settings.sheet = None;
         self.publish_preferences_sheet();
     }
 
@@ -1696,6 +1701,7 @@ impl GUI {
         self.focus = Some(pane_id);
         self.preferences_sheet = None;
         self.connect_sheet = None;
+        self.settings.sheet = None;
         self.publish_preferences_sheet();
         crate::app::session::close();
     }
@@ -1792,6 +1798,7 @@ impl GUI {
                 system_reduces_motion,
                 preferences_sheet: None,
                 connect_sheet: None,
+                settings: Default::default(),
                 preferences,
                 zoom: ZoomState::default(),
                 worldview_sharing: worldview::Sharing::default(),
@@ -2032,6 +2039,7 @@ impl GUI {
             )
         });
         self.preferences_sheet = None;
+        self.settings.sheet = None;
         self.publish_preferences_sheet();
         self.connect_sheet = Some(ConnectSheet {
             origin: origin.clone(),
@@ -2985,6 +2993,14 @@ impl GUI {
 
     fn reconcile_overlay_origins(&mut self) {
         if self
+            .settings
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| !self.overlay_origin_is_current(&sheet.origin))
+        {
+            self.settings.sheet = None;
+        }
+        if self
             .preferences_sheet
             .as_ref()
             .is_some_and(|sheet| !self.overlay_origin_is_current(&sheet.origin))
@@ -3566,6 +3582,13 @@ impl GUI {
     }
 
     fn move_keyboard_focus(&mut self, shift: bool) -> Task<Message> {
+        if self.settings.sheet.is_some() {
+            return if shift {
+                action::focus_previous_visible(settings_sheet::CONTENT_SCROLL_ID)
+            } else {
+                action::focus_next_visible(settings_sheet::CONTENT_SCROLL_ID)
+            };
+        }
         if self.preferences_sheet.is_some() {
             return if shift {
                 action::focus_previous_visible(preferences_view::CONTENT_SCROLL_ID)
@@ -3625,6 +3648,9 @@ impl GUI {
     }
 
     fn apply_escape_shortcut(&mut self) -> Task<Message> {
+        if self.settings.sheet.is_some() {
+            return self.close_settings_sheet();
+        }
         if self.preferences_sheet.is_some() {
             return self.close_preferences_sheet();
         }
@@ -3868,6 +3894,7 @@ impl GUI {
             diagnostics: diagnostics::DiagnosticsState::load(&self.config.coincube_directory),
         });
         self.connect_sheet = None;
+        self.settings.sheet = None;
         self.publish_preferences_sheet();
         iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
             iced::advanced::widget::Id::new("tenshu.preferences.close"),
@@ -4753,6 +4780,7 @@ impl GUI {
                 Task::none()
             }
             Message::ConnectSheet(message) => self.connect_sheet_message(message),
+            Message::SettingsSheet(message) => self.settings_sheet_message(message),
             Message::Tick => self.handle_tick(),
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
             Message::QaRecoveryProbe => self.collect_qa_recovery_layout(),
@@ -5005,6 +5033,20 @@ impl GUI {
         let background = pane
             .view(self.worldview())
             .map(move |message| Message::Pane(id, message));
+        if let Some(sheet) = &self.settings.sheet {
+            if self.overlay_origin_is_current(&sheet.origin) {
+                let foreground = settings_sheet::view(sheet).map(Message::SettingsSheet);
+                // Like App preferences: the Launcher's top bar stays above
+                // the sheet; over a Cube the sheet covers it, except on a
+                // test network, whose tag must stay readable (S1).
+                return compose_overlay(
+                    background,
+                    foreground,
+                    matches!(sheet.origin.source, tab::PreferencesSource::Home)
+                        || self.origin_on_test_network(&sheet.origin),
+                );
+            }
+        }
         if let Some(sheet) = &self.preferences_sheet {
             if self.overlay_origin_is_current(&sheet.origin) {
                 let foreground = preferences_view::view(&sheet.page, self.preferences_view_model())
@@ -5101,6 +5143,96 @@ struct PreferencesSheet {
 struct ConnectSheet {
     origin: OverlayOrigin,
     page: ConnectSheetPage,
+}
+
+impl GUI {
+    /// The Settings place of an overlay origin: the launcher, or the Cube
+    /// open in that tab, keyed by its stable id.
+    fn settings_place(&self, origin: &OverlayOrigin) -> Option<settings_sheet::Place> {
+        let tab = self
+            .panes
+            .get(origin.pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == origin.tab_id)?;
+        match &tab.state {
+            tab::State::Home(_) => Some(settings_sheet::Place::Launcher),
+            tab::State::App(app) => {
+                Some(settings_sheet::Place::Cube(app.cube_settings().id.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Opens Settings over the visible launcher or Cube, on the area last
+    /// shown there. `focus` is refocused when the sheet closes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the Settings button (next piece) is the first non-test caller"
+        )
+    )]
+    fn open_settings_sheet(&mut self, focus: Option<iced::advanced::widget::Id>) -> Task<Message> {
+        let Some(origin) = self.overlay_origin(focus) else {
+            return Task::none();
+        };
+        let Some(place) = self.settings_place(&origin) else {
+            return Task::none();
+        };
+        drop(self.close_connect_sheet());
+        self.preferences_sheet = None;
+        self.publish_preferences_sheet();
+        self.settings.sheet = Some(settings_sheet::SettingsSheet::open(
+            origin,
+            place,
+            &mut self.settings.memory,
+        ));
+        iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+            iced::advanced::widget::Id::new(settings_sheet::CLOSE_ID),
+        ))
+    }
+
+    fn close_settings_sheet(&mut self) -> Task<Message> {
+        let Some(sheet) = self.settings.sheet.take() else {
+            return Task::none();
+        };
+        if self.overlay_origin_is_current(&sheet.origin) {
+            if let Some(focus) = sheet.origin.focus {
+                return iced_runtime::task::widget(
+                    iced::advanced::widget::operation::focusable::focus(focus),
+                );
+            }
+        }
+        Task::none()
+    }
+
+    fn settings_sheet_message(&mut self, message: settings_sheet::Message) -> Task<Message> {
+        let Some(sheet) = &self.settings.sheet else {
+            return Task::none();
+        };
+        if !self.overlay_origin_is_current(&sheet.origin) {
+            self.settings.sheet = None;
+            return Task::none();
+        }
+        let Some(sheet) = &mut self.settings.sheet else {
+            return Task::none();
+        };
+        match message {
+            settings_sheet::Message::FocusAction(id) => {
+                iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
+            }
+            settings_sheet::Message::SelectArea(area) => {
+                sheet.select_area(area, &mut self.settings.memory);
+                Task::none()
+            }
+            settings_sheet::Message::SelectSection(section) => {
+                sheet.select_section(section);
+                Task::none()
+            }
+            settings_sheet::Message::Close => self.close_settings_sheet(),
+        }
+    }
 }
 
 impl GUI {
@@ -5348,6 +5480,7 @@ mod app_preferences_sheet_tests {
                     system_reduces_motion: None,
                     preferences_sheet: None,
                     connect_sheet: None,
+                    settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
                     worldview_sharing: worldview::Sharing::default(),
@@ -5398,6 +5531,7 @@ mod app_preferences_sheet_tests {
             system_reduces_motion: None,
             preferences_sheet: None,
             connect_sheet: None,
+            settings: Default::default(),
             preferences: PreferencesOwner::new(GlobalSettings::path(root), &receipt),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -6534,6 +6668,7 @@ mod fork_auth_dispatch_tests {
             system_reduces_motion: None,
             preferences_sheet: None,
             connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -6624,6 +6759,7 @@ mod fork_auth_dispatch_tests {
                     system_reduces_motion: None,
                     preferences_sheet: None,
                     connect_sheet: None,
+                    settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
                     worldview_sharing: worldview::Sharing::default(),
@@ -6950,6 +7086,7 @@ mod fork_auth_dispatch_tests {
                     system_reduces_motion: None,
                     preferences_sheet: None,
                     connect_sheet: None,
+                    settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
                     worldview_sharing: worldview::Sharing::default(),
@@ -7301,6 +7438,7 @@ mod fork_auth_dispatch_tests {
             system_reduces_motion: None,
             preferences_sheet: None,
             connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -7438,6 +7576,7 @@ mod fork_auth_dispatch_tests {
                     system_reduces_motion: None,
                     preferences_sheet: None,
                     connect_sheet: None,
+                    settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
                     worldview_sharing: worldview::Sharing::default(),
@@ -7648,6 +7787,7 @@ mod fork_auth_dispatch_tests {
                 system_reduces_motion: None,
                 preferences_sheet: None,
                 connect_sheet: None,
+                settings: Default::default(),
                 preferences: unresolved_test_preferences(),
                 zoom: ZoomState::default(),
                 worldview_sharing: worldview::Sharing::default(),
@@ -7765,6 +7905,7 @@ mod fork_auth_dispatch_tests {
                         system_reduces_motion: None,
                         preferences_sheet: None,
                         connect_sheet: None,
+                        settings: Default::default(),
                         preferences: unresolved_test_preferences(),
                         zoom: ZoomState::default(),
                         worldview_sharing: worldview::Sharing::default(),
@@ -7982,6 +8123,7 @@ mod fork_auth_revocation_tests {
                 system_reduces_motion: None,
                 preferences_sheet: None,
                 connect_sheet: None,
+                settings: Default::default(),
                 preferences: unresolved_test_preferences(),
                 zoom: ZoomState::default(),
                 worldview_sharing: worldview::Sharing::default(),
@@ -8176,6 +8318,7 @@ mod shared_adoption_generation_tests {
                 system_reduces_motion: None,
                 preferences_sheet: None,
                 connect_sheet: None,
+                settings: Default::default(),
                 preferences: unresolved_test_preferences(),
                 zoom: ZoomState::default(),
                 worldview_sharing: worldview::Sharing::default(),
@@ -8374,6 +8517,7 @@ mod shell_escape_dispatch_tests {
                     system_reduces_motion: None,
                     preferences_sheet: None,
                     connect_sheet: None,
+                    settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
                     worldview_sharing: worldview::Sharing::default(),
@@ -8454,6 +8598,7 @@ mod shell_escape_dispatch_tests {
             system_reduces_motion: None,
             preferences_sheet: None,
             connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -8547,6 +8692,7 @@ mod lock_cube_dispatch_tests {
             system_reduces_motion: None,
             preferences_sheet: None,
             connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -8745,6 +8891,7 @@ mod lock_cube_dispatch_tests {
             system_reduces_motion: None,
             preferences_sheet: None,
             connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -8808,6 +8955,7 @@ impl GUI {
             system_reduces_motion: None,
             preferences_sheet: None,
             connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -8832,6 +8980,7 @@ impl GUI {
             system_reduces_motion: None,
             preferences_sheet: None,
             connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -9136,6 +9285,7 @@ mod stale_session_compare_and_clear_tests {
             system_reduces_motion: None,
             preferences_sheet: None,
             connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
