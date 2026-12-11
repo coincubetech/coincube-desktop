@@ -400,6 +400,16 @@ pub(crate) fn motion_reduced(root: &CoincubeDirectory, system: Option<bool>) -> 
         .reduce_motion
 }
 
+/// Which step of the 2-step recovery-phrase restore flow is active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RecoveryStep {
+    /// Step 1: Enter and validate the 12-word recovery phrase before setting a PIN.
+    #[default]
+    Phrase,
+    /// Step 2: Name the Cube and set a 4-digit PIN to encrypt it on this device.
+    Secure,
+}
+
 /// A ghost the recovery-phrase import is restoring: Connect's record of the
 /// Cube the user picked on the floor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,6 +562,9 @@ pub struct Home {
     ghost_claim: Option<(String, Option<u32>)>,
     recovery_words: Box<[zeroize::Zeroizing<String>; 12]>,
     recovery_active_index: Option<usize>,
+    /// Which step of the 2-step recovery-phrase restore flow is showing:
+    /// verify the 12 words first, then set Cube name and local PIN.
+    recovery_step: RecoveryStep,
     /// The recovery form was opened by Import or restore's "Restore from
     /// recovery phrase" path (CDSK-5): a new local seed Cube, with no ghost
     /// and no Connect claim. Cleared when the form is left or the Cube lands.
@@ -803,6 +816,7 @@ impl Home {
                 ghost_claim: None,
                 recovery_words: Default::default(),
                 recovery_active_index: None,
+                recovery_step: RecoveryStep::Phrase,
                 local_restore: false,
                 restore_phrase_error: None,
                 local_restore_ids: None,
@@ -1151,13 +1165,15 @@ impl Home {
     fn showing_create_journey(&self) -> bool {
         !matches!(self.state, State::Unchecked)
             && matches!(self.active_section, HomeSection::Cubes)
-            && (matches!(self.state, State::CreationBackup(_)) || self.showing_create_form())
+            && (matches!(self.state, State::CreationBackup(_) | State::RecoveryInput)
+                || self.showing_create_form())
     }
 
     /// The Create journey shows Import or restore (P-Restore): its Overview,
-    /// or the Bitcoin import path through Cube creation and its backup.
+    /// the local recovery-phrase path, or the Bitcoin import path through Cube
+    /// creation and its backup.
     fn showing_import_or_restore(&self) -> bool {
-        self.restore_hub || self.pending_bitcoin_import.is_some()
+        self.restore_hub || self.pending_bitcoin_import.is_some() || self.showing_local_restore()
     }
 
     /// The Launcher remains a destination even when its catalog is empty.
@@ -1455,6 +1471,7 @@ impl Home {
             self.clear_recovery_words();
             self.pending_cube_id = None;
             self.ghost_import = None;
+            self.recovery_step = RecoveryStep::Phrase;
             self.local_restore = false;
             self.local_restore_ids = None;
             self.restore_phrase_error = None;
@@ -1760,13 +1777,13 @@ impl Home {
             Message::View(ViewMessage::ShowRestorePhone) => self.show_restore_phone(),
             Message::View(ViewMessage::RestoreFromAnyRecoveryKit) => self.restore_from_any_kit(),
             Message::View(ViewMessage::ShowImportBitcoin) => self.show_import_bitcoin(),
-            // The local restore locks its name and PINs while its write
-            // runs, as it locks the words and Cancel.
+            // Lock recovery name and PIN inputs while its write runs, as words
+            // and Cancel are locked.
             Message::View(
                 ViewMessage::CubeNameEdited(_)
                 | ViewMessage::PinInput(_)
                 | ViewMessage::PinConfirmInput(_),
-            ) if self.creating_cube && self.showing_local_restore() => Task::none(),
+            ) if self.creating_cube && matches!(self.state, State::RecoveryInput) => Task::none(),
             Message::View(ViewMessage::CubeNameEdited(name)) => {
                 self.create_cube_name.value = name;
                 self.create_cube_name.valid = !self.create_cube_name.value.trim().is_empty();
@@ -1798,7 +1815,11 @@ impl Home {
             Message::StartRecovery => {
                 self.state = State::RecoveryInput;
                 self.recovery_active_index = None;
+                self.recovery_step = RecoveryStep::Phrase;
                 Task::none()
+            }
+            Message::View(ViewMessage::RestoreGhostFromKitFile(uuid)) => {
+                self.restore_ghost_from_kit_file(uuid)
             }
             Message::View(ViewMessage::ImportGhostWithPhrase(uuid)) => {
                 let Some(ghost) = self.remote_cubes.iter().find(|cube| cube.uuid == uuid) else {
@@ -1808,6 +1829,11 @@ impl Home {
                 let Some(network) = launcher_catalog::ghost_chain(ghost) else {
                     return Task::none();
                 };
+                if let Some(reason) = self.chain_availability(network).reason() {
+                    self.set_error(reason.to_string());
+                    return Task::none();
+                }
+                self.network = network;
                 self.ghost_import = Some(GhostImport {
                     uuid: ghost.uuid.clone(),
                     name: ghost.name.clone(),
@@ -1820,13 +1846,22 @@ impl Home {
                     warning: None,
                     valid: true,
                 };
+                self.create_cube_pin = pin_input::PinInput::new();
+                self.create_cube_pin_confirm = pin_input::PinInput::new();
+                self.clear_recovery_words();
+                self.catalog.dismiss_popovers();
                 self.catalog.selected = None;
                 self.catalog.motion = None;
+                self.restore_hub = false;
+                self.restore_phone = false;
+                self.restore_kit_file = None;
+                self.pending_bitcoin_import = None;
                 self.error = None;
                 self.local_restore = false;
                 self.local_restore_ids = None;
                 self.restore_phrase_error = None;
                 self.restore_existing = None;
+                self.recovery_step = RecoveryStep::Phrase;
                 self.update(Message::StartRecovery)
             }
             Message::View(ViewMessage::RestoreFromPhrase) => self.start_local_restore(),
@@ -1952,6 +1987,8 @@ impl Home {
             Message::View(ViewMessage::SelectRecoverySuggestion { index, word }) => {
                 self.select_recovery_suggestion(index, word)
             }
+            Message::View(ViewMessage::VerifyRecoveryPhrase) => self.verify_recovery_phrase(),
+            Message::View(ViewMessage::RecoveryBackToPhrase) => self.recovery_back_to_phrase(),
             Message::View(ViewMessage::SubmitRecovery) => self.submit_recovery(),
             Message::View(ViewMessage::CancelRecovery) => self.cancel_recovery(),
 
@@ -2354,9 +2391,12 @@ impl Home {
                     | ViewMessage::RenameCubeNameEdited(_)
                     | ViewMessage::RenameCubeConfirm
                     | ViewMessage::RenameCubeCancel
+                    | ViewMessage::RestoreGhostFromKitFile(_)
                     | ViewMessage::ImportGhostWithPhrase(_)
                     | ViewMessage::RecoveryWordInput { .. }
                     | ViewMessage::SelectRecoverySuggestion { .. }
+                    | ViewMessage::VerifyRecoveryPhrase
+                    | ViewMessage::RecoveryBackToPhrase
                     | ViewMessage::SubmitRecovery
                     | ViewMessage::CancelRecovery
                     | ViewMessage::RestoreFromRecoveryKit(_)
@@ -2456,10 +2496,20 @@ impl Home {
 
     fn show_restore_hub(&mut self) -> Task<Message> {
         // Leaving a path for the Overview drops that path's intent;
-        // the Cube name and PIN stay as entered.
-        if self.creating_cube || !matches!(self.state, State::Cubes { .. } | State::NoCube { .. }) {
+        // the Cube name and PIN stay as entered (unless leaving phrase restore,
+        // which zeroes the phrase and PIN).
+        let leaving_phrase = self.showing_local_restore();
+        if self.creating_cube
+            || !(leaving_phrase || matches!(self.state, State::Cubes { .. } | State::NoCube { .. }))
+        {
             return Task::none();
         }
+        let reload = if leaving_phrase {
+            self.close_local_restore_to_hub();
+            self.reload()
+        } else {
+            Task::none()
+        };
         self.catalog.dismiss_popovers();
         self.pending_bitcoin_import = None;
         // Arriving from outside the Overview closes Advanced restore again.
@@ -2474,16 +2524,23 @@ impl Home {
             *create_cube = true;
         }
         self.error = None;
-        Task::none()
+        reload
     }
 
     fn show_restore_phone(&mut self) -> Task<Message> {
+        let leaving_phrase = self.showing_local_restore();
         if self.creating_cube
-            || !matches!(self.state, State::Cubes { .. } | State::NoCube { .. })
+            || !(leaving_phrase || matches!(self.state, State::Cubes { .. } | State::NoCube { .. }))
             || !feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED
         {
             return Task::none();
         }
+        let reload = if leaving_phrase {
+            self.close_local_restore_to_hub();
+            self.reload()
+        } else {
+            Task::none()
+        };
         self.catalog.dismiss_popovers();
         self.pending_bitcoin_import = None;
         self.restore_hub = true;
@@ -2493,7 +2550,7 @@ impl Home {
             *create_cube = true;
         }
         self.error = None;
-        Task::none()
+        reload
     }
 
     fn persist_duress_enrollment(
@@ -3206,11 +3263,13 @@ impl Home {
 
     fn show_import_bitcoin(&mut self) -> Task<Message> {
         self.catalog.dismiss_popovers();
+        let leaving_phrase = self.showing_local_restore();
         if self.creating_cube
-            || !matches!(
-                self.state,
-                State::Cubes { .. } | State::NoCube { .. } | State::Unchecked
-            )
+            || !(leaving_phrase
+                || matches!(
+                    self.state,
+                    State::Cubes { .. } | State::NoCube { .. } | State::Unchecked
+                ))
         {
             return Task::none();
         }
@@ -3232,6 +3291,12 @@ impl Home {
             );
             return Task::none();
         }
+        let reload = if leaving_phrase {
+            self.close_local_restore_to_hub();
+            self.reload()
+        } else {
+            Task::none()
+        };
         if self.pending_bitcoin_import.is_none() {
             self.pending_bitcoin_import = Some(Box::new(BitcoinImport::pending()));
         }
@@ -3248,7 +3313,7 @@ impl Home {
             _ => return Task::none(),
         }
         self.error = None;
-        Task::none()
+        reload
     }
 
     /// Zeroes the recovery form's words. Each word's buffer is scrubbed as
@@ -3397,6 +3462,36 @@ impl Home {
         )
     }
 
+    /// Open the `.cubekit` Recovery Kit file restore step directly from a
+    /// Ghost Cube card (e.g. a Free-plan Cube whose kit was saved locally).
+    fn restore_ghost_from_kit_file(&mut self, uuid: String) -> Task<Message> {
+        if self.creating_cube {
+            return Task::none();
+        }
+        let Some(ghost) = self.remote_cubes.iter().find(|cube| cube.uuid == uuid) else {
+            return Task::none();
+        };
+        let Some(network) = launcher_catalog::ghost_chain(ghost) else {
+            return Task::none();
+        };
+        if network.is_blake2b() {
+            return Task::none();
+        }
+        self.catalog.dismiss_popovers();
+        self.catalog.selected = None;
+        self.catalog.motion = None;
+        let switch = if self.network != network {
+            self.select_network(network)
+        } else {
+            Task::none()
+        };
+        if self.network != network {
+            return switch;
+        }
+        let show = self.update_restore_kit_file(restore_kit_file::KitFileMessage::Show);
+        Task::batch([switch, show])
+    }
+
     fn cancel_recovery(&mut self) -> Task<Message> {
         // Once the write has started it runs to completion; the
         // form's Cancel is disabled until it does.
@@ -3405,6 +3500,7 @@ impl Home {
         }
         self.clear_recovery_words();
         self.recovery_active_index = None;
+        self.recovery_step = RecoveryStep::Phrase;
         self.create_cube_name = coincube_ui::component::form::Value::default();
         self.create_cube_pin = pin_input::PinInput::new();
         self.create_cube_pin_confirm = pin_input::PinInput::new();
@@ -3424,6 +3520,7 @@ impl Home {
     fn close_local_restore_to_hub(&mut self) {
         self.clear_recovery_words();
         self.recovery_active_index = None;
+        self.recovery_step = RecoveryStep::Phrase;
         self.create_cube_name = coincube_ui::component::form::Value::default();
         self.create_cube_pin = pin_input::PinInput::new();
         self.create_cube_pin_confirm = pin_input::PinInput::new();
@@ -3438,7 +3535,8 @@ impl Home {
         self.state = State::NoCube { create_cube: true };
     }
 
-    fn submit_recovery(&mut self) -> Task<Message> {
+    /// Assemble and parse the 12 recovery words inside a zeroizing buffer.
+    fn parse_recovery_mnemonic(&self) -> Result<bip39::Mnemonic, bip39::Error> {
         // The whole phrase in one buffer, scrubbed when it drops.
         // Sized up front: growing it would leave an unscrubbed copy behind.
         let mut words = zeroize::Zeroizing::new(String::with_capacity(128));
@@ -3446,14 +3544,74 @@ impl Home {
             if index > 0 {
                 words.push(' ');
             }
-            words.push_str(word);
+            words.push_str(word.trim());
         }
-        match bip39::Mnemonic::parse_in(bip39::Language::English, words.as_str()) {
+        bip39::Mnemonic::parse_in(bip39::Language::English, words.as_str())
+    }
+
+    /// Step 1 of recovery-phrase restore: validate the 12 words (plus ghost
+    /// identity or local duplicate/limit checks) before asking for a PIN.
+    fn verify_recovery_phrase(&mut self) -> Task<Message> {
+        if self.creating_cube || !matches!(self.state, State::RecoveryInput) {
+            return Task::none();
+        }
+        self.recovery_active_index = None;
+        let mnemonic = match self.parse_recovery_mnemonic() {
+            Ok(mnemonic) => mnemonic,
+            Err(error) => {
+                // Keep the words so a typo can be fixed in place.
+                self.error = None;
+                self.restore_existing = None;
+                self.restore_phrase_error = Some(Box::new(Self::restore_phrase_error_copy(&error)));
+                return Task::none();
+            }
+        };
+
+        if let Some(ghost) = &self.ghost_import {
+            if let Err(e) = self
+                .ghost_still_registered(ghost)
+                .and_then(|()| ghost_import_identity(ghost, self.network, &mnemonic))
+            {
+                self.error = None;
+                self.restore_existing = None;
+                self.restore_phrase_error = Some(Box::new((e, None)));
+                return Task::none();
+            }
+        } else if self.showing_local_restore() {
+            if let Err(task) = self.check_local_phrase_restore(&mnemonic) {
+                return task;
+            }
+        }
+
+        self.error = None;
+        self.restore_phrase_error = None;
+        self.restore_existing = None;
+        self.create_cube_pin = pin_input::PinInput::new();
+        self.create_cube_pin_confirm = pin_input::PinInput::new();
+        self.recovery_step = RecoveryStep::Secure;
+        Task::none()
+    }
+
+    /// Step 2 → Step 1: keep the 12 words so they can be edited, and zero the
+    /// PIN inputs so the user enters a fresh PIN after any change.
+    fn recovery_back_to_phrase(&mut self) -> Task<Message> {
+        if self.creating_cube || !matches!(self.state, State::RecoveryInput) {
+            return Task::none();
+        }
+        self.create_cube_pin = pin_input::PinInput::new();
+        self.create_cube_pin_confirm = pin_input::PinInput::new();
+        self.error = None;
+        self.recovery_step = RecoveryStep::Phrase;
+        Task::none()
+    }
+
+    fn submit_recovery(&mut self) -> Task<Message> {
+        match self.parse_recovery_mnemonic() {
             Ok(mnemonic) => self.recover_cube_from_mnemonic(mnemonic),
-            // The local restore keeps the words so a typo can be fixed in
-            // place; nothing is written. The PIN is cleared, so a second
-            // try enters it on purpose.
-            Err(error) if self.showing_local_restore() => {
+            // Keep the words so a typo can be fixed in place; nothing is
+            // written. The PIN is cleared, so a second try enters it on
+            // purpose.
+            Err(error) if matches!(self.state, State::RecoveryInput) => {
                 if self.creating_cube {
                     return Task::none();
                 }
@@ -3462,6 +3620,7 @@ impl Home {
                 self.create_cube_pin_confirm = pin_input::PinInput::new();
                 self.error = None;
                 self.restore_phrase_error = Some(Box::new(Self::restore_phrase_error_copy(&error)));
+                self.recovery_step = RecoveryStep::Phrase;
                 Task::none()
             }
             Err(error) => {
@@ -3820,6 +3979,9 @@ impl Home {
         if !show && self.creating_cube {
             return Task::none();
         }
+        if !show && matches!(self.state, State::RecoveryInput) {
+            return self.cancel_recovery();
+        }
         self.catalog.dismiss_popovers();
         self.restore_hub = false;
         self.restore_phone = false;
@@ -4033,6 +4195,7 @@ impl Home {
         // cube creation starts with a fresh identifier.
         self.pending_cube_id = None;
         self.ghost_import = None;
+        self.recovery_step = RecoveryStep::Phrase;
         self.local_restore = false;
         self.local_restore_ids = None;
         self.restore_phrase_error = None;
@@ -4166,10 +4329,10 @@ impl Home {
         self.ghost_claim = None;
         // Retain pending_cube_id so a retry reuses the same UUID,
         // unless a Kit was saved for it (`abandon_creation_backup`).
-        // Clear recovery words on error too. The local restore keeps them,
-        // with its name and PIN, so the user can retry after fixing the
-        // system problem; Cancel and success still zero them.
-        if !self.showing_local_restore() {
+        // Clear recovery words on error unless still on the recovery form,
+        // which keeps them (with its name and PIN) so the user can retry
+        // after fixing the system problem; Cancel and success still zero them.
+        if !matches!(self.state, State::RecoveryInput) {
             self.clear_recovery_words();
         }
         self.recovery_active_index = None;
@@ -6511,9 +6674,11 @@ impl Home {
     /// lays it over the dimmed Launcher.
     fn create_journey_frame(&self) -> Element<ViewMessage> {
         let backing_up = matches!(self.state, State::CreationBackup(_));
+        let in_recovery = matches!(self.state, State::RecoveryInput);
+        let ghost_recovery = in_recovery && self.ghost_import.is_some();
         // Import or restore (P-Restore) shares this frame.
         let restoring = self.showing_import_or_restore();
-        let hub = restoring && self.restore_hub && !backing_up;
+        let hub = restoring && self.restore_hub && !backing_up && !in_recovery;
         let light = matches!(
             self.theme_mode,
             coincube_ui::theme::palette::ThemeMode::Light
@@ -6525,14 +6690,21 @@ impl Home {
         let phone = hub && self.restore_phone;
         // The kit file path's first step, its file, is drawn here too.
         let kit_file = hub && self.restore_kit_file.is_some();
-        let steps = self.create_journey_steps(kit_file, phone, restoring);
+        let steps = self.create_journey_steps(kit_file, phone, restoring, in_recovery);
         // Import sets a PIN only, so its Cube step has no Passkey after it.
-        let passkey_step = self.creation_passkey_mode() && !restoring;
-        let active_step = match (backing_up, passkey_step) {
-            (true, true) => 2,
-            (true, false) => 1,
-            (false, true) if self.creating_cube => 1,
-            (false, _) => 0,
+        let passkey_step = self.creation_passkey_mode() && !restoring && !in_recovery;
+        let active_step = if in_recovery {
+            match self.recovery_step {
+                RecoveryStep::Phrase => 0,
+                RecoveryStep::Secure => 1,
+            }
+        } else {
+            match (backing_up, passkey_step) {
+                (true, true) => 2,
+                (true, false) => 1,
+                (false, true) if self.creating_cube => 1,
+                (false, _) => 0,
+            }
         };
 
         // The network is chosen in the header, and only before the Cube is
@@ -6548,6 +6720,8 @@ impl Home {
         );
         let title = if restoring {
             localized_copy("Import or restore")
+        } else if ghost_recovery {
+            localized_copy("Restore Cube")
         } else {
             localized_copy("Create Cube")
         };
@@ -6555,7 +6729,7 @@ impl Home {
             title,
             network,
             restore_frame::close_button(
-                if restoring {
+                if restoring || ghost_recovery {
                     RESTORE_CLOSE_ID
                 } else {
                     CREATE_CLOSE_ID
@@ -6577,8 +6751,8 @@ impl Home {
 
         // The Overview has no steps. The backup hub has a footer; the
         // method screens it opens carry their own actions.
-        let rail =
-            (!hub || phone || kit_file).then(|| restore_frame::step_rail(steps, active_step));
+        let rail = (!hub || phone || kit_file || in_recovery)
+            .then(|| restore_frame::step_rail(steps, active_step));
         let on_backup_hub = matches!(
             self.state,
             State::CreationBackup(CreationBackupStep::Choice)
@@ -6606,8 +6780,11 @@ impl Home {
         kit_file: bool,
         phone: bool,
         restoring: bool,
+        in_recovery: bool,
     ) -> &'static [&'static str] {
-        if kit_file {
+        if in_recovery {
+            &["Recovery phrase", "Secure Cube"]
+        } else if kit_file {
             crate::installer::RestorePath::KitFile.step_labels()
         } else if phone {
             crate::installer::RestorePath::Phone.steps()
@@ -6619,7 +6796,12 @@ impl Home {
     }
 
     fn create_journey_body(&self, hub: bool, restoring: bool) -> Element<ViewMessage> {
-        if hub {
+        if matches!(self.state, State::RecoveryInput) {
+            match self.recovery_step {
+                RecoveryStep::Phrase => self.recovery_phrase_step_view(),
+                RecoveryStep::Secure => self.recovery_secure_step_view(),
+            }
+        } else if hub {
             if self.restore_kit_file.is_some() {
                 self.restore_kit_file_view()
             } else if self.restore_phone {
@@ -6672,7 +6854,12 @@ impl Home {
         hub: bool,
         backing_up: bool,
     ) -> Option<Element<ViewMessage>> {
-        if on_backup_hub {
+        if matches!(self.state, State::RecoveryInput) {
+            Some(match self.recovery_step {
+                RecoveryStep::Phrase => self.recovery_phrase_step_footer(),
+                RecoveryStep::Secure => self.recovery_secure_step_footer(),
+            })
+        } else if on_backup_hub {
             Some(creation_choice_footer(
                 self.creating_cube,
                 self.creation_backup_hub(),
@@ -6712,12 +6899,16 @@ impl Home {
     }
 
     /// The header's network menu is open to changes on Create's first step
-    /// and on Import or restore's Overview and Cube steps, where a change
-    /// re-filters; not once a Cube is being made or an import is under way.
+    /// and on Import or restore's Overview, Phrase step and Cube steps, where
+    /// a change re-filters; not once a Cube is being made, on a ghost import,
+    /// on the Secure step, or while an import is under way.
     fn create_network_menu_editable(&self) -> bool {
         self.pending_bitcoin_import.is_none()
+            && self.ghost_import.is_none()
             && !self.creating_cube
             && !matches!(self.state, State::CreationBackup(_))
+            && !(matches!(self.state, State::RecoveryInput)
+                && self.recovery_step == RecoveryStep::Secure)
     }
 
     /// The network menu's rows, as the Network step listed them: Live
@@ -7011,19 +7202,24 @@ impl Home {
         );
         // After both Recovery Kit paths, as under Advanced restore on the
         // Overview, where it is the secondary path.
+        let on_phrase = self.showing_local_restore();
         nav = nav.push(
             item(
                 RESTORE_PHRASE_ID,
                 "Recovery phrase",
                 // Closed where the kit file is, with its reason.
-                self.kit_file_restore_reason()
-                    .map(|why| localized_copy(why).to_owned()),
-                false,
+                (!on_phrase)
+                    .then(|| {
+                        self.kit_file_restore_reason()
+                            .map(|why| localized_copy(why).to_owned())
+                    })
+                    .flatten(),
+                on_phrase,
                 ViewMessage::RestoreFromPhrase,
             )
             // A full plan closes it as it closes Import.
             .on_press_maybe(
-                (!locked && self.can_start_phrase_restore())
+                (!locked && !on_phrase && self.can_start_phrase_restore())
                     .then_some(ViewMessage::RestoreFromPhrase),
             ),
         );
@@ -7666,19 +7862,10 @@ impl Home {
 
     fn legacy_cube_body(&self) -> Element<ViewMessage> {
         match &self.state {
-            State::RecoveryInput => recovery_input_view(
-                &self.recovery_words,
-                self.recovery_active_index,
-                self.creating_cube,
-                self.showing_local_restore().then(|| LocalRestoreForm {
-                    cube_name: &self.create_cube_name,
-                    pin: &self.create_cube_pin,
-                    pin_confirm: &self.create_cube_pin_confirm,
-                    network: launcher_chrome::network_name(self.network),
-                    phrase_error: self.restore_phrase_error.as_deref(),
-                    existing: self.restore_existing.as_deref(),
-                }),
-            ),
+            State::RecoveryInput => match self.recovery_step {
+                RecoveryStep::Phrase => self.recovery_phrase_step_view(),
+                RecoveryStep::Secure => self.recovery_secure_step_view(),
+            },
             State::CreationBackup(step) => {
                 let view = creation_backup_view(
                     step,
@@ -8849,28 +9036,8 @@ fn creation_backup_bypass_view(
     .into()
 }
 
-/// What the local restore (CDSK-5) adds to the recovery form: the new
-/// Cube's name and PIN, the network it lands on, and the phrase's inline
-/// error with the word it names.
-struct LocalRestoreForm<'a> {
-    cube_name: &'a coincube_ui::component::form::Value<String>,
-    pin: &'a pin_input::PinInput,
-    pin_confirm: &'a pin_input::PinInput,
-    network: &'static str,
-    phrase_error: Option<&'a (String, Option<usize>)>,
-    /// The phrase's Cube, already on this device: (id, name, whether the
-    /// list shows it, so it can be opened).
-    existing: Option<&'a (String, String, bool)>,
-}
-
-/// Why "Restore Cube" can't be pressed yet, one reason at a time in form
-/// order, or `None` once it can.
-fn local_restore_blocker(
-    recovery_words: &[zeroize::Zeroizing<String>; 12],
-    cube_name: &coincube_ui::component::form::Value<String>,
-    pin: &pin_input::PinInput,
-    pin_confirm: &pin_input::PinInput,
-) -> Option<String> {
+/// Why Step 1 ("Continue") of recovery-phrase restore can't proceed yet.
+fn recovery_phrase_blocker(recovery_words: &[zeroize::Zeroizing<String>; 12]) -> Option<String> {
     let filled = recovery_words
         .iter()
         .filter(|word| !word.trim().is_empty())
@@ -8896,21 +9063,42 @@ fn local_restore_blocker(
             index + 1
         ));
     }
+    None
+}
+
+/// Why Step 2 ("Restore Cube") of recovery-phrase restore can't proceed yet.
+fn recovery_secure_blocker(
+    cube_name: &coincube_ui::component::form::Value<String>,
+    pin: &pin_input::PinInput,
+    pin_confirm: &pin_input::PinInput,
+) -> Option<String> {
     if cube_name.value.trim().is_empty() {
         return Some(localized_copy("Enter a name").to_string());
     }
     match create_cube_pin_match(pin, pin_confirm) {
-        CreatePinMatch::Match => {}
-        CreatePinMatch::Mismatch => return Some(localized_copy("PINs do not match.").to_string()),
-        CreatePinMatch::Pending => return Some(localized_copy("Set a 4-digit PIN").to_string()),
+        CreatePinMatch::Match => None,
+        CreatePinMatch::Mismatch => Some(localized_copy("PINs do not match.").to_string()),
+        CreatePinMatch::Pending => Some(localized_copy("Set a 4-digit PIN").to_string()),
     }
-    None
 }
 
-const RECOVERY_INPUT_WIDTH: f32 = 150.0;
+/// Why "Restore Cube" can't be pressed yet, one reason at a time in form
+/// order, or `None` once it can.
+#[cfg(test)]
+fn local_restore_blocker(
+    recovery_words: &[zeroize::Zeroizing<String>; 12],
+    cube_name: &coincube_ui::component::form::Value<String>,
+    pin: &pin_input::PinInput,
+    pin_confirm: &pin_input::PinInput,
+) -> Option<String> {
+    recovery_phrase_blocker(recovery_words)
+        .or_else(|| recovery_secure_blocker(cube_name, pin, pin_confirm))
+}
+
+const RECOVERY_INPUT_WIDTH: f32 = 136.0;
 const RECOVERY_INPUT_ROW_HEIGHT: f32 = 46.0;
-const RECOVERY_GRID_COL_SPACING: f32 = 40.0;
-const RECOVERY_GRID_ROW_SPACING: f32 = 30.0;
+const RECOVERY_GRID_COL_SPACING: f32 = 16.0;
+const RECOVERY_GRID_ROW_SPACING: f32 = 16.0;
 const RECOVERY_OVERLAY_TOP_GAP: f32 = 6.0;
 const RECOVERY_GRID_WIDTH: f32 = (RECOVERY_INPUT_WIDTH * 4.0) + (RECOVERY_GRID_COL_SPACING * 3.0);
 
@@ -8980,37 +9168,35 @@ fn recovery_suggestions_overlay(
     )
 }
 
-fn recovery_input_view<'a>(
-    recovery_words: &'a [zeroize::Zeroizing<String>; 12],
-    active_index: Option<usize>,
-    creating: bool,
-    local: Option<LocalRestoreForm<'a>>,
-) -> Element<'a, ViewMessage> {
-    use coincube_ui::widget::TextInput;
+impl Home {
+    /// Step 1 body of recovery-phrase restore inside `create_journey_frame`:
+    /// 12-word phrase grid with inline validation and no PIN fields yet.
+    fn recovery_phrase_step_view(&self) -> Element<'_, ViewMessage> {
+        use coincube_ui::widget::TextInput;
 
-    const OVERLAY_BOTTOM_RESERVE: f32 = 220.0;
+        const OVERLAY_BOTTOM_RESERVE: f32 = 140.0;
 
-    // An unknown word outlines only its own field. While the local restore
-    // writes, its words are shown but locked; the ghost form is unchanged.
-    let bad_word = local
-        .as_ref()
-        .and_then(|local| local.phrase_error)
-        .and_then(|(_, index)| *index);
-    let words_locked = creating && local.is_some();
+        let bad_word = self
+            .restore_phrase_error
+            .as_deref()
+            .and_then(|(_, index)| *index);
+        let words_locked = self.creating_cube;
 
-    // Create the mnemonic input grid (3 rows x 4 columns)
-    let mut grid = Column::new().spacing(30).align_x(Alignment::Center);
+        let mut grid = Column::new()
+            .spacing(RECOVERY_GRID_ROW_SPACING)
+            .align_x(Alignment::Center);
 
-    for row in 0..3 {
-        let mut row_widget = Row::new().spacing(40).align_y(Alignment::Center);
+        for row in 0..3 {
+            let mut row_widget = Row::new()
+                .spacing(RECOVERY_GRID_COL_SPACING)
+                .align_y(Alignment::Center);
 
-        for col in 0..4 {
-            let index = row * 4 + col;
-            let word_value = &recovery_words[index];
-            let placeholder = format!("{}.", index + 1);
+            for col in 0..4 {
+                let index = row * 4 + col;
+                let word_value = &self.recovery_words[index];
+                let placeholder = format!("{}.", index + 1);
 
-            let text_input =
-                TextInput::new(&placeholder, word_value)
+                let text_input = TextInput::new(&placeholder, word_value)
                     .on_input_maybe((!words_locked).then_some(move |input| {
                         ViewMessage::RecoveryWordInput { index, word: input }
                     }))
@@ -9022,111 +9208,367 @@ fn recovery_input_view<'a>(
                         theme::text_input::primary
                     });
 
-            row_widget = row_widget.push(text_input);
+                row_widget = row_widget.push(text_input);
+            }
+
+            grid = grid.push(row_widget);
         }
 
-        grid = grid.push(row_widget);
-    }
+        let suggestions_overlay = self
+            .recovery_active_index
+            .and_then(|index| recovery_suggestions_overlay(&self.recovery_words, index));
 
-    let suggestions_overlay =
-        active_index.and_then(|index| recovery_suggestions_overlay(recovery_words, index));
-
-    let overlay_layer: Element<ViewMessage> = suggestions_overlay.unwrap_or_else(|| {
-        Container::new(Space::new())
-            .width(Length::Fill)
-            .height(Length::Shrink)
-            .into()
-    });
-
-    // Check if all words are filled
-    let all_filled = recovery_words.iter().all(|w| {
-        let word = w.trim();
-        !word.is_empty() && bip39::Language::English.find_word(word).is_some()
-    });
-
-    let grid_row: Element<ViewMessage> = Row::new()
-        .width(Length::Fill)
-        .align_y(Alignment::Center)
-        .push(Space::new().width(Length::Fill))
-        .push(grid)
-        .push(Space::new().width(Length::Fill))
-        .into();
-
-    if let Some(local) = local {
-        return local_restore_layout(
-            recovery_words,
-            creating,
-            local,
-            grid_row,
-            overlay_layer,
-            RECOVERY_GRID_WIDTH,
-        );
-    }
-
-    let actions_row: Element<ViewMessage> = Row::new()
-        .width(Length::Fill)
-        .spacing(15)
-        .align_y(Alignment::Center)
-        .push(Space::new().width(Length::Fill))
-        .push(
-            button::secondary(None, localized_copy("Cancel"))
-                .width(Length::Fixed(145.0))
-                .on_press_maybe((!creating).then_some(ViewMessage::CancelRecovery)),
-        )
-        .push(
-            button::primary(
-                None,
-                if creating {
-                    "Recovering…"
-                } else {
-                    "Recover Wallet"
-                },
-            )
-            .width(Length::Fixed(145.0))
-            .on_press_maybe(if all_filled && !creating {
-                Some(ViewMessage::SubmitRecovery)
-            } else {
-                None
-            }),
-        )
-        .push(Space::new().width(Length::Fill))
-        .into();
-
-    let section_base: Element<ViewMessage> = Column::new()
-        .push(grid_row)
-        .push(Space::new().height(Length::Fixed(24.0)))
-        .push(actions_row)
-        .push(Space::new().height(Length::Fixed(OVERLAY_BOTTOM_RESERVE)))
-        .into();
-
-    let section_with_overlay: Element<ViewMessage> =
-        Stack::new().push(section_base).push(overlay_layer).into();
-
-    Column::new()
-        .spacing(20)
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .push(h4_bold("Enter Recovery Phrase"))
-        .push(
-            Row::new()
+        let overlay_layer: Element<ViewMessage> = suggestions_overlay.unwrap_or_else(|| {
+            Container::new(Space::new())
                 .width(Length::Fill)
+                .height(Length::Shrink)
+                .into()
+        });
+
+        let grid_row: Element<ViewMessage> = Row::new()
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .push(Space::new().width(Length::Fill))
+            .push(grid)
+            .push(Space::new().width(Length::Fill))
+            .into();
+
+        let phrase_error: Element<ViewMessage> = match (
+            self.restore_existing.as_deref(),
+            self.restore_phrase_error.as_deref(),
+        ) {
+            (Some((_, name, _)), _) => p2_regular(localized_format!(
+                "\"{}\" is already on this device.",
+                "\"{}\" ya está en este dispositivo.",
+                name
+            ))
+            .into(),
+            (None, Some((message, _))) => Row::new()
+                .spacing(8)
                 .align_y(Alignment::Center)
-                .push(Space::new().width(Length::Fill))
-                .push(
-                    Container::new(
-                        p1_regular(localized_copy(
-                            "Enter your 12-word recovery phrase to restore your Cube.",
-                        ))
-                        .align_x(iced::alignment::Horizontal::Center),
-                    )
-                    .width(Length::Fixed(700.0))
-                    .align_x(iced::alignment::Horizontal::Center),
+                .push(icon::cross_icon().style(theme::text::error))
+                .push(p2_regular(message.clone()).style(theme::text::error))
+                .into(),
+            (None, None) => Space::new().height(Length::Fixed(20.0)).into(),
+        };
+
+        let filled = self
+            .recovery_words
+            .iter()
+            .filter(|word| !word.trim().is_empty())
+            .count();
+        let count = Row::new()
+            .width(Length::Fixed(RECOVERY_GRID_WIDTH))
+            .align_y(Alignment::Center)
+            .push(
+                Container::new(
+                    p1_regular(localized_copy("Recovery phrase")).style(theme::text::secondary),
                 )
-                .push(Space::new().width(Length::Fill)),
-        )
-        .push(Space::new().height(Length::Fixed(24.0)))
-        .push(section_with_overlay)
-        .into()
+                .width(Length::Fill),
+            )
+            .push(
+                p2_regular(localized_format!("{} of 12", "{} de 12", filled))
+                    .style(theme::text::secondary),
+            );
+
+        let section_base: Element<ViewMessage> = Column::new()
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .push(grid_row)
+            .push(Space::new().height(Length::Fixed(14.0)))
+            .push(Container::new(phrase_error).width(Length::Fixed(RECOVERY_GRID_WIDTH)))
+            .push(Space::new().height(Length::Fixed(OVERLAY_BOTTOM_RESERVE)))
+            .into();
+
+        let ghost_context = self.ghost_import.as_ref().map(|ghost| {
+            card::inset(
+                p2_regular(localized_format!(
+                    "Restoring \"{}\"",
+                    "Restaurando \"{}\"",
+                    catalog_display_name(&ghost.name)
+                ))
+                .style(theme::text::secondary),
+            )
+        });
+
+        let subtitle = if self.ghost_import.is_some() {
+            localized_copy(
+                "Enter the 12-word recovery phrase for this Cube. We'll verify it matches \
+                 Connect before you set a PIN on this device.",
+            )
+        } else {
+            localized_copy(LOCAL_RESTORE_SCOPE)
+        };
+
+        Column::new()
+            .spacing(16)
+            .width(Length::Fixed(RECOVERY_GRID_WIDTH))
+            .push_maybe(ghost_context)
+            .push_maybe(
+                self.error
+                    .as_ref()
+                    .map(|e| card::inset(text(coincube_ui::locale::notice(e.clone())))),
+            )
+            .push(h4_bold(localized_copy("Restore from recovery phrase")))
+            .push(p1_regular(subtitle).style(theme::text::secondary))
+            .push(Space::new().height(Length::Fixed(4.0)))
+            // Outside the stack: the suggestions overlay is placed at fixed
+            // offsets from the grid's top.
+            .push(count)
+            .push(Stack::new().push(section_base).push(overlay_layer))
+            .into()
+    }
+
+    /// Step 1 footer: Cancel on the left; status + Continue (or Open it) on the right.
+    fn recovery_phrase_step_footer(&self) -> Element<'_, ViewMessage> {
+        use coincube_ui::widget::RowExt;
+        let network = launcher_chrome::network_name(self.network);
+        let blocker = recovery_phrase_blocker(&self.recovery_words);
+        let inline = if self.restore_existing.is_some() {
+            Some(localized_copy("Already on this device").to_string())
+        } else if self.restore_phrase_error.is_some() {
+            Some(localized_copy("Check the words above").to_string())
+        } else {
+            None
+        };
+        let status = match inline.as_ref().or(blocker.as_ref()) {
+            Some(reason) => localized_format!(
+                "Restores on {} · {}",
+                "Se restaura en {} · {}",
+                network,
+                reason
+            ),
+            None => localized_format!("Restores on {}", "Se restaura en {}", network),
+        };
+        let can_continue =
+            !self.creating_cube && blocker.is_none() && self.restore_existing.is_none();
+
+        Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(
+                button::secondary_action(
+                    "tenshu.restore:phrase-cancel",
+                    None,
+                    coincube_ui::locale::copy("Cancel"),
+                    create_journey_focus,
+                )
+                .width(Length::Shrink)
+                .on_press_maybe((!self.creating_cube).then_some(ViewMessage::CancelRecovery)),
+            )
+            .push(
+                Container::new(p2_regular(status).style(theme::text::secondary))
+                    .width(Length::Fill),
+            )
+            .push_maybe(match self.restore_existing.as_deref() {
+                Some((_, _, false)) => None,
+                Some((id, _, true)) => Some(
+                    button::primary_action(
+                        "tenshu.restore:phrase-open-existing",
+                        None,
+                        coincube_ui::locale::copy("Open it"),
+                        create_journey_focus,
+                    )
+                    .width(Length::Shrink)
+                    .on_press_maybe(
+                        (!self.creating_cube).then(|| ViewMessage::OpenCubeAlreadyHere(id.clone())),
+                    ),
+                ),
+                None => Some(
+                    button::primary_action(
+                        "tenshu.restore:phrase-continue",
+                        None,
+                        coincube_ui::locale::copy("Continue"),
+                        create_journey_focus,
+                    )
+                    .width(Length::Shrink)
+                    .on_press_maybe(can_continue.then_some(ViewMessage::VerifyRecoveryPhrase)),
+                ),
+            })
+            .into()
+    }
+
+    /// Step 2 body of recovery-phrase restore inside `create_journey_frame`:
+    /// verified phrase pill, Cube name, and vertically stacked 4-digit PIN +
+    /// Confirm PIN fields (so both visibility eye buttons remain fully visible).
+    fn recovery_secure_step_view(&self) -> Element<'_, ViewMessage> {
+        use coincube_ui::component::form;
+
+        let network = launcher_chrome::network_name(self.network);
+        let verified_text = match &self.ghost_import {
+            Some(ghost) => localized_format!(
+                "Recovery phrase verified · Matches \"{}\"",
+                "Frase de recuperación verificada · Coincide con \"{}\"",
+                catalog_display_name(&ghost.name)
+            ),
+            None => localized_format!(
+                "Recovery phrase verified · Ready to restore on {}",
+                "Frase de recuperación verificada · Listo para restaurar en {}",
+                network
+            ),
+        };
+        let verified_banner = card::inset(
+            Row::new()
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(icon::check_icon().style(theme::text::success))
+                .push(p2_regular(verified_text)),
+        );
+
+        let pin_status: Element<ViewMessage> =
+            match create_cube_pin_match(&self.create_cube_pin, &self.create_cube_pin_confirm) {
+                CreatePinMatch::Mismatch => Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::cross_icon().style(theme::text::error))
+                    .push(
+                        p2_regular(localized_copy("Doesn't match the PIN you entered."))
+                            .style(theme::text::error),
+                    )
+                    .into(),
+                CreatePinMatch::Match => Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::check_icon().style(theme::text::success))
+                    .push(p2_regular(localized_copy("PINs match")).style(theme::text::success))
+                    .into(),
+                CreatePinMatch::Pending => Space::new().into(),
+            };
+
+        fn pin_field<'a>(
+            label: &'static str,
+            input: Element<'a, ViewMessage>,
+        ) -> Element<'a, ViewMessage> {
+            Column::new()
+                .spacing(6)
+                .push(p1_regular(localized_copy(label)).style(theme::text::secondary))
+                .push(input)
+                .into()
+        }
+
+        Column::new()
+            .spacing(14)
+            .width(Length::Fixed(520.0))
+            .push(verified_banner)
+            .push_maybe(
+                self.error
+                    .as_ref()
+                    .map(|e| card::inset(text(coincube_ui::locale::notice(e.clone())))),
+            )
+            .push(h4_bold(localized_copy("Secure this Cube")))
+            .push(
+                p1_regular(localized_copy(
+                    "Set a 4-digit PIN to encrypt this Cube's seed on this device. You'll use \
+                     this PIN whenever you unlock the Cube here.",
+                ))
+                .style(theme::text::secondary),
+            )
+            .push(
+                Column::new()
+                    .spacing(6)
+                    .push(p1_regular(localized_copy("Cube name")).style(theme::text::secondary))
+                    .push(
+                        if self.creating_cube {
+                            form::Form::new_disabled(
+                                coincube_ui::locale::copy("Cube name"),
+                                &self.create_cube_name,
+                            )
+                        } else {
+                            form::Form::new(
+                                coincube_ui::locale::copy("Cube name"),
+                                &self.create_cube_name,
+                                ViewMessage::CubeNameEdited,
+                            )
+                        }
+                        .warning(localized_copy("Please enter a name"))
+                        .size(20)
+                        .padding(10),
+                    ),
+            )
+            // Stacked vertically so neither PIN visibility toggle can collide
+            // or get clipped at any window width.
+            .push(pin_field(
+                "Enter PIN:",
+                self.create_cube_pin
+                    .face_view_locked_with_ids(self.creating_cube, Some(CREATE_PIN_ENTRY_IDS))
+                    .map(ViewMessage::PinInput),
+            ))
+            .push(pin_field(
+                "Confirm PIN:",
+                self.create_cube_pin_confirm
+                    .face_view_locked_with_ids(self.creating_cube, Some(CREATE_PIN_CONFIRM_IDS))
+                    .map(ViewMessage::PinConfirmInput),
+            ))
+            .push(Container::new(pin_status).height(Length::Fixed(20.0)))
+            .into()
+    }
+
+    /// Step 2 footer: Back + Cancel on the left; status + Restore Cube on the right.
+    fn recovery_secure_step_footer(&self) -> Element<'_, ViewMessage> {
+        let network = launcher_chrome::network_name(self.network);
+        let blocker = recovery_secure_blocker(
+            &self.create_cube_name,
+            &self.create_cube_pin,
+            &self.create_cube_pin_confirm,
+        );
+        let can_submit = !self.creating_cube && blocker.is_none();
+        let status = if self.creating_cube {
+            localized_format!("Restoring on {}…", "Restaurando en {}…", network)
+        } else {
+            match blocker.as_ref() {
+                Some(reason) => localized_format!(
+                    "Restores on {} · {}",
+                    "Se restaura en {} · {}",
+                    network,
+                    reason
+                ),
+                None => localized_format!("Restores on {}", "Se restaura en {}", network),
+            }
+        };
+
+        Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(
+                button::secondary_action(
+                    "tenshu.restore:secure-back",
+                    None,
+                    coincube_ui::locale::copy("Back"),
+                    create_journey_focus,
+                )
+                .width(Length::Shrink)
+                .on_press_maybe((!self.creating_cube).then_some(ViewMessage::RecoveryBackToPhrase)),
+            )
+            .push(
+                button::secondary_action(
+                    "tenshu.restore:secure-cancel",
+                    None,
+                    coincube_ui::locale::copy("Cancel"),
+                    create_journey_focus,
+                )
+                .width(Length::Shrink)
+                .on_press_maybe((!self.creating_cube).then_some(ViewMessage::CancelRecovery)),
+            )
+            .push(
+                Container::new(p2_regular(status).style(theme::text::secondary))
+                    .width(Length::Fill),
+            )
+            .push(
+                button::primary_action(
+                    "tenshu.restore:secure-submit",
+                    None,
+                    if self.creating_cube {
+                        coincube_ui::locale::copy("Restoring…")
+                    } else {
+                        coincube_ui::locale::copy("Restore Cube")
+                    },
+                    create_journey_focus,
+                )
+                .width(Length::Shrink)
+                .on_press_maybe(can_submit.then_some(ViewMessage::SubmitRecovery)),
+            )
+            .into()
+    }
 }
 
 /// The Cubes recorded on `network_dir`, read from disk.
@@ -9198,187 +9640,6 @@ fn local_restore_settings_failure(error: &str) -> String {
 const LOCAL_RESTORE_SCOPE: &str = "Restores a COINCUBE seed Cube from its 12-word recovery \
      phrase. A Vault also needs its Vault descriptor. Passkey Cubes and imported wallets can't \
      be restored here.";
-
-/// The local restore form (CDSK-5) on today's full-page recovery layout:
-/// the word grid, then the Cube's name, then the Create form's PIN fields,
-/// with a footer naming the network and why "Restore Cube" can't be
-/// pressed yet. It offers no passkey, Bitcoin Blake2b or imported-key
-/// option.
-fn local_restore_layout<'a>(
-    recovery_words: &'a [zeroize::Zeroizing<String>; 12],
-    creating: bool,
-    local: LocalRestoreForm<'a>,
-    grid_row: Element<'a, ViewMessage>,
-    overlay_layer: Element<'a, ViewMessage>,
-    grid_width: f32,
-) -> Element<'a, ViewMessage> {
-    use coincube_ui::component::form;
-    use coincube_ui::widget::Row;
-
-    let blocker = local_restore_blocker(
-        recovery_words,
-        local.cube_name,
-        local.pin,
-        local.pin_confirm,
-    );
-    // A phrase whose Cube is already here restores nothing: "Open it" is
-    // the one primary action, or none when the list hides that Cube.
-    let can_submit = !creating && blocker.is_none() && local.existing.is_none();
-    // While the inline line shows a refusal, the footer names it rather
-    // than reading as ready.
-    let inline = if local.existing.is_some() {
-        Some(localized_copy("Already on this device").to_string())
-    } else if local.phrase_error.is_some() {
-        Some(localized_copy("Check the words above").to_string())
-    } else {
-        None
-    };
-    let status = if creating {
-        localized_format!("Restoring on {}…", "Restaurando en {}…", local.network)
-    } else {
-        match inline.as_ref().or(blocker.as_ref()) {
-            Some(reason) => localized_format!(
-                "Restores on {} · {}",
-                "Se restaura en {} · {}",
-                local.network,
-                reason
-            ),
-            None => localized_format!("Restores on {}", "Se restaura en {}", local.network),
-        }
-    };
-
-    let phrase_error: Element<'a, ViewMessage> = match (local.existing, local.phrase_error) {
-        // The phrase's Cube is already here: the kit file restore's words,
-        // and a way to open it. Nothing was written.
-        (Some((_, name, _)), _) => p2_regular(localized_format!(
-            "\"{}\" is already on this device.",
-            "\"{}\" ya está en este dispositivo.",
-            name
-        ))
-        .into(),
-        (None, Some((message, _))) => Row::new()
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .push(icon::cross_icon().style(theme::text::error))
-            .push(p2_regular(message.clone()).style(theme::text::error))
-            .into(),
-        // Keeps the line's height while empty; a longer message grows it.
-        (None, None) => Space::new().height(Length::Fixed(20.0)).into(),
-    };
-
-    let mut fields = Column::new()
-        .spacing(20)
-        .width(Length::Fixed(grid_width))
-        .push(Container::new(phrase_error).width(Length::Fill))
-        .push(p1_regular(localized_copy("Cube name")).style(theme::text::secondary))
-        .push(
-            // Locked, not hidden, while the write runs, so the layout holds.
-            if creating {
-                form::Form::new_disabled(coincube_ui::locale::copy("Cube name"), local.cube_name)
-            } else {
-                form::Form::new(
-                    coincube_ui::locale::copy("Cube name"),
-                    local.cube_name,
-                    ViewMessage::CubeNameEdited,
-                )
-            }
-            .warning(localized_copy("Please enter a name"))
-            .size(20)
-            .padding(10),
-        );
-    // PIN only: a restored seed Cube is PIN-encrypted, as Create's PIN path.
-    fields = create_cube_auth_fields(fields, local.pin, local.pin_confirm, false, creating);
-
-    let footer = Row::new()
-        .spacing(15)
-        .align_y(Alignment::Center)
-        .width(Length::Fixed(grid_width))
-        .push(Container::new(p2_regular(status).style(theme::text::secondary)).width(Length::Fill))
-        .push(
-            button::secondary(None, localized_copy("Cancel"))
-                .width(Length::Fixed(145.0))
-                .on_press_maybe((!creating).then_some(ViewMessage::CancelRecovery)),
-        )
-        .push(match local.existing {
-            // A Cube the list hides cannot be opened from here: no primary
-            // at all; the already-on-this-device line stays.
-            Some((_, _, false)) => None,
-            Some((id, _, true)) => Some(
-                button::primary(None, localized_copy("Open it"))
-                    .width(Length::Fixed(145.0))
-                    .on_press_maybe(
-                        (!creating).then(|| ViewMessage::OpenCubeAlreadyHere(id.clone())),
-                    ),
-            ),
-            None => Some(
-                button::primary(
-                    None,
-                    if creating {
-                        localized_copy("Restoring…")
-                    } else {
-                        localized_copy("Restore Cube")
-                    },
-                )
-                .width(Length::Fixed(145.0))
-                .on_press_maybe(can_submit.then_some(ViewMessage::SubmitRecovery)),
-            ),
-        });
-
-    // "{n} of 12" above the grid: how many words are filled in so far.
-    let filled = recovery_words
-        .iter()
-        .filter(|word| !word.trim().is_empty())
-        .count();
-    let count = Row::new()
-        .width(Length::Fixed(grid_width))
-        .align_y(Alignment::Center)
-        .push(
-            Container::new(
-                p1_regular(localized_copy("Recovery phrase")).style(theme::text::secondary),
-            )
-            .width(Length::Fill),
-        )
-        .push(
-            p2_regular(localized_format!("{} of 12", "{} de 12", filled))
-                .style(theme::text::secondary),
-        );
-
-    let section_base: Element<ViewMessage> = Column::new()
-        .push(grid_row)
-        .push(Space::new().height(Length::Fixed(12.0)))
-        .push(Container::new(fields).center_x(Length::Fill))
-        .push(Space::new().height(Length::Fixed(24.0)))
-        .push(Container::new(footer).center_x(Length::Fill))
-        .push(Space::new().height(Length::Fixed(40.0)))
-        .into();
-
-    Column::new()
-        .spacing(20)
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .push(h4_bold(localized_copy("Restore from recovery phrase")))
-        .push(
-            Row::new()
-                .width(Length::Fill)
-                .push(Space::new().width(Length::Fill))
-                .push(
-                    Container::new(
-                        p1_regular(localized_copy(LOCAL_RESTORE_SCOPE))
-                            .style(theme::text::secondary)
-                            .align_x(iced::alignment::Horizontal::Center),
-                    )
-                    .width(Length::Fixed(700.0))
-                    .align_x(iced::alignment::Horizontal::Center),
-                )
-                .push(Space::new().width(Length::Fill)),
-        )
-        .push(Space::new().height(Length::Fixed(4.0)))
-        // Outside the stack: the suggestions overlay is placed at fixed
-        // offsets from the grid's top.
-        .push(Container::new(count).center_x(Length::Fill))
-        .push(Stack::new().push(section_base).push(overlay_layer))
-        .into()
-}
 
 /// "Bitcoin mainnet: 7/7 Cubes on the Estate plan, 2 of them not on this
 /// device." for a network named `name` with `local` Cubes on this device
@@ -9699,6 +9960,9 @@ pub enum ViewMessage {
     /// installer preselects the cube and skips the picker. This is the
     /// password-based recovery path.
     RestoreFromRecoveryKit(String),
+    /// Restore the ghost with this `uuid` from a local `.cubekit` file: opens
+    /// Import or restore's Recovery Kit file step on the ghost's network.
+    RestoreGhostFromKitFile(String),
     /// Import the ghost with this `uuid` from its recovery phrase: the
     /// recovery form, prefilled with its name, reclaims its identity once the
     /// phrase matches it (see [`ghost_import_identity`]).
@@ -9775,6 +10039,12 @@ pub enum ViewMessage {
         index: usize,
         word: String,
     },
+    /// Step 1 of recovery-phrase restore: validate the 12 words before asking
+    /// for a local encryption PIN.
+    VerifyRecoveryPhrase,
+    /// Step 2 → Step 1 of recovery-phrase restore: return to the 12-word grid
+    /// while scrubbing the PIN inputs.
+    RecoveryBackToPhrase,
     SubmitRecovery,
     CancelRecovery,
     /// Open the rename modal for a cube at the given index.
@@ -10894,22 +11164,42 @@ impl DeleteCubeModal {
         mut col: Column<'a, ViewMessage>,
     ) -> Column<'a, ViewMessage> {
         if self.can_delete_backup {
+            let has_connect_kit = self.cube.has_recovery_kit();
+            let checkbox_label = if has_connect_kit {
+                localized_copy(
+                    "Also delete Connect Recovery Kit & registration (frees a Cube slot)",
+                )
+            } else {
+                localized_copy("Also remove Cube registration from Connect (frees a Cube slot)")
+            };
             col = col.push(Space::new().height(Length::Fixed(5.0))).push(
                 CheckBox::new(self.delete_connect_backup)
-                    .label(localized_copy(
-                        "Also delete Connect backup (frees a Cube slot)",
-                    ))
+                    .label(checkbox_label)
                     .on_toggle(|checked| {
                         ViewMessage::DeleteCube(DeleteCubeMessage::DeleteConnectBackup(checked))
                     }),
             );
             if self.delete_connect_backup {
+                let warning = if has_connect_kit {
+                    localized_copy(
+                        "This Cube's Recovery Kit and registration will be permanently deleted \
+                         from Connect. This frees a Cube slot on your account.",
+                    )
+                } else {
+                    localized_copy(
+                        "Connect does not hold a Recovery Kit for this Cube. Removing the \
+                         registration frees a Cube slot; any local .cubekit files and funds are \
+                         untouched.",
+                    )
+                };
+                col = col.push(p1_regular(warning).style(theme::text::warning));
+            } else if !has_connect_kit {
                 col = col.push(
-                    p1_regular(localized_copy(
-                        "The Connect backup will be permanently deleted. \
-                         This frees a Cube slot on your account.",
+                    p2_regular(localized_copy(
+                        "Connect holds this Cube's registration only (no Recovery Kit). Make \
+                         sure you have your .cubekit file or recovery phrase before deleting.",
                     ))
-                    .style(theme::text::warning),
+                    .style(theme::text::secondary),
                 );
             }
         }
@@ -13584,6 +13874,131 @@ mod tests {
         assert_eq!(home.ghost_import, None);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ghost_recovery_uses_modern_sheet_two_step_phrase_then_pin() {
+        let phrase = abandon_phrase();
+        let wrong =
+            bip39::Mnemonic::parse_in(bip39::Language::English, LOCAL_RESTORE_PHRASE).unwrap();
+        let uuid = "6f1c7a3e-2b4d-4c8e-9a10-3f2e1d0c9b8a";
+        let mut home = home();
+        let mut ghost = remote_cube(uuid, "Grace cube 2 - signed in", Network::Bitcoin);
+        ghost.encryption_pubkey = Some(registered_key(&phrase, ChainId::Bitcoin));
+        home.remote_cubes = vec![ghost];
+
+        let _ = home.update(Message::View(ViewMessage::ImportGhostWithPhrase(
+            uuid.into(),
+        )));
+        assert!(matches!(home.state, State::RecoveryInput));
+        assert!(
+            home.showing_create_journey(),
+            "renders in modern sheet, never legacy_frame"
+        );
+        assert_eq!(home.recovery_step, RecoveryStep::Phrase);
+
+        // Step 1 shows phrase inputs and Continue, with no PIN fields.
+        let step1 = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(step1.iter().any(|l| l == "Restore from recovery phrase"));
+        assert!(step1.iter().any(|l| l == "Continue"));
+        assert!(!step1.iter().any(|l| l == "Enter PIN:"));
+        assert!(!step1.iter().any(|l| l == "Recover Wallet"));
+
+        // A non-matching phrase stays on Step 1, keeps words intact, and shows an inline error.
+        for (index, word) in wrong.words().enumerate() {
+            home.recovery_words[index] = zeroize::Zeroizing::new(word.to_string());
+        }
+        let _ = home.update(Message::View(ViewMessage::VerifyRecoveryPhrase));
+        assert_eq!(home.recovery_step, RecoveryStep::Phrase);
+        assert!(home.restore_phrase_error.is_some());
+        assert!(
+            !home.recovery_words[0].is_empty(),
+            "words stay in place for correction"
+        );
+
+        // Matching phrase advances to Step 2 ("Secure this Cube") with stacked PIN fields.
+        for (index, word) in phrase.words().enumerate() {
+            home.recovery_words[index] = zeroize::Zeroizing::new(word.to_string());
+        }
+        let _ = home.update(Message::View(ViewMessage::VerifyRecoveryPhrase));
+        assert_eq!(home.recovery_step, RecoveryStep::Secure);
+        assert!(home.restore_phrase_error.is_none());
+        let step2 = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(step2.iter().any(|l| l == "Secure this Cube"));
+        assert!(step2.iter().any(|l| l == "Enter PIN:"));
+        assert!(step2.iter().any(|l| l == "Confirm PIN:"));
+        assert!(step2.iter().any(|l| l == "Back"));
+        assert!(step2.iter().any(|l| l == "Restore Cube"));
+
+        // Going Back returns to Step 1 keeping words intact and clearing PINs.
+        type_restore_pin(&mut home, "1234");
+        let _ = home.update(Message::View(ViewMessage::RecoveryBackToPhrase));
+        assert_eq!(home.recovery_step, RecoveryStep::Phrase);
+        assert_eq!(home.recovery_words[0].as_str(), "abandon");
+        assert!(!home.create_cube_pin.is_complete());
+        assert!(!home.create_cube_pin_confirm.is_complete());
+
+        // Re-verify, enter PIN, and submit reclaims the ghost identity.
+        let _ = home.update(Message::View(ViewMessage::VerifyRecoveryPhrase));
+        assert_eq!(home.recovery_step, RecoveryStep::Secure);
+        type_restore_pin(&mut home, "1234");
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(home.creating_cube);
+        assert_eq!(
+            home.ghost_claim.as_ref().map(|(id, _)| id.as_str()),
+            Some(uuid)
+        );
+    }
+
+    #[test]
+    fn ghost_restore_from_kit_file_opens_kit_file_sheet_on_ghost_network() {
+        let mut home = home();
+        home.state = State::NoCube { create_cube: false };
+        home.network = ChainId::Bitcoin;
+        let ghost = remote_cube("ghost-kit-file", "Free cube", Network::Bitcoin);
+        home.remote_cubes = vec![ghost];
+
+        let _ = home.update(Message::View(ViewMessage::RestoreGhostFromKitFile(
+            "ghost-kit-file".into(),
+        )));
+        assert!(home.showing_create_journey());
+        assert!(home.restore_hub);
+        assert!(home.restore_kit_file.is_some());
+        assert_eq!(home.network, ChainId::Bitcoin);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_cube_modal_distinguishes_connect_kit_from_registration_only() {
+        let dir = std::env::temp_dir().join(format!("del-modal-copy-{}", uuid::Uuid::new_v4()));
+        let net_dir = CoincubeDirectory::new(dir.clone()).network_directory(ChainId::Bitcoin);
+
+        // Free-plan / local-only kit: synced to Connect, no Connect Recovery Kit.
+        let mut reg_only = CubeSettings::new("Free Cube".into(), ChainId::Bitcoin);
+        reg_only.remote_synced = true;
+        let modal = DeleteCubeModal::new(reg_only, net_dir.clone(), dir.clone(), None, None, true);
+        let labels = restore_frame::rendered_labels(modal.view()).await;
+        assert!(
+            labels
+                .iter()
+                .any(|l| l == "Also remove Cube registration from Connect (frees a Cube slot)"),
+            "{:?}",
+            labels
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|l| l.contains("Also delete Connect backup")),
+            "{:?}",
+            labels
+        );
+
+        // Pro/Estate with Connect Recovery Kit.
+        let mut with_kit = CubeSettings::new("Pro Cube".into(), ChainId::Bitcoin);
+        with_kit.remote_synced = true;
+        with_kit.recovery_kit_password_backed_up = true;
+        let modal = DeleteCubeModal::new(with_kit, net_dir, dir, None, None, true);
+        let labels = restore_frame::rendered_labels(modal.view()).await;
+        assert!(labels.iter().any(|l| l == "Also delete Connect Recovery Kit & registration (frees a Cube slot)"), "{:?}", labels);
+    }
+
     #[test]
     fn bip39_suggestions_are_lowercase_limited_and_prefix_checked() {
         assert!(bip39_suggestions("", 5).is_empty());
@@ -15414,11 +15829,19 @@ mod tests {
             },
         );
 
-        let mut words: [zeroize::Zeroizing<String>; 12] = Default::default();
-        words[0] = zeroize::Zeroizing::new("ab".to_string());
-        let _ = recovery_input_view(&words, Some(0), false, None);
-        words.fill(zeroize::Zeroizing::new("abandon".to_string()));
-        let _ = recovery_input_view(&words, None, true, None);
+        let mut recovery_home = home();
+        recovery_home.state = State::RecoveryInput;
+        recovery_home.recovery_words[0] = zeroize::Zeroizing::new("ab".to_string());
+        recovery_home.recovery_active_index = Some(0);
+        let _ = recovery_home.recovery_phrase_step_view();
+        recovery_home
+            .recovery_words
+            .fill(zeroize::Zeroizing::new("abandon".to_string()));
+        recovery_home.recovery_active_index = None;
+        recovery_home.creating_cube = true;
+        let _ = recovery_home.recovery_phrase_step_view();
+        recovery_home.recovery_step = RecoveryStep::Secure;
+        let _ = recovery_home.recovery_secure_step_view();
     }
 
     /// The Liquid wallet has been removed, so creating or recovering a Cube
@@ -15465,9 +15888,11 @@ mod tests {
         assert!(cube.contains("A Cube is an account. On this network it holds a Vault."));
         assert!(!cube.contains("Spark wallet"));
 
-        let words: [zeroize::Zeroizing<String>; 12] = Default::default();
-        let recovery = inspect(recovery_input_view(&words, None, false, None).map(Message::View));
-        assert!(recovery.contains("Enter your 12-word recovery phrase to restore your Cube."));
+        home.state = State::RecoveryInput;
+        home.local_restore = true;
+        home.recovery_step = RecoveryStep::Phrase;
+        let recovery = inspect(home.create_journey_view());
+        assert!(recovery.contains("Restore from recovery phrase"));
         assert!(!recovery.contains("Liquid"));
     }
 
@@ -17191,16 +17616,15 @@ mod tests {
         home.network = ChainId::Testnet4;
         let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
         assert!(home.showing_local_restore());
-        let shown = restore_frame::rendered_labels(home.legacy_cube_body()).await;
+        assert!(home.showing_create_journey());
+        // Step 1: Recovery phrase only — no PIN fields yet.
+        let shown = restore_frame::rendered_labels(home.create_journey_frame()).await;
         for label in [
             "Restore from recovery phrase",
             LOCAL_RESTORE_SCOPE,
-            "Cube name",
-            "Enter PIN:",
-            "Confirm PIN:",
             "Restores on Bitcoin Testnet4 · Enter all 12 words",
             "Cancel",
-            "Restore Cube",
+            "Continue",
         ] {
             assert!(
                 shown.iter().any(|l| l == label),
@@ -17212,13 +17636,14 @@ mod tests {
         assert!(LOCAL_RESTORE_SCOPE.contains("seed Cube"));
         assert!(LOCAL_RESTORE_SCOPE.contains("A Vault also needs its Vault descriptor."));
         assert!(!LOCAL_RESTORE_SCOPE.contains("seed phrase"));
-        // No unlock-method toggle (its "Passkey" / "PIN" labels), no
-        // network or import choice, and none of the ghost form's copy.
+        // Step 1 shows no PIN fields, no unlock-method toggle, and none of the
+        // old Liquid-era copy.
         for absent in [
+            "Enter PIN:",
+            "Confirm PIN:",
             "Passkey",
             "PIN",
             "Unlock method:",
-            "Import Bitcoin wallet",
             "Already have a wallet or a Recovery Kit?",
             "Enter Recovery Phrase",
             "Recover Wallet",
@@ -17236,18 +17661,37 @@ mod tests {
             shown
         );
 
-        // The footer says why the button is still closed, in form order.
+        // Typing all 12 valid words clears the Step 1 blocker; verifying
+        // advances to Step 2 ("Secure this Cube") with Cube name and PINs.
         type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
-        let shown = restore_frame::rendered_labels(home.legacy_cube_body()).await;
-        assert!(shown
-            .iter()
-            .any(|l| l == "Restores on Bitcoin Testnet4 · Set a 4-digit PIN"));
+        let shown = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(shown.iter().any(|l| l == "Restores on Bitcoin Testnet4"));
+        let _ = home.update(Message::View(ViewMessage::VerifyRecoveryPhrase));
+        assert_eq!(home.recovery_step, RecoveryStep::Secure);
+        let shown = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        for label in [
+            "Secure this Cube",
+            "Cube name",
+            "Enter PIN:",
+            "Confirm PIN:",
+            "Restores on Bitcoin Testnet4 · Set a 4-digit PIN",
+            "Back",
+            "Cancel",
+            "Restore Cube",
+        ] {
+            assert!(
+                shown.iter().any(|l| l == label),
+                "missing {:?}: {:?}",
+                label,
+                shown
+            );
+        }
         type_restore_pin(&mut home, "1234");
-        let shown = restore_frame::rendered_labels(home.legacy_cube_body()).await;
+        let shown = restore_frame::rendered_labels(home.create_journey_frame()).await;
         assert!(shown.iter().any(|l| l == "Restores on Bitcoin Testnet4"));
         assert!(shown.iter().any(|l| l == "PINs match"));
 
-        // The ghost form keeps its own copy.
+        // The ghost form also renders in the modern sheet with its own subtitle.
         let _ = home.update(Message::View(ViewMessage::CancelRecovery));
         let mut ghost = remote_cube("ghost-a", "Old laptop", Network::Bitcoin);
         ghost.encryption_pubkey = Some("02ab".into());
@@ -17256,9 +17700,13 @@ mod tests {
         let _ = home.update(Message::View(ViewMessage::ImportGhostWithPhrase(
             "ghost-a".into(),
         )));
-        let shown = restore_frame::rendered_labels(home.legacy_cube_body()).await;
-        assert!(shown.iter().any(|l| l == "Enter Recovery Phrase"));
+        assert!(home.showing_create_journey());
+        let shown = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(shown.iter().any(|l| l == "Restore Cube"));
+        assert!(shown.iter().any(|l| l == "Restore from recovery phrase"));
+        assert!(shown.iter().any(|l| l == "Restoring \"Old laptop\""));
         assert!(!shown.iter().any(|l| l == LOCAL_RESTORE_SCOPE));
+        assert!(!shown.iter().any(|l| l == "Enter PIN:"));
     }
 
     /// A network change in the header re-targets the open form instead of
@@ -17476,12 +17924,13 @@ mod tests {
         const SIZE: (u32, u32) = (1024, 768);
         let width = SIZE.0 as f32;
         let scenario = format!("local-restore-{}-{}-{:?}", name, appearance, language);
-        let shown = capture::inspect_full_window(
+        let shown = capture::inspect_filled(
             &scenario,
-            render_in(language, || home.legacy_cube_body()),
+            render_in(language, || home.create_journey_frame()),
             SIZE,
             appearance,
             palette,
+            SIZE,
         );
         assert!(!shown.text.is_empty(), "{}", scenario);
         // The checksum message wraps at the form's width; its
@@ -17523,7 +17972,36 @@ mod tests {
             }
         }
         if language == Language::Spanish {
-            shown.assert_spanish(&scenario);
+            // Check the step's own rail, body and footer in Spanish (the
+            // Launcher's shared restore_nav stays untouched by this change).
+            let step = render_in(language, || {
+                let active = match home.recovery_step {
+                    RecoveryStep::Phrase => 0,
+                    RecoveryStep::Secure => 1,
+                };
+                let (body, footer) = match home.recovery_step {
+                    RecoveryStep::Phrase => (
+                        home.recovery_phrase_step_view(),
+                        home.recovery_phrase_step_footer(),
+                    ),
+                    RecoveryStep::Secure => (
+                        home.recovery_secure_step_view(),
+                        home.recovery_secure_step_footer(),
+                    ),
+                };
+                restore_frame::region(
+                    Some(restore_frame::step_rail(
+                        &["Recovery phrase", "Secure Cube"],
+                        active,
+                    )),
+                    scrollable(Container::new(body).padding(28).center_x(Length::Fill))
+                        .height(Length::Fill)
+                        .into(),
+                    Some(footer),
+                )
+            });
+            capture::inspect_filled(&scenario, step, SIZE, appearance, palette, SIZE)
+                .assert_spanish(&scenario);
         }
     }
 
@@ -17559,11 +18037,19 @@ mod tests {
             let mut creating = home();
             open(&mut creating);
             type_phrase(&mut creating, LOCAL_RESTORE_PHRASE);
+            creating.recovery_step = RecoveryStep::Secure;
             creating.creating_cube = true;
             scenes.push(("creating", creating));
+            let mut secure = home();
+            open(&mut secure);
+            type_phrase(&mut secure, LOCAL_RESTORE_PHRASE);
+            secure.recovery_step = RecoveryStep::Secure;
+            type_restore_pin(&mut secure, "1234");
+            scenes.push(("secure-step", secure));
             let mut failed = home();
             open(&mut failed);
             type_phrase(&mut failed, LOCAL_RESTORE_PHRASE);
+            failed.recovery_step = RecoveryStep::Secure;
             let _ = failed.update(Message::CubeCreated(Err(local_restore_settings_failure(
                 "Permission denied (os error 13)",
             ))));
@@ -17695,7 +18181,7 @@ mod tests {
         // can be pressed (a retry), but the footer is not "ready".
         type_restore_pin(&mut home, "1234");
         async fn labels(home: &Home, language: Language) -> Vec<String> {
-            let view = render_in(language, || home.legacy_cube_body());
+            let view = render_in(language, || home.create_journey_frame());
             restore_frame::rendered_labels(view).await
         }
         let shown = labels(&home, Language::English).await;
@@ -17970,23 +18456,24 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(restore_frame::rendered_labels(home.legacy_cube_body()));
+            .block_on(restore_frame::rendered_labels(home.create_journey_frame()));
         for label in ["\"Family Cube\" is already on this device.", "Open it"] {
             assert!(shown.iter().any(|l| l == label), "{:?}", shown);
         }
-        // "Open it" is the one primary action: no "Restore Cube" to press.
+        // "Open it" is the one primary action: no "Continue" or "Restore Cube" to press.
+        assert!(!shown.iter().any(|l| l == "Continue"), "{:?}", shown);
         assert!(!shown.iter().any(|l| l == "Restore Cube"), "{:?}", shown);
 
-        // A changed word is another phrase: the note goes, and "Restore
-        // Cube" is back.
+        // A changed word is another phrase: the note goes, and "Continue"
+        // is back.
         type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
         assert!(home.restore_existing.is_none());
         let shown = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(restore_frame::rendered_labels(home.legacy_cube_body()));
-        assert!(shown.iter().any(|l| l == "Restore Cube"), "{:?}", shown);
+            .block_on(restore_frame::rendered_labels(home.create_journey_frame()));
+        assert!(shown.iter().any(|l| l == "Continue"), "{:?}", shown);
         assert!(!shown.iter().any(|l| l == "Open it"), "{:?}", shown);
         let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
         assert!(home.restore_existing.is_some());
@@ -18115,11 +18602,12 @@ mod tests {
         let mut home = home();
         home.state = State::NoCube { create_cube: false };
         let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        home.recovery_step = RecoveryStep::Secure;
         for creating in [false, true] {
             home.creating_cube = creating;
-            // After the twelve words: name, first PIN digit, first confirm digit.
-            for field in [12, 13, 17] {
-                let mut view = home.legacy_cube_body();
+            // On Step 2 ("Secure this Cube"): name, first PIN digit, first confirm digit.
+            for field in [0, 1, 5] {
+                let mut view = home.recovery_secure_step_view();
                 let mut tree = Tree::new(view.as_widget());
                 let size = iced::Size::new(1440.0, 1400.0);
                 let node = view.as_widget_mut().layout(
@@ -18160,16 +18648,16 @@ mod tests {
                     assert!(
                         matches!(
                             (field, messages.as_slice()),
-                            (12, [ViewMessage::CubeNameEdited(_)])
+                            (0, [ViewMessage::CubeNameEdited(_)])
                                 | (
-                                    13,
+                                    1,
                                     [ViewMessage::PinInput(pin_input::Message::DigitChanged(
                                         0,
                                         _
                                     ))]
                                 )
                                 | (
-                                    17,
+                                    5,
                                     [ViewMessage::PinConfirmInput(
                                         pin_input::Message::DigitChanged(0, _)
                                     )]

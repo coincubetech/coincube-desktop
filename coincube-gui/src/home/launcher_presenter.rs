@@ -953,19 +953,20 @@ fn ghost_copy(cube: &super::RemoteCube) -> (&'static str, design::Tone, &'static
         None if cube.has_recovery_kit => (
             localized_copy("Recovery Kit has no Master Seed"),
             design::Tone::Warn,
-            localized_copy("Its Recovery Kit holds no Master Seed, so it can't be restored from here. Restore it on the device where it was backed up, or import it with its recovery phrase."),
+            localized_copy("Its Recovery Kit holds no Master Seed, so it can't be restored from Connect. Restore it from a saved .cubekit file or its recovery phrase."),
         ),
         None => (
             localized_copy("No Recovery Kit in Connect"),
             design::Tone::Warn,
-            localized_copy("Connect has this Cube's registration but not its keys, so it can't be restored from here. If another device still has this Cube, open it there and add a Recovery Kit, or import it with its recovery phrase."),
+            localized_copy("Connect has this Cube's registration, not its keys. Restore it from a saved .cubekit Recovery Kit file or its 12-word recovery phrase."),
         ),
     }
 }
 
 /// G-Ghost-Details: the one face a ghost turns to. Restore when Connect can
-/// restore it here, else the recovery phrase; Back; and Delete from Connect,
-/// which removes only the registration.
+/// restore it here, else the saved `.cubekit` file (where supported) and the
+/// recovery phrase; Back; and Delete from Connect, which removes only the
+/// registration.
 fn ghost_details<'a>(
     cube: &super::RemoteCube,
     network: ChainId,
@@ -994,32 +995,71 @@ fn ghost_details<'a>(
         ));
     // The primary action's ID is the details Open ID, so the face's arrival
     // focuses it as it focuses Open on a local Cube.
-    let primary: Element<'a, ViewMessage> = match launcher_catalog::remote_restore(cube).action {
-        Some((message, _)) => face_primary(
-            launcher_catalog::details_open_id(&key),
-            "Restore to this device",
-            message,
-        ),
-        None => Action::new(
-            launcher_catalog::details_open_id(&key),
-            face_button_label("Import with recovery phrase…"),
-            focus,
-        )
-        .height(Length::Fixed(36.0))
-        .padding([0.0, 16.0])
-        .style(outlined_style)
-        .on_press(ViewMessage::ImportGhostWithPhrase(cube.uuid.clone()))
-        .into(),
+    let actions: Element<'a, ViewMessage> = match launcher_catalog::remote_restore(cube).action {
+        Some((message, _)) => Row::new()
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .push(face_primary(
+                launcher_catalog::details_open_id(&key),
+                "Restore to this device",
+                message,
+            ))
+            .push(face_link(
+                launcher_catalog::close_details_id(),
+                CopyText::Back.get(),
+                ViewMessage::Catalog(CatalogMessage::ClearSelection),
+            ))
+            .into(),
+        None if !network.is_blake2b() => Column::new()
+            .spacing(8)
+            .push(face_primary(
+                launcher_catalog::details_open_id(&key),
+                "Restore from .cubekit file…",
+                ViewMessage::RestoreGhostFromKitFile(cube.uuid.clone()),
+            ))
+            .push(
+                Row::new()
+                    .spacing(14)
+                    .align_y(Alignment::Center)
+                    .push(
+                        Action::new(
+                            launcher_catalog::details_phrase_id(&key),
+                            face_button_label("Import with recovery phrase…"),
+                            focus,
+                        )
+                        .height(Length::Fixed(36.0))
+                        .padding([0.0, 16.0])
+                        .style(outlined_style)
+                        .on_press(ViewMessage::ImportGhostWithPhrase(cube.uuid.clone())),
+                    )
+                    .push(face_link(
+                        launcher_catalog::close_details_id(),
+                        CopyText::Back.get(),
+                        ViewMessage::Catalog(CatalogMessage::ClearSelection),
+                    )),
+            )
+            .into(),
+        None => Row::new()
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .push(
+                Action::new(
+                    launcher_catalog::details_open_id(&key),
+                    face_button_label("Import with recovery phrase…"),
+                    focus,
+                )
+                .height(Length::Fixed(36.0))
+                .padding([0.0, 16.0])
+                .style(outlined_style)
+                .on_press(ViewMessage::ImportGhostWithPhrase(cube.uuid.clone())),
+            )
+            .push(face_link(
+                launcher_catalog::close_details_id(),
+                CopyText::Back.get(),
+                ViewMessage::Catalog(CatalogMessage::ClearSelection),
+            ))
+            .into(),
     };
-    let actions = Row::new()
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .push(primary)
-        .push(face_link(
-            launcher_catalog::close_details_id(),
-            CopyText::Back.get(),
-            ViewMessage::Catalog(CatalogMessage::ClearSelection),
-        ));
     // Three actions overrun the 364px face, so Delete takes its own line,
     // next to what it removes.
     let delete = Row::new()
@@ -3194,7 +3234,7 @@ mod tests {
             has_vault: None,
         };
         assert!(launcher_catalog::remote_restore(&cube).action.is_none());
-        let id = launcher_catalog::details_open_id(&launcher_catalog::ghost_key(&cube));
+        let id = launcher_catalog::details_phrase_id(&launcher_catalog::ghost_key(&cube));
         for (light, theme) in [(false, theme::Theme::dark()), (true, theme::Theme::light())] {
             let shell = theme.colors.shell;
             let face: Element<'_, ViewMessage> =

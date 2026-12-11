@@ -1178,25 +1178,37 @@ pub(super) fn ghost_details_svg(network: ChainId, light: bool, text: GhostText<'
         "<text x=\"28\" y=\"141\" font-size=\"13\" fill=\"{muted}\">Where</text><text x=\"124\" y=\"141\" font-size=\"14\" fill=\"{muted}\">In Connect, not on this device</text><text x=\"28\" y=\"173\" font-size=\"13\" fill=\"{muted}\">Recovery</text><text x=\"124\" y=\"173\" font-size=\"14\" fill=\"{tone}\">{}</text>",
         xml_text(&backup)
     );
-    append_ghost_primary_action(&mut svg, text.restorable, light, &ink, line, accent);
+    append_ghost_primary_action(
+        &mut svg,
+        network,
+        text.restorable,
+        light,
+        &ink,
+        line,
+        accent,
+    );
     svg
 }
 
 fn append_ghost_primary_action(
     svg: &mut String,
+    network: ChainId,
     restorable: bool,
     light: bool,
     ink: &str,
     line: &str,
     accent: &str,
 ) {
+    let filled_primary = restorable || !network.is_blake2b();
     let primary = if restorable {
         "Restore to this device"
+    } else if !network.is_blake2b() {
+        "Restore from .cubekit file…"
     } else {
         "Import with recovery phrase…"
     };
     let width = primary.chars().count() as f32 * 7.6 + 32.0;
-    let (fill, label) = if restorable {
+    let (fill, label) = if filled_primary {
         (accent, if light { "#ffffff" } else { "#201407" })
     } else {
         ("none", ink)
@@ -1204,7 +1216,7 @@ fn append_ghost_primary_action(
     let _ = write!(
         svg,
         "<rect x=\"28.5\" y=\"334.5\" width=\"{width:.1}\" height=\"35\" rx=\"8\" fill=\"{fill}\" stroke=\"{}\"/><text x=\"{:.1}\" y=\"357\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"500\" fill=\"{label}\">{}</text></svg>",
-        if restorable { accent } else { line },
+        if filled_primary { accent } else { line },
         28.5 + width / 2.0,
         xml_text(primary)
     );
@@ -1767,12 +1779,17 @@ mod tests {
 
     #[test]
     fn ghost_details_snapshot_escapes_its_name_and_names_its_action() {
-        for (restorable, action) in [
-            (true, "Restore to this device"),
-            (false, "Import with recovery phrase…"),
+        for (chain, restorable, action) in [
+            (ChainId::Bitcoin, true, "Restore to this device"),
+            (ChainId::Bitcoin, false, "Restore from .cubekit file…"),
+            (
+                ChainId::BitcoinBlake2b,
+                false,
+                "Import with recovery phrase…",
+            ),
         ] {
             let svg = ghost_details_svg(
-                ChainId::Bitcoin,
+                chain,
                 false,
                 GhostText {
                     mark: None,
