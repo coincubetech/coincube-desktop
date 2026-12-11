@@ -275,10 +275,10 @@ private struct Driver {
         }
         let face: CubeFace = try await wait("CUBE_FACE") { rows in
             if let pin = pinField(rows) { return .pin(pin) }
-            guard rows.contains(where: { $0.text.contains("bitcoin testnet4") && (0.25...0.35).contains($0.box.minY) }),
-                  let back = unique(rows, { $0.text.hasSuffix("back") && (0.55...0.73).contains($0.box.minY) }),
-                  let open = unique(rows, { $0.text.hasSuffix("open") && (0.29...0.40).contains($0.box.minX)
-                      && abs($0.box.midY - back.box.midY) < 0.02 }) else { return nil }
+            guard rows.contains(where: { $0.text == cubeName && (0.23...0.29).contains($0.box.minY) }),
+                  rows.contains(where: { $0.text.contains("bitcoin testnet4") && (0.29...0.35).contains($0.box.minY) }),
+                  let open = unique(rows, { $0.text == "open" && (0.29...0.40).contains($0.box.minX)
+                      && (0.55...0.73).contains($0.box.minY) }) else { return nil }
             return .details(open)
         }
         let pin: Caption
