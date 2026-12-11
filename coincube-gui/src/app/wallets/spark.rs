@@ -109,6 +109,15 @@ impl SparkBackend {
             .await
     }
 
+    pub async fn send_matched_bolt11(
+        &self,
+        handle: String,
+        key: Option<String>,
+        invoice: String,
+    ) -> Result<SendPaymentOk, SparkClientError> {
+        self.client.send_matched_bolt11(handle, key, invoice).await
+    }
+
     /// Classify a destination and list the cross-chain routes reaching it.
     /// `address: None` in the response means "not a cross-chain address".
     pub async fn get_cross_chain_routes(

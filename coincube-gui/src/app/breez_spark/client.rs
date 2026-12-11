@@ -757,14 +757,34 @@ impl SparkClient {
         prepare_handle: String,
         idempotency_key: Option<String>,
     ) -> Result<SendPaymentOk, SparkClientError> {
-        match self
-            .request_with(
-                Method::SendPayment(SendPaymentParams {
+        self.send_with_method(Method::SendPayment(SendPaymentParams {
+            prepare_handle,
+            idempotency_key,
+        }))
+        .await
+    }
+
+    pub async fn send_matched_bolt11(
+        &self,
+        prepare_handle: String,
+        idempotency_key: Option<String>,
+        invoice: String,
+    ) -> Result<SendPaymentOk, SparkClientError> {
+        self.send_with_method(Method::SendMatchedBolt11(
+            coincube_spark_protocol::SendMatchedBolt11Params {
+                payment: SendPaymentParams {
                     prepare_handle,
                     idempotency_key,
-                }),
-                RequestKind::StateChanging,
-            )
+                },
+                invoice,
+            },
+        ))
+        .await
+    }
+
+    async fn send_with_method(&self, method: Method) -> Result<SendPaymentOk, SparkClientError> {
+        match self
+            .request_with(method, RequestKind::StateChanging)
             .await?
         {
             OkPayload::SendPayment(sent) => Ok(sent),

@@ -5,7 +5,7 @@ use branta::{
     BrantaApiOptions, BrantaEnvironment, BrantaError, BrantaService, DestinationType, VerifyResult,
     VerifyStatus,
 };
-use coincube_core::miniscript::bitcoin::{Address, Network};
+use coincube_core::miniscript::bitcoin::{Address, Network, ScriptBuf};
 use iced::{
     futures::{stream, StreamExt},
     widget::image::Handle,
@@ -25,8 +25,7 @@ const MAX_LOGO_DIMENSION: u32 = 5000;
 const LOGO_THUMBNAIL_DIMENSION: u32 = 64;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_IDENTITIES: usize = 4;
-pub const MISMATCH_MESSAGE: &str =
-    "This payment request’s address does not match its verification data. Do not send.";
+pub use coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH as MISMATCH_MESSAGE;
 
 #[derive(Clone, Copy)]
 struct Preference {
@@ -117,6 +116,10 @@ impl fmt::Debug for LookupRequest {
     }
 }
 impl LookupRequest {
+    pub fn matches_bolt11(&self, invoice: &str) -> bool {
+        self.kind == DestinationType::Bolt11 && self.destination.eq_ignore_ascii_case(invoice)
+    }
+
     pub fn bolt11(raw: &str) -> Option<Self> {
         let raw = raw.trim();
         if !raw.is_ascii() || has_control_or_space(raw) || raw.len() > MAX_REQUEST_BYTES {
@@ -243,8 +246,34 @@ impl RecipientIdentity {
 pub enum LookupResult {
     #[default]
     Silent,
-    Identified(Vec<RecipientIdentity>),
+    Identified(Vec<RecipientIdentity>, MatchedDestination),
     Tampered,
+}
+
+/// The payable destination Branta matched, carried independently of the display card.
+#[derive(Clone)]
+pub enum MatchedDestination {
+    Bitcoin(ScriptBuf),
+    Bolt11(String),
+}
+
+impl fmt::Debug for MatchedDestination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MatchedDestination([redacted])")
+    }
+}
+
+impl MatchedDestination {
+    fn from_value(kind: DestinationType, value: &str) -> Option<Self> {
+        match kind {
+            DestinationType::BitcoinAddress => value
+                .parse::<Address<coincube_core::miniscript::bitcoin::address::NetworkUnchecked>>()
+                .ok()
+                .map(|address| Self::Bitcoin(address.assume_checked().script_pubkey())),
+            DestinationType::Bolt11 => Some(Self::Bolt11(value.to_ascii_lowercase())),
+            _ => None,
+        }
+    }
 }
 
 /// Narrow, injectable seam: automated tests never instantiate the official network backend.
@@ -403,21 +432,29 @@ impl LookupTicket {
                 return (LookupResult::Silent, Vec::new())
             }
         }
-        if !self.is_current() || !same_origin(self.network, &response.verify_url) {
+        if !self.is_current() {
             return (LookupResult::Silent, Vec::new());
         }
+        let Some(destination) = response
+            .matched_destinations
+            .iter()
+            .find_map(|destination| {
+                (!destination.is_encrypted
+                    && destination.r#type == Some(request.kind)
+                    && destination_matches(&destination.value, &request.destination, request.kind))
+                .then(|| MatchedDestination::from_value(request.kind, &destination.value))
+                .flatten()
+            })
+        else {
+            return (LookupResult::Tampered, Vec::new());
+        };
+        let valid_verify_url = same_origin(self.network, &response.verify_url);
         let mut identities = Vec::new();
         let mut logo_urls = Vec::new();
         for payment in response
             .payments
             .into_iter()
-            .filter(|p| {
-                p.destinations.iter().any(|d| {
-                    !d.is_encrypted
-                        && d.r#type == Some(request.kind)
-                        && destination_matches(&d.value, &request.destination, request.kind)
-                })
-            })
+            .filter(|_| valid_verify_url)
             .take(MAX_IDENTITIES)
         {
             let Some(platform) = payment.platform.as_deref().filter(|s| !s.trim().is_empty())
@@ -442,10 +479,10 @@ impl LookupTicket {
                 epoch: self.epoch,
             });
         }
-        if !self.is_current() || identities.is_empty() {
+        if !self.is_current() {
             (LookupResult::Silent, Vec::new())
         } else {
-            (LookupResult::Identified(identities), logo_urls)
+            (LookupResult::Identified(identities, destination), logo_urls)
         }
     }
     async fn load_logos(
@@ -454,7 +491,7 @@ impl LookupTicket {
         urls: Vec<(Option<String>, Option<String>)>,
         deadline: tokio::time::Instant,
     ) {
-        let LookupResult::Identified(identities) = result else {
+        let LookupResult::Identified(identities, _) = result else {
             return;
         };
         if !self.is_current() || tokio::time::Instant::now() >= deadline {
@@ -686,6 +723,7 @@ mod tests {
             let verdict = |status| VerifyResult {
                 status,
                 payments: Vec::new(),
+                matched_destinations: Vec::new(),
                 verify_url: "https://guardrail.branta.pro/v2/verify/example".into(),
             };
             match self.mode {
@@ -708,6 +746,7 @@ mod tests {
             }
             Ok(VerifyResult {
                 status: VerifyStatus::Match,
+                matched_destinations: vec![dest.clone()],
                 payments: vec![branta::Payment {
                     platform: Some("Merchant".into()),
                     description: Some("An order".into()),
@@ -780,7 +819,7 @@ mod tests {
     #[tokio::test]
     async fn positive_bolt11_and_logo_failure_are_nonblocking() {
         let (t, fake) = fake_ticket(0);
-        let LookupResult::Identified(ids) = t.lookup(request()).await else {
+        let LookupResult::Identified(ids, _) = t.lookup(request()).await else {
             panic!("expected identity");
         };
         assert_eq!(ids[0].platform, "Merchant");
@@ -792,7 +831,7 @@ mod tests {
     #[tokio::test]
     async fn logo_can_use_remaining_lookup_budget_and_disable_cancels_it() {
         let (t, _) = fake_ticket(8);
-        let LookupResult::Identified(ids) = t.lookup(request()).await else {
+        let LookupResult::Identified(ids, _) = t.lookup(request()).await else {
             panic!("expected identity with a logo");
         };
         assert!(ids[0].logo.is_some());
@@ -830,7 +869,7 @@ mod tests {
         let mut changes = t.privacy.state.subscribe();
         t.set_test_enabled(true);
         assert!(!changes.has_changed().unwrap());
-        let LookupResult::Identified(ids) = future.await.unwrap() else {
+        let LookupResult::Identified(ids, _) = future.await.unwrap() else {
             panic!("logo deadline discarded identity")
         };
         assert_eq!(ids[0].platform, "Merchant");
@@ -843,7 +882,7 @@ mod tests {
     async fn completed_logo_variant_survives_other_variant_timeout() {
         for mode in [9, 10] {
             let (t, _) = fake_ticket(mode);
-            let LookupResult::Identified(ids) = t
+            let LookupResult::Identified(ids, _) = t
                 .lookup_inner(
                     request(),
                     tokio::time::Instant::now() + Duration::from_millis(100),
@@ -866,7 +905,7 @@ mod tests {
         assert_eq!(results.len(), 4);
         assert!(results
             .iter()
-            .all(|(_, result)| matches!(result, LookupResult::Identified(_))));
+            .all(|(_, result)| matches!(result, LookupResult::Identified(..))));
     }
     #[tokio::test]
     async fn disabled_makes_zero_lookup_and_logo_requests_and_invalidates_off_on() {
@@ -898,13 +937,15 @@ mod tests {
         assert_eq!(fake.logos.load(Ordering::SeqCst), 0);
     }
     #[tokio::test]
-    async fn ordinary_errors_empty_unbound_and_timeout_are_silent_only_tampered_blocks() {
-        for mode in [2, 3, 4, 5, 6, 11, 12] {
+    async fn ordinary_errors_are_silent_but_an_unbound_match_blocks() {
+        for mode in [2, 3, 4, 11] {
             let (t, _) = fake_ticket(mode);
             assert!(matches!(t.lookup(request()).await, LookupResult::Silent));
         }
-        let (t, _) = fake_ticket(1);
-        assert!(matches!(t.lookup(request()).await, LookupResult::Tampered));
+        for mode in [1, 5, 6, 12] {
+            let (t, _) = fake_ticket(mode);
+            assert!(matches!(t.lookup(request()).await, LookupResult::Tampered));
+        }
     }
     #[tokio::test]
     async fn duplicate_requests_preserve_row_ids() {
@@ -1206,7 +1247,7 @@ mod vendor_integrity {
         let hashes: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("UPSTREAM_SHA256.json")).unwrap())
                 .unwrap();
-        assert_eq!(hashes["commit"], "6292bbd0c6a720e5c9273a4f4e8b827097db6e5e");
+        assert_eq!(hashes["commit"], "661f5935d4b5b7bc55ae58b646a2c3b37b9f594e");
         let files = hashes["files"].as_object().unwrap();
         let patched = hashes["patched_files"].as_object().unwrap();
         for (path, expected) in files {

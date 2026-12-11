@@ -18,11 +18,11 @@ path = "src/main.rs"
 
 [dependencies]
 tempfile = "3.27"
-# Official SDK 4.0.0 source at 6292bbd0; manifest-only reqwest adjustment avoids
+# Official SDK 4.8.0 source at 661f5935; the reqwest version adjustment avoids
 # the existing Breez iOS build-dependency pin conflict. Drop the adaptation when
 # upstream relaxes that pin or provides compatible HTTP/TLS configuration.
 # See vendor/branta/TENSHU_PROVENANCE.md and its enforced source hashes.
-branta = { path = "../vendor/branta", version = "=4.0.0", default-features = false }
+branta = { path = "../vendor/branta", version = "=4.8.0", default-features = false }
 # Decodes BIP21 query values in the Branta request pre-filter, matching the SDK.
 percent-encoding = "2.3"
 async-trait = "0.1"

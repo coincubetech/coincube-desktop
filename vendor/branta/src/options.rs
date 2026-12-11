@@ -9,6 +9,9 @@ use crate::enums::BrantaEnvironment;
 pub struct BrantaApiOptions {
     pub environment: Option<BrantaEnvironment>,
     pub api_key: Option<String>,
+    /// Secret from the Secrets tab in Guardrail. Signs `POST /v2/payments` with
+    /// `X-HMAC-Signature` and `X-HMAC-Timestamp`. Needed when your platform has Require HMAC on.
+    /// Server-side only. See <https://developer.branta.pro/setup/receive/hmac-signing>.
     pub hmac_secret: Option<String>,
 }
 

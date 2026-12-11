@@ -10,7 +10,9 @@ use std::{
     },
 };
 
-use crate::services::branta::{self, LookupRequest, LookupResult, LookupTicket};
+use crate::services::branta::{
+    self, LookupRequest, LookupResult, LookupTicket, MatchedDestination,
+};
 use coincube_core::wallet_descriptor::SpendAnalysis;
 use coincube_core::{
     miniscript::bitcoin::{
@@ -579,7 +581,8 @@ impl DefineSpend {
         self.generating = true;
         self.preparation_id = PREPARATION_ID.fetch_add(1, AtomicOrdering::Relaxed);
         let generation = self.preparation_id;
-        self.lookup_ticket = if self.recipients.is_empty() {
+        // Branta's Bitcoin rail cannot identify a payee on Bitcoin Blake2b.
+        self.lookup_ticket = if self.recipients.is_empty() || self.wallet.chain.is_blake2b() {
             None
         } else {
             branta::begin(self.network)
@@ -642,21 +645,19 @@ impl DefineSpend {
                     Ok((psbt, warnings))
                 });
                 let identities = if let (Ok((psbt, _)), Some(ticket)) = (&result, ticket) {
-                    let Some(association) = associate_recipients(&recipients, psbt) else {
-                        // Identity metadata is optional. A recovery/send-max output
-                        // can legitimately differ from the earlier redraft snapshot.
-                        return (result, Vec::new());
-                    };
-                    let owned: HashSet<_> = descriptor
-                        .spend_change_indexes(psbt, &secp256k1::Secp256k1::verification_only())
-                        .into_iter()
-                        .collect();
+                    let owned = descriptor
+                        .spend_change_indexes(psbt, &secp256k1::Secp256k1::verification_only());
                     let requests = requests
                         .into_iter()
                         .filter(|(row, _)| {
-                            association
-                                .get(*row)
-                                .is_some_and(|output| !owned.contains(output))
+                            recipients[*row].destination().is_ok_and(|address| {
+                                let address = address.assume_checked();
+                                !owned.iter().any(|&output| {
+                                    address.matches_script_pubkey(
+                                        &psbt.unsigned_tx.output[output].script_pubkey,
+                                    )
+                                })
+                            })
                         })
                         .collect();
                     ticket.lookup_many(requests).await
@@ -707,16 +708,35 @@ impl DefineSpend {
                     self.warning = Some(error);
                     return Task::none();
                 }
-                let association = associate_recipients(&self.recipients, &psbt).unwrap_or_default();
-                let bound = identities
-                    .into_iter()
-                    .filter_map(|(row, result)| association.get(row).map(|vout| (*vout, result)))
-                    .collect();
+                let association =
+                    associate_recipients(&self.recipients, &psbt, self.send_max_to_recipient);
+                let mut bound = Vec::new();
+                let mut mismatches = Vec::new();
+                for (row, result) in identities {
+                    let output = association.get(row).copied().flatten();
+                    if let LookupResult::Identified(_, destination) = &result {
+                        if !output.is_some_and(|vout| {
+                            matches!(destination, MatchedDestination::Bitcoin(script)
+                                if script == &psbt.unsigned_tx.output[vout].script_pubkey)
+                        }) {
+                            mismatches.push((row, LookupResult::Tampered));
+                            continue;
+                        }
+                    }
+                    if let Some(vout) = output {
+                        bound.push((vout, result));
+                    }
+                }
+                if !mismatches.is_empty() {
+                    self.record_tampered_destinations(&mismatches);
+                    return Task::none();
+                }
                 self.recipient_identities =
                     self.lookup_ticket
                         .clone()
                         .map(|ticket| psbt::RecipientIdentities {
                             ticket,
+                            chain: self.wallet.chain,
                             transaction_id: psbt.unsigned_tx.compute_txid(),
                             results: bound,
                         });
@@ -1761,14 +1781,23 @@ fn destination_binding(raw: &str) -> Option<ScriptBuf> {
 
 /// Preserve row identity even when equal addresses/amounts appear more than once.
 /// Bind to the transaction actually shown and signed, independent of response order.
-/// A missing association suppresses identity metadata; it never rejects a spend.
-fn associate_recipients(recipients: &[Recipient], psbt: &Psbt) -> Option<Vec<usize>> {
+/// Send Max can change the draft amount. Any explicit BIP21 amount is checked separately.
+fn associate_recipients(
+    recipients: &[Recipient],
+    psbt: &Psbt,
+    send_max: Option<usize>,
+) -> Vec<Option<usize>> {
     let mut used = HashSet::new();
     recipients
         .iter()
-        .map(|recipient| {
+        .enumerate()
+        .map(|(row, recipient)| {
             let address = recipient.destination().ok()?.assume_checked();
-            let amount = recipient.amount().ok()?;
+            let amount = if send_max == Some(row) {
+                None
+            } else {
+                Some(recipient.amount().ok()?)
+            };
             let output = psbt
                 .unsigned_tx
                 .output
@@ -1776,7 +1805,7 @@ fn associate_recipients(recipients: &[Recipient], psbt: &Psbt) -> Option<Vec<usi
                 .enumerate()
                 .find(|(index, output)| {
                     !used.contains(index)
-                        && output.value.to_sat() == amount
+                        && amount.is_none_or(|amount| output.value.to_sat() == amount)
                         && address.matches_script_pubkey(&output.script_pubkey)
                 })
                 .map(|(index, _)| index)?;
@@ -2973,6 +3002,14 @@ mod tests {
         );
         assert_eq!(selector.selected_path, None);
     }
+    fn test_bitcoin_match() -> MatchedDestination {
+        MatchedDestination::Bitcoin(
+            prepared_outputs(&[1_000]).unsigned_tx.output[0]
+                .script_pubkey
+                .clone(),
+        )
+    }
+
     fn branta_form() -> DefineSpend {
         let mut state = DefineSpend::new(
             Network::Bitcoin,
@@ -3166,12 +3203,18 @@ mod tests {
         ];
         let psbt = prepared_outputs(&[2_000, 1_000, 1_000]);
         assert_eq!(
-            associate_recipients(&recipients, &psbt).unwrap(),
-            vec![1, 0, 2]
+            associate_recipients(&recipients, &psbt, None),
+            vec![Some(1), Some(0), Some(2)]
         );
-        assert!(associate_recipients(&recipients, &prepared_outputs(&[1_000, 2_000])).is_none());
-        assert!(associate_recipients(&[bip21_recipient(1_001)], &psbt).is_none());
-        assert!(associate_recipients(&[], &psbt).unwrap().is_empty());
+        assert_eq!(
+            associate_recipients(&recipients, &prepared_outputs(&[1_000, 2_000]), None),
+            vec![Some(0), Some(1), None]
+        );
+        assert_eq!(
+            associate_recipients(&[bip21_recipient(1_001)], &psbt, None),
+            vec![None]
+        );
+        assert!(associate_recipients(&[], &psbt, None).is_empty());
     }
 
     /// Choose coins opens the list without touching the draft; picking a
@@ -4163,6 +4206,12 @@ mod tests {
         state.invalidate_preparation();
         state.generating = true;
         let current = state.preparation_id;
+        let ticket = branta::test_ticket(true);
+        let matched = LookupResult::Identified(
+            vec![branta::test_identity(&ticket, "Merchant")],
+            test_bitcoin_match(),
+        );
+        state.lookup_ticket = Some(ticket);
         let _ = state.update(
             daemon.clone(),
             &Cache::default(),
@@ -4181,15 +4230,23 @@ mod tests {
             Message::VaultSpendPrepared {
                 generation: current,
                 result: Ok((prepared_outputs(&[1_000]), vec![])),
-                identities: vec![],
+                identities: vec![(0, matched.clone())],
             },
         );
         assert!(state.can_advance());
+        assert_eq!(
+            state.recipient_identities.as_ref().unwrap().results.len(),
+            1
+        );
         let _ = state.update(
             daemon.clone(),
             &Cache::default(),
             Message::View(view::Message::CreateSpend(
-                view::CreateSpendMessage::RecipientEdited(0, "address", MAINNET_ADDR.into()),
+                view::CreateSpendMessage::RecipientEdited(
+                    0,
+                    "address",
+                    "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into(),
+                ),
             )),
         );
         assert!(!state.can_advance());
@@ -4199,10 +4256,11 @@ mod tests {
             Message::VaultSpendPrepared {
                 generation: current,
                 result: Ok((prepared_outputs(&[1_000]), vec![])),
-                identities: vec![],
+                identities: vec![(0, matched)],
             },
         );
         assert!(state.generated.is_none());
+        assert!(state.recipient_identities.is_none());
     }
 
     #[tokio::test]
@@ -4223,7 +4281,10 @@ mod tests {
             Message::VaultSpendPrepared {
                 generation: state.preparation_id,
                 result: Ok((prepared_outputs(&[1_000]), vec![])),
-                identities: vec![(0, LookupResult::Identified(vec![identity]))],
+                identities: vec![(
+                    0,
+                    LookupResult::Identified(vec![identity], test_bitcoin_match()),
+                )],
             },
         );
         assert!(state.can_advance());
@@ -4255,7 +4316,10 @@ mod tests {
                 generation: state.preparation_id,
                 result: Ok((psbt, vec![])),
                 identities: vec![
-                    (1, LookupResult::Identified(vec![identity])),
+                    (
+                        1,
+                        LookupResult::Identified(vec![identity], test_bitcoin_match()),
+                    ),
                     (0, LookupResult::Silent),
                 ],
             },
@@ -4264,8 +4328,45 @@ mod tests {
         assert_eq!(review.transaction_id, txid);
         assert_eq!(review.results[0].0, 0);
         assert_eq!(review.results[1].0, 1);
-        assert!(matches!(review.results[0].1, LookupResult::Identified(_)));
+        assert!(matches!(review.results[0].1, LookupResult::Identified(..)));
     }
+    #[tokio::test]
+    async fn bitcoin_blake2b_spends_do_not_start_a_branta_lookup() {
+        let mut state = branta_form();
+        Arc::make_mut(&mut state.wallet).chain = crate::chain::ChainId::BitcoinBlake2b;
+        let daemon = Arc::new(crate::daemon::client::Coincubed::new(
+            crate::utils::mock::Daemon::new(vec![]).run(),
+        ));
+        let _ = state.prepare_spend(daemon);
+        assert!(state.generating);
+        assert!(state.lookup_ticket.is_none());
+    }
+
+    #[test]
+    fn an_unmatched_row_does_not_discard_another_recipients_match() {
+        let mut state = branta_form();
+        state.recipients[0].address.value = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into();
+        state.recipients.push(bip21_recipient(2_000));
+        let ticket = branta::test_ticket(true);
+        state.lookup_ticket = Some(ticket);
+        state.generating = true;
+        let _ = state.apply_prepared_spend(
+            state.preparation_id,
+            Ok((prepared_outputs(&[2_000]), vec![])),
+            vec![(
+                1,
+                LookupResult::Identified(Vec::new(), test_bitcoin_match()),
+            )],
+        );
+        assert!(state.can_advance());
+        assert!(!state.tampered);
+        let review = state.recipient_identities.as_ref().unwrap();
+        assert!(matches!(
+            review.results.as_slice(),
+            [(0, LookupResult::Identified(..))]
+        ));
+    }
+
     #[test]
     fn mismatch_binding_survives_query_order_amount_label_and_address_case_edits() {
         let original = format!("bitcoin:{MAINNET_ADDR}?branta_id=x&branta_secret=y&amount=0.001");
@@ -4365,7 +4466,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_and_send_max_accept_changed_snapshot_without_identity_metadata() {
+    async fn recovery_and_send_max_keep_identity_when_the_actual_amount_changes() {
         let daemon = Arc::new(crate::daemon::client::Coincubed::new(
             crate::utils::mock::Daemon::new(vec![]).run(),
         ));
@@ -4383,7 +4484,10 @@ mod tests {
                 state.lookup_ticket = enabled.then_some(ticket);
                 state.generating = true;
                 let psbt = prepared_outputs(&[2_000]);
-                assert!(associate_recipients(&state.recipients, &psbt).is_none());
+                assert_eq!(
+                    associate_recipients(&state.recipients, &psbt, Some(0)),
+                    vec![Some(0)]
+                );
                 assert!(validate_requested_amounts(&state.recipients, &psbt).is_ok());
                 let _ = state.update(
                     daemon.clone(),
@@ -4391,7 +4495,10 @@ mod tests {
                     Message::VaultSpendPrepared {
                         generation: state.preparation_id,
                         result: Ok((psbt, vec![])),
-                        identities: vec![(0, LookupResult::Identified(vec![identity]))],
+                        identities: vec![(
+                            0,
+                            LookupResult::Identified(vec![identity], test_bitcoin_match()),
+                        )],
                     },
                 );
                 assert!(state.can_advance());
@@ -4402,12 +4509,40 @@ mod tests {
                         .to_sat(),
                     2_000
                 );
-                assert!(state
-                    .recipient_identities
-                    .as_ref()
-                    .is_none_or(|review| review.results.is_empty()));
+                assert_eq!(
+                    state
+                        .recipient_identities
+                        .as_ref()
+                        .is_some_and(|review| !review.results.is_empty()),
+                    enabled
+                );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn send_max_blocks_when_the_prepared_output_differs_from_the_branta_match() {
+        let mut state = branta_form();
+        state.send_max_to_recipient = Some(0);
+        state.recipients[0].address.value =
+            format!("bitcoin:{MAINNET_ADDR}?branta_id=example&branta_secret=secret");
+        let ticket = branta::test_ticket(true);
+        state.lookup_ticket = Some(ticket.clone());
+        state.generating = true;
+        let mut psbt = prepared_outputs(&[2_000]);
+        psbt.unsigned_tx.output[0].script_pubkey = Default::default();
+        let _ = state.apply_prepared_spend(
+            state.preparation_id,
+            Ok((psbt, vec![])),
+            vec![(
+                0,
+                LookupResult::Identified(Vec::new(), test_bitcoin_match()),
+            )],
+        );
+        assert!(!state.can_advance());
+        assert!(state.generated.is_none());
+        assert!(state.tampered);
+        assert!(state.warning.unwrap().to_string().contains(TAMPER_WARNING));
     }
 
     #[tokio::test]

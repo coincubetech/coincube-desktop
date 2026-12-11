@@ -1,33 +1,35 @@
 {
-  "commit": "6292bbd0c6a720e5c9273a4f4e8b827097db6e5e",
-  "tree": "93d1941261080250c6f39a3ded0b7deac52e23d3",
-  "crate_checksum": "7a8a135dbf6e1966c9debb9d619edd56d4eb27ebf57bed896c21d36ac7ed4b74",
-  "manifest_delta": "reqwest 0.13.4 json,rustls -> 0.12.18 json,rustls-tls; original manifest hash recorded separately",
-  "upstream_manifest_sha256": "0c54ee8f0eaf0bfc8b6ffa80f86260898a123de0c73a7c1283ea37a1bd28b133",
+  "commit": "661f5935d4b5b7bc55ae58b646a2c3b37b9f594e",
+  "tree": "2ae4cc52eee8cc2abe9a36e791d4608e20dc4573",
+  "crate_checksum": "07b08e1f66ffec790e1aa572491548ec420a055f832e807eb03c3870cea613e5",
+  "manifest_delta": "reqwest 0.13.4 json,rustls -> 0.12.18 json,rustls-tls",
+  "upstream_manifest_sha256": "a93c2054450acc7a1ef94f21ba27deb5f39f99ca247a6ee187581e2115e880a8",
   "files": {
-    "CHANGELOG.md": "a5f065bce262950048d9fca3719c2761ac716be2f40d30dbed004a65ce1498cd",
+    "CHANGELOG.md": "9c7d66061c56d1f10c65180aa8cd8b6b2b5fd7a5d872cbe3eb8401e430abb432",
     "LICENSE": "b2af7f6161eeadab7e77515855e2515359c1b1967de20c23528a9034a1b25f5c",
-    "README.md": "ae1d2c04afbc483d6b6bd2f351be951996902584a37286f75838159a48d15994",
-    "examples/branta_example.rs": "bc97a57406b8d67ae186e9397a580eea82e0636075b658c0b197f2ade08479a8",
-    "src/enums.rs": "0fb63c0c14c15c5ce1b4acbf780d27a56aa31a8cbbf34b650bdae1ea8efdccac",
+    "README.md": "ae6e74af0538eaab6dc720f78d3700db58014677d45c3f1d622e888026e2cabe",
+    "examples/branta_example.rs": "4eb0876c297e31d8a9c81016feee2567e3b9deb6c99062257940866fe4839089",
+    "src/enums.rs": "570ac35a0c360728a848b71ec9ef257a20725710f90a728bdcfa993273bd2927",
     "src/error.rs": "16eb584b0ac85a6e0ae7f5d7cd309040ffb154abc41c37895d972e7f9a866bd2",
-    "src/extensions.rs": "b4c1d9e59a4bdf7c68dc2479ce987adfd15c6925c0d9c773d567f53335140d6e",
-    "src/lib.rs": "d434652efc62f6e19c21affae2bb37d9809be12e4c9b85a33127d2a6629af1b5",
-    "src/models.rs": "844d8739a75921655f44c5df0c125e6444bd269b9a9ea2557ebb65bf687cfa6e",
-    "src/options.rs": "aa80995df67d9219faa7fae3d22e5b91f4f720dd39f0c87c559ae0a2750c9063",
-    "src/v2/builder.rs": "76ce2fc2342f3cdaf3b33454d2b85ea6f4c92c06142bbae2c0eb01ac681184c2",
-    "src/v2/encryption.rs": "98ec6a05ad8af54526daa383bbb47f865d7da1b4a0e15da5ca0772033df365b8",
+    "src/extensions.rs": "2138658011f248ce661932e1e3270dab6f1be655b4f12397018730ad41b788be",
+    "src/lib.rs": "e8c1103b6d57445de08c395fbb385a993ded74ee3d9a3a31d0617c360bc6f4e9",
+    "src/models.rs": "c58a56ef153188af752d4146ec572a63aa240ab9357fc3d0f2cc6cbd9e930e7d",
+    "src/options.rs": "a73881ada9529ff3bd69e4d61dd35303855bb5f15b2008f711bc2292f12c6606",
+    "src/v2/builder.rs": "8b9fd7d7269e32c79f1fdfec49972c1db086c4ac7c45e261483b4fe51ed156c2",
+    "src/v2/encryption.rs": "d5262f2e69fe3bf2f8f9d2fdd909aefde58fcae754948f4ef4a3e450d3dfe21b",
     "src/v2/mod.rs": "ddfae72960fc6a618cec448b6691f213e9388d492543f9803b4c5ee3c00cb286",
-    "src/v2/parser.rs": "dcf7014bc180914f5963e2b32a1068252c68cf188fcb331eced48048c655af76",
+    "src/v2/parser.rs": "75c8e8f52ef532aea8caaf4ac5f6ebfdb7b6d966d50e4c5e44e7b91ddd6da113",
     "src/v2/secret_generator.rs": "026426541079991168475b703bf89408276df972338302e9c3c52e9d63f0fa06",
-    "src/v2/service.rs": "19a26c2dbacc7be2525d8cdf9da5fcf928dc07c851b0096938608e83a8ccc915"
+    "src/v2/service.rs": "9977bf0e69502bea528add544b5623a94223e9225b0f31665beb7c30854be837",
+    "tests/fixtures/brand-lookups.json": "96defefe9cef56b300a95aee202b93f3cf0811d8a358a7e182f291a323596c4f",
+    "tests/fixtures/native-eth-uris.json": "3c31ec0bc40b47c496181dd30fec349640139ef8ffc9e0b106678c79d83f4ff9",
+    "tests/fixtures/spark-invoices.json": "478de88585f98ab8e75023d5edc3c052d91f0704cd8d1fc487bb655297c26ea0"
   },
   "patched_files": {
     "src/v2/client.rs": {
-      "upstream_sha256": "b4a16f8d2bbad4bffcb5f08ce17bc240a7c52348ee6e8a1c0af71f8db8a83d7b",
-      "patched_sha256": "700763f913dfec1ed9784caf3aeaf477448302a04df4870e785e9e849260e977",
-      "patch": "Tenshu hardening: no redirects, 256 KiB lookup body cap, four offline tests; diff in TENSHU_PROVENANCE.md"
+      "upstream_sha256": "6fd9b35748be2941c40a4e7332928fba7a4e8863e3add36eeceab422a2730dac",
+      "patched_sha256": "99b6c606e491d60fb251a6edeade31017a77c3a402f1ad0258f3aded95563598"
     }
   },
-  "adapted_manifest_sha256": "1c693a2fad8146ecd396908a09fc7c7fcf3ed200201f6bf72bb72404f4f9d551"
+  "adapted_manifest_sha256": "487148e3054c12852e108b72a9494bcd2feeb1b10204f4cd5545779a2029a7c5"
 }
