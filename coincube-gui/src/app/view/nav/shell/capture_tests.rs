@@ -344,7 +344,7 @@ fn top_bar_capture_cube() {
             (super::LAUNCHER_RETURN_ID, "brand"),
             (super::BALANCE_PRIVACY_ID, "eye"),
             (super::CONNECTION_ID, "connection"),
-            (super::APP_PREFERENCES_ID, "preferences"),
+            (super::TOP_BAR_SETTINGS_ID, "settings"),
         ] {
             save(
                 &mut renderer,

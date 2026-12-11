@@ -1,6 +1,6 @@
 //! The one top bar (`.top`) shared by the Launcher, the unlock face and every
 //! open Cube: 64px, the rail colour, a 24px gutter, the brand on the left and
-//! a right group of `[eye, chips…, App preferences]` in that order.
+//! a right group of `[eye, chips…, Settings]` in that order.
 //!
 //! The bar holds no state. Callers pass ready controls, their stable ids and
 //! their existing intents; the Launcher's filters go in [`TopBar::lead`].
@@ -39,8 +39,10 @@ const RADIUS: f32 = 6.0;
 /// `.tbtn { border-radius: 8px }` (`cc-buttons v1`: bar buttons are radius 8).
 pub const BUTTON_RADIUS: f32 = 8.0;
 
-/// The accessible name of the App preferences control on every bar.
+/// The accessible name of the legacy App preferences control.
 pub const APP_PREFERENCES: &str = "App preferences";
+/// The label of the Settings control on every bar.
+pub const SETTINGS: &str = "Settings";
 
 /// `.brand`'s cube.
 pub const CUBE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg>"##;
@@ -53,8 +55,10 @@ const CUBE_HERO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 pub const EYE_OPEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg>"##;
 /// The eye while balances are hidden or not yet known.
 pub const EYE_SHUT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.9 5.8A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-2.6 3.4M6.4 7.4C3.9 9.1 2.5 12 2.5 12S6 18.5 12 18.5c1.8 0 3.3-.5 4.6-1.2M9.9 9.9a3 3 0 0 0 4.2 4.2M4 4l16 16"/></svg>"##;
-/// App preferences.
+/// App preferences (legacy).
 pub const SLIDERS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>"##;
+/// Settings gear icon, matching the approved unified Settings top bar.
+pub const GEAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="2.25"/><circle cx="9" cy="9" r="5"/><path d="M9 2v2M9 14v2M2 9h2M14 9h2M4.05 4.05l1.41 1.41M12.54 12.54l1.41 1.41M4.05 13.95l1.41-1.41M12.54 5.46l1.41-1.41"/></svg>"##;
 
 /// A bar under construction. Convert it into an [`Element`].
 pub struct TopBar<'a, M> {
@@ -331,13 +335,116 @@ pub fn icon_action<'a, M>(
     }
 }
 
-/// The SLIDERS control that opens App preferences.
+/// The SLIDERS control that opens App preferences (legacy).
 pub fn preferences<'a, M>(
     id: impl Into<Id>,
     focus_intent: fn(Id) -> M,
     on_press: M,
 ) -> IconAction<'a, M> {
     icon_action(id, SLIDERS, APP_PREFERENCES, focus_intent).on_press(on_press)
+}
+
+/// The Settings bar button: a 32px quiet control showing the gear icon and
+/// the localized word "Settings", with a shortcut tooltip.
+pub struct SettingsAction<M> {
+    id: Id,
+    focus_intent: fn(Id) -> M,
+    on_press: Option<M>,
+    pressed: bool,
+    muted: bool,
+}
+
+/// The Settings control at the trailing edge of the shared top bar.
+pub fn settings<M>(id: impl Into<Id>, focus_intent: fn(Id) -> M, on_press: M) -> SettingsAction<M> {
+    SettingsAction {
+        id: id.into(),
+        focus_intent,
+        on_press: Some(on_press),
+        pressed: false,
+        muted: false,
+    }
+}
+
+impl<M> SettingsAction<M> {
+    pub fn on_press_maybe(mut self, message: Option<M>) -> Self {
+        self.on_press = message;
+        self
+    }
+
+    /// Draw the pressed state while the Settings sheet is open.
+    pub fn pressed(mut self, pressed: bool) -> Self {
+        self.pressed = pressed;
+        self
+    }
+
+    /// Mute the icon and label, as `.quiet` does under a Cube's unlock face.
+    pub fn muted(mut self, muted: bool) -> Self {
+        self.muted = muted;
+        self
+    }
+}
+
+fn settings_content<'a, M: 'a>(muted: bool) -> Element<'a, M> {
+    let label = crate::locale::Text::Settings.get();
+    Row::new()
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(mark(GEAR, 18.0, move |theme| ink(theme, muted)))
+        .push(
+            text(label)
+                .size(13)
+                .font(crate::font::MEDIUM)
+                .style(move |theme: &Theme| text::Style {
+                    color: Some(ink(theme, muted)),
+                }),
+        )
+        .into()
+}
+
+fn settings_shortcut_tip() -> Cow<'static, str> {
+    let label = crate::locale::Text::Settings.get();
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘,"
+    } else {
+        "Ctrl+,"
+    };
+    Cow::Owned(format!("{label} ({shortcut})"))
+}
+
+impl<'a, M: Clone + 'static> From<SettingsAction<M>> for Element<'a, M> {
+    fn from(action: SettingsAction<M>) -> Self {
+        let SettingsAction {
+            id,
+            focus_intent,
+            on_press,
+            pressed,
+            muted,
+        } = action;
+        let muted = muted || on_press.is_none();
+        let content = Container::new(settings_content(muted)).center_y(Length::Fill);
+        let control = Action::new(id, content, focus_intent)
+            .height(Length::Fixed(ICON_BUTTON))
+            .padding([0.0, 10.0])
+            .style(move |theme, status| button_style(theme, status, pressed))
+            .focus_radius(BUTTON_RADIUS)
+            .on_press_maybe(on_press);
+        tooltip(
+            control,
+            tip(settings_shortcut_tip()),
+            tooltip::Position::Bottom,
+        )
+        .into()
+    }
+}
+
+/// The Settings control drawn at rest, for a quiet bar that takes no input
+/// (the Launcher's bar behind a Cube's unlock face and the Opening rail).
+pub fn resting_settings<'a, M: 'a>() -> Element<'a, M> {
+    Container::new(settings_content(true))
+        .height(Length::Fixed(ICON_BUTTON))
+        .padding([0.0, 10.0])
+        .center_y(Length::Fixed(ICON_BUTTON))
+        .into()
 }
 
 impl<'a, M> IconAction<'a, M> {
@@ -728,7 +835,7 @@ mod tests {
     fn bar() -> Element<'static, Message> {
         top_bar(
             brand_action("brand", Message::Focus, Message::Brand),
-            preferences("preferences", Message::Focus, Message::Preferences),
+            settings("settings", Message::Focus, Message::Preferences),
         )
         .lead(text("Lead"))
         .lead(None::<Element<'static, Message>>)
@@ -848,34 +955,32 @@ mod tests {
         assert_eq!(laid.node.bounds().width, WIDTH);
         let probe = laid.probe();
         let brand = bounds(&probe, "brand");
-        let preferences = bounds(&probe, "preferences");
+        let settings_btn = bounds(&probe, "settings");
         assert_eq!(brand.x, GUTTER);
         // The right group's position is what the fill space leaves after
         // fractional text widths, so it carries float rounding (the
         // one-word wordmark lands it at 999.9999): a hundredth of a pixel
         // is far below anything drawn.
-        let right_edge = preferences.x + preferences.width;
+        let right_edge = settings_btn.x + settings_btn.width;
         assert!(
             (right_edge - (WIDTH - GUTTER)).abs() < 0.01,
-            "preferences ends at {right_edge}, not the gutter"
+            "settings ends at {right_edge}, not the gutter"
         );
         for (id, control) in &probe.focus {
             // Every control is centred in the bar.
             let middle = control.y + control.height / 2.0;
             assert!((middle - HEIGHT / 2.0).abs() <= 0.5, "{id:?} {control:?}");
         }
-        assert_eq!(
-            (preferences.width, preferences.height),
-            (ICON_BUTTON, ICON_BUTTON)
-        );
+        assert_eq!(settings_btn.height, ICON_BUTTON);
+        assert!(settings_btn.width > ICON_BUTTON);
     }
 
     #[test]
-    fn the_right_group_is_eye_then_chips_then_preferences() {
+    fn the_right_group_is_eye_then_chips_then_settings() {
         let mut laid = Laid::new();
         let probe = laid.probe();
         let order: Vec<Id> = probe.focus.iter().map(|(id, _)| id.clone()).collect();
-        let expected = ["brand", "eye", "chip.1", "chip.2", "preferences"];
+        let expected = ["brand", "eye", "chip.1", "chip.2", "settings"];
         assert_eq!(order, expected.map(Id::new).to_vec(), "focus order");
         let xs: Vec<f32> = expected.iter().map(|id| bounds(&probe, id).x).collect();
         assert!(xs.windows(2).all(|pair| pair[0] < pair[1]), "{xs:?}");
@@ -894,33 +999,39 @@ mod tests {
         }
 
         laid.run(focusable::focus::<()>(Id::new("eye")));
-        for next in ["chip.1", "chip.2", "preferences"] {
+        for next in ["chip.1", "chip.2", "settings"] {
             laid.run(focusable::focus_next::<()>());
             assert_eq!(laid.probe().focused, Some(Id::new(next)));
         }
     }
 
     #[test]
-    fn icon_controls_expose_their_label_and_stay_focusable_and_pressable() {
+    fn bar_controls_expose_their_label_and_stay_focusable_and_pressable() {
         let mut laid = Laid::new();
         let probe = laid.probe();
-        for (id, label) in [("eye", "Hide balances"), ("preferences", APP_PREFERENCES)] {
-            let control = bounds(&probe, id);
-            let named = probe
-                .text
-                .iter()
-                .find(|(value, _)| value == label)
-                .unwrap_or_else(|| panic!("{label:?} is exposed"));
-            // Over the control itself, and the control's size is unchanged.
-            assert_eq!(named.1, control, "{label}");
-            assert_eq!((control.width, control.height), (ICON_BUTTON, ICON_BUTTON));
-        }
+        let eye = bounds(&probe, "eye");
+        let eye_named = probe
+            .text
+            .iter()
+            .find(|(value, _)| value == "Hide balances")
+            .expect("Hide balances is exposed");
+        assert_eq!(eye_named.1, eye);
+        assert_eq!((eye.width, eye.height), (ICON_BUTTON, ICON_BUTTON));
 
-        let preferences = bounds(&probe, "preferences");
-        let cursor = mouse::Cursor::Available(preferences.center());
+        let settings_btn = bounds(&probe, "settings");
+        let settings_named = probe
+            .text
+            .iter()
+            .find(|(value, _)| value == SETTINGS)
+            .expect("Settings is exposed");
+        assert!(settings_named.1.x >= settings_btn.x);
+        assert!(settings_named.1.x + settings_named.1.width <= settings_btn.x + settings_btn.width);
+        assert_eq!(settings_btn.height, ICON_BUTTON);
+
+        let cursor = mouse::Cursor::Available(settings_btn.center());
         laid.send(
             Event::Mouse(mouse::Event::CursorMoved {
-                position: preferences.center(),
+                position: settings_btn.center(),
             }),
             cursor,
         );
@@ -928,13 +1039,13 @@ mod tests {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             cursor,
         );
-        assert_eq!(pressed, vec![Message::Focus(Id::new("preferences"))]);
+        assert_eq!(pressed, vec![Message::Focus(Id::new("settings"))]);
         let released = laid.send(
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             cursor,
         );
         assert_eq!(released, vec![Message::Preferences]);
-        assert_eq!(laid.probe().focused, Some(Id::new("preferences")));
+        assert_eq!(laid.probe().focused, Some(Id::new("settings")));
 
         let brand = bounds(&probe, "brand");
         let cursor = mouse::Cursor::Available(brand.center());
@@ -1040,7 +1151,7 @@ mod tests {
                 "Saving balance privacy…",
                 Message::Focus,
             ))
-            .push(resting_icon(SLIDERS, APP_PREFERENCES))
+            .push(resting_settings())
             .into();
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -1054,6 +1165,22 @@ mod tests {
             .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
         assert!(probe.focus.is_empty());
         let labels: Vec<&str> = probe.text.iter().map(|(value, _)| value.as_str()).collect();
-        assert_eq!(labels, ["Saving balance privacy…", APP_PREFERENCES]);
+        assert_eq!(labels, ["Saving balance privacy…", SETTINGS]);
+    }
+
+    #[test]
+    fn settings_locale_entry_reads_settings_in_english_and_ajustes_in_spanish() {
+        assert_eq!(
+            crate::locale::render_in(crate::locale::Language::English, || {
+                crate::locale::Text::Settings.get()
+            }),
+            "Settings"
+        );
+        assert_eq!(
+            crate::locale::render_in(crate::locale::Language::Spanish, || {
+                crate::locale::Text::Settings.get()
+            }),
+            "Ajustes"
+        );
     }
 }

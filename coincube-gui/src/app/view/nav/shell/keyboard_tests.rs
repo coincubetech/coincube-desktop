@@ -216,9 +216,9 @@ fn focus_snapshot(
 }
 
 /// The shared bar's right group: the eye, the account and connection chips,
-/// then App preferences, in both visual and Tab order.
+/// then Settings, in both visual and Tab order.
 #[test]
-fn top_bar_right_group_is_eye_then_chips_then_app_preferences() {
+fn top_bar_right_group_is_eye_then_chips_then_settings() {
     load_fonts();
     let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
         coincube_ui::font::REGULAR,
@@ -239,14 +239,14 @@ fn top_bar_right_group_is_eye_then_chips_then_app_preferences() {
         &renderer,
         &layout::Limits::new(Size::ZERO, Size::new(1024.0, TOP_BAR_HEIGHT)),
     );
-    let order = [BALANCE_PRIVACY_ID, CONNECTION_ID, APP_PREFERENCES_ID].map(Id::new);
+    let order = [BALANCE_PRIVACY_ID, CONNECTION_ID, TOP_BAR_SETTINGS_ID].map(Id::new);
     let bounds = focus_snapshot(&mut element, &mut tree, &node, &renderer).bounds;
     let at = |target: &Id| bounds.iter().find(|(id, _)| id == target).unwrap().1;
     let x = |target: &Id| at(target).x;
-    // The eye and App preferences are the shared 32px icon controls.
-    for icon in [&order[0], &order[2]] {
-        assert_eq!((at(icon).width, at(icon).height), (32.0, 32.0));
-    }
+    // The eye is the shared 32px icon control; Settings is 32px tall with its label.
+    assert_eq!((at(&order[0]).width, at(&order[0]).height), (32.0, 32.0));
+    assert_eq!(at(&order[2]).height, 32.0);
+    assert!(at(&order[2]).width > 32.0);
     // The Connect control is the design's 32px `.chip`: 30px inside its
     // 1px border.
     assert_eq!(at(&order[1]).height, 30.0);
@@ -255,6 +255,16 @@ fn top_bar_right_group_is_eye_then_chips_then_app_preferences() {
         "right group order: {:?}",
         bounds
     );
+    // Settings visibly reads "Settings" without hovering.
+    let inspection = crate::app::view::shared::landing::capture::inspect_full_window(
+        "top-bar-settings-label",
+        top_bar_with_privacy(&ctx, Some(chrome)),
+        (1024, 768),
+        "dark",
+        theme::Theme::dark(),
+    );
+    assert!(inspection.contains("Settings"));
+    assert!(!inspection.contains("App preferences"));
 
     operate(
         &mut element,
@@ -407,7 +417,7 @@ fn shell_actions_follow_visual_order_and_dispatch_keyboard_once() {
     for expected in [
         LAUNCHER_RETURN_ID,
         CONNECTION_ID,
-        APP_PREFERENCES_ID,
+        TOP_BAR_SETTINGS_ID,
         CUBE_SWITCHER_ID,
     ] {
         operate(
@@ -475,7 +485,7 @@ fn shell_actions_follow_visual_order_and_dispatch_keyboard_once() {
             &renderer,
             focusable::find_focused()
         ),
-        Some(Id::new(APP_PREFERENCES_ID))
+        Some(Id::new(TOP_BAR_SETTINGS_ID))
     );
     for expected in [CONNECTION_ID] {
         operate(
@@ -688,8 +698,8 @@ fn connection_chip_fits_the_shell_in_every_state() {
                         .1
                 };
                 let connection = bounds(CONNECTION_ID);
-                let preferences = bounds(APP_PREFERENCES_ID);
-                assert!(connection.x + connection.width <= preferences.x);
+                let settings = bounds(TOP_BAR_SETTINGS_ID);
+                assert!(connection.x + connection.width <= settings.x);
                 assert!(connection.height <= TOP_BAR_HEIGHT);
             }
         }
@@ -1822,7 +1832,7 @@ async fn region_dividers_are_the_quiet_rule_and_the_sidebar_has_no_inner_rules()
             // Under the top bar: its column is the bar, then the rule, which
             // paints over the bar's rail fill as a CSS border does. Both sit
             // in the container a dialog's scrim leaves undimmed (S1).
-            let bar = &node.children()[0].children()[0].children()[0];
+            let bar = &node.children()[0].children()[0];
             let top_rule = bar.children()[1].bounds();
             assert_eq!(top_rule.height, 1.0, "{}", case);
             for x in [width / 2, width - 8] {
@@ -2045,5 +2055,316 @@ fn assert_switcher_scenario(
                 y
             );
         }
+    }
+}
+
+/// ⌘, on macOS and Ctrl+, on Windows and Linux open the Settings sheet.
+#[test]
+fn settings_shortcut_opens_the_settings_sheet() {
+    let comma = keyboard::Key::Character(",".into());
+    let other = keyboard::Key::Character(".".into());
+
+    // macOS uses ⌘, (LOGO), not Ctrl+,.
+    assert!(crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO | keyboard::Modifiers::SHIFT,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO | keyboard::Modifiers::ALT,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO,
+        true,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &other,
+        keyboard::Modifiers::LOGO,
+        false,
+        true,
+    ));
+
+    // Windows and Linux use Ctrl+,, not ⌘,.
+    assert!(crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO | keyboard::Modifiers::CTRL,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO | keyboard::Modifiers::CTRL,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL,
+        true,
+        false,
+    ));
+
+    // Platform event dispatch through GUI opens the Settings sheet.
+    let result = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let _guard = crate::app::session::test_guard();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _enter = runtime.enter();
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::dir::CoincubeDirectory::new(dir.path().to_path_buf());
+            crate::app::settings::global::GlobalSettings::load_or_initialize_preferences(&root)
+                .unwrap();
+            let mut gui = crate::gui::launcher_gui_for_tests(&root);
+            assert!(gui.settings.sheet.is_none());
+
+            let shortcut_event = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: comma.clone(),
+                modified_key: comma.clone(),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::COMMAND,
+                text: None,
+                repeat: false,
+            });
+            let mapped =
+                crate::gui::ignored_shell_key(&shortcut_event, iced::event::Status::Ignored);
+            assert_eq!(mapped, Some(crate::gui::Key::Settings));
+            assert_eq!(
+                crate::gui::ignored_shell_key(&shortcut_event, iced::event::Status::Captured),
+                None
+            );
+
+            let _ = gui.update(crate::gui::Message::KeyPressed(mapped.unwrap()));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Settings shortcut opens the Settings sheet");
+            assert_eq!(sheet.place, crate::gui::settings_sheet::Place::Launcher);
+            assert_eq!(sheet.area, crate::gui::settings_sheet::Area::ThisDevice);
+
+            // Pressing Escape closes it again and clears the pressed state.
+            let _ = gui.update(crate::gui::Message::KeyPressed(crate::gui::Key::Escape));
+            assert!(gui.settings.sheet.is_none());
+
+            // Reconciling a stale Settings sheet also clears the Launcher's pressed state.
+            let _ = gui.update(crate::gui::Message::KeyPressed(crate::gui::Key::Settings));
+            assert!(gui.settings.sheet.is_some());
+            assert!(gui.launcher_settings_pressed());
+            gui.settings.sheet.as_mut().unwrap().origin.tab_id = usize::MAX;
+            let _ = gui.update(crate::gui::Message::WindowMoved);
+            assert!(gui.settings.sheet.is_none());
+            assert!(!gui.launcher_settings_pressed());
+        })
+        .unwrap()
+        .join();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The open Connect panel hangs from the Connect control's trailing edge and
+/// stays clear of the labeled Settings button in every supported language.
+#[test]
+fn connect_panel_hangs_from_connect_control_clear_of_settings() {
+    load_fonts();
+    let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        coincube_ui::font::REGULAR,
+        14.into(),
+        Some("tiny-skia"),
+    ))
+    .unwrap();
+    static CONNECTED: ConnectionStatus = ConnectionStatus::Connected;
+    let chrome = BalancePrivacyChrome {
+        privacy: BalancePrivacy::Shown,
+        busy: false,
+        interactive: true,
+    };
+
+    for language in [
+        coincube_ui::locale::Language::English,
+        coincube_ui::locale::Language::Spanish,
+    ] {
+        coincube_ui::locale::render_in(language, || {
+            for size in [Size::new(1024.0, 768.0), Size::new(1440.0, 900.0)] {
+                let mut ctx = fixture_context();
+                ctx.connect_authenticated = true;
+                ctx.connect_email = Some("alex@example.test");
+                ctx.connect_stream_status = &CONNECTED;
+
+                let mut closed = top_bar_with_privacy(&ctx, Some(chrome));
+                let mut closed_tree = Tree::new(closed.as_widget());
+                let closed_node = closed.as_widget_mut().layout(
+                    &mut closed_tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                let closed_bounds =
+                    focus_snapshot(&mut closed, &mut closed_tree, &closed_node, &renderer).bounds;
+                let closed_connect = bounds_of(&closed_bounds, CONNECTION_ID);
+                let closed_settings = bounds_of(&closed_bounds, TOP_BAR_SETTINGS_ID);
+
+                ctx.connect.panel_open = true;
+                let mut open = top_bar_with_privacy(&ctx, Some(chrome));
+                let mut open_tree = Tree::new(open.as_widget());
+                let open_node = open.as_widget_mut().layout(
+                    &mut open_tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                // Opening the panel never moves top-bar controls or changes the bar height.
+                assert_eq!(open_node.bounds().height, closed_node.bounds().height);
+                let open_bounds =
+                    focus_snapshot(&mut open, &mut open_tree, &open_node, &renderer).bounds;
+                let connect = bounds_of(&open_bounds, CONNECTION_ID);
+                let settings = bounds_of(&open_bounds, TOP_BAR_SETTINGS_ID);
+                assert_eq!(connect, closed_connect, "{:?} {:?}", language, size);
+                assert_eq!(settings, closed_settings, "{:?} {:?}", language, size);
+
+                // Tab moves from Connect straight into its panel, then on to Settings.
+                operate(
+                    &mut open,
+                    &mut open_tree,
+                    &open_node,
+                    &renderer,
+                    focusable::focus::<()>(Id::new(CONNECTION_ID)),
+                );
+                for expected in [
+                    CONNECT_PANEL_ACCOUNT_ID,
+                    CONNECT_PANEL_SETTINGS_ID,
+                    TOP_BAR_SETTINGS_ID,
+                ] {
+                    operate(
+                        &mut open,
+                        &mut open_tree,
+                        &open_node,
+                        &renderer,
+                        focusable::focus_next::<()>(),
+                    );
+                    assert_eq!(
+                        focus_snapshot(&mut open, &mut open_tree, &open_node, &renderer).focused,
+                        vec![Id::new(expected)],
+                        "{:?} {:?}",
+                        language,
+                        size
+                    );
+                }
+
+                // The overlay aligns with Connect's trailing edge, strictly left of
+                // Settings by the top-bar gap.
+                let viewport = Rectangle::with_size(size);
+                let mut overlay = open
+                    .as_widget_mut()
+                    .overlay(
+                        &mut open_tree,
+                        Layout::new(&open_node),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .expect("open Connect panel overlay");
+                let overlay_node = overlay.as_overlay_mut().layout(&renderer, size);
+                let mut panel_node = &overlay_node;
+                while panel_node.bounds().size() == size && panel_node.children().len() == 1 {
+                    panel_node = &panel_node.children()[0];
+                }
+                let panel = panel_node.bounds();
+                assert_eq!(panel.width, 360.0, "{:?} {:?}", language, size);
+                let connect_right = connect.x + connect.width;
+                assert!(
+                    (panel.x + panel.width - connect_right).abs() <= 0.5,
+                    "{:?} {:?}: panel={:?} connect={:?}",
+                    language,
+                    size,
+                    panel,
+                    connect
+                );
+                assert!(
+                    panel.x + panel.width <= settings.x - bar::GAP + 0.5,
+                    "{:?} {:?}: panel={:?} overlaps settings={:?}",
+                    language,
+                    size,
+                    panel,
+                    settings
+                );
+                assert!(
+                    panel.y > connect.y + connect.height,
+                    "{:?} {:?}: panel={:?} overlaps connect={:?}",
+                    language,
+                    size,
+                    panel,
+                    connect
+                );
+                assert!(!panel.intersects(&settings), "{:?} {:?}", language, size);
+                assert!(!panel.intersects(&connect), "{:?} {:?}", language, size);
+
+                // Clicking Settings while the panel is open dismisses the panel.
+                let mut messages = Vec::new();
+                let mut shell = iced::advanced::Shell::new(&mut messages);
+                overlay.as_overlay_mut().update(
+                    &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Layout::new(&overlay_node),
+                    mouse::Cursor::Available(settings.center()),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut shell,
+                );
+                assert!(
+                    matches!(messages.as_slice(), [Message::CloseConnectPanel]),
+                    "{:?} {:?}: {:?}",
+                    language,
+                    size,
+                    messages
+                );
+            }
+        });
     }
 }
