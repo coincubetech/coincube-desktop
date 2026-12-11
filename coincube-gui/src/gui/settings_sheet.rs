@@ -2867,6 +2867,29 @@ mod connect_opener_tests {
                 .expect("Pane OpenConnectSignIn opens Settings › Connect");
             assert_eq!(sheet.area, Area::Connect);
             assert_eq!(sheet.section, Section::Account);
+            drop(gui.update(Message::KeyPressed(Key::Escape)));
+
+            // An unfocused tab cannot open Settings or mutate its own connect_panel_open.
+            let (mut bg_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            bg_app.cache_mut().connect_panel_open = true;
+            let bg_tab_id = 99;
+            gui.panes
+                .get_mut(pane_id)
+                .unwrap()
+                .tabs
+                .push(tab::Tab::new(bg_tab_id, tab::State::App(bg_app)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    bg_tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::OpenConnectSwitchAccount)),
+                ),
+            )));
+            assert!(gui.settings.sheet.is_none());
+            let tab::State::App(bg_app) = &gui.panes.get(pane_id).unwrap().tabs[1].state else {
+                unreachable!()
+            };
+            assert!(bg_app.cache().connect_panel_open);
         });
     }
 
