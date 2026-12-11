@@ -588,7 +588,6 @@ impl DefineSpend {
         };
         let ticket = self.lookup_ticket.clone();
         let recipients = self.recipients.clone();
-        let send_max = self.send_max_to_recipient;
         // A Vault or an imported wallet: both say which outputs are their own.
         let descriptor = self.wallet.main_descriptor.clone();
         let requests: Vec<_> = self
@@ -645,18 +644,19 @@ impl DefineSpend {
                     Ok((psbt, warnings))
                 });
                 let identities = if let (Ok((psbt, _)), Some(ticket)) = (&result, ticket) {
-                    let association = associate_recipients(&recipients, psbt, send_max);
-                    let owned: HashSet<_> = descriptor
-                        .spend_change_indexes(psbt, &secp256k1::Secp256k1::verification_only())
-                        .into_iter()
-                        .collect();
+                    let owned = descriptor
+                        .spend_change_indexes(psbt, &secp256k1::Secp256k1::verification_only());
                     let requests = requests
                         .into_iter()
                         .filter(|(row, _)| {
-                            association
-                                .as_ref()
-                                .and_then(|outputs| outputs.get(*row))
-                                .is_none_or(|output| !owned.contains(output))
+                            recipients[*row].destination().is_ok_and(|address| {
+                                let address = address.assume_checked();
+                                !owned.iter().any(|&output| {
+                                    address.matches_script_pubkey(
+                                        &psbt.unsigned_tx.output[output].script_pubkey,
+                                    )
+                                })
+                            })
                         })
                         .collect();
                     ticket.lookup_many(requests).await
@@ -708,12 +708,11 @@ impl DefineSpend {
                     return Task::none();
                 }
                 let association =
-                    associate_recipients(&self.recipients, &psbt, self.send_max_to_recipient)
-                        .unwrap_or_default();
+                    associate_recipients(&self.recipients, &psbt, self.send_max_to_recipient);
                 let mut bound = Vec::new();
                 let mut mismatches = Vec::new();
                 for (row, result) in identities {
-                    let output = association.get(row).copied();
+                    let output = association.get(row).copied().flatten();
                     if let LookupResult::Identified(_, destination) = &result {
                         if !output.is_some_and(|vout| {
                             matches!(destination, MatchedDestination::Bitcoin(script)
@@ -1785,19 +1784,18 @@ fn associate_recipients(
     recipients: &[Recipient],
     psbt: &Psbt,
     send_max: Option<usize>,
-) -> Option<Vec<usize>> {
+) -> Vec<Option<usize>> {
     let mut used = HashSet::new();
     recipients
         .iter()
         .enumerate()
         .map(|(row, recipient)| {
             let address = recipient.destination().ok()?.assume_checked();
-            let amount = (send_max != Some(row))
-                .then(|| recipient.amount().ok())
-                .flatten();
-            if send_max != Some(row) && amount.is_none() {
-                return None;
-            }
+            let amount = if send_max == Some(row) {
+                None
+            } else {
+                Some(recipient.amount().ok()?)
+            };
             let output = psbt
                 .unsigned_tx
                 .output
@@ -3203,14 +3201,18 @@ mod tests {
         ];
         let psbt = prepared_outputs(&[2_000, 1_000, 1_000]);
         assert_eq!(
-            associate_recipients(&recipients, &psbt, None).unwrap(),
-            vec![1, 0, 2]
+            associate_recipients(&recipients, &psbt, None),
+            vec![Some(1), Some(0), Some(2)]
         );
-        assert!(
-            associate_recipients(&recipients, &prepared_outputs(&[1_000, 2_000]), None).is_none()
+        assert_eq!(
+            associate_recipients(&recipients, &prepared_outputs(&[1_000, 2_000]), None),
+            vec![Some(0), Some(1), None]
         );
-        assert!(associate_recipients(&[bip21_recipient(1_001)], &psbt, None).is_none());
-        assert!(associate_recipients(&[], &psbt, None).unwrap().is_empty());
+        assert_eq!(
+            associate_recipients(&[bip21_recipient(1_001)], &psbt, None),
+            vec![None]
+        );
+        assert!(associate_recipients(&[], &psbt, None).is_empty());
     }
 
     /// Choose coins opens the list without touching the draft; picking a
@@ -4327,6 +4329,31 @@ mod tests {
         assert!(matches!(review.results[0].1, LookupResult::Identified(..)));
     }
     #[test]
+    fn an_unmatched_row_does_not_discard_another_recipients_match() {
+        let mut state = branta_form();
+        state.recipients[0].address.value = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into();
+        state.recipients.push(bip21_recipient(2_000));
+        let ticket = branta::test_ticket(true);
+        state.lookup_ticket = Some(ticket);
+        state.generating = true;
+        let _ = state.apply_prepared_spend(
+            state.preparation_id,
+            Ok((prepared_outputs(&[2_000]), vec![])),
+            vec![(
+                1,
+                LookupResult::Identified(Vec::new(), test_bitcoin_match()),
+            )],
+        );
+        assert!(state.can_advance());
+        assert!(!state.tampered);
+        let review = state.recipient_identities.as_ref().unwrap();
+        assert!(matches!(
+            review.results.as_slice(),
+            [(0, LookupResult::Identified(..))]
+        ));
+    }
+
+    #[test]
     fn mismatch_binding_survives_query_order_amount_label_and_address_case_edits() {
         let original = format!("bitcoin:{MAINNET_ADDR}?branta_id=x&branta_secret=y&amount=0.001");
         let reordered = format!(
@@ -4445,7 +4472,7 @@ mod tests {
                 let psbt = prepared_outputs(&[2_000]);
                 assert_eq!(
                     associate_recipients(&state.recipients, &psbt, Some(0)),
-                    Some(vec![0])
+                    vec![Some(0)]
                 );
                 assert!(validate_requested_amounts(&state.recipients, &psbt).is_ok());
                 let _ = state.update(
