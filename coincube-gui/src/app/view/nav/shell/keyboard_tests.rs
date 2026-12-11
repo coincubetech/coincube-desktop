@@ -1832,7 +1832,7 @@ async fn region_dividers_are_the_quiet_rule_and_the_sidebar_has_no_inner_rules()
             // Under the top bar: its column is the bar, then the rule, which
             // paints over the bar's rail fill as a CSS border does. Both sit
             // in the container a dialog's scrim leaves undimmed (S1).
-            let bar = &node.children()[0].children()[0].children()[0];
+            let bar = &node.children()[0].children()[0];
             let top_rule = bar.children()[1].bounds();
             assert_eq!(top_rule.height, 1.0, "{}", case);
             for x in [width / 2, width - 8] {
@@ -2208,5 +2208,163 @@ fn settings_shortcut_opens_the_settings_sheet() {
         .join();
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
+    }
+}
+
+/// The open Connect panel hangs from the Connect control's trailing edge and
+/// stays clear of the labeled Settings button in every supported language.
+#[test]
+fn connect_panel_hangs_from_connect_control_clear_of_settings() {
+    load_fonts();
+    let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        coincube_ui::font::REGULAR,
+        14.into(),
+        Some("tiny-skia"),
+    ))
+    .unwrap();
+    static CONNECTED: ConnectionStatus = ConnectionStatus::Connected;
+    let chrome = BalancePrivacyChrome {
+        privacy: BalancePrivacy::Shown,
+        busy: false,
+        interactive: true,
+    };
+
+    for language in [
+        coincube_ui::locale::Language::English,
+        coincube_ui::locale::Language::Spanish,
+    ] {
+        coincube_ui::locale::render_in(language, || {
+            for size in [Size::new(1024.0, 768.0), Size::new(1440.0, 900.0)] {
+                let mut ctx = fixture_context();
+                ctx.connect_authenticated = true;
+                ctx.connect_email = Some("alex@example.test");
+                ctx.connect_stream_status = &CONNECTED;
+
+                let mut closed = top_bar_with_privacy(&ctx, Some(chrome));
+                let mut closed_tree = Tree::new(closed.as_widget());
+                let closed_node = closed.as_widget_mut().layout(
+                    &mut closed_tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                let closed_bounds =
+                    focus_snapshot(&mut closed, &mut closed_tree, &closed_node, &renderer).bounds;
+                let closed_connect = bounds_of(&closed_bounds, CONNECTION_ID);
+                let closed_settings = bounds_of(&closed_bounds, TOP_BAR_SETTINGS_ID);
+
+                ctx.connect.panel_open = true;
+                let mut open = top_bar_with_privacy(&ctx, Some(chrome));
+                let mut open_tree = Tree::new(open.as_widget());
+                let open_node = open.as_widget_mut().layout(
+                    &mut open_tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                // Opening the panel never moves top-bar controls or changes the bar height.
+                assert_eq!(open_node.bounds().height, closed_node.bounds().height);
+                let open_bounds =
+                    focus_snapshot(&mut open, &mut open_tree, &open_node, &renderer).bounds;
+                let connect = bounds_of(&open_bounds, CONNECTION_ID);
+                let settings = bounds_of(&open_bounds, TOP_BAR_SETTINGS_ID);
+                assert_eq!(connect, closed_connect, "{:?} {:?}", language, size);
+                assert_eq!(settings, closed_settings, "{:?} {:?}", language, size);
+
+                // Tab moves from Connect straight into its panel, then on to Settings.
+                operate(
+                    &mut open,
+                    &mut open_tree,
+                    &open_node,
+                    &renderer,
+                    focusable::focus::<()>(Id::new(CONNECTION_ID)),
+                );
+                for expected in [
+                    CONNECT_PANEL_ACCOUNT_ID,
+                    CONNECT_PANEL_SETTINGS_ID,
+                    TOP_BAR_SETTINGS_ID,
+                ] {
+                    operate(
+                        &mut open,
+                        &mut open_tree,
+                        &open_node,
+                        &renderer,
+                        focusable::focus_next::<()>(),
+                    );
+                    assert_eq!(
+                        focus_snapshot(&mut open, &mut open_tree, &open_node, &renderer).focused,
+                        vec![Id::new(expected)],
+                        "{:?} {:?}",
+                        language,
+                        size
+                    );
+                }
+
+                // The overlay aligns with Connect's trailing edge, strictly left of
+                // Settings by the top-bar gap.
+                let viewport = Rectangle::with_size(size);
+                let mut overlay = open
+                    .as_widget_mut()
+                    .overlay(
+                        &mut open_tree,
+                        Layout::new(&open_node),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .expect("open Connect panel overlay");
+                let overlay_node = overlay.as_overlay_mut().layout(&renderer, size);
+                let mut panel_node = &overlay_node;
+                while panel_node.bounds().size() == size && panel_node.children().len() == 1 {
+                    panel_node = &panel_node.children()[0];
+                }
+                let panel = panel_node.bounds();
+                assert_eq!(panel.width, 360.0, "{:?} {:?}", language, size);
+                let connect_right = connect.x + connect.width;
+                assert!(
+                    (panel.x + panel.width - connect_right).abs() <= 0.5,
+                    "{:?} {:?}: panel={:?} connect={:?}",
+                    language,
+                    size,
+                    panel,
+                    connect
+                );
+                assert!(
+                    panel.x + panel.width <= settings.x - bar::GAP + 0.5,
+                    "{:?} {:?}: panel={:?} overlaps settings={:?}",
+                    language,
+                    size,
+                    panel,
+                    settings
+                );
+                assert!(
+                    panel.y > connect.y + connect.height,
+                    "{:?} {:?}: panel={:?} overlaps connect={:?}",
+                    language,
+                    size,
+                    panel,
+                    connect
+                );
+                assert!(!panel.intersects(&settings), "{:?} {:?}", language, size);
+                assert!(!panel.intersects(&connect), "{:?} {:?}", language, size);
+
+                // Clicking Settings while the panel is open dismisses the panel.
+                let mut messages = Vec::new();
+                let mut shell = iced::advanced::Shell::new(&mut messages);
+                overlay.as_overlay_mut().update(
+                    &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Layout::new(&overlay_node),
+                    mouse::Cursor::Available(settings.center()),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut shell,
+                );
+                assert!(
+                    matches!(messages.as_slice(), [Message::CloseConnectPanel]),
+                    "{:?} {:?}: {:?}",
+                    language,
+                    size,
+                    messages
+                );
+            }
+        });
     }
 }
