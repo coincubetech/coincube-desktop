@@ -3760,12 +3760,16 @@ mod deep_link_tests {
     use super::*;
     use crate::app::{
         menu::{CubeSettingsOption, CubeSubMenu, Menu},
-        state::connect::account::RecoveryServiceTarget,
-        view::{ConnectAccountMessage, Message as ViewMessage},
+        state::connect::account::{
+            RecoveryKitReport, RecoveryServiceRow, RecoveryServiceTarget, RecoveryServicesState,
+        },
+        view::{nav::shell::TOP_BAR_SETTINGS_ID, ConnectAccountMessage, Message as ViewMessage},
         Message as AppMessage,
     };
+    use crate::chain::ChainId;
     use crate::dir::CoincubeDirectory;
     use crate::gui::{pane, tab, Config, GlobalCache, Message, ZoomState, GUI};
+    use crate::home;
 
     fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
         std::thread::Builder::new()
@@ -3836,6 +3840,11 @@ mod deep_link_tests {
                 .expect("sidebar Backup & protection must open Settings");
             assert_eq!(sheet.area, Area::Cube);
             assert_eq!(sheet.section, Section::BackupProtection);
+            assert_eq!(
+                sheet.origin.focus,
+                Some(iced::advanced::widget::Id::new(TOP_BAR_SETTINGS_ID)),
+                "deep-linking from the sidebar must return keyboard focus to the Settings button on Close/Esc"
+            );
             // The background Cube page stays on Overview (never navigates to legacy Settings).
             if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
                 assert_eq!(
@@ -3843,6 +3852,27 @@ mod deep_link_tests {
                     &Menu::Cube(CubeSubMenu::Overview)
                 );
             }
+            drop(gui.close_settings_sheet());
+
+            // An unfocused tab emitting Menu(Recovery) must not hijack the focused tab.
+            let (bg_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let bg_tab_id = 99;
+            gui.panes
+                .get_mut(pane_id)
+                .unwrap()
+                .tabs
+                .push(tab::Tab::new(bg_tab_id, tab::State::App(bg_app)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    bg_tab_id,
+                    tab::Message::Run(AppMessage::View(backup_menu_message())),
+                ),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "background tab recovery deep-link must not open Settings over the active tab"
+            );
         });
     }
 
@@ -3929,14 +3959,18 @@ mod deep_link_tests {
             crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
             app.cache_mut().connect_authenticated = true;
             app.cache_mut().current_cube_server_id = Some(42);
+            let target = RecoveryServiceTarget {
+                cube_id: 42,
+                network: "mainnet".to_owned(),
+            };
             let (mut gui, pane_id) = gui_with_app(path, app);
             let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
             let generation = gui.panes.get(pane_id).unwrap().tabs[0]
                 .app_generation_token()
                 .expect("live App generation");
 
-            // 1. Inside an open Cube's Settings › Connect › Recovery services: opening
-            // this Cube switches directly to Settings › Cube › Backup & protection.
+            // 1. Inside an open Cube's Settings › Connect › Recovery services:
+            // Must reject when recovery_services are not yet loaded.
             drop(gui.open_connect_settings(ConnectSheetSection::RecoveryServices, None, false));
             assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Connect);
             assert_eq!(
@@ -3945,11 +3979,70 @@ mod deep_link_tests {
             );
             drop(gui.update(Message::SettingsSheet(super::Message::Connect(
                 ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().area,
+                Area::Connect,
+                "unloaded recovery services must not switch to Cube › Backup & protection"
+            );
+
+            // Populate authoritative RecoveryServicesState::Ready rows.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.connect_sheet_account_mut().recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "This Cube".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+            }
+
+            // Must reject a different Cube ID / network even when Ready.
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
                     RecoveryServiceTarget {
-                        cube_id: 42,
+                        cube_id: 99,
                         network: "mainnet".to_owned(),
                     },
                 )),
+            ))));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Connect);
+
+            // Must reject when on another Connect section (e.g. Plan & billing).
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::PlanBilling,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Connect);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::PlanBilling
+            );
+
+            // Return to Recovery services and deliver the Ready recovery_services snapshot
+            // (selecting Recovery services triggers reload_overview() which moves state to Loading).
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::RecoveryServices,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.connect_sheet_account_mut().recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "This Cube".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+            }
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(target)),
             ))));
             let sheet = gui
                 .settings
@@ -3993,6 +4086,146 @@ mod deep_link_tests {
                 );
             assert_eq!(sheet.area, Area::Cube);
             assert_eq!(sheet.section, Section::BackupProtection);
+            assert_eq!(
+                sheet.origin.focus,
+                Some(iced::advanced::widget::Id::new(TOP_BAR_SETTINGS_ID))
+            );
+        });
+    }
+
+    #[test]
+    fn launcher_recovery_services_invalidation_and_remote_close() {
+        let _guard = crate::app::session::test_guard();
+        with_runtime("cdsk66-launcher-recovery-services", |path| {
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut gui = super::this_device_tests::launcher_gui(&root);
+            let pane_id = gui.focus.unwrap();
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            let target = RecoveryServiceTarget {
+                cube_id: 193,
+                network: "mainnet".to_owned(),
+            };
+
+            let session_gen = {
+                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                else {
+                    unreachable!()
+                };
+                let mut client = crate::services::coincube::CoincubeClient::new();
+                client.set_token("synthetic-recovery-token");
+                home.connect_account.install_admitted_client(client);
+                home.connect_account.user = Some(crate::services::coincube::User {
+                    id: 7,
+                    email: "recovery@example.invalid".into(),
+                    email_verified: Some(true),
+                    display_name: None,
+                });
+                home.connect_account.step = crate::app::state::connect::ConnectFlowStep::Dashboard;
+                home.connect_account.recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "Remote Bitcoin".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+                home.connect_account.session_generation()
+            };
+
+            // Open Settings › Connect › Recovery services on Launcher, then deliver the Ready rows.
+            drop(gui.open_connect_settings(ConnectSheetSection::RecoveryServices, None, false));
+            {
+                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                else {
+                    unreachable!()
+                };
+                assert!(
+                    home.settings_recovery_services_open,
+                    "opening Settings › Connect › Recovery services must arm Launcher resolution"
+                );
+                home.connect_account.recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "Remote Bitcoin".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+            }
+
+            // Clicking a row increments recovery_open_request.
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            let stale_request = {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                home.recovery_open_request_for_test()
+            };
+            assert!(stale_request > 0);
+
+            // Leaving Recovery services invalidates the pending request.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Account,
+                ))),
+            );
+            {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                assert!(!home.settings_recovery_services_open);
+                assert_ne!(home.recovery_open_request_for_test(), stale_request);
+            }
+
+            // Return to Recovery services, deliver Ready rows, and resolve a Remote Bitcoin cube:
+            // Launcher opens the Cubes catalog and closes Settings.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::RecoveryServices,
+                ))),
+            );
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                home.connect_account.recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "Remote Bitcoin".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+            }
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            let active_request = {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                home.recovery_open_request_for_test()
+            };
+
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::RecoveryServiceResolved {
+                        target,
+                        session_generation: session_gen,
+                        user_id: 7,
+                        request: active_request,
+                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                    }),
+                ),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "resolving a Remote recovery cube from Settings must close Settings so the Cubes catalog is visible"
+            );
+            let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                unreachable!()
+            };
+            assert_eq!(home.active_section, home::HomeSection::Cubes);
+            assert!(!home.settings_recovery_services_open);
         });
     }
 }

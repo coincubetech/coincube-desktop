@@ -1825,17 +1825,30 @@ impl GUI {
     }
 
     /// Mark the Launcher under an open Settings sheet so its top-bar
-    /// entry draws as current; every other Launcher draws it at rest.
+    /// entry draws as current, and mirror whether Settings › Connect ›
+    /// Recovery services is open so leaving that section invalidates any
+    /// in-flight recovery-service lookup.
     fn publish_preferences_sheet(&mut self) {
         let origin = self
             .settings
             .sheet
             .as_ref()
             .map(|sheet| (sheet.origin.pane, sheet.origin.tab_id));
+        let recovery_origin = self
+            .settings
+            .sheet
+            .as_ref()
+            .filter(|sheet| {
+                sheet.area == settings_sheet::Area::Connect
+                    && sheet.section == settings_sheet::Section::RecoveryServices
+            })
+            .map(|sheet| (sheet.origin.pane, sheet.origin.tab_id));
         for (pane_id, pane) in self.panes.iter_mut() {
             for tab in &mut pane.tabs {
                 if let tab::State::Home(home) = &mut tab.state {
-                    home.app_preferences_open = origin == Some((*pane_id, tab.id));
+                    let key = Some((*pane_id, tab.id));
+                    home.app_preferences_open = origin == key;
+                    home.set_settings_recovery_services_open(recovery_origin == key);
                 }
             }
         }
@@ -2198,19 +2211,35 @@ impl GUI {
         message: crate::app::view::ConnectAccountMessage,
     ) -> Task<Message> {
         if let crate::app::view::ConnectAccountMessage::OpenRecoveryService(ref target) = message {
+            let on_recovery_services = self.settings.sheet.as_ref().is_some_and(|sheet| {
+                sheet.area == settings_sheet::Area::Connect
+                    && sheet.section == settings_sheet::Section::RecoveryServices
+            });
+            if !on_recovery_services {
+                return Task::none();
+            }
             if matches!(origin.source, tab::PreferencesSource::App(_)) {
-                let matches_origin = self
-                    .panes
-                    .get(origin.pane)
-                    .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == origin.tab_id))
-                    .is_some_and(|tab| match &tab.state {
-                        tab::State::App(app) => {
-                            crate::chain::ChainId::from_api_str(&target.network)
-                                == Some(app.cube_settings().network)
-                                && app.cache().current_cube_server_id == Some(target.cube_id)
-                        }
-                        _ => false,
-                    });
+                let authorized_row = self.connect_panel(&origin).is_some_and(|acct| {
+                    acct.is_authenticated()
+                        && matches!(
+                            &acct.recovery_services,
+                            crate::app::state::connect::account::RecoveryServicesState::Ready(rows)
+                                if rows.iter().filter(|row| row.target == *target).count() == 1
+                        )
+                });
+                let matches_origin = authorized_row
+                    && self
+                        .panes
+                        .get(origin.pane)
+                        .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == origin.tab_id))
+                        .is_some_and(|tab| match &tab.state {
+                            tab::State::App(app) => {
+                                crate::chain::ChainId::from_api_str(&target.network)
+                                    == Some(app.cube_settings().network)
+                                    && app.cache().current_cube_server_id == Some(target.cube_id)
+                            }
+                            _ => false,
+                        });
                 if matches_origin {
                     return self.switch_settings_target(
                         &origin,
@@ -2219,6 +2248,7 @@ impl GUI {
                         false,
                     );
                 }
+                return Task::none();
             }
         }
         let plan_navigation = matches!(
@@ -3461,6 +3491,7 @@ impl GUI {
         }
         self.reconcile_overlay_origins();
         auth_tasks.push(self.reconcile_connect_settings());
+        self.publish_preferences_sheet();
         auth_tasks.push(routed);
         self.adopt_pending_unlock_candidates(ready_unlock, opening_pin);
         self.refresh_sidebar_session_status();
@@ -4097,6 +4128,7 @@ impl GUI {
             self.close_deleted_cube_surfaces(&mut tasks);
         }
 
+        let mut close_settings_for_remote = false;
         if let Some(pane) = self.panes.get_mut(p) {
             tasks.push(
                 pane.update(
@@ -4105,6 +4137,24 @@ impl GUI {
                 )
                 .map(move |msg| Message::Pane(p, msg)),
             );
+            if let Some(tab::State::Home(home)) = pane
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == t)
+                .map(|tab| &mut tab.state)
+            {
+                close_settings_for_remote = home.take_settings_recovery_remote_opened();
+            }
+        }
+        if close_settings_for_remote
+            && self.settings.sheet.as_ref().is_some_and(|sheet| {
+                sheet.origin.pane == p
+                    && sheet.origin.tab_id == t
+                    && sheet.area == settings_sheet::Area::Connect
+                    && sheet.section == settings_sheet::Section::RecoveryServices
+            })
+        {
+            tasks.push(self.close_settings_sheet());
         }
 
         Task::batch(tasks)
@@ -4794,28 +4844,7 @@ impl GUI {
                     )))
                 ) =>
             {
-                self.open_cube_backup_from_tab(pane_id, tab_id, None)
-            }
-            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
-                if matches!(
-                    inner.as_ref(),
-                    tab::Message::AppAsync(_, nested)
-                        if matches!(
-                            nested.as_ref(),
-                            tab::Message::Run(AppMessage::View(crate::app::view::Message::Menu(
-                                crate::app::menu::Menu::Cube(
-                                    crate::app::menu::CubeSubMenu::Settings(
-                                        crate::app::menu::CubeSettingsOption::Recovery
-                                    )
-                                )
-                            )))
-                        )
-                ) =>
-            {
-                let tab::Message::AppAsync(generation, _) = *inner else {
-                    unreachable!();
-                };
-                self.open_cube_backup_from_tab(pane_id, tab_id, Some(generation))
+                self.open_cube_backup_from_tab(pane_id, tab_id)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
@@ -5428,7 +5457,10 @@ impl GUI {
                 iced::advanced::widget::Id::new(settings_sheet::CLOSE_ID),
             ));
         let enter_task = if opened_area == settings_sheet::Area::Connect {
-            self.start_connect_section_loads(&origin, ConnectSheetSection::Account)
+            let connect_section = opened_section
+                .to_connect_section()
+                .unwrap_or(ConnectSheetSection::Account);
+            self.start_connect_section_loads(&origin, connect_section)
         } else if opened_area.is_cube_area() {
             self.enter_cube_settings_section(&origin, opened_area, opened_section)
         } else if opened_area == settings_sheet::Area::ThisDevice
@@ -5445,7 +5477,6 @@ impl GUI {
         &mut self,
         pane_id: pane_grid::Pane,
         tab_id: usize,
-        generation: Option<u64>,
     ) -> Task<Message> {
         let Some(tab) = self
             .panes
@@ -5456,11 +5487,6 @@ impl GUI {
         };
         if !matches!(tab.state, tab::State::App(_)) {
             return Task::none();
-        }
-        if let Some(expected_gen) = generation {
-            if tab.app_generation_token() != Some(expected_gen) {
-                return Task::none();
-            }
         }
         let Some(origin) = self.overlay_origin(None) else {
             return Task::none();
@@ -5481,8 +5507,9 @@ impl GUI {
                 false,
             );
         }
+        let focus = Some(Self::settings_button_focus_id(origin.source));
         self.open_settings_sheet_at_section(
-            None,
+            focus,
             Some(settings_sheet::Area::Cube),
             Some(settings_sheet::Section::BackupProtection),
         )

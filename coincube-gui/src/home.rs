@@ -599,6 +599,11 @@ pub struct Home {
     /// App preferences is open over this Launcher; its top-bar entry shows
     /// the current state (`.tbtn.on`). Set by the GUI that owns the sheet.
     pub(crate) app_preferences_open: bool,
+    /// Settings › Connect › Recovery services is open over this Launcher.
+    pub(crate) settings_recovery_services_open: bool,
+    /// Set when `open_recovery_service_destination` opens a remote Cube card
+    /// from Settings › Connect › Recovery services so GUI closes the sheet.
+    settings_recovery_remote_opened: bool,
     /// The effective reduce-motion preference: the Connect light holds steady.
     pub(crate) reduce_motion: bool,
     /// The pulsing Connect light's dim phase.
@@ -821,6 +826,8 @@ impl Home {
                 active_section: HomeSection::Cubes,
                 theme_mode: GlobalSettings::load_theme_mode(&GlobalSettings::path(&datadir_path)),
                 app_preferences_open: false,
+                settings_recovery_services_open: false,
+                settings_recovery_remote_opened: false,
                 reduce_motion: false,
                 connect_light_dim: false,
                 system_reduces_motion,
@@ -1200,9 +1207,9 @@ impl Home {
         self.error = Some(msg.into());
     }
 
-    /// A Recovery Services selection belongs to the Overview visit that
-    /// started it. Leaving that route invalidates even a result delivered
-    /// after the user returns to Overview.
+    /// A Recovery Services selection belongs to the Overview or Settings ›
+    /// Connect › Recovery services visit that started it. Leaving that route
+    /// invalidates even a result delivered after the user returns.
     fn leave_recovery_services(&mut self) {
         if matches!(
             self.active_section,
@@ -1210,6 +1217,22 @@ impl Home {
         ) {
             self.recovery_open_request = self.recovery_open_request.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn set_settings_recovery_services_open(&mut self, open: bool) {
+        if self.settings_recovery_services_open && !open {
+            self.recovery_open_request = self.recovery_open_request.wrapping_add(1);
+        }
+        self.settings_recovery_services_open = open;
+    }
+
+    pub(crate) fn take_settings_recovery_remote_opened(&mut self) -> bool {
+        std::mem::take(&mut self.settings_recovery_remote_opened)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recovery_open_request_for_test(&self) -> u64 {
+        self.recovery_open_request
     }
 
     /// The top-level error currently shown on the home screen, if any.
@@ -2618,7 +2641,7 @@ impl Home {
         if !(matches!(
             self.active_section,
             HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
-        ) || self.app_preferences_open)
+        ) || self.settings_recovery_services_open)
             || !self.connect_account.is_authenticated()
             || !matches!(
                 &self.connect_account.recovery_services,
@@ -3731,7 +3754,7 @@ impl Home {
             || !(matches!(
                 self.active_section,
                 HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
-            ) || self.app_preferences_open)
+            ) || self.settings_recovery_services_open)
             || !matches!(
                 &self.connect_account.recovery_services,
                 RecoveryServicesState::Ready(rows)
@@ -3808,6 +3831,9 @@ impl Home {
                 // Refresh the catalog as its earlier account-scoped
                 // fetch may predate this newly selected server row.
                 self.active_section = HomeSection::Cubes;
+                if self.settings_recovery_services_open {
+                    self.settings_recovery_remote_opened = true;
+                }
                 Task::batch([
                     self.update(Message::View(ViewMessage::SelectNetwork(chain))),
                     self.fetch_remote_cubes(),
