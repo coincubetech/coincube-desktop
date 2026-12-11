@@ -116,6 +116,13 @@ def test_quantum_coin_control_cpfp_exposed_change_and_rbf(coincubed, bitcoind):
     replacement = coincubed.rpc.rbfpsbt(txid, False, 30)
     assert change_script(replacement) != original_script
     psbt = PSBT.from_base64(replacement["psbt"])
+    assert [txin.prevout.serialize() for txin in psbt.tx.vin] == [
+        txin.prevout.serialize() for txin in PSBT.from_base64(first["psbt"]).tx.vin
+    ]
+    assert any(
+        "Residual exposed coins: 1000000 sats in 1 coin(s) on 1 script(s)" in warning
+        for warning in replacement["warnings"]
+    )
     assert psbt.tx.vout[0].nValue == 100_000
     replacement_txid = sign_and_broadcast_psbt(coincubed, psbt)
     bitcoind.generate_block(1, wait_for_mempool=replacement_txid)

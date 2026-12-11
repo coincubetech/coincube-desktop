@@ -189,7 +189,7 @@ pub fn create_imported_spend_with_selection(
         replaced_fee,
         max_sat_weight,
         is_segwit,
-        destinations.is_empty() || atomic_groups.is_some(),
+        destinations.is_empty(),
         spend::DUST_OUTPUT_SATS,
         owned_change,
         atomic_groups,
@@ -727,6 +727,70 @@ mod tests {
         )
         .unwrap();
         (wallet, signers, created)
+    }
+
+    #[test]
+    fn atomic_imported_selection_allows_no_change_payments_and_rbf() {
+        let (wallet, _, ordinary) = draft("wpkh");
+        let previous = ordinary.psbt.inputs[0].non_witness_utxo.clone().unwrap();
+        let candidate = CandidateCoin {
+            outpoint: OutPoint::new(previous.compute_txid(), 0),
+            amount: Amount::from_sat(150_000),
+            deriv_index: 0.into(),
+            is_change: false,
+            must_select: false,
+            sequence: None,
+            ancestor_info: None,
+        };
+        let address = |index, is_change| SpendOutputAddress {
+            addr: Address::from_script(
+                &(if is_change {
+                    wallet.change_descriptor()
+                } else {
+                    wallet.receive_descriptor()
+                })
+                .at_derivation_index(index)
+                .unwrap()
+                .script_pubkey(),
+                Network::Regtest,
+            )
+            .unwrap(),
+            info: Some(AddrInfo {
+                index: index.into(),
+                is_change,
+            }),
+        };
+        // One maximum-satisfaction P2WPKH input and one P2WPKH output
+        // occupy 110 vbytes without change.
+        for (fees, payment) in [
+            (SpendTxFees::Regular(1), 149_890),
+            (SpendTxFees::Regular(1), 149_700),
+            (SpendTxFees::Rbf(2, 500), 149_200),
+        ] {
+            let result = create_imported_spend_with_selection(
+                &wallet,
+                &secp256k1::Secp256k1::verification_only(),
+                &mut OneTx(previous.clone()),
+                &[(address(7, false), Amount::from_sat(payment))],
+                &[candidate],
+                fees,
+                address(1, true),
+                LockTime::ZERO,
+                Some(&[vec![0]]),
+            )
+            .unwrap();
+            assert!(!result.has_change);
+            assert_eq!(result.psbt.unsigned_tx.output.len(), 1);
+            assert_eq!(result.psbt.unsigned_tx.output[0].value.to_sat(), payment);
+            assert_eq!(result.psbt.inputs.len(), 1);
+            assert_eq!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| matches!(warning, CreateSpendWarning::ChangeAddedToFee(_))),
+                payment != 149_890
+            );
+        }
     }
 
     #[test]

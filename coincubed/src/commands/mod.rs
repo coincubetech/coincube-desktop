@@ -3433,7 +3433,11 @@ impl DaemonControl {
                 }
             })
             .collect();
-        if !is_cancel {
+        // RBF has no persisted record of the original coin-control exclusions.
+        // Under hardening, preserve its input set rather than silently spending
+        // excluded siblings (or other coins) to fund a bump. Insufficient funds
+        // requires the caller to construct a new spend with explicit inputs.
+        if !is_cancel && !quantum_hardening_enabled() {
             candidate_coins.extend(&confirmed_cands);
         }
         (candidate_coins, confirmed_cands)
@@ -3566,7 +3570,8 @@ impl DaemonControl {
             Some(addr) if !exposed_change => self.spend_addr(&mut *db, addr),
             Some(_) | None => self.next_change_addr(&mut *db)?,
         };
-        // If `!is_cancel`, we take the previous coins as mandatory candidates and add confirmed coins as optional.
+        // If `!is_cancel`, previous coins are mandatory. Legacy selection also
+        // offers confirmed coins; hardening preserves the original input set.
         // Otherwise, we take the previous coins as optional candidates and let coin selection find the
         // best solution that includes at least one of these. If there are insufficient funds to create the replacement
         // transaction in this way, then we set candidates in the same way as for the `!is_cancel` case.
@@ -9965,6 +9970,80 @@ mod quantum_spend_tests {
                 Err(CommandError::OutpointNotRecoverable(..))
             ));
         });
+    }
+
+    #[test]
+    fn residual_exposed_warning_rbf_preserves_coin_control() {
+        for enabled in [false, true] {
+            with_enabled(enabled, || {
+                let w = wallet();
+                let coin = deposit(&w, 0, 100_000, 90);
+                deposit(&w, 0, 20_000, 91);
+                let (original, _) = success(build(&w, &[coin.outpoint]));
+                let (replacement, warnings) = success(
+                    w.control
+                        .build_replacement_with_change_retries(
+                            &mut w.conn(),
+                            &mut DbTxGetter::new(&w.control.db),
+                            &original.unsigned_tx,
+                            &HashMap::from([(coin.outpoint, coin)]),
+                            false,
+                            (2, bitcoin::Amount::from_sat(1_000)),
+                        )
+                        .unwrap(),
+                );
+                assert_eq!(replacement.unsigned_tx.input.len(), 1);
+                assert_eq!(
+                    replacement.unsigned_tx.input[0].previous_output,
+                    coin.outpoint
+                );
+                assert_eq!(
+                    replacement.unsigned_tx.output[0],
+                    original.unsigned_tx.output[0]
+                );
+                assert_eq!(
+                    warnings.iter().any(|warning| warning.contains(
+                        "Residual exposed coins: 20000 sats in 1 coin(s) on 1 script(s)"
+                    )),
+                    enabled
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn residual_exposed_warning_rbf_does_not_fund_from_excluded_inputs() {
+        for enabled in [false, true] {
+            with_enabled(enabled, || {
+                let w = wallet();
+                let coin = deposit(&w, 0, 100_000, 92);
+                deposit(&w, 0, 100_000, 93);
+                deposit(&w, 1, 100_000, 94);
+                let (original, _) = success(build(&w, &[coin.outpoint]));
+                let index = w.conn().change_index();
+                let replacement = w
+                    .control
+                    .build_replacement_with_change_retries(
+                        &mut w.conn(),
+                        &mut DbTxGetter::new(&w.control.db),
+                        &original.unsigned_tx,
+                        &HashMap::from([(coin.outpoint, coin)]),
+                        false,
+                        (2, bitcoin::Amount::from_sat(100_000)),
+                    )
+                    .unwrap();
+                if enabled {
+                    assert!(matches!(
+                        replacement,
+                        CreateSpendResult::InsufficientFunds { .. }
+                    ));
+                    assert_eq!(w.conn().change_index(), index);
+                } else {
+                    // Legacy RBF can still draw on optional confirmed coins.
+                    assert!(success(replacement).0.inputs.len() > 1);
+                }
+            });
+        }
     }
 
     #[test]

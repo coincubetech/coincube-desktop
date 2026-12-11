@@ -1232,8 +1232,8 @@ pub(crate) fn create_spend_with_poison(
 
 #[allow(clippy::too_many_arguments)]
 /// Build with an optional partition of eligible candidates into atomic groups.
-/// Groups must contain every candidate index exactly once. Grouped automatic
-/// selection requires change so leftover funds leave the disclosed scripts.
+/// Groups must contain every candidate index exactly once. Any change uses the
+/// supplied address; fully spent groups do not require a change output.
 pub fn create_spend_with_selection(
     main_descriptor: &descriptors::CoincubeDescriptor,
     secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
@@ -1376,7 +1376,7 @@ fn create_spend_with_output_floor(
             replaced_fee,
             max_sat_wu,
             true,
-            is_self_send || atomic_groups.is_some(),
+            is_self_send,
             min_change_sats,
             !network_dust_only,
             atomic_groups,
@@ -1959,6 +1959,63 @@ mod tests {
             match res {
                 Ok(_) => panic!("expected spend creation to fail"),
                 Err(e) => e,
+            }
+        }
+
+        #[test]
+        fn atomic_selection_allows_no_change_payments_and_rbf() {
+            let desc = desc(WSH_DESC);
+            let first = fund(&desc, 50_000, 3, 92);
+            let second = fund(&desc, 50_000, 3, 93);
+            let mut cands = [
+                candidate(&first, 0, 50_000, 3),
+                candidate(&second, 0, 50_000, 3),
+            ];
+            for cand in &mut cands {
+                cand.must_select = false;
+            }
+            let output = |index, is_change| SpendOutputAddress {
+                addr: bitcoin::Address::from_script(
+                    &script_at(&desc, index, is_change),
+                    Network::Regtest,
+                )
+                .unwrap(),
+                info: Some(AddrInfo {
+                    index: index.into(),
+                    is_change,
+                }),
+            };
+            // Two maximum-satisfaction P2WSH inputs and one P2WSH output
+            // occupy 248 vbytes without change.
+            for (fees, payment) in [
+                (SpendTxFees::Regular(1), 99_752),
+                (SpendTxFees::Regular(1), 99_600),
+                (SpendTxFees::Rbf(2, 500), 99_000),
+            ] {
+                let result = create_spend_with_selection(
+                    &desc,
+                    &secp(),
+                    &mut MapGetter::with(&[&first, &second]),
+                    &[(output(7, false), Amount::from_sat(payment))],
+                    &cands,
+                    fees,
+                    output(1, true),
+                    LockTime::ZERO,
+                    false,
+                    Some(&[vec![0, 1]]),
+                )
+                .unwrap();
+                assert!(!result.has_change);
+                assert_eq!(result.psbt.unsigned_tx.output.len(), 1);
+                assert_eq!(result.psbt.unsigned_tx.output[0].value.to_sat(), payment);
+                assert_eq!(result.psbt.inputs.len(), 2);
+                assert_eq!(
+                    result
+                        .warnings
+                        .iter()
+                        .any(|warning| matches!(warning, CreateSpendWarning::ChangeAddedToFee(_))),
+                    payment != 99_752
+                );
             }
         }
 
