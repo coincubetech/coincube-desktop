@@ -10,7 +10,6 @@ use coincube_core::{
         build_mnemonic, sign_psbt_with_border_wallet, sign_psbt_with_border_wallet_unified,
         CellRef, GridRecoveryPhrase, OrderedPattern, WordGrid, PATTERN_LENGTH,
     },
-    chain::ChainId,
     descriptors::CoincubePolicy,
     miniscript::bitcoin::{bip32::Fingerprint, psbt::Psbt, secp256k1, Network, OutPoint, Txid},
     psbt_unified::UnifiedPsbt,
@@ -65,7 +64,6 @@ fn restore_psbt_focus(target: iced::advanced::widget::Id) -> Task<Message> {
         focused: false,
     }))
 }
-#[cfg(any(test, feature = "integration-tests"))]
 use crate::chain::ChainId;
 use crate::export::{ImportExportMessage, ImportExportType, Progress};
 use crate::{
