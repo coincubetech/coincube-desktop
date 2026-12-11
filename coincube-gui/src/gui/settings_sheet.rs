@@ -12,8 +12,9 @@ use coincube_ui::{
     component::design::{nav_list, segment, text as design_text, ActionKind},
     font,
     icon::{
-        activity_icon, circle_half_icon, code_slash_icon, cross_icon, cube_outline_icon,
-        display_icon, eye_outline_icon, person_outline_icon, spark_icon, tooltip_icon, vault_icon,
+        activity_icon, circle_half_icon, code_slash_icon, credit_card_icon, cross_icon,
+        cube_outline_icon, display_icon, eye_outline_icon, laptop_icon, people_icon,
+        person_outline_icon, shield_check_icon, spark_icon, tooltip_icon, vault_icon,
     },
     theme,
     widget::{action::Action as FocusableAction, Column, Element, Row, Text},
@@ -21,8 +22,15 @@ use coincube_ui::{
 use iced::{advanced::widget::Id, widget::container, Alignment, Length};
 
 use crate::app::{
-    state::preferences::{PreferencesPageState, Section as PreferencesSection},
-    view::preferences as preferences_view,
+    state::{
+        connect::{ConnectAccountPanel, ConnectFlowStep},
+        preferences::{PreferencesPageState, Section as PreferencesSection},
+    },
+    view::{
+        connect::{connect_area_content, ConnectSheetMessage, ConnectSheetSection},
+        preferences as preferences_view,
+    },
+    ConnectionStatus,
 };
 
 use super::OverlayOrigin;
@@ -149,6 +157,23 @@ impl Area {
     fn first_section(self) -> Section {
         self.sections()[0]
     }
+
+    /// The visible left-menu sections for this area, including Duress mode in
+    /// Connect only when the account gate admits it.
+    pub fn sections_for(self, show_duress: bool) -> Vec<Section> {
+        if self == Area::Connect && show_duress {
+            vec![
+                Section::Account,
+                Section::PlanBilling,
+                Section::Contacts,
+                Section::DevicesSecurity,
+                Section::Duress,
+                Section::RecoveryServices,
+            ]
+        } else {
+            self.sections().to_vec()
+        }
+    }
 }
 
 /// One entry of the left section menu. Each belongs to exactly one area.
@@ -169,6 +194,7 @@ pub enum Section {
     PlanBilling,
     Contacts,
     DevicesSecurity,
+    Duress,
     RecoveryServices,
     Appearance,
     Launcher,
@@ -194,6 +220,7 @@ impl Section {
             Section::PlanBilling => "Plan & billing",
             Section::Contacts => "Contacts",
             Section::DevicesSecurity => "Devices & security",
+            Section::Duress => "Duress mode",
             Section::RecoveryServices => "Recovery services",
             Section::Appearance => "Appearance",
             Section::Launcher => "Launcher",
@@ -221,6 +248,7 @@ impl Section {
             Section::PlanBilling => "tenshu.settings.section.PlanBilling",
             Section::Contacts => "tenshu.settings.section.Contacts",
             Section::DevicesSecurity => "tenshu.settings.section.DevicesSecurity",
+            Section::Duress => "tenshu.settings.section.Duress",
             Section::RecoveryServices => "tenshu.settings.section.RecoveryServices",
             Section::Appearance => "tenshu.settings.section.Appearance",
             Section::Launcher => "tenshu.settings.section.Launcher",
@@ -254,8 +282,36 @@ impl Section {
         }
     }
 
+    pub fn to_connect_section(self) -> Option<ConnectSheetSection> {
+        match self {
+            Section::Account => Some(ConnectSheetSection::Account),
+            Section::PlanBilling => Some(ConnectSheetSection::PlanBilling),
+            Section::Contacts => Some(ConnectSheetSection::Contacts),
+            Section::DevicesSecurity => Some(ConnectSheetSection::DevicesSecurity),
+            Section::Duress => Some(ConnectSheetSection::Duress),
+            Section::RecoveryServices => Some(ConnectSheetSection::RecoveryServices),
+            _ => None,
+        }
+    }
+
+    pub fn from_connect_section(section: ConnectSheetSection) -> Self {
+        match section {
+            ConnectSheetSection::Account => Section::Account,
+            ConnectSheetSection::PlanBilling => Section::PlanBilling,
+            ConnectSheetSection::Contacts => Section::Contacts,
+            ConnectSheetSection::DevicesSecurity => Section::DevicesSecurity,
+            ConnectSheetSection::Duress => Section::Duress,
+            ConnectSheetSection::RecoveryServices => Section::RecoveryServices,
+        }
+    }
+
     fn icon<'a>(self) -> Option<Text<'a>> {
         match self {
+            Section::Account => Some(person_outline_icon()),
+            Section::PlanBilling => Some(credit_card_icon()),
+            Section::Contacts => Some(people_icon()),
+            Section::DevicesSecurity => Some(laptop_icon()),
+            Section::Duress | Section::RecoveryServices => Some(shield_check_icon()),
             Section::Appearance => Some(circle_half_icon()),
             Section::Launcher => Some(cube_outline_icon()),
             Section::BalancesMotion => Some(eye_outline_icon()),
@@ -357,6 +413,20 @@ pub struct ThisDeviceState {
     pub diagnostics: super::diagnostics::DiagnosticsState,
 }
 
+/// State owned by the Connect area while the Settings sheet is open.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectAreaState {
+    /// Whether the inline sign-in / create-account flow is open inside Account.
+    pub auth_open: bool,
+}
+
+/// View inputs for the Connect area, borrowed from the originating tab.
+#[derive(Default)]
+pub struct ConnectModel<'a> {
+    pub account: Option<&'a ConnectAccountPanel>,
+    pub live_updates: Option<ConnectionStatus>,
+}
+
 /// An open sheet.
 pub struct SettingsSheet {
     pub origin: OverlayOrigin,
@@ -364,6 +434,7 @@ pub struct SettingsSheet {
     pub area: Area,
     pub section: Section,
     pub this_device: ThisDeviceState,
+    pub connect: ConnectAreaState,
 }
 
 impl SettingsSheet {
@@ -406,6 +477,7 @@ impl SettingsSheet {
             area,
             section,
             this_device,
+            connect: ConnectAreaState::default(),
         }
     }
 
@@ -417,6 +489,7 @@ impl SettingsSheet {
         if self.area != area {
             self.area = area;
             self.section = area.first_section();
+            self.connect.auth_open = false;
             if let Some(pref_section) = self.section.to_preferences_section() {
                 self.this_device.page.select(pref_section);
             }
@@ -428,10 +501,27 @@ impl SettingsSheet {
     pub fn select_section(&mut self, section: Section) {
         if self.area.sections().contains(&section) {
             self.section = section;
+            if section != Section::Account {
+                self.connect.auth_open = false;
+            }
             if let Some(pref_section) = section.to_preferences_section() {
                 self.this_device.page.select(pref_section);
             }
         }
+    }
+
+    /// Shows a Connect section, keeping Duress behind its account gate.
+    pub fn select_connect_section(&mut self, section: ConnectSheetSection, allow_duress: bool) {
+        if self.area != Area::Connect {
+            return;
+        }
+        let target = if section == ConnectSheetSection::Duress && !allow_duress {
+            ConnectSheetSection::Account
+        } else {
+            section
+        };
+        self.section = Section::from_connect_section(target);
+        self.connect.auth_open = false;
     }
 }
 
@@ -448,6 +538,7 @@ pub enum Message {
     FocusAction(Id),
     SelectArea(Area),
     SelectSection(Section),
+    Connect(ConnectSheetMessage),
     ThisDevice(preferences_view::Message),
     Close,
 }
@@ -455,6 +546,7 @@ pub enum Message {
 pub fn view<'a>(
     sheet: &'a SettingsSheet,
     this_device_model: preferences_view::ViewModel<'a>,
+    connect_model: ConnectModel<'a>,
 ) -> Element<'a, Message> {
     let title = Column::new()
         .push(
@@ -524,10 +616,23 @@ pub fn view<'a>(
     .center_y(Length::Fixed(frame::HEADER_HEIGHT - frame::RULE_WIDTH))
     .width(Length::Fill);
 
-    let sections = sheet.area.sections().iter().map(|section| {
+    let show_duress = sheet.area == Area::Connect
+        && connect_model.account.is_some_and(|acct| {
+            !acct.requires_authenticated_reopen()
+                && matches!(acct.step, ConnectFlowStep::Dashboard)
+                && acct.show_duress()
+        });
+    let visible_sections = sheet.area.sections_for(show_duress);
+    let active_section = if sheet.section == Section::Duress && !show_duress {
+        Section::Account
+    } else {
+        sheet.section
+    };
+
+    let sections = visible_sections.into_iter().map(|section| {
         let item = segment(
             section.action_id(),
-            *section,
+            section,
             localized_copy(section.label()),
         );
         match section.icon() {
@@ -536,7 +641,7 @@ pub fn view<'a>(
         }
     });
     let menu = container(
-        nav_list(sections, Some(sheet.section), Message::FocusAction)
+        nav_list(sections, Some(active_section), Message::FocusAction)
             .on_select(Message::SelectSection),
     )
     .padding(frame::MENU_PADDING)
@@ -545,15 +650,37 @@ pub fn view<'a>(
     .height(Length::Fill);
 
     let area_content: Element<'a, Message> = match sheet.area {
+        Area::Connect => match connect_model.account {
+            Some(acct) => connect_area_content(
+                acct,
+                active_section
+                    .to_connect_section()
+                    .unwrap_or(ConnectSheetSection::Account),
+                sheet.connect.auth_open,
+                connect_model.live_updates,
+            )
+            .map(Message::Connect),
+            None => Column::new()
+                .push(
+                    iced::widget::text(localized_copy(active_section.label()))
+                        .size(frame::SECTION_TITLE_SIZE)
+                        .line_height(iced::widget::text::LineHeight::Relative(
+                            frame::SECTION_TITLE_LINE_HEIGHT,
+                        ))
+                        .font(font::SEMIBOLD)
+                        .style(theme::design::text::ink),
+                )
+                .into(),
+        },
         Area::ThisDevice => preferences_view::section_content_with_title(
-            localized_copy(sheet.section.label()),
+            localized_copy(active_section.label()),
             &sheet.this_device.page,
             this_device_model,
         )
         .map(Message::ThisDevice),
         _ => Column::new()
             .push(
-                iced::widget::text(localized_copy(sheet.section.label()))
+                iced::widget::text(localized_copy(active_section.label()))
                     .size(frame::SECTION_TITLE_SIZE)
                     .line_height(iced::widget::text::LineHeight::Relative(
                         frame::SECTION_TITLE_LINE_HEIGHT,
@@ -828,7 +955,7 @@ mod tests {
                     continue;
                 };
                 sheet.select_area(area, &mut memory);
-                let mut element = view(&sheet, Default::default());
+                let mut element = view(&sheet, Default::default(), Default::default());
                 let mut tree = Tree::new(element.as_widget());
                 let node = element.as_widget_mut().layout(
                     &mut tree,
@@ -1171,7 +1298,7 @@ pub(super) mod this_device_tests {
 
                 let inspection = crate::app::view::shared::landing::capture::inspect_full_window(
                     "this-device-diagnostics",
-                    super::view(sheet, gui.preferences_view_model()),
+                    super::view(sheet, gui.preferences_view_model(), Default::default()),
                     (1040, 768),
                     "dark",
                     coincube_ui::theme::Theme::dark(),
@@ -1208,7 +1335,7 @@ pub(super) mod this_device_tests {
                 let sheet = gui.settings.sheet.as_ref().expect("Settings still open");
                 let confirm = crate::app::view::shared::landing::capture::inspect_full_window(
                     "this-device-diagnostics-repair-confirm",
-                    super::view(sheet, gui.preferences_view_model()),
+                    super::view(sheet, gui.preferences_view_model(), Default::default()),
                     (1040, 768),
                     "dark",
                     coincube_ui::theme::Theme::dark(),
@@ -1281,7 +1408,6 @@ pub(super) mod this_device_tests {
                     theme_mode: Default::default(),
                     system_theme: None,
                     system_reduces_motion: None,
-                    connect_sheet: None,
                     settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
@@ -1303,7 +1429,7 @@ pub(super) mod this_device_tests {
                 assert_eq!(pane.tabs.len(), 1);
                 assert!(matches!(pane.tabs[0].state, tab::State::App(_)));
                 assert_eq!(gui.focus, Some(pane_id));
-                assert!(gui.connect_sheet.is_none());
+                assert!(gui.settings.sheet.is_none());
                 drop(gui);
                 std::fs::remove_dir_all(path).ok();
             })
@@ -1331,7 +1457,6 @@ pub(super) mod this_device_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: PreferencesOwner::new(GlobalSettings::path(root), &receipt),
             zoom: ZoomState::default(),
@@ -1595,42 +1720,44 @@ pub(super) mod this_device_tests {
                         ))),
                     ),
                 )));
-                let sheet = gui.connect_sheet.as_ref().expect("Connect sheet mounted");
-                assert_eq!(
-                    sheet.page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling)
-                );
+                let sheet = gui
+                    .settings
+                    .sheet
+                    .as_ref()
+                    .expect("Settings › Connect mounted");
+                assert_eq!(sheet.area, settings_sheet::Area::Connect);
+                assert_eq!(sheet.section, settings_sheet::Section::PlanBilling);
+                assert!(!sheet.connect.auth_open);
                 assert!(gui.overlay_origin_is_current(&sheet.origin));
                 assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
                 assert!(matches!(&gui.panes.get(pane_id).unwrap().tabs[0].state,
                     tab::State::Home(home) if !matches!(home.active_section,
                         home::HomeSection::Connect(_))));
 
+                drop(gui.update(Message::SettingsSheet(
+                    settings_sheet::Message::SelectSection(settings_sheet::Section::Contacts),
+                )));
+                let sheet = gui.settings.sheet.as_ref().unwrap();
+                assert_eq!(sheet.area, settings_sheet::Area::Connect);
+                assert_eq!(sheet.section, settings_sheet::Section::Contacts);
                 drop(
-                    gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                        ConnectSheetSection::Contacts,
+                    gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                        ConnectSheetMessage::OpenAuthentication {
+                            create_account: true,
+                        },
                     ))),
                 );
-                assert_eq!(
-                    gui.connect_sheet.as_ref().unwrap().page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Contacts)
-                );
-                drop(gui.update(Message::ConnectSheet(
-                    ConnectSheetMessage::OpenAuthentication {
-                        create_account: true,
-                    },
-                )));
-                assert_eq!(
-                    gui.connect_sheet.as_ref().unwrap().page,
-                    ConnectSheetPage::Authentication
-                );
+                let sheet = gui.settings.sheet.as_ref().unwrap();
+                assert_eq!(sheet.area, settings_sheet::Area::Connect);
+                assert_eq!(sheet.section, settings_sheet::Section::Account);
+                assert!(sheet.connect.auth_open);
                 assert!(matches!(
                     &gui.panes.get(pane_id).unwrap().tabs[0].state,
                     tab::State::Home(home) if matches!(home.connect_account.step,
                         crate::app::state::connect::ConnectFlowStep::Register { .. })
                 ));
                 drop(gui.update(Message::KeyPressed(Key::Escape)));
-                assert!(gui.connect_sheet.is_none());
+                assert!(gui.settings.sheet.is_none());
                 assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
                 drop(gui);
                 std::fs::remove_dir_all(path).ok();
@@ -1669,16 +1796,16 @@ pub(super) mod this_device_tests {
                 ))),
             ),
         )));
-        assert!(gui.connect_sheet.is_some());
+        assert!(gui.settings.sheet.is_some());
         gui.panes.get_mut(pane_id).unwrap().tabs[0].state = pin_entry(&root);
         assert_eq!(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
-                crate::app::view::ConnectAccountMessage::LogOut,
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::Account(crate::app::view::ConnectAccountMessage::LogOut),
             )))
             .units(),
             0,
         );
-        assert!(gui.connect_sheet.is_none());
+        assert!(gui.settings.sheet.is_none());
         drop(gui);
         std::fs::remove_dir_all(path).ok();
     }
@@ -1726,19 +1853,19 @@ pub(super) mod this_device_tests {
                         ))),
                     ),
                 )));
-                assert_eq!(
-                    gui.connect_sheet.as_ref().unwrap().page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Account)
-                );
+                let sheet = gui.settings.sheet.as_ref().unwrap();
+                assert_eq!(sheet.area, settings_sheet::Area::Connect);
+                assert_eq!(sheet.section, settings_sheet::Section::Account);
                 drop(
-                    gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
-                        crate::app::view::ConnectAccountMessage::OpenPlanBilling,
+                    gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                        ConnectSheetMessage::Account(
+                            crate::app::view::ConnectAccountMessage::OpenPlanBilling,
+                        ),
                     ))),
                 );
-                assert_eq!(
-                    gui.connect_sheet.as_ref().unwrap().page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling)
-                );
+                let sheet = gui.settings.sheet.as_ref().unwrap();
+                assert_eq!(sheet.area, settings_sheet::Area::Connect);
+                assert_eq!(sheet.section, settings_sheet::Section::PlanBilling);
                 let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
                     unreachable!()
                 };
@@ -1747,11 +1874,9 @@ pub(super) mod this_device_tests {
                     crate::app::menu::ConnectSubMenu::PlanBilling
                 );
 
-                drop(
-                    gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                        ConnectSheetSection::Contacts,
-                    ))),
-                );
+                drop(gui.update(Message::SettingsSheet(
+                    settings_sheet::Message::SelectSection(settings_sheet::Section::Contacts),
+                )));
                 let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
                     unreachable!()
                 };
@@ -1761,10 +1886,12 @@ pub(super) mod this_device_tests {
                     crate::app::menu::ConnectSubMenu::Contacts
                 );
                 assert!(
-                    gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                        ConnectSheetSection::DevicesSecurity
-                    ),))
-                        .units()
+                    gui.update(Message::SettingsSheet(
+                        settings_sheet::Message::SelectSection(
+                            settings_sheet::Section::DevicesSecurity
+                        ),
+                    ))
+                    .units()
                         > 0
                 );
 
@@ -2376,5 +2503,217 @@ pub(super) mod this_device_tests {
         }
         drop(gui);
         std::fs::remove_dir_all(path).ok();
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+    use crate::app::state::connect::{ConnectAccountPanel, ConnectFlowStep};
+    use crate::gui::tab;
+    use crate::services::coincube::User;
+
+    fn test_origin() -> OverlayOrigin {
+        let pane = iced::widget::pane_grid::State::new(()).1;
+        OverlayOrigin {
+            pane,
+            tab_id: 1,
+            source: tab::PreferencesSource::Home,
+            focus: None,
+        }
+    }
+
+    fn signed_out_panel() -> ConnectAccountPanel {
+        let mut acct = ConnectAccountPanel::new();
+        acct.step = ConnectFlowStep::Login {
+            email: String::new(),
+            loading: false,
+        };
+        acct
+    }
+
+    fn signed_in_panel() -> ConnectAccountPanel {
+        let mut acct = ConnectAccountPanel::new();
+        acct.user = Some(User {
+            id: 7,
+            email: "alex@example.test".into(),
+            email_verified: Some(true),
+            display_name: Some("Alex".into()),
+        });
+        acct.step = ConnectFlowStep::Dashboard;
+        acct
+    }
+
+    fn render_labels(
+        sheet: &SettingsSheet,
+        acct: &ConnectAccountPanel,
+        live_updates: Option<ConnectionStatus>,
+    ) -> Vec<String> {
+        use iced::advanced::widget::operation::Operation;
+        use iced::advanced::{layout, renderer::Headless, widget::Tree, Layout};
+        for bytes in [
+            font::REGULAR_BYTES,
+            font::MEDIUM_BYTES,
+            font::SEMIBOLD_BYTES,
+            font::BOLD_BYTES,
+            font::BOOTSTRAP_ICONS_BYTE,
+        ] {
+            iced::advanced::graphics::text::font_system()
+                .write()
+                .unwrap()
+                .load_font(std::borrow::Cow::Borrowed(bytes));
+        }
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            font::REGULAR,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let mut element = view(
+            sheet,
+            Default::default(),
+            ConnectModel {
+                account: Some(acct),
+                live_updates,
+            },
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1040.0, 744.0)),
+        );
+        #[derive(Default)]
+        struct CollectText(Vec<String>);
+        impl Operation for CollectText {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, _bounds: iced::Rectangle, text: &str) {
+                self.0.push(text.to_string());
+            }
+        }
+        let mut collect = CollectText::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
+        collect.0
+    }
+
+    fn open_connect_sheet(place: Place) -> SettingsSheet {
+        let mut memory = AreaMemory::default();
+        SettingsSheet::open_at(
+            test_origin(),
+            place,
+            &mut memory,
+            Some(Area::Connect),
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn signed_out_account_shows_the_sign_in_prompt() {
+        let sheet = open_connect_sheet(Place::Launcher);
+        let acct = signed_out_panel();
+        let labels = render_labels(&sheet, &acct, None);
+        assert!(labels.iter().any(|l| l == "Account"), "{:?}", labels);
+        assert!(labels.iter().any(|l| l == "Sign in"), "{:?}", labels);
+        assert!(labels.iter().any(|l| l == "Create account"), "{:?}", labels);
+        assert!(
+            !labels.iter().any(|l| l == "Sign in to see this"),
+            "Account shows the sign-in prompt, not the section gate: {:?}",
+            labels
+        );
+    }
+
+    #[test]
+    fn signed_out_sections_say_sign_in_to_see_this() {
+        let acct = signed_out_panel();
+        for section in [
+            Section::PlanBilling,
+            Section::Contacts,
+            Section::DevicesSecurity,
+            Section::RecoveryServices,
+        ] {
+            let mut sheet = open_connect_sheet(Place::Launcher);
+            sheet.select_section(section);
+            let labels = render_labels(&sheet, &acct, None);
+            assert!(
+                labels.iter().any(|l| l == "Sign in to see this"),
+                "{:?} should say 'Sign in to see this': {:?}",
+                section,
+                labels
+            );
+            assert!(
+                labels.iter().any(|l| l == "Sign in"),
+                "{:?} should offer a Sign in action: {:?}",
+                section,
+                labels
+            );
+        }
+    }
+
+    #[test]
+    fn account_shows_this_computer_live_updates() {
+        let sheet = open_connect_sheet(Place::Cube("cube-1".into()));
+        let acct = signed_in_panel();
+        let labels = render_labels(&sheet, &acct, Some(ConnectionStatus::Connected));
+        let heading = labels
+            .iter()
+            .position(|l| l == "This computer")
+            .expect("This computer group heading");
+        let row = labels
+            .iter()
+            .position(|l| l == "Live updates")
+            .expect("Live updates row");
+        assert!(
+            heading < row,
+            "Live updates should sit under This computer: {:?}",
+            labels
+        );
+        assert!(
+            labels.iter().any(|l| l == "On"),
+            "Connected stream should show 'On': {:?}",
+            labels
+        );
+    }
+
+    #[test]
+    fn sign_out_sits_above_delete_account() {
+        let sheet = open_connect_sheet(Place::Launcher);
+        let acct = signed_in_panel();
+        let labels = render_labels(&sheet, &acct, None);
+        let sign_out = labels
+            .iter()
+            .position(|l| l == "Sign out…")
+            .expect("Sign out… button");
+        let delete_account = labels
+            .iter()
+            .position(|l| l == "Delete account")
+            .expect("Delete account group");
+        assert!(
+            sign_out < delete_account,
+            "Sign out… must sit above Delete account: {:?}",
+            labels
+        );
+    }
+
+    #[test]
+    fn sign_in_steps_run_inside_account_in_the_shared_frame() {
+        let mut sheet = open_connect_sheet(Place::Launcher);
+        sheet.connect.auth_open = true;
+        let acct = signed_out_panel();
+        let labels = render_labels(&sheet, &acct, None);
+        // The shared Settings frame (toggle + Connect left menu) stays mounted
+        // while sign-in steps run inside Account.
+        assert!(labels.iter().any(|l| l == "Settings"), "{:?}", labels);
+        assert!(labels.iter().any(|l| l == "Plan & billing"), "{:?}", labels);
+        assert!(
+            labels.iter().any(|l| l == "Recovery services"),
+            "{:?}",
+            labels
+        );
+        assert!(labels.iter().any(|l| l == "Email"), "{:?}", labels);
+        assert!(labels.iter().any(|l| l == "Token"), "{:?}", labels);
     }
 }

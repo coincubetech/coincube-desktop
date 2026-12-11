@@ -32,7 +32,6 @@ fn launcher_gui(root: &CoincubeDirectory) -> GUI {
         theme_mode: Default::default(),
         system_theme: None,
         system_reduces_motion: None,
-        connect_sheet: None,
         settings: Default::default(),
         preferences: unresolved_test_preferences(),
         zoom: ZoomState::default(),
@@ -180,17 +179,15 @@ fn abandoned_preflight_failure_scrubs_after_section_switch_or_close() {
             sign_in_home(&mut gui, pane_id);
             set_duress_gate(&mut gui, pane_id, true, true);
             launcher_connect_entry(&mut gui, pane_id, tab_id);
-            drop(
-                gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                    ConnectSheetSection::Duress,
-                ))),
-            );
+            drop(gui.update(Message::SettingsSheet(
+                settings_sheet::Message::SelectSection(settings_sheet::Section::Duress),
+            )));
             set_synthetic_duress_dialogs(&mut gui, pane_id, true);
 
-            drop(gui.update(Message::ConnectSheet(if close {
-                ConnectSheetMessage::Close
+            drop(gui.update(Message::SettingsSheet(if close {
+                settings_sheet::Message::Close
             } else {
-                ConnectSheetMessage::SelectSection(ConnectSheetSection::Account)
+                settings_sheet::Message::SelectSection(settings_sheet::Section::Account)
             })));
             let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
                 unreachable!()
@@ -198,7 +195,7 @@ fn abandoned_preflight_failure_scrubs_after_section_switch_or_close() {
             assert!(home.connect_account.duress_enroll_abandoned);
             deliver_preflight_failure(&mut gui, pane_id, tab_id);
             assert_duress_dialogs_scrubbed(&gui, pane_id);
-            assert_eq!(gui.connect_sheet.is_none(), close);
+            assert_eq!(gui.settings.sheet.is_none(), close);
         }
     });
 }
@@ -222,13 +219,12 @@ fn legacy_duress_route_and_sheet_selection_respect_gate() {
                 ))),
             ),
         )));
-        assert_eq!(
-            gui.connect_sheet.as_ref().unwrap().page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-        );
+        let sheet = gui.settings.sheet.as_ref().unwrap();
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Duress);
         assert_focus_target_mounted(
             &gui,
-            iced::advanced::widget::Id::new("tenshu.connect.section.duress"),
+            iced::advanced::widget::Id::new(settings_sheet::Section::Duress.action_id()),
         );
         let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
             unreachable!()
@@ -249,14 +245,16 @@ fn legacy_duress_route_and_sheet_selection_respect_gate() {
         };
         set_synthetic_duress_dialogs(&mut gui, pane_id, false);
         drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
-                view::ConnectAccountMessage::FeaturesLoaded(Some(revoked), generation),
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::Account(view::ConnectAccountMessage::FeaturesLoaded(
+                    Some(revoked),
+                    generation,
+                )),
             ))),
         );
-        assert_eq!(
-            gui.connect_sheet.as_ref().unwrap().page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Account)
-        );
+        let sheet = gui.settings.sheet.as_ref().unwrap();
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Account);
         let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
             unreachable!()
         };
@@ -266,27 +264,21 @@ fn legacy_duress_route_and_sheet_selection_respect_gate() {
         );
         assert_duress_dialogs_scrubbed(&gui, pane_id);
 
-        drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                ConnectSheetSection::Duress,
-            ))),
-        );
-        assert_eq!(
-            gui.connect_sheet.as_ref().unwrap().page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Account)
-        );
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Duress),
+        )));
+        let sheet = gui.settings.sheet.as_ref().unwrap();
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Account);
         set_duress_gate(&mut gui, pane_id, false, true);
-        drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                ConnectSheetSection::Duress,
-            ))),
-        );
-        assert_eq!(
-            gui.connect_sheet.as_ref().unwrap().page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Account)
-        );
-        drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
-        assert!(gui.connect_sheet.is_none());
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Duress),
+        )));
+        let sheet = gui.settings.sheet.as_ref().unwrap();
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Account);
+        drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
+        assert!(gui.settings.sheet.is_none());
 
         // A stale legacy route cannot expose Duress during login, even with
         // an old in-memory entitlement and feature payload.
@@ -307,10 +299,9 @@ fn legacy_duress_route_and_sheet_selection_respect_gate() {
                 ))),
             ),
         )));
-        assert_eq!(
-            gui.connect_sheet.as_ref().unwrap().page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Account)
-        );
+        let sheet = gui.settings.sheet.as_ref().unwrap();
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Account);
     });
 }
 
@@ -324,37 +315,49 @@ fn leaving_duress_section_scrubs_pending_dialogs() {
         sign_in_home(&mut gui, pane_id);
         set_duress_gate(&mut gui, pane_id, true, true);
         launcher_connect_entry(&mut gui, pane_id, tab_id);
-        drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                ConnectSheetSection::Duress,
-            ))),
-        );
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Duress),
+        )));
         set_synthetic_duress_dialogs(&mut gui, pane_id, false);
 
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Contacts),
+        )));
+        let sheet = gui.settings.sheet.as_ref().unwrap();
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Contacts);
+        assert_duress_dialogs_scrubbed(&gui, pane_id);
+
+        // Switching to another Settings area also scrubs pending Duress dialogs.
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Duress),
+        )));
+        set_synthetic_duress_dialogs(&mut gui, pane_id, false);
         drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                ConnectSheetSection::Contacts,
+            gui.update(Message::SettingsSheet(settings_sheet::Message::SelectArea(
+                settings_sheet::Area::ThisDevice,
             ))),
         );
         assert_eq!(
-            gui.connect_sheet.as_ref().unwrap().page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Contacts)
+            gui.settings.sheet.as_ref().unwrap().area,
+            settings_sheet::Area::ThisDevice
         );
         assert_duress_dialogs_scrubbed(&gui, pane_id);
 
         // An enroll request already submitted to Connect retains the wizard
         // until its result arrives; the independent disable dialog still clears.
         drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                ConnectSheetSection::Duress,
+            gui.update(Message::SettingsSheet(settings_sheet::Message::SelectArea(
+                settings_sheet::Area::Connect,
             ))),
         );
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Duress),
+        )));
         set_synthetic_duress_dialogs(&mut gui, pane_id, true);
-        drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                ConnectSheetSection::Account,
-            ))),
-        );
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Account),
+        )));
         let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
             unreachable!()
         };
@@ -369,10 +372,9 @@ fn leaving_duress_section_scrubs_pending_dialogs() {
         assert!(home.connect_account.duress_enroll_abandoned);
         deliver_enroll_failure(&mut gui, pane_id, tab_id);
         assert_duress_dialogs_scrubbed(&gui, pane_id);
-        assert_eq!(
-            gui.connect_sheet.as_ref().unwrap().page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Account)
-        );
+        let sheet = gui.settings.sheet.as_ref().unwrap();
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Account);
     });
 }
 
@@ -386,31 +388,27 @@ fn closing_duress_sheet_scrubs_pending_dialogs() {
         sign_in_home(&mut gui, pane_id);
         set_duress_gate(&mut gui, pane_id, true, true);
         launcher_connect_entry(&mut gui, pane_id, tab_id);
-        drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                ConnectSheetSection::Duress,
-            ))),
-        );
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Duress),
+        )));
         set_synthetic_duress_dialogs(&mut gui, pane_id, false);
 
-        drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
-        assert!(gui.connect_sheet.is_none());
+        drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
+        assert!(gui.settings.sheet.is_none());
         assert_duress_dialogs_scrubbed(&gui, pane_id);
 
         launcher_connect_entry(&mut gui, pane_id, tab_id);
-        drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                ConnectSheetSection::Duress,
-            ))),
-        );
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Duress),
+        )));
         set_synthetic_duress_dialogs(&mut gui, pane_id, true);
-        drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
+        drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
         let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
             unreachable!()
         };
         assert!(home.connect_account.duress_enroll_abandoned);
         deliver_enroll_failure(&mut gui, pane_id, tab_id);
-        assert!(gui.connect_sheet.is_none());
+        assert!(gui.settings.sheet.is_none());
         assert_duress_dialogs_scrubbed(&gui, pane_id);
     });
 }
@@ -559,15 +557,15 @@ fn probe_p1_launcher_open_plan_billing_keeps_background() {
         let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
         sign_in_home(&mut gui, pane_id);
         launcher_connect_entry(&mut gui, pane_id, tab_id);
-        assert!(gui.connect_sheet.is_some());
+        assert!(gui.settings.sheet.is_some());
         let before = home_section(&gui, pane_id);
         drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
-                view::ConnectAccountMessage::OpenPlanBilling,
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::Account(view::ConnectAccountMessage::OpenPlanBilling),
             ))),
         );
         let after = home_section(&gui, pane_id);
-        drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
+        drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
         let closed = home_section(&gui, pane_id);
         println!("P1 before={before} after_cta={after} after_close={closed}");
         assert!(
@@ -592,8 +590,8 @@ fn probe_p1b_launcher_renew_current_plan_keeps_background() {
         launcher_connect_entry(&mut gui, pane_id, tab_id);
         let before = home_section(&gui, pane_id);
         drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
-                view::ConnectAccountMessage::RenewCurrentPlan,
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::Account(view::ConnectAccountMessage::RenewCurrentPlan),
             ))),
         );
         let after = home_section(&gui, pane_id);
@@ -618,7 +616,7 @@ fn probe_p2_launcher_entry_records_focus_origin() {
         let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
         sign_in_home(&mut gui, pane_id);
         launcher_connect_entry(&mut gui, pane_id, tab_id);
-        let focus = gui.connect_sheet.as_ref().unwrap().origin.focus.clone();
+        let focus = gui.settings.sheet.as_ref().unwrap().origin.focus.clone();
         println!("P2 origin.focus={focus:?}");
         assert_eq!(
             focus,
@@ -647,7 +645,7 @@ fn no_cube_signed_out_launcher_close_focuses_mounted_sign_in() {
             };
         }
         launcher_connect_entry(&mut gui, pane_id, tab_id);
-        let focus = gui.connect_sheet.as_ref().unwrap().origin.focus.clone();
+        let focus = gui.settings.sheet.as_ref().unwrap().origin.focus.clone();
         assert_eq!(
             focus,
             Some(iced::advanced::widget::Id::new(
@@ -655,7 +653,7 @@ fn no_cube_signed_out_launcher_close_focuses_mounted_sign_in() {
             ))
         );
         assert!(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::Close))
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Close))
                 .units()
                 > 0
         );
@@ -720,7 +718,7 @@ fn assert_launcher_auth_focus_case(
         sign_in_home(&mut gui, pane_id);
     }
     launcher_connect_entry(&mut gui, pane_id, tab_id);
-    let origin = gui.connect_sheet.as_ref().unwrap().origin.clone();
+    let origin = gui.settings.sheet.as_ref().unwrap().origin.clone();
     let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state else {
         unreachable!()
     };
@@ -754,7 +752,6 @@ fn single_cube_gui(path: &std::path::Path, app: app::App) -> (GUI, pane_grid::Pa
         theme_mode: Default::default(),
         system_theme: None,
         system_reduces_motion: None,
-        connect_sheet: None,
         settings: Default::default(),
         preferences: unresolved_test_preferences(),
         zoom: ZoomState::default(),
@@ -778,7 +775,7 @@ fn assert_cube_auth_focus_case(path: &std::path::Path, signed_in_at_open: bool, 
             tab::Message::Run(AppMessage::View(view::Message::OpenConnectSignIn)),
         ),
     )));
-    let origin = gui.connect_sheet.as_ref().unwrap().origin.clone();
+    let origin = gui.settings.sheet.as_ref().unwrap().origin.clone();
     let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state else {
         unreachable!()
     };
@@ -815,10 +812,10 @@ fn close_connect_sheet_and_assert_focus(
     let task = if escape {
         gui.update(Message::KeyPressed(Key::Escape))
     } else {
-        gui.update(Message::ConnectSheet(ConnectSheetMessage::Close))
+        gui.update(Message::SettingsSheet(settings_sheet::Message::Close))
     };
     assert!(task.units() > 0);
-    assert!(gui.connect_sheet.is_none());
+    assert!(gui.settings.sheet.is_none());
     assert_focus_target_mounted(gui, expected);
 }
 
@@ -845,7 +842,7 @@ fn launcher_sheet_sign_out_invalidates_sibling_cube_session() {
         let pane_id = gui.focus.unwrap();
         gui.panes.get_mut(pane_id).unwrap().focused_tab = 1;
         launcher_connect_entry(&mut gui, pane_id, 2);
-        assert_eq!(gui.connect_sheet.as_ref().unwrap().origin.tab_id, 2);
+        assert_eq!(gui.settings.sheet.as_ref().unwrap().origin.tab_id, 2);
         let before_epoch = match &gui.panes.get(pane_id).unwrap().tabs[1].state {
             tab::State::Home(home) => home.connect_account.auth_epoch(),
             _ => unreachable!(),
@@ -854,8 +851,8 @@ fn launcher_sheet_sign_out_invalidates_sibling_cube_session() {
             gui.panes.get(pane_id).unwrap().tabs[0].reviewer_fork_session_generation();
 
         drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
-                view::ConnectAccountMessage::LogOut,
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::Account(view::ConnectAccountMessage::LogOut),
             ))),
         );
 
@@ -876,8 +873,8 @@ fn launcher_sheet_sign_out_invalidates_sibling_cube_session() {
     });
 }
 
-/// P3: signed out, the Launcher's "Sign In" entry opens the sign-in screen
-/// (review doc: "signed out, its Connect entry ... opens the V6 sign-in screen").
+/// P3: signed out, the Launcher's "Sign In" entry opens the inline sign-in
+/// flow inside Settings › Connect › Account.
 #[test]
 fn probe_p3_launcher_signed_out_entry_opens_sign_in() {
     with_runtime("pr805-p3", |path, _| {
@@ -892,9 +889,10 @@ fn probe_p3_launcher_signed_out_entry_opens_sign_in() {
             };
         }
         launcher_connect_entry(&mut gui, pane_id, tab_id);
-        let page = gui.connect_sheet.as_ref().map(|sheet| sheet.page);
-        println!("P3 page={page:?}");
-        assert_eq!(page, Some(ConnectSheetPage::Authentication));
+        let sheet = gui.settings.sheet.as_ref().expect("Settings › Connect");
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Account);
+        assert!(sheet.connect.auth_open);
     });
 }
 
@@ -938,10 +936,14 @@ fn probe_p4_signed_out_cube_chip_overlays_cube() {
             tab::State::App(_) => "App",
             _ => "other",
         };
-        let origin = gui
-            .connect_sheet
-            .as_ref()
-            .map(|sheet| (sheet.origin.tab_id, sheet.origin.source, sheet.page));
+        let origin = gui.settings.sheet.as_ref().map(|sheet| {
+            (
+                sheet.origin.tab_id,
+                sheet.origin.source,
+                sheet.area,
+                sheet.section,
+            )
+        });
         println!("P4 route={seen:#?}");
         println!(
             "P4 cube_tab={cube_tab} tabs={} focused={} ({focused_kind}) sheet={origin:?}",
@@ -949,13 +951,13 @@ fn probe_p4_signed_out_cube_chip_overlays_cube() {
             focused.id
         );
         assert_eq!(
-            origin.map(|(tab_id, _, _)| tab_id),
-            Some(cube_tab),
-            "sheet did not overlay the Cube"
+            origin.map(|(tab_id, _, area, _)| (tab_id, area)),
+            Some((cube_tab, settings_sheet::Area::Connect)),
+            "sheet did not overlay the Cube on Settings › Connect"
         );
         assert_eq!(focused_kind, "App");
-        drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
-        assert!(gui.connect_sheet.is_none());
+        drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
+        assert!(gui.settings.sheet.is_none());
         assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, cube_tab);
     });
 }
@@ -1022,14 +1024,16 @@ fn view_plans_sheet_returns_focus_to_cube_settings() {
                     tab::Message::Run(AppMessage::View(view::Message::OpenPlanBillingFrom(id))),
                 ),
             )));
-            let sheet = gui.connect_sheet.as_ref().expect("Cube plans sheet");
+            let sheet = gui.settings.sheet.as_ref().expect("Cube plans sheet");
+            assert_eq!(sheet.area, settings_sheet::Area::Connect);
+            assert_eq!(sheet.section, settings_sheet::Section::PlanBilling);
             assert_eq!(sheet.origin.tab_id, tab_id);
             assert_eq!(
                 sheet.origin.focus,
                 Some(iced::advanced::widget::Id::new(id))
             );
             assert!(gui.update(Message::KeyPressed(Key::Escape)).units() > 0);
-            assert!(gui.connect_sheet.is_none());
+            assert!(gui.settings.sheet.is_none());
         }
     });
 }
@@ -1123,11 +1127,13 @@ fn probe_p5_capture_compact_composed_sheet() {
         }
         launcher_connect_entry(&mut gui, pane_id, tab_id);
         capture(&gui, "launcher-signed-out-entry");
-        drop(gui.update(Message::ConnectSheet(
-            ConnectSheetMessage::OpenAuthentication {
-                create_account: false,
-            },
-        )));
+        drop(
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::OpenAuthentication {
+                    create_account: false,
+                },
+            ))),
+        );
         capture(&gui, "launcher-sign-in-page");
 
         let mut gui = launcher_gui(&root);
@@ -1137,19 +1143,17 @@ fn probe_p5_capture_compact_composed_sheet() {
         sign_in_home(&mut gui, pane_id);
         launcher_connect_entry(&mut gui, pane_id, tab_id);
         capture(&gui, "launcher-signed-in-account");
-        drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                ConnectSheetSection::PlanBilling,
-            ))),
-        );
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::PlanBilling),
+        )));
         capture(&gui, "launcher-signed-in-plan");
         drop(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
-                view::ConnectAccountMessage::OpenPlanBilling,
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::Account(view::ConnectAccountMessage::OpenPlanBilling),
             ))),
         );
         capture(&gui, "launcher-after-plan-cta");
-        drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
+        drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
         capture(&gui, "launcher-after-plan-cta-close");
 
         let (mut app, _) = app::shell_tests::bitcoin_app(path);
@@ -1167,7 +1171,6 @@ fn probe_p5_capture_compact_composed_sheet() {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),

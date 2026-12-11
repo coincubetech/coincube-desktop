@@ -35,10 +35,7 @@ use crate::{
             PreferencesOwner, SaveOutcome, SaveRequest, Section as PreferencesSection,
         },
         view::{
-            connect::{
-                ConnectSheetMessage, ConnectSheetPage, ConnectSheetSection, CLOSE_ID,
-                CONTENT_SCROLL_ID,
-            },
+            connect::{ConnectSheetMessage, ConnectSheetSection},
             preferences as preferences_view,
         },
     },
@@ -271,7 +268,7 @@ mod seed_export_duress_gui_tests {
                     .app_generation_token()
                     .unwrap();
 
-                // Open a sibling tab in the other pane, plus settings.sheet and connect_sheet,
+                // Open a sibling tab in the other pane, plus settings.sheet,
                 // plus an active Real Cube session.
                 let (mut revealing, _) = crate::app::shell_tests::bitcoin_app(&path);
                 revealing.reviewer_show_seed_phrase_for_test();
@@ -287,20 +284,9 @@ mod seed_export_duress_gui_tests {
                     },
                     settings_sheet::Place::Launcher,
                     &mut gui.settings.memory,
-                    Some(settings_sheet::Area::ThisDevice),
+                    Some(settings_sheet::Area::Connect),
                     diagnostics::DiagnosticsState::load(&gui.config.coincube_directory),
                 ));
-                // A current Connect Sheet too, so the assertion below fails
-                // if activation stops clearing it.
-                gui.connect_sheet = Some(ConnectSheet {
-                    origin: OverlayOrigin {
-                        pane: pane_id,
-                        tab_id: 1,
-                        source: tab::PreferencesSource::Home,
-                        focus: None,
-                    },
-                    page: ConnectSheetPage::Sections(ConnectSheetSection::Account),
-                });
                 let real_pin = format!("{:06}", (std::process::id() % 899_999) + 100_000);
                 crate::app::session::open(
                     "foreground-seed-reveal",
@@ -347,7 +333,6 @@ mod seed_export_duress_gui_tests {
                     "Real Cube App tab must be immediately hidden on decoy unlock"
                 );
                 assert!(gui.settings.sheet.is_none());
-                assert!(gui.connect_sheet.is_none());
                 assert!(
                     crate::app::session::pin_for("foreground-seed-reveal").is_none(),
                     "prior Real Cube session must be closed"
@@ -1135,7 +1120,6 @@ pub struct GUI {
     theme_mode: coincube_ui::theme::palette::ThemeMode,
     system_theme: Option<coincube_ui::theme::palette::ThemeMode>,
     system_reduces_motion: Option<bool>,
-    connect_sheet: Option<ConnectSheet>,
     /// The unified Settings sheet and the area it last showed per place.
     pub(crate) settings: settings_sheet::SettingsState,
     preferences: PreferencesOwner,
@@ -1215,7 +1199,6 @@ pub enum Message {
             crate::services::coincube::worldview::Error,
         >,
     ),
-    ConnectSheet(ConnectSheetMessage),
     SettingsSheet(settings_sheet::Message),
     Preferences(SaveRequest, Result<PreferencesReceipt, String>),
     PreferencesAbout(about::AboutMessage),
@@ -1610,8 +1593,7 @@ impl GUI {
 
     /// Seals the window immediately after an admitted Stealth Decoy Session
     /// unlock: closes all sibling tabs across all panes, closes empty panes,
-    /// clears `settings.sheet` and `connect_sheet`, and focuses the target
-    /// Decoy Session tab.
+    /// clears `settings.sheet`, and focuses the target Decoy Session tab.
     ///
     /// Prior Real Cube session secrets were already cleared by
     /// `app::session::close()` inside `Tab::activate_decoy_session` BEFORE
@@ -1636,9 +1618,7 @@ impl GUI {
                 .unwrap_or(0);
         }
         self.focus = Some(pane_id);
-        self.connect_sheet = None;
-        self.settings.sheet = None;
-        self.publish_preferences_sheet();
+        self.clear_settings_sheet();
     }
 
     fn emergency_duress_target(
@@ -1727,9 +1707,7 @@ impl GUI {
                 .unwrap_or(0);
         }
         self.focus = Some(pane_id);
-        self.connect_sheet = None;
-        self.settings.sheet = None;
-        self.publish_preferences_sheet();
+        self.clear_settings_sheet();
         crate::app::session::close();
     }
 
@@ -1823,7 +1801,6 @@ impl GUI {
                 theme_mode,
                 system_theme: None,
                 system_reduces_motion,
-                connect_sheet: None,
                 settings: Default::default(),
                 preferences,
                 zoom: ZoomState::default(),
@@ -1976,26 +1953,6 @@ impl GUI {
         }
     }
 
-    fn close_connect_sheet(&mut self) -> Task<Message> {
-        let Some(sheet) = self.connect_sheet.take() else {
-            return Task::none();
-        };
-        if matches!(
-            sheet.page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-        ) {
-            self.scrub_connect_sheet_duress(&sheet.origin);
-        }
-        if self.overlay_origin_is_current(&sheet.origin) {
-            if let Some(focus) = self.connect_return_focus(&sheet.origin) {
-                return iced_runtime::task::widget(
-                    iced::advanced::widget::operation::focusable::focus(focus),
-                );
-            }
-        }
-        Task::none()
-    }
-
     /// Shows or clears the signed-out-by-Connect notice in every tab.
     fn relay_connect_signed_out_by(&mut self, reason: Option<crate::app::SignedOutBy>) {
         for (_, pane) in self.panes.iter_mut() {
@@ -2029,43 +1986,36 @@ impl GUI {
         }
     }
 
-    fn open_connect_sheet(
+    fn clear_settings_sheet(&mut self) {
+        if let Some(sheet) = self.settings.sheet.take() {
+            if sheet.area == settings_sheet::Area::Connect
+                && sheet.section == settings_sheet::Section::Duress
+            {
+                self.scrub_connect_sheet_duress(&sheet.origin);
+            }
+            self.publish_preferences_sheet();
+        }
+    }
+
+    fn connect_duress_allowed(&self, origin: &OverlayOrigin) -> bool {
+        self.connect_panel(origin)
+            .is_some_and(|account| account.is_authenticated() && account.show_duress())
+    }
+
+    fn start_connect_section_loads(
         &mut self,
+        origin: &OverlayOrigin,
         section: ConnectSheetSection,
-        focus: Option<iced::advanced::widget::Id>,
     ) -> Task<Message> {
-        let Some(origin) = self.overlay_origin(focus) else {
-            return Task::none();
-        };
-        let Some(account) = self.connect_panel(&origin) else {
-            return Task::none();
-        };
-        let section = if section == ConnectSheetSection::Duress
-            && !(account.is_authenticated() && account.show_duress())
-        {
-            ConnectSheetSection::Account
-        } else {
-            section
-        };
-        let initialize = self.connect_panel(&origin).is_some_and(|account| {
+        let initialize = self.connect_panel(origin).is_some_and(|account| {
             matches!(
                 &account.step,
                 crate::app::state::connect::ConnectFlowStep::CheckingSession
             )
         });
-        self.settings.sheet = None;
-        self.publish_preferences_sheet();
-        self.connect_sheet = Some(ConnectSheet {
-            origin: origin.clone(),
-            page: ConnectSheetPage::Sections(section),
-        });
-        let focus =
-            iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
-                iced::advanced::widget::Id::new(CLOSE_ID),
-            ));
-        let load = self.load_connect_section(&origin, section);
+        let load = self.load_connect_section(origin, section);
         if !initialize {
-            return Task::batch([focus, load]);
+            return load;
         }
         let inner = match origin.source {
             tab::PreferencesSource::Home => tab::Message::Launch(home::Message::View(
@@ -2078,7 +2028,6 @@ impl GUI {
             }
         };
         Task::batch([
-            focus,
             load,
             Task::done(Message::Pane(
                 origin.pane,
@@ -2087,12 +2036,60 @@ impl GUI {
         ])
     }
 
-    fn open_connect_sheet_from(
+    fn open_connect_settings(
+        &mut self,
+        section: ConnectSheetSection,
+        focus: Option<iced::advanced::widget::Id>,
+        auth_open: bool,
+    ) -> Task<Message> {
+        let Some(origin) = self.overlay_origin(focus.clone()) else {
+            return Task::none();
+        };
+        if self.connect_panel(&origin).is_none() {
+            return Task::none();
+        }
+        let Some(place) = self.settings_place(&origin) else {
+            return Task::none();
+        };
+        let allow_duress = self.connect_duress_allowed(&origin);
+        let section = if section == ConnectSheetSection::Duress && !allow_duress {
+            ConnectSheetSection::Account
+        } else {
+            section
+        };
+        self.clear_settings_sheet();
+        let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
+        let mut sheet = settings_sheet::SettingsSheet::open_at(
+            origin.clone(),
+            place,
+            &mut self.settings.memory,
+            Some(settings_sheet::Area::Connect),
+            diagnostics,
+        );
+        sheet.select_connect_section(section, allow_duress);
+        sheet.connect.auth_open = auth_open && section == ConnectSheetSection::Account;
+        self.settings.sheet = Some(sheet);
+        self.publish_preferences_sheet();
+        let focus_target = if auth_open && section == ConnectSheetSection::Account {
+            crate::app::view::connect::EMAIL_INPUT_ID
+        } else {
+            settings_sheet::CLOSE_ID
+        };
+        let focus_task =
+            iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+                iced::advanced::widget::Id::new(focus_target),
+            ));
+        let load = self.start_connect_section_loads(&origin, section);
+        Task::batch([focus_task, load])
+    }
+
+    fn open_connect_settings_from(
         &mut self,
         pane_id: pane_grid::Pane,
         tab_id: usize,
         section: ConnectSheetSection,
         focus: Option<iced::advanced::widget::Id>,
+        auth_open: bool,
     ) -> Task<Message> {
         let Some(origin) = self.overlay_origin(None) else {
             return Task::none();
@@ -2100,70 +2097,52 @@ impl GUI {
         if origin.pane != pane_id || origin.tab_id != tab_id {
             return Task::none();
         }
-        self.open_connect_sheet(section, focus)
+        self.open_connect_settings(section, focus, auth_open)
     }
 
-    fn connect_sheet_message(&mut self, message: ConnectSheetMessage) -> Task<Message> {
-        let Some(sheet) = &self.connect_sheet else {
+    fn connect_area_message(&mut self, message: ConnectSheetMessage) -> Task<Message> {
+        let Some(sheet) = &self.settings.sheet else {
             return Task::none();
         };
         if !self.overlay_origin_is_current(&sheet.origin) {
-            if let Some(sheet) = self.connect_sheet.take() {
-                if matches!(
-                    sheet.page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-                ) {
-                    self.scrub_connect_sheet_duress(&sheet.origin);
-                }
-            }
+            self.clear_settings_sheet();
             return Task::none();
         }
+        if sheet.area != settings_sheet::Area::Connect {
+            return Task::none();
+        }
+        let origin = sheet.origin.clone();
+        let was_duress = sheet.section == settings_sheet::Section::Duress;
         match message {
             ConnectSheetMessage::FocusAction(id) => {
                 iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
             }
-            ConnectSheetMessage::Close => self.close_connect_sheet(),
+            ConnectSheetMessage::Close => self.close_settings_sheet(),
             // Not now: the red light clears in every tab and the sheet closes.
             ConnectSheetMessage::DismissSignOut => {
                 self.relay_connect_signed_out_by(None);
-                self.close_connect_sheet()
+                self.close_settings_sheet()
             }
             ConnectSheetMessage::SelectSection(section) => {
-                let (origin, was_duress) = Self::connect_sheet_route(sheet);
-                self.select_connect_sheet_section(origin, was_duress, section)
+                self.select_connect_section_in_settings(origin, was_duress, section)
             }
             ConnectSheetMessage::OpenAuthentication { create_account } => {
-                let (origin, was_duress) = Self::connect_sheet_route(sheet);
-                self.open_connect_sheet_authentication(origin, was_duress, create_account)
+                self.open_connect_authentication_in_settings(origin, was_duress, create_account)
             }
             ConnectSheetMessage::Account(message) => {
-                let (origin, was_duress) = Self::connect_sheet_route(sheet);
                 self.dispatch_connect_sheet_account(origin, was_duress, message)
             }
         }
     }
 
-    fn connect_sheet_route(sheet: &ConnectSheet) -> (OverlayOrigin, bool) {
-        (
-            sheet.origin.clone(),
-            matches!(
-                sheet.page,
-                ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-            ),
-        )
-    }
-
-    fn select_connect_sheet_section(
+    fn select_connect_section_in_settings(
         &mut self,
         origin: OverlayOrigin,
         was_duress: bool,
         section: ConnectSheetSection,
     ) -> Task<Message> {
-        let section = if section == ConnectSheetSection::Duress
-            && !self
-                .connect_panel(&origin)
-                .is_some_and(|account| account.is_authenticated() && account.show_duress())
-        {
+        let allow_duress = self.connect_duress_allowed(&origin);
+        let section = if section == ConnectSheetSection::Duress && !allow_duress {
             ConnectSheetSection::Account
         } else {
             section
@@ -2171,13 +2150,13 @@ impl GUI {
         if was_duress && section != ConnectSheetSection::Duress {
             self.scrub_connect_sheet_duress(&origin);
         }
-        if let Some(sheet) = &mut self.connect_sheet {
-            sheet.page = ConnectSheetPage::Sections(section);
+        if let Some(sheet) = &mut self.settings.sheet {
+            sheet.select_connect_section(section, allow_duress);
         }
         self.load_connect_section(&origin, section)
     }
 
-    fn open_connect_sheet_authentication(
+    fn open_connect_authentication_in_settings(
         &mut self,
         origin: OverlayOrigin,
         was_duress: bool,
@@ -2186,10 +2165,11 @@ impl GUI {
         if was_duress {
             self.scrub_connect_sheet_duress(&origin);
         }
-        if let Some(sheet) = &mut self.connect_sheet {
-            sheet.page = ConnectSheetPage::Authentication;
+        if let Some(sheet) = &mut self.settings.sheet {
+            sheet.select_connect_section(ConnectSheetSection::Account, false);
+            sheet.connect.auth_open = true;
         }
-        let update = self.connect_sheet_message(ConnectSheetMessage::Account(if create_account {
+        let update = self.connect_area_message(ConnectSheetMessage::Account(if create_account {
             crate::app::view::ConnectAccountMessage::CreateAccount
         } else {
             crate::app::view::ConnectAccountMessage::Init
@@ -2214,6 +2194,7 @@ impl GUI {
                 | crate::app::view::ConnectAccountMessage::ComparePlans(_)
                 | crate::app::view::ConnectAccountMessage::RenewCurrentPlan
         );
+        let logging_out = matches!(&message, crate::app::view::ConnectAccountMessage::LogOut);
         if plan_navigation && was_duress {
             self.scrub_connect_sheet_duress(&origin);
         }
@@ -2233,9 +2214,15 @@ impl GUI {
             origin.pane,
             pane::Message::tab(origin.tab_id, inner),
         ));
-        if plan_navigation && self.overlay_origin_is_current(&origin) {
-            if let Some(sheet) = &mut self.connect_sheet {
-                sheet.page = ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling);
+        if self.overlay_origin_is_current(&origin) {
+            if let Some(sheet) = &mut self.settings.sheet {
+                if sheet.area == settings_sheet::Area::Connect {
+                    if plan_navigation {
+                        sheet.select_connect_section(ConnectSheetSection::PlanBilling, false);
+                    } else if logging_out {
+                        sheet.connect.auth_open = false;
+                    }
+                }
             }
         }
         task
@@ -2257,28 +2244,39 @@ impl GUI {
     }
 
     /// Feature, plan, and auth completions arrive through ordinary Pane
-    /// messages as well as sheet actions. Reconcile the retained sheet route
-    /// after every dispatch so a revoked Duress surface cannot reappear if a
-    /// later response turns its gate back on.
-    fn reconcile_connect_sheet_duress(&mut self) {
-        let Some(sheet) = self.connect_sheet.as_ref() else {
+    /// messages as well as sheet actions. Reconcile the retained Settings ›
+    /// Connect route after every dispatch so a revoked Duress surface cannot
+    /// reappear if a later response turns its gate back on, and signing in
+    /// clears the inline auth flag so a later sign-out returns to the prompt.
+    fn reconcile_connect_settings(&mut self) {
+        let Some(sheet) = self.settings.sheet.as_ref() else {
             return;
         };
-        if !matches!(
-            sheet.page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-        ) {
+        if sheet.area != settings_sheet::Area::Connect {
             return;
         }
         let origin = sheet.origin.clone();
-        if self
-            .connect_panel(&origin)
-            .is_some_and(|account| account.is_authenticated() && account.show_duress())
-        {
+        let signed_in = self.connect_panel(&origin).is_some_and(|account| {
+            account.is_authenticated() && !account.requires_authenticated_reopen()
+        });
+        if signed_in {
+            if let Some(sheet) = &mut self.settings.sheet {
+                sheet.connect.auth_open = false;
+            }
+        }
+        let on_duress = self
+            .settings
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.section == settings_sheet::Section::Duress);
+        if !on_duress {
             return;
         }
-        if let Some(sheet) = &mut self.connect_sheet {
-            sheet.page = ConnectSheetPage::Sections(ConnectSheetSection::Account);
+        if self.connect_duress_allowed(&origin) {
+            return;
+        }
+        if let Some(sheet) = &mut self.settings.sheet {
+            sheet.select_connect_section(ConnectSheetSection::Account, false);
         }
         self.scrub_connect_sheet_duress(&origin);
         if let Some(tab) = self
@@ -3032,22 +3030,7 @@ impl GUI {
             .as_ref()
             .is_some_and(|sheet| !self.overlay_origin_is_current(&sheet.origin))
         {
-            self.settings.sheet = None;
-            self.publish_preferences_sheet();
-        }
-        if self
-            .connect_sheet
-            .as_ref()
-            .is_some_and(|sheet| !self.overlay_origin_is_current(&sheet.origin))
-        {
-            if let Some(sheet) = self.connect_sheet.take() {
-                if matches!(
-                    sheet.page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-                ) {
-                    self.scrub_connect_sheet_duress(&sheet.origin);
-                }
-            }
+            self.clear_settings_sheet();
         }
     }
 
@@ -3386,7 +3369,7 @@ impl GUI {
         // Dispatch may return early (notably for in-App account messages).
         // Keep those returns inside the helper so invalidation tasks always run.
         let routed = self.update_message(message);
-        self.reconcile_connect_sheet_duress();
+        self.reconcile_connect_settings();
         if let Some((change, origin_pane, origin_tab)) = auth_change {
             self.broadcast_accepted_auth_change(
                 &mut auth_tasks,
@@ -3616,13 +3599,6 @@ impl GUI {
                 action::focus_next_visible(settings_sheet::CONTENT_SCROLL_ID)
             };
         }
-        if self.connect_sheet.is_some() {
-            return if shift {
-                action::focus_previous_visible(CONTENT_SCROLL_ID)
-            } else {
-                action::focus_next_visible(CONTENT_SCROLL_ID)
-            };
-        }
         log::debug!("Tab pressed!");
         let focus = if shift {
             action::focus_previous_visible(crate::app::view::nav::shell::MIDDLE_SCROLL_ID)
@@ -3670,9 +3646,6 @@ impl GUI {
     fn apply_escape_shortcut(&mut self) -> Task<Message> {
         if self.settings.sheet.is_some() {
             return self.close_settings_sheet();
-        }
-        if self.connect_sheet.is_some() {
-            return self.close_connect_sheet();
         }
         let Some((pane_id, tab_id, generation, intent)) = self.focus.and_then(|pane_id| {
             let pane = self.panes.get(pane_id)?;
@@ -3803,11 +3776,12 @@ impl GUI {
         });
         // The Connect control opened it, directly or from its panel.
         let source_id = crate::app::view::nav::shell::CONNECTION_ID;
-        let open = self.open_connect_sheet_from(
+        let open = self.open_connect_settings_from(
             pane_id,
             tab_id,
             ConnectSheetSection::Account,
             Some(iced::advanced::widget::Id::new(source_id)),
+            false,
         );
         if refresh {
             Task::batch([
@@ -3858,24 +3832,17 @@ impl GUI {
                 origin.pane == pane_id
                     && origin.tab_id == tab_id
                     && matches!(origin.source, tab::PreferencesSource::Home)
-                    && self
-                        .connect_panel(&origin)
-                        .is_some_and(|account| !account.is_authenticated())
+                    && self.connect_panel(&origin).is_some_and(|account| {
+                        !account.is_authenticated() && account.unverified.is_none()
+                    })
             });
-        let open = self.open_connect_sheet_from(pane_id, tab_id, section, Some(origin_focus));
-        if signed_out_launcher {
-            if let Some(sheet) = &mut self.connect_sheet {
-                sheet.page = ConnectSheetPage::Authentication;
-            }
-            Task::batch([
-                open,
-                iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
-                    iced::advanced::widget::Id::new(crate::app::view::connect::EMAIL_INPUT_ID),
-                )),
-            ])
-        } else {
-            open
-        }
+        self.open_connect_settings_from(
+            pane_id,
+            tab_id,
+            section,
+            Some(origin_focus),
+            signed_out_launcher,
+        )
     }
 
     fn open_app_preferences(
@@ -4650,11 +4617,12 @@ impl GUI {
                     )) => Some(iced::advanced::widget::Id::new(id)),
                     _ => None,
                 };
-                self.open_connect_sheet_from(
+                self.open_connect_settings_from(
                     pane_id,
                     tab_id,
                     ConnectSheetSection::PlanBilling,
                     focus,
+                    false,
                 )
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
@@ -4682,15 +4650,16 @@ impl GUI {
             Message::Pane(pane_id, pane::Message::View(pane::ViewMessage::OpenConnectSignIn))
                 if self.connect_overlay_eligible(pane_id) =>
             {
-                self.open_connect_sheet(
+                self.open_connect_settings(
                     ConnectSheetSection::Account,
                     Some(iced::advanced::widget::Id::new("tenshu.connect.sign-in")),
+                    false,
                 )
             }
             Message::Pane(pane_id, pane::Message::View(pane::ViewMessage::OpenPlanBilling))
                 if self.connect_overlay_eligible(pane_id) =>
             {
-                self.open_connect_sheet(ConnectSheetSection::PlanBilling, None)
+                self.open_connect_settings(ConnectSheetSection::PlanBilling, None, false)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(inner.as_ref(), tab::Message::OpenAppPreferences(_)) =>
@@ -4778,7 +4747,6 @@ impl GUI {
                 }
                 Task::none()
             }
-            Message::ConnectSheet(message) => self.connect_sheet_message(message),
             Message::SettingsSheet(message) => self.settings_sheet_message(message),
             Message::Tick => self.handle_tick(),
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
@@ -4929,29 +4897,28 @@ impl GUI {
         let tab = self
             .visible_pane()
             .and_then(|(_, pane)| pane.tabs.get(pane.focused_tab));
-        if let Some(sheet) = &self.connect_sheet {
-            if self.overlay_origin_is_current(&sheet.origin)
-                && matches!(tab.map(|tab| &tab.state), Some(tab::State::Home(home))
-                    if matches!(home.qa_public_recovery_stage(), Stage::RestoreHub)
-                        && home.qa_public_recovery_chain() == Some("bitcoin_blake2b_testnet4"))
-            {
-                let signed_in = tab.is_some_and(|tab| {
-                    matches!(&tab.state,
-                    tab::State::Home(home) if home.connect_account.is_authenticated())
-                });
-                return (
-                    if signed_in {
-                        Stage::RestoreConnectSignedIn
-                    } else {
-                        Stage::RestoreConnectSignIn
-                    },
-                    Some("bitcoin_blake2b_testnet4"),
-                );
-            }
-            return (Stage::Unavailable, None);
-        }
         if let Some(sheet) = &self.settings.sheet {
             if self.overlay_origin_is_current(&sheet.origin) {
+                if sheet.area == settings_sheet::Area::Connect {
+                    if matches!(tab.map(|tab| &tab.state), Some(tab::State::Home(home))
+                        if matches!(home.qa_public_recovery_stage(), Stage::RestoreHub)
+                            && home.qa_public_recovery_chain() == Some("bitcoin_blake2b_testnet4"))
+                    {
+                        let signed_in = tab.is_some_and(|tab| {
+                            matches!(&tab.state,
+                            tab::State::Home(home) if home.connect_account.is_authenticated())
+                        });
+                        return (
+                            if signed_in {
+                                Stage::RestoreConnectSignedIn
+                            } else {
+                                Stage::RestoreConnectSignIn
+                            },
+                            Some("bitcoin_blake2b_testnet4"),
+                        );
+                    }
+                    return (Stage::Unavailable, None);
+                }
                 if sheet.area == settings_sheet::Area::ThisDevice {
                     return (Stage::Preferences, None);
                 }
@@ -4972,7 +4939,7 @@ impl GUI {
 
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     fn qa_protected_kit(&self) -> Option<(&'static str, crate::qa_recovery_controls::KitRestore)> {
-        if self.connect_sheet.is_some() || self.settings.sheet.is_some() {
+        if self.settings.sheet.is_some() {
             return None;
         }
         let (_, pane) = self.visible_pane()?;
@@ -4984,7 +4951,7 @@ impl GUI {
 
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     fn qa_restore_pin_cube(&self) -> Option<(&'static str, &str)> {
-        if self.connect_sheet.is_some() || self.settings.sheet.is_some() {
+        if self.settings.sheet.is_some() {
             return None;
         }
         let (_, pane) = self.visible_pane()?;
@@ -4998,7 +4965,7 @@ impl GUI {
     fn qa_restored_spend_export(
         &self,
     ) -> Option<(&'static str, crate::qa_recovery_controls::SpendExport)> {
-        if self.connect_sheet.is_some() || self.settings.sheet.is_some() {
+        if self.settings.sheet.is_some() {
             return None;
         }
         let (_, pane) = self.visible_pane()?;
@@ -5037,8 +5004,12 @@ impl GUI {
             .map(move |message| Message::Pane(id, message));
         if let Some(sheet) = &self.settings.sheet {
             if self.overlay_origin_is_current(&sheet.origin) {
-                let foreground = settings_sheet::view(sheet, self.preferences_view_model())
-                    .map(Message::SettingsSheet);
+                let foreground = settings_sheet::view(
+                    sheet,
+                    self.preferences_view_model(),
+                    self.connect_settings_model(&sheet.origin),
+                )
+                .map(Message::SettingsSheet);
                 // Like App preferences: the Launcher's top bar stays above
                 // the sheet; over a Cube the sheet covers it, except on a
                 // test network, whose tag must stay readable (S1).
@@ -5048,24 +5019,6 @@ impl GUI {
                     matches!(sheet.origin.source, tab::PreferencesSource::Home)
                         || self.origin_on_test_network(&sheet.origin),
                 );
-            }
-        }
-        if let Some(sheet) = &self.connect_sheet {
-            if self.overlay_origin_is_current(&sheet.origin) {
-                if let Some(account) = self.connect_panel(&sheet.origin) {
-                    let foreground = crate::app::view::connect::connect_sheet(account, sheet.page)
-                        .map(Message::ConnectSheet);
-                    // P-Connect keeps the Launcher's top bar above the sheet;
-                    // over an open Cube (P-Connect-InCube) the sheet covers
-                    // it, except on a test network, whose tag must stay
-                    // readable (S1).
-                    return compose_overlay(
-                        background,
-                        foreground,
-                        matches!(sheet.origin.source, tab::PreferencesSource::Home)
-                            || self.origin_on_test_network(&sheet.origin),
-                    );
-                }
             }
         }
         background
@@ -5109,20 +5062,15 @@ impl Config {
     }
 }
 
-/// Where an overlay (App Preferences, Connect) was opened from: the exact
-/// retained pane and tab, the App generation when that tab is a Cube, and the
-/// control to refocus when the overlay closes.
+/// Where the Settings sheet was opened from: the exact retained pane and tab,
+/// the App generation when that tab is a Cube, and the control to refocus when
+/// the overlay closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayOrigin {
     pub pane: pane_grid::Pane,
     pub tab_id: usize,
     pub source: tab::PreferencesSource,
     pub focus: Option<iced::advanced::widget::Id>,
-}
-
-struct ConnectSheet {
-    origin: OverlayOrigin,
-    page: ConnectSheetPage,
 }
 
 impl GUI {
@@ -5149,8 +5097,7 @@ impl GUI {
             if self.overlay_origin_is_current(&sheet.origin) {
                 return Task::none();
             }
-            self.settings.sheet = None;
-            self.publish_preferences_sheet();
+            self.clear_settings_sheet();
         }
         let focus = self
             .overlay_origin(None)
@@ -5217,28 +5164,42 @@ impl GUI {
         let Some(place) = self.settings_place(&origin) else {
             return Task::none();
         };
-        drop(self.close_connect_sheet());
+        self.clear_settings_sheet();
         let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
-        self.settings.sheet = Some(settings_sheet::SettingsSheet::open_at(
-            origin,
+        let sheet = settings_sheet::SettingsSheet::open_at(
+            origin.clone(),
             place,
             &mut self.settings.memory,
             area,
             diagnostics,
-        ));
+        );
+        let opened_connect = sheet.area == settings_sheet::Area::Connect;
+        self.settings.sheet = Some(sheet);
         self.publish_preferences_sheet();
-        iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
-            iced::advanced::widget::Id::new(settings_sheet::CLOSE_ID),
-        ))
+        let focus_task =
+            iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+                iced::advanced::widget::Id::new(settings_sheet::CLOSE_ID),
+            ));
+        if opened_connect {
+            let load = self.start_connect_section_loads(&origin, ConnectSheetSection::Account);
+            Task::batch([focus_task, load])
+        } else {
+            focus_task
+        }
     }
 
     fn close_settings_sheet(&mut self) -> Task<Message> {
         let Some(sheet) = self.settings.sheet.take() else {
             return Task::none();
         };
+        if sheet.area == settings_sheet::Area::Connect
+            && sheet.section == settings_sheet::Section::Duress
+        {
+            self.scrub_connect_sheet_duress(&sheet.origin);
+        }
         self.publish_preferences_sheet();
         if self.overlay_origin_is_current(&sheet.origin) {
-            if let Some(focus) = sheet.origin.focus {
+            if let Some(focus) = self.connect_return_focus(&sheet.origin) {
                 return iced_runtime::task::widget(
                     iced::advanced::widget::operation::focusable::focus(focus),
                 );
@@ -5252,8 +5213,7 @@ impl GUI {
             return Task::none();
         };
         if !self.overlay_origin_is_current(&sheet.origin) {
-            self.settings.sheet = None;
-            self.publish_preferences_sheet();
+            self.clear_settings_sheet();
             return Task::none();
         }
         match message {
@@ -5261,27 +5221,89 @@ impl GUI {
                 iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
             }
             settings_sheet::Message::SelectArea(area) => {
+                let origin = sheet.origin.clone();
+                let was_connect_duress = sheet.area == settings_sheet::Area::Connect
+                    && sheet.section == settings_sheet::Section::Duress;
+                let entering_connect = sheet.area != settings_sheet::Area::Connect
+                    && area == settings_sheet::Area::Connect;
+                if was_connect_duress && area != settings_sheet::Area::Connect {
+                    self.scrub_connect_sheet_duress(&origin);
+                }
                 if let Some(sheet) = &mut self.settings.sheet {
                     sheet.select_area(area, &mut self.settings.memory);
+                }
+                if entering_connect
+                    && self
+                        .settings
+                        .sheet
+                        .as_ref()
+                        .is_some_and(|sheet| sheet.area == settings_sheet::Area::Connect)
+                {
+                    return self.start_connect_section_loads(&origin, ConnectSheetSection::Account);
                 }
                 Task::none()
             }
             settings_sheet::Message::SelectSection(section) => {
+                if sheet.area == settings_sheet::Area::Connect {
+                    let origin = sheet.origin.clone();
+                    let was_duress = sheet.section == settings_sheet::Section::Duress;
+                    if let Some(connect_section) = section.to_connect_section() {
+                        return self.select_connect_section_in_settings(
+                            origin,
+                            was_duress,
+                            connect_section,
+                        );
+                    }
+                    return Task::none();
+                }
                 if let Some(sheet) = &mut self.settings.sheet {
                     sheet.select_section(section);
                 }
-                if self
-                    .settings
-                    .sheet
-                    .as_ref()
-                    .is_some_and(|sheet| sheet.section == settings_sheet::Section::About)
-                {
+                if self.settings.sheet.as_ref().is_some_and(|sheet| {
+                    sheet.area == settings_sheet::Area::ThisDevice
+                        && sheet.section == settings_sheet::Section::About
+                }) {
                     return self.load_about_versions();
                 }
                 Task::none()
             }
+            settings_sheet::Message::Connect(msg) => self.connect_area_message(msg),
             settings_sheet::Message::ThisDevice(msg) => self.this_device_message(msg),
             settings_sheet::Message::Close => self.close_settings_sheet(),
+        }
+    }
+
+    fn connect_settings_model(&self, origin: &OverlayOrigin) -> settings_sheet::ConnectModel<'_> {
+        settings_sheet::ConnectModel {
+            account: self.connect_panel(origin),
+            live_updates: self.connect_live_updates_status(origin),
+        }
+    }
+
+    fn connect_live_updates_status(
+        &self,
+        origin: &OverlayOrigin,
+    ) -> Option<crate::app::ConnectionStatus> {
+        let tab = self
+            .panes
+            .get(origin.pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == origin.tab_id)?;
+        match &tab.state {
+            tab::State::App(app) => Some(app.cache().connect_stream_status),
+            tab::State::Home(_) => self.panes.iter().find_map(|(_, pane)| {
+                pane.tabs.iter().find_map(|tab| match &tab.state {
+                    tab::State::App(app)
+                        if app.cache().connect_stream_status
+                            != crate::app::ConnectionStatus::Inactive =>
+                    {
+                        Some(app.cache().connect_stream_status)
+                    }
+                    _ => None,
+                })
+            }),
+            _ => None,
         }
     }
 }
@@ -5581,7 +5603,6 @@ mod fork_auth_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
@@ -5671,7 +5692,6 @@ mod fork_auth_dispatch_tests {
                     theme_mode: Default::default(),
                     system_theme: None,
                     system_reduces_motion: None,
-                    connect_sheet: None,
                     settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
@@ -5997,7 +6017,6 @@ mod fork_auth_dispatch_tests {
                     theme_mode: Default::default(),
                     system_theme: None,
                     system_reduces_motion: None,
-                    connect_sheet: None,
                     settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
@@ -6348,7 +6367,6 @@ mod fork_auth_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
@@ -6485,7 +6503,6 @@ mod fork_auth_dispatch_tests {
                     theme_mode: Default::default(),
                     system_theme: None,
                     system_reduces_motion: None,
-                    connect_sheet: None,
                     settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
@@ -6695,7 +6712,6 @@ mod fork_auth_dispatch_tests {
                 theme_mode: Default::default(),
                 system_theme: None,
                 system_reduces_motion: None,
-                connect_sheet: None,
                 settings: Default::default(),
                 preferences: unresolved_test_preferences(),
                 zoom: ZoomState::default(),
@@ -6729,14 +6745,15 @@ mod fork_auth_dispatch_tests {
                     .unwrap();
                 assert!(matches!(&tab.state, tab::State::Home(home) if home.is_checked_for_test()));
             }
-            // The focused Launcher dispatch is intercepted by the Connect
-            // sheet, while the invalidated installers above still receive
+            // The focused Launcher dispatch is intercepted by Settings ›
+            // Connect, while the invalidated installers above still receive
             // their own startup completions.
             drop(gui.update(Message::Pane(
                 source,
                 pane::Message::View(pane::ViewMessage::OpenConnectSignIn),
             )));
-            let sheet = gui.connect_sheet.as_ref().expect("focused Launcher sheet");
+            let sheet = gui.settings.sheet.as_ref().expect("focused Launcher sheet");
+            assert_eq!(sheet.area, settings_sheet::Area::Connect);
             assert_eq!(sheet.origin.pane, source);
             assert_eq!(sheet.origin.tab_id, 1);
             assert!(matches!(sheet.origin.source, tab::PreferencesSource::Home));
@@ -6812,7 +6829,6 @@ mod fork_auth_dispatch_tests {
                         theme_mode: Default::default(),
                         system_theme: None,
                         system_reduces_motion: None,
-                        connect_sheet: None,
                         settings: Default::default(),
                         preferences: unresolved_test_preferences(),
                         zoom: ZoomState::default(),
@@ -7029,7 +7045,6 @@ mod fork_auth_revocation_tests {
                 theme_mode: Default::default(),
                 system_theme: None,
                 system_reduces_motion: None,
-                connect_sheet: None,
                 settings: Default::default(),
                 preferences: unresolved_test_preferences(),
                 zoom: ZoomState::default(),
@@ -7223,7 +7238,6 @@ mod shared_adoption_generation_tests {
                 theme_mode: Default::default(),
                 system_theme: None,
                 system_reduces_motion: None,
-                connect_sheet: None,
                 settings: Default::default(),
                 preferences: unresolved_test_preferences(),
                 zoom: ZoomState::default(),
@@ -7421,7 +7435,6 @@ mod shell_escape_dispatch_tests {
                     theme_mode: Default::default(),
                     system_theme: None,
                     system_reduces_motion: None,
-                    connect_sheet: None,
                     settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
@@ -7436,16 +7449,18 @@ mod shell_escape_dispatch_tests {
                         tab::Message::Run(AppMessage::View(view::Message::OpenConnectSignIn)),
                     ),
                 )));
-                let sheet = gui.connect_sheet.as_ref().expect("Connect sheet opened");
+                let sheet = gui
+                    .settings
+                    .sheet
+                    .as_ref()
+                    .expect("Settings › Connect opened");
                 assert_eq!(sheet.origin.tab_id, tab_id);
                 assert_eq!(sheet.origin.pane, pane_id);
-                assert_eq!(
-                    sheet.page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Account)
-                );
+                assert_eq!(sheet.area, settings_sheet::Area::Connect);
+                assert_eq!(sheet.section, settings_sheet::Section::Account);
                 drop(gui.view());
-                drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
-                assert!(gui.connect_sheet.is_none());
+                drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
+                assert!(gui.settings.sheet.is_none());
                 assert!(matches!(
                     &gui.panes.get(pane_id).unwrap().tabs[0].state,
                     tab::State::App(_)
@@ -7501,7 +7516,6 @@ mod shell_escape_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
@@ -7594,7 +7608,6 @@ mod lock_cube_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
@@ -7792,7 +7805,6 @@ mod lock_cube_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
@@ -7855,7 +7867,6 @@ impl GUI {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
@@ -7879,7 +7890,6 @@ impl GUI {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
@@ -8183,7 +8193,6 @@ mod stale_session_compare_and_clear_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            connect_sheet: None,
             settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),

@@ -291,6 +291,7 @@ pub fn connect_sheet<'a>(
         show_auth,
         signed_in,
         active_section,
+        None,
     );
     let body = sheet_body(acct, content, show_auth, signed_in, active_section);
 
@@ -302,6 +303,63 @@ pub fn connect_sheet<'a>(
     };
 
     sheet_surface(heading, rail, body, show_auth)
+}
+
+/// Connect's content inside the unified Settings sheet (`Settings › Connect`).
+///
+/// The Settings shell draws the header, area toggle, Close button and left
+/// section menu. Sign-in steps run inside the Account section instead of in
+/// a separate 600px sheet.
+pub fn connect_area_content<'a>(
+    acct: &'a ConnectAccountPanel,
+    section: ConnectSheetSection,
+    auth_open: bool,
+    live_updates: Option<crate::app::ConnectionStatus>,
+) -> Element<'a, ConnectSheetMessage> {
+    let blocked = acct.requires_authenticated_reopen();
+    let signed_in = matches!(acct.step, ConnectFlowStep::Dashboard) && !blocked;
+    // Once token entry or duress verification begins, keep the real auth flow
+    // visible in Account even if `auth_open` was not toggled by the caller.
+    let auth_in_progress = matches!(
+        acct.step,
+        ConnectFlowStep::OtpVerification { .. }
+            | ConnectFlowStep::TwoFactor { .. }
+            | ConnectFlowStep::CheckingDuress { .. }
+            | ConnectFlowStep::DuressRecovery { .. }
+    );
+    let active_section =
+        if section == ConnectSheetSection::Duress && !(signed_in && acct.show_duress()) {
+            ConnectSheetSection::Account
+        } else {
+            section
+        };
+    let unverified = (!signed_in && !blocked)
+        .then_some(acct.unverified.as_ref())
+        .flatten();
+    let show_auth = !signed_in
+        && !blocked
+        && active_section == ConnectSheetSection::Account
+        && (auth_open || auth_in_progress);
+    if show_auth {
+        let mut column = Column::new().width(Length::Fill);
+        if let Some((steps, step)) = auth_rail_position(acct) {
+            column = column
+                .push(crate::home::restore_frame::stepper(steps, step))
+                .push(iced::widget::Space::new().height(Length::Fixed(22.0)));
+        }
+        return column
+            .push(connect_account_body(acct).map(ConnectSheetMessage::Account))
+            .into();
+    }
+    sheet_content(
+        acct,
+        blocked,
+        unverified,
+        false,
+        signed_in,
+        active_section,
+        live_updates,
+    )
 }
 
 fn section_label(section: ConnectSheetSection) -> &'static str {
@@ -657,7 +715,10 @@ fn sheet_action<'a>(
 
 /// Account-wide presentation shared by the sheet and the older Home panel.
 /// Plan, counts, and Recovery services stay in their own destinations.
-fn sheet_account_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
+fn sheet_account_ux<'a>(
+    state: &'a ConnectAccountPanel,
+    live_updates: Option<crate::app::ConnectionStatus>,
+) -> Element<'a, ConnectAccountMessage> {
     if state.delete_account.open {
         return delete_account::page(state);
     }
@@ -695,7 +756,11 @@ fn sheet_account_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAc
         .push(ruled_list([key_value_row(
             "Sign-in method",
             design_text::body(localized_copy("Email · one-time code")).into(),
-        )]));
+        )]))
+        .push(iced::widget::Space::new().height(Length::Fixed(24.0)))
+        .push(group_title(localized_copy("This computer")))
+        .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
+        .push(ruled_list([live_updates_row(live_updates)]));
     let column = match your_name::section(state) {
         Some(your_name) => column
             .push(iced::widget::Space::new().height(Length::Fixed(24.0)))
@@ -1264,7 +1329,7 @@ fn otp_ux<'a>(
 }
 
 fn overview_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
-    sheet_account_ux(state)
+    sheet_account_ux(state, None)
 }
 
 /// Source-backed Recovery services table. R03 can call this from its own
@@ -2043,12 +2108,61 @@ fn sheet_surface<'a>(
     .into()
 }
 
+fn live_updates_row<'a>(
+    live_updates: Option<crate::app::ConnectionStatus>,
+) -> Element<'a, ConnectAccountMessage> {
+    use crate::app::ConnectionStatus;
+    let (icon, status_word, tone, description) = match live_updates {
+        Some(status) => {
+            let (icon, tone) = match status {
+                ConnectionStatus::Connected => (check_circle_icon(), Tone::Good),
+                ConnectionStatus::Inactive | ConnectionStatus::Connecting => {
+                    (clock_icon(), Tone::Muted)
+                }
+                ConnectionStatus::Reconnecting | ConnectionStatus::Renewing => {
+                    (warning_icon(), Tone::Warn)
+                }
+                ConnectionStatus::Offline | ConnectionStatus::RenewFailed => {
+                    (x_circle_icon(), Tone::Bad)
+                }
+            };
+            let description = if status == ConnectionStatus::RenewFailed {
+                crate::app::renew_failed_detail()
+            } else {
+                status.line().unwrap_or_else(|| {
+                    localized_copy("Updates from Connect reach this computer as they happen.")
+                        .to_owned()
+                })
+            };
+            (icon, localized_copy(status.word()), tone, description)
+        }
+        None => (
+            dash_circle_icon(),
+            localized_copy("Unavailable"),
+            Tone::Muted,
+            localized_copy("Updates from Connect reach this computer as they happen.").to_owned(),
+        ),
+    };
+    Row::new()
+        .push(
+            Column::new()
+                .push(design_text::label(localized_copy("Live updates")))
+                .push(lead(description))
+                .width(Length::Fill),
+        )
+        .push(status_line(icon, status_word, tone))
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 fn signed_in_sheet_section<'a>(
     acct: &'a ConnectAccountPanel,
     active_section: ConnectSheetSection,
+    live_updates: Option<crate::app::ConnectionStatus>,
 ) -> Element<'a, ConnectAccountMessage> {
     let section_content = match active_section {
-        ConnectSheetSection::Account => sheet_account_ux(acct),
+        ConnectSheetSection::Account => sheet_account_ux(acct, live_updates),
         ConnectSheetSection::PlanBilling => plan_billing_ux(acct),
         ConnectSheetSection::Contacts => contacts::contacts_ux(acct),
         ConnectSheetSection::DevicesSecurity => security_ux(acct),
@@ -2072,6 +2186,7 @@ fn sheet_content<'a>(
     show_auth: bool,
     signed_in: bool,
     active_section: ConnectSheetSection,
+    live_updates: Option<crate::app::ConnectionStatus>,
 ) -> Element<'a, ConnectSheetMessage> {
     if blocked {
         text::p1_regular("Connect authorization ended. Close and reopen this Cube through authenticated Connect startup to reconnect.").into()
@@ -2086,7 +2201,7 @@ fn sheet_content<'a>(
             .spacing(4)
             .into()
     } else if signed_in {
-        let content = signed_in_sheet_section(acct, active_section);
+        let content = signed_in_sheet_section(acct, active_section, live_updates);
         content.map(ConnectSheetMessage::Account)
     } else if active_section == ConnectSheetSection::Account {
         signed_out_account_ux(acct.signed_out_by)
