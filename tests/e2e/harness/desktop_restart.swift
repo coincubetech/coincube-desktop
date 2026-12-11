@@ -219,16 +219,28 @@ private struct Driver {
     func draftRow(_ draft: String) async throws -> Caption {
         let initial: [Caption] = try await wait("PROPOSALS") { rows in
             guard rows.contains(where: { $0.text == "in progress" || $0.text.hasPrefix("in progress ") }),
-                  rows.contains(where: { $0.text.hasSuffix("import psbt") }) else { return nil }
+                  rows.contains(where: { $0.text.hasSuffix("import psbt") }),
+                  rows.contains(where: {
+                      $0.text.range(of: #"^psbt [0-9a-f]{8}\b"#, options: .regularExpression) != nil
+                  }) else { return nil }
             return rows
         }
         let target = point(0.70, 0.66)
         var rows = initial
         for page in 0...10 {
-            guard ContinuousClock.now < deadline else { break }
-            let matches = rows.filter { $0.matchesDraft(draft) && $0.box.minX > 0.2 && $0.box.maxY < 0.98 }
-            if matches.count == 1 { return matches[0] }
-            guard matches.isEmpty, page < 10 else { break }
+            // Let a newly painted row or an intermittent OCR miss settle
+            // before advancing the viewport.
+            for attempt in 0..<3 {
+                guard ContinuousClock.now < deadline else { throw DriverError.timeout("PROPOSALS") }
+                let matches = rows.filter { $0.matchesDraft(draft) && $0.box.minX > 0.2 && $0.box.maxY < 0.98 }
+                if matches.count == 1 { return matches[0] }
+                guard matches.isEmpty else { throw DriverError.timeout("PROPOSALS") }
+                if attempt < 2 {
+                    try await Task.sleep(for: .milliseconds(400))
+                    rows = try await proposalCaptions()
+                }
+            }
+            guard page < 10 else { break }
             // Scroll less than a screenful to overlap successive captures.
             try check(target)
             guard CGWarpMouseCursorPosition(target) == .success else { throw DriverError.unavailable }
@@ -237,13 +249,17 @@ private struct Driver {
             event?.location = target
             try post(event, at: target)
             try await Task.sleep(for: .milliseconds(320))
-            do {
-                rows = try await captions()
-            } catch DriverError.focus where ContinuousClock.now >= deadline {
-                break
-            }
+            rows = try await proposalCaptions()
         }
         throw DriverError.timeout("PROPOSALS")
+    }
+
+    private func proposalCaptions() async throws -> [Caption] {
+        do {
+            return try await captions()
+        } catch DriverError.focus where ContinuousClock.now >= deadline {
+            throw DriverError.timeout("PROPOSALS")
+        }
     }
 
     func reopen(cube: String, draft: String) async throws {
