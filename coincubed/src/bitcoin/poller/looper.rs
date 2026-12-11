@@ -4,6 +4,7 @@ use crate::{
         ReorgAlertCache, UTxO, UTxOAddress,
     },
     database::{Coin, DatabaseConnection, DatabaseInterface},
+    exposure,
 };
 
 use std::{
@@ -864,6 +865,10 @@ fn updates(
     if !transactions.is_empty() {
         db_conn.new_txs(&transactions);
     }
+    // Record the public keys these spends disclosed before the coins are updated: a failure
+    // here fails the poll, and a later poll would no longer report a spend it recorded as
+    // confirmed.
+    record_poll_exposures(db_conn, descs, secp, &updated_coins)?;
     reorg_alert.clear();
     if updated_coins.receive_index > db_conn.receive_index() {
         db_conn.set_receive_index(updated_coins.receive_index, secp);
@@ -894,6 +899,68 @@ fn updates(
 
     log::debug!("Updates done.");
     Ok(())
+}
+
+/// Append to the exposure ledger what this poll observed: every mempool or confirmed spend of a
+/// wallet coin discloses its script's public keys, and a new Taproot deposit discloses its
+/// output key at rest. A new deposit to a script sharing an already disclosed key is recorded
+/// too (see [`exposure::record_exposures`]).
+fn record_poll_exposures(
+    db_conn: &mut Box<dyn DatabaseConnection>,
+    descs: &[miniscript::Descriptor<miniscript::DescriptorPublicKey>],
+    secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+    updated_coins: &UpdatedCoins,
+) -> Result<(), String> {
+    if updated_coins.spending.is_empty()
+        && updated_coins.spent.is_empty()
+        && updated_coins.received.is_empty()
+    {
+        return Ok(());
+    }
+    let mut coins = db_conn.coins(&[], &[]);
+    for coin in &updated_coins.received {
+        coins.entry(coin.outpoint).or_insert(*coin);
+    }
+    let mut exposures = Vec::new();
+    // Confirmed first: a spend first seen already confirmed is recorded as such.
+    let spends = updated_coins
+        .spent
+        .iter()
+        .map(|(op, txid, _, _)| (op, txid, exposure::ExposureSource::ConfirmedSpend))
+        .chain(
+            updated_coins
+                .spending
+                .iter()
+                .map(|(op, txid)| (op, txid, exposure::ExposureSource::MempoolSpend)),
+        );
+    for (outpoint, txid, source) in spends {
+        match coins.get(outpoint) {
+            Some(coin) => {
+                exposures.push(exposure::spend_exposure(descs, coin, *txid, source, secp)?)
+            }
+            None => log::error!(
+                "BUG: spend {} of {} reported for a coin we do not know.",
+                txid,
+                outpoint
+            ),
+        }
+    }
+    for coin in &updated_coins.received {
+        // A deposit the descriptor cannot derive must not stop the poll; it discloses nothing we
+        // can attribute to a wallet script, and `exposure_status` refuses to vouch for the wallet
+        // while it is unspent.
+        match exposure::taproot_at_rest_exposure(descs, coin, secp) {
+            Ok(Some(at_rest)) => exposures.push(at_rest),
+            Ok(None) => {}
+            Err(e) => log::warn!(
+                "Skipping the at-rest exposure check of new coin {}: {}",
+                coin.outpoint,
+                e
+            ),
+        }
+    }
+    exposure::record_exposures(db_conn, descs, exposures, &updated_coins.received, secp)
+        .map_err(|e| format!("Recording public-key exposure failed: {}", e))
 }
 
 /// After the indices are updated, widen an imported wallet's range on the node
@@ -2505,5 +2572,303 @@ mod coinbase_maturity_tests {
 
         let stored = db.connection().coins(&[], &[])[&outpoint(&tx)];
         assert!(!stored.is_immature && stored.block_info.is_some());
+    }
+}
+
+/// CDSK-51: the poller appends what it sees disclosed to the exposure ledger.
+/// Driven through `updates` with the fake chain source over SQLite.
+#[cfg(test)]
+mod exposure_tests {
+    use super::*;
+    use crate::{
+        database::{
+            sqlite::{FreshDbOptions, SqliteDb},
+            BlockInfo,
+        },
+        exposure::{ExposureSource, ExposureStatus},
+        testutils::{tmp_dir, DummyBitcoind},
+    };
+    use coincube_core::chain::ChainId;
+    use miniscript::bitcoin::{
+        absolute, bip32, hashes::Hash, transaction, Amount, OutPoint, ScriptBuf, Sequence,
+        Transaction, TxIn, TxOut, Txid, Witness,
+    };
+    use std::str::FromStr;
+
+    /// The descriptor of `super::tests::test_descs`.
+    fn descriptor() -> descriptors::CoincubeDescriptor {
+        let owner_key = descriptors::PathInfo::Single(miniscript::DescriptorPublicKey::from_str("[aabbccdd]xpub68JJTXc1MWK8KLW4HGLXZBJknja7kDUJuFHnM424LbziEXsfkh1WQCiEjjHw4zLqSUm4rvhgyGkkuRowE9tCJSgt3TQB5J3SKAbZ2SdcKST/<0;1>/*").unwrap());
+        let heir_key = descriptors::PathInfo::Single(miniscript::DescriptorPublicKey::from_str("[aabbccdd]xpub68JJTXc1MWK8PEQozKsRatrUHXKFNkD1Cb1BuQU9Xr5moCv87anqGyXLyUd4KpnDyZgo3gz4aN1r3NiaoweFW8UutBsBbgKHzaD5HkTkifK/<0;1>/*").unwrap());
+        descriptors::CoincubeDescriptor::new(
+            descriptors::CoincubePolicy::new_legacy(
+                owner_key,
+                [(10u16, heir_key)].iter().cloned().collect(),
+            )
+            .unwrap(),
+        )
+    }
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        db: SqliteDb,
+        descs: [miniscript::Descriptor<miniscript::DescriptorPublicKey>; 2],
+        secp: secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+        bit: DummyBitcoind,
+        alert: ReorgAlertCache,
+    }
+
+    fn paying(script: ScriptBuf, sats: u64, seed: u8) -> Transaction {
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([seed; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(sats),
+                script_pubkey: script,
+            }],
+        }
+    }
+
+    /// A synced wallet whose tip is the fake backend's.
+    fn fixture() -> Fixture {
+        let dir = tmp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let secp = secp256k1::Secp256k1::verification_only();
+        let desc = descriptor();
+        let db = SqliteDb::new(
+            dir.join("coincubed.sqlite3"),
+            Some(FreshDbOptions::new(ChainId::Bitcoin, desc.clone())),
+            &secp,
+        )
+        .unwrap();
+        let bit = DummyBitcoind::new();
+        let mut conn = DatabaseInterface::connection(&db);
+        conn.update_tip(&bit.tip);
+        conn.set_last_poll(1_700_000_000);
+        Fixture {
+            dir,
+            db,
+            descs: super::tests::test_descs(),
+            secp,
+            bit,
+            alert: ReorgAlertCache::default(),
+        }
+    }
+
+    impl Fixture {
+        fn conn(&self) -> Box<dyn DatabaseConnection> {
+            DatabaseInterface::connection(&self.db)
+        }
+
+        fn script(&self, index: u32) -> ScriptBuf {
+            exposure::derive_coin_script(&self.descs, index.into(), false, &self.secp)
+                .unwrap()
+                .script_pubkey
+        }
+
+        fn deposit(&self, index: u32, sats: u64, seed: u8) -> Coin {
+            let tx = paying(self.script(index), sats, seed);
+            let coin = Coin {
+                outpoint: OutPoint::new(tx.compute_txid(), 0),
+                is_immature: false,
+                block_info: Some(BlockInfo {
+                    height: 50,
+                    time: 1_690_000_000,
+                }),
+                amount: Amount::from_sat(sats),
+                derivation_index: bip32::ChildNumber::from(index),
+                is_change: false,
+                spend_txid: None,
+                spend_block: None,
+                is_from_self: false,
+            };
+            let mut conn = self.conn();
+            conn.new_txs(std::slice::from_ref(&tx));
+            conn.new_unspent_coins(&[coin]);
+            coin
+        }
+
+        /// A transaction spending `coin`, known to the fake backend.
+        fn spend(&mut self, coin: &Coin, seed: u8) -> Txid {
+            let mut tx = paying(ScriptBuf::new_op_return([seed]), 1_000, seed);
+            tx.input[0].previous_output = coin.outpoint;
+            let txid = tx.compute_txid();
+            self.bit.txs.insert(txid, (tx, None));
+            txid
+        }
+
+        fn poll(&mut self) -> Result<(), String> {
+            let mut conn = self.conn();
+            updates(
+                &mut conn,
+                &mut self.bit,
+                &self.descs,
+                &self.secp,
+                &self.alert,
+            )
+        }
+
+        fn status(&self) -> ExposureStatus {
+            exposure::exposure_status(&mut self.conn(), &self.descs, &self.secp).unwrap()
+        }
+
+        fn done(self) {
+            std::fs::remove_dir_all(self.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn exposed_scripts_from_poller_spend() {
+        let mut f = fixture();
+        let mempool = f.deposit(0, 10_000, 1);
+        let confirmed = f.deposit(1, 20_000, 2);
+        let untouched = f.deposit(2, 40_000, 3);
+        assert!(f.conn().exposed_scripts().is_empty());
+
+        // One spend seen in the mempool, one seen straight in a block.
+        let mempool_txid = f.spend(&mempool, 4);
+        let confirmed_txid = f.spend(&confirmed, 5);
+        f.bit.spending = vec![
+            (mempool.outpoint, mempool_txid),
+            (confirmed.outpoint, confirmed_txid),
+        ];
+        f.bit.spent = vec![(confirmed.outpoint, confirmed_txid, 100, 1_700_000_100)];
+        f.poll().unwrap();
+
+        let rows = f.conn().exposed_scripts();
+        assert_eq!(rows.len(), 2, "{:?}", rows);
+        let row = |index: u32| {
+            rows.iter()
+                .find(|row| row.script_pubkey == f.script(index))
+                .unwrap_or_else(|| panic!("no row for index {}", index))
+        };
+        assert_eq!(row(0).source, ExposureSource::MempoolSpend);
+        assert_eq!(row(0).first_exposed_txid, mempool_txid);
+        assert_eq!(row(0).derivation_index, bip32::ChildNumber::from(0));
+        assert!(!row(0).is_change);
+        assert_eq!(row(1).source, ExposureSource::ConfirmedSpend);
+        assert_eq!(row(1).first_exposed_txid, confirmed_txid);
+        assert!(rows.iter().all(|r| r.script_pubkey != f.script(2)));
+        // Owner and heir keys of both spent scripts.
+        assert_eq!(f.conn().exposed_pubkeys().len(), 4);
+        // The coin updates were applied as usual alongside.
+        let coins = f.conn().coins(&[], &[]);
+        assert_eq!(coins[&mempool.outpoint].spend_txid, Some(mempool_txid));
+        assert!(coins[&confirmed.outpoint].spend_block.is_some());
+        assert!(coins[&untouched.outpoint].spend_txid.is_none());
+        // The mempool spend's coin is still at risk until it confirms.
+        assert!(matches!(
+            f.status(),
+            ExposureStatus::Exposed {
+                amount_sat: 10_000,
+                coin_count: 1,
+                ..
+            }
+        ));
+
+        // The unconfirmed spend is reported again on every poll; nothing new
+        // is written and the first record stands when it confirms.
+        f.bit.spent = vec![(mempool.outpoint, mempool_txid, 101, 1_700_000_200)];
+        f.poll().unwrap();
+        let after = f.conn().exposed_scripts();
+        assert_eq!(after.len(), 2);
+        assert_eq!(
+            after
+                .iter()
+                .find(|r| r.script_pubkey == f.script(0))
+                .unwrap()
+                .source,
+            ExposureSource::MempoolSpend
+        );
+        assert_eq!(f.status(), ExposureStatus::Clean);
+        f.done();
+    }
+
+    /// A poll whose ledger write fails changes no coin: the spend is seen
+    /// again, and recorded, on the next poll.
+    #[test]
+    fn exposed_scripts_poller_write_failure_fails_the_poll() {
+        let mut f = fixture();
+        let coin = f.deposit(0, 10_000, 1);
+        let txid = f.spend(&coin, 2);
+        f.bit.spending = vec![(coin.outpoint, txid)];
+        rusqlite::Connection::open(f.db.path())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_exposure BEFORE INSERT ON exposed_scripts
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert!(f.poll().is_err());
+        assert!(f.conn().coins(&[], &[])[&coin.outpoint]
+            .spend_txid
+            .is_none());
+
+        rusqlite::Connection::open(f.db.path())
+            .unwrap()
+            .execute_batch("DROP TRIGGER refuse_exposure")
+            .unwrap();
+        f.poll().unwrap();
+        assert_eq!(f.conn().exposed_scripts().len(), 1);
+        assert_eq!(
+            f.conn().coins(&[], &[])[&coin.outpoint].spend_txid,
+            Some(txid)
+        );
+        f.done();
+    }
+
+    /// A reorg reported by the chain source undoes the spend's confirmation and
+    /// then the spend itself; the disclosure stays on record and the coin,
+    /// back at rest, is reported exposed.
+    #[test]
+    fn exposure_persistence_reorg() {
+        let mut f = fixture();
+        let coin = f.deposit(0, 10_000, 1);
+        let txid = f.spend(&coin, 2);
+        f.bit.spending = vec![(coin.outpoint, txid)];
+        f.bit.spent = vec![(coin.outpoint, txid, 100, 1_700_000_100)];
+        f.poll().unwrap();
+        let rows = f.conn().exposed_scripts();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].first_exposed_txid, txid);
+        assert_eq!(f.status(), ExposureStatus::Clean);
+
+        // The block holding the spend is reorged out (an Electrum/Esplora-like
+        // backend hands the common ancestor over).
+        let ancestor = BlockChainTip {
+            height: 99,
+            hash: bitcoin::BlockHash::from_byte_array([0xcc; 32]),
+        };
+        f.bit.spending.clear();
+        f.bit.spent.clear();
+        f.bit.walks_ancestors = false;
+        f.bit.sync_reorg_ancestor = Some(ancestor);
+        assert!(f.poll().is_err(), "a rollback asks for a new poll");
+        assert_eq!(f.conn().chain_tip(), Some(ancestor));
+        let rolled_back = f.conn().coins(&[], &[])[&coin.outpoint];
+        assert_eq!(rolled_back.spend_txid, Some(txid));
+        assert!(rolled_back.spend_block.is_none());
+        assert_eq!(f.conn().exposed_scripts(), rows);
+
+        // The new chain has no trace of the spend and neither has the mempool.
+        f.bit.spend_expired = vec![coin.outpoint];
+        f.poll().unwrap();
+        let unspent = f.conn().coins(&[], &[])[&coin.outpoint];
+        assert!(unspent.spend_txid.is_none());
+        assert_eq!(f.conn().exposed_scripts(), rows);
+        assert!(matches!(
+            f.status(),
+            ExposureStatus::Exposed {
+                amount_sat: 10_000,
+                coin_count: 1,
+                ..
+            }
+        ));
+        f.done();
     }
 }

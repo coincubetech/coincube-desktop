@@ -28,6 +28,7 @@ use crate::{
         },
         Coin, CoinStatus, ImportedHistory, LabelItem,
     },
+    exposure::{ExposedScript, ExposureScan, ExposureSource, ScriptExposure},
 };
 use coincube_core::chain::ChainId;
 use coincube_core::descriptors::CoincubeDescriptor;
@@ -54,7 +55,11 @@ use miniscript::bitcoin::{
 /// receive/change pair in a constrained wallet row. Older binaries refuse a v10 database
 /// with [`SqliteDbError::UnsupportedVersion`] — the same shape as every previous bump, so a
 /// downgrade needs the pre-upgrade `coincubed.sqlite3` backup.
-pub const DB_VERSION: i64 = 10;
+///
+/// v11 adds the append-only public-key and script exposure ledger (`exposed_scripts`,
+/// `exposed_pubkeys`) and its scan-completeness record (`exposure_scan`), see
+/// [`schema::EXPOSURE_LEDGER_SCHEMA`]. The migration is strictly additive.
+pub const DB_VERSION: i64 = 11;
 
 /// Last database version for which Bitcoin transactions were not stored in database. In practice
 /// this meant we relied on the bitcoind watchonly wallet to store them for us.
@@ -225,6 +230,12 @@ impl SqliteDb {
         maybe_apply_migration(&self.db_path, bitcoin_txs)
     }
 
+    /// The database file.
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &path::Path {
+        &self.db_path
+    }
+
     /// Get a new connection to the database.
     pub fn connection(&self) -> Result<SqliteConn, SqliteDbError> {
         let conn = rusqlite::Connection::open(&self.db_path)?;
@@ -320,6 +331,7 @@ pub fn create_imported_db(
         "INSERT INTO version (version) VALUES (?1)",
         rusqlite::params![DB_VERSION],
     )?;
+    utils::create_exposure_ledger(&tx, curr_timestamp(), 0)?;
     tx.execute(
         "INSERT INTO tip (network, chain, blockheight, blockhash) VALUES (?1, ?2, NULL, NULL)",
         rusqlite::params![network.to_string(), chain.dir_name()],
@@ -1437,6 +1449,85 @@ impl SqliteConn {
             "database must not contain inconsistent block info for the same txid"
         );
         w_txs
+    }
+
+    /// Append exposures to the ledger in one database transaction.
+    pub fn record_exposures(
+        &mut self,
+        exposures: &[ScriptExposure],
+    ) -> Result<(), rusqlite::Error> {
+        let now = curr_timestamp();
+        db_exec(&mut self.conn, |db_tx| {
+            for exposure in exposures {
+                utils::insert_exposure(db_tx, exposure, now)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Every row of the `exposed_scripts` ledger, oldest first.
+    pub fn exposed_scripts(&mut self) -> Result<Vec<ExposedScript>, rusqlite::Error> {
+        db_query(
+            &mut self.conn,
+            "SELECT script_pubkey, derivation_index, is_change, first_exposed_txid, \
+             exposure_source, exposed_at FROM exposed_scripts ORDER BY id",
+            rusqlite::params![],
+            |row| {
+                let script: Vec<u8> = row.get(0)?;
+                let index: u32 = row.get(1)?;
+                let txid: Vec<u8> = row.get(3)?;
+                let source: String = row.get(4)?;
+                Ok(ExposedScript {
+                    script_pubkey: bitcoin::ScriptBuf::from_bytes(script),
+                    derivation_index: bip32::ChildNumber::from(index),
+                    is_change: row.get(2)?,
+                    first_exposed_txid: encode::deserialize(&txid)
+                        .expect("We only store valid txids"),
+                    source: ExposureSource::from_db_str(&source)
+                        .expect("The CHECK constraint only allows known sources"),
+                    exposed_at: row.get(5)?,
+                })
+            },
+        )
+    }
+
+    /// Every disclosed public key with the transaction that first disclosed it.
+    pub fn exposed_pubkeys(&mut self) -> Result<HashMap<[u8; 32], bitcoin::Txid>, rusqlite::Error> {
+        Ok(db_query(
+            &mut self.conn,
+            "SELECT xonly_pubkey, first_exposed_txid FROM exposed_pubkeys",
+            rusqlite::params![],
+            |row| {
+                let pubkey: Vec<u8> = row.get(0)?;
+                let txid: Vec<u8> = row.get(1)?;
+                Ok((
+                    pubkey
+                        .try_into()
+                        .expect("The CHECK constraint only allows 32 bytes"),
+                    encode::deserialize(&txid).expect("We only store valid txids"),
+                ))
+            },
+        )?
+        .into_iter()
+        .collect())
+    }
+
+    /// The ledger's scan-completeness record, `None` if there is none.
+    pub fn exposure_scan(&mut self) -> Result<Option<ExposureScan>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT ledger_started_at, backfill_complete, backfill_unresolved \
+                 FROM exposure_scan WHERE id = 1",
+                [],
+                |row| {
+                    Ok(ExposureScan {
+                        ledger_started_at: row.get(0)?,
+                        backfill_complete: row.get(1)?,
+                        backfill_unresolved: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
     }
 
     pub fn delete_spend(&mut self, txid: &bitcoin::Txid) {
@@ -3905,7 +3996,7 @@ CREATE TABLE labels (
         {
             let mut conn = db.connection().unwrap();
             let version = conn.db_version();
-            assert_eq!(version, 10);
+            assert_eq!(version, DB_VERSION);
         }
         // We should now be able to insert another PSBT, to query both, and the first PSBT must
         // have no associated timestamp.
@@ -4132,10 +4223,10 @@ CREATE TABLE labels (
 
             // Migrate the DB.
             maybe_apply_migration(&db_path, &bitcoin_txs).unwrap();
-            assert_eq!(conn.db_version(), 10);
+            assert_eq!(conn.db_version(), DB_VERSION);
             // Migrating twice will be a no-op. No need to pass `bitcoin_txs` second time.
             maybe_apply_migration(&db_path, &[]).unwrap();
-            assert!(conn.db_version() == 10);
+            assert!(conn.db_version() == DB_VERSION);
 
             // Compare the `DbCoin`s with the expected values.
             let coins_post = conn.coins(&[], &[]);
@@ -4354,6 +4445,9 @@ CREATE TABLE labels (
                 DROP TABLE wallets;
                 ALTER TABLE wallets_v9 RENAME TO wallets;
                 ALTER TABLE spend_transactions DROP COLUMN broadcast_txid;
+                DROP TABLE exposed_scripts;
+                DROP TABLE exposed_pubkeys;
+                DROP TABLE exposure_scan;
                 UPDATE version SET version = 9;",
             )
             .unwrap();
@@ -4383,7 +4477,7 @@ CREATE TABLE labels (
             assert_eq!(kind, "vault");
             assert_eq!(
                 db_version(&mut rusqlite::Connection::open(&db_path).unwrap()).unwrap(),
-                10
+                DB_VERSION
             );
             assert_eq!(
                 conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
@@ -4481,7 +4575,7 @@ CREATE TABLE labels (
             fs::remove_dir_all(tmp_dir).unwrap();
         }
 
-        fn sha256_of(path: &path::Path) -> sha256::Hash {
+        pub(super) fn sha256_of(path: &path::Path) -> sha256::Hash {
             sha256::Hash::hash(&fs::read(path).unwrap())
         }
 
@@ -4496,14 +4590,14 @@ CREATE TABLE labels (
         }
 
         /// Raw SQL against a fixture, the way a test (not the daemon) tampers with it.
-        fn raw(db_path: &path::Path, sql: &str) {
+        pub(super) fn raw(db_path: &path::Path, sql: &str) {
             rusqlite::Connection::open(db_path)
                 .unwrap()
                 .execute_batch(sql)
                 .unwrap();
         }
 
-        fn table_info(db_path: &path::Path, table: &str) -> Vec<(String, String, bool)> {
+        pub(super) fn table_info(db_path: &path::Path, table: &str) -> Vec<(String, String, bool)> {
             let conn = rusqlite::Connection::open(db_path).unwrap();
             let mut stmt = conn
                 .prepare(&format!("PRAGMA table_info({})", table))
@@ -4562,7 +4656,7 @@ CREATE TABLE labels (
                 assert_eq!(
                     read_stored_identity(&db_path).unwrap(),
                     StoredIdentity {
-                        version: 10,
+                        version: DB_VERSION,
                         chain,
                         network
                     }
@@ -4655,7 +4749,7 @@ CREATE TABLE labels (
                 assert_eq!(
                     read_stored_identity(&db_path).unwrap(),
                     StoredIdentity {
-                        version: 10,
+                        version: DB_VERSION,
                         chain,
                         network
                     },
@@ -4755,7 +4849,7 @@ CREATE TABLE labels (
             assert_eq!(
                 read_stored_identity(&db_path).unwrap(),
                 StoredIdentity {
-                    version: 10,
+                    version: DB_VERSION,
                     chain: ChainId::BitcoinBlake2b,
                     network: bitcoin::Network::Bitcoin,
                 }
@@ -4852,7 +4946,7 @@ CREATE TABLE labels (
         #[test]
         fn unsupported_versions_and_foreign_files_are_refused_before_any_write() {
             // Future and negative versions.
-            for version in [11, 9_999, -1] {
+            for version in [DB_VERSION + 1, 9_999, -1] {
                 let (tmp_dir, db_path, _) = v8_fixture(ChainId::Bitcoin);
                 raw(
                     &db_path,
@@ -5061,7 +5155,7 @@ CREATE TABLE labels (
             assert_eq!(read_stored_identity(&db_path).unwrap().version, 8);
             assert_eq!(table_info(&db_path, "tip").len(), 3);
             maybe_apply_migration(&db_path, &[]).unwrap();
-            assert_eq!(read_stored_identity(&db_path).unwrap().version, 10);
+            assert_eq!(read_stored_identity(&db_path).unwrap().version, DB_VERSION);
             fs::remove_dir_all(tmp_dir).unwrap();
         }
 
@@ -5492,6 +5586,518 @@ CREATE TABLE labels (
                 Err(SqliteDbError::ChainMismatch { .. })
             ));
             assert!(!db_path.exists());
+            fs::remove_dir_all(tmp_dir).unwrap();
+        }
+    }
+
+    /// CDSK-51: the v10 -> v11 exposure ledger migration.
+    mod exposure_ledger {
+        use super::chain_identity::{raw, sha256_of, table_info};
+        use super::*;
+        use crate::exposure::{derive_coin_script, ExposureSource};
+        use bitcoin::hashes::Hash;
+        use rusqlite::types::Value;
+        use std::collections::BTreeMap;
+
+        /// The Taproot Vault the configuration tests use (mainnet keys).
+        const TAPROOT_DESC: &str = "tr([abcdef01]xpub6Eze7yAT3Y1wGrnzedCNVYDXUqa9NmHVWck5emBaTbXtURbe1NWZbK9bsz1TiVE7Cz341PMTfYgFw1KdLWdzcM1UMFTcdQfCYhhXZ2HJvTW/<0;1>/*,and_v(v:pk([abcdef01]xpub688Hn4wScQAAiYJLPg9yH27hUpfZAUnmJejRQBCiwfP5PEDzjWMNW1wChcninxr5gyavFqbbDjdV1aK5USJz8NDVjUy7FRQaaqqXHh5SbXe/<0;1>/*),older(52560)))#0mt7e93c";
+
+        fn branches(
+            desc: &CoincubeDescriptor,
+        ) -> [miniscript::Descriptor<miniscript::DescriptorPublicKey>; 2] {
+            [
+                desc.receive_descriptor().as_descriptor_public_key().clone(),
+                desc.change_descriptor().as_descriptor_public_key().clone(),
+            ]
+        }
+
+        /// A genuine version-10 database: today's base schema without the ledger.
+        fn v10_db(desc: &CoincubeDescriptor) -> (path::PathBuf, path::PathBuf) {
+            let tmp_dir = tmp_dir();
+            fs::create_dir_all(&tmp_dir).unwrap();
+            let db_path = tmp_dir.join("coincubed.sqlite3");
+            let options = FreshDbOptions::legacy(ChainId::Bitcoin, desc.clone(), SCHEMA, 10);
+            let secp = secp256k1::Secp256k1::verification_only();
+            SqliteDb::new(db_path.clone(), Some(options), &secp).unwrap();
+            assert_eq!(read_version(&db_path), 10);
+            (tmp_dir, db_path)
+        }
+
+        fn read_version(db_path: &path::Path) -> i64 {
+            db_version(&mut rusqlite::Connection::open(db_path).unwrap()).unwrap()
+        }
+
+        fn paying(script: ScriptBuf, sats: u64, seed: u8) -> bitcoin::Transaction {
+            bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: bitcoin::OutPoint::new(
+                        bitcoin::Txid::from_byte_array([seed; 32]),
+                        0,
+                    ),
+                    ..TxIn::default()
+                }],
+                output: vec![bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(sats),
+                    script_pubkey: script,
+                }],
+            }
+        }
+
+        fn coin_of(tx: &bitcoin::Transaction, index: u32, is_change: bool) -> Coin {
+            Coin {
+                outpoint: bitcoin::OutPoint::new(tx.compute_txid(), 0),
+                is_immature: false,
+                block_info: Some(BlockInfo {
+                    height: 100,
+                    time: 1_700_000_000,
+                }),
+                amount: tx.output[0].value,
+                derivation_index: bip32::ChildNumber::from(index),
+                is_change,
+                spend_txid: None,
+                spend_block: None,
+                is_from_self: false,
+            }
+        }
+
+        /// What the fixture wallet holds before the migration.
+        struct Fixture {
+            /// Spent by `spend` (confirmed).
+            spent: Coin,
+            /// Unspent, on another script.
+            unspent: Coin,
+            spend: bitcoin::Transaction,
+        }
+
+        /// Fill a database with a coin spent by a confirmed transaction, an
+        /// unspent coin, a draft, a label, a tip and a rescan stamp.
+        fn populate(db_path: &path::Path, desc: &CoincubeDescriptor) -> Fixture {
+            let secp = secp256k1::Secp256k1::verification_only();
+            let descs = branches(desc);
+            let script = |index: u32, change: bool| {
+                derive_coin_script(&descs, index.into(), change, &secp)
+                    .unwrap()
+                    .script_pubkey
+            };
+            let deposit = paying(script(0, false), 50_000, 1);
+            let other = paying(script(2, true), 20_000, 2);
+            let spent = coin_of(&deposit, 0, false);
+            let unspent = coin_of(&other, 2, true);
+            let mut spend = paying(ScriptBuf::new_op_return([7]), 49_000, 3);
+            spend.input[0].previous_output = spent.outpoint;
+            let db = SqliteDb::new(db_path.to_path_buf(), None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            conn.new_txs(&[deposit, other, spend.clone()]);
+            conn.new_unspent_coins(&[spent, unspent]);
+            conn.confirm_coins(&[
+                (spent.outpoint, 100, 1_700_000_000),
+                (unspent.outpoint, 100, 1_700_000_000),
+            ]);
+            conn.spend_coins(&[(spent.outpoint, spend.compute_txid())]);
+            conn.confirm_spend(&[(spent.outpoint, spend.compute_txid(), 101, 1_700_000_600)]);
+            conn.store_spend(
+                &Psbt::from_unsigned_tx({
+                    let mut unsigned = spend.clone();
+                    unsigned.input[0].witness = bitcoin::Witness::new();
+                    unsigned.input[0].script_sig = ScriptBuf::new();
+                    unsigned.lock_time = bitcoin::absolute::LockTime::from_consensus(1);
+                    unsigned
+                })
+                .unwrap(),
+            );
+            conn.update_labels(&HashMap::from([(
+                LabelItem::Txid(spend.compute_txid()),
+                Some("kept".to_string()),
+            )]));
+            conn.update_tip(&BlockChainTip {
+                height: 120,
+                hash: BlockHash::from_byte_array([4; 32]),
+            });
+            conn.set_wallet_last_poll_timestamp(1_700_000_900).unwrap();
+            Fixture {
+                spent,
+                unspent,
+                spend,
+            }
+        }
+
+        /// Every schema object and every row of every table.
+        #[allow(clippy::type_complexity)]
+        fn snapshot(
+            db_path: &path::Path,
+        ) -> (
+            Vec<(String, String, Option<String>)>,
+            BTreeMap<String, Vec<Vec<Value>>>,
+        ) {
+            let conn = rusqlite::Connection::open(db_path).unwrap();
+            let objects: Vec<(String, String, Option<String>)> = conn
+                .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut rows = BTreeMap::new();
+            for (kind, name, _) in &objects {
+                if kind != "table" {
+                    continue;
+                }
+                let mut stmt = conn
+                    .prepare(&format!("SELECT * FROM \"{}\" ORDER BY rowid", name))
+                    .unwrap();
+                let columns = stmt.column_count();
+                let table: Vec<Vec<Value>> = stmt
+                    .query_map([], |row| {
+                        (0..columns).map(|i| row.get::<_, Value>(i)).collect()
+                    })
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                rows.insert(name.clone(), table);
+            }
+            (objects, rows)
+        }
+
+        const LEDGER_TABLES: [&str; 3] = ["exposed_scripts", "exposed_pubkeys", "exposure_scan"];
+
+        #[test]
+        fn exposed_scripts_migration_is_additive() {
+            let desc = dummy_options().main_descriptor;
+            let (v10_dir, db_path) = v10_db(&desc);
+            let fixture = populate(&db_path, &desc);
+            let (objects_before, rows_before) = snapshot(&db_path);
+            assert!(LEDGER_TABLES
+                .iter()
+                .all(|table| !rows_before.contains_key(*table)));
+
+            maybe_apply_migration(&db_path, &[]).unwrap();
+            assert_eq!(read_version(&db_path), DB_VERSION);
+            assert_eq!(DB_VERSION, 11);
+
+            let (objects_after, rows_after) = snapshot(&db_path);
+            // Every schema object is still there, defined exactly as before.
+            for object in &objects_before {
+                assert!(objects_after.contains(object), "{:?} changed", object);
+            }
+            // Every existing row of every existing table is unchanged, except the
+            // version number itself.
+            for (table, rows) in &rows_before {
+                if table == "version" {
+                    continue;
+                }
+                assert_eq!(rows_after.get(table), Some(rows), "table {} changed", table);
+            }
+            assert_eq!(rows_after["version"], vec![vec![Value::Integer(11)]]);
+            // What was added: the three ledger tables and their four triggers.
+            let added: Vec<_> = objects_after
+                .iter()
+                .filter(|object| !objects_before.contains(object))
+                .map(|(kind, name, _)| (kind.as_str(), name.as_str()))
+                .collect();
+            assert_eq!(
+                added,
+                vec![
+                    ("index", "sqlite_autoindex_exposed_pubkeys_1"),
+                    ("index", "sqlite_autoindex_exposed_scripts_1"),
+                    ("table", "exposed_pubkeys"),
+                    ("table", "exposed_scripts"),
+                    ("table", "exposure_scan"),
+                    ("trigger", "exposed_pubkeys_first_record_wins"),
+                    ("trigger", "exposed_pubkeys_no_delete"),
+                    ("trigger", "exposed_pubkeys_no_update"),
+                    ("trigger", "exposed_scripts_first_record_wins"),
+                    ("trigger", "exposed_scripts_no_delete"),
+                    ("trigger", "exposed_scripts_no_update"),
+                ]
+            );
+            // The migrated layout is the fresh layout.
+            let (fresh_tmp, fresh_path) = {
+                let tmp = tmp_dir();
+                fs::create_dir_all(&tmp).unwrap();
+                let path = tmp.join("coincubed.sqlite3");
+                let secp = secp256k1::Secp256k1::verification_only();
+                SqliteDb::new(
+                    path.clone(),
+                    Some(FreshDbOptions::new(ChainId::Bitcoin, desc.clone())),
+                    &secp,
+                )
+                .unwrap();
+                (tmp, path)
+            };
+            for table in LEDGER_TABLES {
+                assert_eq!(table_info(&db_path, table), table_info(&fresh_path, table));
+            }
+
+            // The daemon reads the upgraded database as before.
+            let secp = secp256k1::Secp256k1::verification_only();
+            let db = SqliteDb::new(db_path.clone(), None, &secp).unwrap();
+            db.sanity_check(ChainId::Bitcoin, &desc).unwrap();
+            let mut conn = db.connection().unwrap();
+            let coins = conn.coins(&[], &[]);
+            assert_eq!(coins.len(), 2);
+            assert!(coins
+                .iter()
+                .any(|c| c.outpoint == fixture.unspent.outpoint && c.spend_txid.is_none()));
+            assert!(coins.iter().any(|c| c.outpoint == fixture.spent.outpoint
+                && c.spend_txid == Some(fixture.spend.compute_txid())));
+            assert_eq!(conn.list_spend().len(), 1);
+            let scan = conn.exposure_scan().unwrap().unwrap();
+            assert!(scan.backfill_complete);
+            assert_eq!(scan.backfill_unresolved, 0);
+            drop(conn);
+
+            // Running it again is a no-op down to the bytes.
+            let after_first = sha256_of(&db_path);
+            maybe_apply_migration(&db_path, &[]).unwrap();
+            assert_eq!(sha256_of(&db_path), after_first);
+            fs::remove_dir_all(v10_dir).unwrap();
+            fs::remove_dir_all(fresh_tmp).unwrap();
+        }
+
+        /// A failed backfill leaves the database at v10, untouched.
+        #[test]
+        fn exposed_scripts_migration_failure_leaves_v10_untouched() {
+            let desc = dummy_options().main_descriptor;
+            let (tmp_dir, db_path) = v10_db(&desc);
+            populate(&db_path, &desc);
+            // Something in the way of the new table.
+            raw(&db_path, "CREATE TABLE exposed_pubkeys (x INTEGER)");
+            let before = sha256_of(&db_path);
+            assert!(maybe_apply_migration(&db_path, &[]).is_err());
+            assert_eq!(read_version(&db_path), 10);
+            assert_eq!(sha256_of(&db_path), before);
+            fs::remove_dir_all(tmp_dir).unwrap();
+        }
+
+        #[test]
+        fn exposed_scripts_backfill() {
+            let desc = dummy_options().main_descriptor;
+            let descs = branches(&desc);
+            let secp = secp256k1::Secp256k1::verification_only();
+            let (tmp_dir, db_path) = v10_db(&desc);
+            let fixture = populate(&db_path, &desc);
+            maybe_apply_migration(&db_path, &[]).unwrap();
+
+            let db = SqliteDb::new(db_path.clone(), None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            let rows = conn.exposed_scripts().unwrap();
+            // Only the spent coin's script: the unspent P2WSH coin's keys are
+            // its own and were never disclosed.
+            assert_eq!(rows.len(), 1, "{:?}", rows);
+            let spent_script = derive_coin_script(&descs, 0.into(), false, &secp).unwrap();
+            assert_eq!(rows[0].script_pubkey, spent_script.script_pubkey);
+            assert_eq!(rows[0].derivation_index, bip32::ChildNumber::from(0));
+            assert!(!rows[0].is_change);
+            assert_eq!(rows[0].first_exposed_txid, fixture.spend.compute_txid());
+            assert_eq!(rows[0].source, ExposureSource::BackfillSpent);
+            assert_eq!(rows[0].exposed_at, 1_700_000_600, "the spend's block time");
+            // Both keys of the spent script are recorded as disclosed.
+            let pubkeys = conn.exposed_pubkeys().unwrap();
+            assert_eq!(
+                pubkeys.keys().copied().collect::<HashSet<_>>(),
+                spent_script.pubkeys.iter().copied().collect::<HashSet<_>>()
+            );
+            assert_eq!(pubkeys.len(), 2);
+            assert!(pubkeys
+                .values()
+                .all(|txid| *txid == fixture.spend.compute_txid()));
+            let unspent_script = derive_coin_script(&descs, 2.into(), true, &secp).unwrap();
+            assert!(rows
+                .iter()
+                .all(|row| row.script_pubkey != unspent_script.script_pubkey));
+            drop(conn);
+            fs::remove_dir_all(tmp_dir).unwrap();
+        }
+
+        /// Taproot outputs disclose their output key at rest, so every Taproot
+        /// coin is backfilled, spent or not.
+        #[test]
+        fn exposed_scripts_backfill_taproot_outputs_at_rest() {
+            let desc = CoincubeDescriptor::from_str(TAPROOT_DESC).unwrap();
+            let descs = branches(&desc);
+            let secp = secp256k1::Secp256k1::verification_only();
+            let (tmp_dir, db_path) = v10_db(&desc);
+            let fixture = populate(&db_path, &desc);
+            maybe_apply_migration(&db_path, &[]).unwrap();
+
+            let db = SqliteDb::new(db_path.clone(), None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            let rows = conn.exposed_scripts().unwrap();
+            assert_eq!(rows.len(), 2, "{:?}", rows);
+            let at_rest = rows
+                .iter()
+                .find(|row| row.source == ExposureSource::TaprootAtRest)
+                .expect("the unspent Taproot coin");
+            let unspent_script = derive_coin_script(&descs, 2.into(), true, &secp).unwrap();
+            assert!(unspent_script.script_pubkey.is_p2tr());
+            assert_eq!(at_rest.script_pubkey, unspent_script.script_pubkey);
+            assert_eq!(at_rest.first_exposed_txid, fixture.unspent.outpoint.txid);
+            assert_eq!(at_rest.derivation_index, bip32::ChildNumber::from(2));
+            assert!(at_rest.is_change);
+            assert_eq!(
+                at_rest.exposed_at, 1_700_000_000,
+                "the deposit's block time"
+            );
+            let spent = rows
+                .iter()
+                .find(|row| row.source == ExposureSource::BackfillSpent)
+                .expect("the spent Taproot coin");
+            assert_eq!(spent.first_exposed_txid, fixture.spend.compute_txid());
+            drop(conn);
+            fs::remove_dir_all(tmp_dir).unwrap();
+        }
+
+        /// A spent coin whose script or keys cannot be derived leaves the
+        /// backfill incomplete, so no status can understate the exposure. Its
+        /// script is still recorded from its stored output when it can be.
+        #[test]
+        fn exposed_scripts_backfill_marks_unresolved_coins_incomplete() {
+            let desc = dummy_options().main_descriptor;
+            let secp = secp256k1::Secp256k1::verification_only();
+
+            // The wallet descriptor cannot be read: the spent coin's script
+            // comes from its stored output, its keys are unknown.
+            let (dir, db_path) = v10_db(&desc);
+            let fixture = populate(&db_path, &desc);
+            raw(
+                &db_path,
+                "UPDATE wallets SET main_descriptor = 'unreadable'",
+            );
+            maybe_apply_migration(&db_path, &[]).unwrap();
+            assert_eq!(read_version(&db_path), DB_VERSION);
+            let db = SqliteDb::new(db_path.clone(), None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            let scan = conn.exposure_scan().unwrap().unwrap();
+            assert!(!scan.backfill_complete);
+            assert_eq!(scan.backfill_unresolved, 1);
+            let rows = conn.exposed_scripts().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].first_exposed_txid, fixture.spend.compute_txid());
+            assert_eq!(rows[0].source, ExposureSource::BackfillSpent);
+            assert!(conn.exposed_pubkeys().unwrap().is_empty());
+            drop(conn);
+            fs::remove_dir_all(dir).unwrap();
+
+            // A coin at an index no descriptor derives at (hardened).
+            let (dir, db_path) = v10_db(&desc);
+            populate(&db_path, &desc);
+            raw(
+                &db_path,
+                &format!(
+                    "UPDATE coins SET derivation_index = {} WHERE spend_txid IS NOT NULL",
+                    0x8000_0000u32
+                ),
+            );
+            maybe_apply_migration(&db_path, &[]).unwrap();
+            let db = SqliteDb::new(db_path.clone(), None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            let scan = conn.exposure_scan().unwrap().unwrap();
+            assert!(!scan.backfill_complete);
+            assert_eq!(scan.backfill_unresolved, 1);
+            assert!(conn.exposed_scripts().unwrap().is_empty());
+            drop(conn);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// Fresh Vault and imported databases start an empty, complete ledger.
+        #[test]
+        fn exposed_scripts_fresh_databases_start_a_complete_ledger() {
+            let (vault_dir, _, secp, db) = dummy_db();
+            let mut conn = db.connection().unwrap();
+            assert_eq!(conn.db_version(), DB_VERSION);
+            assert!(conn.exposed_scripts().unwrap().is_empty());
+            assert!(conn.exposure_scan().unwrap().unwrap().backfill_complete);
+            drop(conn);
+            fs::remove_dir_all(vault_dir).unwrap();
+
+            let dir = tmp_dir();
+            fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("coincubed.sqlite3");
+            let descriptor = imported_wallet_descriptor();
+            create_imported_db(
+                &db_path,
+                ChainId::Bitcoin,
+                descriptor.as_imported().unwrap(),
+                0,
+                20,
+            )
+            .unwrap();
+            let db = SqliteDb::new(db_path, None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            assert_eq!(conn.db_version(), DB_VERSION);
+            assert!(conn.exposure_scan().unwrap().unwrap().backfill_complete);
+            drop(conn);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// Nothing can rewrite or remove a disclosure, whatever the statement.
+        #[test]
+        fn exposed_scripts_ledger_is_append_only() {
+            let desc = dummy_options().main_descriptor;
+            let (tmp_dir, db_path) = v10_db(&desc);
+            populate(&db_path, &desc);
+            maybe_apply_migration(&db_path, &[]).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            for statement in [
+                "DELETE FROM exposed_scripts",
+                "UPDATE exposed_scripts SET exposure_source = 'broadcast'",
+                "DELETE FROM exposed_pubkeys",
+                "UPDATE exposed_pubkeys SET exposed_at = 0",
+            ] {
+                let error = conn.execute(statement, []).unwrap_err();
+                assert!(
+                    error.to_string().contains("append-only"),
+                    "{}: {}",
+                    statement,
+                    error
+                );
+            }
+            // A replacing insert is skipped: the first record stays as it was.
+            let before: (Vec<u8>, String, i64) = conn
+                .query_row(
+                    "SELECT first_exposed_txid, exposure_source, exposed_at FROM exposed_scripts",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO exposed_scripts (script_pubkey, derivation_index, is_change,
+                    first_exposed_txid, exposure_source, exposed_at)
+                 SELECT script_pubkey, derivation_index, is_change, zeroblob(32), 'broadcast', 0
+                 FROM exposed_scripts;
+                 INSERT OR REPLACE INTO exposed_pubkeys (xonly_pubkey, first_exposed_txid,
+                    exposure_source, exposed_at)
+                 SELECT xonly_pubkey, zeroblob(32), 'broadcast', 0 FROM exposed_pubkeys;",
+            )
+            .unwrap();
+            let after: (Vec<u8>, String, i64) = conn
+                .query_row(
+                    "SELECT first_exposed_txid, exposure_source, exposed_at FROM exposed_scripts",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(before, after);
+            assert_eq!(
+                conn.query_row(
+                    "SELECT COUNT(*) FROM exposed_pubkeys WHERE exposure_source = 'broadcast'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+            let count = |table: &str| -> i64 {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+            };
+            assert_eq!(count("exposed_scripts"), 1);
+            assert_eq!(count("exposed_pubkeys"), 2);
+            drop(conn);
             fs::remove_dir_all(tmp_dir).unwrap();
         }
     }

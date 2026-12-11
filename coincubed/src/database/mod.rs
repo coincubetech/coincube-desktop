@@ -15,6 +15,7 @@ use crate::{
         schema::{DbBlockInfo, DbCoin, DbTip},
         SqliteConn, SqliteDb,
     },
+    exposure::{ExposedScript, ExposureScan, ScriptExposure},
 };
 
 use std::{
@@ -387,6 +388,30 @@ pub trait DatabaseConnection {
 
     /// Dump all labels
     fn get_labels_bip329(&mut self, offset: u32, limit: u32) -> Labels;
+
+    /// Append exposures to the exposure ledger, in one database transaction. A script or a
+    /// public key already in the ledger keeps its first record. The ledger is append-only:
+    /// nothing ever removes or rewrites a record.
+    fn record_exposures(&mut self, _exposures: &[ScriptExposure]) -> Result<(), String> {
+        Err("the exposure ledger is unsupported".into())
+    }
+
+    /// Every script in the exposure ledger.
+    fn exposed_scripts(&mut self) -> Vec<ExposedScript> {
+        Vec::new()
+    }
+
+    /// Every disclosed public key (x-only) in the exposure ledger, with the transaction that
+    /// first disclosed it.
+    fn exposed_pubkeys(&mut self) -> HashMap<[u8; 32], bitcoin::Txid> {
+        HashMap::new()
+    }
+
+    /// The exposure ledger's scan-completeness record. `None` when there is no ledger, which
+    /// makes every exposure status [`crate::exposure::ExposureStatus::IncompleteHistory`].
+    fn exposure_scan(&mut self) -> Option<ExposureScan> {
+        None
+    }
 }
 
 impl DatabaseConnection for SqliteConn {
@@ -659,6 +684,22 @@ impl DatabaseConnection for SqliteConn {
                 )
             })
             .collect()
+    }
+
+    fn record_exposures(&mut self, exposures: &[ScriptExposure]) -> Result<(), String> {
+        SqliteConn::record_exposures(self, exposures).map_err(|error| error.to_string())
+    }
+
+    fn exposed_scripts(&mut self) -> Vec<ExposedScript> {
+        SqliteConn::exposed_scripts(self).expect("Db must not fail")
+    }
+
+    fn exposed_pubkeys(&mut self) -> HashMap<[u8; 32], bitcoin::Txid> {
+        SqliteConn::exposed_pubkeys(self).expect("Db must not fail")
+    }
+
+    fn exposure_scan(&mut self) -> Option<ExposureScan> {
+        SqliteConn::exposure_scan(self).ok().flatten()
     }
 }
 
