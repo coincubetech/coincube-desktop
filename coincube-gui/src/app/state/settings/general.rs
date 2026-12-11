@@ -1968,6 +1968,10 @@ impl GeneralSettingsState {
         }
         Task::none()
     }
+
+    pub(crate) fn is_confirming_checks_off(&self) -> bool {
+        self.confirm_checks_off
+    }
 }
 
 impl State for GeneralSettingsState {
@@ -2000,6 +2004,7 @@ impl State for GeneralSettingsState {
     /// not stay in memory behind another page.
     fn interrupt(&mut self) {
         self.close_seed_backup();
+        self.confirm_checks_off = false;
     }
 
     fn reload(

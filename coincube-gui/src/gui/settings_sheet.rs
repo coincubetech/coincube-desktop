@@ -4229,3 +4229,414 @@ mod deep_link_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod inline_confirm_tests {
+    use super::*;
+    use crate::app::{
+        local_mcp,
+        local_switch::RunningScan,
+        view::{
+            Message as ViewMessage, NodeSettingsMessage, SettingsMessage, SparkSettingsMessage,
+        },
+    };
+    use crate::dir::CoincubeDirectory;
+    use crate::gui::{pane, tab, Config, GlobalCache, Message, ZoomState, GUI};
+    use crate::node::bitcoind::NodeFlavor;
+
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let _guard = rt.enter();
+                let path = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                body(&path);
+                std::fs::remove_dir_all(&path).ok();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn gui_with_app(
+        path: &std::path::Path,
+        app: crate::app::App,
+    ) -> (GUI, iced::widget::pane_grid::Pane) {
+        let pane = pane::Pane::new_with_tab(tab::State::App(app));
+        let (panes, pane_id) = iced::widget::pane_grid::State::new(pane);
+        let gui = GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(CoincubeDirectory::new(path.to_path_buf()), None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            settings: Default::default(),
+            preferences: super::super::unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: super::super::worldview::Sharing::default(),
+        };
+        (gui, pane_id)
+    }
+
+    fn rendered_texts<'a, M>(mut element: Element<'a, M>) -> Vec<String> {
+        use iced::advanced::widget::operation::Operation;
+        use iced::advanced::{layout, renderer::Headless, widget::Tree, Layout};
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            font::REGULAR,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1440.0, 900.0)),
+        );
+        #[derive(Default)]
+        struct CollectText(Vec<String>);
+        impl Operation for CollectText {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, _bounds: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let mut texts = CollectText::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    fn press_escape(gui: &mut GUI) {
+        drop(gui.update(Message::KeyPressed(crate::gui::Key::Escape)));
+    }
+
+    fn send_settings_app(gui: &mut GUI, view_msg: ViewMessage) {
+        use iced::futures::StreamExt;
+        let task = gui.update(Message::SettingsSheet(super::Message::App(view_msg)));
+        let actions: Vec<_> = iced::futures::executor::block_on(async {
+            match iced_runtime::task::into_stream(task) {
+                Some(stream) => stream.collect::<Vec<_>>().await,
+                None => Vec::new(),
+            }
+        });
+        for action in actions {
+            if let iced_runtime::Action::Output(msg) = action {
+                drop(gui.update(msg));
+            }
+        }
+    }
+
+    #[test]
+    fn node_flavor_switch_confirm_renders_inline() {
+        with_runtime("cdsk67-node-flavor-inline", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Node,
+                ))),
+            );
+
+            // Set pending flavor switch on the mounted BitcoindSettingsState.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                let node = app
+                    .vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .expect("Vault › Node mounts BitcoindSettingsState");
+                node.set_pending_flavor_switch_for_tests(Some(NodeFlavor::Knots));
+                assert!(matches!(
+                    app.settings_sheet_escape_intent(Area::Vault, Section::Node),
+                    Some(ViewMessage::Settings(SettingsMessage::NodeSettings(
+                        NodeSettingsMessage::CancelFlavorSwitch
+                    )))
+                ));
+            }
+
+            // Leaving Vault › Node interrupts the pending flavor switch.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::VaultDataExports,
+                ))),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Vault, Section::Node)
+                    .is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn node_scan_discard_confirm_renders_inline() {
+        with_runtime("cdsk67-node-scan-discard-inline", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Node,
+                ))),
+            );
+
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                let node = app
+                    .vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .expect("Vault › Node mounts BitcoindSettingsState");
+                node.set_pending_scan_discard_for_tests(Some(RunningScan::WalletSync));
+            }
+
+            let texts = rendered_texts(gui.view());
+            assert!(
+                texts.iter().any(|t| t == "Your Vault is still scanning"),
+                "scan discard confirm must render inline inside Settings › Vault › Node"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Keep scanning")
+                    && texts.iter().any(|t| t == "Switch anyway"),
+                "inline scan discard confirm must expose both actions"
+            );
+        });
+    }
+
+    #[test]
+    fn spark_auto_convert_off_confirm_renders_inline_under_row() {
+        with_runtime("cdsk67-spark-auto-convert-inline", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Spark,
+                ))),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::BridgeReachable {
+                    recoverable_funds_sats: 0,
+                }),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::UserSettingsLoaded(
+                    coincube_spark_protocol::GetUserSettingsOk {
+                        private_mode_enabled: false,
+                        stable_balance_active: true,
+                    },
+                )),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::AutoConvertOffRequested),
+            );
+
+            let texts = rendered_texts(gui.view());
+            let auto_idx = texts
+                .iter()
+                .position(|t| t == "Auto-convert received bitcoin")
+                .expect("Auto-convert row");
+            let confirm_idx = texts
+                .iter()
+                .position(|t| t == "Turn off auto-convert?")
+                .expect("inline auto-convert off confirm");
+            let pay_from_idx = texts
+                .iter()
+                .position(|t| t == "Pay from USDB when bitcoin runs short")
+                .expect("Pay from USDB row");
+            assert!(
+                auto_idx < confirm_idx && confirm_idx < pay_from_idx,
+                "Spark confirm must sit directly under Auto-convert received bitcoin"
+            );
+
+            // Leaving Balances & conversion clears confirm_off.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::SparkConnections,
+                ))),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(!app.spark_settings_for_tests().confirm_off_for_tests());
+            }
+        });
+    }
+
+    #[test]
+    fn ai_access_revoke_confirm_renders_inline_under_client_row() {
+        let _ai_access = crate::feature_flags::test_override::ai_access(true);
+        with_runtime("cdsk67-ai-access-revoke-inline", |path| {
+            std::fs::create_dir_all(path.join("bitcoin")).unwrap();
+            let (mut app, wallet) = crate::app::shell_tests::bitcoin_app(path);
+            let cube_id = app.cube_settings().id.clone();
+            let client_id = app.local_mcp_mut_for_tests().seed_client_for_tests(
+                path,
+                &wallet,
+                &cube_id,
+                "Inline client",
+            );
+            app.cache_mut().ai_access_server_enabled = true;
+
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::AiAccess,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.cache_mut().ai_access_server_enabled = true;
+            }
+            send_settings_app(
+                &mut gui,
+                ViewMessage::LocalMcp(local_mcp::Message::RequestRevokePair(client_id)),
+            );
+
+            let texts = rendered_texts(gui.view());
+            let client_idx = texts
+                .iter()
+                .position(|t| t == "Inline client")
+                .expect("paired client row");
+            let confirm_idx = texts
+                .iter()
+                .position(|t| t == "Revoke this client's access?")
+                .expect("inline revoke confirm");
+            assert!(
+                confirm_idx > client_idx,
+                "AI access revoke confirm must render inline under its paired client row"
+            );
+
+            // Leaving AI access clears pending revoke.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::DisplayAppearance,
+                ))),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Cube, Section::AiAccess)
+                    .is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn escape_closes_an_open_confirm_before_settings() {
+        with_runtime("cdsk67-escape-confirm-before-settings", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            // 1. Spark auto-convert off confirm: first Esc closes confirm, second closes Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Spark,
+                ))),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::UserSettingsLoaded(
+                    coincube_spark_protocol::GetUserSettingsOk {
+                        private_mode_enabled: false,
+                        stable_balance_active: true,
+                    },
+                )),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::AutoConvertOffRequested),
+            );
+
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_some(),
+                "first Escape must close the open confirm without closing Settings"
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(!app.spark_settings_for_tests().confirm_off_for_tests());
+            }
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "second Escape must close Settings once no confirm is open"
+            );
+
+            // 2. Vault › Node scan-discard confirm: first Esc closes confirm, second closes Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Node,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .unwrap()
+                    .set_pending_scan_discard_for_tests(Some(RunningScan::Rescan));
+            }
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_some());
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Vault, Section::Node)
+                    .is_none());
+            }
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_none());
+
+            // 3. Cube › Payment checks off confirm: first Esc closes confirm, second closes Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Cube,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::PaymentChecks,
+                ))),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::Settings(SettingsMessage::AskRecipientChecksOff),
+            );
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_some());
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Cube, Section::PaymentChecks)
+                    .is_none());
+            }
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_none());
+        });
+    }
+}

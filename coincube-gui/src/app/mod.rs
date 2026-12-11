@@ -12014,6 +12014,14 @@ impl App {
         };
         let flush = self.flush_settings_sheet_pending(Some(menu));
         if let Some(prev) = self.settings_sheet_menu.clone().filter(|prev| prev != menu) {
+            if matches!(
+                prev,
+                Menu::Cube(menu::CubeSubMenu::Settings(
+                    menu::CubeSettingsOption::AiAccess
+                ))
+            ) {
+                self.local_mcp.cancel_pending_revoke();
+            }
             if let Some(panel) = self.panels.settings_panel_for_menu_mut(&prev) {
                 panel.interrupt();
             }
@@ -12145,6 +12153,14 @@ impl App {
     pub(crate) fn leave_settings_sheet(&mut self) -> Task<Message> {
         let flush = self.flush_settings_sheet_pending(None);
         if let Some(prev) = self.settings_sheet_menu.take() {
+            if matches!(
+                prev,
+                Menu::Cube(menu::CubeSubMenu::Settings(
+                    menu::CubeSettingsOption::AiAccess
+                ))
+            ) {
+                self.local_mcp.cancel_pending_revoke();
+            }
             if let Some(panel) = self.panels.settings_panel_for_menu_mut(&prev) {
                 panel.interrupt();
             }
@@ -12155,6 +12171,62 @@ impl App {
     #[cfg(test)]
     pub(crate) fn settings_sheet_menu_for_tests(&self) -> Option<&Menu> {
         self.settings_sheet_menu.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vault_settings_mut_for_tests(
+        &mut self,
+    ) -> Option<&mut state::vault::settings::SettingsState> {
+        self.panels.vault_settings.as_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_mcp_mut_for_tests(&mut self) -> &mut local_mcp::Settings {
+        &mut self.local_mcp
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spark_settings_for_tests(&self) -> &state::SparkSettings {
+        &self.panels.spark_settings
+    }
+
+    pub(crate) fn settings_sheet_escape_intent(
+        &self,
+        area: crate::gui::settings_sheet::Area,
+        section: crate::gui::settings_sheet::Section,
+    ) -> Option<view::Message> {
+        use crate::gui::settings_sheet::{Area, Section};
+        match (area, section) {
+            (Area::Vault, Section::Node | Section::Mobile) => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.escape_confirm_intent()),
+            (Area::Spark, Section::BalancesConversion) => {
+                self.panels.spark_settings.is_confirming_off().then_some(
+                    view::Message::SparkSettings(
+                        view::SparkSettingsMessage::AutoConvertOffCancelled,
+                    ),
+                )
+            }
+            (Area::Cube, Section::AiAccess) => {
+                self.local_mcp
+                    .pending_revoke()
+                    .is_some()
+                    .then_some(view::Message::LocalMcp(
+                        local_mcp::Message::CancelRevokePair,
+                    ))
+            }
+            (Area::Cube, Section::PaymentChecks) => self
+                .panels
+                .global_settings
+                .general()
+                .is_some_and(|g| g.is_confirming_checks_off())
+                .then_some(view::Message::Settings(
+                    view::SettingsMessage::CancelRecipientChecksOff,
+                )),
+            _ => None,
+        }
     }
 
     pub(crate) fn settings_sheet_view(
@@ -12180,23 +12252,6 @@ impl App {
                 return Some(imported.view(menu, &self.cache));
             }
             if let Some(content) = self.connect_settings_content_for(menu) {
-                if matches!(
-                    menu,
-                    Menu::Cube(menu::CubeSubMenu::Settings(
-                        menu::CubeSettingsOption::AiAccess
-                    ))
-                ) {
-                    return Some(
-                        coincube_ui::widget::modal::Modal::optional(
-                            content,
-                            self.local_mcp.revoke_dialog(),
-                        )
-                        .on_blur(Some(view::Message::LocalMcp(
-                            local_mcp::Message::CancelRevokePair,
-                        )))
-                        .into(),
-                    );
-                }
                 return Some(content);
             }
             self.panels
@@ -12209,23 +12264,6 @@ impl App {
         // A test network is named by the tag in the top bar, or in the
         // brand bar of a full-window journey (S1), not by a strip here.
         let view = self.active_panel_view();
-        let view = if matches!(
-            self.panels.current,
-            Menu::Cube(menu::CubeSubMenu::Settings(
-                menu::CubeSettingsOption::AiAccess
-            ))
-        ) {
-            // `optional` keeps the page at the same tree position whether or
-            // not the revoke dialog is open, so opening and closing it doesn't
-            // reset the page's scroll offset or other widget state.
-            coincube_ui::widget::modal::Modal::optional(view, self.local_mcp.revoke_dialog())
-                .on_blur(Some(view::Message::LocalMcp(
-                    local_mcp::Message::CancelRevokePair,
-                )))
-                .into()
-        } else {
-            view
-        };
         // A payment that arrives is a dialog over this Cube's pane, whatever
         // screen is open; the page beneath keeps its state and takes no input
         // until the dialog closes. `optional` keeps the page at the same tree

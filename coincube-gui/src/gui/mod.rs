@@ -3753,7 +3753,23 @@ impl GUI {
     }
 
     fn apply_escape_shortcut(&mut self) -> Task<Message> {
-        if self.settings.sheet.is_some() {
+        if let Some(sheet) = &self.settings.sheet {
+            let confirm_intent = self
+                .panes
+                .get(sheet.origin.pane)
+                .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == sheet.origin.tab_id))
+                .and_then(|tab| match &tab.state {
+                    tab::State::App(app) => app
+                        .settings_sheet_escape_intent(sheet.area, sheet.section)
+                        .map(|intent| (sheet.origin.pane, sheet.origin.tab_id, intent)),
+                    _ => None,
+                });
+            if let Some((pane_id, tab_id, intent)) = confirm_intent {
+                return self.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(tab_id, tab::Message::Run(AppMessage::View(intent))),
+                ));
+            }
             return self.close_settings_sheet();
         }
         let Some((pane_id, tab_id, generation, intent)) = self.focus.and_then(|pane_id| {

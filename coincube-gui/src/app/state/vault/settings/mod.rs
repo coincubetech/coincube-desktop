@@ -73,6 +73,25 @@ impl SettingsState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    pub(crate) fn escape_confirm_intent(&self) -> Option<view::Message> {
+        let any = self.setting.as_ref()?.as_any()?;
+        if let Some(node) = any.downcast_ref::<BitcoindSettingsState>() {
+            return node.escape_confirm_intent();
+        }
+        if let Some(mobile) = any.downcast_ref::<LocalSigningState>() {
+            return mobile.escape_confirm_intent();
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bitcoind_mut_for_tests(&mut self) -> Option<&mut BitcoindSettingsState> {
+        self.setting
+            .as_mut()?
+            .as_any_mut()?
+            .downcast_mut::<BitcoindSettingsState>()
+    }
 }
 
 impl State for SettingsState {
@@ -172,6 +191,12 @@ impl State for SettingsState {
             setting.view(menu, cache)
         } else {
             view::vault::settings::list(menu, cache)
+        }
+    }
+
+    fn interrupt(&mut self) {
+        if let Some(setting) = &mut self.setting {
+            setting.interrupt();
         }
     }
 
