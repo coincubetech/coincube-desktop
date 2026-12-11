@@ -101,6 +101,9 @@ pub struct Context {
     // In case a user entered a mnemonic,
     // we dont want to override the generated signer with it.
     pub recovered_signer: Option<Arc<Signer>>,
+    /// Phrase plus descriptor restore: which of the Vault's keys the
+    /// recovered phrase holds, as the descriptor step showed it. Done repeats it.
+    pub phrase_descriptor_review: Option<crate::installer::phrase_descriptor::VaultKeyReview>,
     /// A Vault for a Bitcoin Blake2b Cube that is already open: the Cube and
     /// its master seed exist, and its Vault may run on a local node without
     /// Connect.
@@ -401,6 +404,7 @@ impl Context {
             network,
             hw_is_used: false,
             recovered_signer: None,
+            phrase_descriptor_review: None,
             in_cube_fork_vault: false,
             restore_source: None,
             restored_wallet_birthday: None,

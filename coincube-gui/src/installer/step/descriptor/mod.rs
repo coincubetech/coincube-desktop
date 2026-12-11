@@ -3,7 +3,10 @@ pub mod editor;
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
+    sync::Arc,
 };
+
+use coincube_ui::localized_format;
 
 use coincube_core::{
     descriptors::CoincubeDescriptor,
@@ -23,14 +26,32 @@ use crate::{
     installer::{
         decrypt::{Decrypt, DecryptModal},
         message::{self, Message},
+        phrase_descriptor::{read_vault_descriptor, DescriptorRefusal, VaultKeyReview},
         step::import_descriptor::{ImportDescriptorModal, BACKUP_NETWORK_NOT_MATCH},
         step::{Context, Step},
         view, Error,
     },
 };
 
+/// The descriptor step's state on the phrase plus descriptor restore. The
+/// descriptor is read and checked as soon as it arrives, against the
+/// launcher's chain and the recovered phrase.
+#[derive(Default)]
+struct PhraseRestore {
+    chain: Option<crate::chain::ChainId>,
+    recovered_signer: Option<Arc<crate::signer::Signer>>,
+    /// The chosen file's name, when the text came from a file.
+    file_name: Option<String>,
+    /// Couldn't open the chosen file.
+    file_error: Option<String>,
+    accepted: Option<CoincubeDescriptor>,
+    refusal: Option<DescriptorRefusal>,
+    review: Option<VaultKeyReview>,
+}
+
 pub struct ImportDescriptor {
     phrase_restore: bool,
+    phrase: PhraseRestore,
     network: Network,
     wrong_network: bool,
     error: Option<String>,
@@ -44,6 +65,7 @@ impl ImportDescriptor {
     pub fn new(network: Network) -> Self {
         Self {
             phrase_restore: false,
+            phrase: PhraseRestore::default(),
             network,
             imported_descriptor: form::Value::default(),
             wrong_network: false,
@@ -54,13 +76,122 @@ impl ImportDescriptor {
         }
     }
 
-    /// Paste-only entry for the local restore. Descriptor-file review is
-    /// separate work; this mode must not expose the legacy wallet backup UI.
+    /// The descriptor step of the phrase plus descriptor restore: a paste or
+    /// a descriptor file, checked on the spot. It never offers the legacy
+    /// wallet backup import.
     pub fn phrase_restore(network: Network) -> Self {
         Self {
             phrase_restore: true,
             ..Self::new(network)
         }
+    }
+
+    fn phrase_chain(&self) -> crate::chain::ChainId {
+        self.phrase.chain.unwrap_or_else(|| self.network.into())
+    }
+
+    /// Re-read the field against the launcher's chain and the recovered
+    /// phrase. A refusal leaves nothing accepted, so Continue stays locked.
+    fn review_phrase_descriptor(&mut self) {
+        self.phrase.accepted = None;
+        self.phrase.refusal = None;
+        self.phrase.review = None;
+        self.wrong_network = false;
+        self.imported_descriptor.valid = true;
+        if self.imported_descriptor.value.trim().is_empty() {
+            return;
+        }
+        let chain = self.phrase_chain();
+        match read_vault_descriptor(&self.imported_descriptor.value, chain) {
+            Ok(descriptor) => {
+                self.phrase.review = Some(VaultKeyReview::new(
+                    &descriptor,
+                    self.phrase.recovered_signer.as_deref(),
+                    chain.bitcoin_network(),
+                ));
+                self.phrase.accepted = Some(descriptor);
+            }
+            Err(refusal) => {
+                self.imported_descriptor.valid = false;
+                self.wrong_network = !matches!(refusal, DescriptorRefusal::Unreadable);
+                self.phrase.refusal = Some(refusal);
+            }
+        }
+    }
+
+    fn update_phrase_restore(&mut self, message: Message) -> Task<Message> {
+        let Message::DefineDescriptor(message) = message else {
+            return Task::none();
+        };
+        match message {
+            message::DefineDescriptor::ImportDescriptor(text) => {
+                self.phrase.file_name = None;
+                self.phrase.file_error = None;
+                self.imported_descriptor.value = text;
+                self.review_phrase_descriptor();
+            }
+            message::DefineDescriptor::ChooseDescriptorFile => {
+                let title = coincube_ui::locale::copy("Choose descriptor file").to_string();
+                return Task::perform(
+                    async move {
+                        let handle = rfd::AsyncFileDialog::new()
+                            .set_title(title)
+                            .add_filter("Descriptor", &["txt", "json"])
+                            .pick_file()
+                            .await?;
+                        let name = handle.file_name();
+                        let path = handle.path().to_path_buf();
+                        Some(
+                            tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|read| read.map_err(|e| e.to_string()))
+                                .map(|contents| (name, contents)),
+                        )
+                    },
+                    |picked| {
+                        Message::DefineDescriptor(match picked {
+                            Some(result) => message::DefineDescriptor::DescriptorFileLoaded(result),
+                            None => message::DefineDescriptor::DescriptorFileCancelled,
+                        })
+                    },
+                );
+            }
+            message::DefineDescriptor::DescriptorFileLoaded(Ok((name, contents))) => {
+                self.phrase.file_error = None;
+                self.phrase.file_name = Some(name);
+                self.imported_descriptor.value = contents.trim().to_owned();
+                self.review_phrase_descriptor();
+            }
+            message::DefineDescriptor::DescriptorFileLoaded(Err(e)) => {
+                tracing::warn!("Could not read the chosen descriptor file: {e}");
+                self.phrase.file_error = Some(localized_format!(
+                    "Couldn't open that file. Choose the descriptor's .txt file, for example coincube-jz5sm0xn.txt.",
+                    "No se pudo abrir ese archivo. Elige el archivo .txt del descriptor, por ejemplo coincube-jz5sm0xn.txt."
+                ));
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    /// The phrase plus descriptor restore's apply. The descriptor is accepted
+    /// only when it reads cleanly for this chain, and its keys are matched
+    /// against the phrase recovered on the step before. A Vault the phrase
+    /// holds no keys for still installs; the review says this device can't
+    /// sign for it.
+    fn apply_phrase_restore(&mut self, ctx: &mut Context) -> bool {
+        self.phrase.chain = Some(ctx.bitcoin_config.chain);
+        self.phrase.recovered_signer = ctx.recovered_signer.clone();
+        self.review_phrase_descriptor();
+        let Some(descriptor) = self.phrase.accepted.clone() else {
+            return false;
+        };
+        ctx.descriptor = Some(descriptor);
+        ctx.phrase_descriptor_review = self.phrase.review.clone();
+        ctx.hw_is_used = false;
+        ctx.keychain_keys_recorded = false;
+        true
     }
 
     fn import_wallet_from_backup(
@@ -167,14 +298,17 @@ impl Step for ImportDescriptor {
         self.modal.subscriptions(hws)
     }
 
+    fn load_context(&mut self, ctx: &Context) {
+        if self.phrase_restore {
+            self.phrase.chain = Some(ctx.bitcoin_config.chain);
+            self.phrase.recovered_signer = ctx.recovered_signer.clone();
+            self.review_phrase_descriptor();
+        }
+    }
+
     fn update(&mut self, hws: &mut HardwareWallets, message: Message) -> Task<Message> {
-        if self.phrase_restore
-            && !matches!(
-                &message,
-                Message::DefineDescriptor(message::DefineDescriptor::ImportDescriptor(_))
-            )
-        {
-            return Task::none();
+        if self.phrase_restore {
+            return self.update_phrase_restore(message);
         }
         let task = match message {
             Message::DefineDescriptor(message::DefineDescriptor::ImportDescriptor(desc)) => {
@@ -238,8 +372,11 @@ impl Step for ImportDescriptor {
             self.error = Some(e);
             return false;
         }
+        if self.phrase_restore {
+            return self.apply_phrase_restore(ctx);
+        }
         // Set to true in order to force the registration process to be shown to user.
-        ctx.hw_is_used = !self.phrase_restore;
+        ctx.hw_is_used = true;
         // descriptor forms for import or creation cannot be both empty or filled.
         if let Some(desc) = self.check_descriptor(self.network) {
             ctx.descriptor = Some(desc);
@@ -264,6 +401,7 @@ impl Step for ImportDescriptor {
     }
 
     fn revert(&self, ctx: &mut Context) {
+        ctx.phrase_descriptor_review = None;
         ctx.keys = HashMap::new();
         ctx.keychain_keys_recorded = false;
         ctx.backup = None;
@@ -280,7 +418,10 @@ impl Step for ImportDescriptor {
             return view::phrase_restore_descriptor(
                 progress,
                 &self.imported_descriptor,
-                self.wrong_network,
+                self.phrase.file_name.as_deref(),
+                self.phrase.file_error.as_ref(),
+                self.phrase.refusal.as_ref(),
+                self.phrase.review.as_ref(),
                 self.error.as_ref(),
             );
         }

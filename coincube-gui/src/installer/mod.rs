@@ -264,6 +264,7 @@ mod decrypt;
 mod descriptor;
 mod message;
 pub(crate) mod migration;
+pub(crate) mod phrase_descriptor;
 mod prompt;
 #[cfg(feature = "mcp-proposals")]
 pub(crate) mod proposal;

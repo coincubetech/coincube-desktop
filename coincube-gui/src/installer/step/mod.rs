@@ -128,6 +128,8 @@ pub struct Final {
     restore_done_screen: bool,
     /// Every write has finished and Done waits for Open Cube.
     restored: bool,
+    /// Phrase plus descriptor restore: Done repeats which keys sign here.
+    phrase_review: Option<crate::installer::phrase_descriptor::VaultKeyReview>,
 }
 
 impl Final {
@@ -150,6 +152,7 @@ impl Final {
             connect_vault_outcome: None,
             restore_done_screen: false,
             restored: false,
+            phrase_review: None,
         }
     }
 
@@ -199,6 +202,7 @@ impl Step for Final {
         self.connect_vault_members
             .clone_from(&ctx.connect_vault_members);
         self.connect_vault_timelock_days = ctx.connect_vault_timelock_days;
+        self.phrase_review.clone_from(&ctx.phrase_descriptor_review);
         self.vault_fingerprint = ctx
             .descriptor
             .as_ref()
@@ -408,6 +412,7 @@ impl Step for Final {
                     .as_deref()
                     .unwrap_or(localized_copy("Your Cube")),
                 self.warning.as_ref(),
+                self.phrase_review.as_ref(),
             )
         } else if self.claim_setup {
             view::claim_setup_install(progress, self.generating, self.warning.as_ref())
