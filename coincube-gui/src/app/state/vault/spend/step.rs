@@ -708,29 +708,9 @@ impl DefineSpend {
                     self.warning = Some(error);
                     return Task::none();
                 }
-                let association =
-                    associate_recipients(&self.recipients, &psbt, self.send_max_to_recipient);
-                let mut bound = Vec::new();
-                let mut mismatches = Vec::new();
-                for (row, result) in identities {
-                    let output = association.get(row).copied().flatten();
-                    if let LookupResult::Identified(_, destination) = &result {
-                        if !output.is_some_and(|vout| {
-                            matches!(destination, MatchedDestination::Bitcoin(script)
-                                if script == &psbt.unsigned_tx.output[vout].script_pubkey)
-                        }) {
-                            mismatches.push((row, LookupResult::Tampered));
-                            continue;
-                        }
-                    }
-                    if let Some(vout) = output {
-                        bound.push((vout, result));
-                    }
-                }
-                if !mismatches.is_empty() {
-                    self.record_tampered_destinations(&mismatches);
+                let Some(bound) = self.bind_prepared_recipient_identities(&psbt, identities) else {
                     return Task::none();
-                }
+                };
                 self.recipient_identities =
                     self.lookup_ticket
                         .clone()
@@ -755,6 +735,36 @@ impl DefineSpend {
                 Task::done(Message::View(view::Message::ShowError(err_msg)))
             }
         }
+    }
+
+    fn bind_prepared_recipient_identities(
+        &mut self,
+        psbt: &Psbt,
+        identities: Vec<(usize, LookupResult)>,
+    ) -> Option<Vec<(usize, LookupResult)>> {
+        let association = associate_recipients(&self.recipients, psbt, self.send_max_to_recipient);
+        let mut bound = Vec::new();
+        let mut mismatches = Vec::new();
+        for (row, result) in identities {
+            let output = association.get(row).copied().flatten();
+            if let LookupResult::Identified(_, destination) = &result {
+                if !output.is_some_and(|vout| {
+                    matches!(destination, MatchedDestination::Bitcoin(script)
+                        if script == &psbt.unsigned_tx.output[vout].script_pubkey)
+                }) {
+                    mismatches.push((row, LookupResult::Tampered));
+                    continue;
+                }
+            }
+            if let Some(vout) = output {
+                bound.push((vout, result));
+            }
+        }
+        if !mismatches.is_empty() {
+            self.record_tampered_destinations(&mismatches);
+            return None;
+        }
+        Some(bound)
     }
 
     fn delete_recipient(&mut self, i: usize) {
