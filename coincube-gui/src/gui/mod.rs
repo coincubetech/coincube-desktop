@@ -3786,14 +3786,27 @@ impl GUI {
         &mut self,
         pane_id: pane_grid::Pane,
         tab_id: usize,
+        refresh_when_signed_out: bool,
     ) -> Task<Message> {
-        let refresh = self.overlay_origin(None).is_some_and(|origin| {
-            origin.pane == pane_id
-                && origin.tab_id == tab_id
-                && self.connect_panel(&origin).is_some_and(|account| {
-                    !account.is_authenticated() && !account.is_checking_session()
-                })
-        });
+        let Some(origin) = self.overlay_origin(None) else {
+            return Task::none();
+        };
+        if origin.pane != pane_id || origin.tab_id != tab_id {
+            return Task::none();
+        }
+        let refresh = refresh_when_signed_out
+            && self.connect_panel(&origin).is_some_and(|account| {
+                !account.is_authenticated() && !account.is_checking_session()
+            });
+        if let Some(tab) = self
+            .panes
+            .get_mut(pane_id)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+        {
+            if let tab::State::App(app) = &mut tab.state {
+                app.cache_mut().connect_panel_open = false;
+            }
+        }
         // The Connect control opened it, directly or from its panel.
         let source_id = crate::app::view::nav::shell::CONNECTION_ID;
         let open = self.open_connect_settings_from(
@@ -4620,10 +4633,17 @@ impl GUI {
                     inner.as_ref(),
                     tab::Message::Run(AppMessage::View(
                         crate::app::view::Message::OpenConnectSignIn
+                            | crate::app::view::Message::OpenConnectSwitchAccount
                     ))
                 ) && self.connect_overlay_eligible(pane_id) =>
             {
-                self.open_app_connect_sign_in(pane_id, tab_id)
+                let refresh_when_signed_out = matches!(
+                    inner.as_ref(),
+                    tab::Message::Run(AppMessage::View(
+                        crate::app::view::Message::OpenConnectSignIn
+                    ))
+                );
+                self.open_app_connect_sign_in(pane_id, tab_id, refresh_when_signed_out)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
@@ -4673,11 +4693,17 @@ impl GUI {
             Message::Pane(pane_id, pane::Message::View(pane::ViewMessage::OpenConnectSignIn))
                 if self.connect_overlay_eligible(pane_id) =>
             {
-                self.open_connect_settings(
-                    ConnectSheetSection::Account,
-                    Some(iced::advanced::widget::Id::new("tenshu.connect.sign-in")),
-                    false,
-                )
+                let focus = self.panes.get(pane_id).and_then(|pane| {
+                    let tab = pane.tabs.get(pane.focused_tab)?;
+                    match &tab.state {
+                        tab::State::Home(home) => Some(home.connect_sheet_origin_id()),
+                        tab::State::App(_) => Some(iced::advanced::widget::Id::new(
+                            crate::app::view::nav::shell::CONNECTION_ID,
+                        )),
+                        _ => None,
+                    }
+                });
+                self.open_connect_settings(ConnectSheetSection::Account, focus, false)
             }
             Message::Pane(pane_id, pane::Message::View(pane::ViewMessage::OpenPlanBilling))
                 if self.connect_overlay_eligible(pane_id) =>
