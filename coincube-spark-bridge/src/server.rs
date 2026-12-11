@@ -2426,12 +2426,18 @@ async fn handle_send_payment(
         guard.get(&handle).map(|(_, prepare)| prepare.clone())
     };
     if let Some(invoice) = matched_invoice.as_deref() {
-        if !peeked.as_ref().is_some_and(|prepare| {
-            prepare.token_identifier.is_none()
-                && matches!(&prepare.payment_method, SendPaymentMethod::Bolt11Invoice { invoice_details, .. }
-                    if invoice_details.invoice.bolt11.eq_ignore_ascii_case(invoice))
-        }) {
-            return Response::err(id, ErrorKind::BadRequest, coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH);
+        let Some(prepare) = peeked.as_ref() else {
+            return missing_send_prepare(id, &handle);
+        };
+        let binds = prepare.token_identifier.is_none()
+            && matches!(&prepare.payment_method, SendPaymentMethod::Bolt11Invoice { invoice_details, .. }
+                if invoice_details.invoice.bolt11.eq_ignore_ascii_case(invoice));
+        if !binds {
+            return Response::err(
+                id,
+                ErrorKind::BadRequest,
+                coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH,
+            );
         }
     }
     let sdk = match state.sdk.read().await.clone() {
@@ -2464,13 +2470,14 @@ async fn handle_send_payment(
         return execute_lnurl_send(id, sdk, prepare, params.idempotency_key).await;
     }
 
+    missing_send_prepare(id, &handle)
+}
+
+fn missing_send_prepare(id: u64, handle: &str) -> Response {
     Response::err(
         id,
         ErrorKind::BadRequest,
-        format!(
-            "no pending prepare for handle {} (consumed, expired, or never existed)",
-            handle
-        ),
+        format!("no pending prepare for handle {handle} (consumed, expired, or never existed)"),
     )
 }
 
@@ -5059,7 +5066,7 @@ mod p0_stub_tests {
     }
 
     #[tokio::test]
-    async fn matched_bolt11_refuses_a_different_prepared_invoice_or_rail() {
+    async fn matched_bolt11_checks_the_preparation_before_sending() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(ServerState::new(tx));
         let mut bolt11 = send_prepare();
@@ -5091,10 +5098,27 @@ mod p0_stub_tests {
             ("bolt11".into(), (Instant::now(), bolt11)),
             ("spark".into(), (Instant::now(), send_prepare())),
         ]);
-        for (handle, invoice, expected_kind) in [
-            ("bolt11", "lnbc1replacement", ErrorKind::BadRequest),
-            ("spark", "lnbc1original", ErrorKind::BadRequest),
-            ("bolt11", "LNBC1ORIGINAL", ErrorKind::NotConnected),
+        let mismatch = coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH;
+        for (handle, invoice, expected_kind, expected_message) in [
+            (
+                "bolt11",
+                "lnbc1replacement",
+                ErrorKind::BadRequest,
+                mismatch,
+            ),
+            ("spark", "lnbc1original", ErrorKind::BadRequest, mismatch),
+            (
+                "expired",
+                "lnbc1original",
+                ErrorKind::BadRequest,
+                "no pending prepare for handle expired (consumed, expired, or never existed)",
+            ),
+            (
+                "bolt11",
+                "LNBC1ORIGINAL",
+                ErrorKind::NotConnected,
+                "init must succeed before send_payment",
+            ),
         ] {
             let err = answer(
                 &state,
@@ -5108,12 +5132,7 @@ mod p0_stub_tests {
             )
             .await;
             assert_eq!(err.kind, expected_kind);
-            if expected_kind == ErrorKind::BadRequest {
-                assert_eq!(
-                    err.message,
-                    coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH
-                );
-            }
+            assert_eq!(err.message, expected_message);
         }
         assert!(rx.try_recv().is_err());
     }
