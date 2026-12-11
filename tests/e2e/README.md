@@ -35,9 +35,39 @@ and a fee not exceeding `--max-fee-sats` (500 sats in the example below). From
 the draft's signing view request the 1-of-1 signature from the emulator's
 enrolled Connect signer.
 
+On macOS 14 or later, build the Desktop helper once into a private directory
+and record the printed SHA-256. Grant its app bundle Accessibility and Screen
+& System Audio Recording access under **System Settings → Privacy & Security**.
+It runs as a background helper. Select the bundle with the settings picker.
+Use an English Desktop fixture at 100% zoom with a 1024 × 800 window.
+
+```sh
+tests/e2e/harness/build-desktop-restart-driver "$QA_DESKTOP_DRIVER"
+```
+
+Save the disposable Cube's normal four-digit PIN as a generic password in
+macOS Keychain. Use service `io.coincube.qa.strict-restart.desktop-pin` and the
+profile-bound account printed below. Add the item in Keychain Access so the PIN
+stays out of shell history. Authorize the Keychain read for this QA item during
+setup. The profile must already contain its single ordinary Testnet4 Cube.
+
+```sh
+PYTHONPATH=tests/e2e python3 - "$QA_PROFILE" "$QA_EMAIL" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+from harness.mobile_restart import desktop_pin_account
+
+profile = Path(sys.argv[1]).resolve(strict=True)
+cube, = json.loads((profile / "testnet4/settings.json").read_text())["cubes"]
+print(desktop_pin_account(profile, sys.argv[2], cube["id"]))
+PYTHON
+```
+
 ```sh
 tests/e2e/run --qa-mobile-restart \
   --desktop-app "$QA_APP" --app-sha256 "$QA_APP_BINARY_SHA256" \
+  --desktop-driver "$QA_DESKTOP_DRIVER" --desktop-driver-sha256 "$QA_DESKTOP_DRIVER_SHA256" \
   --profile "$QA_PROFILE" --qa-account "$QA_EMAIL" \
   --adb "$ANDROID_SDK_ROOT/platform-tools/adb" --emulator-binding "$QA_EMULATOR_BINDING" \
   --fingerprint "$QA_SIGNER_FINGERPRINT" \
@@ -64,12 +94,19 @@ Follow the prompts to close the signing view and quit Desktop, then approve
 the request on the emulator after the runner verifies that Desktop is closed
 and that Connect has zero signatures. The runner waits for one bound emulator
 submission while Desktop remains closed and restarts the same Desktop build.
-Unlock the Cube and open the saved proposal in the GUI. Desktop reads back the
-signature when that proposal opens. The runner verifies that the saved draft
-reaches 1/1, independently verifies the signature and checks that Desktop
-consumed its original request reference. It writes a private checkpoint and
-prints the verified draft ID. The runner does not import a PSBT, stage a request
-reference, use a USB phone or broadcast the transaction.
+The helper uses the saved Keychain PIN once, opens the Vault's proposal list
+and opens the unique row matching the draft ID. It recognizes public controls
+from the exact foreground Desktop window in memory and saves no captures. Leave
+the restarted QA window in the foreground during this step. The helper stops
+if its window, expected controls or unique draft cannot be verified.
+`--manual-desktop` is available for an interactive comparison.
+
+Desktop reads back the signature when the proposal opens. The runner verifies
+that the saved draft reaches 1/1, independently verifies the signature and
+checks that Desktop consumed its original request reference. It writes a
+private checkpoint and prints the verified draft ID. Screenshot protection
+stays enabled and the emulator supplies the only signature. The runner leaves
+the draft unbroadcast.
 
 ## Android USB preflight
 
