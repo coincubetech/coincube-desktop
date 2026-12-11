@@ -2615,10 +2615,11 @@ impl Home {
     }
 
     fn open_recovery_service(&mut self, target: RecoveryServiceTarget) -> Task<Message> {
-        if !matches!(
+        if !(matches!(
             self.active_section,
             HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
-        ) || !self.connect_account.is_authenticated()
+        ) || self.app_preferences_open)
+            || !self.connect_account.is_authenticated()
             || !matches!(
                 &self.connect_account.recovery_services,
                 RecoveryServicesState::Ready(rows)
@@ -3727,10 +3728,10 @@ impl Home {
             || session_generation != self.connect_account.session_generation()
             || !self.connect_account.is_authenticated()
             || self.connect_account.user.as_ref().map(|user| user.id) != Some(user_id)
-            || !matches!(
+            || !(matches!(
                 self.active_section,
                 HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
-            )
+            ) || self.app_preferences_open)
             || !matches!(
                 &self.connect_account.recovery_services,
                 RecoveryServicesState::Ready(rows)
@@ -8663,7 +8664,7 @@ const CREATE_BACKUP_LATER_ID: &str = "tenshu.create:backup-later";
 const CREATE_BACKUP_CONTINUE_ID: &str = "tenshu.create:backup-continue";
 
 /// The backup hub: Seed phrase and Recovery Kit as two rows, named and worded
-/// as in Settings › Backup methods. Either or both; each one's screens return
+/// as in Settings › Cube › Backup & protection. Either or both; each one's screens return
 /// here, its row then shows the result, and the footer's Continue writes the
 /// Cube (see [`Home::finish_creation_backup`]).
 ///

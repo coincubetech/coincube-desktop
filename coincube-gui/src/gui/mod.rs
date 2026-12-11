@@ -2197,6 +2197,30 @@ impl GUI {
         was_duress: bool,
         message: crate::app::view::ConnectAccountMessage,
     ) -> Task<Message> {
+        if let crate::app::view::ConnectAccountMessage::OpenRecoveryService(ref target) = message {
+            if matches!(origin.source, tab::PreferencesSource::App(_)) {
+                let matches_origin = self
+                    .panes
+                    .get(origin.pane)
+                    .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == origin.tab_id))
+                    .is_some_and(|tab| match &tab.state {
+                        tab::State::App(app) => {
+                            crate::chain::ChainId::from_api_str(&target.network)
+                                == Some(app.cube_settings().network)
+                                && app.cache().current_cube_server_id == Some(target.cube_id)
+                        }
+                        _ => false,
+                    });
+                if matches_origin {
+                    return self.switch_settings_target(
+                        &origin,
+                        settings_sheet::Area::Cube,
+                        settings_sheet::Section::BackupProtection,
+                        false,
+                    );
+                }
+            }
+        }
         let plan_navigation = matches!(
             &message,
             crate::app::view::ConnectAccountMessage::OpenPlanBilling
@@ -4763,6 +4787,39 @@ impl GUI {
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
                     inner.as_ref(),
+                    tab::Message::Run(AppMessage::View(crate::app::view::Message::Menu(
+                        crate::app::menu::Menu::Cube(crate::app::menu::CubeSubMenu::Settings(
+                            crate::app::menu::CubeSettingsOption::Recovery
+                        ))
+                    )))
+                ) =>
+            {
+                self.open_cube_backup_from_tab(pane_id, tab_id, None)
+            }
+            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
+                if matches!(
+                    inner.as_ref(),
+                    tab::Message::AppAsync(_, nested)
+                        if matches!(
+                            nested.as_ref(),
+                            tab::Message::Run(AppMessage::View(crate::app::view::Message::Menu(
+                                crate::app::menu::Menu::Cube(
+                                    crate::app::menu::CubeSubMenu::Settings(
+                                        crate::app::menu::CubeSettingsOption::Recovery
+                                    )
+                                )
+                            )))
+                        )
+                ) =>
+            {
+                let tab::Message::AppAsync(generation, _) = *inner else {
+                    unreachable!();
+                };
+                self.open_cube_backup_from_tab(pane_id, tab_id, Some(generation))
+            }
+            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
+                if matches!(
+                    inner.as_ref(),
                     tab::Message::LockCubeToLauncher
                         | tab::Message::LockCube
                         | tab::Message::LockCubeToDelete
@@ -5333,6 +5390,15 @@ impl GUI {
         focus: Option<iced::advanced::widget::Id>,
         area: Option<settings_sheet::Area>,
     ) -> Task<Message> {
+        self.open_settings_sheet_at_section(focus, area, None)
+    }
+
+    fn open_settings_sheet_at_section(
+        &mut self,
+        focus: Option<iced::advanced::widget::Id>,
+        area: Option<settings_sheet::Area>,
+        section: Option<settings_sheet::Section>,
+    ) -> Task<Message> {
         let Some(origin) = self.overlay_origin(focus) else {
             return Task::none();
         };
@@ -5342,7 +5408,7 @@ impl GUI {
         let capabilities = self.settings_capabilities(&origin);
         self.clear_settings_sheet();
         let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
-        let sheet = settings_sheet::SettingsSheet::open_at_with_capabilities(
+        let mut sheet = settings_sheet::SettingsSheet::open_at_with_capabilities(
             origin.clone(),
             place,
             &mut self.settings.memory,
@@ -5350,6 +5416,9 @@ impl GUI {
             capabilities,
             diagnostics,
         );
+        if let Some(target_section) = section {
+            sheet.select_section(target_section);
+        }
         let opened_area = sheet.area;
         let opened_section = sheet.section;
         self.settings.sheet = Some(sheet);
@@ -5370,6 +5439,53 @@ impl GUI {
             Task::none()
         };
         Task::batch([focus_task, enter_task])
+    }
+
+    fn open_cube_backup_from_tab(
+        &mut self,
+        pane_id: pane_grid::Pane,
+        tab_id: usize,
+        generation: Option<u64>,
+    ) -> Task<Message> {
+        let Some(tab) = self
+            .panes
+            .get(pane_id)
+            .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
+        else {
+            return Task::none();
+        };
+        if !matches!(tab.state, tab::State::App(_)) {
+            return Task::none();
+        }
+        if let Some(expected_gen) = generation {
+            if tab.app_generation_token() != Some(expected_gen) {
+                return Task::none();
+            }
+        }
+        let Some(origin) = self.overlay_origin(None) else {
+            return Task::none();
+        };
+        if origin.pane != pane_id || origin.tab_id != tab_id {
+            return Task::none();
+        }
+        if self
+            .settings
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.origin.pane == pane_id && sheet.origin.tab_id == tab_id)
+        {
+            return self.switch_settings_target(
+                &origin,
+                settings_sheet::Area::Cube,
+                settings_sheet::Section::BackupProtection,
+                false,
+            );
+        }
+        self.open_settings_sheet_at_section(
+            None,
+            Some(settings_sheet::Area::Cube),
+            Some(settings_sheet::Section::BackupProtection),
+        )
     }
 
     fn close_settings_sheet(&mut self) -> Task<Message> {

@@ -3754,3 +3754,245 @@ mod cube_area_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod deep_link_tests {
+    use super::*;
+    use crate::app::{
+        menu::{CubeSettingsOption, CubeSubMenu, Menu},
+        state::connect::account::RecoveryServiceTarget,
+        view::{ConnectAccountMessage, Message as ViewMessage},
+        Message as AppMessage,
+    };
+    use crate::dir::CoincubeDirectory;
+    use crate::gui::{pane, tab, Config, GlobalCache, Message, ZoomState, GUI};
+
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let _guard = rt.enter();
+                let path = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                body(&path);
+                std::fs::remove_dir_all(&path).ok();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn gui_with_app(
+        path: &std::path::Path,
+        app: crate::app::App,
+    ) -> (GUI, iced::widget::pane_grid::Pane) {
+        let pane = pane::Pane::new_with_tab(tab::State::App(app));
+        let (panes, pane_id) = iced::widget::pane_grid::State::new(pane);
+        let gui = GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(CoincubeDirectory::new(path.to_path_buf()), None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            settings: Default::default(),
+            preferences: super::super::unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: super::super::worldview::Sharing::default(),
+        };
+        (gui, pane_id)
+    }
+
+    fn backup_menu_message() -> ViewMessage {
+        ViewMessage::Menu(Menu::Cube(CubeSubMenu::Settings(
+            CubeSettingsOption::Recovery,
+        )))
+    }
+
+    #[test]
+    fn sidebar_backup_row_opens_backup_and_protection() {
+        with_runtime("cdsk66-sidebar-backup-row", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            // Sidebar Backup & protection row emits Menu(Cube(Settings(Recovery))).
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(backup_menu_message())),
+                ),
+            )));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("sidebar Backup & protection must open Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+            // The background Cube page stays on Overview (never navigates to legacy Settings).
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert_eq!(
+                    app.current_menu_for_test(),
+                    &Menu::Cube(CubeSubMenu::Overview)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn backup_attention_row_opens_backup_and_protection() {
+        with_runtime("cdsk66-backup-attention-row", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().current_cube_backed_up = false;
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            // The sidebar attention row ("Backup not confirmed · Review") emits
+            // Menu(Cube(Settings(Recovery))).
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(backup_menu_message())),
+                ),
+            )));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("backup attention row must open Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn open_backup_links_open_backup_and_protection() {
+        with_runtime("cdsk66-open-backup-links", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, _pane_id) = gui_with_app(path, app);
+
+            // From Cube › Data & exports: "Open Backup & protection" switches inside Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::DataExports,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::DataExports
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                backup_menu_message(),
+            ))));
+            let sheet = gui.settings.sheet.as_ref().expect("Settings stays open");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+
+            // From Vault › Data & exports: "Open Backup & protection" switches to Cube › Backup & protection.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::VaultDataExports,
+                ))),
+            );
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Vault);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::VaultDataExports
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                backup_menu_message(),
+            ))));
+            let sheet = gui.settings.sheet.as_ref().expect("Settings stays open");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn connect_recovery_services_opens_backup_and_protection() {
+        with_runtime("cdsk66-connect-recovery-services", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
+            app.cache_mut().connect_authenticated = true;
+            app.cache_mut().current_cube_server_id = Some(42);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            let generation = gui.panes.get(pane_id).unwrap().tabs[0]
+                .app_generation_token()
+                .expect("live App generation");
+
+            // 1. Inside an open Cube's Settings › Connect › Recovery services: opening
+            // this Cube switches directly to Settings › Cube › Backup & protection.
+            drop(gui.open_connect_settings(ConnectSheetSection::RecoveryServices, None, false));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Connect);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::RecoveryServices
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    RecoveryServiceTarget {
+                        cube_id: 42,
+                        network: "mainnet".to_owned(),
+                    },
+                )),
+            ))));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Connect › Recovery services switches to Cube › Backup & protection");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+            drop(gui.close_settings_sheet());
+
+            // 2. Launcher RunToRecovery / unlock handoff arrives as AppAsync(gen, Menu(Recovery))
+            // and opens Settings › Cube › Backup & protection, while a stale generation is ignored.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::AppAsync(
+                        generation + 1,
+                        Box::new(tab::Message::Run(AppMessage::View(backup_menu_message()))),
+                    ),
+                ),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "stale generation recovery handoff must be ignored"
+            );
+
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::AppAsync(
+                        generation,
+                        Box::new(tab::Message::Run(AppMessage::View(backup_menu_message()))),
+                    ),
+                ),
+            )));
+            let sheet =
+                gui.settings.sheet.as_ref().expect(
+                    "RunToRecovery handoff must open Settings › Cube › Backup & protection",
+                );
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+}

@@ -27,7 +27,7 @@ use crate::services::fiat::{
 };
 use crate::services::unlock;
 
-/// State for the recovery phrase flow under Settings › Backup › Advanced:
+/// State for the recovery phrase flow under Settings › Cube › Backup & protection › Advanced:
 /// the warning, the Cube PIN (or the passkey), the words, a check that asks
 /// for three of them, then done.
 ///
