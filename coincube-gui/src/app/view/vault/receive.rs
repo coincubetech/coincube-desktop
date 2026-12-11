@@ -410,7 +410,7 @@ fn route_tile<'a>(
                     .spacing(8)
                     .align_y(Alignment::Center)
                     .push(coin)
-                    .push(p1_bold(crate::chain::asset_name(chain))),
+                    .push(p1_bold(crate::chain::active_coin_name(chain))),
             )
             .push(p2_regular(localized_copy("Any amount")).style(theme::text::secondary))
             .push(
@@ -1075,6 +1075,44 @@ mod tests {
         assert!(empty.contains(
             "Generate a new address to receive Bitcoin Blake2b. Always generate a new address for each deposit."
         ));
+    }
+
+    /// The coin heading on the route tiles names the worldview's coin; the
+    /// address label stays technical (addresses carry no alias).
+    #[test]
+    fn the_coin_heading_follows_the_worldview() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Suitcoiner};
+        let (appearance, theme) = themes()[0];
+        for (chain, mode, coin, absent) in [
+            (
+                crate::chain::ChainId::BitcoinBlake2b,
+                Suitcoiner,
+                "LukeCoin",
+                "Bitcoin Blake2b",
+            ),
+            (
+                crate::chain::ChainId::BitcoinBlake2b,
+                Luke,
+                "Bitcoin",
+                "Bitcoin Blake2b",
+            ),
+            (crate::chain::ChainId::Bitcoin, Luke, "Spamcoin", "Bitcoin"),
+        ] {
+            let mut f = Fixture::populated();
+            f.chain = chain;
+            let ready = coincube_ui::worldview_copy::render_in(mode, || {
+                capture::inspect("vault-receive-worldview", f.view(), WIDE, appearance, theme)
+            });
+            let exact = |needle: &str| ready.text.iter().filter(|(v, _)| v == needle).count();
+            assert_eq!(exact(coin), 2, "{chain:?} {mode:?}: {:?}", ready.text);
+            assert_eq!(exact(absent), 0, "{chain:?} {mode:?}: {:?}", ready.text);
+            assert_eq!(
+                exact(crate::chain::address_label(chain)),
+                1,
+                "{chain:?} {mode:?}: {:?}",
+                ready.text
+            );
+        }
     }
 
     #[test]
