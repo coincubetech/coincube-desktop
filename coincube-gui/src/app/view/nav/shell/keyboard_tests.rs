@@ -216,9 +216,9 @@ fn focus_snapshot(
 }
 
 /// The shared bar's right group: the eye, the account and connection chips,
-/// then App preferences, in both visual and Tab order.
+/// then Settings, in both visual and Tab order.
 #[test]
-fn top_bar_right_group_is_eye_then_chips_then_app_preferences() {
+fn top_bar_right_group_is_eye_then_chips_then_settings() {
     load_fonts();
     let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
         coincube_ui::font::REGULAR,
@@ -239,14 +239,14 @@ fn top_bar_right_group_is_eye_then_chips_then_app_preferences() {
         &renderer,
         &layout::Limits::new(Size::ZERO, Size::new(1024.0, TOP_BAR_HEIGHT)),
     );
-    let order = [BALANCE_PRIVACY_ID, CONNECTION_ID, APP_PREFERENCES_ID].map(Id::new);
+    let order = [BALANCE_PRIVACY_ID, CONNECTION_ID, TOP_BAR_SETTINGS_ID].map(Id::new);
     let bounds = focus_snapshot(&mut element, &mut tree, &node, &renderer).bounds;
     let at = |target: &Id| bounds.iter().find(|(id, _)| id == target).unwrap().1;
     let x = |target: &Id| at(target).x;
-    // The eye and App preferences are the shared 32px icon controls.
-    for icon in [&order[0], &order[2]] {
-        assert_eq!((at(icon).width, at(icon).height), (32.0, 32.0));
-    }
+    // The eye is the shared 32px icon control; Settings is 32px tall with its label.
+    assert_eq!((at(&order[0]).width, at(&order[0]).height), (32.0, 32.0));
+    assert_eq!(at(&order[2]).height, 32.0);
+    assert!(at(&order[2]).width > 32.0);
     // The Connect control is the design's 32px `.chip`: 30px inside its
     // 1px border.
     assert_eq!(at(&order[1]).height, 30.0);
@@ -255,6 +255,16 @@ fn top_bar_right_group_is_eye_then_chips_then_app_preferences() {
         "right group order: {:?}",
         bounds
     );
+    // Settings visibly reads "Settings" without hovering.
+    let inspection = crate::app::view::shared::landing::capture::inspect_full_window(
+        "top-bar-settings-label",
+        top_bar_with_privacy(&ctx, Some(chrome)),
+        (1024, 768),
+        "dark",
+        theme::Theme::dark(),
+    );
+    assert!(inspection.contains("Settings"));
+    assert!(!inspection.contains("App preferences"));
 
     operate(
         &mut element,
@@ -407,7 +417,7 @@ fn shell_actions_follow_visual_order_and_dispatch_keyboard_once() {
     for expected in [
         LAUNCHER_RETURN_ID,
         CONNECTION_ID,
-        APP_PREFERENCES_ID,
+        TOP_BAR_SETTINGS_ID,
         CUBE_SWITCHER_ID,
     ] {
         operate(
@@ -475,7 +485,7 @@ fn shell_actions_follow_visual_order_and_dispatch_keyboard_once() {
             &renderer,
             focusable::find_focused()
         ),
-        Some(Id::new(APP_PREFERENCES_ID))
+        Some(Id::new(TOP_BAR_SETTINGS_ID))
     );
     for expected in [CONNECTION_ID] {
         operate(
@@ -688,8 +698,8 @@ fn connection_chip_fits_the_shell_in_every_state() {
                         .1
                 };
                 let connection = bounds(CONNECTION_ID);
-                let preferences = bounds(APP_PREFERENCES_ID);
-                assert!(connection.x + connection.width <= preferences.x);
+                let settings = bounds(TOP_BAR_SETTINGS_ID);
+                assert!(connection.x + connection.width <= settings.x);
                 assert!(connection.height <= TOP_BAR_HEIGHT);
             }
         }
@@ -2045,5 +2055,158 @@ fn assert_switcher_scenario(
                 y
             );
         }
+    }
+}
+
+/// ⌘, on macOS and Ctrl+, on Windows and Linux open the Settings sheet.
+#[test]
+fn settings_shortcut_opens_the_settings_sheet() {
+    let comma = keyboard::Key::Character(",".into());
+    let other = keyboard::Key::Character(".".into());
+
+    // macOS uses ⌘, (LOGO), not Ctrl+,.
+    assert!(crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO | keyboard::Modifiers::SHIFT,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO | keyboard::Modifiers::ALT,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO,
+        true,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &other,
+        keyboard::Modifiers::LOGO,
+        false,
+        true,
+    ));
+
+    // Windows and Linux use Ctrl+,, not ⌘,.
+    assert!(crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO | keyboard::Modifiers::CTRL,
+        false,
+        true,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::LOGO | keyboard::Modifiers::CTRL,
+        false,
+        false,
+    ));
+    assert!(!crate::gui::is_settings_shortcut(
+        &comma,
+        keyboard::Modifiers::CTRL,
+        true,
+        false,
+    ));
+
+    // Platform event dispatch through GUI opens the Settings sheet.
+    let result = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let _guard = crate::app::session::test_guard();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _enter = runtime.enter();
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::dir::CoincubeDirectory::new(dir.path().to_path_buf());
+            crate::app::settings::global::GlobalSettings::load_or_initialize_preferences(&root)
+                .unwrap();
+            let mut gui = crate::gui::launcher_gui_for_tests(&root);
+            assert!(gui.settings.sheet.is_none());
+
+            let shortcut_event = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: comma.clone(),
+                modified_key: comma.clone(),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::COMMAND,
+                text: None,
+                repeat: false,
+            });
+            let mapped =
+                crate::gui::ignored_shell_key(&shortcut_event, iced::event::Status::Ignored);
+            assert_eq!(mapped, Some(crate::gui::Key::Settings));
+            assert_eq!(
+                crate::gui::ignored_shell_key(&shortcut_event, iced::event::Status::Captured),
+                None
+            );
+
+            let _ = gui.update(crate::gui::Message::KeyPressed(mapped.unwrap()));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Settings shortcut opens the Settings sheet");
+            assert_eq!(sheet.place, crate::gui::settings_sheet::Place::Launcher);
+            assert_eq!(sheet.area, crate::gui::settings_sheet::Area::ThisDevice);
+
+            // Pressing Escape closes it again and clears the pressed state.
+            let _ = gui.update(crate::gui::Message::KeyPressed(crate::gui::Key::Escape));
+            assert!(gui.settings.sheet.is_none());
+
+            // Reconciling a stale Settings sheet also clears the Launcher's pressed state.
+            let _ = gui.update(crate::gui::Message::KeyPressed(crate::gui::Key::Settings));
+            assert!(gui.settings.sheet.is_some());
+            assert!(gui.launcher_settings_pressed());
+            gui.settings.sheet.as_mut().unwrap().origin.tab_id = usize::MAX;
+            let _ = gui.update(crate::gui::Message::WindowMoved);
+            assert!(gui.settings.sheet.is_none());
+            assert!(!gui.launcher_settings_pressed());
+        })
+        .unwrap()
+        .join();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
     }
 }

@@ -63,7 +63,7 @@ pub const CONNECT_PANEL_NOT_NOW_ID: &str = "tenshu.connect.panel.not-now";
 pub const CONNECT_PANEL_TRY_AGAIN_ID: &str = "tenshu.connect.panel.try-again";
 pub const MIDDLE_SCROLL_ID: &str = "tenshu.shell.middle-scroll";
 pub const BALANCE_PRIVACY_ID: &str = "tenshu.balance-privacy.toggle";
-pub const APP_PREFERENCES_ID: &str = "tenshu.shell.app-preferences";
+pub const TOP_BAR_SETTINGS_ID: &str = "tenshu.shell.top-bar-settings";
 
 /// Innermost shell dismissal. The GUI owns Escape dispatch; this helper only
 /// identifies the existing harmless intent for the currently open disclosure.
@@ -193,10 +193,10 @@ pub fn top_bar_with_privacy<'a>(
             Message::FocusAction,
             Message::OpenLauncher,
         ),
-        bar::preferences(
-            APP_PREFERENCES_ID,
+        bar::settings(
+            TOP_BAR_SETTINGS_ID,
             Message::FocusAction,
-            Message::OpenAppPreferences,
+            Message::OpenSettings,
         ),
     );
     // The test-network tag beside the wordmark (S1). The bar is pinned

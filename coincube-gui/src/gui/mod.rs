@@ -20,7 +20,7 @@ mod about;
 mod cache;
 mod diagnostics;
 pub mod pane;
-mod settings_sheet;
+pub(crate) mod settings_sheet;
 pub mod tab;
 mod worldview;
 
@@ -1141,7 +1141,7 @@ pub struct GUI {
     preferences_sheet: Option<PreferencesSheet>,
     connect_sheet: Option<ConnectSheet>,
     /// The unified Settings sheet and the area it last showed per place.
-    settings: settings_sheet::SettingsState,
+    pub(crate) settings: settings_sheet::SettingsState,
     preferences: PreferencesOwner,
     zoom: ZoomState,
     worldview_sharing: worldview::Sharing,
@@ -1181,6 +1181,7 @@ pub enum Key {
     Tab(bool),
     Escape,
     Zoom(ZoomStep),
+    Settings,
 }
 
 #[derive(Debug)]
@@ -1273,9 +1274,28 @@ fn is_user_input(event: &Event) -> bool {
     )
 }
 
+/// Whether a key-press matches the Settings shortcut: ⌘, on macOS, Ctrl+, on
+/// Windows and Linux.
+pub(crate) fn is_settings_shortcut(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    repeat: bool,
+    macos: bool,
+) -> bool {
+    if repeat || modifiers.alt() || modifiers.shift() {
+        return false;
+    }
+    let primary = if macos {
+        modifiers.logo() && !modifiers.control()
+    } else {
+        modifiers.control() && !modifiers.logo()
+    };
+    primary && matches!(key, keyboard::Key::Character(ch) if ch.as_str() == ",")
+}
+
 /// Only keys the focused widget declined belong to the GUI shell. Captured
 /// Escape remains with text fields and modal content.
-fn ignored_shell_key(event: &Event, status: event::Status) -> Option<Key> {
+pub(crate) fn ignored_shell_key(event: &Event, status: event::Status) -> Option<Key> {
     if !matches!(status, event::Status::Ignored) {
         return None;
     }
@@ -1290,6 +1310,14 @@ fn ignored_shell_key(event: &Event, status: event::Status) -> Option<Key> {
             repeat: false,
             ..
         }) => Some(Key::Escape),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        }) if is_settings_shortcut(key, *modifiers, *repeat, cfg!(target_os = "macos")) => {
+            Some(Key::Settings)
+        }
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character(key),
             modifiers,
@@ -1333,6 +1361,12 @@ fn route_guarded_tab_result(
             return Message::Pane(
                 pane_id,
                 pane::Message::tab(tab_id, tab::Message::OpenAppPreferences(source)),
+            );
+        }
+        tab::Message::OpenSettings(source) => {
+            return Message::Pane(
+                pane_id,
+                pane::Message::tab(tab_id, tab::Message::OpenSettings(source)),
             );
         }
         tab::Message::GlobalSettingsChanged => pane::ViewMessage::GlobalSettingsChanged,
@@ -1817,13 +1851,19 @@ impl GUI {
         }
     }
 
-    /// Mark the Launcher under an open App preferences sheet so its top-bar
-    /// entry draws as current; every other Launcher draws it at rest.
+    /// Mark the Launcher under an open Settings or App preferences sheet so its
+    /// top-bar entry draws as current; every other Launcher draws it at rest.
     fn publish_preferences_sheet(&mut self) {
         let origin = self
-            .preferences_sheet
+            .settings
+            .sheet
             .as_ref()
-            .map(|sheet| (sheet.origin.pane, sheet.origin.tab_id));
+            .map(|sheet| (sheet.origin.pane, sheet.origin.tab_id))
+            .or_else(|| {
+                self.preferences_sheet
+                    .as_ref()
+                    .map(|sheet| (sheet.origin.pane, sheet.origin.tab_id))
+            });
         for (pane_id, pane) in self.panes.iter_mut() {
             for tab in &mut pane.tabs {
                 if let tab::State::Home(home) = &mut tab.state {
@@ -2999,6 +3039,7 @@ impl GUI {
             .is_some_and(|sheet| !self.overlay_origin_is_current(&sheet.origin))
         {
             self.settings.sheet = None;
+            self.publish_preferences_sheet();
         }
         if self
             .preferences_sheet
@@ -3878,7 +3919,7 @@ impl GUI {
         }
         let focus = Some(iced::advanced::widget::Id::new(match source {
             tab::PreferencesSource::Home => "tenshu.launcher.catalog:control:settings",
-            tab::PreferencesSource::App(_) => crate::app::view::nav::shell::APP_PREFERENCES_ID,
+            tab::PreferencesSource::App(_) => crate::app::view::nav::shell::TOP_BAR_SETTINGS_ID,
         }));
         let Some(origin) = self.overlay_origin(focus) else {
             return Task::none();
@@ -4595,6 +4636,7 @@ impl GUI {
             Message::KeyPressed(Key::Tab(shift)) => self.move_keyboard_focus(shift),
             Message::KeyPressed(Key::Zoom(step)) => self.apply_zoom_shortcut(step),
             Message::KeyPressed(Key::Escape) => self.apply_escape_shortcut(),
+            Message::KeyPressed(Key::Settings) => self.apply_settings_shortcut(),
             Message::Fiat(FiatMessage::GetPriceResult(price)) => {
                 self.apply_fiat_price_result(price)
             }
@@ -4707,6 +4749,14 @@ impl GUI {
                     unreachable!();
                 };
                 self.open_app_preferences(pane_id, tab_id, source)
+            }
+            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
+                if matches!(inner.as_ref(), tab::Message::OpenSettings(_)) =>
+            {
+                let tab::Message::OpenSettings(source) = *inner else {
+                    unreachable!();
+                };
+                self.open_settings_from_tab(pane_id, tab_id, source)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
@@ -5164,15 +5214,54 @@ impl GUI {
         }
     }
 
+    fn apply_settings_shortcut(&mut self) -> Task<Message> {
+        if let Some(sheet) = &self.settings.sheet {
+            if self.overlay_origin_is_current(&sheet.origin) {
+                return Task::none();
+            }
+            self.settings.sheet = None;
+            self.publish_preferences_sheet();
+        }
+        let focus = self
+            .overlay_origin(None)
+            .map(|origin| Self::settings_button_focus_id(origin.source));
+        self.open_settings_sheet(focus)
+    }
+
+    fn settings_button_focus_id(source: tab::PreferencesSource) -> iced::advanced::widget::Id {
+        iced::advanced::widget::Id::new(match source {
+            tab::PreferencesSource::Home => "tenshu.launcher.catalog:control:settings",
+            tab::PreferencesSource::App(_) => crate::app::view::nav::shell::TOP_BAR_SETTINGS_ID,
+        })
+    }
+
+    fn open_settings_from_tab(
+        &mut self,
+        pane_id: pane_grid::Pane,
+        tab_id: usize,
+        source: tab::PreferencesSource,
+    ) -> Task<Message> {
+        let current_source = self.panes.get(pane_id).and_then(|pane| {
+            pane.tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .and_then(tab::Tab::preferences_source)
+        });
+        if current_source != Some(source) {
+            return Task::none();
+        }
+        let focus = Some(Self::settings_button_focus_id(source));
+        let Some(origin) = self.overlay_origin(focus.clone()) else {
+            return Task::none();
+        };
+        if origin.pane != pane_id || origin.tab_id != tab_id || origin.source != source {
+            return Task::none();
+        }
+        self.open_settings_sheet(focus)
+    }
+
     /// Opens Settings over the visible launcher or Cube, on the area last
     /// shown there. `focus` is refocused when the sheet closes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Settings button (next piece) is the first non-test caller"
-        )
-    )]
     fn open_settings_sheet(&mut self, focus: Option<iced::advanced::widget::Id>) -> Task<Message> {
         let Some(origin) = self.overlay_origin(focus) else {
             return Task::none();
@@ -5182,12 +5271,12 @@ impl GUI {
         };
         drop(self.close_connect_sheet());
         self.preferences_sheet = None;
-        self.publish_preferences_sheet();
         self.settings.sheet = Some(settings_sheet::SettingsSheet::open(
             origin,
             place,
             &mut self.settings.memory,
         ));
+        self.publish_preferences_sheet();
         iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
             iced::advanced::widget::Id::new(settings_sheet::CLOSE_ID),
         ))
@@ -5197,6 +5286,7 @@ impl GUI {
         let Some(sheet) = self.settings.sheet.take() else {
             return Task::none();
         };
+        self.publish_preferences_sheet();
         if self.overlay_origin_is_current(&sheet.origin) {
             if let Some(focus) = sheet.origin.focus {
                 return iced_runtime::task::widget(
@@ -5213,6 +5303,7 @@ impl GUI {
         };
         if !self.overlay_origin_is_current(&sheet.origin) {
             self.settings.sheet = None;
+            self.publish_preferences_sheet();
             return Task::none();
         }
         let Some(sheet) = &mut self.settings.sheet else {
@@ -5416,6 +5507,24 @@ pub fn compose_overlay<'a, M: 'a>(
 
 #[cfg(test)]
 mod connect_sheet_followup_tests;
+
+#[cfg(test)]
+pub(crate) fn launcher_gui_for_tests(root: &CoincubeDirectory) -> GUI {
+    app_preferences_sheet_tests::launcher_gui(root)
+}
+
+#[cfg(test)]
+impl GUI {
+    pub(crate) fn launcher_settings_pressed(&self) -> bool {
+        let Some((_, pane)) = self.visible_pane() else {
+            return false;
+        };
+        match pane.tabs.get(pane.focused_tab).map(|tab| &tab.state) {
+            Some(tab::State::Home(home)) => home.app_preferences_open,
+            _ => false,
+        }
+    }
+}
 
 #[cfg(test)]
 mod app_preferences_sheet_tests {
