@@ -175,6 +175,7 @@ impl From<commands::CommandError> for Error {
             | commands::CommandError::RecoveryNotAvailable
             | commands::CommandError::OutpointNotRecoverable(..)
             | commands::CommandError::ExternalChangeNotAllowed
+            | commands::CommandError::ExposedDestination
             | commands::CommandError::SignatureForDifferentTransaction
             | commands::CommandError::FeeCeilingExceeded
             | commands::CommandError::FeeRateExceeded
