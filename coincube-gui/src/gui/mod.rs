@@ -5343,7 +5343,8 @@ impl GUI {
             .iter()
             .find(|tab| tab.id == origin.tab_id)?;
         match &tab.state {
-            tab::State::App(app) => Some(app.cache().connect_stream_status),
+            tab::State::App(app) => Some(app.cache().connect_stream_status)
+                .filter(crate::app::ConnectionStatus::is_visible),
             tab::State::Home(home) => {
                 let home_email = home
                     .connect_account
