@@ -1,0 +1,951 @@
+//! "Recovery phrase plus Vault descriptor", signed out (CDSK-6).
+//!
+//! Synthetic phrases, keys and datadirs only: no device, no real credentials,
+//! no OS keychain. The full-install tests drive the real installer steps and
+//! the production `install_local_wallet` through `Installer::update`, with two
+//! local mock servers: an Esplora backend for the daemon check, and a Connect
+//! server that records every request so the tests can prove there are none.
+//! The node steps (bitcoind type, internal bitcoind, node definition) are the
+//! existing, unchanged steps; these tests set the Esplora backend those steps
+//! would have chosen and continue from the Cube name step.
+// The session slot is process-global; tests that reach the Cube writer hold
+// `session::test_guard()` for their whole body, across `.await`.
+#![allow(clippy::await_holding_lock)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::str::FromStr;
+
+use super::*;
+use crate::chain::ChainId;
+use crate::installer::phrase_descriptor::{DescriptorRefusal, VaultKeyReview};
+use coincube_core::{
+    descriptors::{CoincubeDescriptor, CoincubePolicy, PathInfo},
+    miniscript::{bitcoin::bip32::DerivationPath, descriptor::DescriptorPublicKey},
+    signer::MasterSigner,
+};
+use httpmock::prelude::*;
+
+const DESCRIPTOR: &str = concat!(
+    "wsh(andor(pk([aabbccdd]xpub68JJTXc1MWK8KLW4HGLXZBJknja7kDUJuFHnM424LbziEXsfkh1WQCiEjjHw4z",
+    "LqSUm4rvhgyGkkuRowE9tCJSgt3TQB5J3SKAbZ2SdcKST/<0;1>/*),older(10000),pk([aabbccdd]xpub68JJT",
+    "Xc1MWK8PEQozKsRatrUHXKFNkD1Cb1BuQU9Xr5moCv87anqGyXLyUd4KpnDyZgo3gz4aN1r3NiaoweFW8Uut",
+    "BsBbgKHzaD5HkTkifK/<0;1>/*)))#3xh8xmhn"
+);
+
+const PIN: &str = "2468";
+const CUBE_NAME: &str = "Family savings";
+/// About a year of blocks: the synthetic Vaults' recovery timelock.
+const TIMELOCK: u16 = 52560;
+const MAINNET_GENESIS: &str = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+
+// ---------------------------------------------------------------- fixtures
+
+/// The phrase the person types. Synthetic, fixed entropy.
+fn phrase() -> coincube_core::bip39::Mnemonic {
+    coincube_core::bip39::Mnemonic::from_entropy(&[7; 16]).unwrap()
+}
+
+fn signer_from(
+    mnemonic: &coincube_core::bip39::Mnemonic,
+    network: Network,
+) -> crate::signer::Signer {
+    crate::signer::Signer::new(MasterSigner::from_str(network, &mnemonic.to_string()).unwrap())
+}
+
+/// Another signer's seed: never typed into this device.
+fn other_signer(seed: u8, network: Network) -> crate::signer::Signer {
+    signer_from(
+        &coincube_core::bip39::Mnemonic::from_entropy(&[seed; 16]).unwrap(),
+        network,
+    )
+}
+
+/// `[fingerprint/path]xpub/<0;1>/*` for `signer` at `path` (no leading `m/`).
+fn key(signer: &crate::signer::Signer, path: &str) -> DescriptorPublicKey {
+    let xpub = signer.get_extended_pubkey(&DerivationPath::from_str(&format!("m/{path}")).unwrap());
+    DescriptorPublicKey::from_str(&format!(
+        "[{}/{}]{}/<0;1>/*",
+        signer.fingerprint(),
+        path,
+        xpub
+    ))
+    .unwrap()
+}
+
+fn vault(primary: PathInfo, recovery: PathInfo) -> CoincubeDescriptor {
+    CoincubeDescriptor::new(
+        CoincubePolicy::new_legacy(primary, BTreeMap::from([(TIMELOCK, recovery)])).unwrap(),
+    )
+}
+
+/// A single-key Vault: the phrase's key spends, and its recovery key spends
+/// alone after the timelock.
+fn single_key_vault(network: Network) -> CoincubeDescriptor {
+    let me = signer_from(&phrase(), network);
+    vault(
+        PathInfo::Single(key(&me, "48'/0'/0'/2'")),
+        PathInfo::Single(key(&me, "48'/0'/1'/2'")),
+    )
+}
+
+/// A 2-of-3 multisig with a timelocked recovery path. The phrase holds key A
+/// and the recovery key; B and C belong to other signers.
+fn two_of_three_timelock_vault() -> CoincubeDescriptor {
+    let me = signer_from(&phrase(), Network::Bitcoin);
+    let b = other_signer(11, Network::Bitcoin);
+    let c = other_signer(12, Network::Bitcoin);
+    vault(
+        PathInfo::Multi(
+            2,
+            vec![
+                key(&me, "48'/0'/0'/2'"),
+                key(&b, "48'/0'/0'/2'"),
+                key(&c, "48'/0'/0'/2'"),
+            ],
+        ),
+        PathInfo::Single(key(&me, "48'/0'/1'/2'")),
+    )
+}
+
+/// A 2-of-3 whose keys all belong to other signers.
+fn unmatched_vault() -> CoincubeDescriptor {
+    let b = other_signer(11, Network::Bitcoin);
+    let c = other_signer(12, Network::Bitcoin);
+    let d = other_signer(13, Network::Bitcoin);
+    vault(
+        PathInfo::Multi(
+            2,
+            vec![
+                key(&b, "48'/0'/0'/2'"),
+                key(&c, "48'/0'/0'/2'"),
+                key(&d, "48'/0'/0'/2'"),
+            ],
+        ),
+        PathInfo::Single(key(&b, "48'/0'/1'/2'")),
+    )
+}
+
+fn address_zero(descriptor: &CoincubeDescriptor, network: Network) -> String {
+    descriptor
+        .receive_descriptor()
+        .derive(
+            coincube_core::miniscript::bitcoin::bip32::ChildNumber::from_normal_idx(0).unwrap(),
+            &coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::verification_only(),
+        )
+        .address(network)
+        .to_string()
+}
+
+/// A Connect client pointed at `server`, signed in. The installer must drop it.
+fn connect_client(server: &MockServer) -> crate::services::coincube::CoincubeClient {
+    let mut client = crate::services::coincube::CoincubeClient::new();
+    client.base_url = server.base_url();
+    client.set_token("synthetic-unused-token");
+    client
+}
+
+fn installer_on(
+    root: &CoincubeDirectory,
+    chain: ChainId,
+    client: Option<crate::services::coincube::CoincubeClient>,
+) -> Installer {
+    Installer::try_new_for_chain(
+        root.clone(),
+        chain,
+        UserFlow::RestoreFromPhraseAndDescriptor,
+        false,
+        None,
+        None,
+        None,
+        false,
+        client,
+    )
+    .unwrap()
+    .0
+}
+
+fn installer(root: &CoincubeDirectory) -> Installer {
+    let mut client = crate::services::coincube::CoincubeClient::new();
+    client.set_token("synthetic-unused-token");
+    installer_on(root, ChainId::Bitcoin, Some(client))
+}
+
+fn is_empty_dir(path: &std::path::Path) -> bool {
+    std::fs::read_dir(path).unwrap().next().is_none()
+}
+
+async fn output<T: Send + 'static>(task: Task<T>) -> Vec<T> {
+    use iced_runtime::futures::futures::StreamExt;
+    match iced_runtime::task::into_stream(task) {
+        Some(stream) => {
+            stream
+                .filter_map(|action| async move {
+                    match action {
+                        iced_runtime::Action::Output(value) => Some(value),
+                        _ => None,
+                    }
+                })
+                .collect()
+                .await
+        }
+        None => Vec::new(),
+    }
+}
+
+// ------------------------------------------------------------- the drive
+
+fn enter_phrase(installer: &mut Installer) {
+    for (index, word) in phrase().words().enumerate() {
+        drop(installer.update(Message::MnemonicWord(index, word.to_owned())));
+    }
+    drop(installer.update(Message::Next));
+}
+
+fn enter_descriptor(installer: &mut Installer, text: &str) {
+    drop(installer.update(Message::DefineDescriptor(
+        message::DefineDescriptor::ImportDescriptor(text.to_owned()),
+    )));
+    drop(installer.update(Message::Next));
+}
+
+fn enter_pin(installer: &mut Installer) {
+    for field in [message::PinField::Entry, message::PinField::Confirm] {
+        for (index, digit) in PIN.chars().enumerate() {
+            drop(
+                installer.update(Message::RestorePinSetup(message::RestorePinSetupMsg::Pin(
+                    field,
+                    crate::pin_input::Message::DigitChanged(index, digit.to_string()),
+                ))),
+            );
+        }
+    }
+    drop(installer.update(Message::Next));
+}
+
+/// An Esplora server that answers the daemon check on mainnet.
+async fn esplora_server() -> MockServer {
+    let server = MockServer::start_async().await;
+    for (path, body) in [
+        ("/block-height/0".to_string(), MAINNET_GENESIS.to_string()),
+        ("/blocks/tip/hash".to_string(), MAINNET_GENESIS.to_string()),
+        ("/blocks/tip/height".to_string(), "0".to_string()),
+        (
+            format!("/block/{MAINNET_GENESIS}/status"),
+            "{\"in_best_chain\":true,\"height\":0,\"next_best\":null}".to_string(),
+        ),
+    ] {
+        server
+            .mock_async(|when, then| {
+                when.method(GET).path(path);
+                then.status(200).body(body);
+            })
+            .await;
+    }
+    server
+}
+
+/// What a finished restore leaves behind.
+struct Restored {
+    settings: WalletSettings,
+    cube: crate::app::settings::CubeSettings,
+    installer: Installer,
+}
+
+/// Phrase, Descriptor, PIN; then the backend the node steps would choose; then
+/// Cube name, the install, Done and Open Cube; then the Cube writer the app
+/// runs on exit.
+async fn restore(
+    root: &CoincubeDirectory,
+    descriptor: &str,
+    connect: &MockServer,
+    esplora: &MockServer,
+) -> Restored {
+    let mut installer = installer_on(root, ChainId::Bitcoin, Some(connect_client(connect)));
+    enter_phrase(&mut installer);
+    assert_eq!(installer.current, 1, "the phrase is accepted");
+    enter_descriptor(&mut installer, descriptor);
+    assert_eq!(installer.current, 2, "the descriptor is accepted");
+    assert_eq!(installer.steps[2].restore_stage(), Some(RestoreStage::Pin));
+    enter_pin(&mut installer);
+    assert_eq!(installer.current, 3, "the node steps follow PIN");
+
+    installer.context.bitcoin_backend =
+        Some(BitcoinBackend::Esplora(coincubed::config::EsploraConfig {
+            addr: esplora.base_url(),
+            token: None,
+            fallback_addr: None,
+            fallback_token: None,
+            secondary_fallback_addr: None,
+            secondary_fallback_token: None,
+        }));
+    let name_step = installer.steps.len() - 2;
+    installer.current = name_step;
+    installer.steps[name_step].load_context(&installer.context);
+    drop(installer.update(Message::WalletAliasEdited(CUBE_NAME.into())));
+
+    // Restore: the last Next loads Final, whose load starts the install.
+    let mut queue: VecDeque<Message> = output(installer.update(Message::Next)).await.into();
+    let mut exit = None;
+    let mut opened = false;
+    while let Some(message) = queue.pop_front() {
+        match message {
+            Message::Exit(settings, _) => {
+                exit = Some(settings.expect("the Vault was installed"));
+                break;
+            }
+            Message::Installed(_, Err(e)) => panic!("the install failed: {}", e),
+            message => queue.extend(output(installer.update(message)).await),
+        }
+        if queue.is_empty() && !opened && installer.steps[installer.current].restore_done() {
+            opened = true;
+            queue.push_back(Message::OpenRestoredCube);
+        }
+    }
+    assert!(opened, "the restore ended on Done");
+    let settings = *exit.expect("Open Cube leaves the installer");
+
+    let chain = installer.context.bitcoin_config.chain;
+    let vault = crate::app::settings::VaultIdentity::new(
+        settings.wallet_id(),
+        installer.context.descriptor.as_ref(),
+    );
+    let cube = crate::gui::tab::find_or_create_cube(
+        &root.network_directory(chain),
+        Some(&vault),
+        &settings.alias,
+        chain,
+        None,
+        crate::gui::tab::installer_exit_identity(&installer),
+        crate::gui::tab::installer_exit_seed(&installer).as_ref(),
+    )
+    .await
+    .expect("the restored Cube is written");
+    Restored {
+        settings,
+        cube,
+        installer,
+    }
+}
+
+/// The descriptor the install wrote, read back from its daemon config.
+fn installed_descriptor(root: &CoincubeDirectory, settings: &WalletSettings) -> CoincubeDescriptor {
+    let path = root
+        .network_directory(ChainId::Bitcoin)
+        .coincubed_data_directory(&settings.wallet_id())
+        .path()
+        .join("daemon.toml");
+    let cfg = coincubed::config::Config::from_file(Some(path)).unwrap();
+    cfg.main_descriptor
+        .as_vault()
+        .expect("a Vault descriptor")
+        .clone()
+}
+
+// ------------------------------------------------------------ acceptance
+
+#[tokio::test]
+async fn phrase_plus_descriptor_restore_makes_no_connect_requests() {
+    let _guard = crate::app::session::test_guard();
+    let connect = MockServer::start_async().await;
+    let recorder = connect
+        .mock_async(|_when, then| {
+            then.status(500);
+        })
+        .await;
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let descriptor = two_of_three_timelock_vault();
+
+    let restored = restore(&root, &descriptor.to_string(), &connect, &esplora).await;
+
+    assert!(restored.installer.context.coincube_client.is_none());
+    // A restored Cube, with the Vault attached and its seed fingerprint.
+    assert_eq!(restored.cube.name, CUBE_NAME);
+    assert_eq!(
+        restored.cube.vault_wallet_id.as_ref(),
+        Some(&restored.settings.wallet_id())
+    );
+    assert_eq!(
+        restored.cube.master_signer_fingerprint,
+        Some(signer_from(&phrase(), Network::Bitcoin).fingerprint())
+    );
+    let on_disk =
+        crate::app::settings::Settings::from_file(&root.network_directory(ChainId::Bitcoin))
+            .unwrap();
+    assert!(on_disk.cubes.iter().any(|c| c.id == restored.cube.id));
+    // An installed Vault.
+    assert!(on_disk
+        .wallets
+        .iter()
+        .any(|w| w.wallet_id() == restored.settings.wallet_id()));
+    // And Connect never heard about any of it.
+    assert_eq!(recorder.hits_async().await, 0, "zero Connect requests");
+    // Done says so.
+    let labels = crate::home::restore_frame::rendered_labels(restored.installer.view()).await;
+    assert!(labels.iter().any(|l| l == "Not used"), "{:?}", labels);
+}
+
+#[tokio::test]
+async fn phrase_plus_descriptor_round_trips_single_key() {
+    let _guard = crate::app::session::test_guard();
+    let connect = MockServer::start_async().await;
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let fixture = single_key_vault(Network::Bitcoin);
+
+    let restored = restore(&root, &fixture.to_string(), &connect, &esplora).await;
+
+    let installed = installed_descriptor(&root, &restored.settings);
+    assert_eq!(installed.to_string(), fixture.to_string());
+    assert_eq!(
+        address_zero(&installed, Network::Bitcoin),
+        address_zero(&fixture, Network::Bitcoin)
+    );
+    let review = restored
+        .installer
+        .context
+        .phrase_descriptor_review
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        review.first_address.to_string(),
+        address_zero(&fixture, Network::Bitcoin)
+    );
+    assert!(review.keys.iter().all(|k| k.signs_here));
+    assert!(review.can_sign_alone());
+}
+
+#[tokio::test]
+async fn phrase_plus_descriptor_round_trips_2_of_3_timelock() {
+    let _guard = crate::app::session::test_guard();
+    let connect = MockServer::start_async().await;
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let fixture = two_of_three_timelock_vault();
+
+    let restored = restore(&root, &fixture.to_string(), &connect, &esplora).await;
+
+    let installed = installed_descriptor(&root, &restored.settings);
+    assert_eq!(installed.to_string(), fixture.to_string());
+    assert_eq!(installed.first_timelock_value(), TIMELOCK);
+    assert_eq!(
+        address_zero(&installed, Network::Bitcoin),
+        address_zero(&fixture, Network::Bitcoin)
+    );
+    let review = restored
+        .installer
+        .context
+        .phrase_descriptor_review
+        .as_ref()
+        .unwrap();
+    // Key A and the recovery key sign here; B and C don't.
+    assert_eq!(review.keys.len(), 4);
+    assert_eq!(review.keys.iter().filter(|k| k.signs_here).count(), 2);
+    assert_eq!(review.primary.threshold, 2);
+    assert_eq!(review.primary.held, 1);
+    assert!(!review.can_sign_alone());
+    assert!(review
+        .device_line()
+        .contains("another signer must sign too"));
+}
+
+/// The descriptor step on its own (no listener needed): every key of an
+/// unmatched Vault reads "Not on this device", with the warning above them,
+/// and Continue still accepts it.
+#[tokio::test]
+async fn unmatched_descriptor_step_never_claims_a_signature() {
+    let fixture = unmatched_vault();
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let mut installer = installer(&root);
+    enter_phrase(&mut installer);
+    drop(installer.update(Message::DefineDescriptor(
+        message::DefineDescriptor::ImportDescriptor(fixture.to_string()),
+    )));
+    let labels = crate::home::restore_frame::rendered_labels(installer.view()).await;
+    let not_here = labels
+        .iter()
+        .filter(|l| l.as_str() == "Not on this device")
+        .count();
+    assert_eq!(
+        not_here, 4,
+        "every key, including the recovery key: {:?}",
+        labels
+    );
+    assert!(!labels.iter().any(|l| l == "Signs here"));
+    assert!(labels
+        .iter()
+        .any(|l| l == "This recovery phrase holds none of this Vault's keys."));
+    assert!(!labels.iter().any(|l| l.contains("can sign on its own")));
+    assert!(is_empty_dir(dir.path()));
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 2, "an unmatched Vault is still accepted");
+    let review = installer.context.phrase_descriptor_review.clone().unwrap();
+    assert!(!review.holds_any());
+    assert!(!review.can_sign_alone());
+    assert_eq!(review.primary.held, 0);
+    assert!(review.recovery.iter().all(|(_, p)| p.held == 0));
+    assert!(review.device_line().contains("can't sign"));
+}
+
+/// The whole restore of an unmatched Vault. Needs local listeners for the
+/// Esplora daemon check and the Connect recorder.
+#[tokio::test]
+async fn unmatched_descriptor_lists_signers_not_on_this_device() {
+    let _guard = crate::app::session::test_guard();
+    let fixture = unmatched_vault();
+
+    // It still installs.
+    let connect = MockServer::start_async().await;
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let restored = restore(&root, &fixture.to_string(), &connect, &esplora).await;
+    let installed = installed_descriptor(&root, &restored.settings);
+    assert_eq!(installed.to_string(), fixture.to_string());
+    let review = restored
+        .installer
+        .context
+        .phrase_descriptor_review
+        .clone()
+        .unwrap();
+    assert!(!review.holds_any());
+    assert!(!review.can_sign_alone());
+    assert_eq!(review.signers_not_on_this_device().count(), 4);
+    assert!(review
+        .keys
+        .iter()
+        .all(|k| VaultKeyReview::badge(k) == "Not on this device"));
+    assert!(review.device_line().contains("can't sign"));
+    // Done repeats it, and never claims a signature.
+    let labels = crate::home::restore_frame::rendered_labels(restored.installer.view()).await;
+    assert!(
+        labels.iter().any(|l| l == &review.device_line()),
+        "{:?}",
+        labels
+    );
+    assert!(!labels.iter().any(|l| l.contains("can sign on its own")));
+}
+
+/// The PIN step on its own (no listener needed): it runs, refuses to go on
+/// without a PIN, and hands the chosen PIN and the recovered key to the
+/// Cube writer.
+#[test]
+fn phrase_plus_descriptor_pin_step_is_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let mut installer = installer(&root);
+    enter_phrase(&mut installer);
+    enter_descriptor(
+        &mut installer,
+        &single_key_vault(Network::Bitcoin).to_string(),
+    );
+    assert_eq!(installer.current, 2);
+    assert_eq!(installer.steps[2].restore_stage(), Some(RestoreStage::Pin));
+    assert!(!installer.steps[2].skip(&installer.context));
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 2, "a PIN is required");
+    assert!(installer.context.restore_pin.is_none());
+    enter_pin(&mut installer);
+    assert_eq!(installer.current, 3);
+    let seed = crate::gui::tab::installer_exit_seed(&installer).unwrap();
+    assert_eq!(seed.pin.as_str(), PIN);
+    assert_eq!(
+        seed.master_signer_fingerprint,
+        signer_from(&phrase(), Network::Bitcoin).fingerprint()
+    );
+    assert!(
+        is_empty_dir(dir.path()),
+        "nothing is written before the install"
+    );
+}
+
+/// The descriptor step's round trip on its own (no listener needed): what
+/// reaches the install is the pasted descriptor, with the same address 0.
+#[test]
+fn phrase_plus_descriptor_step_keeps_descriptor_and_address_zero() {
+    for fixture in [
+        single_key_vault(Network::Bitcoin),
+        two_of_three_timelock_vault(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = CoincubeDirectory::new(dir.path().to_path_buf());
+        let mut installer = installer(&root);
+        enter_phrase(&mut installer);
+        enter_descriptor(&mut installer, &fixture.to_string());
+        assert_eq!(installer.current, 2);
+        let accepted = installer.context.descriptor.clone().unwrap();
+        assert_eq!(accepted.to_string(), fixture.to_string());
+        assert_eq!(
+            address_zero(&accepted, Network::Bitcoin),
+            address_zero(&fixture, Network::Bitcoin)
+        );
+        let review = installer.context.phrase_descriptor_review.clone().unwrap();
+        assert_eq!(
+            review.first_address.to_string(),
+            address_zero(&fixture, Network::Bitcoin)
+        );
+        assert!(review.holds_any());
+    }
+}
+
+/// The whole restore, then the stored key. Needs local listeners for the
+/// Esplora daemon check and the Connect recorder.
+#[tokio::test]
+async fn phrase_plus_descriptor_runs_pin_step_and_encrypts_key() {
+    let _guard = crate::app::session::test_guard();
+    let connect = MockServer::start_async().await;
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+
+    let restored = restore(
+        &root,
+        &single_key_vault(Network::Bitcoin).to_string(),
+        &connect,
+        &esplora,
+    )
+    .await;
+
+    // The recovered key is on disk, encrypted under the PIN and the Cube's id.
+    let fingerprint = signer_from(&phrase(), Network::Bitcoin).fingerprint();
+    let folder = coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(
+        root.path(),
+        ChainId::Bitcoin,
+    );
+    let files: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&fingerprint.to_string())
+        })
+        .collect();
+    assert!(!files.is_empty(), "the recovered key was stored");
+    let words = phrase().to_string();
+    for file in files {
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(words.split(' ').next().unwrap()),
+            "the phrase is not stored in the clear"
+        );
+        let plaintext =
+            coincube_core::seed_crypt::decrypt_with(&bytes, PIN, &restored.cube.id, None)
+                .expect("the PIN opens the stored key");
+        assert_eq!(plaintext.as_slice(), words.as_bytes());
+        assert!(
+            coincube_core::seed_crypt::decrypt_with(&bytes, "1357", &restored.cube.id, None)
+                .is_err(),
+            "another PIN does not"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrong_network_descriptor_refused_nothing_installed() {
+    // Test-network keys on Bitcoin.
+    let test_vault = single_key_vault(Network::Testnet);
+    // Bitcoin keys on a test network.
+    let main_vault = single_key_vault(Network::Bitcoin);
+    // A chain-tagged file for Signet, restoring on Testnet4.
+    let mut signet_file =
+        crate::backup::Backup::from_descriptor(test_vault.clone(), Network::Signet);
+    signet_file.chain = Some(ChainId::Signet);
+
+    for (chain, text, title, named) in [
+        (
+            ChainId::Bitcoin,
+            test_vault.to_string(),
+            "This descriptor is for a test network.",
+            "You're restoring on Bitcoin.",
+        ),
+        (
+            ChainId::Testnet4,
+            main_vault.to_string(),
+            "This descriptor is for Bitcoin.",
+            "You're restoring on Testnet4.",
+        ),
+        (
+            ChainId::Testnet4,
+            signet_file.to_string(),
+            "This descriptor file is for Signet.",
+            "You're restoring on Testnet4.",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = CoincubeDirectory::new(dir.path().to_path_buf());
+        let mut installer = installer_on(&root, chain, None);
+        enter_phrase(&mut installer);
+        assert_eq!(installer.current, 1);
+        enter_descriptor(&mut installer, &text);
+        assert_eq!(installer.current, 1, "Continue stays locked on {:?}", chain);
+        assert!(installer.context.descriptor.is_none());
+        assert!(
+            installer.context.restore_pin.is_none(),
+            "no PIN was asked for"
+        );
+        let refusal =
+            crate::installer::phrase_descriptor::read_vault_descriptor(&text, chain).unwrap_err();
+        assert_eq!(refusal.title(), title);
+        assert!(refusal.detail().contains(named), "{}", refusal.detail());
+        assert!(refusal.detail().ends_with("Nothing has been installed."));
+        // The step shows that same reason, and no key review.
+        let labels = crate::home::restore_frame::rendered_labels(installer.view()).await;
+        assert!(labels.iter().any(|l| l == title), "{:?}", labels);
+        assert!(
+            labels.iter().any(|l| l == &refusal.detail()),
+            "{:?}",
+            labels
+        );
+        assert!(!labels
+            .iter()
+            .any(|l| l == "Signs here" || l == "Not on this device"));
+        assert!(
+            is_empty_dir(dir.path()),
+            "nothing was written on {:?}",
+            chain
+        );
+    }
+
+    // The same test-network keys are fine on every test network.
+    for chain in [
+        ChainId::Testnet,
+        ChainId::Testnet4,
+        ChainId::Signet,
+        ChainId::Regtest,
+    ] {
+        assert!(
+            crate::installer::phrase_descriptor::read_vault_descriptor(
+                &test_vault.to_string(),
+                chain
+            )
+            .is_ok(),
+            "{:?}",
+            chain
+        );
+    }
+    assert!(crate::installer::phrase_descriptor::read_vault_descriptor(
+        &main_vault.to_string(),
+        ChainId::Bitcoin
+    )
+    .is_ok());
+}
+
+#[tokio::test]
+async fn btcb2_descriptor_refused_nothing_installed() {
+    let descriptor = single_key_vault(Network::Bitcoin);
+    let mut file = crate::backup::Backup::from_descriptor(descriptor, Network::Bitcoin);
+    file.chain = Some(ChainId::BitcoinBlake2b);
+
+    for chain in [ChainId::Bitcoin, ChainId::Testnet4] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = CoincubeDirectory::new(dir.path().to_path_buf());
+        let mut installer = installer_on(&root, chain, None);
+        enter_phrase(&mut installer);
+        enter_descriptor(&mut installer, &file.to_string());
+        assert_eq!(installer.current, 1, "Continue stays locked on {:?}", chain);
+        assert!(installer.context.descriptor.is_none());
+        let labels = crate::home::restore_frame::rendered_labels(installer.view()).await;
+        assert!(
+            labels
+                .iter()
+                .any(|l| l == "This descriptor file is for Bitcoin Blake2b."),
+            "{:?}",
+            labels
+        );
+        assert!(labels
+            .iter()
+            .any(|l| l
+                == "This restore brings back Bitcoin Vaults only. Nothing has been installed."));
+        assert!(is_empty_dir(dir.path()));
+    }
+
+    // And the path itself never opens on a Bitcoin Blake2b network.
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Installer::try_new_for_chain(
+        CoincubeDirectory::new(dir.path().to_path_buf()),
+        ChainId::BitcoinBlake2b,
+        UserFlow::RestoreFromPhraseAndDescriptor,
+        false,
+        None,
+        None,
+        None,
+        false,
+        None,
+    )
+    .is_err());
+    assert!(is_empty_dir(dir.path()));
+}
+
+#[test]
+fn unreadable_descriptor_is_refused_with_its_remedy() {
+    let refusal = crate::installer::phrase_descriptor::read_vault_descriptor(
+        "wsh(or_d(multi(2,[a3f1c2d8/48'/0'/0'/2']xpub6Esdu6YqH31AjeXqpQMr2JYtDoxTbbk7Ddcmto",
+        ChainId::Bitcoin,
+    )
+    .unwrap_err();
+    assert_eq!(refusal, DescriptorRefusal::Unreadable);
+    assert_eq!(refusal.title(), "COINCUBE can't read this descriptor.");
+    assert!(refusal.detail().contains("checksum after the #"));
+}
+
+#[test]
+fn a_descriptor_file_restores_like_a_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let fixture = single_key_vault(Network::Bitcoin);
+    let mut installer = installer(&root);
+    enter_phrase(&mut installer);
+    drop(installer.update(Message::DefineDescriptor(
+        message::DefineDescriptor::DescriptorFileLoaded(Ok((
+            "coincube-4qv8r2ns.txt".into(),
+            format!("{fixture}\n"),
+        ))),
+    )));
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 2);
+    assert_eq!(
+        installer.context.descriptor.as_ref().unwrap().to_string(),
+        fixture.to_string()
+    );
+}
+
+// ------------------------------------------------- wiring (earlier slice)
+
+#[tokio::test]
+async fn phrase_descriptor_views_require_words_and_offer_no_wallet_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let mut installer = installer(&root);
+    let labels = crate::home::restore_frame::rendered_labels(installer.view()).await;
+    assert!(!labels
+        .iter()
+        .any(|label| label == "Skip" || label == "Import mnemonic"));
+
+    installer.current = 1;
+    drop(installer.update(Message::ImportBackup));
+    let labels = crate::home::restore_frame::rendered_labels(installer.view()).await;
+    assert!(labels.iter().any(|label| label == "Vault descriptor"));
+    assert!(!labels.iter().any(|label| label == "Import backup"));
+}
+
+#[test]
+fn phrase_descriptor_requires_phrase_before_descriptor_and_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let mut installer = installer(&root);
+    assert!(installer.context.coincube_client.is_none());
+    assert!(!installer.context.use_coincube_connect);
+
+    drop(installer.update(Message::Skip));
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 0, "the phrase cannot be skipped");
+    assert!(installer.context.recovered_signer.is_none());
+
+    let phrase = coincube_core::bip39::Mnemonic::from_entropy(&[0; 16]).unwrap();
+    for (index, word) in phrase.words().enumerate() {
+        drop(installer.update(Message::MnemonicWord(index, word.to_owned())));
+    }
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 1);
+    assert!(installer.context.recovered_signer.is_some());
+    assert_eq!(
+        installer.steps[installer.current].restore_stage(),
+        Some(RestoreStage::Descriptor)
+    );
+    assert!(installer.context.restore_pin.is_none());
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 1, "a descriptor is required before PIN");
+    assert!(installer.context.descriptor.is_none());
+    assert!(is_empty_dir(dir.path()));
+
+    // This synthetic phrase does not own these keys. Importing the public
+    // descriptor must still work, and PIN must run before any node setup.
+    enter_descriptor(&mut installer, DESCRIPTOR);
+    assert_eq!(installer.current, 2);
+    assert_eq!(
+        installer.context.descriptor.as_ref().unwrap().to_string(),
+        DESCRIPTOR
+    );
+    assert!(!installer
+        .context
+        .phrase_descriptor_review
+        .as_ref()
+        .unwrap()
+        .holds_any());
+    assert_eq!(installer.steps[2].restore_stage(), Some(RestoreStage::Pin));
+    assert!(!installer.steps[2].skip(&installer.context));
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 2, "PIN is required");
+
+    enter_pin(&mut installer);
+    assert_eq!(installer.current, 3, "node setup follows PIN");
+    assert_eq!(
+        installer.context.restore_pin.as_deref().map(String::as_str),
+        Some(PIN)
+    );
+    assert!(is_empty_dir(dir.path()));
+
+    drop(installer.update(Message::Previous));
+    assert!(installer.context.restore_pin.is_none());
+}
+
+#[test]
+fn phrase_descriptor_names_the_cube_and_preserves_its_seed_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let mut installer = installer(&root);
+    installer.context.descriptor = Some(DESCRIPTOR.parse().unwrap());
+    let cube_id = installer.context.cube_id.clone().unwrap();
+    let mut name = WalletAlias::restore_cube();
+    name.load_context(&installer.context);
+    drop(name.update(
+        &mut installer.hws,
+        Message::WalletAliasEdited(CUBE_NAME.into()),
+    ));
+    assert!(name.apply(&mut installer.context));
+    let identity = crate::gui::tab::installer_exit_identity(&installer).unwrap();
+    assert_eq!(identity.uuid, cube_id);
+    assert_eq!(identity.name, CUBE_NAME);
+    assert_eq!(installer.context.wallet_alias, "Vault");
+    assert_eq!(
+        pending_rescan(&installer.context),
+        Some(crate::app::settings::PendingRescan::DateUnknown)
+    );
+}
+
+#[test]
+fn phrase_descriptor_installer_accepts_all_bitcoin_networks_without_connect() {
+    for network in [
+        Network::Bitcoin,
+        Network::Testnet,
+        Network::Testnet4,
+        Network::Signet,
+        Network::Regtest,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (installer, _) = Installer::new(
+            CoincubeDirectory::new(dir.path().to_path_buf()),
+            network,
+            UserFlow::RestoreFromPhraseAndDescriptor,
+            false,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(installer.network, network);
+        assert_eq!(
+            installer.restore.unwrap().0.steps(),
+            ["Phrase", "Descriptor", "PIN", "Done"]
+        );
+        assert!(is_empty_dir(dir.path()));
+    }
+}

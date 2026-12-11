@@ -70,6 +70,201 @@ fn descriptor_entry<'a>(
         )
 }
 
+/// A note with a title sentence and its detail, for the phrase plus
+/// descriptor restore's refusals and warnings.
+fn titled_note<'a>(title: String, detail: String, refusal: bool) -> Element<'a, Message> {
+    let body = Column::new()
+        .spacing(4)
+        .push(p1_bold(title))
+        .push(p2_regular(detail).style(theme::text::secondary));
+    if refusal {
+        card::invalid(body).width(Length::Fill).into()
+    } else {
+        card::inset(
+            Row::new()
+                .spacing(10)
+                .push(icon::warning_icon().style(theme::text::warning))
+                .push(body),
+        )
+        .width(Length::Fill)
+        .into()
+    }
+}
+
+/// The accepted descriptor's summary: spending rules, every key with an
+/// honest "Signs here" / "Not on this device", and the first receive address.
+pub fn vault_key_review<'a>(
+    review: &crate::installer::phrase_descriptor::VaultKeyReview,
+) -> Element<'a, Message> {
+    use crate::installer::phrase_descriptor::VaultKeyReview;
+    let row = |label: String, value: String| {
+        Row::new()
+            .spacing(14)
+            .push(
+                p2_regular(label)
+                    .style(theme::text::secondary)
+                    .width(Length::Fixed(132.0)),
+            )
+            .push(p2_regular(value).width(Length::Fill))
+    };
+    let mut rules = Column::new().spacing(4).push(row(
+        localized_format!("Spending", "Gasto"),
+        review.spending_line(),
+    ));
+    for line in review.recovery_lines() {
+        rules = rules.push(row(localized_format!("Recovery", "Recuperación"), line));
+    }
+    rules = rules.push(row(
+        localized_format!("This device", "Este dispositivo"),
+        review.device_line(),
+    ));
+    let keys = review
+        .keys
+        .iter()
+        .fold(Column::new().spacing(8), |col, key| {
+            col.push(
+                Row::new()
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .push(
+                        p2_regular(format!("{} · {}", key.fingerprint, key.origin_path))
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        Row::new()
+                            .spacing(6)
+                            .align_y(Alignment::Center)
+                            .push(if key.signs_here {
+                                icon::check_icon().style(theme::text::success)
+                            } else {
+                                icon::dash_circle_icon().style(theme::text::secondary)
+                            })
+                            .push(p2_regular(VaultKeyReview::badge(key)).style(
+                                if key.signs_here {
+                                    theme::text::success
+                                } else {
+                                    theme::text::secondary
+                                },
+                            )),
+                    ),
+            )
+        });
+    card::inset(
+        Column::new().spacing(12).push(rules).push(keys).push(
+            Column::new()
+                .spacing(4)
+                .push(
+                    p2_regular(localized_format!(
+                        "First receive address · index 0",
+                        "Primera dirección de recepción · índice 0"
+                    ))
+                    .style(theme::text::secondary),
+                )
+                .push(p2_regular(review.first_address.to_string())),
+        ),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn phrase_restore_descriptor<'a>(
+    progress: (usize, usize),
+    descriptor: &form::Value<String>,
+    file_name: Option<&str>,
+    file_error: Option<&String>,
+    refusal: Option<&crate::installer::phrase_descriptor::DescriptorRefusal>,
+    review: Option<&crate::installer::phrase_descriptor::VaultKeyReview>,
+    error: Option<&String>,
+) -> Element<'a, Message> {
+    use crate::installer::phrase_descriptor::VaultKeyReview;
+    let choose = button::secondary(None, localized_copy("Choose descriptor file…")).on_press(
+        Message::DefineDescriptor(message::DefineDescriptor::ChooseDescriptorFile),
+    );
+    let input: Element<'a, Message> = match file_name {
+        Some(name) => card::inset(
+            Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(
+                    Column::new()
+                        .width(Length::Fill)
+                        .push(p1_bold(name.to_owned()))
+                        .push(
+                            p2_regular(localized_format!(
+                                "Vault descriptor",
+                                "Descriptor del Vault"
+                            ))
+                            .style(theme::text::secondary),
+                        ),
+                )
+                .push(
+                    button::secondary(None, localized_copy("Choose another file")).on_press(
+                        Message::DefineDescriptor(message::DefineDescriptor::ChooseDescriptorFile),
+                    ),
+                ),
+        )
+        .width(Length::Fill)
+        .into(),
+        None => Column::new()
+            .spacing(10)
+            .push(text(localized_copy("Vault descriptor")).bold())
+            .push(
+                form::Form::new_trimmed(
+                    localized_copy(
+                        "Paste the whole descriptor, including the checksum after the #",
+                    ),
+                    descriptor,
+                    |msg| {
+                        Message::DefineDescriptor(message::DefineDescriptor::ImportDescriptor(msg))
+                    },
+                )
+                .size(text::P1_SIZE)
+                .padding(10),
+            )
+            .push(p2_regular(localized_format!("or", "o")).style(theme::text::secondary))
+            .push(
+                Row::new()
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .push(choose)
+                    .push(
+                        p2_regular(localized_format!(
+                            "A .txt file exported from COINCUBE or another wallet",
+                            "Un archivo .txt exportado desde COINCUBE u otra cartera"
+                        ))
+                        .style(theme::text::secondary),
+                    ),
+            )
+            .into(),
+    };
+    let no_match = review.filter(|r| !r.holds_any()).map(|_| {
+        let (title, detail) = VaultKeyReview::no_match_warning();
+        titled_note(title, detail, false)
+    });
+    layout_with_actions(
+        progress,
+        "Vault descriptor",
+        Column::new()
+            .spacing(16)
+            .push(p2_regular(localized_format!(
+                "The Vault descriptor is public. It lists the Vault's keys and spending rules, not its secrets.",
+                "El descriptor del Vault es público. Enumera sus claves y reglas de gasto, no sus secretos."
+            )))
+            .push(input)
+            .push(file_error.map(|e| titled_note(e.clone(), String::new(), true)))
+            .push(refusal.map(|r| titled_note(r.title(), r.detail(), true)))
+            .push(no_match)
+            .push(review.map(vault_key_review))
+            .push(error.map(|e| card::error(localized_copy("Invalid descriptor"), e.to_owned()))),
+        true,
+        Some(Message::Previous),
+        button::primary(None, localized_copy("Continue"))
+            .on_press_maybe(review.is_some().then_some(Message::Next))
+            .into(),
+    )
+}
+
 pub fn import_descriptor<'a>(
     progress: (usize, usize),
     imported_descriptor: &form::Value<String>,
@@ -1845,7 +2040,46 @@ pub fn start_internal_bitcoind<'a>(
 
 /// A Recovery Kit or phone restore's Done: a plain check mark,
 /// "[Cube] is restored" and one line. Open Cube is the frame's footer.
-pub fn restored<'a>(cube_name: &str, warning: Option<&'a String>) -> Element<'a, Message> {
+pub fn restored<'a>(
+    cube_name: &str,
+    warning: Option<&'a String>,
+    phrase_review: Option<&crate::installer::phrase_descriptor::VaultKeyReview>,
+) -> Element<'a, Message> {
+    // Phrase plus descriptor restore: repeat what this device can sign, and
+    // that Connect played no part.
+    let summary = phrase_review.map(|review| {
+        let row = |label: String, value: String| {
+            Row::new()
+                .spacing(14)
+                .push(
+                    p2_regular(label)
+                        .style(theme::text::secondary)
+                        .width(Length::Fixed(132.0)),
+                )
+                .push(p2_regular(value).width(Length::Fill))
+        };
+        card::inset(
+            Column::new()
+                .spacing(6)
+                .push(row(
+                    localized_format!("Vault", "Vault"),
+                    review.spending_line(),
+                ))
+                .push(row(
+                    localized_format!("This device", "Este dispositivo"),
+                    review.device_line(),
+                ))
+                .push(row(
+                    localized_format!("Address 0", "Dirección 0"),
+                    review.first_address.to_string(),
+                ))
+                .push(row(
+                    localized_format!("Connect", "Connect"),
+                    localized_format!("Not used", "No se usó"),
+                )),
+        )
+        .width(Length::Fill)
+    });
     Column::new()
         .spacing(16)
         .width(Length::Fill)
@@ -1860,6 +2094,7 @@ pub fn restored<'a>(cube_name: &str, warning: Option<&'a String>) -> Element<'a,
             text::p1_regular(CopyText::ItsWalletsAreBackOnThisComputerOpenIt.get())
                 .style(theme::text::secondary),
         )
+        .push(summary)
         .push(warning.map(|e| card::invalid(text::text(coincube_ui::locale::notice(e.clone())))))
         .into()
 }
@@ -2260,11 +2495,40 @@ pub fn recover_mnemonic<'a>(
     recover: bool,
     error: Option<&'a String>,
 ) -> Element<'a, Message> {
+    recovery_phrase(progress, words, current, suggestions, recover, error, false)
+}
+
+pub fn required_recovery_phrase<'a>(
+    progress: (usize, usize),
+    words: &'a [(String, bool); 12],
+    current: usize,
+    suggestions: &'a [String],
+    error: Option<&'a String>,
+) -> Element<'a, Message> {
+    recovery_phrase(progress, words, current, suggestions, true, error, true)
+}
+
+fn recovery_phrase<'a>(
+    progress: (usize, usize),
+    words: &'a [(String, bool); 12],
+    current: usize,
+    suggestions: &'a [String],
+    recover: bool,
+    error: Option<&'a String>,
+    required: bool,
+) -> Element<'a, Message> {
     layout(
         progress,
-        "Import Mnemonic",
+        if required { "Recovery phrase" } else { "Import Mnemonic" },
         Column::new()
-            .push(text(localized_copy(prompt::RECOVER_MNEMONIC_HELP)))
+            .push(text(if required {
+                localized_format!(
+                    "Enter the 12 words of the Cube's recovery phrase. Next you'll add its Vault descriptor.",
+                    "Introduce las 12 palabras de la frase de recuperación del Cube. Después añadirás su descriptor del Vault."
+                )
+            } else {
+                localized_copy(prompt::RECOVER_MNEMONIC_HELP).to_owned()
+            }))
             .push(if recover {
                 Some(
                     Column::new()
@@ -2342,11 +2606,11 @@ pub fn recover_mnemonic<'a>(
             } else {
                 Row::new()
                     .spacing(10)
-                    .push(
+                    .push((!required).then(|| {
                         button::secondary(None, CopyText::Cancel.get())
                             .on_press(Message::ImportMnemonic(false))
-                            .width(Length::Fixed(200.0)),
-                    )
+                            .width(Length::Fixed(200.0))
+                    }))
                     .push(
                         if words.iter().any(|(_, valid)| !valid) || error.is_some() {
                             button::secondary(None, localized_copy("Next"))
@@ -2360,7 +2624,7 @@ pub fn recover_mnemonic<'a>(
             })
             .spacing(50),
         true,
-        Some(Message::Previous),
+        (!required).then_some(Message::Previous),
     )
 }
 
@@ -2416,6 +2680,39 @@ pub fn restore_pin_setup<'a>(
             ),
         true,
         Some(Message::Previous),
+    )
+}
+
+pub fn restored_cube_name<'a>(
+    progress: (usize, usize),
+    name: &form::Value<String>,
+) -> Element<'a, Message> {
+    layout_with_actions(
+        progress,
+        "Name the Cube",
+        Column::new()
+            .spacing(16)
+            .push(p2_regular(localized_format!(
+                "Name this Cube. Only you see the name, on this device.",
+                "Ponle un nombre a este Cube. Solo tú lo ves, en este dispositivo."
+            )))
+            .push(form::Form::new(
+                localized_copy("Cube name"),
+                name,
+                Message::WalletAliasEdited,
+            ))
+            .push(
+                p2_regular(localized_format!(
+                    "You can change it later in Settings. The Vault keeps the name “Vault”.",
+                    "Puedes cambiarlo más tarde en Ajustes. El Vault conserva el nombre «Vault»."
+                ))
+                .style(theme::text::secondary),
+            ),
+        true,
+        Some(Message::Previous),
+        button::primary(None, localized_copy("Restore"))
+            .on_press_maybe(name.valid.then_some(Message::Next))
+            .into(),
     )
 }
 

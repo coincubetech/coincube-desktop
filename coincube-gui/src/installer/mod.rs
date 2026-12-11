@@ -264,6 +264,7 @@ mod decrypt;
 mod descriptor;
 mod message;
 pub(crate) mod migration;
+pub(crate) mod phrase_descriptor;
 mod prompt;
 #[cfg(feature = "mcp-proposals")]
 pub(crate) mod proposal;
@@ -457,6 +458,9 @@ use step::{
 pub enum UserFlow {
     CreateWallet,
     AddWallet,
+    /// Local Cube restore: phrase, descriptor, PIN, node, name and Done.
+    /// This path never receives a Connect client.
+    RestoreFromPhraseAndDescriptor,
     /// W13 — full install restore from a Cube Recovery Kit.
     /// Skips the descriptor-editor, backup-mnemonic, and register-
     /// descriptor steps because the kit provides both the seed and
@@ -521,6 +525,7 @@ pub enum RestorePath {
     Kit,
     /// Recover with phone (the owner's Keychain).
     Phone,
+    PhraseAndDescriptor,
 }
 
 /// A row of Import or restore's path list, pressed in the installer: the
@@ -531,6 +536,7 @@ pub enum RestoreDestination {
     ImportBitcoin,
     Kit,
     Phone,
+    PhraseAndDescriptor,
 }
 
 /// Where a restore step sits on its path's stepper. Steps with none are
@@ -541,12 +547,15 @@ pub enum RestoreStage {
     Cube,
     Password,
     Approve,
+    Phrase,
+    Descriptor,
     Pin,
 }
 
 impl RestorePath {
     fn of(flow: &UserFlow) -> Option<Self> {
         match flow {
+            UserFlow::RestoreFromPhraseAndDescriptor => Some(Self::PhraseAndDescriptor),
             UserFlow::RestoreFromRecoveryKit { .. } => Some(Self::Kit),
             UserFlow::RecoverOwnCubeWithPhone {
                 full_cube: true, ..
@@ -559,6 +568,9 @@ impl RestorePath {
         match self {
             Self::Kit => localized_copy("Restore from Cube Recovery Kit"),
             Self::Phone => localized_copy("Recover with phone"),
+            Self::PhraseAndDescriptor => {
+                localized_copy("Restore from recovery phrase and descriptor")
+            }
         }
     }
 
@@ -566,6 +578,7 @@ impl RestorePath {
         match self {
             Self::Kit => &["Cube", "Password", "PIN", "Done"],
             Self::Phone => &["Cube", "Approve", "PIN", "Done"],
+            Self::PhraseAndDescriptor => &["Phrase", "Descriptor", "PIN", "Done"],
         }
     }
 
@@ -578,6 +591,8 @@ impl RestorePath {
             Some(RestoreStage::Cube) => "Cube",
             Some(RestoreStage::Password) => "Password",
             Some(RestoreStage::Approve) => "Approve",
+            Some(RestoreStage::Phrase) => "Phrase",
+            Some(RestoreStage::Descriptor) => "Descriptor",
             Some(RestoreStage::Pin) => "PIN",
             None => "Done",
         };
@@ -790,6 +805,11 @@ impl Installer {
         developer_mode: bool,
         coincube_client: Option<crate::services::coincube::CoincubeClient>,
     ) -> Result<(Installer, Task<Message>), Error> {
+        if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor) && chain.is_blake2b() {
+            return Err(Error::Unexpected(
+                "This restore brings back Bitcoin Vaults only.".into(),
+            ));
+        }
         if let crate::chain::RuntimeSupport::Dormant { reason } =
             crate::chain::authenticated_connect_support(chain)
         {
@@ -960,6 +980,12 @@ impl Installer {
         developer_mode: bool,
         coincube_client: Option<crate::services::coincube::CoincubeClient>,
     ) -> Result<(Installer, Task<Message>), Error> {
+        // Local recovery must stay local even when its caller has a session.
+        let coincube_client = if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor) {
+            None
+        } else {
+            coincube_client
+        };
         let network = chain.bitcoin_network();
         // Cube Key uses the Cube master and the descriptor's ordinary BIP32
         // paths. Developer mode changes visibility, never the signing seed.
@@ -984,6 +1010,12 @@ impl Installer {
                 .as_ref()
                 .is_some_and(|cube| cube.network == chain && cube.vault_wallet_id.is_none());
         Self::set_claim_context(&mut context, &user_flow);
+        if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor) {
+            // The phrase carries no Cube UUID. Bind the seed and the eventual
+            // Cube settings to the same new identity before either is written.
+            context.cube_id = Some(uuid::Uuid::new_v4().to_string());
+            context.restore_source = Some(RestoreSource::PhraseAndDescriptor);
+        }
         // Inherit the open Cube's PIN when the installer was launched from
         // inside one (`SetupVault` from the app or the loader). Every seed the
         // installer writes is encrypted, so without this there is nothing to
@@ -1134,6 +1166,16 @@ impl Installer {
                         DefineNode::new(crate::node::NodeType::Esplora).into(),
                         WalletAlias::default().into(),
                         Final::new().into(),
+                    ],
+                    UserFlow::RestoreFromPhraseAndDescriptor => vec![
+                        RecoverMnemonic::required().into(),
+                        ImportDescriptor::phrase_restore(network).into(),
+                        RestorePinSetupStep::new().into(),
+                        SelectBitcoindTypeStep::new().into(),
+                        InternalBitcoindStep::new(&context.coincube_directory).into(),
+                        DefineNode::default().into(),
+                        WalletAlias::restore_cube().into(),
+                        Final::restored().into(),
                     ],
                     UserFlow::AddWallet => vec![
                         ImportDescriptor::new(network).into(),
@@ -1852,7 +1894,17 @@ impl Installer {
                         leave(RestoreDestination::Phone, path != RestorePath::Phone),
                     )
                 }),
-            );
+            )
+            .push_maybe((!chain.is_blake2b()).then(|| {
+                restore_frame::nav_action(
+                    localized_copy("Phrase and descriptor"),
+                    path == RestorePath::PhraseAndDescriptor,
+                    leave(
+                        RestoreDestination::PhraseAndDescriptor,
+                        path != RestorePath::PhraseAndDescriptor,
+                    ),
+                )
+            }));
         let body = iced::widget::scrollable(
             Column::new()
                 .spacing(20)
@@ -1881,6 +1933,9 @@ impl Installer {
                     }
                     (coincube_ui::locale::Language::Spanish, RestorePath::Phone) => {
                         &["Cube", "Aprobar", "PIN", "Listo"]
+                    }
+                    (coincube_ui::locale::Language::Spanish, RestorePath::PhraseAndDescriptor) => {
+                        &["Frase", "Descriptor", "PIN", "Listo"]
                     }
                     _ => path.steps(),
                 },
@@ -4699,6 +4754,9 @@ mod connect_activation_tests;
 
 #[cfg(test)]
 mod claim_target_tests;
+
+#[cfg(test)]
+mod phrase_descriptor_restore_tests;
 
 #[cfg(test)]
 mod create_vault_frame_tests {

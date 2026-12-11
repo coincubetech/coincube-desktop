@@ -1,0 +1,434 @@
+//! The descriptor half of "Recovery phrase plus Vault descriptor" (CDSK-6).
+//!
+//! Two jobs, both pure so they can be tested without a window:
+//!
+//! * [`read_vault_descriptor`] reads what the person pasted or chose, using the
+//!   existing parser ([`CoincubeDescriptor::from_str`]) and, for a chain-tagged
+//!   descriptor file, the existing chain checks ([`Backup::chain_identity`]).
+//!   It refuses anything that is not a Bitcoin descriptor for the launcher's
+//!   network, before anything is written.
+//! * [`VaultKeyReview`] says, key by key, whether the recovered phrase can sign
+//!   for it. A key "Signs here" only when it derives from the phrase (same
+//!   fingerprint *and* the same extended key at its origin path); every other
+//!   key is "Not on this device". Nothing in it claims a signature the device
+//!   cannot make.
+
+use std::str::FromStr;
+
+use coincube_ui::localized_format;
+
+use coincube_core::{
+    descriptors::CoincubeDescriptor,
+    miniscript::{
+        bitcoin::{
+            self,
+            bip32::{ChildNumber, DerivationPath, Fingerprint},
+            secp256k1, Network,
+        },
+        descriptor::DescriptorPublicKey,
+    },
+};
+
+use crate::{backup::Backup, chain::ChainId, chain::ChainIdExt, signer::Signer};
+
+/// Why a descriptor was refused. Every refusal happens before anything is
+/// written, so each message ends by saying nothing has been installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DescriptorRefusal {
+    /// Test-network keys while restoring on Bitcoin.
+    TestNetworkOnBitcoin,
+    /// Bitcoin keys while restoring on a test network.
+    BitcoinOnTestNetwork { selected: ChainId },
+    /// A chain-tagged file for another Bitcoin network.
+    FileForOtherNetwork { file: ChainId, selected: ChainId },
+    /// A chain-tagged file for Bitcoin Blake2b (or a Blake2b launcher network).
+    Blake2b,
+    /// Not a descriptor this app can read.
+    Unreadable,
+}
+
+impl DescriptorRefusal {
+    /// The note's title sentence.
+    pub fn title(&self) -> String {
+        match self {
+            Self::TestNetworkOnBitcoin => localized_format!(
+                "This descriptor is for a test network.",
+                "Este descriptor es de una red de pruebas."
+            ),
+            Self::BitcoinOnTestNetwork { .. } => localized_format!(
+                "This descriptor is for Bitcoin.",
+                "Este descriptor es de Bitcoin."
+            ),
+            Self::FileForOtherNetwork { file, .. } => localized_format!(
+                "This descriptor file is for {}.",
+                "Este archivo de descriptor es de {}.",
+                file.label()
+            ),
+            Self::Blake2b => localized_format!(
+                "This descriptor file is for Bitcoin Blake2b.",
+                "Este archivo de descriptor es de Bitcoin Blake2b."
+            ),
+            Self::Unreadable => localized_format!(
+                "COINCUBE can't read this descriptor.",
+                "COINCUBE no puede leer este descriptor."
+            ),
+        }
+    }
+
+    /// The detail under the title: what is wrong, the remedy, and (for every
+    /// refusal of a readable descriptor) that nothing was installed.
+    pub fn detail(&self) -> String {
+        let nothing = localized_format!("Nothing has been installed.", "No se ha instalado nada.");
+        match self {
+            Self::TestNetworkOnBitcoin => format!(
+                "{} {}",
+                localized_format!(
+                    "You're restoring on Bitcoin. Use this Vault's Bitcoin descriptor, or switch networks from the Launcher.",
+                    "Estás restaurando en Bitcoin. Usa el descriptor de Bitcoin de este Vault o cambia de red desde el Lanzador."
+                ),
+                nothing
+            ),
+            Self::BitcoinOnTestNetwork { selected } => format!(
+                "{} {}",
+                localized_format!(
+                    "You're restoring on {}. Use this Vault's {} descriptor, or switch networks from the Launcher.",
+                    "Estás restaurando en {}. Usa el descriptor de {} de este Vault o cambia de red desde el Lanzador.",
+                    selected.label(),
+                    selected.label()
+                ),
+                nothing
+            ),
+            Self::FileForOtherNetwork { selected, .. } => format!(
+                "{} {}",
+                localized_format!(
+                    "You're restoring on {}. Switch networks from the Launcher, or choose this Vault's {} file.",
+                    "Estás restaurando en {}. Cambia de red desde el Lanzador o elige el archivo de {} de este Vault.",
+                    selected.label(),
+                    selected.label()
+                ),
+                nothing
+            ),
+            Self::Blake2b => format!(
+                "{} {}",
+                localized_format!(
+                    "This restore brings back Bitcoin Vaults only.",
+                    "Esta restauración recupera únicamente Vaults de Bitcoin."
+                ),
+                nothing
+            ),
+            Self::Unreadable => localized_format!(
+                "Paste the whole descriptor, including the checksum after the #, or choose the file you exported.",
+                "Pega el descriptor completo, incluida la suma de verificación después del #, o elige el archivo que exportaste."
+            ),
+        }
+    }
+}
+
+/// Whether every key's network fits the launcher's chain. Extended keys only
+/// tell Bitcoin apart from "some test network", so any test network accepts
+/// test-network keys (a chain-tagged file is checked exactly).
+fn keys_fit_chain(
+    descriptor: &CoincubeDescriptor,
+    chain: ChainId,
+) -> Result<(), DescriptorRefusal> {
+    if chain.bitcoin_network() == Network::Bitcoin {
+        if descriptor.all_xpubs_net_is(Network::Bitcoin) {
+            Ok(())
+        } else {
+            Err(DescriptorRefusal::TestNetworkOnBitcoin)
+        }
+    } else if descriptor.all_xpubs_net_is(Network::Testnet) {
+        Ok(())
+    } else {
+        Err(DescriptorRefusal::BitcoinOnTestNetwork { selected: chain })
+    }
+}
+
+/// Read a pasted descriptor or the contents of a descriptor file for a restore
+/// on `chain`. A file may be the bare descriptor text or the single-account,
+/// chain-tagged JSON that [`crate::export::import_descriptor`] also accepts;
+/// only the descriptor and the chain tag are used.
+pub fn read_vault_descriptor(
+    input: &str,
+    chain: ChainId,
+) -> Result<CoincubeDescriptor, DescriptorRefusal> {
+    if chain.is_blake2b() {
+        return Err(DescriptorRefusal::Blake2b);
+    }
+    let input = input.trim();
+    if let Ok(descriptor) = CoincubeDescriptor::from_str(input) {
+        keys_fit_chain(&descriptor, chain)?;
+        return Ok(descriptor);
+    }
+    let backup: Backup = serde_json::from_str(input).map_err(|_| DescriptorRefusal::Unreadable)?;
+    let file_chain = backup
+        .chain_identity()
+        .map_err(|_| DescriptorRefusal::Unreadable)?;
+    if file_chain.is_blake2b() {
+        return Err(DescriptorRefusal::Blake2b);
+    }
+    if !backup.matches_chain(chain) {
+        // Name the networks as the person knows them.
+        return Err(
+            match (
+                file_chain.bitcoin_network() == Network::Bitcoin,
+                chain.bitcoin_network() == Network::Bitcoin,
+            ) {
+                (false, true) => DescriptorRefusal::TestNetworkOnBitcoin,
+                (true, false) => DescriptorRefusal::BitcoinOnTestNetwork { selected: chain },
+                _ => DescriptorRefusal::FileForOtherNetwork {
+                    file: file_chain,
+                    selected: chain,
+                },
+            },
+        );
+    }
+    let [account] = backup.accounts.as_slice() else {
+        return Err(DescriptorRefusal::Unreadable);
+    };
+    let descriptor = CoincubeDescriptor::from_str(account.descriptor.trim())
+        .map_err(|_| DescriptorRefusal::Unreadable)?;
+    keys_fit_chain(&descriptor, chain)?;
+    Ok(descriptor)
+}
+
+/// One key of the Vault, as the review lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedKey {
+    pub fingerprint: Fingerprint,
+    /// The key's origin path, as written in the descriptor.
+    pub origin_path: DerivationPath,
+    /// True only when this key derives from the recovered phrase.
+    pub signs_here: bool,
+}
+
+/// A spending path: how many signatures it needs, and how many of its keys
+/// this device holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathCount {
+    pub threshold: usize,
+    pub total: usize,
+    pub held: usize,
+}
+
+impl PathCount {
+    pub fn can_sign_alone(&self) -> bool {
+        self.held >= self.threshold
+    }
+}
+
+/// What the descriptor step shows under the field, and what Done repeats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultKeyReview {
+    /// Every distinct key in the descriptor, in the order it appears.
+    pub keys: Vec<ReviewedKey>,
+    pub primary: PathCount,
+    /// Recovery paths by their timelock, in blocks.
+    pub recovery: Vec<(u16, PathCount)>,
+    /// The first receive address, at index 0.
+    pub first_address: bitcoin::Address,
+}
+
+/// Whether `key` derives from `signer`: same master fingerprint and the same
+/// extended public key at the key's origin path. A fingerprint alone could
+/// collide; the extended key cannot.
+fn derives_from(key: &DescriptorPublicKey, signer: &Signer) -> bool {
+    let DescriptorPublicKey::MultiXPub(xkey) = key else {
+        return false;
+    };
+    let Some((fingerprint, path)) = xkey.origin.as_ref() else {
+        return false;
+    };
+    if *fingerprint != signer.fingerprint() {
+        return false;
+    }
+    let derived = signer.get_extended_pubkey(path);
+    derived.public_key == xkey.xkey.public_key && derived.chain_code == xkey.xkey.chain_code
+}
+
+fn origin(key: &DescriptorPublicKey) -> (Fingerprint, DerivationPath) {
+    match key {
+        DescriptorPublicKey::MultiXPub(xkey) => xkey
+            .origin
+            .clone()
+            .unwrap_or_else(|| (key.master_fingerprint(), DerivationPath::master())),
+        _ => (key.master_fingerprint(), DerivationPath::master()),
+    }
+}
+
+fn path_keys(path: &coincube_core::descriptors::PathInfo) -> (usize, Vec<DescriptorPublicKey>) {
+    match path {
+        coincube_core::descriptors::PathInfo::Single(key) => (1, vec![key.clone()]),
+        coincube_core::descriptors::PathInfo::Multi(k, keys) => (*k, keys.clone()),
+    }
+}
+
+impl VaultKeyReview {
+    pub fn new(descriptor: &CoincubeDescriptor, signer: Option<&Signer>, network: Network) -> Self {
+        let signs = |key: &DescriptorPublicKey| signer.is_some_and(|s| derives_from(key, s));
+        let mut keys: Vec<ReviewedKey> = Vec::new();
+        let mut note = |key: &DescriptorPublicKey| {
+            let (fingerprint, origin_path) = origin(key);
+            if !keys
+                .iter()
+                .any(|k| k.fingerprint == fingerprint && k.origin_path == origin_path)
+            {
+                keys.push(ReviewedKey {
+                    fingerprint,
+                    origin_path,
+                    signs_here: signs(key),
+                });
+            }
+        };
+        let count = |path: &coincube_core::descriptors::PathInfo,
+                     note: &mut dyn FnMut(&DescriptorPublicKey)| {
+            let (threshold, path_keys) = path_keys(path);
+            for key in &path_keys {
+                note(key);
+            }
+            PathCount {
+                threshold,
+                total: path_keys.len(),
+                held: path_keys.iter().filter(|key| signs(key)).count(),
+            }
+        };
+        let policy = descriptor.policy();
+        let primary = count(policy.primary_path(), &mut note);
+        let recovery = policy
+            .recovery_paths()
+            .iter()
+            .map(|(timelock, path)| (*timelock, count(path, &mut note)))
+            .collect();
+        let secp = secp256k1::Secp256k1::verification_only();
+        let first_address = descriptor
+            .receive_descriptor()
+            .derive(ChildNumber::from_normal_idx(0).expect("0 is normal"), &secp)
+            .address(network);
+        Self {
+            keys,
+            primary,
+            recovery,
+            first_address,
+        }
+    }
+
+    /// Whether any key derives from the phrase.
+    pub fn holds_any(&self) -> bool {
+        self.keys.iter().any(|k| k.signs_here)
+    }
+
+    /// Keys whose signatures must come from somewhere else.
+    pub fn signers_not_on_this_device(&self) -> impl Iterator<Item = &ReviewedKey> {
+        self.keys.iter().filter(|k| !k.signs_here)
+    }
+
+    /// Whether this device alone meets the primary path's threshold.
+    pub fn can_sign_alone(&self) -> bool {
+        self.primary.can_sign_alone()
+    }
+
+    /// The badge for one key. Never "Signs here" for a key the phrase does not
+    /// derive.
+    pub fn badge(key: &ReviewedKey) -> String {
+        if key.signs_here {
+            localized_format!("Signs here", "Firma aquí")
+        } else {
+            localized_format!("Not on this device", "No está en este dispositivo")
+        }
+    }
+
+    /// "Spending" line: what the primary path needs.
+    pub fn spending_line(&self) -> String {
+        if self.primary.total == 1 {
+            localized_format!("1 key signs", "Firma 1 clave")
+        } else {
+            localized_format!(
+                "{} of {} keys sign",
+                "Firman {} de {} claves",
+                self.primary.threshold,
+                self.primary.total
+            )
+        }
+    }
+
+    /// "This device" line: counts both what the device holds and what
+    /// spending needs, and claims solo signing only when it is true.
+    pub fn device_line(&self) -> String {
+        let p = self.primary;
+        if p.held == 0 {
+            localized_format!(
+                "Holds none of the keys. This device can't sign for this Vault.",
+                "No tiene ninguna de las claves. Este dispositivo no puede firmar por este Vault."
+            )
+        } else if p.total == 1 {
+            localized_format!(
+                "Holds the key. This Cube can sign on its own.",
+                "Tiene la clave. Este Cube puede firmar por sí solo."
+            )
+        } else if p.can_sign_alone() {
+            localized_format!(
+                "Holds {} of the {} keys. Spending needs {}, so this Cube can sign on its own.",
+                "Tiene {} de las {} claves. Gastar requiere {}, así que este Cube puede firmar por sí solo.",
+                p.held,
+                p.total,
+                p.threshold
+            )
+        } else {
+            localized_format!(
+                "Holds {} of the {} keys. Spending needs {}, so another signer must sign too.",
+                "Tiene {} de las {} claves. Gastar requiere {}, así que otro firmante también debe firmar.",
+                p.held,
+                p.total,
+                p.threshold
+            )
+        }
+    }
+
+    /// One line per recovery path.
+    pub fn recovery_lines(&self) -> Vec<String> {
+        self.recovery
+            .iter()
+            .map(|(blocks, p)| {
+                let who = if p.held >= p.threshold {
+                    localized_format!(
+                        "this device can spend alone",
+                        "este dispositivo puede gastar solo"
+                    )
+                } else if p.held == 0 {
+                    localized_format!(
+                        "the keys are not on this device",
+                        "las claves no están en este dispositivo"
+                    )
+                } else {
+                    localized_format!(
+                        "another signer must sign too",
+                        "otro firmante también debe firmar"
+                    )
+                };
+                localized_format!(
+                    "After {} blocks without spending, {} of {} keys can spend; {}.",
+                    "Tras {} bloques sin gastar, {} de {} claves pueden gastar; {}.",
+                    blocks,
+                    p.threshold,
+                    p.total,
+                    who
+                )
+            })
+            .collect()
+    }
+
+    /// The warning shown above the key list when the phrase holds none of
+    /// the Vault's keys. The Vault still installs.
+    pub fn no_match_warning() -> (String, String) {
+        (
+            localized_format!(
+                "This recovery phrase holds none of this Vault's keys.",
+                "Esta frase de recuperación no tiene ninguna de las claves de este Vault."
+            ),
+            localized_format!(
+                "The Vault still installs, so you can see its balance and addresses. This device can't sign for it: every spend needs the signers below.",
+                "El Vault se instala igualmente, para que veas su saldo y sus direcciones. Este dispositivo no puede firmar por él: cada gasto necesita los firmantes de abajo."
+            ),
+        )
+    }
+}

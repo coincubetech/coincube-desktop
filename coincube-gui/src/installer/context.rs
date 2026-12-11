@@ -59,13 +59,15 @@ pub enum DescriptorTemplate {
 
 /// How an install's descriptor reached this machine.
 ///
-/// All three carry a descriptor with on-chain history, so all three owe a
+/// Each carries a descriptor with on-chain history, so each owes a
 /// rescan. Only [`Self::PasswordKit`] evidences a password Recovery Kit for
 /// *this* Cube — the keychain seal has its own record
 /// (`recovery_kit_last_backed_up_keychain_descriptor_fingerprint`), and an
 /// heir restoring somebody else's Vault has no kit of their own at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreSource {
+    /// A public descriptor supplied alongside the owner's recovery phrase.
+    PhraseAndDescriptor,
     /// The owner's password-protected Cube Recovery Kit.
     PasswordKit,
     /// The owner's Cube, recovered through a paired phone's keychain seal.
@@ -99,6 +101,9 @@ pub struct Context {
     // In case a user entered a mnemonic,
     // we dont want to override the generated signer with it.
     pub recovered_signer: Option<Arc<Signer>>,
+    /// Phrase plus descriptor restore: which of the Vault's keys the
+    /// recovered phrase holds, as the descriptor step showed it. Done repeats it.
+    pub phrase_descriptor_review: Option<crate::installer::phrase_descriptor::VaultKeyReview>,
     /// A Vault for a Bitcoin Blake2b Cube that is already open: the Cube and
     /// its master seed exist, and its Vault may run on a local node without
     /// Connect.
@@ -399,6 +404,7 @@ impl Context {
             network,
             hw_is_used: false,
             recovered_signer: None,
+            phrase_descriptor_review: None,
             in_cube_fork_vault: false,
             restore_source: None,
             restored_wallet_birthday: None,

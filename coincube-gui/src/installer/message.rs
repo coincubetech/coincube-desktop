@@ -474,6 +474,12 @@ pub enum InternalBitcoindMsg {
 pub enum DefineDescriptor {
     ChangeTemplate(context::DescriptorTemplate),
     ImportDescriptor(String),
+    /// Phrase plus descriptor restore: open the file picker.
+    ChooseDescriptorFile,
+    /// The chosen descriptor file's name and contents, or why it couldn't be read.
+    DescriptorFileLoaded(Result<(String, String), String>),
+    /// The file picker was closed without a choice.
+    DescriptorFileCancelled,
     // NOTE: KeysEdit & KeysEdited takes a Vec<coordinate>
     // in order to assign a key to several path from a single
     // modal call
