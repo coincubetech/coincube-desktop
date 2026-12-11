@@ -14,30 +14,36 @@
 
 use crate::app::view::responsive;
 use coincube_ui::locale::copy as localized_copy;
+#[cfg(test)]
 use coincube_ui::localized_format;
+#[cfg(test)]
+use iced::widget::{button as iced_button, text::Wrapping, Space};
 use iced::{
     advanced::widget::Id,
     event,
     keyboard::{self, key},
     mouse,
-    widget::{button as iced_button, container, rule, scrollable, text::Wrapping, Space},
+    widget::{container, rule, scrollable},
     Alignment, Length, Size, Task,
 };
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use coincube_ui::{
-    component::{
-        card,
-        cube_mark::{self, CubeMarkStyle},
-        text::*,
-    },
+    component::cube_mark,
+    widget::{action::Action, text_input, TextInput},
+};
+use coincube_ui::{
+    component::{card, cube_mark::CubeMarkStyle, text::*},
     theme,
-    widget::{action::Action, text_input, Column, Container, Element, Row, TextInput},
+    widget::{Column, Container, Element, Row},
 };
 
+#[cfg(test)]
+use super::DeleteCubeMessage;
 use super::{
-    catalog_display_name, vault_subtitle, CubeCatalogKey, DeleteCubeMessage, Home, HomeSection,
-    Message, RemoteCube, State, ViewMessage,
+    catalog_display_name, vault_subtitle, CubeCatalogKey, Home, Message, RemoteCube, State,
+    ViewMessage,
 };
 use crate::{
     app::settings::{self, CubeConnectState, CubeSettings, KitBadge},
@@ -48,12 +54,15 @@ use crate::{
 use coincube_ui::locale::Text as CopyText;
 
 /// The selected Cube's details panel width when there is room beside the list.
+#[cfg(test)]
 pub(super) const DETAILS_WIDTH: f32 = 440.0;
 /// Narrowest list kept beside the details panel; below this the panel stacks
 /// above the list instead of squeezing it. With the body's 24px gutters the
 /// switch happens at a 1024px body (a 1072px window): 1024 stays stacked and
 /// 1440 is side by side.
+#[cfg(test)]
 const LIST_MIN_WIDTH: f32 = 560.0;
+#[cfg(test)]
 const PANEL_GAP: f32 = 24.0;
 /// Height of the compact Launcher top bar.
 #[cfg(test)]
@@ -61,16 +70,24 @@ const TOP_BAR_HEIGHT: f32 = 64.0;
 /// Horizontal gutter of the top bar, the body and the dock.
 const GUTTER: f32 = 24.0;
 /// At the compact window size the columns become labeled, stacked facts.
+#[cfg(test)]
 const TABLE_MIN_VIEW_WIDTH: f32 = 1100.0;
 /// Fixed slots plus gaps and row padding use 660px; reserve 180px for the
 /// Cube name when details occupy the right side of the body.
+#[cfg(test)]
 const TABLE_MIN_LIST_WIDTH: f32 = 840.0;
+#[cfg(test)]
 const AVATAR_WIDTH: f32 = 44.0;
+#[cfg(test)]
 const NETWORK_WIDTH: f32 = 145.0;
+#[cfg(test)]
 const WALLETS_WIDTH: f32 = 160.0;
 /// The Recovery Kit column: wide enough for "Sin comprobar" and its glyph.
+#[cfg(test)]
 const KIT_WIDTH: f32 = 145.0;
+#[cfg(test)]
 const ACTION_WIDTH: f32 = 72.0;
+#[cfg(test)]
 const CELL_GAP: f32 = 14.0;
 
 /// The one scrollable that owns the visible List's vertical overflow: the
@@ -88,12 +105,10 @@ pub(super) fn shows_catalog(home: &Home) -> bool {
     }
 }
 
-/// Whether the List is what the user actually sees: the Cubes section, an
-/// available network, and a list body rather than a form or another screen.
+/// Whether the List is what the user actually sees: an available network and
+/// a list body rather than a form, loading state, or unavailable screen.
 pub(super) fn catalog_visible(home: &Home) -> bool {
-    matches!(home.active_section, HomeSection::Cubes)
-        && home.chain_availability(home.network).is_available()
-        && shows_catalog(home)
+    home.chain_availability(home.network).is_available() && shows_catalog(home)
 }
 
 /// Transient, in-memory presentation state for the catalog. Boxed in `Home`
@@ -1082,9 +1097,9 @@ impl Home {
     /// chain). Never moves it to another Cube. Runs after every message.
     pub(super) fn reconcile_catalog(&mut self) {
         // A pick or Open on another network belongs to the Launcher. Leaving
-        // it by any route (a nav click, a banner CTA, a handoff) drops it, so
-        // its replay cannot start an unlock from another section.
-        if !matches!(self.active_section, HomeSection::Cubes) {
+        // it by any route (a sheet, a nav click, an unavailable chain) drops
+        // it, so its replay cannot start an unlock from another screen.
+        if !catalog_visible(self) {
             self.catalog.pending_select = None;
         }
         // The Key card belongs to the Key button, which needs a Cube the
@@ -1129,6 +1144,7 @@ impl Home {
 }
 
 /// How the Connect state reads, and how strongly to tint it.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tone {
     Warn,
@@ -1263,6 +1279,7 @@ pub(super) fn restore_id(uuid: &str) -> Id {
 pub(super) fn remote_delete_id(uuid: &str) -> Id {
     remote_action_id("delete", uuid)
 }
+#[cfg(test)]
 fn search_input_id() -> text_input::Id {
     text_input::Id::new("tenshu.launcher.catalog:control:search")
 }
@@ -1299,6 +1316,7 @@ pub(super) fn recover_vault_id() -> Id {
 pub(super) fn split_wallet_id() -> Id {
     control_id("split-wallet")
 }
+#[cfg(test)]
 pub(super) fn clear_query_id() -> Id {
     control_id("clear-query")
 }
@@ -1317,6 +1335,7 @@ pub(super) fn import_id() -> Id {
     control_id("import")
 }
 
+#[cfg(test)]
 fn focus(id: Id) -> ViewMessage {
     ViewMessage::Catalog(CatalogMessage::Focus(id))
 }
@@ -1860,6 +1879,7 @@ pub(super) fn project(home: &Home) -> Projection<'_> {
     }
 }
 
+#[cfg(test)]
 fn row_style(selected: bool) -> impl Fn(&theme::Theme, iced_button::Status) -> iced_button::Style {
     move |theme, status| {
         let shell = theme.colors.shell;
@@ -1885,6 +1905,7 @@ fn row_style(selected: bool) -> impl Fn(&theme::Theme, iced_button::Status) -> i
     }
 }
 
+#[cfg(test)]
 fn link_style(theme: &theme::Theme, status: iced_button::Status) -> iced_button::Style {
     let shell = theme.colors.shell;
     iced_button::Style {
@@ -1911,6 +1932,7 @@ fn link_style(theme: &theme::Theme, status: iced_button::Status) -> iced_button:
     }
 }
 
+#[cfg(test)]
 fn panel_style(theme: &theme::Theme) -> container::Style {
     container::Style {
         background: Some(iced::Background::Color(theme.colors.shell.panel)),
@@ -1923,6 +1945,7 @@ fn panel_style(theme: &theme::Theme) -> container::Style {
     }
 }
 
+#[cfg(test)]
 fn tone_style(tone: Tone) -> impl Fn(&theme::Theme) -> iced::widget::text::Style {
     move |theme| {
         let shell = theme.colors.shell;
@@ -1934,12 +1957,14 @@ fn tone_style(tone: Tone) -> impl Fn(&theme::Theme) -> iced::widget::text::Style
     }
 }
 
+#[cfg(test)]
 fn muted(theme: &theme::Theme) -> iced::widget::text::Style {
     iced::widget::text::Style {
         color: Some(theme.colors.shell.muted),
     }
 }
 
+#[cfg(test)]
 fn wallets_cell<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
     Row::new()
         .spacing(6)
@@ -1955,10 +1980,12 @@ fn wallets_cell<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
 
 /// The Cube's 32px mark, in its chosen style, beside its name in the list
 /// and table.
+#[cfg(test)]
 fn cube_avatar<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
     cube_mark::cube_mark(row.mark_style, row.mark_seed.as_deref(), 32.0)
 }
 
+#[cfg(test)]
 fn label_action<'a>(
     id: Id,
     label: &'static str,
@@ -1974,6 +2001,7 @@ fn label_action<'a>(
     .on_press_maybe(press)
 }
 
+#[cfg(test)]
 fn local_row<'a>(row: &LocalRow<'_>, selected: bool, table: bool) -> Element<'a, ViewMessage> {
     let name = Column::new()
         .spacing(2)
@@ -2070,6 +2098,7 @@ pub(super) fn remote_row_for_test<'a>(cube: &RemoteCube) -> Element<'a, ViewMess
     remote_row(cube)
 }
 
+#[cfg(test)]
 fn remote_row<'a>(cube: &RemoteCube) -> Element<'a, ViewMessage> {
     let restore = remote_restore(cube);
     Row::new()
@@ -2124,6 +2153,7 @@ fn remote_row<'a>(cube: &RemoteCube) -> Element<'a, ViewMessage> {
         .into()
 }
 
+#[cfg(test)]
 fn detail_line<'a>(
     label: &'static str,
     value: Element<'a, ViewMessage>,
@@ -2135,6 +2165,7 @@ fn detail_line<'a>(
         .into()
 }
 
+#[cfg(test)]
 fn details_panel<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
     Container::new(
         Column::new()
@@ -2252,6 +2283,7 @@ fn details_panel<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
     .into()
 }
 
+#[cfg(test)]
 fn section_heading<'a>(title: &'static str, count: usize) -> Element<'a, ViewMessage> {
     Row::new()
         .spacing(8)
@@ -2264,6 +2296,7 @@ fn section_heading<'a>(title: &'static str, count: usize) -> Element<'a, ViewMes
 
 /// Mirrors the reference's six slots. The final slot is reserved for the
 /// independent Open Action, so headings stay aligned with row content.
+#[cfg(test)]
 fn table_heading<'a>() -> Element<'a, ViewMessage> {
     Row::new()
         .spacing(CELL_GAP)
@@ -2399,6 +2432,7 @@ fn launcher_screen(
 }
 
 /// The List body. Pure: it reads Home and builds widgets, nothing else.
+#[cfg(test)]
 pub(super) fn catalog_view(home: &Home) -> Element<'_, ViewMessage> {
     let projection = project(home);
     responsive(move |size: Size| layout(&projection, size.width))
@@ -2408,6 +2442,7 @@ pub(super) fn catalog_view(home: &Home) -> Element<'_, ViewMessage> {
 
 /// Owns everything it renders, so the element does not borrow the Home the
 /// projection was read from.
+#[cfg(test)]
 pub(super) fn layout<'a>(projection: &Projection<'_>, width: f32) -> Element<'a, ViewMessage> {
     let list_width =
         if projection.selected.is_some() && width >= LIST_MIN_WIDTH + DETAILS_WIDTH + PANEL_GAP {
@@ -3578,7 +3613,6 @@ pub(crate) mod tests {
     #[test]
     fn catalog_messages_touch_only_transient_presentation_state() {
         let mut home = home_with(&[("a", "Alpha"), ("b", "Beta")]);
-        let section = home.active_section.clone();
         for message in [
             CatalogMessage::Select(key("a")),
             CatalogMessage::Query("alp".to_string()),
@@ -3586,7 +3620,7 @@ pub(crate) mod tests {
             CatalogMessage::ClearSelection,
         ] {
             catalog(&mut home, message);
-            assert_eq!(home.active_section, section);
+            assert!(catalog_visible(&home));
             assert!(home.delete_cube_modal.is_none());
             assert!(home.rename_cube_modal.is_none());
             assert!(home.recovery_method_modal.is_none());
@@ -4908,14 +4942,12 @@ pub(crate) mod tests {
         assert_eq!(project(&home).selected, None);
 
         catalog(&mut home, CatalogMessage::Select(key("a")));
-        let _ = home.update(Message::View(ViewMessage::GoToSection(
-            HomeSection::Settings,
-        )));
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
         assert_eq!(home.catalog.selected, None);
         // Nothing can be selected while the List is not on screen.
         catalog(&mut home, CatalogMessage::Select(key("a")));
         assert_eq!(home.catalog.selected, None);
-        let _ = home.update(Message::View(ViewMessage::GoToSection(HomeSection::Cubes)));
+        let _ = home.update(Message::View(ViewMessage::ShowCreateCube(false)));
         assert_eq!(home.catalog.selected, None);
         assert_eq!(project(&home).selected, None);
         // Search is a List preference for this Home and survives the visit.
@@ -6514,21 +6546,18 @@ pub(crate) mod tests {
         };
         drop(home.update(Message::View(ViewMessage::RunCatalog(lab))));
         assert!(home.catalog.pending_select.is_some());
-        drop(home.update(Message::View(ViewMessage::GoToSection(
-            HomeSection::RecoverVault,
-        ))));
+        drop(home.update(Message::View(ViewMessage::ShowRestoreHub)));
         assert_eq!(home.catalog.pending_select, None);
-        // A direct section change, such as a Connect banner CTA, too.
+        // Opening Connect also drops a pending cross-network open.
+        drop(home.update(Message::View(ViewMessage::ShowCreateCube(false))));
         let lab = CubeCatalogKey {
             chain: ChainId::Testnet4,
             cube_id: "t1".into(),
         };
-        home.active_section = HomeSection::Cubes;
         drop(home.update(Message::View(ViewMessage::RunCatalog(lab))));
         assert!(home.catalog.pending_select.is_some());
-        home.active_section = HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview);
-        drop(home.update(Message::View(ViewMessage::Catalog(
-            CatalogMessage::NetworkMenu(false),
+        drop(home.update(Message::View(ViewMessage::OpenConnect(
+            crate::app::menu::ConnectSubMenu::Overview,
         ))));
         assert_eq!(home.catalog.pending_select, None);
     }
@@ -6595,10 +6624,7 @@ pub(crate) mod tests {
         use crate::app::menu::ConnectSubMenu;
         use crate::app::state::connect::ConnectFlowStep;
         let overview = |message: &ViewMessage| {
-            matches!(
-                message,
-                ViewMessage::GoToSection(HomeSection::Connect(ConnectSubMenu::Overview))
-            )
+            matches!(message, ViewMessage::OpenConnect(ConnectSubMenu::Overview))
         };
         for pointer in [Press::Enter, Press::Pointer, Press::SpaceHeld] {
             // A pending session: Checking only, no new sign-in path.
@@ -6679,7 +6705,7 @@ pub(crate) mod tests {
             if recover {
                 assert!(matches!(
                     activate_chrome(&signed_in, recover_vault_id(), pointer),
-                    ViewMessage::GoToSection(HomeSection::RecoverVault)
+                    ViewMessage::ShowRecoverVault
                 ));
             }
             // "Split a Bitcoin wallet" is not in the Launcher design.
@@ -6729,8 +6755,14 @@ pub(crate) mod tests {
         }
         let mut recovery = rows(2);
         recovery.state = State::RecoveryInput;
-        let mut settings_section = rows(2);
-        settings_section.active_section = HomeSection::Settings;
+        let mut unchecked = rows(2);
+        unchecked.state = State::Unchecked;
+        let mut recover_vault = rows(2);
+        recover_vault.restore_hub = true;
+        recover_vault.restore_recover_vault = true;
+        if let State::Cubes { create_cube, .. } = &mut recover_vault.state {
+            *create_cube = true;
+        }
         // Bitcoin Blake2b without the beta opt-in renders the unavailable body.
         let mut unavailable = home_with(&[]);
         unavailable.network = ChainId::BitcoinBlake2b;
@@ -6743,7 +6775,8 @@ pub(crate) mod tests {
             ("first-run", &first_run),
             ("create-form", &create),
             ("recovery", &recovery),
-            ("settings", &settings_section),
+            ("unchecked", &unchecked),
+            ("recover-vault", &recover_vault),
             ("unavailable", &unavailable),
         ] {
             let tree = home_tree(

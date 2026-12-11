@@ -217,8 +217,8 @@ fn legacy_duress_route_and_sheet_selection_respect_gate() {
             pane_id,
             pane::Message::tab(
                 tab_id,
-                tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Duress),
+                tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                    crate::app::menu::ConnectSubMenu::Duress,
                 ))),
             ),
         )));
@@ -302,8 +302,8 @@ fn legacy_duress_route_and_sheet_selection_respect_gate() {
             pane_id,
             pane::Message::tab(
                 tab_id,
-                tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Duress),
+                tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                    crate::app::menu::ConnectSubMenu::Duress,
                 ))),
             ),
         )));
@@ -420,8 +420,8 @@ fn launcher_connect_entry(gui: &mut GUI, pane_id: pane_grid::Pane, tab_id: usize
         pane_id,
         pane::Message::tab(
             tab_id,
-            tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+            tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                crate::app::menu::ConnectSubMenu::Overview,
             ))),
         ),
     )));
@@ -429,7 +429,13 @@ fn launcher_connect_entry(gui: &mut GUI, pane_id: pane_grid::Pane, tab_id: usize
 
 fn home_section(gui: &GUI, pane_id: pane_grid::Pane) -> String {
     match &gui.panes.get(pane_id).unwrap().tabs[0].state {
-        tab::State::Home(home) => format!("{:?}", home.active_section),
+        tab::State::Home(home) => {
+            if home.showing_create_journey() {
+                "CreateJourney".into()
+            } else {
+                "Cubes".into()
+            }
+        }
         _ => "not Home".into(),
     }
 }
@@ -981,7 +987,7 @@ fn drive_p4_sign_in_navigation(
                     inner.as_ref(),
                     tab::Message::Run(AppMessage::View(view::Message::OpenConnectSignIn))
                         | tab::Message::Launch(home::Message::View(
-                            home::ViewMessage::GoToSection(_)
+                            home::ViewMessage::OpenConnect(_) | home::ViewMessage::FocusLauncher
                         ))
                 ),
                 _ => false,

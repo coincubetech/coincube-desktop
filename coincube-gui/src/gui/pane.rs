@@ -251,7 +251,6 @@ pub enum ViewMessage {
     SplitTab(usize),
     AddTab,
     ToggleTheme,
-    GlobalSettingsChanged,
     /// Bubbled from a Cube tab whose Connect-requiring feature page
     /// emitted [`crate::app::view::Message::OpenConnectSignIn`]. The
     /// handler focuses an existing Home tab and routes it to its
@@ -459,9 +458,7 @@ impl Pane {
 
     pub(crate) fn focus_launcher(&mut self, cfg: &Config) -> Task<Message> {
         self.focus_home_tab_with(
-            crate::home::Message::View(crate::home::ViewMessage::GoToSection(
-                crate::home::HomeSection::Cubes,
-            )),
+            crate::home::Message::View(crate::home::ViewMessage::FocusLauncher),
             cfg,
         )
     }
@@ -671,9 +668,6 @@ impl Pane {
         task.map(|task| {
             task.then(move |msg| match msg {
                 // Bubble ToggleTheme up to pane level as a ViewMessage
-                tab::Message::GlobalSettingsChanged => {
-                    Task::done(Message::View(ViewMessage::GlobalSettingsChanged))
-                }
                 tab::Message::ToggleTheme => Task::done(Message::View(ViewMessage::ToggleTheme)),
                 tab::Message::StartClaimInstaller => Task::done(Message::StartClaimInstaller(id)),
                 tab::Message::CopyInstallFinished { owner, created } => {
@@ -771,16 +765,12 @@ impl Pane {
             Message::View(ViewMessage::SplitTab(_)) => {}
             // handled at the GUI level
             // handled at the GUI level, which re-inits every pane's Cube tabs
-            Message::View(
-                ViewMessage::ToggleTheme
-                | ViewMessage::GlobalSettingsChanged
-                | ViewMessage::ConnectSignedIn,
-            ) => {}
+            Message::View(ViewMessage::ToggleTheme | ViewMessage::ConnectSignedIn) => {}
             Message::View(ViewMessage::OpenConnectSignIn) => {
                 // Focus/spawn a Home tab and land on Connect → Overview so the
                 // user reaches the login form.
-                let nav = crate::home::Message::View(crate::home::ViewMessage::GoToSection(
-                    crate::home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+                let nav = crate::home::Message::View(crate::home::ViewMessage::OpenConnect(
+                    crate::app::menu::ConnectSubMenu::Overview,
                 ));
                 return self.focus_home_tab_with(nav, cfg);
             }
@@ -796,10 +786,8 @@ impl Pane {
                 // Focus/spawn a Home tab and land on Connect → Plan & Billing,
                 // for a paid-feature "View plans" CTA outside the Connect page
                 // (e.g. Settings → Vault Recovery Alerts).
-                let nav = crate::home::Message::View(crate::home::ViewMessage::GoToSection(
-                    crate::home::HomeSection::Connect(
-                        crate::app::menu::ConnectSubMenu::PlanBilling,
-                    ),
+                let nav = crate::home::Message::View(crate::home::ViewMessage::OpenConnect(
+                    crate::app::menu::ConnectSubMenu::PlanBilling,
                 ));
                 return self.focus_home_tab_with(nav, cfg);
             }

@@ -73,7 +73,7 @@ pub(crate) async fn require_connect_feature(
     }
     let settings_path = crate::app::settings::global::GlobalSettings::path(root);
     if !crate::app::settings::global::GlobalSettings::load_bitcoin_blake2b_beta(&settings_path) {
-        return Err("Enable Bitcoin Blake2b - Beta in Global Settings to open this Cube".into());
+        return Err("Enable Bitcoin Blake2b - Beta in App preferences to open this Cube".into());
     }
     let features = client
         .get_connect_features()
@@ -111,7 +111,7 @@ pub(crate) async fn require_local_feature(
     if !chain.is_blake2b()
         || !crate::app::settings::global::GlobalSettings::load_bitcoin_blake2b_beta(&path)
     {
-        return Err("Enable Bitcoin Blake2b - Beta in Global Settings to open this Cube".into());
+        return Err("Enable Bitcoin Blake2b - Beta in App preferences to open this Cube".into());
     }
     if !global_blake2b_enabled(client.unwrap_or_default()).await
         || !crate::app::settings::global::GlobalSettings::load_bitcoin_blake2b_beta(&path)
@@ -623,7 +623,7 @@ mod global_beta_tests {
         let error = super::require_connect_feature(super::ChainId::BitcoinBlake2b, &client, &root)
             .await
             .unwrap_err();
-        assert!(error.contains("Global Settings"));
+        assert!(error.contains("App preferences"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }

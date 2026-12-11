@@ -3,7 +3,7 @@ use coincube_ui::localized_format;
 use iced::{
     advanced::widget::Id,
     alignment::Horizontal,
-    widget::{pick_list, scrollable, Space, Stack, Toggler},
+    widget::{scrollable, Space, Stack, Toggler},
     Alignment, Length, Subscription, Task,
 };
 
@@ -14,7 +14,7 @@ use coincube_core::{
 };
 use coincube_ui::{
     component::{button, card, notification, spinner, text::*},
-    icon, image, theme,
+    icon, theme,
     widget::{
         action::Action as FocusableAction, modal::Modal, CheckBox, Column, ColumnExt, Container,
         Element, Row,
@@ -463,20 +463,6 @@ pub(crate) fn ghost_import_identity(
         .map_err(|_| "This Cube's Connect record has no usable ID.".to_string())
 }
 
-/// Which section is shown in the home's main content area.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HomeSection {
-    /// Cube list (default)
-    Cubes,
-    /// Installation-wide preferences, available without a Connect account.
-    Settings,
-    /// Connect account-level sub-page
-    Connect(app::menu::ConnectSubMenu),
-    /// Heir "Recover a Vault" discovery surface (COIN-377 / PR 1). Global —
-    /// reachable even when the heir owns no Vault of their own.
-    RecoverVault,
-}
-
 /// Context stashed for firing a remote cube update after local rename succeeds.
 struct PendingRemoteRename {
     cube_id: String,
@@ -508,6 +494,10 @@ pub struct Home {
     network: ChainId,
     pub datadir_path: CoincubeDirectory,
     error: Option<String>,
+    /// True when the latest datadir probe returned an error while still
+    /// [`State::Unchecked`], so the loading screen shows the error and a Retry
+    /// control instead of spinning indefinitely.
+    check_failed: bool,
     /// A locked native refusal survives asynchronous launcher reconciliation
     /// until the user explicitly returns to the ordinary Cube list.
     native_return: Option<NativeReturn>,
@@ -529,6 +519,8 @@ pub struct Home {
     restore_hub: bool,
     /// Import or restore shows its Recover with phone path.
     restore_phone: bool,
+    /// Import or restore shows the heir "Recover a Vault" discovery surface.
+    restore_recover_vault: bool,
     /// The Overview's Advanced restore section is open. Presentation only.
     restore_advanced: bool,
     /// Import or restore shows its kit file path's file step. It holds a
@@ -594,7 +586,6 @@ pub struct Home {
     /// time. Not secret — these entries are already in `settings.json`.
     creation_backup_cubes: Vec<CubeSettings>,
     developer_mode: bool,
-    settings_error: Option<String>,
     /// Connect account tier — controls how many Cubes can be created per network.
     account_tier: AccountTier,
     /// Account-level Connect panel (login, plan, security, etc.)
@@ -603,10 +594,6 @@ pub struct Home {
     recovery_open_request: u64,
     /// Heir "Recover a Vault" discovery surface state (COIN-377 / PR 1).
     pub recover_vault: RecoverVaultPanel,
-    /// Whether the Connect sidebar section is expanded
-    pub connect_expanded: bool,
-    /// Which section is currently displayed in the main content area
-    pub active_section: HomeSection,
     /// Current theme mode (dark/light) — used for theme-aware rendering
     pub theme_mode: coincube_ui::theme::palette::ThemeMode,
     /// App preferences is open over this Launcher; its top-bar entry shows
@@ -793,6 +780,7 @@ impl Home {
                 network,
                 datadir_path: datadir_path.clone(),
                 error: None,
+                check_failed: false,
                 native_return,
                 delete_cube_modal: None,
                 create_cube_name: coincube_ui::component::form::Value::default(),
@@ -803,6 +791,7 @@ impl Home {
                 pending_bitcoin_import: None,
                 restore_hub: false,
                 restore_phone: false,
+                restore_recover_vault: false,
                 restore_advanced: false,
                 restore_kit_file: None,
                 restore_all_networks: false,
@@ -829,10 +818,7 @@ impl Home {
                 )),
                 connect_account,
                 recovery_open_request: 0,
-                settings_error: None,
                 recover_vault: RecoverVaultPanel::new(),
-                connect_expanded: false,
-                active_section: HomeSection::Cubes,
                 theme_mode: GlobalSettings::load_theme_mode(&GlobalSettings::path(&datadir_path)),
                 app_preferences_open: false,
                 reduce_motion: false,
@@ -940,14 +926,13 @@ impl Home {
     }
 
     fn can_refresh_cube_list(&self) -> bool {
-        matches!(self.active_section, HomeSection::Cubes)
-            && matches!(
-                self.state,
-                State::Cubes {
-                    create_cube: false,
-                    ..
-                } | State::NoCube { create_cube: false }
-            )
+        matches!(
+            self.state,
+            State::Cubes {
+                create_cube: false,
+                ..
+            } | State::NoCube { create_cube: false }
+        )
     }
 
     pub fn reload(&self) -> Task<Message> {
@@ -1064,28 +1049,6 @@ impl Home {
         )
     }
 
-    /// The banner on the Create form when this network is full and Connect
-    /// still lists a Cube that is not on this device. Estate has no higher
-    /// plan, so deleting is its only remedy.
-    fn create_form_remote_limit_copy(&self) -> String {
-        let summary = self.cube_limit_summary(self.network);
-        if launcher_chrome::is_top_tier(self.account_tier.display_name()) {
-            localized_format!(
-                "Cube limit reached. {} \
-                 Delete a remote Cube to create one here.",
-                "Alcanzaste el límite de Cubes. {} Elimina un Cube remoto para crear uno aquí.",
-                summary,
-            )
-        } else {
-            localized_format!(
-                "Cube limit reached. {} \
-                 Upgrade your Connect account or delete a remote Cube to create one here.",
-                "Alcanzaste el límite de Cubes. {} Mejora tu plan de Connect o elimina un Cube remoto para crear uno aquí.",
-                summary,
-            )
-        }
-    }
-
     /// The server's reason for refusing this Cube's registration, as user copy —
     /// `None` when no attempt has failed, which is the "still mid-sync" case.
     ///
@@ -1162,11 +1125,22 @@ impl Home {
         }
     }
 
-    fn showing_create_journey(&self) -> bool {
+    pub(crate) fn showing_create_journey(&self) -> bool {
         !matches!(self.state, State::Unchecked)
-            && matches!(self.active_section, HomeSection::Cubes)
             && (matches!(self.state, State::CreationBackup(_) | State::RecoveryInput)
                 || self.showing_create_form())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn showing_restore_hub(&self) -> bool {
+        self.restore_hub && self.showing_create_journey()
+    }
+
+    /// Dismiss transient Launcher popovers and drop any pending cross-network
+    /// Cube open when the GUI opens the Connect sheet over this Home tab.
+    pub(crate) fn prepare_for_connect_sheet(&mut self) {
+        self.catalog.dismiss_popovers();
+        self.catalog.pending_select = None;
     }
 
     /// The Create journey shows Import or restore (P-Restore): its Overview,
@@ -1219,10 +1193,10 @@ impl Home {
     /// A Recovery Services selection belongs to the Overview visit that
     /// started it. Leaving that route invalidates even a result delivered
     /// after the user returns to Overview.
-    fn leave_recovery_services(&mut self) {
+    pub(crate) fn leave_recovery_services(&mut self) {
         if matches!(
-            self.active_section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
+            self.connect_account.active_sub,
+            app::menu::ConnectSubMenu::Overview
         ) {
             self.recovery_open_request = self.recovery_open_request.wrapping_add(1);
         }
@@ -1377,7 +1351,7 @@ impl Home {
         {
             app::features::Availability::Available
         } else {
-            app::features::Availability::Unavailable { reason: "Bitcoin Blake2b is unavailable. Enable its beta preference in Global Settings and verify feature availability.".into() }
+            app::features::Availability::Unavailable { reason: "Bitcoin Blake2b is unavailable. Enable its beta preference in App preferences and verify feature availability.".into() }
         }
     }
 
@@ -1409,6 +1383,14 @@ impl Home {
             crate::chain::global_blake2b_enabled(client),
             move |enabled| Message::GlobalFeatureLoaded(request, enabled),
         )
+    }
+
+    /// Re-check the anonymous Bitcoin Blake2b feature flag when opening App
+    /// preferences while the device already opted into the beta, so a transient
+    /// startup denial can recover without restarting.
+    pub(crate) fn recheck_global_feature_if_needed(&mut self) -> Option<Task<Message>> {
+        (self.connect_account.bitcoin_blake2b_opt_in && !self.global_blake2b_enabled)
+            .then(|| self.recheck_global_feature())
     }
 
     fn load_launcher_mode(
@@ -1461,8 +1443,15 @@ impl Home {
         let path = GlobalSettings::path(&self.datadir_path);
         self.apply_launcher_mode();
         self.developer_mode = GlobalSettings::load_developer_mode(&path);
+        let was_blake2b_opt_in = self.connect_account.bitcoin_blake2b_opt_in;
         self.connect_account.bitcoin_blake2b_opt_in =
             GlobalSettings::load_bitcoin_blake2b_beta(&path);
+        let recheck_feature = if !was_blake2b_opt_in && self.connect_account.bitcoin_blake2b_opt_in
+        {
+            Some(self.recheck_global_feature())
+        } else {
+            None
+        };
         self.refresh_displayed_networks();
         if self.native_return.is_none() && !self.displayed_networks.contains(&self.network) {
             self.abandon_creation_backup();
@@ -1476,20 +1465,26 @@ impl Home {
             self.local_restore_ids = None;
             self.restore_phrase_error = None;
             self.restore_existing = None;
+            self.restore_recover_vault = false;
             self.network = ChainId::Bitcoin;
             self.error = None;
+            self.check_failed = false;
             self.server_cube_limit = None;
             // The selected chain has changed under an in-progress Create
             // journey. Its pending row selection belongs to the old chain.
             self.create_network_menu = false;
             self.create_network_selection_pending = false;
             self.state = State::Unchecked;
-            return probe_network_datadir(
+            let probe = probe_network_datadir(
                 self.network,
                 self.datadir_path.network_directory(self.network),
             );
+            return match recheck_feature {
+                Some(recheck) => Task::batch([probe, recheck]),
+                None => probe,
+            };
         }
-        Task::none()
+        recheck_feature.unwrap_or_else(Task::none)
     }
 
     fn refresh_displayed_networks(&mut self) {
@@ -1516,8 +1511,7 @@ impl Home {
         self.native_return.is_none()
             || matches!(
                 message,
-                Message::GlobalSettingsChanged
-                    | Message::ConnectLightTick
+                Message::ConnectLightTick
                     | Message::ConnectSignedOutBy(_)
                     | Message::GlobalFeatureLoaded(..)
                     | Message::FocusedCubes { .. }
@@ -1530,6 +1524,7 @@ impl Home {
                     | Message::View(
                         ViewMessage::DismissNativeReturn
                             | ViewMessage::Check
+                            | ViewMessage::RetryCheck
                             | ViewMessage::ConnectAccount(_)
                             | ViewMessage::ConnectSheetAccount(_)
                     )
@@ -1729,6 +1724,15 @@ impl Home {
         }
         match message {
             Message::View(ViewMessage::Check) => self.on_focus(),
+            Message::View(ViewMessage::RetryCheck) => {
+                if matches!(self.state, State::Unchecked) {
+                    self.check_failed = false;
+                    self.error = None;
+                    self.reload()
+                } else {
+                    self.on_focus()
+                }
+            }
             Message::View(ViewMessage::ImportWallet) => {
                 let datadir_path = self.datadir_path.clone();
                 let network = self.network;
@@ -1775,6 +1779,7 @@ impl Home {
                 self.update_restore_kit_file(message)
             }
             Message::View(ViewMessage::ShowRestorePhone) => self.show_restore_phone(),
+            Message::View(ViewMessage::ShowRecoverVault) => self.show_recover_vault(),
             Message::View(ViewMessage::RestoreFromAnyRecoveryKit) => self.restore_from_any_kit(),
             Message::View(ViewMessage::ShowImportBitcoin) => self.show_import_bitcoin(),
             // Lock recovery name and PIN inputs while its write runs, as words
@@ -1854,6 +1859,7 @@ impl Home {
                 self.catalog.motion = None;
                 self.restore_hub = false;
                 self.restore_phone = false;
+                self.restore_recover_vault = false;
                 self.restore_kit_file = None;
                 self.pending_bitcoin_import = None;
                 self.error = None;
@@ -1966,12 +1972,6 @@ impl Home {
                 uuid,
             ))) => self.confirm_remote_delete(uuid),
             Message::View(ViewMessage::SelectNetwork(network)) => self.select_network(network),
-            Message::View(ViewMessage::ToggleDeveloperMode(enabled)) => {
-                self.set_developer_mode(enabled)
-            }
-            Message::View(ViewMessage::ToggleBitcoinBlake2bBeta(enabled)) => {
-                self.set_blake2b_beta(enabled)
-            }
             Message::View(ViewMessage::DeleteCube(DeleteCubeMessage::Deleted)) => {
                 self.local_cube_deleted()
             }
@@ -1992,7 +1992,8 @@ impl Home {
             Message::View(ViewMessage::SubmitRecovery) => self.submit_recovery(),
             Message::View(ViewMessage::CancelRecovery) => self.cancel_recovery(),
 
-            Message::View(ViewMessage::GoToSection(section)) => self.go_to_section(section),
+            Message::View(ViewMessage::OpenConnect(sub)) => self.open_connect_section(sub),
+            Message::View(ViewMessage::FocusLauncher) => self.focus_launcher(),
 
             // Heir clicked "Recover" on an actionable row: launch the installer's
             // inheritance-recovery flow (COIN-377 PR 3). Intercepted here (not
@@ -2029,11 +2030,6 @@ impl Home {
             Message::View(ViewMessage::RenameCubeNameEdited(name)) => self.edit_rename_name(name),
             Message::View(ViewMessage::RenameCubeConfirm) => self.confirm_rename(),
             Message::View(ViewMessage::RenameCubeCancel) => self.close_rename_modal(),
-
-            Message::View(ViewMessage::ToggleConnect) => {
-                self.connect_expanded = !self.connect_expanded;
-                Task::none()
-            }
 
             Message::PersistDuressEnrollment(payload) => self.persist_duress_enrollment(payload),
             Message::ArmLocalDuressCubes(payload) => self.arm_local_duress_cubes(payload),
@@ -2373,18 +2369,15 @@ impl Home {
                     | ViewMessage::ShowRestoreAllNetworks(_)
                     | ViewMessage::SelectNetwork(_)
                     | ViewMessage::Check
+                    | ViewMessage::RetryCheck
                     | ViewMessage::Run(_)
                     | ViewMessage::ConnectAccount(_)
                     | ViewMessage::ConnectSheetAccount(_)
-                    | ViewMessage::ToggleConnect
-                    | ViewMessage::ToggleDeveloperMode(_)
-                    | ViewMessage::ToggleBitcoinBlake2bBeta(_)
                     | ViewMessage::ToggleTheme
                     | ViewMessage::OpenAppPreferences
                     | ViewMessage::ChangeDevicePreference(_)
-                    | ViewMessage::GoToSection(
-                        HomeSection::Cubes | HomeSection::Settings | HomeSection::Connect(_),
-                    )
+                    | ViewMessage::OpenConnect(_)
+                    | ViewMessage::FocusLauncher
                     | ViewMessage::OpenUrl(_)
                     | ViewMessage::DismissAdvisoryNotice
                     | ViewMessage::RenameCube(_)
@@ -2513,11 +2506,16 @@ impl Home {
         self.catalog.dismiss_popovers();
         self.pending_bitcoin_import = None;
         // Arriving from outside the Overview closes Advanced restore again.
-        if !self.restore_hub || self.restore_phone || self.restore_kit_file.is_some() {
+        if !self.restore_hub
+            || self.restore_phone
+            || self.restore_recover_vault
+            || self.restore_kit_file.is_some()
+        {
             self.restore_advanced = false;
         }
         self.restore_hub = true;
         self.restore_phone = false;
+        self.restore_recover_vault = false;
         self.restore_kit_file = None;
         self.restore_all_networks = false;
         if let State::Cubes { create_cube, .. } | State::NoCube { create_cube } = &mut self.state {
@@ -2545,12 +2543,50 @@ impl Home {
         self.pending_bitcoin_import = None;
         self.restore_hub = true;
         self.restore_phone = true;
+        self.restore_recover_vault = false;
         self.restore_kit_file = None;
         if let State::Cubes { create_cube, .. } | State::NoCube { create_cube } = &mut self.state {
             *create_cube = true;
         }
         self.error = None;
         reload
+    }
+
+    fn show_recover_vault(&mut self) -> Task<Message> {
+        let leaving_phrase = self.showing_local_restore();
+        if self.creating_cube
+            || !self.recover_vault_offered()
+            || !(leaving_phrase || matches!(self.state, State::Cubes { .. } | State::NoCube { .. }))
+        {
+            return Task::none();
+        }
+        let reload = if leaving_phrase {
+            self.close_local_restore_to_hub();
+            self.reload()
+        } else {
+            Task::none()
+        };
+        self.catalog.dismiss_popovers();
+        self.catalog.pending_select = None;
+        self.pending_bitcoin_import = None;
+        self.restore_hub = true;
+        self.restore_phone = false;
+        self.restore_recover_vault = true;
+        self.restore_kit_file = None;
+        if let State::Cubes { create_cube, .. } | State::NoCube { create_cube } = &mut self.state {
+            *create_cube = true;
+        }
+        self.error = None;
+        let load = if !self.recover_vault.is_loaded() {
+            let client = self.connect_account.authenticated_client();
+            let gen = self.connect_account.session_generation();
+            self.recover_vault
+                .update(RecoverVaultMessage::Load, client, gen)
+                .map(|m| Message::View(ViewMessage::RecoverVault(m)))
+        } else {
+            Task::none()
+        };
+        Task::batch([reload, load])
     }
 
     fn persist_duress_enrollment(
@@ -2672,8 +2708,8 @@ impl Home {
 
     fn open_recovery_service(&mut self, target: RecoveryServiceTarget) -> Task<Message> {
         if !matches!(
-            self.active_section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
+            self.connect_account.active_sub,
+            app::menu::ConnectSubMenu::Overview
         ) || !self.connect_account.is_authenticated()
             || !matches!(
                 &self.connect_account.recovery_services,
@@ -2714,134 +2750,83 @@ impl Home {
         )
     }
 
-    fn go_to_section(&mut self, section: HomeSection) -> Task<Message> {
+    fn focus_launcher(&mut self) -> Task<Message> {
         self.catalog.dismiss_popovers();
+        self.leave_recovery_services();
+        self.on_focus()
+    }
+
+    fn open_connect_section(&mut self, sub: app::menu::ConnectSubMenu) -> Task<Message> {
+        self.prepare_for_connect_sheet();
         // Duress launch kill-switch backstop: a deep-linked or otherwise
         // programmatic navigation to the Duress section while it's gated
         // off (the nav hides the entry, so a click can't produce this)
         // redirects to Overview — fail-closed, hidden not greyed, the
         // same shape as the Marketplace route guard. See
         // `ConnectAccountPanel::show_duress`.
-        let section = if matches!(
-            section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Duress)
-        ) && !self.connect_account.show_duress()
+        let sub = if matches!(sub, app::menu::ConnectSubMenu::Duress)
+            && !self.connect_account.show_duress()
         {
-            HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
+            app::menu::ConnectSubMenu::Overview
         } else {
-            section
+            sub
         };
-        if !matches!(
-            section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
-        ) {
+        if !matches!(sub, app::menu::ConnectSubMenu::Overview) {
             self.leave_recovery_services();
         }
-        // Update the account panel's active_sub when navigating to a Connect submenu
-        if let HomeSection::Connect(ref sub) = section {
-            self.connect_account.active_sub = sub.clone();
-        }
-        self.active_section = section;
-        if matches!(self.active_section, HomeSection::Settings) {
-            return self.recheck_global_feature();
-        }
-        if matches!(self.active_section, HomeSection::Cubes) {
-            return self.on_focus();
-        }
-        self.load_section_data()
+        self.connect_account.active_sub = sub;
+        self.load_connect_section_data()
     }
 
-    fn load_section_data(&mut self) -> Task<Message> {
+    fn load_connect_section_data(&mut self) -> Task<Message> {
         // If navigating to Connect and not yet initialized, trigger Init
-        if matches!(self.active_section, HomeSection::Connect(_))
-            && matches!(
-                self.connect_account.step,
-                crate::app::state::connect::ConnectFlowStep::CheckingSession
-            )
-        {
+        if matches!(
+            self.connect_account.step,
+            crate::app::state::connect::ConnectFlowStep::CheckingSession
+        ) {
             return map_connect_task(
                 self.connect_account
                     .update_message(ConnectAccountMessage::Init),
             );
         }
-        // Load Security data on demand (mirrors App::set_current_panel)
-        if matches!(
-            self.active_section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Security)
-        ) && self.connect_account.is_authenticated()
-        {
-            return map_connect_task(self.connect_account.reload_security());
+        if !self.connect_account.is_authenticated() {
+            return Task::none();
         }
-        // Load Overview summary counts on demand
-        if matches!(
-            self.active_section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
-        ) && self.connect_account.is_authenticated()
-        {
-            return map_connect_task(self.connect_account.reload_overview());
-        }
-        // Load Contacts data on demand
-        if matches!(
-            self.active_section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Contacts)
-        ) && self.connect_account.is_authenticated()
-        {
-            return map_connect_task(self.connect_account.reload_contacts());
-        }
-        // Load duress Emergency-contacts on demand (Estate Notifications).
-        // `reload_duress_contacts` no-ops for non-Estate accounts, so this
-        // never fires a request that would just 403.
-        if matches!(
-            self.active_section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Duress)
-        ) && self.connect_account.is_authenticated()
-        {
-            // Load the Emergency-contacts list, the per-Cube
-            // recovery-kit checklist, and the server-side duress state
-            // (so the screen reflects the enabled state); each no-ops
-            // for accounts that lack the relevant entitlement.
-            return map_connect_task(iced::Task::batch([
+        match self.connect_account.active_sub {
+            // Load Security data on demand (mirrors App::set_current_panel)
+            app::menu::ConnectSubMenu::Security => {
+                map_connect_task(self.connect_account.reload_security())
+            }
+            // Load Overview summary counts on demand
+            app::menu::ConnectSubMenu::Overview => {
+                map_connect_task(self.connect_account.reload_overview())
+            }
+            // Load Contacts data on demand
+            app::menu::ConnectSubMenu::Contacts => {
+                map_connect_task(self.connect_account.reload_contacts())
+            }
+            // Load duress Emergency-contacts on demand (Estate Notifications).
+            // `reload_duress_contacts` no-ops for non-Estate accounts, so this
+            // never fires a request that would just 403.
+            app::menu::ConnectSubMenu::Duress => map_connect_task(iced::Task::batch([
                 self.connect_account.reload_duress_contacts(),
                 self.connect_account.reload_duress_cubes(),
                 self.connect_account.reload_duress_state(),
-            ]));
+            ])),
+            app::menu::ConnectSubMenu::PlanBilling => Task::none(),
         }
-        // Load the recoverable-vault list on demand when opening the
-        // heir discovery surface (once per session — `is_loaded()`
-        // guards re-fetch on every reopen).
-        if matches!(self.active_section, HomeSection::RecoverVault)
-            && !self.recover_vault.is_loaded()
-        {
-            let client = self.connect_account.authenticated_client();
-            let gen = self.connect_account.session_generation();
-            return self
-                .recover_vault
-                .update(RecoverVaultMessage::Load, client, gen)
-                .map(|m| Message::View(ViewMessage::RecoverVault(m)));
-        }
-        Task::none()
     }
 
     fn update_connect_account(&mut self, view: ViewMessage) -> Task<Message> {
-        let sheet_message = matches!(view, ViewMessage::ConnectSheetAccount(_));
         let msg = match view {
             ViewMessage::ConnectAccount(msg) | ViewMessage::ConnectSheetAccount(msg) => msg,
             _ => unreachable!(),
         };
-        // The banner CTAs navigate the panel to Plan & Billing by
-        // setting its `active_sub`, but the sidebar highlight follows
-        // the host's `active_section`. Mirror the move here so the two
-        // stay in sync (otherwise the rail keeps highlighting Overview
-        // while the pane shows the picker/checkout, and re-selecting
-        // Overview would silently reset `active_sub`).
-        if !sheet_message
-            && matches!(
-                msg,
-                ConnectAccountMessage::OpenPlanBilling | ConnectAccountMessage::RenewCurrentPlan
-            )
-        {
+        if matches!(
+            msg,
+            ConnectAccountMessage::OpenPlanBilling | ConnectAccountMessage::RenewCurrentPlan
+        ) {
             self.leave_recovery_services();
-            self.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::PlanBilling);
         }
         let deliberate_sign_out = matches!(&msg, ConnectAccountMessage::LogOut);
         let explicit_logout =
@@ -3018,14 +3003,13 @@ impl Home {
             // (and `is_loaded()` re-fetch guard) would persist and a
             // later account would see the prior account's vault rows.
             self.recover_vault = RecoverVaultPanel::new();
+            // Leaving a signed-in session withdraws "Recover a Vault" from
+            // Import or restore's path list, so return to the Overview instead
+            // of staying on an item that is no longer offered.
+            self.restore_recover_vault = false;
             // Drop any open recovery-method picker so it can't
             // reference a prior account's remote cube.
             self.recovery_method_modal = None;
-        }
-        // Auto-expand Connect submenu and navigate to Cubes after login
-        if !was_authenticated && now_authenticated {
-            self.connect_expanded = true;
-            self.active_section = HomeSection::Cubes;
         }
     }
 
@@ -3038,8 +3022,8 @@ impl Home {
         // it — a server flag flip propagates on the next `/connect/
         // features` poll without a restart. See `show_duress`.
         if matches!(
-            self.active_section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Duress)
+            self.connect_account.active_sub,
+            app::menu::ConnectSubMenu::Duress
         ) && !self.connect_account.show_duress()
         {
             // Hiding the surface out from under an in-flight enrollment
@@ -3047,7 +3031,6 @@ impl Home {
             // Cancel would, so the flag flip can't strand duress
             // PINs/codes on the heap once the route is unreachable.
             self.connect_account.scrub_duress_dialogs();
-            self.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::Overview);
             self.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
         }
     }
@@ -3302,6 +3285,7 @@ impl Home {
         }
         self.restore_hub = false;
         self.restore_phone = false;
+        self.restore_recover_vault = false;
         self.restore_kit_file = None;
         // A passkey can't hold an imported secret: import sets a PIN.
         self.passkey_mode = false;
@@ -3399,6 +3383,7 @@ impl Home {
         self.pending_bitcoin_import = None;
         self.restore_hub = false;
         self.restore_phone = false;
+        self.restore_recover_vault = false;
         // The kit file step's pick and any file waiting in it go too, as
         // Import, phone, Create and Overview drop them: a later return to
         // the hub must not reopen it with the old file attached.
@@ -3530,6 +3515,7 @@ impl Home {
         self.restore_existing = None;
         self.restore_hub = true;
         self.restore_phone = false;
+        self.restore_recover_vault = false;
         // Back on the Overview, never on a kit file step.
         self.restore_kit_file = None;
         self.state = State::NoCube { create_cube: true };
@@ -3886,8 +3872,8 @@ impl Home {
             || !self.connect_account.is_authenticated()
             || self.connect_account.user.as_ref().map(|user| user.id) != Some(user_id)
             || !matches!(
-                self.active_section,
-                HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
+                self.connect_account.active_sub,
+                app::menu::ConnectSubMenu::Overview
             )
             || !matches!(
                 &self.connect_account.recovery_services,
@@ -3933,7 +3919,7 @@ impl Home {
                 Some(crate::app::state::connect::account::PanelError::settled(
                     crate::user_error::UserError::new(
                         "This Cube network is unavailable",
-                        "Enable its network in Global Settings before opening this Cube.",
+                        "Enable its network in App preferences before opening this Cube.",
                         crate::user_error::CC_API_BADRESP,
                         false,
                     ),
@@ -3964,7 +3950,7 @@ impl Home {
                 // catalog; the user chooses its normal recovery flow.
                 // Refresh the catalog as its earlier account-scoped
                 // fetch may predate this newly selected server row.
-                self.active_section = HomeSection::Cubes;
+                self.leave_recovery_services();
                 Task::batch([
                     self.update(Message::View(ViewMessage::SelectNetwork(chain))),
                     self.fetch_remote_cubes(),
@@ -3985,6 +3971,7 @@ impl Home {
         self.catalog.dismiss_popovers();
         self.restore_hub = false;
         self.restore_phone = false;
+        self.restore_recover_vault = false;
         self.restore_kit_file = None;
         if show {
             self.pending_bitcoin_import = None;
@@ -4383,6 +4370,7 @@ impl Home {
                 self.catalog.pending_select = None;
                 self.create_network_selection_pending = false;
                 self.delete_after_check = None;
+                self.check_failed = true;
                 self.error = Some(e.to_string());
                 Task::none()
             }
@@ -4422,6 +4410,10 @@ impl Home {
                 Task::none()
             }
             Ok(mut state) => {
+                if self.check_failed {
+                    self.check_failed = false;
+                    self.error = None;
+                }
                 self.hide_foreign_cubes(&mut state);
                 self.apply_checked_state(state)
             }
@@ -4668,51 +4660,6 @@ impl Home {
                 )
             },
         )
-    }
-
-    fn set_developer_mode(&mut self, enabled: bool) -> Task<Message> {
-        let path = GlobalSettings::path(&self.datadir_path);
-        match GlobalSettings::update_developer_mode(&path, enabled) {
-            Ok(()) => {
-                self.settings_error = None;
-                Task::batch([
-                    self.reload_global_settings(),
-                    Task::done(Message::GlobalSettingsChanged),
-                ])
-            }
-            Err(e) => {
-                self.settings_error = Some(coincube_ui::localized_format!(
-                    "Couldn't save developer mode: {e}",
-                    "No se pudo guardar el modo de desarrollador: {e}"
-                ));
-                Task::none()
-            }
-        }
-    }
-
-    fn set_blake2b_beta(&mut self, enabled: bool) -> Task<Message> {
-        let path = GlobalSettings::path(&self.datadir_path);
-        match GlobalSettings::update_bitcoin_blake2b_beta(&path, enabled) {
-            Ok(()) => {
-                self.settings_error = None;
-                Task::batch([
-                    self.reload_global_settings(),
-                    if enabled {
-                        self.recheck_global_feature()
-                    } else {
-                        Task::none()
-                    },
-                    Task::done(Message::GlobalSettingsChanged),
-                ])
-            }
-            Err(e) => {
-                self.settings_error = Some(coincube_ui::localized_format!(
-                    "Couldn't save Bitcoin Blake2b beta: {e}",
-                    "No se pudo guardar la beta de Bitcoin Blake2b: {e}"
-                ));
-                Task::none()
-            }
-        }
     }
 
     fn launch_inherited_recovery(&mut self, cube_id: u64, full_cube: bool) -> Task<Message> {
@@ -5321,19 +5268,24 @@ impl Home {
             self.catalog.pending_select = None;
             return Task::none();
         }
-        self.create_network_selection_pending = matches!(self.active_section, HomeSection::Cubes)
-            && self.showing_create_form()
-            && self.pending_bitcoin_import.is_none();
+        self.create_network_selection_pending =
+            self.showing_create_form() && self.pending_bitcoin_import.is_none();
         self.network = network;
+        self.check_failed = false;
         // Unknown until the probe below reads this network, and a Cube
         // found on the old one is not on this one.
         self.local_restore_ids = None;
         self.restore_existing = None;
-        if network.is_blake2b() && self.showing_local_restore() {
-            // Seed Cubes don't restore on Bitcoin Blake2b: close the form at
-            // once, zeroing the phrase and PIN, and go back to the hub,
-            // which shows why the path is closed there.
-            self.close_local_restore_to_hub();
+        if network.is_blake2b() {
+            if self.showing_local_restore() {
+                // Seed Cubes don't restore on Bitcoin Blake2b: close the form at
+                // once, zeroing the phrase and PIN, and go back to the hub,
+                // which shows why the path is closed there.
+                self.close_local_restore_to_hub();
+            }
+            // Recover a Vault is not offered on Bitcoin Blake2b: return to the
+            // Import or restore Overview cleanly.
+            self.restore_recover_vault = false;
         }
         self.open_created_cube = None;
         self.delete_after_check = None;
@@ -6345,36 +6297,38 @@ impl Home {
             return Id::new(CREATE_BACKUP_KIT_ID);
         }
         if self.showing_create_journey() {
-            return Id::new(if self.connect_account.is_authenticated() {
-                LEGACY_CONNECT_ENTRY_ID
-            } else {
-                LEGACY_CONNECT_SIGN_IN_ID
-            });
+            if self.restore_hub && self.restore_phone && !self.connect_account.is_authenticated() {
+                return Id::new(RESTORE_SIGN_IN_ID);
+            }
+            if self.restore_hub && self.restore_kit_file.is_none() && !self.restore_recover_vault {
+                return Id::new(RESTORE_START_KIT_ID);
+            }
+            return Id::new(
+                if self.showing_import_or_restore() || matches!(self.state, State::RecoveryInput) {
+                    RESTORE_CLOSE_ID
+                } else {
+                    CREATE_CLOSE_ID
+                },
+            );
         }
         // The Launcher's control keeps one id in every state (L6).
-        if launcher_catalog::catalog_visible(self) {
-            return launcher_catalog::connect_id();
-        }
-        if !self.connect_account.is_authenticated() {
-            return Id::new(LEGACY_CONNECT_SIGN_IN_ID);
-        }
-        Id::new(LEGACY_CONNECT_ENTRY_ID)
+        launcher_catalog::connect_id()
     }
 
     /// Replace a saved Connect control only when it belongs to the Launcher.
     /// Other sheet triggers retain their exact return target.
     pub(crate) fn connect_sheet_return_id(&self, saved: &Id) -> Option<Id> {
-        if *saved == launcher_catalog::connect_id()
-            || *saved == launcher_catalog::sign_in_id()
-            || *saved == Id::new(LEGACY_CONNECT_ENTRY_ID)
-            || *saved == Id::new(LEGACY_CONNECT_SIGN_IN_ID)
-        {
+        if *saved == launcher_catalog::connect_id() || *saved == launcher_catalog::sign_in_id() {
             // Both Launcher modes make the control inert while the session is
             // first checked, so there is no control to focus then. A stored
             // session waiting to be re-checked keeps it pressable.
             (!self.connect_account.is_checking_session()
                 || self.connect_account.unverified.is_some())
             .then(|| self.connect_sheet_origin_id())
+        } else if *saved == Id::new(RESTORE_SIGN_IN_ID) && self.connect_account.is_authenticated() {
+            // Signing in from "Recover with phone" replaces the sign-in button
+            // with the phone-recoverable Cube list; fall back to the sheet close.
+            Some(Id::new(RESTORE_CLOSE_ID))
         } else {
             Some(saved.clone())
         }
@@ -6405,14 +6359,21 @@ impl Home {
             .center_y(Length::Fill)
             .into();
         }
-        // The Launcher and Create journey own their chrome and body scrolling.
-        // Other Home sections keep the legacy frame.
-        let layout: Element<Message> = if self.showing_create_journey() {
+        // Every Home state renders in the modern Launcher, Create/Restore
+        // sheet, or branded status shell; there is no legacy sidebar fallback.
+        let layout: Element<Message> = if matches!(self.state, State::Unchecked) {
+            self.checking_cubes_view()
+        } else if let Some(reason) = self.chain_availability(self.network).reason() {
+            if matches!(self.state, State::CreationBackup(_)) || self.creating_cube {
+                self.create_journey_view_with_worldview(worldview)
+            } else {
+                self.network_unavailable_view(reason)
+            }
+        } else if self.showing_create_journey() {
             self.create_journey_view_with_worldview(worldview)
-        } else if launcher_catalog::catalog_visible(self) {
-            launcher_catalog::launcher_view_with_worldview(self, worldview).map(Message::View)
         } else {
-            self.legacy_frame()
+            debug_assert!(launcher_catalog::catalog_visible(self));
+            launcher_catalog::launcher_view_with_worldview(self, worldview).map(Message::View)
         };
 
         // No test-network banner here: the Launcher lists Cubes from every
@@ -6543,6 +6504,7 @@ impl Home {
         use crate::qa_recovery_controls::Stage;
         if self.restore_hub
             && !self.restore_phone
+            && !self.restore_recover_vault
             && !matches!(self.state, State::CreationBackup(_))
         {
             return match (self.network, self.restore_kit_file.is_some()) {
@@ -6806,6 +6768,8 @@ impl Home {
                 self.restore_kit_file_view()
             } else if self.restore_phone {
                 self.restore_phone_view()
+            } else if self.restore_recover_vault {
+                recover_vault::view(&self.recover_vault).map(ViewMessage::RecoverVault)
             } else {
                 self.restore_hub_view()
             }
@@ -7153,6 +7117,7 @@ impl Home {
                 self.restore_hub
                     && !importing
                     && !self.restore_phone
+                    && !self.restore_recover_vault
                     && self.restore_kit_file.is_none(),
                 ViewMessage::ShowRestoreHub,
             ))
@@ -7237,8 +7202,11 @@ impl Home {
                 RESTORE_RECOVER_VAULT_ID,
                 "Recover a Vault",
                 None,
-                false,
-                ViewMessage::GoToSection(HomeSection::RecoverVault),
+                self.restore_recover_vault
+                    && !importing
+                    && !self.restore_phone
+                    && self.restore_kit_file.is_none(),
+                ViewMessage::ShowRecoverVault,
             )
         }));
         nav.into()
@@ -7387,9 +7355,7 @@ impl Home {
                     (
                         Some(localized_copy("Sign in").to_string()),
                         (!self.connect_account.is_checking_session()).then_some(
-                            ViewMessage::GoToSection(HomeSection::Connect(
-                                app::menu::ConnectSubMenu::Overview,
-                            )),
+                            ViewMessage::OpenConnect(app::menu::ConnectSubMenu::Overview),
                         ),
                     )
                 };
@@ -7483,7 +7449,7 @@ impl Home {
                 localized_copy("Vaults you're a keyholder for."),
                 None,
                 None,
-                Some(ViewMessage::GoToSection(HomeSection::RecoverVault)),
+                Some(ViewMessage::ShowRecoverVault),
             ),
         }
     }
@@ -7580,9 +7546,7 @@ impl Home {
                     .width(Length::Shrink)
                     .on_press_maybe(
                         (!self.connect_account.is_checking_session()).then_some(
-                            ViewMessage::GoToSection(HomeSection::Connect(
-                                app::menu::ConnectSubMenu::Overview,
-                            )),
+                            ViewMessage::OpenConnect(app::menu::ConnectSubMenu::Overview),
                         ),
                     ),
                 )
@@ -7696,248 +7660,107 @@ impl Home {
         column.into()
     }
 
-    /// Home's frame for every screen except the visible Launcher List: the
-    /// 190px sidebar beside the scrolling section body.
-    fn legacy_frame(&self) -> Element<Message> {
-        if matches!(self.state, State::Unchecked)
-            && matches!(self.active_section, HomeSection::Cubes)
-        {
-            // A fresh launch and a network probe have not established whether
-            // any Cubes exist yet. Keep creation actions out of this frame.
-            return Container::new(
-                Column::new()
-                    .spacing(8)
-                    .push(h4_bold(localized_copy("Checking for Cubes")))
-                    .push(
-                        p2_regular(localized_copy("Loading local Cube settings…"))
-                            .style(theme::text::secondary),
-                    ),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .style(theme::container::background)
-            .into();
-        }
-        let unavailable = self.chain_availability(self.network);
-        let unavailable_content = unavailable.reason().map(|reason| {
-            Column::new()
-                .spacing(16)
-                .push(h3(self.network.label()))
-                .push(text(reason.to_string()))
-                .push(
+    /// Initial startup / datadir probe screen while [`State::Unchecked`].
+    /// Keeps creation actions out of view until probing settles; if a probe
+    /// fails, surfaces the error with a retry action rather than spinning.
+    fn checking_cubes_view(&self) -> Element<Message> {
+        let mut status = Column::new()
+            .spacing(12)
+            .align_x(Alignment::Center)
+            .max_width(480);
+
+        if self.check_failed {
+            status = status.push(h4_bold(localized_copy("Couldn't check for Cubes")));
+            if let Some(error) = &self.error {
+                status = status.push(
+                    p2_regular(coincube_ui::locale::notice(error.clone()))
+                        .style(theme::text::secondary),
+                );
+            }
+            let mut actions = Row::new().spacing(12).align_y(Alignment::Center).push(
+                button::primary(None, localized_copy("Try again"))
+                    .on_press(Message::View(ViewMessage::RetryCheck)),
+            );
+            if self.network != ChainId::Bitcoin {
+                actions = actions.push(
                     button::secondary(None, localized_copy("Back to Bitcoin"))
                         .on_press(Message::View(ViewMessage::SelectNetwork(ChainId::Bitcoin))),
-                )
-                .into()
-        });
-        let content = self.legacy_cube_content();
-
-        // If active section is Connect, show the account panel instead of cube list
-        let main_content: Element<Message> = if matches!(self.active_section, HomeSection::Settings)
-        {
-            global_settings_view(self)
-        } else if let HomeSection::Connect(_) = &self.active_section {
-            // Render Connect account panel view
-            let connect_view: Element<ConnectAccountMessage> =
-                crate::app::view::connect::connect_account_panel(&self.connect_account);
-            connect_view.map(|msg| Message::View(ViewMessage::ConnectAccount(msg)))
-        } else if matches!(self.active_section, HomeSection::RecoverVault) {
-            // Heir "Recover a Vault" discovery surface (COIN-377 / PR 1).
-            recover_vault::view(&self.recover_vault)
-                .map(|msg| Message::View(ViewMessage::RecoverVault(msg)))
+                );
+            }
+            status = status.push(actions);
         } else {
-            unavailable_content.unwrap_or(content)
-        };
+            status = status
+                .push(h4_bold(localized_copy("Checking for Cubes")))
+                .push(
+                    p2_regular(localized_copy("Loading local Cube settings…"))
+                        .style(theme::text::secondary),
+                );
+            if let Some(error) = &self.error {
+                status = status.push(
+                    p2_regular(coincube_ui::locale::notice(error.clone()))
+                        .style(theme::text::secondary),
+                );
+            }
+        }
 
-        // Build the sidebar
-        let sidebar = home_sidebar(self);
-
-        // Wrap sidebar + content in a Row
-        Row::new()
-            .push(
-                Container::new(sidebar)
-                    .height(Length::Fill)
-                    .width(Length::Fixed(190.0))
-                    .style(coincube_ui::theme::container::foreground),
-            )
-            .push(
-                Container::new(scrollable(
-                    Row::new()
-                        .push(Space::new().width(Length::FillPortion(1)))
-                        .push(
-                            Column::new()
-                                .push(Space::new().height(Length::Fixed(30.0)))
-                                .push(main_content)
-                                .width(Length::FillPortion(8))
-                                .max_width(1500),
-                        )
-                        .push(Space::new().width(Length::FillPortion(1))),
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(coincube_ui::theme::container::background),
-            )
+        Column::new()
             .width(Length::Fill)
             .height(Length::Fill)
+            .push(restore_frame::brand_bar(self.network))
+            .push(
+                Container::new(status)
+                    .padding(32)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(theme::container::background),
+            )
             .into()
     }
 
-    fn legacy_cube_content(&self) -> Element<Message> {
-        Into::<Element<ViewMessage>>::into(scrollable(
-            Column::new()
-                // Network selection — right-aligned at top
-                .push(
-                    Row::new()
-                        .push(
-                            if self.showing_create_form() && self.can_leave_create_journey() {
-                                Some(
-                                    button::secondary(
-                                        Some(icon::previous_icon()),
-                                        localized_copy("Back to Cube list"),
-                                    )
-                                    .on_press_maybe(
-                                        if self.creating_cube {
-                                            None
-                                        } else {
-                                            Some(ViewMessage::ShowCreateCube(false))
-                                        },
-                                    ),
-                                )
-                            } else {
-                                None
-                            },
-                        )
-                        .push(Space::new().width(Length::Fill))
-                        .spacing(10)
-                        .push(
-                            pick_list(
-                                self.displayed_networks.as_slice(),
-                                Some(self.network),
-                                ViewMessage::SelectNetwork,
-                            )
-                            .style(theme::pick_list::primary)
-                            .padding(10),
-                        )
-                        .align_y(Alignment::Center)
-                        .padding(iced::Padding::from([10, 0])),
-                )
-                .push(
-                    Container::new(
-                        Column::new()
-                            .align_x(Alignment::Center)
-                            .spacing(20)
-                            // "Your Cubes" heading — over any list screen,
-                            // including the one that lists only remote Cubes.
-                            .push(
-                                if matches!(self.state, State::Cubes { .. } | State::NoCube { .. })
-                                    && !self.showing_create_form()
-                                {
-                                    Some(text(localized_copy("Your Cubes")).size(24).bold())
-                                } else {
-                                    None
-                                },
-                            )
-                            .push({
-                                // Only show error at top if not in create cube
-                                // form — the form renders `self.error` itself.
-                                if !self.showing_create_form() {
-                                    self.error.as_ref().map(|e| {
-                                        card::simple(text(coincube_ui::locale::notice(e.clone())))
-                                    })
-                                } else {
-                                    None
-                                }
-                            })
-                            .push(self.legacy_cube_body())
-                            .align_x(Alignment::Center),
+    /// Branded fallback when the selected network is unavailable (for example,
+    /// Bitcoin Blake2b without its beta preference or server availability).
+    /// Renders no Launcher catalog controls so `has_any_catalog_control` stays
+    /// false while still letting the user return to Bitcoin or open App
+    /// preferences.
+    fn network_unavailable_view(&self, reason: &str) -> Element<Message> {
+        let body = Column::new()
+            .spacing(16)
+            .max_width(520)
+            .push(h3(self.network.label()))
+            .push(
+                p1_regular(coincube_ui::locale::notice(reason.to_string()))
+                    .style(theme::text::secondary),
+            )
+            .push(
+                Row::new()
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .push(
+                        button::primary(None, localized_copy("Back to Bitcoin"))
+                            .on_press(Message::View(ViewMessage::SelectNetwork(ChainId::Bitcoin))),
                     )
-                    .center_x(Length::Fill),
-                )
-                .push(Space::new().height(Length::Fixed(40.0))),
-        ))
-        .map(Message::View)
-    }
+                    .push(
+                        button::secondary(None, localized_copy("App preferences"))
+                            .on_press(Message::View(ViewMessage::OpenAppPreferences)),
+                    ),
+            );
 
-    fn legacy_cube_body(&self) -> Element<ViewMessage> {
-        match &self.state {
-            State::RecoveryInput => match self.recovery_step {
-                RecoveryStep::Phrase => self.recovery_phrase_step_view(),
-                RecoveryStep::Secure => self.recovery_secure_step_view(),
-            },
-            State::CreationBackup(step) => {
-                let view = creation_backup_view(
-                    step,
-                    self.creation_backup_words.as_ref().map(|w| w.as_slice()),
-                    self.creating_cube,
-                    self.creating_passkey_cube(),
-                    self.creation_kit_view(),
-                    self.creation_backup_hub(),
-                    self.network,
-                );
-                // No sheet footer here, so the hub's
-                // actions sit under it.
-                if matches!(step, CreationBackupStep::Choice) {
-                    Column::new()
-                        .spacing(24)
-                        .push(view)
-                        .push(creation_choice_footer(
-                            self.creating_cube,
-                            self.creation_backup_hub(),
-                        ))
-                        .into()
-                } else {
-                    view
-                }
-            }
-            State::Cubes { create_cube, .. } => {
-                if *create_cube {
-                    self.creation_form(true)
-                } else {
-                    launcher_catalog::catalog_view(self)
-                }
-            }
-            State::NoCube { .. } | State::Unchecked => {
-                let current_net_str = settings::network_to_api_string(self.network);
-                let remote_for_net: Vec<_> = self
-                    .remote_cubes
-                    .iter()
-                    .filter(|rc| rc.network == current_net_str)
-                    .collect();
-                let total_count = self.total_cube_count();
-                let at_limit = total_count >= self.cube_limit();
-
-                // Center the children: the create form is a
-                // `center_x(Fill)` container, so without this
-                // the form spans/centers full width while the
-                // shrink-width remote-cube rows default to the
-                // left edge — leaving the list and form
-                // misaligned.
-                let mut col = Column::new().spacing(20).align_x(Alignment::Center);
-
-                // The form owns the whole screen when it is
-                // shown — never stacked under the remote-Cube
-                // list, which is what made this screen read as
-                // two pages crammed into one.
-                if self.showing_create_form() {
-                    if at_limit && !remote_for_net.is_empty() {
-                        col = col.push(
-                            Container::new(
-                                p1_regular(self.create_form_remote_limit_copy())
-                                    .style(theme::text::secondary),
-                            )
-                            .max_width(500),
-                        );
-                    } else {
-                        col = col.push(self.creation_form(true));
-                    }
-                    col.into()
-                } else {
-                    launcher_catalog::catalog_view(self)
-                }
-            }
-        }
+        Column::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(restore_frame::brand_bar(self.network))
+            .push(
+                Container::new(body)
+                    .padding(32)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(theme::container::background),
+            )
+            .into()
     }
 }
 
@@ -7992,60 +7815,6 @@ fn advisory_notice_modal(
     .into()
 }
 
-fn global_settings_view(home: &Home) -> Element<Message> {
-    let setting = |title, description, enabled, action: fn(bool) -> ViewMessage| {
-        Row::new()
-            .spacing(24)
-            .align_y(Alignment::Center)
-            .push(
-                Column::new()
-                    .spacing(6)
-                    .width(Length::Fill)
-                    .push(p1_bold(title))
-                    .push(p1_regular(description).style(theme::text::secondary)),
-            )
-            .push(
-                Toggler::new(enabled)
-                    .on_toggle(move |value| Message::View(action(value)))
-                    .width(50)
-                    .style(theme::toggler::orange),
-            )
-            .padding(20)
-    };
-    let settings = Column::new()
-        .spacing(0)
-        .push(setting(
-            "Developer mode",
-            "Show test networks in the Cubes network dropdown.",
-            home.developer_mode,
-            ViewMessage::ToggleDeveloperMode,
-        ))
-        .push(setting(
-            "Bitcoin Blake2b - Beta",
-            "Show Bitcoin Blake2b beta features in the app.",
-            home.connect_account.bitcoin_blake2b_opt_in,
-            ViewMessage::ToggleBitcoinBlake2bBeta,
-        ));
-    let mut content = Column::new()
-        .spacing(24)
-        .max_width(700)
-        .push(h3(localized_copy("Global Settings")))
-        .push(
-            p1_regular(localized_copy(
-                "Preferences apply to all Cubes on this device. Changes are saved automatically.",
-            ))
-            .style(theme::text::secondary),
-        )
-        .push(card::simple(settings));
-    if let Some(error) = &home.settings_error {
-        content = content
-            .push(p1_regular(coincube_ui::locale::notice(error.clone())).style(theme::text::error));
-    }
-    content.into()
-}
-
-const LEGACY_CONNECT_SIGN_IN_ID: &str = "tenshu.launcher.legacy:connect:sign-in";
-const LEGACY_CONNECT_ENTRY_ID: &str = "tenshu.launcher.legacy:connect:entry";
 pub(crate) const CREATE_BODY_SCROLL_ID: &str = "tenshu.create:body";
 const CREATE_CLOSE_ID: &str = "tenshu.create:close";
 const CREATE_IMPORT_OR_RESTORE_ID: &str = "tenshu.create:import-or-restore";
@@ -8142,209 +7911,6 @@ fn create_journey_tag<'a>(label: &'a str, blake2b: bool) -> Element<'a, ViewMess
             ..Default::default()
         })
         .into()
-}
-
-fn legacy_connect_focus(id: Id) -> Message {
-    Message::View(ViewMessage::Catalog(
-        launcher_catalog::CatalogMessage::Focus(id),
-    ))
-}
-
-fn home_sidebar<'a>(home: &'a Home) -> Element<'a, Message> {
-    use coincube_ui::{component::button as btn, icon as ic};
-
-    let msg = |vm: ViewMessage| -> Message { Message::View(vm) };
-
-    let is_cubes_active = matches!(home.active_section, HomeSection::Cubes);
-    let cubes_button = if is_cubes_active {
-        Row::new()
-            .push(btn::menu_active(Some(ic::cube_icon()), "Cubes").width(Length::Fill))
-            .width(Length::Fill)
-    } else {
-        Row::new()
-            .push(
-                btn::menu(Some(ic::cube_icon()), "Cubes")
-                    .on_press(msg(ViewMessage::GoToSection(HomeSection::Cubes)))
-                    .width(Length::Fill),
-            )
-            .width(Length::Fill)
-    };
-
-    let is_authenticated = home.connect_account.is_authenticated();
-
-    let mut col = Column::new()
-        .spacing(0)
-        .width(Length::Fill)
-        .push(
-            Container::new(image::tenshu_wordmark(28.0))
-                .padding(10)
-                .center_x(Length::Fill),
-        )
-        .push(cubes_button);
-
-    if is_authenticated {
-        let connect_chevron = if home.connect_expanded {
-            ic::up_icon()
-        } else {
-            ic::down_icon()
-        };
-        let connect_button: Element<Message> = FocusableAction::new(
-            LEGACY_CONNECT_ENTRY_ID,
-            Container::new(
-                Row::new()
-                    .spacing(10)
-                    .align_y(iced::alignment::Vertical::Center)
-                    .push(ic::connect_icon().style(coincube_ui::theme::text::secondary))
-                    .push(
-                        coincube_ui::component::text::p1_regular("Connect")
-                            .style(coincube_ui::theme::text::secondary),
-                    )
-                    .push(connect_chevron.style(coincube_ui::theme::text::secondary)),
-            )
-            .align_x(Alignment::Start)
-            .width(Length::Fill)
-            .padding(15),
-            legacy_connect_focus,
-        )
-        .width(Length::Fill)
-        .style(coincube_ui::theme::button::menu)
-        .on_press(msg(ViewMessage::ToggleConnect))
-        .into();
-        col = col.push(connect_button);
-    }
-
-    if home.connect_expanded && is_authenticated {
-        col = legacy_connect_submenu(home, col);
-    }
-
-    // Heir "Recover a Vault" — global discovery surface (COIN-377 / PR 1).
-    // Gated behind the capability flag (dark until the API's `recoverable`
-    // endpoint + COIN-376 sweep ship) and only shown to a signed-in account.
-    if is_authenticated && !home.network.is_blake2b() && feature_flags::RECOVER_VAULT_ENABLED {
-        col = col.push(legacy_recover_vault_button(&home.active_section));
-    }
-
-    // Bottom-pinned utilities: Settings and theme.
-    let mut bottom_col = Column::new().spacing(0).width(Length::Fill);
-
-    let settings_button = btn::menu(Some(ic::settings_icon()), "App preferences")
-        .on_press(msg(ViewMessage::OpenAppPreferences))
-        .width(Length::Fill);
-    bottom_col = bottom_col.push(settings_button);
-
-    let theme_toggle_btn =
-        coincube_ui::image::theme_toggle_button(home.theme_mode, msg(ViewMessage::ToggleTheme));
-
-    bottom_col = bottom_col.push(
-        Container::new(theme_toggle_btn)
-            .padding(iced::Padding {
-                top: 4.0,
-                right: 8.0,
-                bottom: 16.0,
-                left: 8.0,
-            })
-            .align_x(Alignment::Start)
-            .width(Length::Fill),
-    );
-
-    if is_authenticated || home.connect_account.is_checking_session() {
-        bottom_col = bottom_col.push(connect_status_row(&home.connect_account));
-    } else {
-        bottom_col = bottom_col.push(
-            Container::new(
-                FocusableAction::new(
-                    LEGACY_CONNECT_SIGN_IN_ID,
-                    Container::new(p1_bold(localized_copy("Sign In")))
-                        .center_x(Length::Fill)
-                        .padding(5),
-                    legacy_connect_focus,
-                )
-                .on_press(msg(ViewMessage::GoToSection(HomeSection::Connect(
-                    app::menu::ConnectSubMenu::Overview,
-                ))))
-                .style(theme::button::primary)
-                .width(Length::Fill),
-            )
-            .padding(10)
-            .width(Length::Fill),
-        );
-    }
-
-    // Outer layout: scrollable menu fills, bottom section pinned
-    Column::new()
-        .push(scrollable(col).height(Length::Fill))
-        .push(bottom_col)
-        .height(Length::Fill)
-        .into()
-}
-
-fn legacy_recover_vault_button(section: &HomeSection) -> Element<'static, Message> {
-    use coincube_ui::{component::button as btn, icon as ic};
-    let is_active = matches!(section, HomeSection::RecoverVault);
-    let recover_button = if is_active {
-        Row::new()
-            .push(btn::menu_active(Some(ic::cube_icon()), "Recover a Vault").width(Length::Fill))
-            .width(Length::Fill)
-    } else {
-        Row::new()
-            .push(
-                btn::menu(Some(ic::cube_icon()), "Recover a Vault")
-                    .on_press(Message::View(ViewMessage::GoToSection(
-                        HomeSection::RecoverVault,
-                    )))
-                    .width(Length::Fill),
-            )
-            .width(Length::Fill)
-    };
-    recover_button.into()
-}
-
-fn legacy_connect_submenu<'a>(home: &'a Home, mut col: Column<'a, Message>) -> Column<'a, Message> {
-    use app::menu::ConnectSubMenu;
-    use coincube_ui::component::button as btn;
-    let mut items: Vec<(&str, ConnectSubMenu)> = vec![
-        ("Overview", ConnectSubMenu::Overview),
-        ("Contacts", ConnectSubMenu::Contacts),
-        ("Plan & Billing", ConnectSubMenu::PlanBilling),
-        ("Security", ConnectSubMenu::Security),
-    ];
-    // Duress (Phase 9) is a launch kill-switch: shown only when the account
-    // is entitled AND the launch gate is on (server `duressEnabled`, or this
-    // account is already enrolled — the grandfather case). Hidden, not
-    // greyed, when off — like Marketplace. See
-    // `ConnectAccountPanel::show_duress`.
-    if home.connect_account.show_duress() {
-        items.push(("Duress", ConnectSubMenu::Duress));
-    }
-    for (label, sub) in &items {
-        let is_active = matches!(
-            &home.active_section,
-            HomeSection::Connect(s) if *s == *sub
-        );
-        let item = if is_active {
-            Row::new()
-                .push(btn::menu_active(None, label).width(Length::Fill))
-                .width(Length::Fill)
-        } else {
-            Row::new()
-                .push(
-                    btn::menu(None, label)
-                        .on_press(Message::View(ViewMessage::GoToSection(
-                            HomeSection::Connect(sub.clone()),
-                        )))
-                        .width(Length::Fill),
-                )
-                .width(Length::Fill)
-        };
-        col = col.push(item);
-    }
-    col
-}
-
-/// Connect session indicator for an authenticated or pending session. It
-/// replaces the Sign In button; a signed-out session needs only that action.
-fn connect_status_row<'a>(account: &ConnectAccountPanel) -> Element<'a, Message> {
-    coincube_ui::component::session_status::indicator(account.is_checking_session())
 }
 
 /// The Create Cube journey's steps. It ends once the Cube is written: the
@@ -9768,8 +9334,6 @@ fn map_connect_task(task: Task<app::message::Message>) -> Task<Message> {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// Bubble successful preference writes to the GUI for every open tab.
-    GlobalSettingsChanged,
     /// Flips the pulsing Connect light between its bright and dim phase.
     ConnectLightTick,
     /// Connect, not the user, ended the session (from this Launcher's account
@@ -10018,6 +9582,9 @@ pub enum ViewMessage {
     SelectNetwork(ChainId),
     StartInstall(ChainId),
     Check,
+    /// Retry the initial datadir probe after a failure left Home in
+    /// [`State::Unchecked`].
+    RetryCheck,
     Run(usize),
     RunCatalog(CubeCatalogKey),
     /// Open from the mounted floor details face, which can turn toward unlock.
@@ -10029,8 +9596,6 @@ pub enum ViewMessage {
     Catalog(launcher_catalog::CatalogMessage),
     DeleteCube(DeleteCubeMessage),
     ToggleRecoveryCheckBox,
-    ToggleDeveloperMode(bool),
-    ToggleBitcoinBlake2bBeta(bool),
     RecoveryWordInput {
         index: usize,
         word: String,
@@ -10055,10 +9620,12 @@ pub enum ViewMessage {
     RenameCubeConfirm,
     /// Cancel the rename modal.
     RenameCubeCancel,
-    /// Navigate to a home section (Cubes or Connect submenu)
-    GoToSection(HomeSection),
-    /// Toggle the Connect sidebar section expand/collapse
-    ToggleConnect,
+    /// Open the Connect sheet on a specific submenu (intercepted by GUI).
+    OpenConnect(app::menu::ConnectSubMenu),
+    /// Open the heir "Recover a Vault" view inside the Import or restore sheet.
+    ShowRecoverVault,
+    /// Focus/refresh the Launcher Cube list when returning from another tab.
+    FocusLauncher,
     /// Account-level Connect messages (login, plan, security, etc.)
     ConnectAccount(ConnectAccountMessage),
     /// Account action from the GUI-owned sheet; retain the Launcher section.
@@ -11998,21 +11565,38 @@ mod tests {
             .iter()
             .any(|label| label == "Create Cube" || label == "Create a new Cube"));
 
+        // A datadir probe error while still Unchecked surfaces the error and a
+        // retry action instead of spinning on "Checking for Cubes" forever.
         drop(element);
-        home.active_section = HomeSection::Settings;
-        let mut settings = home.view();
-        let mut tree = Tree::new(settings.as_widget());
-        let node = settings.as_widget_mut().layout(
+        drop(home.update(Message::Checked {
+            for_chain: ChainId::Bitcoin,
+            res: Err("disk read error".into()),
+        }));
+        assert!(home.check_failed);
+        let mut failed = home.view();
+        let mut tree = Tree::new(failed.as_widget());
+        let node = failed.as_widget_mut().layout(
             &mut tree,
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1024.0, 768.0)),
         );
         let mut labels = Labels::default();
-        settings
+        failed
             .as_widget_mut()
             .operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
-        assert!(labels.0.iter().any(|label| label == "Global Settings"));
+        assert!(labels
+            .0
+            .iter()
+            .any(|label| label == "Couldn't check for Cubes"));
+        assert!(labels.0.iter().any(|label| label == "Try again"));
         assert!(!labels.0.iter().any(|label| label == "Checking for Cubes"));
+        drop(failed);
+
+        // Retrying clears the failure state and re-runs the datadir probe.
+        let retry = home.update(Message::View(ViewMessage::RetryCheck));
+        assert!(retry.units() > 0);
+        assert!(!home.check_failed);
+        assert!(home.error.is_none());
     }
 
     #[test]
@@ -13280,14 +12864,6 @@ mod tests {
             created
         );
         assert!(!created.contains("Upgrade"), "{}", created);
-        let banner = home.create_form_remote_limit_copy();
-        assert!(
-            banner.contains("Delete a remote Cube to create one here."),
-            "{}",
-            banner
-        );
-        assert!(banner.contains("not on this device"), "{}", banner);
-        assert!(!banner.contains("Upgrade"), "{}", banner);
 
         home.account_tier = AccountTier::Pro;
         let created = home.cube_limit_error();
@@ -13295,12 +12871,6 @@ mod tests {
             created.contains("Upgrade your Connect account"),
             "{}",
             created
-        );
-        let banner = home.create_form_remote_limit_copy();
-        assert!(
-            banner.contains("Upgrade your Connect account or delete a remote Cube"),
-            "{}",
-            banner
         );
     }
 
@@ -15151,7 +14721,6 @@ mod tests {
         home.view();
 
         let mut signed_in = signed_in_home();
-        signed_in.connect_expanded = true;
         signed_in.state = State::Cubes {
             cubes: vec![cube("local-a", "Local A", Network::Bitcoin)],
             create_cube: false,
@@ -15160,10 +14729,14 @@ mod tests {
         signed_in.remote_cubes = vec![remote_cube("remote-a", "Remote A", Network::Bitcoin)];
         signed_in.view();
 
-        signed_in.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::Security);
+        signed_in.restore_hub = true;
+        signed_in.restore_recover_vault = true;
+        if let State::Cubes { create_cube, .. } = &mut signed_in.state {
+            *create_cube = true;
+        }
         signed_in.view();
 
-        signed_in.active_section = HomeSection::RecoverVault;
+        signed_in.network = ChainId::BitcoinBlake2b;
         signed_in.view();
     }
 
@@ -15219,14 +14792,10 @@ mod tests {
         home.connect_account.features = Some(features_duress_off());
         assert!(!home.connect_account.show_duress());
 
-        let _ = home.update(Message::View(ViewMessage::GoToSection(
-            HomeSection::Connect(app::menu::ConnectSubMenu::Duress),
+        let _ = home.update(Message::View(ViewMessage::OpenConnect(
+            app::menu::ConnectSubMenu::Duress,
         )));
 
-        assert_eq!(
-            home.active_section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
-        );
         assert_eq!(
             home.connect_account.active_sub,
             app::menu::ConnectSubMenu::Overview
@@ -15245,13 +14814,13 @@ mod tests {
         };
         assert!(home.connect_account.show_duress());
 
-        let _ = home.update(Message::View(ViewMessage::GoToSection(
-            HomeSection::Connect(app::menu::ConnectSubMenu::Duress),
+        let _ = home.update(Message::View(ViewMessage::OpenConnect(
+            app::menu::ConnectSubMenu::Duress,
         )));
 
         assert_eq!(
-            home.active_section,
-            HomeSection::Connect(app::menu::ConnectSubMenu::Duress)
+            home.connect_account.active_sub,
+            app::menu::ConnectSubMenu::Duress
         );
     }
 
@@ -15371,7 +14940,7 @@ mod tests {
     #[test]
     fn recovery_service_completion_only_opens_the_current_account_selection() {
         let mut home = signed_in_home();
-        home.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::Overview);
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
         let target = RecoveryServiceTarget {
             cube_id: 193,
             network: "mainnet".to_string(),
@@ -15428,7 +14997,7 @@ mod tests {
             enable_btcb2(&mut home);
             home.global_blake2b_enabled = true;
             home.developer_mode = true; // testnet4 is available only in developer mode
-            home.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::Overview);
+            home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
             let original_network = home.network;
             let target = RecoveryServiceTarget {
                 cube_id: 193,
@@ -15451,8 +15020,8 @@ mod tests {
             }))
             .is_empty());
             assert!(matches!(
-                home.active_section,
-                HomeSection::Connect(app::menu::ConnectSubMenu::Overview)
+                home.connect_account.active_sub,
+                app::menu::ConnectSubMenu::Overview
             ));
             assert_eq!(home.network, original_network);
             let error = &home.connect_account.error.as_ref().unwrap().user;
@@ -15464,7 +15033,7 @@ mod tests {
     #[test]
     fn remote_bitcoin_recovery_selection_opens_the_catalog() {
         let mut home = signed_in_home();
-        home.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::Overview);
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
         let target = RecoveryServiceTarget {
             cube_id: 193,
             network: "mainnet".to_string(),
@@ -15485,7 +15054,7 @@ mod tests {
             request,
             result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
         }));
-        assert_eq!(home.active_section, HomeSection::Cubes);
+        assert_ne!(home.recovery_open_request, request);
         assert_eq!(home.network, ChainId::Bitcoin);
         assert!(home.connect_account.error.is_none());
     }
@@ -15493,11 +15062,11 @@ mod tests {
     #[test]
     fn recovery_selection_is_invalidated_on_security_plan_and_leave_return() {
         for leave in [
-            HomeSection::Connect(app::menu::ConnectSubMenu::Security),
-            HomeSection::Connect(app::menu::ConnectSubMenu::PlanBilling),
+            app::menu::ConnectSubMenu::Security,
+            app::menu::ConnectSubMenu::PlanBilling,
         ] {
             let mut home = signed_in_home();
-            home.active_section = HomeSection::Connect(app::menu::ConnectSubMenu::Overview);
+            home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
             let target = RecoveryServiceTarget {
                 cube_id: 193,
                 network: "mainnet".to_string(),
@@ -15511,15 +15080,12 @@ mod tests {
             ))));
             let old_request = home.recovery_open_request;
             let session_generation = home.connect_account.session_generation();
-            if matches!(
-                leave,
-                HomeSection::Connect(app::menu::ConnectSubMenu::PlanBilling)
-            ) {
+            if matches!(leave, app::menu::ConnectSubMenu::PlanBilling) {
                 drop(home.update(Message::View(ViewMessage::ConnectAccount(
                     ConnectAccountMessage::OpenPlanBilling,
                 ))));
             } else {
-                drop(home.update(Message::View(ViewMessage::GoToSection(leave))));
+                drop(home.update(Message::View(ViewMessage::OpenConnect(leave))));
             }
             assert_ne!(home.recovery_open_request, old_request);
             let completion = |request| Message::RecoveryServiceResolved {
@@ -15529,13 +15095,14 @@ mod tests {
                 request,
                 result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
             };
+            let after_leave = home.recovery_open_request;
             assert!(drain(home.update(completion(old_request))).is_empty());
-            assert_ne!(home.active_section, HomeSection::Cubes);
-            drop(home.update(Message::View(ViewMessage::GoToSection(
-                HomeSection::Connect(app::menu::ConnectSubMenu::Overview),
+            assert_eq!(home.recovery_open_request, after_leave);
+            drop(home.update(Message::View(ViewMessage::OpenConnect(
+                app::menu::ConnectSubMenu::Overview,
             ))));
             assert!(drain(home.update(completion(old_request))).is_empty());
-            assert_ne!(home.active_section, HomeSection::Cubes);
+            assert_eq!(home.recovery_open_request, after_leave);
             // Returning to Overview refreshes the row list. Model that
             // completion before making a new selection; the old selection
             // must still remain invalid across the page visit.
@@ -15550,7 +15117,7 @@ mod tests {
             // A fresh selection on the returned Overview is still actionable.
             let fresh = home.recovery_open_request;
             drop(home.update(completion(fresh)));
-            assert_eq!(home.active_section, HomeSection::Cubes);
+            assert!(home.recovery_open_request > fresh);
         }
     }
 
@@ -17100,7 +16667,9 @@ mod tests {
     fn create_verify_and_reopen_cube(network: Network, name: &str) {
         let dir = tmp_datadir("e2e");
         let mut home = home_with_datadir(&dir);
-        let _ = drain(home.update(Message::View(ViewMessage::ToggleDeveloperMode(true))));
+        GlobalSettings::update_developer_mode(&GlobalSettings::path(&home.datadir_path), true)
+            .unwrap();
+        let _ = drain(home.reload_global_settings());
         let select = Message::View(ViewMessage::SelectNetwork(network.into()));
         for result in drain(home.update(select)) {
             let _ = drain(home.update(result));
@@ -17240,7 +16809,9 @@ mod tests {
             Some(Network::Bitcoin),
         )
         .0;
-        let _ = drain(home.update(Message::View(ViewMessage::ToggleDeveloperMode(true))));
+        GlobalSettings::update_developer_mode(&GlobalSettings::path(&home.datadir_path), true)
+            .unwrap();
+        let _ = drain(home.reload_global_settings());
         let probe = if chain == home.network {
             probe_network_datadir(chain, home.datadir_path.network_directory(chain))
         } else {
@@ -17893,7 +17464,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(restore_frame::rendered_labels(home.legacy_cube_body()));
+            .block_on(restore_frame::rendered_labels(home.create_journey_frame()));
         assert!(
             shown
                 .iter()
@@ -18274,7 +17845,9 @@ mod tests {
             Some(Network::Bitcoin),
         )
         .0;
-        let _ = drain(home.update(Message::View(ViewMessage::ToggleDeveloperMode(true))));
+        GlobalSettings::update_developer_mode(&GlobalSettings::path(&home.datadir_path), true)
+            .unwrap();
+        let _ = drain(home.reload_global_settings());
         for result in drain(home.update(Message::View(ViewMessage::SelectNetwork(chain)))) {
             let _ = drain(home.update(result));
         }
@@ -18531,7 +18104,7 @@ mod tests {
             type_phrase(&mut home, phrase);
             for (language, expected) in [(Language::English, english), (Language::Spanish, spanish)]
             {
-                let view = render_in(language, || home.legacy_cube_body());
+                let view = render_in(language, || home.create_journey_frame());
                 let labels = restore_frame::rendered_labels(view).await;
                 assert!(labels.iter().any(|label| label == expected), "{:?}", labels);
             }
@@ -20604,10 +20177,10 @@ mod tests {
         let _ = drain(webview_registration(&mut home, "cred", 4));
         go_to_hub(&mut home);
 
-        let _ = home.update(Message::View(ViewMessage::GoToSection(
-            HomeSection::Connect(app::menu::ConnectSubMenu::Overview),
+        let _ = home.update(Message::View(ViewMessage::OpenConnect(
+            app::menu::ConnectSubMenu::Overview,
         )));
-        let _ = home.update(Message::View(ViewMessage::GoToSection(HomeSection::Cubes)));
+        let _ = home.update(Message::View(ViewMessage::FocusLauncher));
         assert_eq!(step(&home), CreationBackupStep::Choice);
         assert!(home.creation_backup_words.is_some());
         assert!(home.pending_passkey_cube.is_some());
@@ -21374,9 +20947,12 @@ mod chain_identity_open_tests {
         assert!(!home
             .chain_availability(ChainId::BitcoinBlake2b)
             .is_available());
-        drop(home.update(Message::View(ViewMessage::GoToSection(
-            HomeSection::Settings,
-        ))));
+        // Opening App preferences while already opted in re-checks the global
+        // flag so a transient startup denial can recover without restarting.
+        let recheck = home
+            .recheck_global_feature_if_needed()
+            .expect("opted-in home should recheck global flag");
+        drop(recheck);
         let request = home.global_feature_request;
         assert_eq!(request, 1);
         drop(home.update(Message::GlobalFeatureLoaded(request, true)));
@@ -21468,26 +21044,29 @@ mod chain_identity_open_tests {
     }
 
     #[test]
-    fn global_settings_remains_open_and_refreshes_a_sibling_home() {
+    fn global_settings_reload_rechecks_blake2b_feature_and_refreshes_sibling_home() {
         let dir = tmp_datadir("global-beta-tabs");
         let root = CoincubeDirectory::new(dir.clone());
         let mut home = Home::new(root.clone(), Some(Network::Bitcoin)).0;
         let mut sibling = Home::new(root.clone(), Some(Network::Bitcoin)).0;
         super::tests::enable_btcb2(&mut home);
         super::tests::enable_btcb2(&mut sibling);
-        drop(home.update(Message::View(ViewMessage::GoToSection(
-            HomeSection::Settings,
-        ))));
-        drop(home.update(Message::View(ViewMessage::ToggleBitcoinBlake2bBeta(true))));
+        home.connect_account.bitcoin_blake2b_opt_in = false;
+        sibling.connect_account.bitcoin_blake2b_opt_in = false;
+        let path = GlobalSettings::path(&root);
+        GlobalSettings::update_bitcoin_blake2b_beta(&path, true).unwrap();
+        let before_req = home.global_feature_request;
+        drop(home.reload_global_settings());
+        assert_eq!(home.global_feature_request, before_req + 1);
         drop(sibling.reload_global_settings());
         assert!(sibling
             .connect_chain_availability(ChainId::BitcoinBlake2b)
             .is_available());
         home.network = ChainId::BitcoinBlake2b;
         sibling.network = ChainId::BitcoinBlake2b;
-        drop(home.update(Message::View(ViewMessage::ToggleBitcoinBlake2bBeta(false))));
+        GlobalSettings::update_bitcoin_blake2b_beta(&path, false).unwrap();
+        drop(home.reload_global_settings());
         drop(sibling.reload_global_settings());
-        assert_eq!(home.active_section, HomeSection::Settings);
         assert_eq!(home.network, ChainId::Bitcoin);
         assert_eq!(sibling.network, ChainId::Bitcoin);
         assert!(!sibling
@@ -21567,18 +21146,93 @@ mod chain_identity_open_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn failed_global_settings_write_preserves_the_toggle() {
-        let dir = tmp_datadir("global-settings-write-error");
-        let root = CoincubeDirectory::new(dir.clone());
-        std::fs::write(GlobalSettings::path(&root), "invalid json").unwrap();
-        let mut home = Home::new(root, Some(Network::Bitcoin)).0;
-        drop(home.update(Message::View(ViewMessage::ToggleBitcoinBlake2bBeta(true))));
-        assert!(!home.connect_account.bitcoin_blake2b_opt_in);
-        assert!(home.settings_error.is_some());
-        drop(home.update(Message::View(ViewMessage::ToggleDeveloperMode(true))));
-        assert!(!home.developer_mode);
-        assert!(home.settings_error.is_some());
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unavailable_network_renders_modern_shell_with_app_preferences_action() {
+        let dir = tmp_datadir("unavailable-network-view");
+        let mut home = Home::new(CoincubeDirectory::new(dir.clone()), Some(Network::Bitcoin)).0;
+        home.advisory_notice = None;
+        home.network = ChainId::BitcoinBlake2b;
+        home.state = State::NoCube { create_cube: false };
+        let labels = restore_frame::rendered_labels(home.view()).await;
+        assert!(
+            labels.iter().any(|l| l == "Bitcoin Blake2b"),
+            "{:?}",
+            labels
+        );
+        assert!(
+            labels.iter().any(|l| l == "Back to Bitcoin"),
+            "{:?}",
+            labels
+        );
+        assert!(
+            labels.iter().any(|l| l == "App preferences"),
+            "{:?}",
+            labels
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("Enable its beta preference in App preferences")),
+            "{:?}",
+            labels
+        );
+        assert!(
+            !labels.iter().any(|l| l == "Global Settings"),
+            "{:?}",
+            labels
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recover_vault_renders_inside_restore_sheet_and_exits_cleanly() {
+        let dir = tmp_datadir("recover-vault-sheet");
+        let mut home = Home::new(CoincubeDirectory::new(dir.clone()), Some(Network::Bitcoin)).0;
+        home.advisory_notice = None;
+        super::tests::enable_btcb2(&mut home);
+        home.global_blake2b_enabled = true;
+        home.state = State::NoCube { create_cube: false };
+
+        let task = home.update(Message::View(ViewMessage::ShowRecoverVault));
+        assert_eq!(
+            home.restore_recover_vault,
+            feature_flags::RECOVER_VAULT_ENABLED
+        );
+        if feature_flags::RECOVER_VAULT_ENABLED {
+            assert!(home.showing_create_journey());
+            assert!(task.units() > 0);
+        } else {
+            drop(task);
+            // Force-mount the sheet state to verify rendering even when the
+            // compile-time flag defaults off.
+            home.restore_hub = true;
+            home.restore_recover_vault = true;
+            home.state = State::NoCube { create_cube: true };
+        }
+
+        let labels = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(
+            labels.iter().any(|l| l == "Import or restore"),
+            "{:?}",
+            labels
+        );
+        assert!(
+            labels.iter().any(|l| l == "Recover a Vault"),
+            "{:?}",
+            labels
+        );
+
+        // Switching to Bitcoin Blake2b closes Recover a Vault back to Overview.
+        drop(home.update(Message::View(ViewMessage::SelectNetwork(
+            ChainId::BitcoinBlake2b,
+        ))));
+        assert!(!home.restore_recover_vault);
+
+        // Closing the sheet resets restore_recover_vault and returns to Launcher.
+        home.restore_recover_vault = true;
+        drop(home.update(Message::View(ViewMessage::ShowCreateCube(false))));
+        assert!(!home.restore_recover_vault);
+        assert!(!home.showing_create_journey());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -21840,7 +21494,7 @@ mod chain_identity_open_tests {
             assert!(msgs.is_empty(), "{:?}", chain);
             assert_eq!(
                 error.as_deref(),
-                Some("Bitcoin Blake2b is unavailable. Enable its beta preference in Global Settings and verify feature availability."),
+                Some("Bitcoin Blake2b is unavailable. Enable its beta preference in App preferences and verify feature availability."),
                 "{:?}",
                 chain
             );

@@ -4148,7 +4148,7 @@ mod bootstrap_backend_selection_tests {
             if error.to_string() == original));
         // Capability revocation may install a more specific refusal afterwards.
         let disabled =
-            "Bitcoin Blake2b is disabled. Check Global Settings before reopening this Cube.";
+            "Bitcoin Blake2b is disabled. Check App preferences before reopening this Cube.";
         loader.fail(Error::Unexpected(disabled.into()));
         let task = loader.update(Message::View(ViewMessage::Retry));
         assert_eq!(task.units(), 0);

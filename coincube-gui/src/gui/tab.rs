@@ -1612,7 +1612,6 @@ pub enum Message {
     },
     /// Bubbles up to GUI level to toggle the theme
     ToggleTheme,
-    GlobalSettingsChanged,
     /// Bubbles up to the pane so it can focus the Home tab on its
     /// Connect section — fired when the user clicks "Sign In" on the
     /// inline prompt rendered by a Connect-requiring feature page
@@ -3167,7 +3166,7 @@ impl Tab {
             State::Loader(loader) if loader.cube_settings.network.is_blake2b() => {
                 loader.invalidate_fork_session();
                 if capability_revoked {
-                    loader.fail(loader::Error::Unexpected("Bitcoin Blake2b is disabled. Check Global Settings before reopening this Cube.".into()));
+                    loader.fail(loader::Error::Unexpected("Bitcoin Blake2b is disabled. Check App preferences before reopening this Cube.".into()));
                 }
             }
             State::PinEntry(pin) if pin.cube().network.is_blake2b() => {
@@ -3200,7 +3199,7 @@ impl Tab {
 
     fn fork_unlock_refusal(capability_revoked: bool) -> &'static str {
         if capability_revoked {
-            "Bitcoin Blake2b is disabled. Check Global Settings before reopening this Cube."
+            "Bitcoin Blake2b is disabled. Check App preferences before reopening this Cube."
         } else {
             "Connect session changed. Return Home and sign in again."
         }
@@ -3229,7 +3228,7 @@ impl Tab {
             _ => Task::none(),
         };
         home.set_error(if capability_revoked {
-            "Bitcoin Blake2b is disabled or its availability could not be verified. Check Global Settings before reopening this Cube."
+            "Bitcoin Blake2b is disabled or its availability could not be verified. Check App preferences before reopening this Cube."
         } else { "Connect session changed. Reopen this Cube after the account check finishes." });
         (
             home,
@@ -3279,7 +3278,7 @@ impl Tab {
             Some(installer.context.bitcoin_config.chain),
         );
         home.set_error(
-            if capability_revoked { "Bitcoin Blake2b is disabled. Check Global Settings before restarting this installation." } else { "Connect session changed; restart this Cube's installation after signing in" },
+            if capability_revoked { "Bitcoin Blake2b is disabled. Check App preferences before restarting this installation." } else { "Connect session changed; restart this Cube's installation after signing in" },
         );
         (home, startup.map(Message::Launch))
     }
@@ -7550,9 +7549,6 @@ impl Tab {
                 home::Message::View(home::ViewMessage::ChangeDevicePreference(change)) => {
                     Continue(Task::done(Message::HomeDevicePreference(change)))
                 }
-                home::Message::GlobalSettingsChanged => {
-                    Continue(Task::done(Message::GlobalSettingsChanged))
-                }
                 home::Message::ConnectSignedInBubble => {
                     Continue(Task::done(Message::ConnectSignedIn))
                 }
@@ -10821,7 +10817,7 @@ mod migration_warning_tests {
             assert_eq!(state, "Home", "{:?}", chain);
             assert_eq!(
                 error.as_deref(),
-                Some("Bitcoin Blake2b is unavailable. Enable its beta preference in Global Settings and verify feature availability."),
+                Some("Bitcoin Blake2b is unavailable. Enable its beta preference in App preferences and verify feature availability."),
                 "{:?}",
                 chain
             );
