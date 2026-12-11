@@ -2761,3 +2761,244 @@ mod connect_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod connect_opener_tests {
+    use super::this_device_tests::launcher_gui;
+    use super::*;
+    use crate::app::menu::ConnectSubMenu;
+    use crate::app::message::Message as AppMessage;
+    use crate::app::view::Message as ViewMessage;
+    use crate::dir::CoincubeDirectory;
+    use crate::gui::{pane, tab, Config, GlobalCache, Key, Message, ZoomState, GUI};
+    use crate::home;
+
+    fn with_runtime(name: &str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+        let name = name.to_owned();
+        std::thread::Builder::new()
+            .name(name.clone())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let _guard = crate::app::session::test_guard();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _enter = runtime.enter();
+                let path = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                body(&path);
+                std::fs::remove_dir_all(&path).ok();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn cube_gui(path: &std::path::Path, signed_in: bool) -> (GUI, iced::widget::pane_grid::Pane) {
+        let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+        if signed_in {
+            crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
+            app.cache_mut().connect_authenticated = true;
+            app.cache_mut().sidebar_connect_signed_in = true;
+        }
+        let pane = pane::Pane::new_with_tab(tab::State::App(app));
+        let (panes, pane_id) = iced::widget::pane_grid::State::new(pane);
+        let gui = GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(CoincubeDirectory::new(path.to_path_buf()), None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            settings: Default::default(),
+            preferences: super::super::unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: super::super::worldview::Sharing::default(),
+        };
+        (gui, pane_id)
+    }
+
+    #[test]
+    fn sign_in_and_switch_account_open_settings_at_connect() {
+        with_runtime("cdsk64-sign-in-and-switch", |path| {
+            let (mut gui, pane_id) = cube_gui(path, true);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            for msg in [
+                ViewMessage::OpenConnectSignIn,
+                ViewMessage::OpenConnectSwitchAccount,
+            ] {
+                if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                {
+                    app.cache_mut().connect_panel_open = true;
+                }
+                drop(gui.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(tab_id, tab::Message::Run(AppMessage::View(msg))),
+                )));
+                let sheet = gui.settings.sheet.as_ref().expect("Settings sheet opened");
+                assert_eq!(sheet.area, Area::Connect);
+                assert_eq!(sheet.section, Section::Account);
+                assert_eq!(sheet.origin.tab_id, tab_id);
+                if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                    assert!(
+                        !app.cache().connect_panel_open,
+                        "opening Settings › Connect must close the top-bar Connect popover"
+                    );
+                }
+                drop(gui.update(Message::KeyPressed(Key::Escape)));
+                assert!(gui.settings.sheet.is_none());
+            }
+
+            // Pane-level bubble also lands on Settings › Connect › Account.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::View(pane::ViewMessage::OpenConnectSignIn),
+            )));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Pane OpenConnectSignIn opens Settings › Connect");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::Account);
+        });
+    }
+
+    #[test]
+    fn launcher_connect_entry_opens_settings_at_connect() {
+        with_runtime("cdsk64-launcher-connect-entry", |path| {
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut gui = launcher_gui(&root);
+            let pane_id = gui.focus.unwrap();
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
+                        home::HomeSection::Connect(ConnectSubMenu::Overview),
+                    ))),
+                ),
+            )));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Launcher connect_entry opens Settings › Connect");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::Account);
+            assert_eq!(sheet.place, Place::Launcher);
+            assert!(matches!(
+                &gui.panes.get(pane_id).unwrap().tabs[0].state,
+                tab::State::Home(home) if !matches!(home.active_section, home::HomeSection::Connect(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn in_cube_connect_links_open_settings_at_connect() {
+        with_runtime("cdsk64-in-cube-connect-links", |path| {
+            let (mut gui, pane_id) = cube_gui(path, false);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            // Signed-out links: Connections › Sign in, Recovery Kit › Sign in,
+            // sign_in_prompt, Vault signing NeedsSignIn, and top-bar Connect chip
+            // all emit OpenConnectSignIn.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::OpenConnectSignIn)),
+                ),
+            )));
+            let sheet = gui.settings.sheet.as_ref().expect("Settings › Connect");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::Account);
+            drop(gui.update(Message::SettingsSheet(super::Message::Close)));
+            assert!(gui.settings.sheet.is_none());
+
+            // Signed-in links: Connections › Manage in Connect, top-bar Connect
+            // menu › Connect account, and Vault signing NeedsAccountSwitch emit
+            // OpenConnectSwitchAccount.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                crate::app::shell_tests::signed_in_connect_for_shell(app);
+                app.cache_mut().connect_authenticated = true;
+            }
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::OpenConnectSwitchAccount)),
+                ),
+            )));
+            let sheet = gui.settings.sheet.as_ref().expect("Settings › Connect");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::Account);
+        });
+    }
+
+    #[test]
+    fn plan_links_open_plan_and_billing() {
+        with_runtime("cdsk64-plan-links", |path| {
+            // In-Cube plan openers: OpenPlanBilling, Compare plans, View plans.
+            let (mut gui, pane_id) = cube_gui(path, true);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            for msg in [
+                ViewMessage::OpenPlanBilling,
+                ViewMessage::OpenPlanBillingFrom(
+                    crate::app::view::settings::general::RECOVERY_ALERTS_VIEW_PLANS_ID,
+                ),
+                ViewMessage::OpenPlanBillingFrom(
+                    crate::app::view::settings::general::ESCROW_VIEW_PLANS_ID,
+                ),
+            ] {
+                drop(gui.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(tab_id, tab::Message::Run(AppMessage::View(msg))),
+                )));
+                let sheet = gui.settings.sheet.as_ref().expect("Settings › Connect");
+                assert_eq!(sheet.area, Area::Connect);
+                assert_eq!(sheet.section, Section::PlanBilling);
+                drop(gui.update(Message::SettingsSheet(super::Message::Close)));
+            }
+
+            // Pane-level OpenPlanBilling also opens Plan & billing.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::View(pane::ViewMessage::OpenPlanBilling),
+            )));
+            let sheet = gui.settings.sheet.as_ref().expect("Settings › Connect");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::PlanBilling);
+            drop(gui.update(Message::SettingsSheet(super::Message::Close)));
+
+            // Launcher Upgrade plan / Plan & Billing link opens Plan & billing.
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut launcher = launcher_gui(&root);
+            let pane_id = launcher.focus.unwrap();
+            let tab_id = launcher.panes.get(pane_id).unwrap().tabs[0].id;
+            drop(launcher.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
+                        home::HomeSection::Connect(ConnectSubMenu::PlanBilling),
+                    ))),
+                ),
+            )));
+            let sheet = launcher
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Launcher Plan & billing");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::PlanBilling);
+        });
+    }
+}

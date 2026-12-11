@@ -1600,9 +1600,8 @@ fn connect_panel_says_what_the_state_table_says() {
                 "Live updates on this computer",
                 "On",
                 "Connect account",
-                "Connections settings",
             ],
-            never: &["Vault", "Try again"],
+            never: &["Vault", "Try again", "Connections settings", "Sign out"],
         },
         Case {
             name: "offline",
@@ -1615,8 +1614,9 @@ fn connect_panel_says_what_the_state_table_says() {
                 "No internet connection.",
                 "Family savings",
                 "The balance shown is from 14:02.",
+                "Connect account",
             ],
-            never: &["Try again"],
+            never: &["Try again", "Connections settings", "Sign out"],
         },
         Case {
             name: "unreachable",
@@ -1627,8 +1627,14 @@ fn connect_panel_says_what_the_state_table_says() {
             says: &[
                 "Reconnecting…",
                 "COINCUBE Desktop can’t reach Connect right now",
+                "Connect account",
             ],
-            never: &["Try again", "registration"],
+            never: &[
+                "Try again",
+                "registration",
+                "Connections settings",
+                "Sign out",
+            ],
         },
         Case {
             name: "renewing",
@@ -1636,8 +1642,8 @@ fn connect_panel_says_what_the_state_table_says() {
             status: &RENEWING,
             signed_out_by: None,
             vault: None,
-            says: &["Reconnecting…", "Nothing to do."],
-            never: &["Try again", "Device ID"],
+            says: &["Reconnecting…", "Nothing to do.", "Connect account"],
+            never: &["Try again", "Device ID", "Connections settings", "Sign out"],
         },
         Case {
             name: "failed",
@@ -1649,9 +1655,9 @@ fn connect_panel_says_what_the_state_table_says() {
                 "Offline",
                 "Couldn’t reconnect this computer",
                 "Try again",
-                "Connections settings",
+                "Connect account",
             ],
-            never: &["Paused", "Re-register"],
+            never: &["Paused", "Re-register", "Connections settings", "Sign out"],
         },
         Case {
             name: "signed-out-by-connect",
@@ -1667,7 +1673,7 @@ fn connect_panel_says_what_the_state_table_says() {
                 "Not updating",
                 "which needs you signed in",
             ],
-            never: &["unlocked", "Connections settings"],
+            never: &["unlocked", "Connections settings", "Sign out"],
         },
     ];
     for case in &cases {
@@ -1732,7 +1738,6 @@ fn a_blake2b_connect_panel_shows_the_account_and_live_updates() {
                 "Signed in to COINCUBE | Connect",
                 "alex@example.test",
                 "Connect account",
-                "Connections settings",
                 "Live updates on this computer",
             ][..],
         ),
