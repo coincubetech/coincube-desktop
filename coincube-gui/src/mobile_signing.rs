@@ -93,50 +93,68 @@ pub(crate) fn recover_mobile_witness_signatures(
         return Err("The returned PSBT describes a different transaction.".into());
     }
 
+    if is_taproot {
+        recover_mobile_taproot_signatures(local, returned, fingerprint)
+    } else {
+        recover_mobile_p2wsh_signatures(local, returned, fingerprint)
+    }
+}
+
+fn recover_mobile_taproot_signatures(
+    local: &Psbt,
+    returned: &mut Psbt,
+    fingerprint: Fingerprint,
+) -> Result<(), String> {
     let secp = Secp256k1::verification_only();
     let mut sighashes = SighashCache::new(&local.unsigned_tx);
-    if is_taproot {
-        let prevouts = authenticate_all_prevouts(local)?;
-        let mut recovered_inputs = Vec::new();
-        for (index, input) in returned.inputs.iter().enumerate() {
-            let Some(witness) = input.final_script_witness.as_ref() else {
-                continue;
-            };
-            if input
-                .final_script_sig
-                .as_ref()
-                .is_some_and(|script| !script.is_empty())
-            {
-                return Err("Mobile finalized an input that is not native Taproot.".into());
-            }
-            let recovered = verify_mobile_taproot_witness(
-                &secp,
-                &mut sighashes,
-                index,
-                &local.inputs[index],
-                &prevouts,
-                witness,
-                fingerprint,
-            )?;
-            recovered_inputs.push((index, recovered));
+    let prevouts = authenticate_all_prevouts(local)?;
+    let mut recovered_inputs = Vec::new();
+    for (index, input) in returned.inputs.iter().enumerate() {
+        let Some(witness) = input.final_script_witness.as_ref() else {
+            continue;
+        };
+        if input
+            .final_script_sig
+            .as_ref()
+            .is_some_and(|script| !script.is_empty())
+        {
+            return Err("Mobile finalized an input that is not native Taproot.".into());
         }
-        for (index, recovered) in recovered_inputs {
-            // Keep only the verified signature(s) from this finalized input.
-            // Use the local transaction, derivations and scripts when merging.
-            let mut clean = Input::default();
-            match recovered {
-                RecoveredTaproot::KeyPath(signature) => {
-                    clean.tap_key_sig = Some(signature);
-                }
-                RecoveredTaproot::ScriptPath(signatures) => {
-                    clean.tap_script_sigs = signatures;
-                }
-            }
-            returned.inputs[index] = clean;
-        }
-        return Ok(());
+        let recovered = verify_mobile_taproot_witness(
+            &secp,
+            &mut sighashes,
+            index,
+            &local.inputs[index],
+            &prevouts,
+            witness,
+            fingerprint,
+        )?;
+        recovered_inputs.push((index, recovered));
     }
+    for (index, recovered) in recovered_inputs {
+        // Keep only the verified signature(s) from this finalized input.
+        // Use the local transaction, derivations and scripts when merging.
+        let mut clean = Input::default();
+        match recovered {
+            RecoveredTaproot::KeyPath(signature) => {
+                clean.tap_key_sig = Some(signature);
+            }
+            RecoveredTaproot::ScriptPath(signatures) => {
+                clean.tap_script_sigs = signatures;
+            }
+        }
+        returned.inputs[index] = clean;
+    }
+    Ok(())
+}
 
+fn recover_mobile_p2wsh_signatures(
+    local: &Psbt,
+    returned: &mut Psbt,
+    fingerprint: Fingerprint,
+) -> Result<(), String> {
+    let secp = Secp256k1::verification_only();
+    let mut sighashes = SighashCache::new(&local.unsigned_tx);
     let mut recovered_inputs = Vec::new();
     for (index, input) in returned.inputs.iter().enumerate() {
         let Some(witness) = input.final_script_witness.as_ref() else {
@@ -207,6 +225,14 @@ fn taproot_sighash_allowed(requested: Option<PsbtSighashType>, actual: TapSighas
     requested.is_none_or(|req| req == PsbtSighashType::from(actual))
 }
 
+struct TaprootWitnessInput<'a> {
+    index: usize,
+    local: &'a Input,
+    prevouts: &'a [TxOut],
+    internal_key: XOnlyPublicKey,
+    output_key: XOnlyPublicKey,
+}
+
 fn verify_mobile_taproot_witness(
     secp: &Secp256k1<VerifyOnly>,
     sighashes: &mut SighashCache<&Transaction>,
@@ -253,40 +279,75 @@ fn verify_mobile_taproot_witness(
         return Err("The local Taproot PSBT metadata does not match the spent output.".into());
     }
 
+    let input = TaprootWitnessInput {
+        index,
+        local,
+        prevouts,
+        internal_key,
+        output_key,
+    };
     if witness.len() == 1 {
-        if !local
-            .tap_key_origins
-            .get(&internal_key)
-            .is_some_and(|(_, origin)| origin.0 == fingerprint)
-        {
-            return Err(
-                "The Mobile Taproot key-path witness is not from the requested key.".into(),
-            );
-        }
-        let signature = taproot::Signature::from_slice(&witness[0])
-            .map_err(|_| "The Mobile Taproot key-path signature is malformed.")?;
-        if !taproot_sighash_allowed(local.sighash_type, signature.sighash_type) {
-            return Err("The Mobile Taproot signature uses an unsupported sighash type.".into());
-        }
-        let digest = sighashes
-            .taproot_key_spend_signature_hash(
-                index,
-                &Prevouts::All(prevouts),
-                signature.sighash_type,
-            )
-            .map_err(|_| "The local PSBT could not produce a Taproot key-path signing digest.")?;
-        let message = Message::from_digest(digest.to_byte_array());
-        secp.verify_schnorr(&signature.signature, &message, &output_key)
-            .map_err(|_| "The Mobile witness has no valid signature from the requested key.")?;
-        if local
-            .tap_key_sig
-            .is_some_and(|existing| existing != signature)
-        {
-            return Err("The Mobile witness contains conflicting signatures.".into());
-        }
-        return Ok(RecoveredTaproot::KeyPath(signature));
+        verify_mobile_taproot_key_path(secp, sighashes, input, witness, fingerprint)
+    } else {
+        verify_mobile_taproot_script_path(secp, sighashes, input, witness, fingerprint)
     }
+}
 
+fn verify_mobile_taproot_key_path(
+    secp: &Secp256k1<VerifyOnly>,
+    sighashes: &mut SighashCache<&Transaction>,
+    input: TaprootWitnessInput<'_>,
+    witness: &Witness,
+    fingerprint: Fingerprint,
+) -> Result<RecoveredTaproot, String> {
+    let TaprootWitnessInput {
+        index,
+        local,
+        prevouts,
+        internal_key,
+        output_key,
+    } = input;
+    if !local
+        .tap_key_origins
+        .get(&internal_key)
+        .is_some_and(|(_, origin)| origin.0 == fingerprint)
+    {
+        return Err("The Mobile Taproot key-path witness is not from the requested key.".into());
+    }
+    let signature = taproot::Signature::from_slice(&witness[0])
+        .map_err(|_| "The Mobile Taproot key-path signature is malformed.")?;
+    if !taproot_sighash_allowed(local.sighash_type, signature.sighash_type) {
+        return Err("The Mobile Taproot signature uses an unsupported sighash type.".into());
+    }
+    let digest = sighashes
+        .taproot_key_spend_signature_hash(index, &Prevouts::All(prevouts), signature.sighash_type)
+        .map_err(|_| "The local PSBT could not produce a Taproot key-path signing digest.")?;
+    let message = Message::from_digest(digest.to_byte_array());
+    secp.verify_schnorr(&signature.signature, &message, &output_key)
+        .map_err(|_| "The Mobile witness has no valid signature from the requested key.")?;
+    if local
+        .tap_key_sig
+        .is_some_and(|existing| existing != signature)
+    {
+        return Err("The Mobile witness contains conflicting signatures.".into());
+    }
+    Ok(RecoveredTaproot::KeyPath(signature))
+}
+
+fn verify_mobile_taproot_script_path(
+    secp: &Secp256k1<VerifyOnly>,
+    sighashes: &mut SighashCache<&Transaction>,
+    input: TaprootWitnessInput<'_>,
+    witness: &Witness,
+    fingerprint: Fingerprint,
+) -> Result<RecoveredTaproot, String> {
+    let TaprootWitnessInput {
+        index,
+        local,
+        prevouts,
+        internal_key,
+        output_key,
+    } = input;
     let control_bytes = witness
         .last()
         .ok_or("The Mobile Taproot script-path witness is missing a control block.")?;
@@ -345,18 +406,12 @@ fn verify_mobile_taproot_witness(
                 .verify_schnorr(&signature.signature, &message, &pubkey)
                 .is_ok()
             {
-                let key = (pubkey, leaf_hash);
-                if recovered
-                    .get(&key)
-                    .is_some_and(|existing| existing != &signature)
-                    || local
-                        .tap_script_sigs
-                        .get(&key)
-                        .is_some_and(|existing| existing != &signature)
-                {
-                    return Err("The Mobile witness contains conflicting signatures.".into());
-                }
-                recovered.insert(key, signature);
+                insert_verified_taproot_signature(
+                    &mut recovered,
+                    local,
+                    (pubkey, leaf_hash),
+                    signature,
+                )?;
             }
         }
     }
@@ -364,6 +419,26 @@ fn verify_mobile_taproot_witness(
         return Err("The Mobile witness has no valid signature from the requested key.".into());
     }
     Ok(RecoveredTaproot::ScriptPath(recovered))
+}
+
+fn insert_verified_taproot_signature(
+    recovered: &mut BTreeMap<(XOnlyPublicKey, TapLeafHash), taproot::Signature>,
+    local: &Input,
+    key: (XOnlyPublicKey, TapLeafHash),
+    signature: taproot::Signature,
+) -> Result<(), String> {
+    if recovered
+        .get(&key)
+        .is_some_and(|existing| existing != &signature)
+        || local
+            .tap_script_sigs
+            .get(&key)
+            .is_some_and(|existing| existing != &signature)
+    {
+        return Err("The Mobile witness contains conflicting signatures.".into());
+    }
+    recovered.insert(key, signature);
+    Ok(())
 }
 
 fn verify_mobile_witness_signature(
