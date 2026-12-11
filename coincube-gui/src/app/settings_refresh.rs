@@ -29,14 +29,25 @@ impl App {
         }
 
         // Forward to state panels so they can reload their internal state
+        let mut tasks = Vec::new();
         if let Some(panel) = self.panels.current_mut() {
-            return Task::batch(vec![
-                panel.update(self.daemon.clone(), &self.cache, Message::SettingsSaved),
-                Task::done(Message::CacheUpdated),
-            ]);
+            tasks.push(panel.update(self.daemon.clone(), &self.cache, Message::SettingsSaved));
         }
-
-        Task::done(Message::CacheUpdated)
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Cube(menu::CubeSubMenu::Settings(_)))
+        ) && !matches!(
+            self.panels.current,
+            Menu::Cube(menu::CubeSubMenu::Settings(_))
+        ) {
+            tasks.push(self.panels.global_settings.update(
+                self.daemon.clone(),
+                &self.cache,
+                Message::SettingsSaved,
+            ));
+        }
+        tasks.push(Task::done(Message::CacheUpdated));
+        Task::batch(tasks)
     }
 
     fn refresh_persisted_cube_settings(&mut self, cube: &settings::CubeSettings) {

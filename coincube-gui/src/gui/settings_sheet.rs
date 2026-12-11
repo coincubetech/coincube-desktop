@@ -9,15 +9,17 @@ use std::collections::HashMap;
 
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
-    component::design::{nav_list, segment, text as design_text, ActionKind},
+    component::design::{nav_list, segment, text as design_text, ActionButton, ActionKind},
     font,
     icon::{
-        activity_icon, circle_half_icon, code_slash_icon, credit_card_icon, cross_icon,
-        cube_outline_icon, display_icon, eye_outline_icon, laptop_icon, people_icon,
-        person_outline_icon, shield_check_icon, spark_icon, tooltip_icon, vault_icon,
+        activity_icon, arrow_left_right_icon, check_circle_icon, circle_half_icon, code_slash_icon,
+        credit_card_icon, cross_icon, cube_outline_icon, display_icon, eye_outline_icon,
+        file_earmark_icon, laptop_icon, lightning_outline_icon, network_icon, people_icon,
+        person_outline_icon, phone_icon, plug_icon, shield_check_icon, spark_icon, tooltip_icon,
+        vault_icon, wallet_icon,
     },
     theme,
-    widget::{action::Action as FocusableAction, Column, Element, Row, Text},
+    widget::{action::Action as FocusableAction, Column, ColumnExt, Element, Row, Text},
 };
 use iced::{advanced::widget::Id, widget::container, Alignment, Length};
 
@@ -37,6 +39,7 @@ use super::OverlayOrigin;
 
 pub const CONTENT_SCROLL_ID: &str = "tenshu.settings.content-scroll";
 pub const CLOSE_ID: &str = "tenshu.settings.close";
+pub const VAULT_SETUP_ID: &str = "tenshu.settings.vault.setup";
 
 /// "One frame for every area" (README): the values every area shares.
 mod frame {
@@ -154,8 +157,52 @@ impl Area {
         }
     }
 
-    fn first_section(self) -> Section {
+    pub fn first_section(self) -> Section {
         self.sections()[0]
+    }
+
+    /// Whether this area draws a Cube-owned settings page (`Cube`, `Spark`, or `Vault`).
+    pub fn is_cube_area(self) -> bool {
+        matches!(self, Area::Cube | Area::Spark | Area::Vault)
+    }
+
+    /// The visible left-menu sections for this area, accounting for per-Cube
+    /// capabilities (AI access, Members, Vault Mobile key) and the Connect
+    /// Duress gate.
+    pub fn sections_for_capabilities(
+        self,
+        show_duress: bool,
+        capabilities: CubeCapabilities,
+    ) -> Vec<Section> {
+        match self {
+            Area::Cube => {
+                let mut sections = vec![
+                    Section::DisplayAppearance,
+                    Section::BackupProtection,
+                    Section::PaymentChecks,
+                ];
+                if capabilities.ai_access_enabled {
+                    sections.push(Section::AiAccess);
+                }
+                sections.push(Section::DataExports);
+                if capabilities.members_enabled {
+                    sections.push(Section::Members);
+                }
+                sections
+            }
+            Area::Spark => self.sections().to_vec(),
+            Area::Vault => {
+                let mut sections = vec![Section::WalletSigners, Section::Node];
+                if capabilities.has_vault && capabilities.has_mobile_key {
+                    sections.push(Section::Mobile);
+                }
+                sections.push(Section::VaultConnections);
+                sections.push(Section::VaultDataExports);
+                sections
+            }
+            Area::Connect => self.sections_for(show_duress),
+            Area::ThisDevice => self.sections().to_vec(),
+        }
     }
 
     /// The visible left-menu sections for this area, including Duress mode in
@@ -176,18 +223,49 @@ impl Area {
     }
 }
 
+/// Per-Cube capabilities that shape which areas and sections Settings shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CubeCapabilities {
+    /// Whether this Cube's chain supports Spark (false on Testnet4, Signet,
+    /// and Bitcoin Blake2b).
+    pub spark_available: bool,
+    /// Whether this Cube has a Vault (or imported Bitcoin Vault).
+    pub has_vault: bool,
+    /// Whether this Cube's Vault can pair COINCUBE Mobile.
+    pub has_mobile_key: bool,
+    /// Whether AI access is enabled on this Cube (flag or Connect grant).
+    pub ai_access_enabled: bool,
+    /// Whether Cube members UI is enabled.
+    pub members_enabled: bool,
+}
+
+impl Default for CubeCapabilities {
+    fn default() -> Self {
+        Self {
+            spark_available: true,
+            has_vault: true,
+            has_mobile_key: true,
+            ai_access_enabled: false,
+            members_enabled: crate::feature_flags::CUBE_MEMBERS_UI_ENABLED,
+        }
+    }
+}
+
 /// One entry of the left section menu. Each belongs to exactly one area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     DisplayAppearance,
     BackupProtection,
     PaymentChecks,
+    AiAccess,
     DataExports,
+    Members,
     BalancesConversion,
     LightningAddress,
     SparkConnections,
     WalletSigners,
     Node,
+    Mobile,
     VaultConnections,
     VaultDataExports,
     Account,
@@ -210,12 +288,15 @@ impl Section {
             Section::DisplayAppearance => "Display & appearance",
             Section::BackupProtection => "Backup & protection",
             Section::PaymentChecks => "Payment checks",
+            Section::AiAccess => "AI access",
             Section::DataExports | Section::VaultDataExports => "Data & exports",
+            Section::Members => "Members",
             Section::BalancesConversion => "Balances & conversion",
             Section::LightningAddress => "Lightning address",
             Section::SparkConnections | Section::VaultConnections => "Connections",
             Section::WalletSigners => "Wallet & signers",
             Section::Node => "Node",
+            Section::Mobile => "Mobile",
             Section::Account => "Account",
             Section::PlanBilling => "Plan & billing",
             Section::Contacts => "Contacts",
@@ -236,12 +317,15 @@ impl Section {
             Section::DisplayAppearance => "tenshu.settings.section.DisplayAppearance",
             Section::BackupProtection => "tenshu.settings.section.BackupProtection",
             Section::PaymentChecks => "tenshu.settings.section.PaymentChecks",
+            Section::AiAccess => "tenshu.settings.section.AiAccess",
             Section::DataExports => "tenshu.settings.section.DataExports",
+            Section::Members => "tenshu.settings.section.Members",
             Section::BalancesConversion => "tenshu.settings.section.BalancesConversion",
             Section::LightningAddress => "tenshu.settings.section.LightningAddress",
             Section::SparkConnections => "tenshu.settings.section.SparkConnections",
             Section::WalletSigners => "tenshu.settings.section.WalletSigners",
             Section::Node => "tenshu.settings.section.Node",
+            Section::Mobile => "tenshu.settings.section.Mobile",
             Section::VaultConnections => "tenshu.settings.section.VaultConnections",
             Section::VaultDataExports => "tenshu.settings.section.VaultDataExports",
             Section::Account => "tenshu.settings.section.Account",
@@ -307,6 +391,18 @@ impl Section {
 
     fn icon<'a>(self) -> Option<Text<'a>> {
         match self {
+            Section::DisplayAppearance => Some(circle_half_icon()),
+            Section::BackupProtection => Some(shield_check_icon()),
+            Section::PaymentChecks => Some(check_circle_icon()),
+            Section::AiAccess => Some(code_slash_icon()),
+            Section::DataExports | Section::VaultDataExports => Some(file_earmark_icon()),
+            Section::Members => Some(people_icon()),
+            Section::BalancesConversion => Some(arrow_left_right_icon()),
+            Section::LightningAddress => Some(lightning_outline_icon()),
+            Section::SparkConnections | Section::VaultConnections => Some(plug_icon()),
+            Section::WalletSigners => Some(wallet_icon()),
+            Section::Node => Some(network_icon()),
+            Section::Mobile => Some(phone_icon()),
             Section::Account => Some(person_outline_icon()),
             Section::PlanBilling => Some(credit_card_icon()),
             Section::Contacts => Some(people_icon()),
@@ -318,7 +414,6 @@ impl Section {
             Section::Developer => Some(code_slash_icon()),
             Section::Diagnostics => Some(activity_icon()),
             Section::About => Some(tooltip_icon()),
-            _ => None,
         }
     }
 }
@@ -332,9 +427,9 @@ pub enum Place {
 }
 
 impl Place {
-    /// Whether the toggle in this place offers `area`.
-    pub fn offers(&self, area: Area) -> bool {
-        toggle_items(self).contains(&ToggleItem::Area(area))
+    /// Whether the toggle in this place offers `area` given the Cube's capabilities.
+    pub fn offers_with(&self, area: Area, capabilities: CubeCapabilities) -> bool {
+        toggle_items_for(self, capabilities).contains(&ToggleItem::Area(area))
     }
 
     /// The area shown the first time Settings opens here.
@@ -353,22 +448,31 @@ pub enum ToggleItem {
     Divider,
 }
 
-/// The toggle, left to right. Inside a Cube: Cube, Spark, Vault, a divider,
-/// Connect, This device. In the launcher: Connect, This device.
+/// The toggle, left to right. Inside a Cube: Cube, Spark (when available on the
+/// Cube's chain), Vault, a divider, Connect, This device. In the launcher:
+/// Connect, This device.
+#[cfg(test)]
 pub fn toggle_items(place: &Place) -> Vec<ToggleItem> {
+    toggle_items_for(place, CubeCapabilities::default())
+}
+
+pub fn toggle_items_for(place: &Place, capabilities: CubeCapabilities) -> Vec<ToggleItem> {
     match place {
         Place::Launcher => vec![
             ToggleItem::Area(Area::Connect),
             ToggleItem::Area(Area::ThisDevice),
         ],
-        Place::Cube(_) => vec![
-            ToggleItem::Area(Area::Cube),
-            ToggleItem::Area(Area::Spark),
-            ToggleItem::Area(Area::Vault),
-            ToggleItem::Divider,
-            ToggleItem::Area(Area::Connect),
-            ToggleItem::Area(Area::ThisDevice),
-        ],
+        Place::Cube(_) => {
+            let mut items = vec![ToggleItem::Area(Area::Cube)];
+            if capabilities.spark_available {
+                items.push(ToggleItem::Area(Area::Spark));
+            }
+            items.push(ToggleItem::Area(Area::Vault));
+            items.push(ToggleItem::Divider);
+            items.push(ToggleItem::Area(Area::Connect));
+            items.push(ToggleItem::Area(Area::ThisDevice));
+            items
+        }
     }
 }
 
@@ -381,18 +485,28 @@ pub struct AreaMemory {
 
 impl AreaMemory {
     /// The area to open on: the last one shown here, else the first area.
+    #[cfg(test)]
     pub fn last_area(&self, place: &Place) -> Area {
+        self.last_area_for(place, CubeCapabilities::default())
+    }
+
+    pub fn last_area_for(&self, place: &Place, capabilities: CubeCapabilities) -> Area {
         let stored = match place {
             Place::Launcher => self.launcher,
             Place::Cube(id) => self.cubes.get(id).copied(),
         };
         stored
-            .filter(|area| place.offers(*area))
+            .filter(|area| place.offers_with(*area, capabilities))
             .unwrap_or_else(|| place.first_area())
     }
 
+    #[cfg(test)]
     pub fn remember(&mut self, place: &Place, area: Area) {
-        if !place.offers(area) {
+        self.remember_with(place, area, CubeCapabilities::default());
+    }
+
+    pub fn remember_with(&mut self, place: &Place, area: Area, capabilities: CubeCapabilities) {
+        if !place.offers_with(area, capabilities) {
             return;
         }
         match place {
@@ -433,6 +547,7 @@ pub struct SettingsSheet {
     pub place: Place,
     pub area: Area,
     pub section: Section,
+    pub capabilities: CubeCapabilities,
     pub this_device: ThisDeviceState,
     pub connect: ConnectAreaState,
 }
@@ -452,6 +567,7 @@ impl SettingsSheet {
 
     /// Opens at `area_override` if offered in `place`, else the last area shown
     /// there, initialized with this device's diagnostics snapshot.
+    #[cfg(test)]
     pub fn open_at(
         origin: OverlayOrigin,
         place: Place,
@@ -459,10 +575,30 @@ impl SettingsSheet {
         area_override: Option<Area>,
         diagnostics: super::diagnostics::DiagnosticsState,
     ) -> Self {
+        Self::open_at_with_capabilities(
+            origin,
+            place,
+            memory,
+            area_override,
+            CubeCapabilities::default(),
+            diagnostics,
+        )
+    }
+
+    /// Opens at `area_override` if offered in `place` under `capabilities`,
+    /// else the last area shown there.
+    pub fn open_at_with_capabilities(
+        origin: OverlayOrigin,
+        place: Place,
+        memory: &mut AreaMemory,
+        area_override: Option<Area>,
+        capabilities: CubeCapabilities,
+        diagnostics: super::diagnostics::DiagnosticsState,
+    ) -> Self {
         let area = area_override
-            .filter(|area| place.offers(*area))
-            .unwrap_or_else(|| memory.last_area(&place));
-        memory.remember(&place, area);
+            .filter(|area| place.offers_with(*area, capabilities))
+            .unwrap_or_else(|| memory.last_area_for(&place, capabilities));
+        memory.remember_with(&place, area, capabilities);
         let section = area.first_section();
         let mut this_device = ThisDeviceState {
             diagnostics,
@@ -476,14 +612,21 @@ impl SettingsSheet {
             place,
             area,
             section,
+            capabilities,
             this_device,
             connect: ConnectAreaState::default(),
         }
     }
 
+    /// The visible left-menu sections for the sheet's active area.
+    pub fn visible_sections(&self, show_duress: bool) -> Vec<Section> {
+        self.area
+            .sections_for_capabilities(show_duress, self.capabilities)
+    }
+
     /// Shows `area` if the toggle offers it here, on its first section.
     pub fn select_area(&mut self, area: Area, memory: &mut AreaMemory) {
-        if !self.place.offers(area) {
+        if !self.place.offers_with(area, self.capabilities) {
             return;
         }
         if self.area != area {
@@ -494,12 +637,12 @@ impl SettingsSheet {
                 self.this_device.page.select(pref_section);
             }
         }
-        memory.remember(&self.place, area);
+        memory.remember_with(&self.place, area, self.capabilities);
     }
 
-    /// Shows `section` if it belongs to the current area.
+    /// Shows `section` if it is currently visible in the active area.
     pub fn select_section(&mut self, section: Section) {
-        if self.area.sections().contains(&section) {
+        if self.visible_sections(false).contains(&section) {
             self.section = section;
             if section != Section::Account {
                 self.connect.auth_open = false;
@@ -538,6 +681,7 @@ pub enum Message {
     FocusAction(Id),
     SelectArea(Area),
     SelectSection(Section),
+    App(crate::app::view::Message),
     Connect(ConnectSheetMessage),
     ThisDevice(preferences_view::Message),
     Close,
@@ -547,6 +691,7 @@ pub fn view<'a>(
     sheet: &'a SettingsSheet,
     this_device_model: preferences_view::ViewModel<'a>,
     connect_model: ConnectModel<'a>,
+    cube_content: Option<Element<'a, crate::app::view::Message>>,
 ) -> Element<'a, Message> {
     let title = Column::new()
         .push(
@@ -601,7 +746,7 @@ pub fn view<'a>(
     let header = container(
         Row::new()
             .push(title)
-            .push(toggle(&sheet.place, sheet.area))
+            .push(toggle(&sheet.place, sheet.area, sheet.capabilities))
             .push(close)
             .spacing(16)
             .align_y(Alignment::Center),
@@ -622,11 +767,14 @@ pub fn view<'a>(
                 && matches!(acct.step, ConnectFlowStep::Dashboard)
                 && acct.show_duress()
         });
-    let visible_sections = sheet.area.sections_for(show_duress);
-    let active_section = if sheet.section == Section::Duress && !show_duress {
-        Section::Account
-    } else {
+    let visible_sections = sheet.visible_sections(show_duress);
+    let active_section = if visible_sections.contains(&sheet.section) {
         sheet.section
+    } else {
+        visible_sections
+            .first()
+            .copied()
+            .unwrap_or_else(|| sheet.area.first_section())
     };
 
     let sections = visible_sections.into_iter().map(|section| {
@@ -660,17 +808,7 @@ pub fn view<'a>(
                 connect_model.live_updates,
             )
             .map(Message::Connect),
-            None => Column::new()
-                .push(
-                    iced::widget::text(localized_copy(active_section.label()))
-                        .size(frame::SECTION_TITLE_SIZE)
-                        .line_height(iced::widget::text::LineHeight::Relative(
-                            frame::SECTION_TITLE_LINE_HEIGHT,
-                        ))
-                        .font(font::SEMIBOLD)
-                        .style(theme::design::text::ink),
-                )
-                .into(),
+            None => section_title(active_section),
         },
         Area::ThisDevice => preferences_view::section_content_with_title(
             localized_copy(active_section.label()),
@@ -678,16 +816,15 @@ pub fn view<'a>(
             this_device_model,
         )
         .map(Message::ThisDevice),
-        _ => Column::new()
-            .push(
-                iced::widget::text(localized_copy(active_section.label()))
-                    .size(frame::SECTION_TITLE_SIZE)
-                    .line_height(iced::widget::text::LineHeight::Relative(
-                        frame::SECTION_TITLE_LINE_HEIGHT,
-                    ))
-                    .font(font::SEMIBOLD)
-                    .style(theme::design::text::ink),
-            )
+        Area::Vault if !sheet.capabilities.has_vault => Column::new()
+            .push(section_title(active_section))
+            .push(vault_empty_state())
+            .width(Length::Fill)
+            .into(),
+        Area::Cube | Area::Spark | Area::Vault => Column::new()
+            .push(section_title(active_section))
+            .push_maybe(cube_content.map(|el| el.map(Message::App)))
+            .width(Length::Fill)
             .into(),
     };
 
@@ -725,10 +862,48 @@ pub fn view<'a>(
     .into()
 }
 
+fn section_title<'a>(section: Section) -> Element<'a, Message> {
+    container(
+        iced::widget::text(localized_copy(section.label()))
+            .size(frame::SECTION_TITLE_SIZE)
+            .line_height(iced::widget::text::LineHeight::Relative(
+                frame::SECTION_TITLE_LINE_HEIGHT,
+            ))
+            .font(font::SEMIBOLD)
+            .style(theme::design::text::ink),
+    )
+    .padding(iced::Padding::default().bottom(16))
+    .into()
+}
+
+fn vault_empty_state<'a>() -> Element<'a, Message> {
+    Column::new()
+        .push(
+            design_text::body(localized_copy("No Vault in this Cube yet."))
+                .style(theme::design::text::muted),
+        )
+        .push(
+            ActionButton::new(
+                VAULT_SETUP_ID,
+                localized_copy("Set up Vault"),
+                ActionKind::Primary,
+                Message::FocusAction,
+            )
+            .on_press(Message::App(crate::app::view::Message::SetupVault)),
+        )
+        .spacing(16)
+        .width(Length::Fill)
+        .into()
+}
+
 /// The area toggle: a 2px inset group of 30px items; the current item takes
 /// the selected fill and semibold text.
-fn toggle<'a>(place: &Place, current: Area) -> Element<'a, Message> {
-    let row = toggle_items(place).into_iter().fold(
+fn toggle<'a>(
+    place: &Place,
+    current: Area,
+    capabilities: CubeCapabilities,
+) -> Element<'a, Message> {
+    let row = toggle_items_for(place, capabilities).into_iter().fold(
         Row::new()
             .spacing(frame::TOGGLE_INSET)
             .align_y(Alignment::Center),
@@ -955,7 +1130,7 @@ mod tests {
                     continue;
                 };
                 sheet.select_area(area, &mut memory);
-                let mut element = view(&sheet, Default::default(), Default::default());
+                let mut element = view(&sheet, Default::default(), Default::default(), None);
                 let mut tree = Tree::new(element.as_widget());
                 let node = element.as_widget_mut().layout(
                     &mut tree,
@@ -1298,7 +1473,12 @@ pub(super) mod this_device_tests {
 
                 let inspection = crate::app::view::shared::landing::capture::inspect_full_window(
                     "this-device-diagnostics",
-                    super::view(sheet, gui.preferences_view_model(), Default::default()),
+                    super::view(
+                        sheet,
+                        gui.preferences_view_model(),
+                        Default::default(),
+                        None,
+                    ),
                     (1040, 768),
                     "dark",
                     coincube_ui::theme::Theme::dark(),
@@ -1335,7 +1515,12 @@ pub(super) mod this_device_tests {
                 let sheet = gui.settings.sheet.as_ref().expect("Settings still open");
                 let confirm = crate::app::view::shared::landing::capture::inspect_full_window(
                     "this-device-diagnostics-repair-confirm",
-                    super::view(sheet, gui.preferences_view_model(), Default::default()),
+                    super::view(
+                        sheet,
+                        gui.preferences_view_model(),
+                        Default::default(),
+                        None,
+                    ),
                     (1040, 768),
                     "dark",
                     coincube_ui::theme::Theme::dark(),
@@ -2576,6 +2761,7 @@ mod connect_tests {
                 account: Some(acct),
                 live_updates,
             },
+            None,
         );
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -2773,7 +2959,7 @@ mod connect_opener_tests {
     use crate::gui::{pane, tab, Config, GlobalCache, Key, Message, ZoomState, GUI};
     use crate::home;
 
-    fn with_runtime(name: &str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
         let name = name.to_owned();
         std::thread::Builder::new()
             .name(name.clone())
@@ -3022,6 +3208,281 @@ mod connect_opener_tests {
                 .expect("Launcher Plan & billing");
             assert_eq!(sheet.area, Area::Connect);
             assert_eq!(sheet.section, Section::PlanBilling);
+        });
+    }
+}
+
+#[cfg(test)]
+mod cube_area_tests {
+    use super::*;
+    use crate::app::view::Message as ViewMessage;
+    use crate::dir::CoincubeDirectory;
+    use crate::gui::{pane, tab, Config, GlobalCache, Message, ZoomState, GUI};
+
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let _guard = rt.enter();
+                let path = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                body(&path);
+                std::fs::remove_dir_all(&path).ok();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn gui_with_app(
+        path: &std::path::Path,
+        app: crate::app::App,
+    ) -> (GUI, iced::widget::pane_grid::Pane) {
+        let pane = pane::Pane::new_with_tab(tab::State::App(app));
+        let (panes, pane_id) = iced::widget::pane_grid::State::new(pane);
+        let gui = GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(CoincubeDirectory::new(path.to_path_buf()), None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            settings: Default::default(),
+            preferences: super::super::unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: super::super::worldview::Sharing::default(),
+        };
+        (gui, pane_id)
+    }
+
+    fn rendered_texts<'a, M>(mut element: Element<'a, M>) -> Vec<String> {
+        use iced::advanced::widget::operation::Operation;
+        use iced::advanced::{layout, renderer::Headless, widget::Tree, Layout};
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            font::REGULAR,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1440.0, 900.0)),
+        );
+        #[derive(Default)]
+        struct CollectText(Vec<String>);
+        impl Operation for CollectText {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, _bounds: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let mut texts = CollectText::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    #[test]
+    fn spark_is_hidden_on_testnet4() {
+        with_runtime("cdsk65-spark-hidden-testnet4", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().network = coincube_core::miniscript::bitcoin::Network::Testnet4;
+            app.cache_mut().fiat_chain = crate::chain::ChainId::Testnet4;
+
+            let capabilities = app.settings_capabilities();
+            assert!(!capabilities.spark_available);
+            let place = Place::Cube(app.cube_settings().id.clone());
+            let items = toggle_items_for(&place, capabilities);
+            assert!(
+                !items.contains(&ToggleItem::Area(Area::Spark)),
+                "Testnet4 toggle must hide Spark: {:?}",
+                items
+            );
+            assert!(items.contains(&ToggleItem::Area(Area::Cube)));
+            assert!(items.contains(&ToggleItem::Area(Area::Vault)));
+
+            let (mut gui, _pane_id) = gui_with_app(path, app);
+            drop(gui.open_settings_sheet(None));
+            let sheet = gui.settings.sheet.as_ref().expect("Settings opened");
+            assert_eq!(sheet.area, Area::Cube);
+            assert!(!sheet.capabilities.spark_available);
+
+            // Attempting to select Spark on Testnet4 is refused.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Spark,
+                ))),
+            );
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Cube);
+
+            // The rendered header toggle omits Spark while keeping Cube and Vault.
+            let texts = rendered_texts(gui.view());
+            assert!(texts.iter().any(|t| t == "Cube"));
+            assert!(texts.iter().any(|t| t == "Vault"));
+            assert!(
+                !texts.iter().any(|t| t == "Spark"),
+                "Spark must not appear in Testnet4 Settings sheet: {:?}",
+                texts
+            );
+        });
+    }
+
+    #[test]
+    fn vault_without_a_vault_offers_set_up_vault() {
+        with_runtime("cdsk65-vault-empty-state", |path| {
+            let app = crate::app::shell_tests::vaultless_bitcoin_app(path);
+            assert!(!app.has_vault());
+            let (mut gui, _pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            let sheet = gui.settings.sheet.as_ref().expect("Settings stays open");
+            assert_eq!(sheet.area, Area::Vault);
+            assert!(!sheet.capabilities.has_vault);
+
+            let texts = rendered_texts(gui.view());
+            assert!(
+                texts.iter().any(|t| t == "Set up Vault"),
+                "Vault area without a Vault must offer Set up Vault: {:?}",
+                texts
+            );
+
+            // Pressing Set up Vault closes Settings so the setup flow can take over.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::SetupVault,
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Set up Vault must close the Settings sheet"
+            );
+        });
+    }
+
+    #[test]
+    fn cube_menu_has_no_connections_section() {
+        let labels = |area: Area, caps: CubeCapabilities| -> Vec<&'static str> {
+            area.sections_for_capabilities(false, caps)
+                .into_iter()
+                .map(Section::label)
+                .collect()
+        };
+
+        let mut full_caps = CubeCapabilities {
+            spark_available: true,
+            has_vault: true,
+            has_mobile_key: true,
+            ai_access_enabled: true,
+            members_enabled: false,
+        };
+        let cube_with_ai = labels(Area::Cube, full_caps);
+        assert_eq!(
+            cube_with_ai,
+            [
+                "Display & appearance",
+                "Backup & protection",
+                "Payment checks",
+                "AI access",
+                "Data & exports",
+            ]
+        );
+        assert!(!cube_with_ai.contains(&"Connections"));
+
+        full_caps.ai_access_enabled = false;
+        let cube_without_ai = labels(Area::Cube, full_caps);
+        assert_eq!(
+            cube_without_ai,
+            [
+                "Display & appearance",
+                "Backup & protection",
+                "Payment checks",
+                "Data & exports",
+            ]
+        );
+        assert!(!cube_without_ai.contains(&"Connections"));
+
+        assert_eq!(
+            labels(Area::Spark, full_caps),
+            ["Balances & conversion", "Lightning address", "Connections"]
+        );
+        assert_eq!(
+            labels(Area::Vault, full_caps),
+            [
+                "Wallet & signers",
+                "Node",
+                "Mobile",
+                "Connections",
+                "Data & exports",
+            ]
+        );
+
+        let no_mobile_caps = CubeCapabilities {
+            has_mobile_key: false,
+            ..full_caps
+        };
+        assert_eq!(
+            labels(Area::Vault, no_mobile_caps),
+            ["Wallet & signers", "Node", "Connections", "Data & exports"]
+        );
+    }
+
+    #[test]
+    fn each_section_shows_its_title() {
+        with_runtime("cdsk65-each-section-shows-its-title", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().ai_access_server_enabled = true;
+            let (mut gui, _pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            for area in [Area::Cube, Area::Spark, Area::Vault] {
+                drop(gui.update(Message::SettingsSheet(super::Message::SelectArea(area))));
+                let visible = gui.settings.sheet.as_ref().unwrap().visible_sections(false);
+                assert!(!visible.is_empty(), "{:?} must have sections", area);
+                for section in visible {
+                    drop(
+                        gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                            section,
+                        ))),
+                    );
+                    let sheet = gui.settings.sheet.as_ref().unwrap();
+                    assert_eq!(sheet.area, area);
+                    assert_eq!(sheet.section, section);
+                    let content_texts = rendered_texts(view(
+                        sheet,
+                        gui.preferences_view_model(),
+                        gui.connect_settings_model(&sheet.origin),
+                        gui.cube_settings_view(&sheet.origin, sheet),
+                    ));
+                    // The section title appears in the left menu AND at the top of
+                    // the content column, so it must render at least twice.
+                    let count = content_texts
+                        .iter()
+                        .filter(|t| t.as_str() == section.label())
+                        .count();
+                    assert!(
+                        count >= 2,
+                        "expected {:?} › {:?} ({}) to show in both left menu and content title, found {} in {:?}",
+                        area,
+                        section,
+                        section.label(),
+                        count,
+                        content_texts
+                    );
+                }
+            }
         });
     }
 }

@@ -393,6 +393,9 @@ fn dashboard_layout<'a, T: Into<Element<'a, Message>>>(
     lightning_address: Option<&'a str>,
     width: PageWidth,
 ) -> Element<'a, Message> {
+    if IN_SETTINGS_SHEET.with(std::cell::Cell::get) {
+        return content.into();
+    }
     // A Vault tool's own head whose rule holds its steps (Recovery) leaves no
     // room there for the Tools tabs, which then stay in the body.
     let own_steps = head.as_ref().is_some_and(PageHead::has_rule);
@@ -429,6 +432,24 @@ fn dashboard_layout<'a, T: Into<Element<'a, Message>>>(
         .into();
 
     dashboard_shell_with_info(menu, cache, content_column, cube_name, lightning_address)
+}
+
+thread_local! {
+    static IN_SETTINGS_SHEET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Renders an in-Cube settings view without the Cube dashboard shell or route
+/// head so the unified Settings sheet can draw it inside its shared frame.
+pub(crate) fn render_in_settings_sheet<T>(build: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_SETTINGS_SHEET.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = IN_SETTINGS_SHEET.with(|flag| flag.replace(true));
+    let _reset = Reset(previous);
+    build()
 }
 
 /// Iced invokes responsive builders during layout, after the root view has

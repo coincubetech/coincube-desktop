@@ -108,7 +108,7 @@ impl SettingsState {
 
     /// Leaving Display & appearance for another section saves a Cube name
     /// that was typed but not yet submitted, as leaving the field does.
-    fn save_pending_name(&self, cache: &Cache) -> Task<Message> {
+    pub(crate) fn save_pending_name(&self, cache: &Cache) -> Task<Message> {
         match self
             .general()
             .and_then(|g| g.pending_cube_name(&cache.cube_name))
