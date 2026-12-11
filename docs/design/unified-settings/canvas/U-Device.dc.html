@@ -674,7 +674,9 @@ Log files: [N] · [SIZE]</p>
       </div>
     </section>
   </main>
+  <sc-if value="{{ atLauncher }}" hint-placeholder-val="{{ true }}">
   <div class="foot">Concept prototype V3 · synthetic data · Settings is one sheet over the Launcher or a Cube; This device applies to this computer only</div>
+  </sc-if>
 </div>
 </x-dc>
 <script type="text/x-dc" data-dc-script data-props='{"section":{"editor":"enum","options":["Appearance","Launcher","Balances &amp; motion","Developer","Diagnostics","About"],"default":"Appearance","section":"Review"},"worldview":{"editor":"enum","options":["samurai","suitcoiner","luke"],"default":"samurai","section":"Review"},"connect":{"editor":"enum","options":["signedOut","signedIn"],"default":"signedOut","section":"Review"},"sharing":{"editor":"enum","options":["auto","signedOut","checking","shared","notShared","refreshNeeded","conflict","locked","unavailable"],"default":"auto","section":"Review"},"sheetState":{"editor":"enum","options":["ready","loading","loadFailed","saveFailed"],"default":"ready","section":"Review"},"theme":{"editor":"enum","options":["dark","light"],"default":"dark","section":"Review"},"reducedMotion":{"editor":"boolean","default":false,"section":"Review"},"hideBalances":{"editor":"boolean","default":false,"section":"Review"},"$preview":{"width":1440,"height":900}}'>
