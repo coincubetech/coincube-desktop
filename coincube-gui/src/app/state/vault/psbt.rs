@@ -10,6 +10,7 @@ use coincube_core::{
         build_mnemonic, sign_psbt_with_border_wallet, sign_psbt_with_border_wallet_unified,
         CellRef, GridRecoveryPhrase, OrderedPattern, WordGrid, PATTERN_LENGTH,
     },
+    chain::ChainId,
     descriptors::CoincubePolicy,
     miniscript::bitcoin::{bip32::Fingerprint, psbt::Psbt, secp256k1, Network, OutPoint, Txid},
     psbt_unified::UnifiedPsbt,
@@ -157,13 +158,16 @@ impl<'a> AsMut<dyn Modal + 'a> for PsbtModal {
 #[derive(Clone)]
 pub struct RecipientIdentities {
     pub ticket: crate::services::branta::LookupTicket,
+    pub chain: ChainId,
     pub transaction_id: Txid,
     pub results: Vec<(usize, crate::services::branta::LookupResult)>,
 }
 
 impl RecipientIdentities {
-    fn binds(&self, psbt: &Psbt) -> bool {
-        self.transaction_id == psbt.unsigned_tx.compute_txid()
+    fn binds(&self, psbt: &Psbt, chain: ChainId) -> bool {
+        chain == self.chain
+            && !chain.is_blake2b()
+            && self.transaction_id == psbt.unsigned_tx.compute_txid()
             && self.results.iter().all(|(vout, result)| {
                 use crate::services::branta::{LookupResult, MatchedDestination};
                 match result {
@@ -831,7 +835,9 @@ impl PsbtState {
     pub fn recipient_identities(&self) -> &[(usize, crate::services::branta::LookupResult)] {
         self.recipient_identities
             .as_ref()
-            .filter(|review| review.ticket.is_current() && review.binds(&self.tx.psbt))
+            .filter(|review| {
+                review.ticket.is_current() && review.binds(&self.tx.psbt, self.wallet.chain)
+            })
             .map(|review| review.results.as_slice())
             .unwrap_or(&[])
     }
@@ -966,7 +972,7 @@ impl PsbtState {
             && self
                 .recipient_identities
                 .as_ref()
-                .is_some_and(|review| !review.binds(&self.tx.psbt))
+                .is_some_and(|review| !review.binds(&self.tx.psbt, self.wallet.chain))
         {
             self.modal = None;
             let warning = crate::services::branta::MISMATCH_MESSAGE.to_string();
@@ -1377,10 +1383,9 @@ impl PsbtState {
                     txid: self.tx.psbt.unsigned_tx.compute_txid(),
                     is_self_transfer,
                     wallet: self.wallet.clone(),
-                    recipient_identities: self
-                        .recipient_identities
-                        .clone()
-                        .filter(|review| review.ticket.is_current() && review.binds(&self.tx.psbt)),
+                    recipient_identities: self.recipient_identities.clone().filter(|review| {
+                        review.ticket.is_current() && review.binds(&self.tx.psbt, self.wallet.chain)
+                    }),
                     recipient_outputs: self.tx.psbt.unsigned_tx.output.clone(),
                     network: cache.network,
                     bitcoin_unit: cache.bitcoin_unit,

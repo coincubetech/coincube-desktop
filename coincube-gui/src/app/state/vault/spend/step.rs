@@ -581,7 +581,8 @@ impl DefineSpend {
         self.generating = true;
         self.preparation_id = PREPARATION_ID.fetch_add(1, AtomicOrdering::Relaxed);
         let generation = self.preparation_id;
-        self.lookup_ticket = if self.recipients.is_empty() {
+        // Branta's Bitcoin rail cannot identify a payee on Bitcoin Blake2b.
+        self.lookup_ticket = if self.recipients.is_empty() || self.wallet.chain.is_blake2b() {
             None
         } else {
             branta::begin(self.network)
@@ -735,6 +736,7 @@ impl DefineSpend {
                         .clone()
                         .map(|ticket| psbt::RecipientIdentities {
                             ticket,
+                            chain: self.wallet.chain,
                             transaction_id: psbt.unsigned_tx.compute_txid(),
                             results: bound,
                         });
@@ -4328,6 +4330,18 @@ mod tests {
         assert_eq!(review.results[1].0, 1);
         assert!(matches!(review.results[0].1, LookupResult::Identified(..)));
     }
+    #[tokio::test]
+    async fn bitcoin_blake2b_spends_do_not_start_a_branta_lookup() {
+        let mut state = branta_form();
+        Arc::make_mut(&mut state.wallet).chain = crate::chain::ChainId::BitcoinBlake2b;
+        let daemon = Arc::new(crate::daemon::client::Coincubed::new(
+            crate::utils::mock::Daemon::new(vec![]).run(),
+        ));
+        let _ = state.prepare_spend(daemon);
+        assert!(state.generating);
+        assert!(state.lookup_ticket.is_none());
+    }
+
     #[test]
     fn an_unmatched_row_does_not_discard_another_recipients_match() {
         let mut state = branta_form();

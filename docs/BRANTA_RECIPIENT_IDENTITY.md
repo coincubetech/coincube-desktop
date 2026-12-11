@@ -3,7 +3,7 @@
 COINCUBE Desktop performs optional, send-only Branta lookups during preparation of
 external Spark BOLT11 payments and VAULT Bitcoin/BIP21 requests containing both
 `branta_id` and `branta_secret`. No lookup runs on typing, internal-transfer paths,
-Spark-native addresses/invoices, stablecoin/cross-chain sends, plain
+Spark-native addresses/invoices, Bitcoin Blake2b, stablecoin/cross-chain sends, plain
 Bitcoin addresses, BOLT12, LNURL or Lightning addresses. Ark and silent-payment
 support in the SDK does not enable those payment routes in COINCUBE Desktop.
 
