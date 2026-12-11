@@ -423,8 +423,11 @@ impl Stage {
                 ),
             ],
             Self::Preferences => &[
-                ("tenshu.preferences.close", "close_preferences"),
-                ("tenshu.preferences.section.developer", "developer_section"),
+                (crate::gui::settings_sheet::CLOSE_ID, "close_preferences"),
+                (
+                    const { crate::gui::settings_sheet::Section::Developer.action_id() },
+                    "developer_section",
+                ),
                 ("tenshu.preferences.developer-mode", "developer_mode"),
                 ("tenshu.preferences.bitcoin-blake2b-beta", "blake2b_beta"),
             ],

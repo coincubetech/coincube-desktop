@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{dir::CoincubeDirectory, logger::LOGS_DIR};
 
-/// Snapshot taken when the preferences sheet opens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Snapshot taken when the Settings sheet opens.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DiagnosticsState {
     logs_dir: PathBuf,
     can_open_logs: bool,
