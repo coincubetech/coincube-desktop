@@ -1600,6 +1600,9 @@ impl GUI {
     /// storing the Decoy Cube's unlocked signer, so this method intentionally
     /// does NOT call `app::session::close()` again.
     fn seal_decoy_session_surface(&mut self, pane_id: pane_grid::Pane, tab_id: usize) {
+        // Clear Settings before dropping sibling tabs so Duress disable dialogs
+        // (and any active passkey step-up) are scrubbed while the tab is still present.
+        self.clear_settings_sheet();
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
             pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
@@ -1618,7 +1621,6 @@ impl GUI {
                 .unwrap_or(0);
         }
         self.focus = Some(pane_id);
-        self.clear_settings_sheet();
     }
 
     fn emergency_duress_target(
@@ -1689,6 +1691,9 @@ impl GUI {
         if !admitted {
             return;
         }
+        // Clear Settings before dropping sibling tabs so Duress disable dialogs
+        // (and any active passkey step-up) are scrubbed while the tab is still present.
+        self.clear_settings_sheet();
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
             pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
@@ -1707,7 +1712,6 @@ impl GUI {
                 .unwrap_or(0);
         }
         self.focus = Some(pane_id);
-        self.clear_settings_sheet();
         crate::app::session::close();
     }
 
@@ -2195,6 +2199,17 @@ impl GUI {
                 | crate::app::view::ConnectAccountMessage::RenewCurrentPlan
         );
         let logging_out = matches!(&message, crate::app::view::ConnectAccountMessage::LogOut);
+        let back_to_email = matches!(
+            &message,
+            crate::app::view::ConnectAccountMessage::BackToEmail
+        );
+        let was_register = logging_out
+            && self.connect_panel(&origin).is_some_and(|account| {
+                matches!(
+                    account.step,
+                    crate::app::state::connect::ConnectFlowStep::Register { .. }
+                )
+            });
         if plan_navigation && was_duress {
             self.scrub_connect_sheet_duress(&origin);
         }
@@ -2219,8 +2234,10 @@ impl GUI {
                 if sheet.area == settings_sheet::Area::Connect {
                     if plan_navigation {
                         sheet.select_connect_section(ConnectSheetSection::PlanBilling, false);
-                    } else if logging_out {
+                    } else if logging_out && !was_register {
                         sheet.connect.auth_open = false;
+                    } else if back_to_email && sheet.section == settings_sheet::Section::Account {
+                        sheet.connect.auth_open = true;
                     }
                 }
             }
@@ -2256,10 +2273,12 @@ impl GUI {
             return;
         }
         let origin = sheet.origin.clone();
-        let signed_in = self.connect_panel(&origin).is_some_and(|account| {
-            account.is_authenticated() && !account.requires_authenticated_reopen()
+        let clear_auth_open = self.connect_panel(&origin).is_some_and(|account| {
+            account.is_authenticated()
+                || account.requires_authenticated_reopen()
+                || account.unverified.is_some()
         });
-        if signed_in {
+        if clear_auth_open {
             if let Some(sheet) = &mut self.settings.sheet {
                 sheet.connect.auth_open = false;
             }
@@ -3369,7 +3388,6 @@ impl GUI {
         // Dispatch may return early (notably for in-App account messages).
         // Keep those returns inside the helper so invalidation tasks always run.
         let routed = self.update_message(message);
-        self.reconcile_connect_settings();
         if let Some((change, origin_pane, origin_tab)) = auth_change {
             self.broadcast_accepted_auth_change(
                 &mut auth_tasks,
@@ -3383,6 +3401,8 @@ impl GUI {
         if let Some((pane_id, tab_id)) = unlock_duress_target {
             self.seal_verified_seed_export_duress_surface(pane_id, tab_id);
         }
+        self.reconcile_overlay_origins();
+        self.reconcile_connect_settings();
         auth_tasks.push(routed);
         self.adopt_pending_unlock_candidates(ready_unlock, opening_pin);
         self.refresh_sidebar_session_status();
@@ -3833,7 +3853,10 @@ impl GUI {
                     && origin.tab_id == tab_id
                     && matches!(origin.source, tab::PreferencesSource::Home)
                     && self.connect_panel(&origin).is_some_and(|account| {
-                        !account.is_authenticated() && account.unverified.is_none()
+                        !account.is_authenticated()
+                            && !account.is_checking_session()
+                            && account.unverified.is_none()
+                            && account.signed_out_by.is_none()
                     })
             });
         self.open_connect_settings_from(
@@ -5221,6 +5244,9 @@ impl GUI {
                 iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
             }
             settings_sheet::Message::SelectArea(area) => {
+                if !sheet.place.offers(area) {
+                    return Task::none();
+                }
                 let origin = sheet.origin.clone();
                 let was_connect_duress = sheet.area == settings_sheet::Area::Connect
                     && sheet.section == settings_sheet::Section::Duress;
@@ -5292,17 +5318,30 @@ impl GUI {
             .find(|tab| tab.id == origin.tab_id)?;
         match &tab.state {
             tab::State::App(app) => Some(app.cache().connect_stream_status),
-            tab::State::Home(_) => self.panes.iter().find_map(|(_, pane)| {
-                pane.tabs.iter().find_map(|tab| match &tab.state {
-                    tab::State::App(app)
-                        if app.cache().connect_stream_status
-                            != crate::app::ConnectionStatus::Inactive =>
-                    {
-                        Some(app.cache().connect_stream_status)
-                    }
-                    _ => None,
+            tab::State::Home(home) => {
+                let home_email = home
+                    .connect_account
+                    .user
+                    .as_ref()
+                    .map(|user| user.email.as_str())?;
+                self.panes.iter().find_map(|(_, pane)| {
+                    pane.tabs.iter().find_map(|tab| match &tab.state {
+                        tab::State::App(app)
+                            if app.cache().connect_authenticated
+                                && app.cache().connect_stream_status
+                                    != crate::app::ConnectionStatus::Inactive
+                                && app
+                                    .connect_sheet_account()
+                                    .user
+                                    .as_ref()
+                                    .is_some_and(|user| user.email == home_email) =>
+                        {
+                            Some(app.cache().connect_stream_status)
+                        }
+                        _ => None,
+                    })
                 })
-            }),
+            }
             _ => None,
         }
     }

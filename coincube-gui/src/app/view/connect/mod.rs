@@ -338,6 +338,8 @@ pub fn connect_area_content<'a>(
         .flatten();
     let show_auth = !signed_in
         && !blocked
+        && unverified.is_none()
+        && !acct.is_checking_session()
         && active_section == ConnectSheetSection::Account
         && (auth_open || auth_in_progress);
     if show_auth {
@@ -2122,9 +2124,8 @@ fn live_updates_row<'a>(
                 ConnectionStatus::Reconnecting | ConnectionStatus::Renewing => {
                     (warning_icon(), Tone::Warn)
                 }
-                ConnectionStatus::Offline | ConnectionStatus::RenewFailed => {
-                    (x_circle_icon(), Tone::Bad)
-                }
+                ConnectionStatus::Offline => (dash_circle_icon(), Tone::Muted),
+                ConnectionStatus::RenewFailed => (x_circle_icon(), Tone::Bad),
             };
             let description = if status == ConnectionStatus::RenewFailed {
                 crate::app::renew_failed_detail()

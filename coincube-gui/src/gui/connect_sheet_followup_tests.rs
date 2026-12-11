@@ -1188,3 +1188,205 @@ fn probe_p5_capture_compact_composed_sheet() {
         capture(&gui, "cube-signed-in-account");
     });
 }
+
+#[test]
+fn inline_auth_register_back_and_otp_back_to_email_keep_auth_open() {
+    with_runtime("connect-inline-auth-transitions", |path, _| {
+        let root = CoincubeDirectory::new(path.to_path_buf());
+        let mut gui = launcher_gui(&root);
+        let pane_id = gui.focus.unwrap();
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            home.connect_account.step = app::state::connect::ConnectFlowStep::Login {
+                email: String::new(),
+                loading: false,
+            };
+        }
+        launcher_connect_entry(&mut gui, pane_id, tab_id);
+        drop(
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::OpenAuthentication {
+                    create_account: true,
+                },
+            ))),
+        );
+        assert!(gui.settings.sheet.as_ref().unwrap().connect.auth_open);
+        // "Already have an account? Sign in" from Register emits LogOut and
+        // must stay in the inline sign-in form rather than dropping back to the prompt.
+        drop(
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::Account(view::ConnectAccountMessage::LogOut),
+            ))),
+        );
+        let sheet = gui.settings.sheet.as_ref().unwrap();
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Account);
+        assert!(
+            sheet.connect.auth_open,
+            "Register -> LogOut must remain in inline auth"
+        );
+
+        // OTP -> switch section (clears auth_open) -> back to Account -> BackToEmail
+        // must restore auth_open so the user lands on the email form.
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            home.connect_account.step = app::state::connect::ConnectFlowStep::OtpVerification {
+                email: "alex@example.test".into(),
+                otp: String::new(),
+                sending: false,
+                is_signup: false,
+                cooldown: 0,
+            };
+        }
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Contacts),
+        )));
+        assert!(!gui.settings.sheet.as_ref().unwrap().connect.auth_open);
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Account),
+        )));
+        drop(
+            gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                ConnectSheetMessage::Account(view::ConnectAccountMessage::BackToEmail),
+            ))),
+        );
+        let sheet = gui.settings.sheet.as_ref().unwrap();
+        assert_eq!(sheet.section, settings_sheet::Section::Account);
+        assert!(
+            sheet.connect.auth_open,
+            "BackToEmail from OTP must reopen inline auth on Account"
+        );
+    });
+}
+
+#[test]
+fn launcher_signed_out_by_notice_is_not_bypassed_by_launcher_entry() {
+    with_runtime("connect-signed-out-by-notice", |path, _| {
+        let root = CoincubeDirectory::new(path.to_path_buf());
+        let mut gui = launcher_gui(&root);
+        let pane_id = gui.focus.unwrap();
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            home.connect_account.step = app::state::connect::ConnectFlowStep::Login {
+                email: String::new(),
+                loading: false,
+            };
+            home.connect_account.signed_out_by = Some(app::SignedOutBy::ComputerRemoved);
+        }
+        launcher_connect_entry(&mut gui, pane_id, tab_id);
+        let sheet = gui.settings.sheet.as_ref().expect("Settings › Connect");
+        assert_eq!(sheet.area, settings_sheet::Area::Connect);
+        assert_eq!(sheet.section, settings_sheet::Section::Account);
+        assert!(
+            !sheet.connect.auth_open,
+            "signed_out_by notice and Not now action must remain visible"
+        );
+    });
+}
+
+#[test]
+fn sibling_logout_reconciles_open_duress_section_in_same_turn() {
+    with_runtime("connect-sibling-logout-duress", |path, _| {
+        let root = CoincubeDirectory::new(path.to_path_buf());
+        let (mut app, _) = app::shell_tests::bitcoin_app(path);
+        app::shell_tests::signed_in_connect_for_shell(&mut app);
+        let (mut home, startup) = home::Home::new_for_chain(root, None);
+        drop(startup);
+        for _ in crate::hw_advisory::ADVISORIES {
+            drop(home.update(home::Message::View(
+                home::ViewMessage::DismissAdvisoryNotice,
+            )));
+        }
+        home.connect_account.user = Some(crate::services::coincube::User {
+            id: 7,
+            email: "shell@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        home.connect_account.step = app::state::connect::ConnectFlowStep::Dashboard;
+        let mut gui = GUI::reviewer_app_home_gui(app, home);
+        let pane_id = gui.focus.unwrap();
+        gui.panes.get_mut(pane_id).unwrap().focused_tab = 1;
+        // Enable Duress gate on the focused Home tab (tab index 1, tab_id 2).
+        {
+            use crate::services::coincube::{
+                BillingCycle, ConnectPlan, FeaturesResponse, PlanEntitlements, PlanStatus, PlanTier,
+            };
+            let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[1].state
+            else {
+                unreachable!()
+            };
+            home.connect_account.plan = Some(ConnectPlan {
+                plan: PlanTier::Pro,
+                status: PlanStatus::Active,
+                renewal_at: None,
+                entitlements: PlanEntitlements {
+                    duress: true,
+                    ..PlanEntitlements::default()
+                },
+                billing_cycle: Some(BillingCycle::Monthly),
+                plan_provenance: None,
+                pending_plan: None,
+                pending_plan_at: None,
+                pending_billing_cycle: None,
+                payment_method: None,
+                auto_renew: None,
+                next_charge_at: None,
+                next_charge_amount: None,
+                grace_ends_at: None,
+            });
+            home.connect_account.features = Some(FeaturesResponse {
+                plans: Vec::new(),
+                pricing_schema_version: None,
+                purchasing_enabled: None,
+                marketplace_enabled: None,
+                buy_sell_enabled: None,
+                p2p_enabled: None,
+                duress_enabled: Some(true),
+                bitcoin_blake2b_enabled: None,
+                card_payments_enabled: None,
+                ai_access_enabled: None,
+            });
+        }
+        launcher_connect_entry(&mut gui, pane_id, 2);
+        drop(gui.update(Message::SettingsSheet(
+            settings_sheet::Message::SelectSection(settings_sheet::Section::Duress),
+        )));
+        assert_eq!(
+            gui.settings.sheet.as_ref().unwrap().section,
+            settings_sheet::Section::Duress
+        );
+        // Put a synthetic Duress disable dialog on the focused Home tab.
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[1].state {
+            home.connect_account.duress_disable = Some(app::state::connect::DuressDisableState {
+                pin: "test-regular-pin".into(),
+                ..Default::default()
+            });
+        }
+
+        // Now dispatch LogOut from the sibling Cube tab (tab_id 1).
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                1,
+                tab::Message::Run(AppMessage::View(view::Message::ConnectAccount(
+                    view::ConnectAccountMessage::LogOut,
+                ))),
+            ),
+        )));
+
+        let sheet = gui.settings.sheet.as_ref().expect("Settings stays mounted");
+        assert_eq!(
+            sheet.section,
+            settings_sheet::Section::Account,
+            "sibling LogOut must immediately drop Duress section to Account"
+        );
+        let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[1].state else {
+            unreachable!()
+        };
+        assert_eq!(
+            home.connect_account.active_sub,
+            crate::app::menu::ConnectSubMenu::Overview
+        );
+        assert!(home.connect_account.duress_disable.is_none());
+    });
+}

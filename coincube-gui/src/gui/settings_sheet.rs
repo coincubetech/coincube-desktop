@@ -2716,4 +2716,22 @@ mod connect_tests {
         assert!(labels.iter().any(|l| l == "Email"), "{:?}", labels);
         assert!(labels.iter().any(|l| l == "Token"), "{:?}", labels);
     }
+
+    #[test]
+    fn unverified_session_takes_precedence_over_auth_open() {
+        let mut sheet = open_connect_sheet(Place::Launcher);
+        sheet.connect.auth_open = true;
+        let mut acct = signed_out_panel();
+        acct.unverified = Some(crate::app::state::connect::account::UnverifiedSession {
+            email: "alex@example.test".into(),
+            trouble: crate::services::connect::grpc::trouble::Trouble::Offline,
+            attempts: 1,
+        });
+        let labels = render_labels(&sheet, &acct, None);
+        assert!(
+            labels.iter().any(|l| l == "No internet connection"),
+            "Unverified offline notice must not be shadowed by auth_open: {:?}",
+            labels
+        );
+    }
 }
