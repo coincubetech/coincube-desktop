@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import struct
 import threading
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from harness import mobile_restart as restart
-from harness.state import Failed, Journal
+from harness.state import Blocked, Failed, Journal
 
 
 def msg(*pairs):
@@ -91,7 +92,7 @@ def _restart_fixture(tmp_path, *, parent_lock=False):
                                 "active_email": "qa@example.invalid"}))
     cache.chmod(0o600)
     settings = profile / "testnet4/settings.json"
-    settings.write_text(json.dumps({"cubes": [{"id": "cube"}]}))
+    settings.write_text(json.dumps({"cubes": [{"id": "cube", "name": "Sandbox Cube", "network": "testnet4"}]}))
     settings.chmod(0o600)
     scope = json.dumps([restart.GRPC, "cube", "40", txid], separators=(",", ":")).encode()
     reference = profile / "testnet4/mobile-signing-v1" / hashlib.sha256(scope).hexdigest() / entry["session_id"]
@@ -103,7 +104,7 @@ def _restart_fixture(tmp_path, *, parent_lock=False):
     enrolled.chmod(0o600)
     args = SimpleNamespace(desktop_app=app, profile=profile, app_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                            txid=txid, qa_account="qa@example.invalid", emulator_binding=enrolled,
-                           fingerprint="abcdef12", deadline=5, avd="qa-avd",
+                           fingerprint="abcdef12", deadline=5, avd="qa-avd", desktop_driver=None,
                            max_fee_sats=500, receive_index=0, change_index=0)
     return args, reference, lock_file
 
@@ -122,17 +123,40 @@ def _is_locked(path):
 
 
 @pytest.mark.parametrize("early", ["none", "signed_before_exit", "reopened_before_signed"])
-def test_restart_requires_observed_closed_window(tmp_path, monkeypatch, early):
+@pytest.mark.parametrize("automated", [False, True])
+def test_restart_requires_observed_closed_window(tmp_path, monkeypatch, early, automated):
     args, reference, lock_file = _restart_fixture(tmp_path)
     phase = {"pid": 10, "entered_wait": False}
     submissions = iter([False, early == "signed_before_exit", True])
     calls = []
+    driver = tmp_path / "driver"
+    args.desktop_driver = driver if automated else None
+    args.desktop_driver_sha256 = "b" * 64
+
+    def signed():
+        return ("reopen" if automated else "restart") in calls
+
+    def complete_readback():
+        reference.unlink()
+
+    def drive(binary, operation, pid, executable, profile, cube, draft, seconds, *, expected, pin, timeout):
+        assert not _is_locked(lock_file)
+        assert calls == ["restart"]
+        assert (binary, operation, pid, executable, profile, cube, draft) == (
+            driver, "reopen", "13", str(args.desktop_app / "Contents/MacOS/coincube"),
+            str(args.profile), "Sandbox Cube", args.txid[:8]
+        )
+        assert 0 < int(seconds) <= args.deadline and timeout == int(seconds) + 2
+        assert expected == b"DRAFT_OPEN" and pin == b"0123\n"
+        calls.append(operation)
+        complete_readback()
 
     def tool(*argv, **_):
         if argv[0] == "/usr/bin/open":
             calls.append("restart")
             phase["pid"] = 13
-            reference.unlink()
+            if not automated:
+                complete_readback()
 
     def fake_processes(*_):
         if phase["pid"] == 10 and phase["entered_wait"]:
@@ -150,10 +174,13 @@ def test_restart_requires_observed_closed_window(tmp_path, monkeypatch, early):
     monkeypatch.setattr(restart, "CLOSED_POLL_SECONDS", 0.01)
     monkeypatch.setattr(restart, "command", tool)
     monkeypatch.setattr(restart, "emulator", lambda *_: None)
+    monkeypatch.setattr(restart, "desktop_driver", lambda *_: driver)
+    monkeypatch.setattr(restart, "desktop_pin", lambda _: b"0123\n")
+    monkeypatch.setattr(restart, "drive_desktop", drive)
     monkeypatch.setattr(restart, "processes", fake_processes)
     monkeypatch.setattr(restart, "lookup", lambda *_: b"response")
     monkeypatch.setattr(restart, "session_status", fake_session_status)
-    monkeypatch.setattr(restart, "proposal", lambda *_: (b"signed" if calls else b"unsigned", "descriptor"))
+    monkeypatch.setattr(restart, "proposal", lambda *_, **__: (b"signed" if signed() else b"unsigned", "descriptor"))
     monkeypatch.setattr(restart, "review_proposal", lambda *_: object())
     monkeypatch.setattr(restart, "signature_maps", lambda psbt: ([], {b"key": b"sig"} if psbt == b"signed" else {}))
     monkeypatch.setattr(restart, "verify_signature", lambda *_: 348)
@@ -171,7 +198,9 @@ def test_restart_requires_observed_closed_window(tmp_path, monkeypatch, early):
             assert result["signatures"] == result["required_signatures"] == 1
             assert result["broadcast"] is False
             assert journal.data["artifacts"]["submitted_while_closed"] == {"desktop_running": False, "submissions": 1}
-            assert calls == ["restart"]
+            assert calls == (["restart", "reopen"] if automated else ["restart"])
+            if automated:
+                assert journal.data["artifacts"]["desktop_draft_open"] == {"pid": 13, "txid": args.txid}
         assert not _is_locked(lock_file)
     finally:
         journal.close()
@@ -473,3 +502,21 @@ def test_recovery_changes_only_the_expected_partial_signature(monkeypatch):
                                  (pubkey, b"digest", 348))
     with pytest.raises(Failed, match="SIGNATURE"):
         restart.verify_signature(before, after, (pubkey, b"unexpected", 348))
+
+
+@pytest.mark.parametrize("reply", [b"12345\n", b"12x4\n", b""])
+def test_qa_pin_rejects_invalid_keychain_items(monkeypatch, reply):
+    monkeypatch.setattr(restart, "command", lambda *_: reply)
+    with pytest.raises(Failed, match="DESKTOP_PIN_FORMAT"):
+        restart.desktop_pin("bound-item")
+
+
+def test_desktop_helper_failure_never_reports_child_output(monkeypatch):
+    def child(argv, **kwargs):
+        assert kwargs["input"] == b"0123\n"
+        assert b"0123" not in repr(argv).encode()
+        return subprocess.CompletedProcess(argv, 2, b"0123\n", b"unredacted child logs")
+
+    monkeypatch.setattr(restart.subprocess, "run", child)
+    with pytest.raises(Blocked, match="The Desktop QA helper failed"):
+        restart.drive_desktop(Path("/qa/driver"), "reopen", expected=b"DRAFT_OPEN", pin=b"0123\n")
