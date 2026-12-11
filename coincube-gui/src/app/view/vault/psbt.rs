@@ -946,7 +946,7 @@ fn push_ledger_payment_identities<'a>(
     theme_mode: coincube_ui::theme::palette::ThemeMode,
     i: usize,
 ) -> Column<'a, Message> {
-    if let Some((_, crate::services::branta::LookupResult::Identified(matches))) =
+    if let Some((_, crate::services::branta::LookupResult::Identified(matches, _))) =
         identities.iter().find(|(vout, _)| *vout == i)
     {
         for (identity_index, identity) in matches.iter().enumerate() {
@@ -1524,7 +1524,7 @@ fn recipient_identity_summary<'a>(
         .iter()
         .enumerate()
         .find(|(index, _)| !tx.change_indexes.contains(index))?;
-    let (_, crate::services::branta::LookupResult::Identified(matches)) =
+    let (_, crate::services::branta::LookupResult::Identified(matches, _)) =
         identities.iter().find(|(index, _)| *index == vout)?
     else {
         return None;
@@ -1735,7 +1735,7 @@ pub fn broadcast_recipient_identities<'a>(
     let content = identities
         .iter()
         .fold(Column::new().spacing(10), |column, (vout, result)| {
-            let crate::services::branta::LookupResult::Identified(matches) = result else {
+            let crate::services::branta::LookupResult::Identified(matches, _) = result else {
                 return column;
             };
             let Some(output) = outputs.get(*vout) else {
@@ -1975,7 +1975,7 @@ fn outputs_view_with_identities_masked<'a>(
                                             is_editable,
                                             mask_amounts,
                                         ));
-                                        if let Some((_, crate::services::branta::LookupResult::Identified(matches))) = identities.iter().find(|(vout, _)| *vout == i) {
+                                        if let Some((_, crate::services::branta::LookupResult::Identified(matches, _))) = identities.iter().find(|(vout, _)| *vout == i) {
                                             matches.iter().enumerate().fold(col, |col, (identity_index, identity)| {
                                                 col.push(crate::app::view::shared::recipient_identity::card(identity,
                                                     Message::OpenVaultRecipientIdentity(i, identity_index), theme_mode))
@@ -3628,7 +3628,10 @@ mod tests {
         let identity = crate::services::branta::test_identity(&ticket, "Synthetic Merchant");
         let identities = [(
             0,
-            crate::services::branta::LookupResult::Identified(vec![identity]),
+            crate::services::branta::LookupResult::Identified(
+                vec![identity],
+                crate::services::branta::MatchedDestination::Bitcoin(Default::default()),
+            ),
         )];
 
         for (appearance, theme, mode) in [

@@ -298,7 +298,10 @@ async fn handle_request(request: Request, state: Arc<ServerState>) -> Response {
             handle_get_cross_chain_routes(id, params, state).await
         }
         Method::PrepareCrossChain(params) => handle_prepare_cross_chain(id, params, state).await,
-        Method::SendPayment(params) => handle_send_payment(id, params, state).await,
+        Method::SendPayment(params) => handle_send_payment(id, params, None, state).await,
+        Method::SendMatchedBolt11(params) => {
+            handle_send_payment(id, params.payment, Some(params.invoice), state).await
+        }
         Method::ReceiveBolt11(params) => handle_receive_bolt11(id, params, state).await,
         Method::ReceiveOnchain(params) => handle_receive_onchain(id, params, state).await,
         Method::ReceiveSpark => handle_receive_spark(id, state).await,
@@ -2401,19 +2404,9 @@ fn cross_chain_prepare_failed(
 async fn handle_send_payment(
     id: u64,
     params: coincube_spark_protocol::SendPaymentParams,
+    matched_invoice: Option<String>,
     state: Arc<ServerState>,
 ) -> Response {
-    let sdk = match state.sdk.read().await.clone() {
-        Some(s) => s,
-        None => {
-            return Response::err(
-                id,
-                ErrorKind::NotConnected,
-                "init must succeed before send_payment",
-            );
-        }
-    };
-
     // Phase 4e: the same `SendPayment` RPC handles both regular sends
     // and LNURL-pay sends. We look up the handle in `pending_prepares`
     // first; if it's not there, fall through to `pending_lnurl_prepares`
@@ -2432,6 +2425,26 @@ async fn handle_send_payment(
         let guard = state.pending_prepares.lock().await;
         guard.get(&handle).map(|(_, prepare)| prepare.clone())
     };
+    if let Some(invoice) = matched_invoice.as_deref() {
+        if !peeked.as_ref().is_some_and(|prepare| {
+            prepare.token_identifier.is_none()
+                && matches!(&prepare.payment_method, SendPaymentMethod::Bolt11Invoice { invoice_details, .. }
+                    if invoice_details.invoice.bolt11.eq_ignore_ascii_case(invoice))
+        }) {
+            return Response::err(id, ErrorKind::BadRequest, coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH);
+        }
+    }
+    let sdk = match state.sdk.read().await.clone() {
+        Some(s) => s,
+        None => {
+            return Response::err(
+                id,
+                ErrorKind::NotConnected,
+                "init must succeed before send_payment",
+            );
+        }
+    };
+
     if let Some(prepare) = peeked {
         let retain_on_failure =
             prepare.token_identifier.is_some() || prepare.conversion_estimate.is_some();
@@ -5045,6 +5058,66 @@ mod p0_stub_tests {
         }
     }
 
+    #[tokio::test]
+    async fn matched_bolt11_refuses_a_different_prepared_invoice_or_rail() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(ServerState::new(tx));
+        let mut bolt11 = send_prepare();
+        bolt11.payment_method = SendPaymentMethod::Bolt11Invoice {
+            invoice_details: breez_sdk_spark::Bolt11InvoiceDetails {
+                invoice: breez_sdk_spark::Bolt11Invoice {
+                    bolt11: "lnbc1original".into(),
+                    source: breez_sdk_spark::PaymentRequestSource {
+                        bip_21_uri: None,
+                        bip_353_address: None,
+                    },
+                },
+                amount_msat: None,
+                description: None,
+                description_hash: None,
+                expiry: 0,
+                min_final_cltv_expiry_delta: 0,
+                network: breez_sdk_spark::BitcoinNetwork::Bitcoin,
+                payee_pubkey: String::new(),
+                payment_hash: String::new(),
+                payment_secret: String::new(),
+                routing_hints: Vec::new(),
+                timestamp: 0,
+            },
+            spark_transfer_fee_sats: None,
+            lightning_fee_sats: 0,
+        };
+        state.pending_prepares.lock().await.extend([
+            ("bolt11".into(), (Instant::now(), bolt11)),
+            ("spark".into(), (Instant::now(), send_prepare())),
+        ]);
+        for (handle, invoice, expected_kind) in [
+            ("bolt11", "lnbc1replacement", ErrorKind::BadRequest),
+            ("spark", "lnbc1original", ErrorKind::BadRequest),
+            ("bolt11", "LNBC1ORIGINAL", ErrorKind::NotConnected),
+        ] {
+            let err = answer(
+                &state,
+                Method::SendMatchedBolt11(coincube_spark_protocol::SendMatchedBolt11Params {
+                    payment: coincube_spark_protocol::SendPaymentParams {
+                        prepare_handle: handle.into(),
+                        idempotency_key: None,
+                    },
+                    invoice: invoice.into(),
+                }),
+            )
+            .await;
+            assert_eq!(err.kind, expected_kind);
+            if expected_kind == ErrorKind::BadRequest {
+                assert_eq!(
+                    err.message,
+                    coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH
+                );
+            }
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
     /// A handle `swap` doesn't hold is refused as `BadRequest`, the definite
     /// kind, saying nothing was sent: an unknown one, and a send's, which
     /// `swap` never executes and leaves for `send_payment`.
@@ -5091,6 +5164,13 @@ mod auto_convert_handler_tests {
             Method::SendPayment(coincube_spark_protocol::SendPaymentParams {
                 prepare_handle: "test".into(),
                 idempotency_key: None,
+            }),
+            Method::SendMatchedBolt11(coincube_spark_protocol::SendMatchedBolt11Params {
+                payment: coincube_spark_protocol::SendPaymentParams {
+                    prepare_handle: "test".into(),
+                    idempotency_key: None,
+                },
+                invoice: "lnbc1test".into(),
             }),
             Method::GetInfo(GetInfoParams {
                 ensure_synced: Some(true),

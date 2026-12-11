@@ -161,6 +161,24 @@ pub struct RecipientIdentities {
     pub results: Vec<(usize, crate::services::branta::LookupResult)>,
 }
 
+impl RecipientIdentities {
+    fn binds(&self, psbt: &Psbt) -> bool {
+        self.transaction_id == psbt.unsigned_tx.compute_txid()
+            && self.results.iter().all(|(vout, result)| {
+                use crate::services::branta::{LookupResult, MatchedDestination};
+                match result {
+                    LookupResult::Identified(_, MatchedDestination::Bitcoin(script)) => psbt
+                        .unsigned_tx
+                        .output
+                        .get(*vout)
+                        .is_some_and(|output| output.script_pubkey == *script),
+                    LookupResult::Identified(..) | LookupResult::Tampered => false,
+                    LookupResult::Silent => true,
+                }
+            })
+    }
+}
+
 pub struct PsbtState {
     action_scope: u64,
     /// Cube › Activity opened this PSBT, so its Back returns there and is
@@ -813,10 +831,7 @@ impl PsbtState {
     pub fn recipient_identities(&self) -> &[(usize, crate::services::branta::LookupResult)] {
         self.recipient_identities
             .as_ref()
-            .filter(|review| {
-                review.ticket.is_current()
-                    && review.transaction_id == self.tx.psbt.unsigned_tx.compute_txid()
-            })
+            .filter(|review| review.ticket.is_current() && review.binds(&self.tx.psbt))
             .map(|review| review.results.as_slice())
             .unwrap_or(&[])
     }
@@ -942,6 +957,22 @@ impl PsbtState {
                     view::SpendTxMessage::BorderWalletRecon(BorderWalletReconMessage::Next)
                 ))
             );
+        let confirms_broadcast = matches!(self.modal, Some(PsbtModal::Broadcast(_)))
+            && matches!(
+                &message,
+                Message::View(view::Message::Spend(view::SpendTxMessage::Confirm))
+            );
+        if (admission || confirms_broadcast)
+            && self
+                .recipient_identities
+                .as_ref()
+                .is_some_and(|review| !review.binds(&self.tx.psbt))
+        {
+            self.modal = None;
+            let warning = crate::services::branta::MISMATCH_MESSAGE.to_string();
+            self.warning = Some(Error::Unexpected(warning.clone()));
+            return Task::done(Message::View(view::Message::ShowError(warning)));
+        }
         if admission {
             if let Some(refused) = self.refuse_for_split_key(cache) {
                 return refused;
@@ -1346,10 +1377,10 @@ impl PsbtState {
                     txid: self.tx.psbt.unsigned_tx.compute_txid(),
                     is_self_transfer,
                     wallet: self.wallet.clone(),
-                    recipient_identities: self.recipient_identities.clone().filter(|review| {
-                        review.ticket.is_current()
-                            && review.transaction_id == self.tx.psbt.unsigned_tx.compute_txid()
-                    }),
+                    recipient_identities: self
+                        .recipient_identities
+                        .clone()
+                        .filter(|review| review.ticket.is_current() && review.binds(&self.tx.psbt)),
                     recipient_outputs: self.tx.psbt.unsigned_tx.output.clone(),
                     network: cache.network,
                     bitcoin_unit: cache.bitcoin_unit,
@@ -1399,7 +1430,7 @@ impl PsbtState {
     }
 
     fn open_recipient_identity(&self, output: usize, identity_index: usize) {
-        if let Some((_, crate::services::branta::LookupResult::Identified(identities))) = self
+        if let Some((_, crate::services::branta::LookupResult::Identified(identities, _))) = self
             .recipient_identities()
             .iter()
             .find(|(vout, _)| *vout == output)
@@ -1956,7 +1987,7 @@ impl Modal for BroadcastModal {
             .recipient_identities
             .as_ref()
             .filter(|review| review.ticket.is_current() && review.results.iter().any(|(_, result)|
-                matches!(result, crate::services::branta::LookupResult::Identified(identities) if !identities.is_empty())))
+                matches!(result, crate::services::branta::LookupResult::Identified(identities, _) if !identities.is_empty())))
             .map(|review| {
                 view::vault::psbt::broadcast_recipient_identities(
                     &review.results,

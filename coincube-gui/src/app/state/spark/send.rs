@@ -52,7 +52,9 @@ use crate::app::state::{redirect, State};
 use crate::app::view::spark::SparkRecentTransaction;
 use crate::app::view::spark::SparkSendView;
 use crate::app::wallets::SparkBackend;
-use crate::services::branta::{self, LookupRequest, LookupResult, LookupTicket, RecipientIdentity};
+use crate::services::branta::{
+    self, LookupRequest, LookupResult, LookupTicket, MatchedDestination, RecipientIdentity,
+};
 
 // Messages can outlive a panel instance. A process-wide ID prevents an old
 // panel's first prepare from matching a replacement panel's first prepare.
@@ -813,13 +815,30 @@ impl SparkSend {
             return &[];
         };
         match &self.recipient_receipt {
-            Some((handle, ticket, LookupResult::Identified(identities)))
-                if handle == &prepared.handle && ticket.is_current() =>
+            Some((handle, ticket, LookupResult::Identified(identities, destination)))
+                if ticket.is_current()
+                    && self.bound_invoice(prepared, handle, destination).is_some() =>
             {
                 identities
             }
             _ => &[],
         }
+    }
+
+    fn bound_invoice<'a>(
+        &self,
+        prepared: &PrepareSendOk,
+        handle: &str,
+        destination: &'a MatchedDestination,
+    ) -> Option<&'a str> {
+        let MatchedDestination::Bolt11(invoice) = destination else {
+            return None;
+        };
+        (handle == prepared.handle
+            && prepared.method == "Bolt11Invoice"
+            && LookupRequest::bolt11(&self.destination_input)
+                .is_some_and(|request| request.matches_bolt11(invoice)))
+        .then_some(invoice)
     }
 
     fn recipient_mismatch(&self) -> bool {
@@ -1859,6 +1878,17 @@ impl SparkSend {
     /// bitcoin rails.
     fn dispatch_send(&mut self, prepare: PrepareSendOk) -> Task<Message> {
         use crate::app::view::SparkSendMessage;
+        let matched_invoice = match &self.recipient_receipt {
+            Some((handle, _, LookupResult::Identified(_, destination))) => {
+                let Some(invoice) = self.bound_invoice(&prepare, handle, destination) else {
+                    self.tampered_request = Some(self.destination_input.trim().to_string());
+                    self.recipient_receipt = None;
+                    return Task::none();
+                };
+                Some(invoice.to_string())
+            }
+            _ => None,
+        };
         let Some(backend) = self.backend.clone() else {
             self.phase = SparkSendPhase::Error("Spark backend is not available.".to_string());
             return Task::none();
@@ -1905,7 +1935,15 @@ impl SparkSend {
 
         self.phase = SparkSendPhase::Sending;
         Task::perform(
-            async move { backend.send_payment(handle, Some(key)).await },
+            async move {
+                if let Some(invoice) = matched_invoice {
+                    backend
+                        .send_matched_bolt11(handle, Some(key), invoice)
+                        .await
+                } else {
+                    backend.send_payment(handle, Some(key)).await
+                }
+            },
             move |result| match result {
                 Ok(ok) => Message::View(crate::app::view::Message::SparkSend(
                     SparkSendMessage::SendSucceeded(ok),
@@ -1923,7 +1961,14 @@ impl SparkSend {
                     },
                 )),
                 Err(e) => {
-                    let msg = e.to_string();
+                    let msg = match e {
+                        SparkClientError::BridgeError { ref message, .. }
+                            if message == coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH =>
+                        {
+                            message.clone()
+                        }
+                        _ => e.to_string(),
+                    };
                     Message::View(crate::app::view::Message::SparkSend(match policy {
                         Some(p) => SparkSendMessage::CrossChainSendFailed(msg, p),
                         None => SparkSendMessage::SendFailed(msg),
@@ -2350,6 +2395,10 @@ impl State for SparkSend {
                 // and `Reset` may safely mint a new key.
                 self.pending_send = None;
                 self.accepted_send = None;
+                if err == coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH {
+                    self.tampered_request = Some(self.destination_input.trim().to_string());
+                    self.recipient_receipt = None;
+                }
                 self.phase = SparkSendPhase::Error(err);
                 Task::none()
             }
@@ -4628,7 +4677,13 @@ mod tests {
             SparkSendMessage::PreparationFinished {
                 generation: old_generation,
                 result: Ok(PreparedSend::from(plain_prepare("old-panel-handle"))),
-                recipient: Some((ticket, LookupResult::Identified(vec![identity]))),
+                recipient: Some((
+                    ticket,
+                    LookupResult::Identified(
+                        vec![identity],
+                        MatchedDestination::Bolt11("lnbc1original".into()),
+                    ),
+                )),
             },
         );
         assert!(matches!(replacement.phase, SparkSendPhase::Preparing));
@@ -4775,6 +4830,7 @@ mod tests {
     #[test]
     fn positive_recipient_is_bound_to_the_exact_prepared_handle() {
         let mut panel = SparkSend::new(None);
+        panel.destination_input = "lightning:lnbc1original".into();
         let generation = panel.begin_preparation();
         let ticket = branta::test_ticket(true);
         let identity = branta::test_identity(&ticket, "Merchant");
@@ -4783,7 +4839,13 @@ mod tests {
             SparkSendMessage::PreparationFinished {
                 generation,
                 result: Ok(PreparedSend::from(plain_prepare("reviewed"))),
-                recipient: Some((ticket, LookupResult::Identified(vec![identity]))),
+                recipient: Some((
+                    ticket,
+                    LookupResult::Identified(
+                        vec![identity],
+                        MatchedDestination::Bolt11("lnbc1original".into()),
+                    ),
+                )),
             },
         );
         assert_eq!(panel.recipient_identities()[0].platform, "Merchant");
@@ -4798,6 +4860,7 @@ mod tests {
     #[test]
     fn disabled_and_reenabled_checks_do_not_restore_an_old_identity() {
         let mut panel = SparkSend::new(None);
+        panel.destination_input = "lnbc1original".into();
         let ticket = branta::test_ticket(true);
         let generation = panel.begin_preparation();
         let identity = branta::test_identity(&ticket, "Merchant");
@@ -4806,7 +4869,13 @@ mod tests {
             SparkSendMessage::PreparationFinished {
                 generation,
                 result: Ok(PreparedSend::from(plain_prepare("reviewed"))),
-                recipient: Some((ticket.clone(), LookupResult::Identified(vec![identity]))),
+                recipient: Some((
+                    ticket.clone(),
+                    LookupResult::Identified(
+                        vec![identity],
+                        MatchedDestination::Bolt11("lnbc1original".into()),
+                    ),
+                )),
             },
         );
         assert_eq!(panel.recipient_identities().len(), 1);
@@ -4815,6 +4884,65 @@ mod tests {
         assert!(panel.can_confirm(chrono::Utc::now()));
         ticket.set_test_enabled(true);
         assert!(panel.recipient_identities().is_empty());
+    }
+
+    #[test]
+    fn editing_a_matched_invoice_requires_a_new_preparation() {
+        let mut panel = SparkSend::new(None);
+        panel.destination_input = "lnbc1original".into();
+        let generation = panel.begin_preparation();
+        let ticket = branta::test_ticket(true);
+        let outcome = LookupResult::Identified(
+            vec![branta::test_identity(&ticket, "Merchant")],
+            MatchedDestination::Bolt11("lnbc1original".into()),
+        );
+        let _ = send(
+            &mut panel,
+            SparkSendMessage::PreparationFinished {
+                generation,
+                result: Ok(PreparedSend::from(plain_prepare("old"))),
+                recipient: Some((ticket.clone(), outcome.clone())),
+            },
+        );
+        assert_eq!(panel.recipient_identities().len(), 1);
+        let _ = send(
+            &mut panel,
+            SparkSendMessage::DestinationInputChanged("lnbc1replacement".into()),
+        );
+        let _ = send(
+            &mut panel,
+            SparkSendMessage::PreparationFinished {
+                generation,
+                result: Ok(PreparedSend::from(plain_prepare("old"))),
+                recipient: Some((ticket, outcome)),
+            },
+        );
+        let _ = send(&mut panel, SparkSendMessage::ConfirmRequested);
+        assert!(panel.recipient_receipt.is_none());
+        assert!(panel.recipient_identities().is_empty());
+        assert!(matches!(panel.phase, SparkSendPhase::Idle));
+        assert!(!panel.can_confirm(chrono::Utc::now()));
+    }
+
+    #[test]
+    fn confirm_blocks_a_stale_match_even_if_a_prepared_handle_survives() {
+        let mut panel = SparkSend::new(None);
+        let ticket = branta::test_ticket(true);
+        panel.phase = SparkSendPhase::Prepared(plain_prepare("same-handle"));
+        panel.destination_input = "lnbc1replacement".into();
+        panel.recipient_receipt = Some((
+            "same-handle".into(),
+            ticket,
+            LookupResult::Identified(
+                Vec::new(),
+                MatchedDestination::Bolt11("lnbc1original".into()),
+            ),
+        ));
+        let _ = send(&mut panel, SparkSendMessage::ConfirmRequested);
+        assert!(panel.recipient_mismatch());
+        assert!(panel.recipient_receipt.is_none());
+        assert!(panel.pending_send.is_none());
+        assert!(!panel.can_confirm(chrono::Utc::now()));
     }
 
     #[test]
@@ -4829,7 +4957,13 @@ mod tests {
             SparkSendMessage::PreparationFinished {
                 generation,
                 result: Ok(PreparedSend::from(plain_prepare("reviewed"))),
-                recipient: Some((ticket, LookupResult::Identified(vec![identity]))),
+                recipient: Some((
+                    ticket,
+                    LookupResult::Identified(
+                        vec![identity],
+                        MatchedDestination::Bolt11("lnbc1original".into()),
+                    ),
+                )),
             },
         );
         assert!(panel.recipient_identities().is_empty());
