@@ -68,6 +68,7 @@ use crate::{
                 connect_v1::{
                     CreateSigningSessionRequest, GetSigningSessionResponse, ResolveSignersResponse,
                     SessionStatus as ProtoSessionStatus, SignerTarget, SigningSession,
+                    SubmittedSignature,
                 },
                 interceptor::AuthInterceptor,
                 session::GrpcSessionClient,
@@ -1893,11 +1894,9 @@ impl KeychainSignModal {
             }
         };
         let Some(session) = resp.session else {
-            if let Some(entry) = self.pending.iter_mut().find(|p| p.session_id == session_id) {
-                entry.signed_psbt_fetching = false;
-                entry.status = PendingSessionStatus::Failed;
-                entry.error = Some("API response missing signing session".to_string());
-            }
+            entry.signed_psbt_fetching = false;
+            entry.status = PendingSessionStatus::Failed;
+            entry.error = Some("API response missing signing session".to_string());
             return Task::none();
         };
         if let Err(message) = check_session_network(self.wallet.chain, &session.network, true) {
@@ -1981,7 +1980,7 @@ impl KeychainSignModal {
         &mut self,
         session_id: &str,
         local_psbt: &Psbt,
-        submitted_signatures: Vec<crate::services::connect::grpc::connect_v1::SubmittedSignature>,
+        submitted_signatures: Vec<SubmittedSignature>,
     ) -> Option<Psbt> {
         // Under ECIES_V1 the signature comes back sealed to this desktop's
         // transport key (PR D4); the plaintext `signed_psbt` field is empty.
@@ -1994,7 +1993,7 @@ impl KeychainSignModal {
             .map(|p| p.request_id.clone())
             .unwrap_or_default();
         let transport_key = self.transport_key.clone();
-        let open_signature = |sig: &crate::services::connect::grpc::connect_v1::SubmittedSignature| -> Result<Vec<u8>, String> {
+        let open_signature = |sig: &SubmittedSignature| -> Result<Vec<u8>, String> {
             let Some(env) = sig.signature_envelope.as_ref() else {
                 // No plaintext fallback. This branch used to return
                 // `sig.signed_psbt` verbatim, which meant a session this
