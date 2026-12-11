@@ -173,6 +173,14 @@ struct RequestCreation {
 }
 
 impl PendingSession {
+    fn apply_retry_target(&mut self) {
+        if let Some(target) = self.retry_target.take() {
+            self.device_id = target.device_id;
+            self.transport_pubkey = target.transport_pubkey;
+            self.capabilities = target.capabilities;
+        }
+    }
+
     /// True once this session's signed PSBT has been merged into the local
     /// `SpendTx` (in memory) or durably persisted. The retry gates stop
     /// fetching a session only once its signature is captured — reaching
@@ -1245,11 +1253,7 @@ impl KeychainSignModal {
         let Some(entry) = self.pending.get_mut(index) else {
             return Task::none();
         };
-        if let Some(target) = entry.retry_target.take() {
-            entry.device_id = target.device_id;
-            entry.transport_pubkey = target.transport_pubkey;
-            entry.capabilities = target.capabilities;
-        }
+        entry.apply_retry_target();
         let Some(descriptor) = self.wallet.inheritance_descriptor() else {
             entry.status = PendingSessionStatus::Failed;
             entry.error = Some("Imported wallets do not use Mobile signing.".into());
@@ -1297,12 +1301,14 @@ impl KeychainSignModal {
                 )
             });
         }
-        if let Some(journal) = &self.journal {
-            if let Err(error) = journal.remove(&entry.session_id) {
-                entry.status = PendingSessionStatus::Failed;
-                entry.error = Some(format!("Could not replace Mobile request: {error}"));
-                return Task::none();
-            }
+        if let Err(error) = self
+            .journal
+            .as_ref()
+            .map_or(Ok(()), |journal| journal.remove(&entry.session_id))
+        {
+            entry.status = PendingSessionStatus::Failed;
+            entry.error = Some(format!("Could not replace Mobile request: {error}"));
+            return Task::none();
         }
         entry.vault_id = self.vault_id;
         // Reset state to creating; clear any previous error and stale
@@ -1577,81 +1583,13 @@ impl KeychainSignModal {
                 return Task::none();
             };
             match result {
-                Ok(session) => {
-                    let session_id = session.session_id.clone();
-                    if entry.cancel_requested && entry.session_id == session_id {
-                        return Task::none();
-                    }
-                    if !session.request_id.is_empty() && entry.request_id != session.request_id {
-                        return Task::none();
-                    }
-                    entry.session_id = session_id.clone();
-
-                    // The signer seals its signature to whichever key the server
-                    // reports as ours (`SigningSession.creator_transport_pubkey`,
-                    // added for exactly this — a signer has no other way to learn
-                    // it). If that is not the key we hold, the signature comes
-                    // back unopenable, and the only symptom is a baffling
-                    // "couldn't decrypt the returned signature" *after* the
-                    // keyholder has already approved on their phone.
-                    //
-                    // Reachable without any malice: `DeviceTransportKey::
-                    // load_or_create` silently mints a replacement when the
-                    // sidecar is unreadable, while device registration
-                    // short-circuits once a device_id exists — so the server can
-                    // legitimately still hold the old pubkey. Catch it here,
-                    // before anyone is asked to approve anything.
-                    let mismatched = self
-                        .transport_key
-                        .as_ref()
-                        .map(|k| k.public_key())
-                        .is_some_and(|ours| {
-                            !session.creator_transport_pubkey.is_empty()
-                                && session.creator_transport_pubkey != ours
-                        });
-                    if let Err(message) =
-                        check_session_network(self.wallet.chain, &session.network, true)
-                    {
-                        entry.status = PendingSessionStatus::Failed;
-                        entry.error = Some(message);
-                        entry.cancel_requested = true;
-                        Some((session_id, "network_mismatch"))
-                    } else if mismatched {
-                        tracing::error!(
-                            target: "coincube_gui::signing",
-                            session_id = %session_id,
-                            "Connect reports a different transport key for this device than the \
-                             one held locally; the returned signature would be unopenable"
-                        );
-                        entry.status = PendingSessionStatus::Failed;
-                        entry.error = Some(
-                            "This computer's encrypted-signing key doesn't match the one Connect \
-                             has on file. Sign out of Connect and sign back in to re-register it, \
-                             then try again."
-                                .to_string(),
-                        );
-                        // Cancel it rather than leaving a session pending for a
-                        // keyholder whose approval could not be used anyway.
-                        Some((session_id, "creator_transport_key_mismatch"))
-                    } else {
-                        entry.status = PendingSessionStatus::from_proto(session_status_from_i32(
-                            session.status,
-                        ));
-                        entry.error = None;
-                        tracing::info!(
-                            target: "coincube_gui::signing",
-                            vault_id = self.vault_id.unwrap_or(0),
-                            session_id = %session_id,
-                            fingerprint = %fingerprint,
-                            "Signing session created"
-                        );
-                        if entry.cancel_requested && !entry.session_id.is_empty() {
-                            Some((entry.session_id.clone(), "user_cancelled"))
-                        } else {
-                            None
-                        }
-                    }
-                }
+                Ok(session) => Self::apply_created_session(
+                    entry,
+                    session,
+                    self.wallet.chain,
+                    self.transport_key.as_deref(),
+                    self.vault_id,
+                ),
                 Err(e) => {
                     tracing::warn!(
                         target: "coincube_gui::signing",
@@ -1678,6 +1616,80 @@ impl KeychainSignModal {
             tracing::warn!(%error, "Could not remove cancelled Mobile request");
         }
         self.cancel_session_task(sid, reason)
+    }
+
+    fn apply_created_session(
+        entry: &mut PendingSession,
+        session: SigningSession,
+        chain: crate::chain::ChainId,
+        transport_key: Option<&crate::services::connect::crypto::DeviceTransportKey>,
+        vault_id: Option<u64>,
+    ) -> Option<(String, &'static str)> {
+        let session_id = session.session_id.clone();
+        if entry.cancel_requested && entry.session_id == session_id {
+            return None;
+        }
+        if !session.request_id.is_empty() && entry.request_id != session.request_id {
+            return None;
+        }
+        entry.session_id = session_id.clone();
+
+        // The signer seals its signature to whichever key the server
+        // reports as ours (`SigningSession.creator_transport_pubkey`,
+        // added for exactly this — a signer has no other way to learn
+        // it). If that is not the key we hold, the signature comes
+        // back unopenable, and the only symptom is a baffling
+        // "couldn't decrypt the returned signature" *after* the
+        // keyholder has already approved on their phone.
+        //
+        // Reachable without any malice: `DeviceTransportKey::
+        // load_or_create` silently mints a replacement when the
+        // sidecar is unreadable, while device registration
+        // short-circuits once a device_id exists — so the server can
+        // legitimately still hold the old pubkey. Catch it here,
+        // before anyone is asked to approve anything.
+        let mismatched = transport_key.map(|k| k.public_key()).is_some_and(|ours| {
+            !session.creator_transport_pubkey.is_empty() && session.creator_transport_pubkey != ours
+        });
+        if let Err(message) = check_session_network(chain, &session.network, true) {
+            entry.status = PendingSessionStatus::Failed;
+            entry.error = Some(message);
+            entry.cancel_requested = true;
+            Some((session_id, "network_mismatch"))
+        } else if mismatched {
+            tracing::error!(
+                target: "coincube_gui::signing",
+                session_id = %session_id,
+                "Connect reports a different transport key for this device than the \
+                 one held locally; the returned signature would be unopenable"
+            );
+            entry.status = PendingSessionStatus::Failed;
+            entry.error = Some(
+                "This computer's encrypted-signing key doesn't match the one Connect \
+                 has on file. Sign out of Connect and sign back in to re-register it, \
+                 then try again."
+                    .to_string(),
+            );
+            // Cancel it rather than leaving a session pending for a
+            // keyholder whose approval could not be used anyway.
+            Some((session_id, "creator_transport_key_mismatch"))
+        } else {
+            entry.status =
+                PendingSessionStatus::from_proto(session_status_from_i32(session.status));
+            entry.error = None;
+            tracing::info!(
+                target: "coincube_gui::signing",
+                vault_id = vault_id.unwrap_or(0),
+                session_id = %session_id,
+                fingerprint = %entry.fingerprint,
+                "Signing session created"
+            );
+            if entry.cancel_requested && !entry.session_id.is_empty() {
+                Some((entry.session_id.clone(), "user_cancelled"))
+            } else {
+                None
+            }
+        }
     }
 
     fn on_session_creation_auth_failure(&mut self, fingerprint: Fingerprint, e: &OpError) {
@@ -1917,10 +1929,60 @@ impl KeychainSignModal {
         if !self.record_fetched_session_status(&session_id, &session, is_poll) {
             return Task::none();
         }
-        // Decode the submitted signed PSBT(s) and merge into the local SpendTx via
-        // the daemon's update path. The existing SignModal handler uses
-        // the same `merge_signatures` + `update_spend_tx` shape; we
-        // replicate it inline rather than refactor for one call site.
+        let Some(signed_psbt) =
+            self.merge_session_signatures(&session_id, &tx.psbt, session.submitted_signatures)
+        else {
+            return Task::none();
+        };
+        tracing::info!(
+            target: "coincube_gui::signing",
+            vault_id = self.vault_id.unwrap_or(0),
+            session_id = %session_id,
+            "Merging signed PSBT from session into local SpendTx"
+        );
+        tx.psbt = signed_psbt;
+        // Mark the row merged-but-not-yet-persisted (blocks threshold close
+        // until saved or retried) and persist-in-flight (keeps a dismissed
+        // modal mounted until the callback below returns).
+        if let Some(entry) = self.pending.iter_mut().find(|p| p.session_id == session_id) {
+            entry.signed_psbt_merged = true;
+            entry.signed_psbt_persisting = true;
+        }
+        // Persist the merged PSBT so a restart picks it up. Carry the
+        // session_id through so a persistence failure marks the right
+        // row instead of being silently swallowed by the panel's
+        // generic `Message::Updated(Err)` path.
+        let merged = tx.psbt.clone();
+        let daemon = daemon.clone();
+        let persist = Task::perform(
+            async move {
+                daemon
+                    .update_spend_tx(&merged)
+                    .await
+                    .map_err(|e| AppError::from(e).to_string())
+            },
+            move |result| {
+                Message::KeychainSign(KeychainSignMessage::Persisted {
+                    session_id: session_id.clone(),
+                    result,
+                })
+            },
+        );
+        // The signature is already merged into `tx.psbt`; reconcile the panel's
+        // count/badge/close decision now rather than waiting on the persist
+        // round-trip (`Persisted { Ok }` re-emits `Updated(Ok)` on real save
+        // success). `Reconcile` is UI-only — it must not mark the tx saved,
+        // since this persist may still fail — but it must not strand a merged
+        // signature uncounted either.
+        Task::batch([persist, Task::done(Message::Reconcile)])
+    }
+
+    fn merge_session_signatures(
+        &mut self,
+        session_id: &str,
+        local_psbt: &Psbt,
+        submitted_signatures: Vec<crate::services::connect::grpc::connect_v1::SubmittedSignature>,
+    ) -> Option<Psbt> {
         // Under ECIES_V1 the signature comes back sealed to this desktop's
         // transport key (PR D4); the plaintext `signed_psbt` field is empty.
         // Open it here, then merge exactly as before — the merge, the daemon
@@ -1978,53 +2040,13 @@ impl KeychainSignModal {
         // the historical copy applied in submission order, which resolves
         // to the same result as the former blob-seeded accumulator (last
         // write wins on a key either way).
-        let mut signed_psbt = tx.psbt.clone();
-        for sig in session.submitted_signatures {
-            if !self.merge_fetched_signature(&session_id, &mut signed_psbt, open_signature(&sig)) {
-                return Task::none();
+        let mut signed_psbt = local_psbt.clone();
+        for sig in submitted_signatures {
+            if !self.merge_fetched_signature(session_id, &mut signed_psbt, open_signature(&sig)) {
+                return None;
             }
         }
-        tracing::info!(
-            target: "coincube_gui::signing",
-            vault_id = self.vault_id.unwrap_or(0),
-            session_id = %session_id,
-            "Merging signed PSBT from session into local SpendTx"
-        );
-        tx.psbt = signed_psbt;
-        // Mark the row merged-but-not-yet-persisted (blocks threshold close
-        // until saved or retried) and persist-in-flight (keeps a dismissed
-        // modal mounted until the callback below returns).
-        if let Some(entry) = self.pending.iter_mut().find(|p| p.session_id == session_id) {
-            entry.signed_psbt_merged = true;
-            entry.signed_psbt_persisting = true;
-        }
-        // Persist the merged PSBT so a restart picks it up. Carry the
-        // session_id through so a persistence failure marks the right
-        // row instead of being silently swallowed by the panel's
-        // generic `Message::Updated(Err)` path.
-        let merged = tx.psbt.clone();
-        let daemon = daemon.clone();
-        let persist = Task::perform(
-            async move {
-                daemon
-                    .update_spend_tx(&merged)
-                    .await
-                    .map_err(|e| AppError::from(e).to_string())
-            },
-            move |result| {
-                Message::KeychainSign(KeychainSignMessage::Persisted {
-                    session_id: session_id.clone(),
-                    result,
-                })
-            },
-        );
-        // The signature is already merged into `tx.psbt`; reconcile the panel's
-        // count/badge/close decision now rather than waiting on the persist
-        // round-trip (`Persisted { Ok }` re-emits `Updated(Ok)` on real save
-        // success). `Reconcile` is UI-only — it must not mark the tx saved,
-        // since this persist may still fail — but it must not strand a merged
-        // signature uncounted either.
-        Task::batch([persist, Task::done(Message::Reconcile)])
+        Some(signed_psbt)
     }
 
     fn matches_saved_session(&self, session_id: &str, session: &SigningSession) -> bool {

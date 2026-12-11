@@ -1622,19 +1622,7 @@ impl PsbtState {
                 ))));
             }
             Message::View(view::Message::Spend(view::SpendTxMessage::Delete)) => {
-                if matches!(self.modal.as_ref(), Some(PsbtModal::Sign(sign))
-                    if !sign.display_modal && sign.can_cancel_mobile_signing())
-                {
-                    return Task::done(Message::View(view::Message::ShowError(
-                        coincube_ui::localized_format!(
-                            "Cancel the pending Mobile signing requests before deleting this draft.",
-                            "Cancela las solicitudes de firma pendientes de Mobile antes de eliminar este borrador."
-                        )
-                    )));
-                }
-                if self.modal.is_none() && self.saved {
-                    self.delete = view::vault::psbt::DeleteState::Confirming;
-                }
+                return self.request_delete_confirmation();
             }
             Message::View(view::Message::Spend(view::SpendTxMessage::ConfirmDelete)) => {
                 return self.delete_proposal(daemon);
@@ -1707,6 +1695,23 @@ impl PsbtState {
                     modal.as_mut().update(daemon.clone(), message, tx)
                 });
             }
+        }
+        Task::none()
+    }
+
+    fn request_delete_confirmation(&mut self) -> Task<Message> {
+        if matches!(self.modal.as_ref(), Some(PsbtModal::Sign(sign))
+            if !sign.display_modal && sign.can_cancel_mobile_signing())
+        {
+            return Task::done(Message::View(view::Message::ShowError(
+                coincube_ui::localized_format!(
+                    "Cancel the pending Mobile signing requests before deleting this draft.",
+                    "Cancela las solicitudes de firma pendientes de Mobile antes de eliminar este borrador."
+                )
+            )));
+        }
+        if self.modal.is_none() && self.saved {
+            self.delete = view::vault::psbt::DeleteState::Confirming;
         }
         Task::none()
     }
