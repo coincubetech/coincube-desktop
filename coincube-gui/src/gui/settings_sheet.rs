@@ -2715,6 +2715,32 @@ mod connect_tests {
         );
         assert!(labels.iter().any(|l| l == "Email"), "{:?}", labels);
         assert!(labels.iter().any(|l| l == "Token"), "{:?}", labels);
+
+        // Submitting email (`Login { loading: true }`) and the post-OTP duress
+        // check (`CheckingDuress { status: Checking }`) must stay in the inline
+        // auth flow rather than falling back to the generic session loader.
+        let mut loading_login = signed_out_panel();
+        loading_login.step = ConnectFlowStep::Login {
+            email: "alex@example.test".into(),
+            loading: true,
+        };
+        let loading_labels = render_labels(&sheet, &loading_login, None);
+        assert!(
+            loading_labels.iter().any(|l| l == "Token"),
+            "Login loading state must keep the inline auth stepper: {:?}",
+            loading_labels
+        );
+
+        let mut checking_duress = signed_out_panel();
+        checking_duress.step = ConnectFlowStep::CheckingDuress {
+            status: crate::app::state::connect::DuressGateStatus::Checking,
+        };
+        let checking_labels = render_labels(&sheet, &checking_duress, None);
+        assert!(
+            checking_labels.iter().any(|l| l == "Done"),
+            "CheckingDuress must keep the inline auth stepper: {:?}",
+            checking_labels
+        );
     }
 
     #[test]

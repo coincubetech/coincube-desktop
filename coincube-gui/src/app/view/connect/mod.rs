@@ -339,7 +339,7 @@ pub fn connect_area_content<'a>(
     let show_auth = !signed_in
         && !blocked
         && unverified.is_none()
-        && !acct.is_checking_session()
+        && !matches!(acct.step, ConnectFlowStep::CheckingSession)
         && active_section == ConnectSheetSection::Account
         && (auth_open || auth_in_progress);
     if show_auth {
