@@ -478,7 +478,10 @@ impl State for ConnectPanel {
         view::dashboard_with_info(
             menu,
             cache,
-            view::connect::connect_panel(self),
+            view::connect::connect_panel(
+                self,
+                Some(cache.connect_stream_status).filter(crate::app::ConnectionStatus::is_visible),
+            ),
             &cache.cube_name,
             ln_addr,
         )

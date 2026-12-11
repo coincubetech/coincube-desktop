@@ -394,9 +394,10 @@ impl Stage {
             | Self::RestoreKitOpened
             | Self::RestorePinSetup
             | Self::RestoreSpendExport => &[],
-            Self::RestoreConnectSignedIn => {
-                &[(crate::app::view::connect::CLOSE_ID, "restore_connect_close")]
-            }
+            Self::RestoreConnectSignedIn => &[(
+                crate::gui::settings_sheet::CLOSE_ID,
+                "restore_connect_close",
+            )],
             Self::ColdcardAdvisory | Self::BitboxAdvisory => &[(
                 "tenshu.launcher.advisory.acknowledge",
                 "acknowledge_advisory",

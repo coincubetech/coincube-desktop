@@ -30,10 +30,6 @@ use iced::{
     Alignment, Length,
 };
 
-/// Connect live updates and device registration (Cube Settings → Connections).
-pub const CONNECT_CONNECTIONS_ROUTE: Menu =
-    Menu::Cube(CubeSubMenu::Settings(CubeSettingsOption::Connections));
-
 /// Whether `menu` is a Settings route, whichever scope it is in. The
 /// sidebar then selects Settings rather than the wallet the scope names.
 pub fn is_settings(menu: &Menu) -> bool {
@@ -57,7 +53,6 @@ pub const SETTINGS_ID: &str = "tenshu.shell.settings";
 /// has focus keeps focus on it.
 pub const CONNECTION_ID: &str = "tenshu.connect.status";
 pub const CONNECT_PANEL_ACCOUNT_ID: &str = "tenshu.connect.panel.account";
-pub const CONNECT_PANEL_SETTINGS_ID: &str = "tenshu.connect.panel.settings";
 pub const CONNECT_PANEL_SIGN_IN_ID: &str = "tenshu.connect.panel.sign-in";
 pub const CONNECT_PANEL_NOT_NOW_ID: &str = "tenshu.connect.panel.not-now";
 pub const CONNECT_PANEL_TRY_AGAIN_ID: &str = "tenshu.connect.panel.try-again";
@@ -452,17 +447,11 @@ fn connect_panel<'a>(ctx: &NavContext<'a>) -> Element<'a, Message> {
                             crate::app::view::SettingsMessage::ReregisterConnectDevice,
                         )),
                     ));
-            } else {
-                foot.push(panel_link(
-                    CONNECT_PANEL_ACCOUNT_ID,
-                    coincube_ui::locale::copy("Connect account"),
-                    Message::OpenConnectSwitchAccount,
-                ));
             }
             foot.push(panel_link(
-                CONNECT_PANEL_SETTINGS_ID,
-                coincube_ui::locale::copy("Connections settings"),
-                Message::Menu(CONNECT_CONNECTIONS_ROUTE),
+                CONNECT_PANEL_ACCOUNT_ID,
+                coincube_ui::locale::copy("Connect account"),
+                Message::OpenConnectSwitchAccount,
             ));
         }
     }

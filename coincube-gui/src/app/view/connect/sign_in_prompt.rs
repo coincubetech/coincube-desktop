@@ -4,8 +4,7 @@
 //!
 //! Renders a small card with one-line guidance and a "Sign In" button.
 //! Clicking the button fires [`crate::app::view::Message::OpenConnectSignIn`],
-//! which bubbles up to the pane so the Home tab can take focus and
-//! land the user on the Connect login form.
+//! which opens Settings › Connect over the active Cube.
 
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
