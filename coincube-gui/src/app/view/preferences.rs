@@ -348,10 +348,9 @@ pub enum Message {
 }
 
 /// Values are populated from real owners. Missing fields render as unavailable;
-/// neither a stream connection nor a repair result is inferred by this view.
+/// no repair result is inferred by this view.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Diagnostics<'a> {
-    pub stream_status: Option<&'a str>,
     pub registration_status: Option<&'a str>,
     pub can_repair_registration: bool,
     pub can_open_logs: bool,
@@ -574,13 +573,27 @@ fn section_content<'a>(
     page: &'a PreferencesPageState,
     model: ViewModel<'a>,
 ) -> Element<'a, Message> {
+    section_content_with_title(page.section.label(), page, model)
+}
+
+pub fn section_content_with_title<'a>(
+    title: &'a str,
+    page: &'a PreferencesPageState,
+    model: ViewModel<'a>,
+) -> Element<'a, Message> {
     if page.section == Section::About && page.about_page != AboutPage::Main {
         return about_page(page.about_page, model.about);
     }
     let mut content = Column::new()
         .push(
-            container(design_text::heading(page.section.label()))
-                .padding(iced::Padding::default().bottom(16)),
+            container(
+                iced::widget::text(title)
+                    .size(20)
+                    .line_height(iced::widget::text::LineHeight::Relative(1.3))
+                    .font(font::SEMIBOLD)
+                    .style(theme::design::text::ink),
+            )
+            .padding(iced::Padding::default().bottom(16)),
         )
         .width(Length::Fill);
     let mut notices = preference_notices(page.section, &model);
@@ -1106,18 +1119,6 @@ fn diagnostics_rows<'a>(
             .push(iced::widget::Space::new().height(Length::Fixed(14.0)));
     }
     rows.push(repair.push(horizontal_rule()).into());
-
-    let stream: Element<'a, Message> = match diagnostics.stream_status {
-        Some(status) => status_text(status, Tone::Neutral).into(),
-        None => status_line(dash_circle_icon(), CopyText::Unavailable.get(), Tone::Muted),
-    };
-    rows.push(
-        setting_row(CopyText::StreamStatus.get(), stream)
-            .tag(CopyText::ThisDevice.get())
-            .trailing_tag()
-            .description(CopyText::LiveUpdatesFromConnectToThis.get())
-            .into(),
-    );
 }
 
 fn about_rows<'a>(
@@ -1426,24 +1427,6 @@ fn status_text<'a>(
     design_text::body(line)
         .size(13)
         .style(move |t| theme::design::text::tone(t, tone))
-}
-
-/// A status with its glyph (`.stt` + tone).
-fn status_line<'a>(
-    icon: iced::widget::Text<'a, theme::Theme>,
-    label: &'a str,
-    tone: Tone,
-) -> Element<'a, Message> {
-    Row::new()
-        .push(
-            icon.size(16)
-                .width(Length::Fixed(16.0))
-                .style(move |t| theme::design::text::tone(t, tone)),
-        )
-        .push(status_text(label, tone))
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
 }
 
 fn bullet<'a>(line: &'a str) -> Element<'a, Message> {

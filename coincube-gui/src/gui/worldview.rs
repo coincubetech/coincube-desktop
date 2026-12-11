@@ -379,7 +379,7 @@ mod tests {
                     std::env::temp_dir().join(format!("worldview-auto-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&path).unwrap();
                 let root = crate::dir::CoincubeDirectory::new(path.clone());
-                let mut gui = super::super::app_preferences_sheet_tests::launcher_gui(&root);
+                let mut gui = super::super::settings_sheet::this_device_tests::launcher_gui(&root);
                 set_account(&mut gui, 7);
                 test(&mut gui);
                 drop(gui);
@@ -587,7 +587,7 @@ mod tests {
             let request = gui.worldview_sharing.pending;
             open(gui);
             assert_eq!(gui.worldview_sharing.pending, request);
-            drop(gui.close_preferences_sheet());
+            drop(gui.close_settings_sheet());
             remote(gui, Ok(snapshot(Some(original))));
             assert!(matches!(
                 gui.worldview_sharing.operation,
@@ -596,10 +596,10 @@ mod tests {
             let request = gui.worldview_sharing.pending;
             open(gui);
             assert_eq!(gui.worldview_sharing.pending, request);
-            drop(gui.close_preferences_sheet());
+            drop(gui.close_settings_sheet());
             remote(gui, Ok(snapshot(Some(selected(gui)))));
             assert!(gui.worldview_sharing.pending.is_none());
-            assert!(gui.preferences_sheet.is_none());
+            assert!(gui.settings.sheet.is_none());
         });
     }
 
