@@ -72,6 +72,37 @@ fn segwit(descriptor: &Descriptor<DefiniteDescriptorKey>) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn create_imported_spend(
     wallet: &ImportedWalletDescriptor,
+    secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+    tx_getter: &mut impl TxGetter,
+    destinations: &[(SpendOutputAddress, Amount)],
+    candidate_coins: &[CandidateCoin],
+    fees: SpendTxFees,
+    change_addr: SpendOutputAddress,
+    locktime: LockTime,
+) -> Result<CreateSpendRes, SpendCreationError> {
+    let groups = spend::default_automatic_groups(
+        candidate_coins,
+        wallet.receive_descriptor(),
+        wallet.change_descriptor(),
+        secp,
+    )?;
+    create_imported_spend_with_selection(
+        wallet,
+        secp,
+        tx_getter,
+        destinations,
+        candidate_coins,
+        fees,
+        change_addr,
+        locktime,
+        groups.as_deref(),
+    )
+}
+
+/// Build with atomic groups supplied by the daemon from eligible candidates only.
+#[allow(clippy::too_many_arguments)]
+pub fn create_imported_spend_with_selection(
+    wallet: &ImportedWalletDescriptor,
     _secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
     tx_getter: &mut impl TxGetter,
     destinations: &[(SpendOutputAddress, Amount)],
@@ -79,6 +110,7 @@ pub fn create_imported_spend(
     fees: SpendTxFees,
     change_addr: SpendOutputAddress,
     locktime: LockTime,
+    atomic_groups: Option<&[Vec<usize>]>,
 ) -> Result<CreateSpendRes, SpendCreationError> {
     let (feerate, replaced_fee) = match fees {
         SpendTxFees::Regular(rate) => (rate, None),
@@ -157,9 +189,10 @@ pub fn create_imported_spend(
         replaced_fee,
         max_sat_weight,
         is_segwit,
-        destinations.is_empty(),
+        destinations.is_empty() || atomic_groups.is_some(),
         spend::DUST_OUTPUT_SATS,
         owned_change,
+        atomic_groups,
     )
     .map_err(SpendCreationError::CoinSelection)?;
     let has_change = change_amount.to_sat() > 0;

@@ -39,6 +39,108 @@ pub const MAX_FEE: bitcoin::Amount = bitcoin::Amount::ONE_BTC;
 /// Assume that paying more than 1000sat/vb in feerate is a bug.
 pub const MAX_FEERATE: u64 = 1_000;
 
+/// QA opt-in. Unset or unrecognised build values keep legacy spending enabled.
+pub const QUANTUM_HARDENING_ENABLED: bool = match option_env!("COINCUBE_ENABLE_QUANTUM_HARDENING") {
+    Some(value) => quantum_hardening_flag(value),
+    None => false,
+};
+
+const fn quantum_hardening_flag(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let accepted: [&[u8]; 3] = [b"1", b"true", b"yes"];
+    let mut i = 0;
+    while i < accepted.len() {
+        let expected = accepted[i];
+        if bytes.len() == expected.len() {
+            let mut j = 0;
+            while j < bytes.len() && bytes[j].to_ascii_lowercase() == expected[j] {
+                j += 1;
+            }
+            if j == bytes.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Connected groups of scripts that disclose a common public key. Script identity
+/// also groups keyless entries. Indices refer to the supplied candidate ordering.
+pub fn atomic_script_groups(scripts: &[(bitcoin::ScriptBuf, Vec<[u8; 32]>)]) -> Vec<Vec<usize>> {
+    let mut parents: Vec<usize> = (0..scripts.len()).collect();
+    fn root(parents: &mut [usize], mut i: usize) -> usize {
+        while parents[i] != i {
+            parents[i] = parents[parents[i]];
+            i = parents[i];
+        }
+        i
+    }
+    let mut by_script = HashMap::new();
+    let mut by_key = HashMap::new();
+    for (i, (script, keys)) in scripts.iter().enumerate() {
+        if let Some(previous) = by_script.insert(script, i) {
+            let previous = root(&mut parents, previous);
+            let current = root(&mut parents, i);
+            parents[current] = previous;
+        }
+        for key in keys {
+            if let Some(previous) = by_key.insert(key, i) {
+                let previous = root(&mut parents, previous);
+                let current = root(&mut parents, i);
+                parents[current] = previous;
+            }
+        }
+    }
+    let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+    for i in 0..scripts.len() {
+        groups.entry(root(&mut parents, i)).or_default().push(i);
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.sort_by_key(|group| group[0]);
+    groups
+}
+
+pub(crate) fn default_automatic_groups(
+    candidates: &[CandidateCoin],
+    receive: &miniscript::Descriptor<miniscript::DescriptorPublicKey>,
+    change: &miniscript::Descriptor<miniscript::DescriptorPublicKey>,
+    secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+) -> Result<Option<Vec<Vec<usize>>>, SpendCreationError> {
+    use miniscript::ForEachKey;
+    if !QUANTUM_HARDENING_ENABLED || candidates.iter().all(|coin| coin.must_select) {
+        return Ok(None);
+    }
+    let scripts = candidates
+        .iter()
+        .map(|coin| {
+            let invalid = || {
+                SpendCreationError::InputAuthentication(
+                    coin.outpoint,
+                    InputAuthError::ScriptMismatch,
+                )
+            };
+            let branch = if coin.is_change { change } else { receive };
+            let descriptor = branch
+                .at_derivation_index(coin.deriv_index.into())
+                .map_err(|_| invalid())?;
+            let mut keys = Vec::new();
+            let valid = descriptor.for_each_key(|key| match key.derive_public_key(secp) {
+                Ok(key) => {
+                    keys.push(key.inner.x_only_public_key().0.serialize());
+                    true
+                }
+                Err(_) => false,
+            });
+            if !valid {
+                return Err(invalid());
+            }
+            Ok((descriptor.script_pubkey(), keys))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(atomic_script_groups(&scripts)))
+}
+
 const MCP_FEE_CAP_PREFIX: &[u8] = b"coincube";
 const MCP_FEE_CAP_SUBTYPE: u8 = 0xfc;
 const MCP_FEE_CAP_KEY: &[u8] = b"fee-cap";
@@ -629,6 +731,8 @@ impl bdk_coin_select::BnbMetric for LowestFeeChangeCondition {
 ///
 /// `must_have_change` indicates whether the transaction must have a change output.
 /// If `true`, the returned change amount will be positive.
+/// `atomic_groups`, when provided, partitions the already eligible candidates;
+/// every candidate index must occur exactly once. A group is selected as a whole.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_coins_for_spend(
     candidate_coins: &[CandidateCoin],
@@ -641,6 +745,7 @@ pub(crate) fn select_coins_for_spend(
     must_have_change: bool,
     min_change_sats: u64,
     use_economic_change_policy: bool,
+    atomic_groups: Option<&[Vec<usize>]>,
 ) -> Result<CoinSelectionRes, InsufficientFunds> {
     let out_value_nochange = base_tx.output.iter().map(|o| o.value.to_sat()).sum();
     let out_weight_nochange = {
@@ -699,11 +804,42 @@ pub(crate) fn select_coins_for_spend(
             is_segwit,
         })
         .collect();
-    let mut selector = CoinSelector::new(&candidates);
-    for (i, cand) in candidate_coins.iter().enumerate() {
-        if cand.must_select {
-            // It's fine because the index passed to `select` refers to the original candidates ordering
-            // (and in any case the ordering of candidates is still the same in the coin selector).
+    let individual_groups: Vec<Vec<usize>> = (0..candidate_coins.len()).map(|i| vec![i]).collect();
+    let groups = atomic_groups.unwrap_or(&individual_groups);
+    // The groups must partition exactly the eligible candidates: grouping never
+    // discovers or inserts inputs that the caller excluded.
+    let mut partition: Vec<_> = groups.iter().flatten().copied().collect();
+    partition.sort_unstable();
+    assert_eq!(partition, (0..candidate_coins.len()).collect::<Vec<_>>());
+    let grouped: Vec<Candidate> = groups
+        .iter()
+        .map(|group| {
+            group.iter().fold(
+                Candidate {
+                    input_count: 0,
+                    value: 0,
+                    weight: 0,
+                    is_segwit,
+                },
+                |mut total, i| {
+                    total.input_count += candidates[*i].input_count;
+                    total.value = total
+                        .value
+                        .checked_add(candidates[*i].value)
+                        .expect("candidate value fits u64");
+                    total.weight = total
+                        .weight
+                        .checked_add(candidates[*i].weight)
+                        .expect("candidate weight fits u64");
+                    total
+                },
+            )
+        })
+        .collect();
+    let mut selector = CoinSelector::new(&grouped);
+    for (i, group) in groups.iter().enumerate() {
+        if group.iter().any(|i| candidate_coins[*i].must_select) {
+            // Selector indices refer to the original ordering of the groups.
             selector.select(i);
         }
     }
@@ -808,7 +944,7 @@ pub(crate) fn select_coins_for_spend(
     let selected = selector
         .selected_indices()
         .iter()
-        .map(|i| candidate_coins[*i])
+        .flat_map(|i| groups[*i].iter().map(|j| candidate_coins[*j]))
         .inspect(|cand| {
             total_added_weight = total_added_weight
                 .checked_add(
@@ -911,13 +1047,26 @@ pub enum SpendTxFees {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CreateSpendWarning {
     ChangeAddedToFee(u64),
-    NetworkDustChangeAddedToFee { amount: u64, minimum: u64 },
+    NetworkDustChangeAddedToFee {
+        amount: u64,
+        minimum: u64,
+    },
     AdditionalFeeForAncestors(u64),
+    /// Unselected coins left on scripts disclosed by this spend or the ledger.
+    ResidualExposedCoins {
+        amount_sat: u64,
+        coin_count: u64,
+        script_count: u64,
+    },
 }
 
 impl fmt::Display for CreateSpendWarning {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            Self::ResidualExposedCoins { amount_sat, coin_count, script_count } => write!(
+                f, "Residual exposed coins: {} sats in {} coin(s) on {} script(s) remain unspent. Excluded inputs were not added.",
+                amount_sat, coin_count, script_count,
+            ),
             CreateSpendWarning::ChangeAddedToFee(amt) => write!(
                 f,
                 "Dust UTXO. The minimal change output allowed by Coincube is {} sats. \
@@ -989,6 +1138,16 @@ pub fn create_spend(
     change_addr: SpendOutputAddress,
     locktime: LockTime,
 ) -> Result<CreateSpendRes, SpendCreationError> {
+    let groups = default_automatic_groups(
+        candidate_coins,
+        main_descriptor
+            .receive_descriptor()
+            .as_descriptor_public_key(),
+        main_descriptor
+            .change_descriptor()
+            .as_descriptor_public_key(),
+        secp,
+    )?;
     create_spend_with_poison(
         main_descriptor,
         secp,
@@ -999,6 +1158,7 @@ pub fn create_spend(
         change_addr,
         locktime,
         None,
+        groups.as_deref(),
     )
 }
 
@@ -1015,6 +1175,16 @@ pub fn create_spend_with_network_dust(
     change_addr: SpendOutputAddress,
     locktime: LockTime,
 ) -> Result<CreateSpendRes, SpendCreationError> {
+    let groups = default_automatic_groups(
+        candidate_coins,
+        main_descriptor
+            .receive_descriptor()
+            .as_descriptor_public_key(),
+        main_descriptor
+            .change_descriptor()
+            .as_descriptor_public_key(),
+        secp,
+    )?;
     create_spend_with_output_floor(
         main_descriptor,
         secp,
@@ -1026,6 +1196,7 @@ pub fn create_spend_with_network_dust(
         locktime,
         None,
         true,
+        groups.as_deref(),
     )
 }
 
@@ -1042,6 +1213,7 @@ pub(crate) fn create_spend_with_poison(
     change_addr: SpendOutputAddress,
     locktime: LockTime,
     poison: Option<bitcoin::ScriptBuf>,
+    atomic_groups: Option<&[Vec<usize>]>,
 ) -> Result<CreateSpendRes, SpendCreationError> {
     create_spend_with_output_floor(
         main_descriptor,
@@ -1054,6 +1226,38 @@ pub(crate) fn create_spend_with_poison(
         locktime,
         poison,
         false,
+        atomic_groups,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Build with an optional partition of eligible candidates into atomic groups.
+/// Groups must contain every candidate index exactly once. Grouped automatic
+/// selection requires change so leftover funds leave the disclosed scripts.
+pub fn create_spend_with_selection(
+    main_descriptor: &descriptors::CoincubeDescriptor,
+    secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+    tx_getter: &mut impl TxGetter,
+    destinations: &[(SpendOutputAddress, bitcoin::Amount)],
+    candidate_coins: &[CandidateCoin],
+    fees: SpendTxFees,
+    change_addr: SpendOutputAddress,
+    locktime: LockTime,
+    network_dust_only: bool,
+    atomic_groups: Option<&[Vec<usize>]>,
+) -> Result<CreateSpendRes, SpendCreationError> {
+    create_spend_with_output_floor(
+        main_descriptor,
+        secp,
+        tx_getter,
+        destinations,
+        candidate_coins,
+        fees,
+        change_addr,
+        locktime,
+        None,
+        network_dust_only,
+        atomic_groups,
     )
 }
 
@@ -1069,6 +1273,7 @@ fn create_spend_with_output_floor(
     locktime: LockTime,
     poison: Option<bitcoin::ScriptBuf>,
     network_dust_only: bool,
+    atomic_groups: Option<&[Vec<usize>]>,
 ) -> Result<CreateSpendRes, SpendCreationError> {
     // This method does quite a few things. In addition, we support different modes (coin control
     // vs automated coin selection, self-spend, sweep, etc..) which make the logic a bit more
@@ -1171,9 +1376,10 @@ fn create_spend_with_output_floor(
             replaced_fee,
             max_sat_wu,
             true,
-            is_self_send,
+            is_self_send || atomic_groups.is_some(),
             min_change_sats,
             !network_dust_only,
+            atomic_groups,
         )
         .map_err(SpendCreationError::CoinSelection)?
     };
@@ -1408,6 +1614,93 @@ mod tests {
     use std::time::Duration;
 
     use miniscript::bitcoin::absolute::{Height, LockTime};
+
+    #[test]
+    fn atomic_script_groups_include_transitive_pubkey_overlap() {
+        use super::*;
+        let scripts = [
+            (bitcoin::ScriptBuf::from_bytes(vec![1]), vec![[1; 32]]),
+            (bitcoin::ScriptBuf::from_bytes(vec![2]), vec![[2; 32]]),
+            (
+                bitcoin::ScriptBuf::from_bytes(vec![3]),
+                vec![[1; 32], [2; 32]],
+            ),
+            (bitcoin::ScriptBuf::from_bytes(vec![4]), vec![]),
+            (bitcoin::ScriptBuf::from_bytes(vec![4]), vec![]),
+        ];
+        assert_eq!(
+            atomic_script_groups(&scripts),
+            vec![vec![0, 1, 2], vec![3, 4]]
+        );
+    }
+
+    #[test]
+    fn atomic_selection_prices_and_selects_every_sibling() {
+        use super::*;
+        use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut};
+        let coins: Vec<_> = (0..2)
+            .map(|vout| CandidateCoin {
+                outpoint: OutPoint {
+                    vout,
+                    ..OutPoint::null()
+                },
+                amount: Amount::from_sat(100_000),
+                deriv_index: 0.into(),
+                is_change: false,
+                must_select: false,
+                sequence: None,
+                ancestor_info: None,
+            })
+            .collect();
+        let output = TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::new(),
+        };
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![output.clone()],
+        };
+        let groups = vec![vec![0, 1]];
+        let select = |groups: Option<&[Vec<usize>]>| {
+            select_coins_for_spend(
+                &coins,
+                tx.clone(),
+                output.clone(),
+                2.0,
+                None,
+                110,
+                true,
+                true,
+                500,
+                true,
+                groups,
+            )
+            .unwrap()
+        };
+        let individual = select(None);
+        let atomic = select(Some(&groups));
+        assert_eq!(individual.selected.len(), 1);
+        assert_eq!(atomic.selected.len(), 2);
+        let individual_fee = 90_000 - individual.change_amount.to_sat();
+        let atomic_fee = 190_000 - atomic.change_amount.to_sat();
+        assert!(atomic_fee > individual_fee);
+    }
+
+    #[test]
+    fn quantum_hardening_flag_defaults_off_and_accepts_qa_values() {
+        use super::*;
+        for value in ["", "false", "0", "no", "on"] {
+            assert!(!quantum_hardening_flag(value));
+        }
+        for value in ["1", "true", "TRUE", "yes", "Yes"] {
+            assert!(quantum_hardening_flag(value));
+        }
+        if option_env!("COINCUBE_ENABLE_QUANTUM_HARDENING").is_none() {
+            assert!(!std::hint::black_box(QUANTUM_HARDENING_ENABLED));
+        }
+    }
 
     #[test]
     fn test_anti_fee_sniping_locktime() {
@@ -1667,6 +1960,46 @@ mod tests {
                 Ok(_) => panic!("expected spend creation to fail"),
                 Err(e) => e,
             }
+        }
+
+        #[test]
+        fn automatic_core_selection_obeys_quantum_hardening_flag() {
+            let desc = desc(WSH_DESC);
+            let first = fund(&desc, 100_000, 3, 90);
+            let second = fund(&desc, 100_000, 3, 91);
+            let mut cands = [
+                candidate(&first, 0, 100_000, 3),
+                candidate(&second, 0, 100_000, 3),
+            ];
+            for cand in &mut cands {
+                cand.must_select = false;
+            }
+            let output = |index, is_change| SpendOutputAddress {
+                addr: bitcoin::Address::from_script(
+                    &script_at(&desc, index, is_change),
+                    Network::Regtest,
+                )
+                .unwrap(),
+                info: Some(AddrInfo {
+                    index: index.into(),
+                    is_change,
+                }),
+            };
+            let result = create_spend(
+                &desc,
+                &secp(),
+                &mut MapGetter::with(&[&first, &second]),
+                &[(output(7, false), Amount::from_sat(10_000))],
+                &cands,
+                SpendTxFees::Regular(1),
+                output(1, true),
+                LockTime::ZERO,
+            )
+            .unwrap();
+            assert_eq!(
+                result.psbt.inputs.len(),
+                if QUANTUM_HARDENING_ENABLED { 2 } else { 1 }
+            );
         }
 
         fn assert_authenticated_single_input(desc_str: &str) {
