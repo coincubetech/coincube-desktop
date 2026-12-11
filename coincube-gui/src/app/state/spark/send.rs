@@ -1599,9 +1599,7 @@ impl SparkSend {
             // is a definite failure, so the panel can offer the normal
             // start-over path.
             ReconcileOutcome::DefinitelyFailed(reason) => {
-                self.pending_send = None;
-                self.accepted_send = None;
-                self.phase = SparkSendPhase::Error(reason.clone());
+                self.record_send_rejection(reason.clone());
             }
             _ => {
                 self.phase = SparkSendPhase::OutcomeUnknown {
@@ -1615,6 +1613,16 @@ impl SparkSend {
         // Refresh the visible history either way — the user is being
         // told to check it.
         fetch_payments_task(self.backend.clone())
+    }
+
+    fn record_send_rejection(&mut self, reason: String) {
+        self.pending_send = None;
+        self.accepted_send = None;
+        if reason == coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH {
+            self.tampered_request = Some(self.destination_input.trim().to_string());
+            self.recipient_receipt = None;
+        }
+        self.phase = SparkSendPhase::Error(reason);
     }
 
     fn resend_after_unknown(&mut self) -> Task<Message> {
@@ -2393,13 +2401,7 @@ impl State for SparkSend {
                 // A definite rejection: the bridge answered. The payment did
                 // not happen, so the ordinary correct-and-retry path applies
                 // and `Reset` may safely mint a new key.
-                self.pending_send = None;
-                self.accepted_send = None;
-                if err == coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH {
-                    self.tampered_request = Some(self.destination_input.trim().to_string());
-                    self.recipient_receipt = None;
-                }
-                self.phase = SparkSendPhase::Error(err);
+                self.record_send_rejection(err);
                 Task::none()
             }
             SparkSendMessage::SendOutcomeUnknown {
@@ -5993,6 +5995,37 @@ mod tests {
         let _ = send(&mut panel, SparkSendMessage::Reset);
         assert!(panel.send_idempotency_key.is_none());
         assert!(matches!(panel.phase, SparkSendPhase::Idle));
+    }
+
+    #[test]
+    fn a_late_recipient_mismatch_retires_the_receipt_and_blocks_the_same_invoice() {
+        let mut panel = unknown_outcome_panel(RetryGuard::IdempotencyKey);
+        let ticket = branta::test_ticket(true);
+        panel.recipient_receipt = Some((
+            "prepared".into(),
+            ticket,
+            LookupResult::Identified(
+                Vec::new(),
+                MatchedDestination::Bolt11(panel.destination_input.clone()),
+            ),
+        ));
+        let _ = send(
+            &mut panel,
+            SparkSendMessage::ReconcileFinished(ReconcileOutcome::DefinitelyFailed(
+                coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH.into(),
+            )),
+        );
+        assert!(panel.recipient_mismatch());
+        assert!(panel.recipient_receipt.is_none());
+        assert!(panel.pending_send.is_none());
+
+        let _ = send(&mut panel, SparkSendMessage::PrepareRequested);
+        assert!(panel.recipient_mismatch());
+        let _ = send(
+            &mut panel,
+            SparkSendMessage::DestinationInputChanged("lnbc1replacement".into()),
+        );
+        assert!(!panel.recipient_mismatch());
     }
 
     /// A definite `SendFailed` — the bridge answered "no" — is unchanged: it is
