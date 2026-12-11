@@ -72,6 +72,37 @@ fn segwit(descriptor: &Descriptor<DefiniteDescriptorKey>) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn create_imported_spend(
     wallet: &ImportedWalletDescriptor,
+    secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+    tx_getter: &mut impl TxGetter,
+    destinations: &[(SpendOutputAddress, Amount)],
+    candidate_coins: &[CandidateCoin],
+    fees: SpendTxFees,
+    change_addr: SpendOutputAddress,
+    locktime: LockTime,
+) -> Result<CreateSpendRes, SpendCreationError> {
+    let groups = spend::default_automatic_groups(
+        candidate_coins,
+        wallet.receive_descriptor(),
+        wallet.change_descriptor(),
+        secp,
+    )?;
+    create_imported_spend_with_selection(
+        wallet,
+        secp,
+        tx_getter,
+        destinations,
+        candidate_coins,
+        fees,
+        change_addr,
+        locktime,
+        groups.as_deref(),
+    )
+}
+
+/// Build with atomic groups supplied by the daemon from eligible candidates only.
+#[allow(clippy::too_many_arguments)]
+pub fn create_imported_spend_with_selection(
+    wallet: &ImportedWalletDescriptor,
     _secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
     tx_getter: &mut impl TxGetter,
     destinations: &[(SpendOutputAddress, Amount)],
@@ -79,6 +110,7 @@ pub fn create_imported_spend(
     fees: SpendTxFees,
     change_addr: SpendOutputAddress,
     locktime: LockTime,
+    atomic_groups: Option<&[Vec<usize>]>,
 ) -> Result<CreateSpendRes, SpendCreationError> {
     let (feerate, replaced_fee) = match fees {
         SpendTxFees::Regular(rate) => (rate, None),
@@ -160,6 +192,7 @@ pub fn create_imported_spend(
         destinations.is_empty(),
         spend::DUST_OUTPUT_SATS,
         owned_change,
+        atomic_groups,
     )
     .map_err(SpendCreationError::CoinSelection)?;
     let has_change = change_amount.to_sat() > 0;
@@ -694,6 +727,70 @@ mod tests {
         )
         .unwrap();
         (wallet, signers, created)
+    }
+
+    #[test]
+    fn atomic_imported_selection_allows_no_change_payments_and_rbf() {
+        let (wallet, _, ordinary) = draft("wpkh");
+        let previous = ordinary.psbt.inputs[0].non_witness_utxo.clone().unwrap();
+        let candidate = CandidateCoin {
+            outpoint: OutPoint::new(previous.compute_txid(), 0),
+            amount: Amount::from_sat(150_000),
+            deriv_index: 0.into(),
+            is_change: false,
+            must_select: false,
+            sequence: None,
+            ancestor_info: None,
+        };
+        let address = |index, is_change| SpendOutputAddress {
+            addr: Address::from_script(
+                &(if is_change {
+                    wallet.change_descriptor()
+                } else {
+                    wallet.receive_descriptor()
+                })
+                .at_derivation_index(index)
+                .unwrap()
+                .script_pubkey(),
+                Network::Regtest,
+            )
+            .unwrap(),
+            info: Some(AddrInfo {
+                index: index.into(),
+                is_change,
+            }),
+        };
+        // One maximum-satisfaction P2WPKH input and one P2WPKH output
+        // occupy 110 vbytes without change.
+        for (fees, payment) in [
+            (SpendTxFees::Regular(1), 149_890),
+            (SpendTxFees::Regular(1), 149_700),
+            (SpendTxFees::Rbf(2, 500), 149_200),
+        ] {
+            let result = create_imported_spend_with_selection(
+                &wallet,
+                &secp256k1::Secp256k1::verification_only(),
+                &mut OneTx(previous.clone()),
+                &[(address(7, false), Amount::from_sat(payment))],
+                &[candidate],
+                fees,
+                address(1, true),
+                LockTime::ZERO,
+                Some(&[vec![0]]),
+            )
+            .unwrap();
+            assert!(!result.has_change);
+            assert_eq!(result.psbt.unsigned_tx.output.len(), 1);
+            assert_eq!(result.psbt.unsigned_tx.output[0].value.to_sat(), payment);
+            assert_eq!(result.psbt.inputs.len(), 1);
+            assert_eq!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| matches!(warning, CreateSpendWarning::ChangeAddedToFee(_))),
+                payment != 149_890
+            );
+        }
     }
 
     #[test]
