@@ -10496,6 +10496,16 @@ impl App {
             | Message::DeviceRegistered { .. })
                 if self.panels.imported_holds_route() =>
             {
+                if matches!(msg, Message::DeviceRegistered { .. })
+                    && matches!(
+                        self.settings_sheet_menu,
+                        Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+                    )
+                {
+                    if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                        return vault_settings.update(self.daemon.clone(), &self.cache, msg);
+                    }
+                }
                 let daemon = self.daemon.clone();
                 let delivers = daemon.is_some() || matches!(msg, Message::DeviceRegistered { .. });
                 if let (true, Some(panel)) = (delivers, self.panels.route_panel_mut()) {
@@ -10529,24 +10539,33 @@ impl App {
 
             msg => {
                 if let Some(sheet_menu) = self.settings_sheet_menu.clone() {
-                    let for_settings_sheet = matches!(
-                        &msg,
-                        Message::View(
-                            view::Message::Settings(_)
-                                | view::Message::SparkSettings(_)
-                                | view::Message::ImportExport(_)
-                                | view::Message::Close
-                                | view::Message::SelectHardwareWallet(_)
-                                | view::Message::Reload
-                        ) | Message::SettingsSaveFailed(_)
-                            | Message::Fiat(_)
-                            | Message::HardwareWallets(_)
-                            | Message::DeviceRegistered { .. }
-                            | Message::WalletUpdated(_)
-                            | Message::DaemonConfigLoaded(_)
-                            | Message::StartRescan(_)
-                            | Message::Info(_)
-                    );
+                    let for_settings_sheet = match &sheet_menu {
+                        Menu::Cube(menu::CubeSubMenu::Settings(_)) => matches!(
+                            &msg,
+                            Message::View(view::Message::Settings(_))
+                                | Message::SettingsSaveFailed(_)
+                                | Message::Fiat(_)
+                        ),
+                        Menu::Spark(menu::SparkSubMenu::Settings(_)) => {
+                            matches!(&msg, Message::View(view::Message::SparkSettings(_)))
+                        }
+                        Menu::Vault(menu::VaultSubMenu::Settings(_)) => matches!(
+                            &msg,
+                            Message::View(
+                                view::Message::Settings(_)
+                                    | view::Message::ImportExport(_)
+                                    | view::Message::Close
+                                    | view::Message::SelectHardwareWallet(_)
+                                    | view::Message::Reload
+                            ) | Message::HardwareWallets(_)
+                                | Message::DeviceRegistered { .. }
+                                | Message::WalletUpdated(_)
+                                | Message::DaemonConfigLoaded(_)
+                                | Message::StartRescan(_)
+                                | Message::Info(_)
+                        ),
+                        _ => false,
+                    };
                     if for_settings_sheet {
                         if let Some(panel) = self.panels.settings_panel_for_menu_mut(&sheet_menu) {
                             return panel.update(self.daemon.clone(), &self.cache, msg);
@@ -11965,7 +11984,21 @@ impl App {
                 }
             }
             if on_cube_display(prev) && !next.is_some_and(on_cube_display) {
-                tasks.push(self.panels.global_settings.save_pending_name(&self.cache));
+                // `SettingsState::update` already calls `save_pending_name` when
+                // switching between sections it owns (Recovery, PaymentChecks,
+                // DataExports); only flush here when leaving to another area,
+                // closing the sheet, or switching to AI access / Members.
+                let handled_by_settings_state = matches!(
+                    next,
+                    Some(Menu::Cube(menu::CubeSubMenu::Settings(
+                        menu::CubeSettingsOption::Recovery
+                            | menu::CubeSettingsOption::PaymentChecks
+                            | menu::CubeSettingsOption::DataExports
+                    )))
+                );
+                if !handled_by_settings_state {
+                    tasks.push(self.panels.global_settings.save_pending_name(&self.cache));
+                }
             }
         }
         Task::batch(tasks)
@@ -11980,12 +12013,10 @@ impl App {
             return self.leave_settings_sheet();
         };
         let flush = self.flush_settings_sheet_pending(Some(menu));
-        if matches!(
-            self.settings_sheet_menu,
-            Some(Menu::Cube(menu::CubeSubMenu::Settings(_)))
-        ) && !matches!(menu, Menu::Cube(menu::CubeSubMenu::Settings(_)))
-        {
-            self.panels.global_settings.interrupt();
+        if let Some(prev) = self.settings_sheet_menu.clone().filter(|prev| prev != menu) {
+            if let Some(panel) = self.panels.settings_panel_for_menu_mut(&prev) {
+                panel.interrupt();
+            }
         }
         self.settings_sheet_menu = Some(menu.clone());
         let enter = match menu {
@@ -12119,6 +12150,11 @@ impl App {
             }
         }
         flush
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_sheet_menu_for_tests(&self) -> Option<&Menu> {
+        self.settings_sheet_menu.as_ref()
     }
 
     pub(crate) fn settings_sheet_view(

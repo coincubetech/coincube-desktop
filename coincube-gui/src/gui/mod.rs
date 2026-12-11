@@ -2270,33 +2270,41 @@ impl GUI {
     /// Connect route after every dispatch so a revoked Duress surface cannot
     /// reappear if a later response turns its gate back on, and signing in
     /// clears the inline auth flag so a later sign-out returns to the prompt.
-    fn reconcile_connect_settings(&mut self) {
+    fn reconcile_connect_settings(&mut self) -> Task<Message> {
         let Some(origin) = self
             .settings
             .sheet
             .as_ref()
             .map(|sheet| sheet.origin.clone())
         else {
-            return;
+            return Task::none();
         };
         let capabilities = self.settings_capabilities(&origin);
+        let mut remount_cube_section = None;
         if let Some(sheet) = &mut self.settings.sheet {
             sheet.capabilities = capabilities;
             if sheet.area.is_cube_area() {
                 let visible = sheet.visible_sections(false);
                 if !visible.contains(&sheet.section) {
-                    sheet.section = visible
+                    let fallback = visible
                         .first()
                         .copied()
                         .unwrap_or_else(|| sheet.area.first_section());
+                    if fallback != sheet.section {
+                        sheet.section = fallback;
+                        remount_cube_section = Some((sheet.area, fallback));
+                    }
                 }
             }
         }
+        if let Some((area, section)) = remount_cube_section {
+            return self.enter_cube_settings_section(&origin, area, section);
+        }
         let Some(sheet) = self.settings.sheet.as_ref() else {
-            return;
+            return Task::none();
         };
         if sheet.area != settings_sheet::Area::Connect {
-            return;
+            return Task::none();
         }
         let clear_auth_open = self.connect_panel(&origin).is_some_and(|account| {
             account.is_authenticated()
@@ -2314,10 +2322,10 @@ impl GUI {
             .as_ref()
             .is_some_and(|sheet| sheet.section == settings_sheet::Section::Duress);
         if !on_duress {
-            return;
+            return Task::none();
         }
         if self.connect_duress_allowed(&origin) {
-            return;
+            return Task::none();
         }
         if let Some(sheet) = &mut self.settings.sheet {
             sheet.select_connect_section(ConnectSheetSection::Account, false);
@@ -2331,10 +2339,11 @@ impl GUI {
             let account = match &mut tab.state {
                 tab::State::Home(home) => &mut home.connect_account,
                 tab::State::App(app) => app.connect_sheet_account_mut(),
-                _ => return,
+                _ => return Task::none(),
             };
             account.active_sub = crate::app::menu::ConnectSubMenu::Overview;
         }
+        Task::none()
     }
 
     fn load_connect_section(
@@ -3427,7 +3436,7 @@ impl GUI {
             self.seal_verified_seed_export_duress_surface(pane_id, tab_id);
         }
         self.reconcile_overlay_origins();
-        self.reconcile_connect_settings();
+        auth_tasks.push(self.reconcile_connect_settings());
         auth_tasks.push(routed);
         self.adopt_pending_unlock_candidates(ready_unlock, opening_pin);
         self.refresh_sidebar_session_status();
@@ -5407,8 +5416,9 @@ impl GUI {
             return Task::none();
         }
         let prev_area = sheet.area;
+        let prev_section = sheet.section;
         let was_connect_duress = prev_area == settings_sheet::Area::Connect
-            && sheet.section == settings_sheet::Section::Duress;
+            && prev_section == settings_sheet::Section::Duress;
         if was_connect_duress
             && (target_area != settings_sheet::Area::Connect
                 || target_section != settings_sheet::Section::Duress)
@@ -5443,10 +5453,11 @@ impl GUI {
                 .to_connect_section()
                 .unwrap_or(ConnectSheetSection::Account);
             self.start_connect_section_loads(origin, connect_section)
-        } else if new_area.is_cube_area() {
+        } else if new_area.is_cube_area() && (prev_area, prev_section) != (new_area, new_section) {
             self.enter_cube_settings_section(origin, new_area, new_section)
         } else if new_area == settings_sheet::Area::ThisDevice
             && new_section == settings_sheet::Section::About
+            && (prev_area, prev_section) != (new_area, new_section)
         {
             self.load_about_versions()
         } else {
@@ -5574,8 +5585,9 @@ impl GUI {
                     return Task::none();
                 }
                 let prev_area = sheet.area;
+                let prev_section = sheet.section;
                 let was_connect_duress = prev_area == settings_sheet::Area::Connect
-                    && sheet.section == settings_sheet::Section::Duress;
+                    && prev_section == settings_sheet::Section::Duress;
                 let entering_connect = prev_area != settings_sheet::Area::Connect
                     && area == settings_sheet::Area::Connect;
                 if was_connect_duress && area != settings_sheet::Area::Connect {
@@ -5595,10 +5607,13 @@ impl GUI {
                 };
                 let enter_task = if entering_connect && new_area == settings_sheet::Area::Connect {
                     self.start_connect_section_loads(&origin, ConnectSheetSection::Account)
-                } else if new_area.is_cube_area() {
+                } else if new_area.is_cube_area()
+                    && (prev_area, prev_section) != (new_area, new_section)
+                {
                     self.enter_cube_settings_section(&origin, new_area, new_section)
                 } else if new_area == settings_sheet::Area::ThisDevice
                     && new_section == settings_sheet::Section::About
+                    && (prev_area, prev_section) != (new_area, new_section)
                 {
                     self.load_about_versions()
                 } else {
@@ -5618,6 +5633,8 @@ impl GUI {
                     }
                     return Task::none();
                 }
+                let prev_area = sheet.area;
+                let prev_section = sheet.section;
                 let (active_area, active_section) = {
                     let Some(sheet) = &mut self.settings.sheet else {
                         return Task::none();
@@ -5625,6 +5642,9 @@ impl GUI {
                     sheet.select_section(section);
                     (sheet.area, sheet.section)
                 };
+                if (prev_area, prev_section) == (active_area, active_section) {
+                    return Task::none();
+                }
                 if active_area.is_cube_area() {
                     return self.enter_cube_settings_section(&origin, active_area, active_section);
                 }

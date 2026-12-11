@@ -3485,4 +3485,272 @@ mod cube_area_tests {
             }
         });
     }
+
+    #[test]
+    fn intra_cube_section_switch_interrupts_descriptor_and_seed_phrase() {
+        with_runtime("cdsk65-intra-cube-interrupt", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().ai_access_server_enabled = true;
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+
+            // Open the Vault descriptor step inside Backup & protection, then switch
+            // to Display & appearance: interrupt() must close the descriptor step so
+            // Display & appearance renders instead of the descriptor wizard.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::VaultDescriptor(
+                            crate::app::view::VaultDescriptorMessage::Start,
+                        ),
+                    ))),
+                ),
+            )));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::DisplayAppearance,
+                ))),
+            );
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            let texts = rendered_texts(view(
+                sheet,
+                gui.preferences_view_model(),
+                gui.connect_settings_model(&sheet.origin),
+                gui.cube_settings_view(&sheet.origin, sheet),
+            ));
+            assert!(
+                texts.iter().any(|t| t == "Amounts & currency"),
+                "Display & appearance must not be shadowed by Vault descriptor: {:?}",
+                texts
+            );
+
+            // Switch to Backup & protection, reveal the seed phrase, then switch to
+            // AI access (which has no SettingsState section message): interrupt() must
+            // scrub the revealed recovery phrase from memory.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                // Re-grant AI access after the earlier App::update synced server flags.
+                app.cache_mut().ai_access_server_enabled = true;
+                app.reviewer_show_seed_phrase_for_test();
+                // Ensure Backup & protection renders the revealed words before switching.
+                assert!(
+                    app.settings_sheet_view(Area::Cube, Section::BackupProtection)
+                        .map(rendered_texts)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|t| t.contains("synthetic")),
+                    "fixture should show revealed recovery phrase words"
+                );
+            }
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::AiAccess,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::AiAccess
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                let backup_texts = app
+                    .settings_sheet_view(Area::Cube, Section::BackupProtection)
+                    .map(rendered_texts)
+                    .unwrap_or_default();
+                assert!(
+                    !backup_texts.iter().any(|t| t.contains("synthetic")),
+                    "switching to AI access must scrub revealed recovery words: {:?}",
+                    backup_texts
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn reconcile_remounts_fallback_section_when_capability_disappears() {
+        with_runtime("cdsk65-reconcile-remount", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().ai_access_server_enabled = true;
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::AiAccess,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::AiAccess
+            );
+
+            // Revoke AI access while on Cube › AI access and reconcile.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.cache_mut().ai_access_server_enabled = false;
+            }
+            drop(gui.reconcile_connect_settings());
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            assert_eq!(sheet.section, Section::DisplayAppearance);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert_eq!(
+                    app.settings_sheet_menu_for_tests(),
+                    Some(&crate::app::menu::Menu::Cube(
+                        crate::app::menu::CubeSubMenu::Settings(
+                            crate::app::menu::CubeSettingsOption::General
+                        )
+                    ))
+                );
+            }
+            let texts = rendered_texts(view(
+                sheet,
+                gui.preferences_view_model(),
+                gui.connect_settings_model(&sheet.origin),
+                gui.cube_settings_view(&sheet.origin, sheet),
+            ));
+            assert!(
+                texts.iter().any(|t| t == "Amounts & currency"),
+                "fallback Display & appearance must be mounted: {:?}",
+                texts
+            );
+
+            // Now select Vault › Mobile, then drop the mobile key and reconcile.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Mobile,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::Mobile
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.cache_mut().vault_lacks_keychain_key = true;
+            }
+            drop(gui.reconcile_connect_settings());
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            assert_eq!(sheet.section, Section::WalletSigners);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert_eq!(
+                    app.settings_sheet_menu_for_tests(),
+                    Some(&crate::app::menu::Menu::Vault(
+                        crate::app::menu::VaultSubMenu::Settings(Some(
+                            crate::app::menu::SettingsOption::Wallet
+                        ))
+                    ))
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn reselecting_current_area_or_section_preserves_in_progress_edits() {
+        with_runtime("cdsk65-reselect-preserves-edits", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            drop(gui.open_settings_sheet(None));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Cube);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::DisplayAppearance
+            );
+
+            // Type an unsaved Cube name edit on Display & appearance.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::CubeNameEdited(
+                            "Draft Cube Name".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+
+            // Re-clicking the active area toggle or active section must not wipe
+            // the in-progress edit.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Cube,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::DisplayAppearance,
+                ))),
+            );
+
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            let texts = rendered_texts(view(
+                sheet,
+                gui.preferences_view_model(),
+                gui.connect_settings_model(&sheet.origin),
+                gui.cube_settings_view(&sheet.origin, sheet),
+            ));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Not saved yet. Press Return to save."),
+                "re-clicking current area/section must keep unsaved Cube name edit: {:?}",
+                texts
+            );
+        });
+    }
+
+    #[test]
+    fn switching_from_display_to_backup_submits_pending_cube_name_once() {
+        use iced::futures::StreamExt;
+        with_runtime("cdsk65-single-cube-name-submit", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            drop(app.enter_settings_sheet_section(Area::Cube, Section::DisplayAppearance));
+            drop(app.update(crate::app::Message::View(ViewMessage::Settings(
+                crate::app::view::SettingsMessage::CubeNameEdited("Renamed Cube".to_owned()),
+            ))));
+
+            let task = app.enter_settings_sheet_section(Area::Cube, Section::BackupProtection);
+            let outputs: Vec<_> = iced::futures::executor::block_on(async {
+                match iced_runtime::task::into_stream(task) {
+                    Some(stream) => stream.collect::<Vec<_>>().await,
+                    None => Vec::new(),
+                }
+            });
+            let submit_count = outputs
+                .iter()
+                .filter(|action| {
+                    matches!(
+                        action,
+                        iced_runtime::Action::Output(crate::app::Message::View(
+                            ViewMessage::Settings(
+                                crate::app::view::SettingsMessage::CubeNameSubmitted(name)
+                            )
+                        )) if name == "Renamed Cube"
+                    )
+                })
+                .count();
+            assert_eq!(
+                submit_count, 1,
+                "expected exactly one CubeNameSubmitted when switching Display -> Backup, got {}",
+                submit_count
+            );
+        });
+    }
 }
