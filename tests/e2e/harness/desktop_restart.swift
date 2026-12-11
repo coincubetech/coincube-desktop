@@ -110,8 +110,8 @@ private struct Driver {
         self.deadline = deadline
     }
 
-    func check(_ point: CGPoint) throws {
-        guard ContinuousClock.now < deadline, !app.isTerminated, app.launchDate == launchDate,
+    func check(_ point: CGPoint, beforeDeadline: Bool = true) throws {
+        guard (!beforeDeadline || ContinuousClock.now < deadline), !app.isTerminated, app.launchDate == launchDate,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
               frame.contains(point) else { throw DriverError.focus }
         guard let top = Self.windows().first(where: {
@@ -155,7 +155,9 @@ private struct Driver {
     func wait<T>(_ stage: String, _ find: ([Caption]) -> T?) async throws -> T {
         while ContinuousClock.now < deadline {
             do {
-                if let value = find(try await captions()) { return value }
+                let value = find(try await captions())
+                guard ContinuousClock.now < deadline else { break }
+                if let value { return value }
             } catch DriverError.focus where ContinuousClock.now >= deadline {
                 break
             }
@@ -170,29 +172,78 @@ private struct Driver {
         event.post(tap: .cghidEventTap)
     }
 
+    func postPair(down: CGEvent?, up: CGEvent?, at point: CGPoint) throws {
+        guard let down, let up else { throw DriverError.unavailable }
+        guard ContinuousClock.now + .milliseconds(30) < deadline else { throw DriverError.focus }
+        try post(down, at: point)
+        // Finish the pair even at the deadline. If focus changed, send
+        // only the release, directly to the original process.
+        do {
+            try check(point, beforeDeadline: false)
+            up.post(tap: .cghidEventTap)
+        } catch {
+            if !app.isTerminated, app.launchDate == launchDate {
+                up.postToPid(app.processIdentifier)
+            }
+            throw error
+        }
+    }
+
     func click(_ x: CGFloat, _ y: CGFloat) throws {
         let point = point(x, y)
         try check(point)
         guard CGWarpMouseCursorPosition(point) == .success,
               let source = CGEventSource(stateID: .hidSystemState) else { throw DriverError.unavailable }
-        for kind: CGEventType in [.mouseMoved, .leftMouseDown, .leftMouseUp] {
+        func event(_ kind: CGEventType) -> CGEvent? {
             let event = CGEvent(mouseEventSource: source, mouseType: kind,
                                 mouseCursorPosition: point, mouseButton: .left)
             event?.setIntegerValueField(.mouseEventClickState, value: 1)
             event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
             event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
-            try post(event, at: point)
-            Thread.sleep(forTimeInterval: 0.08)
+            return event
         }
+        try post(event(.mouseMoved), at: point)
+        Thread.sleep(forTimeInterval: 0.08)
+        try postPair(down: event(.leftMouseDown), up: event(.leftMouseUp), at: point)
+        Thread.sleep(forTimeInterval: 0.08)
     }
 
     func click(_ caption: Caption) throws { try click(caption.box.midX, caption.box.midY) }
 
     func key(_ code: CGKeyCode, at target: CGPoint) throws {
-        for down in [true, false] {
-            try post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down), at: target)
-        }
+        try postPair(down: CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+                     up: CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false), at: target)
         Thread.sleep(forTimeInterval: 0.06)
+    }
+
+    func draftRow(_ draft: String) async throws -> Caption {
+        let initial: [Caption] = try await wait("PROPOSALS") { rows in
+            guard rows.contains(where: { $0.text == "in progress" || $0.text.hasPrefix("in progress ") }),
+                  rows.contains(where: { $0.text.hasSuffix("import psbt") }) else { return nil }
+            return rows
+        }
+        let target = point(0.70, 0.66)
+        var rows = initial
+        for page in 0...10 {
+            guard ContinuousClock.now < deadline else { break }
+            let matches = rows.filter { $0.matchesDraft(draft) && $0.box.minX > 0.2 && $0.box.maxY < 0.98 }
+            if matches.count == 1 { return matches[0] }
+            guard matches.isEmpty, page < 10 else { break }
+            // Scroll less than a screenful to overlap successive captures.
+            try check(target)
+            guard CGWarpMouseCursorPosition(target) == .success else { throw DriverError.unavailable }
+            let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                wheel1: -300, wheel2: 0, wheel3: 0)
+            event?.location = target
+            try post(event, at: target)
+            try await Task.sleep(for: .milliseconds(320))
+            do {
+                rows = try await captions()
+            } catch DriverError.focus where ContinuousClock.now >= deadline {
+                break
+            }
+        }
+        throw DriverError.timeout("PROPOSALS")
     }
 
     func reopen(cube: String, draft: String) async throws {
@@ -260,12 +311,7 @@ private struct Driver {
                 && abs($0.box.midY - summary.box.midY) < 0.02 }
         }
         try click(review)
-        let row: Caption = try await wait("PROPOSALS") { rows in
-            guard rows.contains(where: { $0.text == "in progress" || $0.text.hasPrefix("in progress ") }),
-                  rows.contains(where: { $0.text.hasSuffix("import psbt") }) else { return nil }
-            return unique(rows) { $0.matchesDraft(draft) && $0.box.minX > 0.2 }
-        }
-        try click(row)
+        try click(try await draftRow(draft))
         // Only observe from here on. This view can contain a Broadcast button.
         let _: Bool = try await wait("DRAFT_DETAIL") { rows in
             guard rows.contains(where: { $0.matchesDraft(draft) && $0.text.contains("testnet4") }),
@@ -299,6 +345,9 @@ private enum Main {
             print("DRAFT_OPEN")
         } catch DriverError.focus {
             print("DESKTOP_FOCUS")
+            exit(2)
+        } catch DriverError.unavailable {
+            print("DESKTOP_INPUT")
             exit(2)
         } catch DriverError.capture {
             print("DESKTOP_CAPTURE")

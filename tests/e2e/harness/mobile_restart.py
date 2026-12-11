@@ -415,6 +415,7 @@ def drive_desktop(binary, *args, expected, pin=None, timeout=18):
     messages = {
         b"DESKTOP_PERMISSIONS": "Grant the QA helper Accessibility and Screen Recording access.",
         b"DESKTOP_FOCUS": "The restarted QA window lost focus or moved.",
+        b"DESKTOP_INPUT": "macOS could not construct an input event for the verified QA window.",
         b"DESKTOP_CAPTURE": "macOS could not read the exact QA window. Keep screenshot protection enabled.",
         b"DESKTOP_LAYOUT_WINDOW": "The restarted QA Desktop did not open its window.",
         b"DESKTOP_LAYOUT_LAUNCHER": "The QA helper could not identify the locked Testnet4 Cube.",
@@ -538,6 +539,7 @@ def run(args, journal):
         require(seconds > 0, "DESKTOP_DEADLINE")
         drive_desktop(driver, "reopen", str(pid), str(executable), str(profile), cube_name, args.txid[:8],
                       str(seconds), expected=b"DRAFT_OPEN", pin=pin, timeout=seconds + 2)
+        require(time.monotonic() < deadline, "DESKTOP_DEADLINE")
         journal.artifact("desktop_draft_open", {"pid": pid, "txid": args.txid})
 
     def saved_signature():

@@ -50,9 +50,12 @@ macOS Keychain. Use service `io.coincube.qa.strict-restart.desktop-pin` and the
 profile-bound account printed below. Add the item in Keychain Access so the PIN
 stays out of shell history. Authorize the Keychain read for this QA item during
 setup. The profile must already contain its single ordinary Testnet4 Cube.
+For automated unlock, use an 8–80-character Cube name with ASCII letters,
+digits, spaces, periods, underscores or hyphens, such as `Sandbox Cube`.
+Run the setup command with Python 3.11.4 or later.
 
 ```sh
-PYTHONPATH=tests/e2e python3 - "$QA_PROFILE" "$QA_EMAIL" <<'PYTHON'
+PYTHONPATH=tests/e2e python3.11 - "$QA_PROFILE" "$QA_EMAIL" <<'PYTHON'
 import json
 import sys
 from pathlib import Path

@@ -11,7 +11,15 @@ fi
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 destination=$1
 build=$(mktemp -d "${TMPDIR:-/tmp}/coincube-qa-restart.XXXXXXXX")
-trap 'rm -rf -- "$build"' EXIT
+reserved_identity=
+cleanup() {
+    if [[ -n "$reserved_identity" && ! -L "$destination" ]] &&
+        [[ "$(/usr/bin/stat -f '%d:%i' "$destination" 2>/dev/null)" == "$reserved_identity" ]]; then
+        rm -rf -- "$destination"
+    fi
+    rm -rf -- "$build"
+}
+trap cleanup EXIT
 bundle="$build/helper.app"
 mkdir -p "$bundle/Contents/MacOS"
 cat > "$bundle/Contents/Info.plist" <<'PLIST'
@@ -35,7 +43,10 @@ binary="$bundle/Contents/MacOS/coincube-qa-restart"
     "$source_dir/desktop_restart.swift" -o "$binary"
 /usr/bin/codesign --sign - "$bundle"
 /usr/bin/codesign --verify --strict "$bundle"
+digest=$(/usr/bin/shasum -a 256 "$binary")
 # mkdir refuses an existing output, including one created while compiling.
 mkdir -- "$destination"
+reserved_identity=$(/usr/bin/stat -f '%d:%i' "$destination")
 /usr/bin/ditto "$bundle" "$destination"
-/usr/bin/shasum -a 256 "$destination/Contents/MacOS/coincube-qa-restart"
+reserved_identity=
+printf '%s  %s\n' "${digest%% *}" "$destination/Contents/MacOS/coincube-qa-restart"
