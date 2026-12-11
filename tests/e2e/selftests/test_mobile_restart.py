@@ -56,12 +56,15 @@ def test_connect_progress_is_bound_to_encrypted_emulator_submission():
     assert restart.session_status(wire(entry, False), entry, "40", "12345678") is False
     assert restart.session_status(wire(entry, True), entry, "40", "12345678") is True
     assert restart.session_status(wire(entry, True, recipient=b"40"), entry, "40", "12345678") is True
+    bad_recipient = wire(entry, True, recipient=b"41")
     with pytest.raises(Failed, match="SUBMISSION"):
-        restart.session_status(wire(entry, True, recipient=b"41"), entry, "40", "12345678")
+        restart.session_status(bad_recipient, entry, "40", "12345678")
+    bad_signer = wire(entry, True, signer=b"51")
     with pytest.raises(Failed, match="SUBMISSION"):
-        restart.session_status(wire(entry, True, signer=b"51"), entry, "40", "12345678")
+        restart.session_status(bad_signer, entry, "40", "12345678")
+    wrong_creator = wire(entry, True)
     with pytest.raises(Failed, match="SESSION_BINDING"):
-        restart.session_status(wire(entry, True), entry, "41", "12345678")
+        restart.session_status(wrong_creator, entry, "41", "12345678")
 
 
 @pytest.mark.parametrize("payload", [b"\x0a\x04a", b"\x80", b"\x00\x01", b"\x09"])
@@ -329,16 +332,16 @@ def test_closed_window_rejects_unsafe_or_mutated_bootstrap_lock(tmp_path, monkey
                 with restart.closed_window(args.desktop_app / "Contents/MacOS/coincube", args.profile):
                     pass
         else:
-            with pytest.raises(Failed, match="BOOTSTRAP_LOCK"):
-                with restart.closed_window(args.desktop_app / "Contents/MacOS/coincube", args.profile) as closed:
-                    if tamper == "replaced":
-                        lock_file.unlink()
-                        lock_file.write_bytes(b"")
-                        lock_file.chmod(0o600)
-                    else:
-                        parent_lock = args.profile.parent / restart.BOOTSTRAP_LOCK
-                        parent_lock.write_bytes(b"")
-                        parent_lock.chmod(0o600)
+            with restart.closed_window(args.desktop_app / "Contents/MacOS/coincube", args.profile) as closed:
+                if tamper == "replaced":
+                    lock_file.unlink()
+                    lock_file.write_bytes(b"")
+                    lock_file.chmod(0o600)
+                else:
+                    parent_lock = args.profile.parent / restart.BOOTSTRAP_LOCK
+                    parent_lock.write_bytes(b"")
+                    parent_lock.chmod(0o600)
+                with pytest.raises(Failed, match="BOOTSTRAP_LOCK"):
                     closed.check("EARLY_RESTART")
     finally:
         if held_fd is not None:
@@ -419,8 +422,9 @@ def test_review_proposal_matches_declared_descriptor_paths(multipath, input_bran
                     6: {wrong_pubkey: wrong_origin}})],
         o=[PSBTMap(), PSBTMap()],
     )
+    serialized = bad_psbt.serialize()
     with pytest.raises(Failed, match="DESCRIPTOR_SIGNER"):
-        restart.review_proposal(bad_psbt.serialize(), descriptor, args)
+        restart.review_proposal(serialized, descriptor, args)
 
 
 def test_physical_serial_rejected_before_any_adb_command(monkeypatch):
@@ -428,10 +432,14 @@ def test_physical_serial_rejected_before_any_adb_command(monkeypatch):
         pytest.fail("Physical device must not receive ADB commands")
 
     monkeypatch.setattr(restart, "android_command", unexpected)
+    args = SimpleNamespace(qa_account="qa", fingerprint="12345678")
+    emulator_binding = {
+        "version": 1, "qa_account": "qa", "signer_fingerprint": "12345678",
+        "serial": "PIXEL", "avd": "qa-avd",
+        "android_id": "a" * 16, "connect_device_id": "50",
+    }
     with pytest.raises(Failed, match="EMULATOR"):
-        restart.emulator(SimpleNamespace(qa_account="qa", fingerprint="12345678"),
-                         {"version": 1, "qa_account": "qa", "signer_fingerprint": "12345678",
-                          "serial": "PIXEL", "avd": "qa-avd", "android_id": "a" * 16, "connect_device_id": "50"})
+        restart.emulator(args, emulator_binding)
 
 
 def test_process_lookup_normalizes_mac_temporary_path_aliases(monkeypatch):
@@ -452,11 +460,14 @@ def test_emulator_rejects_a_recreated_android_instance(monkeypatch):
         return next(replies)
 
     monkeypatch.setattr(restart, "android_command", adb)
+    args = SimpleNamespace(qa_account="qa", fingerprint="12345678", adb=Path("/sdk/adb"))
+    emulator_binding = {
+        "version": 1, "qa_account": "qa", "signer_fingerprint": "12345678",
+        "serial": "emulator-5554", "avd": "qa-avd",
+        "android_id": "a" * 16, "connect_device_id": "50",
+    }
     with pytest.raises(Failed, match="EMULATOR_INSTANCE"):
-        restart.emulator(SimpleNamespace(qa_account="qa", fingerprint="12345678", adb=Path("/sdk/adb")),
-                         {"version": 1, "qa_account": "qa", "signer_fingerprint": "12345678",
-                          "serial": "emulator-5554", "avd": "qa-avd", "android_id": "a" * 16,
-                          "connect_device_id": "50"})
+        restart.emulator(args, emulator_binding)
 
 
 def test_recovery_changes_only_the_expected_partial_signature(monkeypatch):
