@@ -101,6 +101,13 @@ fn notice_field(english: &str) -> Cow<'_, str> {
             ));
         }
     }
+    if let Some(detail) = english.strip_prefix("Unexpected error: ") {
+        return Cow::Owned(format!(
+            "{} {}",
+            copy("Unexpected error:"),
+            notice_value(detail)
+        ));
+    }
     notice_value(english)
 }
 
@@ -308,6 +315,17 @@ mod tests {
             assert_eq!(
                 notice("SDK diagnostic 0x019af".into()),
                 "SDK diagnostic 0x019af"
+            );
+            assert_eq!(
+                notice(
+                    "Unexpected error: Bitcoin Blake2b is disabled. Check App preferences before reopening this Cube."
+                        .into()
+                ),
+                "Error inesperado: Bitcoin Blake2b está desactivado. Revisa Preferencias de la aplicación antes de volver a abrir este Cube."
+            );
+            assert_eq!(
+                notice("Unexpected error: raw diagnostic".into()),
+                "Error inesperado: raw diagnostic"
             );
         });
         assert_eq!(notice(error.to_owned()), error);

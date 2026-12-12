@@ -4246,13 +4246,24 @@ mod bootstrap_backend_selection_tests {
             if error.to_string() == original));
         // Capability revocation may install a more specific refusal afterwards.
         let disabled =
-            "Bitcoin Blake2b is disabled. Check Global Settings before reopening this Cube.";
+            "Bitcoin Blake2b is disabled. Check App preferences before reopening this Cube.";
         loader.fail(Error::Unexpected(disabled.into()));
         let task = loader.update(Message::View(ViewMessage::Retry));
         assert_eq!(task.units(), 0);
         assert!(loader.fork_session_revoked);
         assert!(matches!(&loader.step, Step::Error(error)
             if error.to_string() == format!("Unexpected error: {disabled}")));
+        let rendered_es =
+            coincube_ui::locale::render_in(coincube_ui::locale::Language::Spanish, || {
+                coincube_ui::locale::notice(match &loader.step {
+                    Step::Error(error) => error.to_string(),
+                    _ => unreachable!("loader must be in Step::Error"),
+                })
+            });
+        assert_eq!(
+            rendered_es,
+            "Error inesperado: Bitcoin Blake2b está desactivado. Revisa Preferencias de la aplicación antes de volver a abrir este Cube."
+        );
         std::fs::remove_dir_all(root.path()).unwrap();
     }
 

@@ -217,8 +217,8 @@ fn legacy_duress_route_and_sheet_selection_respect_gate() {
             pane_id,
             pane::Message::tab(
                 tab_id,
-                tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Duress),
+                tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                    crate::app::menu::ConnectSubMenu::Duress,
                 ))),
             ),
         )));
@@ -302,8 +302,8 @@ fn legacy_duress_route_and_sheet_selection_respect_gate() {
             pane_id,
             pane::Message::tab(
                 tab_id,
-                tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Duress),
+                tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                    crate::app::menu::ConnectSubMenu::Duress,
                 ))),
             ),
         )));
@@ -420,8 +420,8 @@ fn launcher_connect_entry(gui: &mut GUI, pane_id: pane_grid::Pane, tab_id: usize
         pane_id,
         pane::Message::tab(
             tab_id,
-            tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+            tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                crate::app::menu::ConnectSubMenu::Overview,
             ))),
         ),
     )));
@@ -429,7 +429,13 @@ fn launcher_connect_entry(gui: &mut GUI, pane_id: pane_grid::Pane, tab_id: usize
 
 fn home_section(gui: &GUI, pane_id: pane_grid::Pane) -> String {
     match &gui.panes.get(pane_id).unwrap().tabs[0].state {
-        tab::State::Home(home) => format!("{:?}", home.active_section),
+        tab::State::Home(home) => {
+            if home.showing_create_journey() {
+                "CreateJourney".into()
+            } else {
+                "Cubes".into()
+            }
+        }
         _ => "not Home".into(),
     }
 }
@@ -561,21 +567,30 @@ fn probe_p1_launcher_open_plan_billing_keeps_background() {
         launcher_connect_entry(&mut gui, pane_id, tab_id);
         assert!(gui.connect_sheet.is_some());
         let before = home_section(&gui, pane_id);
+        assert_eq!(before, "Cubes", "origin tab must start on the Launcher");
         drop(
             gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
                 view::ConnectAccountMessage::OpenPlanBilling,
             ))),
         );
+        assert_eq!(
+            gui.connect_sheet.as_ref().map(|sheet| sheet.page),
+            Some(ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling)),
+            "OpenPlanBilling must navigate the Connect sheet to Plan & Billing"
+        );
+        assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
         let after = home_section(&gui, pane_id);
+        assert_eq!(
+            after, "Cubes",
+            "Launcher background changed after OpenPlanBilling (was {before}, now {after})"
+        );
         drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
+        assert!(gui.connect_sheet.is_none());
+        assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
         let closed = home_section(&gui, pane_id);
-        println!("P1 before={before} after_cta={after} after_close={closed}");
-        assert!(
-            !after.starts_with("Connect"),
-            "Launcher background navigated to {} (was {}); after Close: {}",
-            after,
-            before,
-            closed
+        assert_eq!(
+            closed, "Cubes",
+            "Launcher background changed after Close (was {before}, now {closed})"
         );
     });
 }
@@ -590,19 +605,32 @@ fn probe_p1b_launcher_renew_current_plan_keeps_background() {
         let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
         sign_in_home(&mut gui, pane_id);
         launcher_connect_entry(&mut gui, pane_id, tab_id);
+        assert!(gui.connect_sheet.is_some());
         let before = home_section(&gui, pane_id);
+        assert_eq!(before, "Cubes", "origin tab must start on the Launcher");
         drop(
             gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
                 view::ConnectAccountMessage::RenewCurrentPlan,
             ))),
         );
+        assert_eq!(
+            gui.connect_sheet.as_ref().map(|sheet| sheet.page),
+            Some(ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling)),
+            "RenewCurrentPlan must navigate the Connect sheet to Plan & Billing"
+        );
+        assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
         let after = home_section(&gui, pane_id);
-        println!("P1b before={before} after_cta={after}");
-        assert!(
-            !after.starts_with("Connect"),
-            "Launcher background navigated to {} (was {})",
-            after,
-            before
+        assert_eq!(
+            after, "Cubes",
+            "Launcher background changed after RenewCurrentPlan (was {before}, now {after})"
+        );
+        drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
+        assert!(gui.connect_sheet.is_none());
+        assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
+        let closed = home_section(&gui, pane_id);
+        assert_eq!(
+            closed, "Cubes",
+            "Launcher background changed after Close (was {before}, now {closed})"
         );
     });
 }
@@ -981,7 +1009,7 @@ fn drive_p4_sign_in_navigation(
                     inner.as_ref(),
                     tab::Message::Run(AppMessage::View(view::Message::OpenConnectSignIn))
                         | tab::Message::Launch(home::Message::View(
-                            home::ViewMessage::GoToSection(_)
+                            home::ViewMessage::OpenConnect(_) | home::ViewMessage::FocusLauncher
                         ))
                 ),
                 _ => false,
@@ -1183,5 +1211,73 @@ fn probe_p5_capture_compact_composed_sheet() {
             ),
         )));
         capture(&gui, "cube-signed-in-account");
+    });
+}
+
+/// Opening App preferences from Home's unavailable-network screen records that
+/// button's focusable ID so closing returns focus to it, and falls back to the
+/// Launcher's settings control if the screen changes behind the sheet.
+#[test]
+fn probe_network_unavailable_preferences_focus_origin_and_replacement() {
+    with_runtime("pr361-net-unavail-prefs-focus", |path, _| {
+        let root = CoincubeDirectory::new(path.to_path_buf());
+        let mut gui = launcher_gui(&root);
+        let pane_id = gui.focus.unwrap();
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+        // Put the Home tab on Bitcoin Blake2b while unavailable so it mounts
+        // `network_unavailable_view`.
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            home.set_network_for_test(crate::chain::ChainId::BitcoinBlake2b);
+        }
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
+            ),
+        )));
+        let sheet = gui
+            .preferences_sheet
+            .as_ref()
+            .expect("App preferences sheet must open from unavailable-network screen");
+        let expected_unavail =
+            iced::advanced::widget::Id::new(home::NETWORK_UNAVAILABLE_PREFERENCES_ID);
+        assert_eq!(sheet.origin.focus, Some(expected_unavail.clone()));
+        assert_eq!(
+            gui.preferences_return_focus(&sheet.origin),
+            Some(expected_unavail.clone())
+        );
+
+        // Close without changing network availability: focus returns to the
+        // mounted unavailable-network preferences button.
+        drop(gui.update(Message::PreferencesSheet(
+            preferences_view::Message::Action(preferences_view::Action::Close),
+        )));
+        assert!(gui.preferences_sheet.is_none());
+        assert_focus_target_mounted(&gui, expected_unavail.clone());
+
+        // Reopen from unavailable-network, then replace the background screen
+        // with the Launcher (simulating enabling the chain / returning to
+        // Bitcoin before closing): return focus resolves to the mounted
+        // Launcher settings button.
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
+            ),
+        )));
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            home.set_network_for_test(crate::chain::ChainId::Bitcoin);
+        }
+        let expected_launcher =
+            iced::advanced::widget::Id::new("tenshu.launcher.catalog:control:settings");
+        let return_target =
+            gui.preferences_return_focus(&gui.preferences_sheet.as_ref().unwrap().origin);
+        assert_eq!(return_target, Some(expected_launcher.clone()));
+        drop(gui.update(Message::PreferencesSheet(
+            preferences_view::Message::Action(preferences_view::Action::Close),
+        )));
+        assert_focus_target_mounted(&gui, expected_launcher);
     });
 }

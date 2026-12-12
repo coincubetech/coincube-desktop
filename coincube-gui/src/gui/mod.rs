@@ -1331,7 +1331,6 @@ fn route_guarded_tab_result(
                 pane::Message::tab(tab_id, tab::Message::OpenAppPreferences(source)),
             );
         }
-        tab::Message::GlobalSettingsChanged => pane::ViewMessage::GlobalSettingsChanged,
         tab::Message::ConnectSignedIn => pane::ViewMessage::ConnectSignedIn,
         message => return Message::Pane(pane_id, pane::Message::tab(tab_id, message)),
     };
@@ -1945,13 +1944,30 @@ impl GUI {
         };
         self.publish_preferences_sheet();
         if self.overlay_origin_is_current(&sheet.origin) {
-            if let Some(focus) = sheet.origin.focus {
+            if let Some(focus) = self.preferences_return_focus(&sheet.origin) {
                 return iced_runtime::task::widget(
                     iced::advanced::widget::operation::focusable::focus(focus),
                 );
             }
         }
         Task::none()
+    }
+
+    fn preferences_return_focus(
+        &self,
+        origin: &OverlayOrigin,
+    ) -> Option<iced::advanced::widget::Id> {
+        let saved = origin.focus.as_ref()?;
+        let tab = self
+            .panes
+            .get(origin.pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == origin.tab_id)?;
+        match &tab.state {
+            tab::State::Home(home) => home.preferences_sheet_return_id(saved),
+            _ => Some(saved.clone()),
+        }
     }
 
     fn close_connect_sheet(&mut self) -> Task<Message> {
@@ -1963,6 +1979,15 @@ impl GUI {
             ConnectSheetPage::Sections(ConnectSheetSection::Duress)
         ) {
             self.scrub_connect_sheet_duress(&sheet.origin);
+        }
+        if let Some(tab) = self.panes.get_mut(sheet.origin.pane).and_then(|pane| {
+            pane.tabs
+                .iter_mut()
+                .find(|tab| tab.id == sheet.origin.tab_id)
+        }) {
+            if let tab::State::Home(home) = &mut tab.state {
+                home.leave_recovery_services();
+            }
         }
         if self.overlay_origin_is_current(&sheet.origin) {
             if let Some(focus) = self.connect_return_focus(&sheet.origin) {
@@ -2288,7 +2313,15 @@ impl GUI {
         };
         let (task, app) = {
             let (account, app) = match &mut tab.state {
-                tab::State::Home(home) => (&mut home.connect_account, false),
+                tab::State::Home(home) => {
+                    if !matches!(
+                        section,
+                        ConnectSheetSection::Account | ConnectSheetSection::RecoveryServices
+                    ) {
+                        home.leave_recovery_services();
+                    }
+                    (&mut home.connect_account, false)
+                }
                 tab::State::App(app) => (app.connect_sheet_account_mut(), true),
                 _ => return Task::none(),
             };
@@ -3794,10 +3827,13 @@ impl GUI {
     ) -> Task<Message> {
         let Some(origin_focus) = self
             .panes
-            .get(pane_id)
-            .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
-            .and_then(|tab| match &tab.state {
-                tab::State::Home(home) => Some(home.connect_sheet_origin_id()),
+            .get_mut(pane_id)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+            .and_then(|tab| match &mut tab.state {
+                tab::State::Home(home) => {
+                    home.prepare_for_connect_sheet();
+                    Some(home.connect_sheet_origin_id())
+                }
                 _ => None,
             })
         else {
@@ -3850,10 +3886,22 @@ impl GUI {
         if current_source != Some(source) {
             return Task::none();
         }
-        let focus = Some(iced::advanced::widget::Id::new(match source {
-            tab::PreferencesSource::Home => "tenshu.launcher.catalog:control:settings",
-            tab::PreferencesSource::App(_) => crate::app::view::nav::shell::APP_PREFERENCES_ID,
-        }));
+        let focus = Some(match source {
+            tab::PreferencesSource::Home => self
+                .panes
+                .get(pane_id)
+                .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
+                .and_then(|tab| match &tab.state {
+                    tab::State::Home(home) => Some(home.preferences_sheet_origin_id()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    iced::advanced::widget::Id::new("tenshu.launcher.catalog:control:settings")
+                }),
+            tab::PreferencesSource::App(_) => {
+                iced::advanced::widget::Id::new(crate::app::view::nav::shell::APP_PREFERENCES_ID)
+            }
+        });
         let Some(origin) = self.overlay_origin(focus) else {
             return Task::none();
         };
@@ -3869,9 +3917,32 @@ impl GUI {
         });
         self.connect_sheet = None;
         self.publish_preferences_sheet();
-        iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
-            iced::advanced::widget::Id::new("tenshu.preferences.close"),
-        ))
+        let recheck = if matches!(source, tab::PreferencesSource::Home) {
+            self.panes
+                .get_mut(pane_id)
+                .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+                .and_then(|tab| match &mut tab.state {
+                    tab::State::Home(home) => home.recheck_global_feature_if_needed().map(|task| {
+                        task.map(move |message| {
+                            Message::Pane(
+                                pane_id,
+                                pane::Message::tab(tab_id, tab::Message::Launch(message)),
+                            )
+                        })
+                    }),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let focus =
+            iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+                iced::advanced::widget::Id::new("tenshu.preferences.close"),
+            ));
+        match recheck {
+            Some(recheck) => Task::batch([focus, recheck]),
+            None => focus,
+        }
     }
 
     fn handle_duress_lock(
@@ -4578,9 +4649,6 @@ impl GUI {
                 instant,
                 res,
             )) => self.apply_fiat_currencies_result(pane_id, tab_id, source, instant, res),
-            Message::Pane(_, pane::Message::View(pane::ViewMessage::GlobalSettingsChanged)) => {
-                self.reload_all_global_settings()
-            }
             // A Home sign-in re-checks the Connect session of every open Cube,
             // in every pane: a split-off Cube is still an open Cube. Each Init
             // re-enters `update`, so it may adopt the verified sibling client.
@@ -4641,20 +4709,17 @@ impl GUI {
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
                     inner.as_ref(),
-                    tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                        home::HomeSection::Connect(
-                            crate::app::menu::ConnectSubMenu::Overview
-                                | crate::app::menu::ConnectSubMenu::PlanBilling
-                                | crate::app::menu::ConnectSubMenu::Security
-                                | crate::app::menu::ConnectSubMenu::Duress
-                                | crate::app::menu::ConnectSubMenu::Contacts
-                        )
+                    tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                        crate::app::menu::ConnectSubMenu::Overview
+                            | crate::app::menu::ConnectSubMenu::PlanBilling
+                            | crate::app::menu::ConnectSubMenu::Security
+                            | crate::app::menu::ConnectSubMenu::Duress
+                            | crate::app::menu::ConnectSubMenu::Contacts
                     )))
                 ) =>
             {
-                let tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                    home::HomeSection::Connect(sub),
-                ))) = *inner
+                let tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(sub))) =
+                    *inner
                 else {
                     unreachable!();
                 };
@@ -5646,10 +5711,8 @@ mod app_preferences_sheet_tests {
                     pane_id,
                     pane::Message::tab(
                         tab_id,
-                        tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                            home::HomeSection::Connect(
-                                crate::app::menu::ConnectSubMenu::PlanBilling,
-                            ),
+                        tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                            crate::app::menu::ConnectSubMenu::PlanBilling,
                         ))),
                     ),
                 )));
@@ -5660,9 +5723,10 @@ mod app_preferences_sheet_tests {
                 );
                 assert!(gui.overlay_origin_is_current(&sheet.origin));
                 assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
-                assert!(matches!(&gui.panes.get(pane_id).unwrap().tabs[0].state,
-                    tab::State::Home(home) if !matches!(home.active_section,
-                        home::HomeSection::Connect(_))));
+                assert!(matches!(
+                    &gui.panes.get(pane_id).unwrap().tabs[0].state,
+                    tab::State::Home(_)
+                ));
 
                 drop(
                     gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
@@ -5722,8 +5786,8 @@ mod app_preferences_sheet_tests {
             pane_id,
             pane::Message::tab(
                 tab_id,
-                tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+                tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                    crate::app::menu::ConnectSubMenu::Overview,
                 ))),
             ),
         )));
@@ -5779,8 +5843,8 @@ mod app_preferences_sheet_tests {
                     pane_id,
                     pane::Message::tab(
                         tab_id,
-                        tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                            home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+                        tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                            crate::app::menu::ConnectSubMenu::Overview,
                         ))),
                     ),
                 )));
@@ -6413,7 +6477,12 @@ mod app_preferences_sheet_tests {
         let tab::State::Home(home) = &mut tab.state else {
             panic!("the launcher starts as Home");
         };
-        home.active_section = home::HomeSection::RecoverVault;
+        drop(home.update(home::Message::Checked {
+            for_chain: crate::chain::ChainId::Bitcoin,
+            res: Ok(home::State::NoCube { create_cube: false }),
+        }));
+        drop(home.update(home::Message::View(home::ViewMessage::ShowRestoreHub)));
+        assert!(home.showing_restore_hub());
 
         let request = gui.preferences.begin_initialize().unwrap();
         let receipt = GlobalSettings::load_or_initialize_preferences(&root).unwrap();
@@ -6421,7 +6490,7 @@ mod app_preferences_sheet_tests {
         let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
             panic!("refresh replaced Home");
         };
-        assert_eq!(home.active_section, home::HomeSection::RecoverVault);
+        assert!(home.showing_restore_hub());
 
         for change in [PreferenceChange::LauncherStyle(LauncherStyle::List)] {
             let request = gui.preferences.begin_save(change).unwrap();
@@ -6430,7 +6499,7 @@ mod app_preferences_sheet_tests {
             let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
                 panic!("display edit replaced Home");
             };
-            assert_eq!(home.active_section, home::HomeSection::RecoverVault);
+            assert!(home.showing_restore_hub());
         }
         drop(gui);
         std::fs::remove_dir_all(path).ok();

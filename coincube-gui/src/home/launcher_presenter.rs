@@ -845,7 +845,7 @@ fn floor_details<'a>(
     // macOS 14 and a passkey Cube: the reason, then Restore where Open was.
     let refusal = platform_refusal(row);
     let (primary_label, primary_message) = match &refusal {
-        Some((_, restore)) => (localized_copy(RESTORE_FROM_RECOVERY_KIT), restore.clone()),
+        Some((_, restore)) => (RESTORE_FROM_RECOVERY_KIT, restore.clone()),
         None => ("Open", ViewMessage::RunFloorCatalog(row.key.clone())),
     };
     let facts = facts.push(refusal.map(|(message, _)| message));
@@ -4218,6 +4218,71 @@ mod tests {
                 assert!(mounted.has_focus(launcher_catalog::select_id(&peer)));
                 // A ghost has no Open, rename or local delete.
                 assert!(!mounted.contains("Next step"));
+            }
+        }
+    }
+
+    #[test]
+    fn ghost_details_localizes_primary_and_phrase_actions_in_spanish() {
+        use coincube_ui::locale::{render_in, Language};
+
+        let restorable = ghost_fixture("kit", "Passkey", true);
+        let nokit = ghost_fixture("nokit", "Old laptop", false);
+        let mut blake2b = ghost_fixture("b2b", "Blake2b cube", false);
+        blake2b.network = crate::app::settings::network_to_api_string(ChainId::BitcoinBlake2b);
+
+        for (case, cube, chain, expected, absent) in [
+            (
+                "connect-kit-ghost",
+                &restorable,
+                ChainId::Bitcoin,
+                vec!["Restaurar en este dispositivo"],
+                vec!["Restore to this device"],
+            ),
+            (
+                "no-kit-ghost",
+                &nokit,
+                ChainId::Bitcoin,
+                vec![
+                    "Restaurar desde archivo .cubekit…",
+                    "Importar con frase de recuperación…",
+                ],
+                vec![
+                    "Restore from .cubekit file…",
+                    "Import with recovery phrase…",
+                ],
+            ),
+            (
+                "blake2b-ghost",
+                &blake2b,
+                ChainId::BitcoinBlake2b,
+                vec!["Importar con frase de recuperación…"],
+                vec!["Import with recovery phrase…"],
+            ),
+        ] {
+            let mounted = capture::inspect(
+                "ghost-details-es",
+                render_in(Language::Spanish, || ghost_details(cube, chain, false)),
+                (480, 640),
+                "dark",
+                theme::Theme::dark(),
+            );
+            // Name the fixture case rather than cube.uuid in assertion output.
+            for label in expected {
+                assert!(
+                    mounted.contains(label),
+                    "{}: missing Spanish label {:?}",
+                    case,
+                    label
+                );
+            }
+            for raw in absent {
+                assert!(
+                    !mounted.contains(raw),
+                    "{}: raw English label {:?} leaked in Spanish",
+                    case,
+                    raw
+                );
             }
         }
     }
