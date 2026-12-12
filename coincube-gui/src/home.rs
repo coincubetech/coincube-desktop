@@ -3535,6 +3535,14 @@ impl Home {
         bip39::Mnemonic::parse_in(bip39::Language::English, words.as_str())
     }
 
+    fn ghost_unverifiable_copy(name: &str) -> String {
+        localized_format!(
+            "Connect has no registered key for {}, so it can't verify this phrase matches it.",
+            "Connect no tiene una clave registrada para {}, por lo que no puede verificar que esta frase coincida.",
+            catalog_display_name(name)
+        )
+    }
+
     /// Step 1 of recovery-phrase restore: validate the 12 words (plus ghost
     /// identity or local duplicate/limit checks) before asking for a PIN.
     fn verify_recovery_phrase(&mut self) -> Task<Message> {
@@ -3554,14 +3562,24 @@ impl Home {
         };
 
         if let Some(ghost) = &self.ghost_import {
-            if let Err(e) = self
+            match self
                 .ghost_still_registered(ghost)
                 .and_then(|()| ghost_import_identity(ghost, self.network, &mnemonic))
             {
-                self.error = None;
-                self.restore_existing = None;
-                self.restore_phrase_error = Some(Box::new((e, None)));
-                return Task::none();
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    self.error = None;
+                    self.restore_existing = None;
+                    self.restore_phrase_error =
+                        Some(Box::new((Self::ghost_unverifiable_copy(&ghost.name), None)));
+                    return Task::none();
+                }
+                Err(e) => {
+                    self.error = None;
+                    self.restore_existing = None;
+                    self.restore_phrase_error = Some(Box::new((e, None)));
+                    return Task::none();
+                }
             }
         } else if self.showing_local_restore() {
             if let Err(task) = self.check_local_phrase_restore(&mnemonic) {
@@ -3662,7 +3680,18 @@ impl Home {
                 .ghost_still_registered(ghost)
                 .and_then(|()| ghost_import_identity(ghost, network, &mnemonic))
             {
-                Ok(id) => id,
+                Ok(Some(id)) => Some(id),
+                Ok(None) => {
+                    self.creating_cube = false;
+                    self.create_cube_pin = pin_input::PinInput::new();
+                    self.create_cube_pin_confirm = pin_input::PinInput::new();
+                    self.error = None;
+                    self.restore_existing = None;
+                    self.restore_phrase_error =
+                        Some(Box::new((Self::ghost_unverifiable_copy(&ghost.name), None)));
+                    self.recovery_step = RecoveryStep::Phrase;
+                    return Task::none();
+                }
                 Err(e) => {
                     self.creating_cube = false;
                     self.error = Some(e);
@@ -8220,7 +8249,7 @@ fn create_cube_auth_fields<'a>(
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .push(icon::check_icon().style(theme::text::success))
-                .push(p2_regular("PINs match").style(theme::text::success))
+                .push(p2_regular(localized_copy("PINs match")).style(theme::text::success))
                 .into(),
             CreatePinMatch::Pending => Space::new().into(),
         };
@@ -8857,13 +8886,16 @@ impl Home {
             )
         });
 
-        let subtitle = if self.ghost_import.is_some() {
-            localized_copy(
+        let subtitle = match &self.ghost_import {
+            Some(ghost) if ghost.encryption_pubkey.is_some() => localized_copy(
                 "Enter the 12-word recovery phrase for this Cube. We'll verify it matches \
                  Connect before you set a PIN on this device.",
-            )
-        } else {
-            localized_copy(LOCAL_RESTORE_SCOPE)
+            ),
+            Some(_) => localized_copy(
+                "Connect has no registered key for this Cube, so it can't verify that a \
+                 recovery phrase belongs to it.",
+            ),
+            None => localized_copy(LOCAL_RESTORE_SCOPE),
         };
 
         Column::new()
@@ -8892,8 +8924,20 @@ impl Home {
         let blocker = recovery_phrase_blocker(&self.recovery_words);
         let inline = if self.restore_existing.is_some() {
             Some(localized_copy("Already on this device").to_string())
-        } else if self.restore_phrase_error.is_some() {
-            Some(localized_copy("Check the words above").to_string())
+        } else if let Some((msg, idx)) = self.restore_phrase_error.as_deref() {
+            let unverified_ghost = idx.is_none()
+                && self.ghost_import.as_ref().is_some_and(|ghost| {
+                    ghost.encryption_pubkey.is_none()
+                        && msg == &Self::ghost_unverifiable_copy(&ghost.name)
+                });
+            Some(
+                localized_copy(if unverified_ghost {
+                    "Can't verify with Connect"
+                } else {
+                    "Check the words above"
+                })
+                .to_string(),
+            )
         } else {
             None
         };
@@ -8962,12 +9006,12 @@ impl Home {
 
         let network = launcher_chrome::network_name(self.network);
         let verified_text = match &self.ghost_import {
-            Some(ghost) => localized_format!(
+            Some(ghost) if ghost.encryption_pubkey.is_some() => localized_format!(
                 "Recovery phrase verified · Matches \"{}\"",
                 "Frase de recuperación verificada · Coincide con \"{}\"",
                 catalog_display_name(&ghost.name)
             ),
-            None => localized_format!(
+            _ => localized_format!(
                 "Recovery phrase verified · Ready to restore on {}",
                 "Frase de recuperación verificada · Listo para restaurar en {}",
                 network
@@ -13515,6 +13559,135 @@ mod tests {
         assert_eq!(
             home.ghost_claim.as_ref().map(|(id, _)| id.as_str()),
             Some(uuid)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ghost_without_encryption_pubkey_refuses_to_advance_or_claim_match() {
+        let phrase = abandon_phrase();
+        let uuid = "7f1c7a3e-2b4d-4c8e-9a10-3f2e1d0c9b8b";
+        let mut home = home();
+        let mut ghost = remote_cube(uuid, "Old laptop", Network::Bitcoin);
+        ghost.encryption_pubkey = None;
+        home.remote_cubes = vec![ghost];
+
+        let _ = home.update(Message::View(ViewMessage::ImportGhostWithPhrase(
+            uuid.into(),
+        )));
+        assert!(matches!(home.state, State::RecoveryInput));
+        assert_eq!(home.recovery_step, RecoveryStep::Phrase);
+
+        // Step 1 copy does not promise Connect verification when Connect has no key.
+        let step1 = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(
+            !step1
+                .iter()
+                .any(|l| l.contains("We'll verify it matches Connect")),
+            "should not promise Connect verification: {:?}",
+            step1
+        );
+        assert!(
+            step1
+                .iter()
+                .any(|l| l.contains("Connect has no registered key for this Cube")),
+            "missing no-key explanation: {:?}",
+            step1
+        );
+
+        // A valid phrase does NOT advance to the PIN step when Connect has no key.
+        for (index, word) in phrase.words().enumerate() {
+            home.recovery_words[index] = zeroize::Zeroizing::new(word.to_string());
+        }
+        let _ = home.update(Message::View(ViewMessage::VerifyRecoveryPhrase));
+        assert_eq!(
+            home.recovery_step,
+            RecoveryStep::Phrase,
+            "must not advance to PIN step on Ok(None)"
+        );
+        let (msg, idx) = home
+            .restore_phrase_error
+            .as_deref()
+            .expect("inline error should explain Connect cannot verify the phrase");
+        assert!(idx.is_none());
+        assert!(
+            msg.contains("Old laptop") && msg.contains("no registered key"),
+            "{}",
+            msg
+        );
+        assert_eq!(home.recovery_words[0].as_str(), "abandon");
+        let after_verify = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(
+            after_verify
+                .iter()
+                .any(|l| l.contains("Can't verify with Connect")),
+            "{:?}",
+            after_verify
+        );
+
+        // Even if the secure step view is rendered directly, it never claims a match.
+        let secure_labels = restore_frame::rendered_labels(home.recovery_secure_step_view()).await;
+        assert!(
+            !secure_labels.iter().any(|l| l.contains("Matches")),
+            "must not claim phrase matches ghost without registered key: {:?}",
+            secure_labels
+        );
+
+        // Direct submit also refuses to mint a duplicate Cube and returns to Phrase.
+        home.recovery_step = RecoveryStep::Secure;
+        type_restore_pin(&mut home, "1234");
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(!home.creating_cube);
+        assert!(home.ghost_claim.is_none());
+        assert!(home.pending_cube_id.is_none());
+        assert_eq!(home.recovery_step, RecoveryStep::Phrase);
+        assert!(!home.create_cube_pin.is_complete());
+        assert!(!home.create_cube_pin_confirm.is_complete());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pins_match_status_is_localized_in_spanish_for_create_and_recovery() {
+        use coincube_ui::locale::{render_in, Language};
+
+        // Recovery Step 2
+        let mut recovery = home();
+        recovery.state = State::NoCube { create_cube: false };
+        let _ = recovery.update(Message::View(ViewMessage::RestoreFromPhrase));
+        type_phrase(&mut recovery, LOCAL_RESTORE_PHRASE);
+        let _ = recovery.update(Message::View(ViewMessage::VerifyRecoveryPhrase));
+        assert_eq!(recovery.recovery_step, RecoveryStep::Secure);
+        type_restore_pin(&mut recovery, "1234");
+        let recovery_labels = restore_frame::rendered_labels(render_in(Language::Spanish, || {
+            recovery.recovery_secure_step_view()
+        }))
+        .await;
+        assert!(
+            recovery_labels.iter().any(|l| l == "Los PIN coinciden"),
+            "missing Spanish PINs match in recovery: {:?}",
+            recovery_labels
+        );
+        assert!(
+            !recovery_labels.iter().any(|l| l == "PINs match"),
+            "raw English PINs match leaked in recovery: {:?}",
+            recovery_labels
+        );
+
+        // Create Cube form
+        let mut create = home();
+        create.state = State::NoCube { create_cube: true };
+        type_restore_pin(&mut create, "1234");
+        let create_labels = restore_frame::rendered_labels(render_in(Language::Spanish, || {
+            create.create_journey_frame()
+        }))
+        .await;
+        assert!(
+            create_labels.iter().any(|l| l == "Los PIN coinciden"),
+            "missing Spanish PINs match in create form: {:?}",
+            create_labels
+        );
+        assert!(
+            !create_labels.iter().any(|l| l == "PINs match"),
+            "raw English PINs match leaked in create form: {:?}",
+            create_labels
         );
     }
 

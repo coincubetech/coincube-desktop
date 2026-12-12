@@ -787,7 +787,7 @@ pub(crate) fn unlock_face_body<'a, M: 'a>(
 
 /// `.btn.primary`: 36px, 16px sides, 14px medium on the accent fill.
 fn face_primary<'a>(id: Id, label: &'static str, message: ViewMessage) -> Element<'a, ViewMessage> {
-    Action::new(id, face_button_label(label), focus)
+    Action::new(id, face_button_label(localized_copy(label)), focus)
         .height(Length::Fixed(36.0))
         .padding([0.0, 16.0])
         .style(face_primary_style)
@@ -845,7 +845,7 @@ fn floor_details<'a>(
     // macOS 14 and a passkey Cube: the reason, then Restore where Open was.
     let refusal = platform_refusal(row);
     let (primary_label, primary_message) = match &refusal {
-        Some((_, restore)) => (localized_copy(RESTORE_FROM_RECOVERY_KIT), restore.clone()),
+        Some((_, restore)) => (RESTORE_FROM_RECOVERY_KIT, restore.clone()),
         None => ("Open", ViewMessage::RunFloorCatalog(row.key.clone())),
     };
     let facts = facts.push(refusal.map(|(message, _)| message));
@@ -1024,7 +1024,7 @@ fn ghost_details<'a>(
                     .push(
                         Action::new(
                             launcher_catalog::details_phrase_id(&key),
-                            face_button_label("Import with recovery phrase…"),
+                            face_button_label(localized_copy("Import with recovery phrase…")),
                             focus,
                         )
                         .height(Length::Fixed(36.0))
@@ -1045,7 +1045,7 @@ fn ghost_details<'a>(
             .push(
                 Action::new(
                     launcher_catalog::details_open_id(&key),
-                    face_button_label("Import with recovery phrase…"),
+                    face_button_label(localized_copy("Import with recovery phrase…")),
                     focus,
                 )
                 .height(Length::Fixed(36.0))
@@ -4179,6 +4179,67 @@ mod tests {
                 assert!(mounted.has_focus(launcher_catalog::select_id(&peer)));
                 // A ghost has no Open, rename or local delete.
                 assert!(!mounted.contains("Next step"));
+            }
+        }
+    }
+
+    #[test]
+    fn ghost_details_localizes_primary_and_phrase_actions_in_spanish() {
+        use coincube_ui::locale::{render_in, Language};
+
+        let restorable = ghost_fixture("kit", "Passkey", true);
+        let nokit = ghost_fixture("nokit", "Old laptop", false);
+        let mut blake2b = ghost_fixture("b2b", "Blake2b cube", false);
+        blake2b.network = crate::app::settings::network_to_api_string(ChainId::BitcoinBlake2b);
+
+        for (cube, chain, expected, absent) in [
+            (
+                &restorable,
+                ChainId::Bitcoin,
+                vec!["Restaurar en este dispositivo"],
+                vec!["Restore to this device"],
+            ),
+            (
+                &nokit,
+                ChainId::Bitcoin,
+                vec![
+                    "Restaurar desde archivo .cubekit…",
+                    "Importar con frase de recuperación…",
+                ],
+                vec![
+                    "Restore from .cubekit file…",
+                    "Import with recovery phrase…",
+                ],
+            ),
+            (
+                &blake2b,
+                ChainId::BitcoinBlake2b,
+                vec!["Importar con frase de recuperación…"],
+                vec!["Import with recovery phrase…"],
+            ),
+        ] {
+            let mounted = capture::inspect(
+                "ghost-details-es",
+                render_in(Language::Spanish, || ghost_details(cube, chain, false)),
+                (480, 640),
+                "dark",
+                theme::Theme::dark(),
+            );
+            for label in expected {
+                assert!(
+                    mounted.contains(label),
+                    "{}: missing Spanish label {:?}",
+                    cube.uuid,
+                    label
+                );
+            }
+            for raw in absent {
+                assert!(
+                    !mounted.contains(raw),
+                    "{}: raw English label {:?} leaked in Spanish",
+                    cube.uuid,
+                    raw
+                );
             }
         }
     }
