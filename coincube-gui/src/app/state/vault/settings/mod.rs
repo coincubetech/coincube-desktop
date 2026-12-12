@@ -162,10 +162,21 @@ impl State for SettingsState {
             Message::DeviceRegistered { .. }
                 | Message::WalletUpdated(_)
                 | Message::View(view::Message::Close)
-                | Message::View(view::Message::ImportExport(ImportExportMessage::Close))
+                | Message::View(view::Message::ImportExport(
+                    ImportExportMessage::Close
+                        | ImportExportMessage::Path(None)
+                        | ImportExportMessage::UserStop
+                        | ImportExportMessage::TimedOut
+                ))
                 | Message::View(view::Message::Settings(
                     view::SettingsMessage::CancelDescriptorCopy
                         | view::SettingsMessage::CancelPlaintextDescriptorExport
+                        | view::SettingsMessage::ImportExport(
+                            ImportExportMessage::Close
+                                | ImportExportMessage::Path(None)
+                                | ImportExportMessage::UserStop
+                                | ImportExportMessage::TimedOut
+                        )
                         | view::SettingsMessage::NodeSettings(
                             view::NodeSettingsMessage::CancelFlavorSwitch
                                 | view::NodeSettingsMessage::CancelSwitchDiscardingScan
@@ -416,6 +427,9 @@ impl State for ImportExportSettingsState {
 
     fn interrupt(&mut self) {
         self.plaintext_export_review = false;
+        if let Some(modal) = &mut self.modal {
+            modal.stop(crate::export::ImportExportState::Aborted);
+        }
         self.modal = None;
     }
 
@@ -458,15 +472,34 @@ impl State for ImportExportSettingsState {
         cache: &Cache,
         message: Message,
     ) -> Task<Message> {
-        match &message {
+        match message {
             Message::View(view::Message::Settings(
                 view::SettingsMessage::CancelPlaintextDescriptorExport,
             )) => {
                 self.plaintext_export_review = false;
                 return Task::none();
             }
-            Message::View(view::Message::ImportExport(ImportExportMessage::Close)) => {
+            Message::View(view::Message::ImportExport(
+                ImportExportMessage::Close | ImportExportMessage::Path(None),
+            ))
+            | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(
+                ImportExportMessage::Close | ImportExportMessage::Path(None),
+            ))) => {
+                if let Some(modal) = &mut self.modal {
+                    modal.stop(crate::export::ImportExportState::Aborted);
+                }
                 self.modal = None;
+                return Task::none();
+            }
+            Message::View(view::Message::ImportExport(
+                m @ (ImportExportMessage::UserStop | ImportExportMessage::TimedOut),
+            ))
+            | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(
+                m @ (ImportExportMessage::UserStop | ImportExportMessage::TimedOut),
+            ))) => {
+                if let Some(modal) = self.modal.as_mut() {
+                    return modal.update(m);
+                }
                 return Task::none();
             }
             Message::View(view::Message::Close) => {
@@ -488,15 +521,6 @@ impl State for ImportExportSettingsState {
                 self.plaintext_export_review =
                     self.modal.is_none() && self.wallet.inheritance_descriptor().is_some();
                 return Task::none();
-            }
-            Message::View(view::Message::Settings(
-                view::SettingsMessage::CancelPlaintextDescriptorExport,
-            )) => {
-                self.plaintext_export_review = false;
-                return Task::none();
-            }
-            Message::View(view::Message::ImportExport(ImportExportMessage::Close)) => {
-                self.modal = None;
             }
             Message::View(view::Message::ImportExport(m)) => {
                 if let ImportExportMessage::UpdateAliases(aliases) = m {

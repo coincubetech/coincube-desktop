@@ -430,9 +430,17 @@ impl State for SettingsState {
 
     fn view<'a>(&'a self, menu: &'a Menu, cache: &'a Cache) -> Element<'a, view::Message> {
         use iced::widget::Column;
-        // Recovery-Kit wizard takes over the entire settings page
-        // when active, the same way `BackupSeedState != None` does.
-        if !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None) {
+        let on_recovery_section = matches!(
+            menu,
+            Menu::Cube(crate::app::menu::CubeSubMenu::Settings(
+                crate::app::menu::CubeSettingsOption::Recovery
+            ))
+        );
+        // Recovery-Kit wizard takes over Backup & protection when active
+        // (and never hijacks unrelated Cube sections like Display & appearance).
+        if on_recovery_section
+            && !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None)
+        {
             if let Some(wizard) = crate::app::view::settings::recovery_kit::dispatch(
                 &self.recovery_kit.flow,
                 &self.recovery_kit.pin,
@@ -446,10 +454,16 @@ impl State for SettingsState {
             }
         }
         // So does the Vault descriptor, opened from Advanced on Backup.
-        if let Some(step) =
-            crate::app::view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
-        {
-            return crate::app::view::dashboard(menu, cache, Column::new().spacing(20).push(step));
+        if on_recovery_section {
+            if let Some(step) =
+                crate::app::view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
+            {
+                return crate::app::view::dashboard(
+                    menu,
+                    cache,
+                    Column::new().spacing(20).push(step),
+                );
+            }
         }
         if let Some(setting) = &self.setting {
             // Reach into the concrete `GeneralSettingsState` (when

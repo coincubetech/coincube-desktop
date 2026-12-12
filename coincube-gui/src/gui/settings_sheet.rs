@@ -5243,7 +5243,37 @@ mod own_screen_flow_tests {
             assert_eq!(sheet.area, Area::Vault);
             assert_eq!(sheet.section, Section::WalletSigners);
 
-            // 3. RegisterWallet opens on its own screen; Esc & Close both return to Vault › Wallet & signers.
+            // 3. ExportEncryptedDescriptor opens on its own screen; cancelled file dialog
+            // Path(None) (even without daemon) closes cleanly and reopens Vault › Wallet & signers.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ExportEncryptedDescriptor),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::WalletDescriptorExport
+            );
+            // Backdrop Close while still in Init (can_close() == false) must NOT dismiss the modal.
+            send_app_view(&mut gui, pane_id, ViewMessage::Close);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "view::Message::Close must respect VaultExportModal::can_close()"
+            );
+            // Cancelled file dialog Path(None) exits cleanly and reopens Settings.
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::ImportExport(ImportExportMessage::Path(None)),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("cancelled file dialog Path(None) must reopen Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::WalletSigners);
+
+            // 4. RegisterWallet opens on its own screen; Esc & Close both return to Vault › Wallet & signers.
             drop(gui.update(Message::SettingsSheet(super::Message::App(
                 ViewMessage::Settings(SettingsMessage::RegisterWallet),
             ))));
@@ -5251,6 +5281,23 @@ mod own_screen_flow_tests {
             assert_eq!(
                 gui.settings.return_target.as_ref().unwrap().flow,
                 OwnScreenFlow::RegisterWallet
+            );
+            // Top-bar Connect pill and sidebar backup link must be blocked while own-screen flow is active.
+            send_app_view(&mut gui, pane_id, ViewMessage::OpenConnectSignIn);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "OpenConnectSignIn must not override an active own-screen flow"
+            );
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Menu(Menu::Cube(CubeSubMenu::Settings(
+                    crate::app::menu::CubeSettingsOption::Recovery,
+                ))),
+            );
+            assert!(
+                gui.settings.sheet.is_none(),
+                "sidebar Backup & protection must not override an active own-screen flow"
             );
             press_escape(&mut gui);
             let sheet = gui
@@ -5516,6 +5563,89 @@ mod own_screen_flow_tests {
                 "logging out during plan chooser must not reopen Settings"
             );
             assert!(launcher.settings.return_target.is_none());
+        });
+    }
+
+    #[test]
+    fn in_flight_recovery_kit_never_hijacks_other_cube_sections_and_resumes_on_backup() {
+        with_runtime("cdsk68-in-flight-recovery-kit-resume", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
+            app.cache_mut().connect_authenticated = true;
+            app.cache_mut().current_cube_server_id = Some(42);
+            app.global_settings_mut_for_tests().recovery_kit.status = Some(RecoveryKitStatus {
+                has_recovery_kit: false,
+                has_encrypted_seed: false,
+                has_encrypted_wallet_descriptor: false,
+                encryption_scheme: String::new(),
+                created_at: None,
+                updated_at: None,
+                owner_self: None,
+            });
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(
+                    RecoveryKitMode::Create,
+                ))),
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "RecoveryKit Start must suspend Settings"
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.global_settings_mut_for_tests().recovery_kit.flow = RecoveryKitState::Removing;
+            }
+
+            // User clicks sidebar Overview while Removing is in flight: flow stays alive
+            // for server safety, return_target clears.
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Menu(Menu::Cube(CubeSubMenu::Overview)),
+            );
+            assert!(gui.settings.sheet.is_none());
+            assert!(gui.settings.return_target.is_none());
+
+            // Opening Settings on Display & appearance must NOT be hijacked by Removing.
+            drop(gui.open_settings_sheet_at_section(
+                None,
+                Some(Area::Cube),
+                Some(Section::DisplayAppearance),
+            ));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Display & appearance must remain open");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::DisplayAppearance);
+            let texts = rendered_texts(gui.view());
+            assert!(
+                texts.iter().any(|t| t == "Cube name"),
+                "Display & appearance must show its own content instead of Recovery Kit"
+            );
+
+            // Navigating to Backup & protection resumes the active Recovery Kit on its own screen.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            assert!(
+                gui.settings.sheet.is_none(),
+                "entering Backup & protection while Recovery Kit is active must resume it on its own screen"
+            );
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::RecoveryKit
+            );
         });
     }
 }

@@ -6937,6 +6937,7 @@ impl App {
 
     fn stop_with(&mut self, in_background: bool) {
         info!("Close requested");
+        self.cancel_own_screen_flow();
         if let Some(mut destination) = self.transfer_destination.take() {
             destination.revoke();
         }
@@ -11708,12 +11709,7 @@ impl App {
             // Source step until the user leaves Done.
             return panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some());
         }
-        if self.settings_sheet_menu.is_some()
-            && !matches!(
-                self.panels.current,
-                Menu::Cube(menu::CubeSubMenu::Settings(_))
-            )
-        {
+        if self.settings_sheet_menu.is_some() {
             if let Some(flow_view) = self.panels.global_settings.own_screen_view(&self.cache) {
                 return view::replacement_page(
                     &self.panels.current,
@@ -11725,12 +11721,16 @@ impl App {
             }
         }
         let base = self.active_panel_base_view();
-        if self.settings_sheet_menu.is_some()
-            && !matches!(
-                self.panels.current,
-                Menu::Vault(menu::VaultSubMenu::Settings(_))
-            )
-        {
+        let base_is_vault_settings = matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(opt))
+                if opt != Some(menu::SettingsOption::Connections)
+        ) && !self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(&self.panels.current));
+        if self.settings_sheet_menu.is_some() && !base_is_vault_settings {
             if let Some(vault_settings) = self
                 .panels
                 .vault_settings

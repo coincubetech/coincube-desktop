@@ -207,6 +207,9 @@ impl State for WalletSettingsState {
 
     fn interrupt(&mut self) {
         self.descriptor_copy_review = false;
+        if let Modal::ImportExport(modal) = &mut self.modal {
+            modal.stop(crate::export::ImportExportState::Aborted);
+        }
         self.modal = Modal::None;
     }
 
@@ -278,12 +281,35 @@ impl State for WalletSettingsState {
             }
             Message::WalletUpdated(res) => return self.apply_wallet_update(daemon, cache, res),
             Message::View(view::Message::Close) => {
-                self.modal = Modal::None;
+                let can_close = match &self.modal {
+                    Modal::RegisterWallet(_) => true,
+                    Modal::ImportExport(m) => m.can_close(),
+                    Modal::None => false,
+                };
+                if can_close {
+                    self.modal = Modal::None;
+                }
                 return Task::none();
             }
-            Message::View(view::Message::ImportExport(ImportExportMessage::Close)) => {
-                self.modal = Modal::None;
+            Message::View(view::Message::ImportExport(
+                ImportExportMessage::Close | ImportExportMessage::Path(None),
+            ))
+            | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(
+                ImportExportMessage::Close | ImportExportMessage::Path(None),
+            ))) => {
+                if let Modal::ImportExport(modal) = &mut self.modal {
+                    modal.stop(crate::export::ImportExportState::Aborted);
+                    self.modal = Modal::None;
+                }
                 return Task::none();
+            }
+            Message::View(view::Message::ImportExport(
+                m @ (ImportExportMessage::UserStop | ImportExportMessage::TimedOut),
+            ))
+            | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(
+                m @ (ImportExportMessage::UserStop | ImportExportMessage::TimedOut),
+            ))) => {
+                return self.update_import_export_modal(m);
             }
             Message::View(view::Message::Settings(view::SettingsMessage::CancelDescriptorCopy)) => {
                 self.descriptor_copy_review = false;
@@ -331,10 +357,6 @@ impl State for WalletSettingsState {
                 }
                 Task::none()
             }
-            Message::View(view::Message::Settings(view::SettingsMessage::CancelDescriptorCopy)) => {
-                self.descriptor_copy_review = false;
-                Task::none()
-            }
             Message::View(view::Message::Settings(
                 view::SettingsMessage::ConfirmDescriptorCopy,
             )) => self.copy_reviewed_descriptor(),
@@ -363,12 +385,6 @@ impl State for WalletSettingsState {
                     ),
                     Message::WalletUpdated,
                 )
-            }
-            Message::View(view::Message::ImportExport(ImportExportMessage::Close)) => {
-                if let Modal::ImportExport(_) = &self.modal {
-                    self.modal = Modal::None;
-                }
-                Task::none()
             }
             Message::View(view::Message::ImportExport(m))
             | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(m))) => {

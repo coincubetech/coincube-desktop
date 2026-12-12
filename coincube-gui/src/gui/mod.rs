@@ -2088,6 +2088,9 @@ impl GUI {
         focus: Option<iced::advanced::widget::Id>,
         auth_open: bool,
     ) -> Task<Message> {
+        if self.own_screen_flow_blocks_settings_open() {
+            return Task::none();
+        }
         let Some(origin) = self.overlay_origin(focus.clone()) else {
             return Task::none();
         };
@@ -3998,6 +4001,9 @@ impl GUI {
         if origin.pane != pane_id || origin.tab_id != tab_id {
             return Task::none();
         }
+        if self.own_screen_flow_blocks_settings_open() {
+            return Task::none();
+        }
         let refresh = refresh_when_signed_out
             && self.connect_panel(&origin).is_some_and(|account| {
                 !account.is_authenticated() && !account.is_checking_session()
@@ -4119,6 +4125,15 @@ impl GUI {
         {
             return Task::none();
         }
+        let valid_target = self
+            .panes
+            .get(pane_id)
+            .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
+            .is_some_and(|tab| !remote || matches!(tab.state, tab::State::App(_)));
+        if !valid_target {
+            return Task::none();
+        }
+        self.clear_settings_sheet();
         let result = {
             let Some(pane) = self.panes.get_mut(pane_id) else {
                 return Task::none();
@@ -4126,9 +4141,6 @@ impl GUI {
             let Some(index) = pane.tabs.iter().position(|tab| tab.id == tab_id) else {
                 return Task::none();
             };
-            if remote && !matches!(pane.tabs[index].state, tab::State::App(_)) {
-                return Task::none();
-            }
             pane.tabs[index].stop();
             pane.update(pane::Message::Tab(tab_id, inner), &self.config)
         };
@@ -4429,6 +4441,7 @@ impl GUI {
         let Some((owner, root, chain, cube_id)) = identity else {
             return Task::none();
         };
+        self.clear_settings_sheet();
         // Locking must not wait on daemon shutdowns: each poller first
         // finishes its in-flight network request. Those daemons stop on
         // their own threads; only the watch-only daemon outlives this
@@ -5675,6 +5688,9 @@ impl GUI {
         if origin.pane != pane_id || origin.tab_id != tab_id {
             return Task::none();
         }
+        if self.own_screen_flow_blocks_settings_open() {
+            return Task::none();
+        }
         if self
             .settings
             .sheet
@@ -6024,15 +6040,32 @@ impl GUI {
         Task::batch([focus, load])
     }
 
+    fn own_screen_flow_blocks_settings_open(&self) -> bool {
+        self.settings
+            .return_target
+            .as_ref()
+            .is_some_and(|target| self.overlay_origin_is_current(&target.origin))
+    }
+
     fn reconcile_own_screen_flows(&mut self) -> Task<Message> {
         if let Some(sheet) = &self.settings.sheet {
-            if sheet.area == settings_sheet::Area::Connect
-                && self.overlay_origin_is_current(&sheet.origin)
-                && self.connect_plan_flow_active(&sheet.origin)
-            {
-                return self.suspend_settings_for_own_screen_flow(
-                    settings_sheet::OwnScreenFlow::ConnectPlanChooser,
-                );
+            if self.overlay_origin_is_current(&sheet.origin) {
+                if sheet.area == settings_sheet::Area::Connect
+                    && self.connect_plan_flow_active(&sheet.origin)
+                {
+                    return self.suspend_settings_for_own_screen_flow(
+                        settings_sheet::OwnScreenFlow::ConnectPlanChooser,
+                    );
+                }
+                if sheet.area == settings_sheet::Area::Cube
+                    && sheet.section == settings_sheet::Section::BackupProtection
+                    && self.cube_own_screen_flow(&sheet.origin)
+                        == Some(settings_sheet::OwnScreenFlow::RecoveryKit)
+                {
+                    return self.suspend_settings_for_own_screen_flow(
+                        settings_sheet::OwnScreenFlow::RecoveryKit,
+                    );
+                }
             }
             return Task::none();
         }
@@ -6048,7 +6081,7 @@ impl GUI {
                 .connect_panel(&target.origin)
                 .is_some_and(crate::app::state::connect::ConnectAccountPanel::is_authenticated);
             if !authenticated {
-                self.settings.return_target = None;
+                self.clear_settings_return_target();
                 return Task::none();
             }
             if self.connect_plan_flow_active(&target.origin) {
