@@ -1390,3 +1390,86 @@ fn sibling_logout_reconciles_open_duress_section_in_same_turn() {
         assert!(home.connect_account.duress_disable.is_none());
     });
 }
+
+#[test]
+fn cube_inactive_stream_hides_live_updates_status_in_settings() {
+    with_runtime("connect-cube-inactive-stream", |path, _| {
+        let (mut app, _) = app::shell_tests::bitcoin_app(path);
+        app::shell_tests::signed_in_connect_for_shell(&mut app);
+        app.cache_mut().connect_stream_status = app::ConnectionStatus::Inactive;
+        let (mut gui, pane_id) = single_cube_gui(path, app);
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Run(AppMessage::View(view::Message::OpenConnectSignIn)),
+            ),
+        )));
+        let origin = gui.settings.sheet.as_ref().unwrap().origin.clone();
+        assert_eq!(
+            gui.connect_live_updates_status(&origin),
+            None,
+            "Inactive stream on a Cube must not be forwarded as Connecting…"
+        );
+
+        if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            app.cache_mut().connect_stream_status = app::ConnectionStatus::Connected;
+        }
+        assert_eq!(
+            gui.connect_live_updates_status(&origin),
+            Some(app::ConnectionStatus::Connected),
+            "Active stream on a Cube should still forward its status"
+        );
+    });
+}
+
+#[test]
+fn reselecting_account_keeps_inline_sign_in_and_register_open() {
+    with_runtime("connect-account-reselect-auth", |path, _| {
+        let root = CoincubeDirectory::new(path.to_path_buf());
+        let mut gui = launcher_gui(&root);
+        let pane_id = gui.focus.unwrap();
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            home.connect_account.step = app::state::connect::ConnectFlowStep::Login {
+                email: "alex@example.test".into(),
+                loading: false,
+            };
+        }
+        launcher_connect_entry(&mut gui, pane_id, tab_id);
+
+        for create_account in [false, true] {
+            drop(
+                gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                    ConnectSheetMessage::OpenAuthentication { create_account },
+                ))),
+            );
+            assert!(gui.settings.sheet.as_ref().unwrap().connect.auth_open);
+
+            drop(gui.update(Message::SettingsSheet(
+                settings_sheet::Message::SelectSection(settings_sheet::Section::Account),
+            )));
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            assert_eq!(sheet.section, settings_sheet::Section::Account);
+            assert!(
+                sheet.connect.auth_open,
+                "clicking Account in Settings menu must not abort inline auth (create_account={})",
+                create_account
+            );
+
+            drop(
+                gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
+                    ConnectSheetMessage::SelectSection(ConnectSheetSection::Account),
+                ))),
+            );
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            assert_eq!(sheet.section, settings_sheet::Section::Account);
+            assert!(
+                sheet.connect.auth_open,
+                "ConnectSheetMessage::SelectSection(Account) must not abort inline auth (create_account={})",
+                create_account
+            );
+        }
+    });
+}

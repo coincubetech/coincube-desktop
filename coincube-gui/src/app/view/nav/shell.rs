@@ -181,7 +181,21 @@ pub fn top_bar_with_privacy<'a>(
     ctx: &NavContext<'a>,
     privacy: Option<BalancePrivacyChrome>,
 ) -> Element<'a, Message> {
-    let connect = connect_control(ctx);
+    // The Connect panel hangs from the control's own trailing edge, clear of
+    // Settings regardless of its localized width, and covers the page rather
+    // than pushing it down.
+    let mut connect = Column::new()
+        .align_x(Alignment::End)
+        .push(connect_control(ctx));
+    if ctx.connect.panel_open {
+        connect = connect.push(
+            Floating::new(connect_panel(ctx))
+                .hang()
+                .align_x(iced::alignment::Horizontal::Right)
+                .gap(8.0)
+                .on_dismiss(Message::CloseConnectPanel),
+        );
+    }
     let mut top = bar::top_bar(
         bar::brand_action(
             LAUNCHER_RETURN_ID,
@@ -213,22 +227,9 @@ pub fn top_bar_with_privacy<'a>(
     // The quiet rule under the bar, as on the Launcher.
     // A dialog over the page leaves this bar undimmed: it carries the
     // test-network tag (S1), which a scrim would make unreadable.
-    let mut bar =
-        column![container(column![top, bar::rule()])
-            .id(Id::new(coincube_ui::widget::modal::UNDIMMED_ID))];
-    // The panel hangs from the control's trailing edge, clear of App
-    // preferences, and covers the page rather than pushing it down.
-    if ctx.connect.panel_open {
-        bar = bar.push(
-            Floating::new(
-                container(connect_panel(ctx)).padding(iced::Padding::default().right(64.0)),
-            )
-            .align_x(iced::alignment::Horizontal::Right)
-            .gap(6.0)
-            .on_dismiss(Message::CloseConnectPanel),
-        );
-    }
-    bar.into()
+    container(column![top, bar::rule()])
+        .id(Id::new(coincube_ui::widget::modal::UNDIMMED_ID))
+        .into()
 }
 
 /// The light Connect shows: none while signed out by the user, red while

@@ -643,8 +643,8 @@ impl SettingsSheet {
     /// Shows `section` if it is currently visible in the active area.
     pub fn select_section(&mut self, section: Section) {
         if self.visible_sections(false).contains(&section) {
-            self.section = section;
-            if section != Section::Account {
+            if self.section != section {
+                self.section = section;
                 self.connect.auth_open = false;
             }
             if let Some(pref_section) = section.to_preferences_section() {
@@ -663,8 +663,11 @@ impl SettingsSheet {
         } else {
             section
         };
-        self.section = Section::from_connect_section(target);
-        self.connect.auth_open = false;
+        let next = Section::from_connect_section(target);
+        if self.section != next {
+            self.section = next;
+            self.connect.auth_open = false;
+        }
     }
 }
 
@@ -2945,6 +2948,68 @@ mod connect_tests {
             "Unverified offline notice must not be shadowed by auth_open: {:?}",
             labels
         );
+    }
+
+    #[test]
+    fn inactive_live_updates_shows_unavailable_instead_of_connecting() {
+        let sheet = open_connect_sheet(Place::Cube("cube-1".into()));
+        let acct = signed_in_panel();
+        let labels = render_labels(&sheet, &acct, Some(ConnectionStatus::Inactive));
+        assert!(
+            labels.iter().any(|l| l == "Unavailable"),
+            "Inactive stream should render Unavailable: {:?}",
+            labels
+        );
+        assert!(
+            !labels.iter().any(|l| l == "Connecting…"),
+            "Inactive stream must not render Connecting…: {:?}",
+            labels
+        );
+    }
+
+    #[test]
+    fn reselecting_account_preserves_inline_auth_in_login_and_register() {
+        let mut sheet = open_connect_sheet(Place::Launcher);
+        sheet.connect.auth_open = true;
+        sheet.select_connect_section(ConnectSheetSection::Account, false);
+        assert!(
+            sheet.connect.auth_open,
+            "reselecting Account via select_connect_section must keep inline auth open"
+        );
+        sheet.select_section(Section::Account);
+        assert!(
+            sheet.connect.auth_open,
+            "reselecting Account via select_section must keep inline auth open"
+        );
+
+        let mut login = signed_out_panel();
+        login.step = ConnectFlowStep::Login {
+            email: "alex@example.test".into(),
+            loading: false,
+        };
+        let login_labels = render_labels(&sheet, &login, None);
+        assert!(
+            login_labels.iter().any(|l| l == "Email"),
+            "inline Login form must stay mounted after Account reselect: {:?}",
+            login_labels
+        );
+
+        let mut register = signed_out_panel();
+        register.step = ConnectFlowStep::Register {
+            email: "alex@example.test".into(),
+            loading: false,
+        };
+        let register_labels = render_labels(&sheet, &register, None);
+        assert!(
+            register_labels.iter().any(|l| l == "Email"),
+            "inline Register form must stay mounted after Account reselect: {:?}",
+            register_labels
+        );
+
+        // Switching to a different Connect section still closes inline auth.
+        sheet.select_connect_section(ConnectSheetSection::Contacts, false);
+        assert_eq!(sheet.section, Section::Contacts);
+        assert!(!sheet.connect.auth_open);
     }
 }
 
