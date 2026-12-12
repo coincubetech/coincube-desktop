@@ -28,6 +28,12 @@ PACKAGE = "io.coincube.keychainApp"
 BOOTSTRAP_LOCK = ".coincube-bootstrap.lock"
 CLOSED_POLL_SECONDS = 0.1
 PIN_SERVICE = "io.coincube.qa.strict-restart.desktop-pin"
+DESKTOP_CUBE_NAME_RE = re.compile(r"[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*")
+
+
+def valid_desktop_cube_name(cube_name):
+    return (isinstance(cube_name, str) and 8 <= len(cube_name) <= 40
+            and DESKTOP_CUBE_NAME_RE.fullmatch(cube_name) is not None)
 
 
 def require(condition, code):
@@ -417,6 +423,7 @@ def drive_desktop(binary, *args, expected, pin=None, timeout=18):
         b"DESKTOP_FOCUS": "The restarted QA window lost focus or moved.",
         b"DESKTOP_INPUT": "macOS could not construct an input event for the verified QA window.",
         b"DESKTOP_CAPTURE": "macOS could not read the exact QA window. Keep screenshot protection enabled.",
+        b"DESKTOP_PIN": "The QA helper did not receive a valid four-digit Cube PIN.",
         b"DESKTOP_LAYOUT_WINDOW": "The restarted QA Desktop did not open its window.",
         b"DESKTOP_LAYOUT_LAUNCHER": "The QA helper could not identify the locked Testnet4 Cube.",
         b"DESKTOP_LAYOUT_CUBE_FACE": "The QA helper could not identify the Cube details or PIN form.",
@@ -470,7 +477,7 @@ def run(args, journal):
     driver = None
     if args.desktop_driver is not None:
         cube_name = cubes[0]["name"]
-        require(cubes[0]["network"] == CHAIN and re.fullmatch(r"[A-Za-z0-9 ._-]{8,80}", cube_name),
+        require(cubes[0]["network"] == CHAIN and valid_desktop_cube_name(cube_name),
                 "DESKTOP_CUBE_NAME")
         require(proposal(db, args.txid, unique_prefix=True) == (baseline, descriptor), "DRAFT_CHANGED")
         driver = desktop_driver(args.desktop_driver, args.desktop_driver_sha256)
