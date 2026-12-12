@@ -344,7 +344,7 @@ fn top_bar_capture_cube() {
             (super::LAUNCHER_RETURN_ID, "brand"),
             (super::BALANCE_PRIVACY_ID, "eye"),
             (super::CONNECTION_ID, "connection"),
-            (super::APP_PREFERENCES_ID, "preferences"),
+            (super::TOP_BAR_SETTINGS_ID, "settings"),
         ] {
             save(
                 &mut renderer,
@@ -528,7 +528,7 @@ fn hover_capture() {
         for (name, x, y) in [
             ("eye", 1076.0, 31.0),
             ("connect", 1240.0, 31.0),
-            ("preferences", 1400.0, 31.0),
+            ("settings", 1400.0, 31.0),
             ("nav-activity", 70.0, 183.0),
             ("backup", 100.0, 822.0),
         ] {

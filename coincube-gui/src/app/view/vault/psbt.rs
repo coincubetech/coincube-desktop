@@ -2511,9 +2511,8 @@ fn signing_key_row(
             .align_x(Alignment::End)
             .push(p1_regular(notice(reason.clone())).style(theme::text::secondary))
             .push(
-                // Bubbles straight to the tab (which opens/focuses the Home
-                // tab for sign-in) without routing through the PSBT panel, so
-                // the picker stays open behind the new tab.
+                // Opens Settings › Connect over the active Cube without leaving
+                // the signing flow or losing the picker state behind the sheet.
                 secondary_action(row_id("sign-in"), localized_copy("Sign in to Connect"))
                     .on_press(Message::OpenConnectSignIn),
             )

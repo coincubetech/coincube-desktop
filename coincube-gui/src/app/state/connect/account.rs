@@ -2327,6 +2327,45 @@ impl ConnectAccountPanel {
         !self.admitted_reopen_required && matches!(self.step, ConnectFlowStep::Dashboard)
     }
 
+    /// True while the user is in the Connect plan chooser or checkout flow
+    /// (which runs on its own screen outside Settings per CDSK-68).
+    pub fn plan_flow_active(&self) -> bool {
+        self.is_authenticated() && (self.show_plan_comparison || self.checkout.is_some())
+    }
+
+    /// Escape action while the own-screen plan chooser / checkout flow is open.
+    /// Returns `None` while a payment checkout is in a non-leavable in-flight
+    /// phase so Escape cannot strand an active payment.
+    pub fn plan_flow_escape_intent(&self) -> Option<ConnectAccountMessage> {
+        if !self.is_authenticated() {
+            return None;
+        }
+        if let Some(cs) = &self.checkout {
+            if cs.phase.leavable()
+                || matches!(
+                    cs.phase,
+                    CheckoutPhase::Paid { .. }
+                        | CheckoutPhase::NeedsSupport { .. }
+                        | CheckoutPhase::PollFailed(_)
+                )
+            {
+                return Some(ConnectAccountMessage::DismissCheckout);
+            }
+            return None;
+        }
+        if self.show_plan_comparison {
+            return Some(ConnectAccountMessage::ComparePlans(false));
+        }
+        None
+    }
+
+    /// Abandons the own-screen plan flow (used when Settings is cleared, a tab
+    /// switches away, or an emergency seal fires).
+    pub fn clear_plan_flow(&mut self) {
+        self.show_plan_comparison = false;
+        self.checkout = None;
+    }
+
     /// Session outcome not known yet: the initial keyring probe, a refresh or
     /// login in flight (`Init` parks a stored-session refresh in
     /// `Login { loading: true }`), or the post-auth duress gate. Terminal duress
@@ -3484,6 +3523,7 @@ impl ConnectAccountPanel {
 
             ConnectAccountMessage::DismissCheckout => {
                 self.checkout = None;
+                self.show_plan_comparison = false;
             }
 
             ConnectAccountMessage::OpenCheckoutUrl(url) => {

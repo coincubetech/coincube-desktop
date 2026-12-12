@@ -1,4 +1,4 @@
-//! Settings › Backup › Advanced: the second backup path, the recovery phrase
+//! Settings › Cube › Backup & protection › Advanced: the second backup path, the recovery phrase
 //! plus the Vault descriptor. The disclosure under the Recovery Kit with its
 //! two rows, the recovery phrase steps (warning, Cube PIN, the words, a check
 //! of three of them, done) and the Vault descriptor steps (intro, then the
@@ -994,7 +994,10 @@ mod tests {
                 // The descriptor is data, not copy; its `or`/`and` read as
                 // English.
                 inspection.text.retain(|(value, _)| value != DESCRIPTOR);
-                inspection.assert_spanish(&format!("Settings › Backup › Advanced › {}", name));
+                inspection.assert_spanish(&format!(
+                    "Settings › Cube › Backup & protection › Advanced › {}",
+                    name
+                ));
                 if let Some((_, copy)) = expect.iter().find(|(n, _)| *n == name) {
                     assert!(inspection.contains(copy), "{}: missing {:?}", name, copy);
                 }

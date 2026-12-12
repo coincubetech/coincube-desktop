@@ -678,67 +678,69 @@ pub fn bitcoind<'a>(
     .into()
 }
 
-/// Confirmation modal shown before a managed-node flavour switch (Core ↔ Knots).
-/// Switching restarts the shared node and may download the other client, so we
-/// gate it behind an explicit confirm. Rendered as a modal body by
-/// `BitcoindSettingsState::view`.
+/// Inline confirmation shown under the node software row before a
+/// managed-node flavour switch (Core ↔ Knots). Switching restarts the shared
+/// node and may download the other client, so we gate it behind an explicit
+/// confirm.
 ///
 /// The second paragraph is direction-specific because the two swaps have
 /// genuinely different consequences for the chain the node follows — see
 /// [`flavor_switch_chain_note`].
 pub fn flavor_switch_confirm<'a>(target: NodeFlavor) -> Element<'a, NodeSettingsMessage> {
-    card::modal(
-        Column::new()
-            .spacing(20)
-            .push(
-                text(localized_format!(
-                    "Switch node software to {}?",
-                    "¿Cambiar el software de nodos a {}?",
-                    target.display_name()
-                ))
-                .bold()
-                .size(20),
-            )
-            .push(
-                text(localized_copy(
-                    "This restarts your managed node for every Vault (and downloads the \
-                     client if it isn't already installed, ~50 MB). Your Vaults keep \
-                     working; the node reconnects on the same port once it's back.",
-                ))
-                .size(14)
+    use crate::app::view::settings::page;
+    use coincube_ui::component::design::{ActionKind, Tone};
+    let copy = Column::new()
+        .spacing(6)
+        .push(
+            text(localized_format!(
+                "Switch node software to {}?",
+                "¿Cambiar el software de nodos a {}?",
+                target.display_name()
+            ))
+            .bold()
+            .size(14),
+        )
+        .push(
+            text(localized_copy(
+                "This restarts your managed node for every Vault (and downloads the \
+                 client if it isn't already installed, ~50 MB). Your Vaults keep \
+                 working; the node reconnects on the same port once it's back.",
+            ))
+            .size(13)
+            .style(theme::text::secondary),
+        )
+        .push(
+            text(flavor_switch_chain_note(target))
+                .size(13)
                 .style(theme::text::secondary),
-            )
-            .push(
-                text(flavor_switch_chain_note(target))
-                    .size(14)
-                    .style(theme::text::secondary),
-            )
-            .push(
-                Row::new()
-                    .spacing(10)
-                    .push(
-                        button::secondary(None, localized_copy("Cancel"))
-                            .width(Length::FillPortion(1))
-                            .on_press(NodeSettingsMessage::CancelFlavorSwitch),
-                    )
-                    .push(
-                        button::primary(None, localized_copy("Switch"))
-                            .width(Length::FillPortion(1))
-                            .on_press(NodeSettingsMessage::ConfirmFlavorSwitch),
-                    ),
-            ),
-    )
-    .width(Length::Fixed(500.0))
-    .into()
+        )
+        .push(
+            Row::new()
+                .spacing(8)
+                .push(page::plain_button(
+                    localized_copy("Cancel"),
+                    ActionKind::Secondary,
+                    Some(NodeSettingsMessage::CancelFlavorSwitch),
+                ))
+                .push(page::plain_button(
+                    localized_copy("Switch"),
+                    ActionKind::Primary,
+                    Some(NodeSettingsMessage::ConfirmFlavorSwitch),
+                )),
+        );
+    page::note(Tone::Warn, copy, None)
 }
 
-/// Confirmation shown when the user asks to switch to the local node while
-/// the Vault is still scanning. The switch stops the Connect backend, and with
-/// it the scan, so the user decides whether that is worth it.
+/// Inline confirmation shown under the switch row when the user asks to
+/// switch to the local node while the Vault is still scanning. The switch
+/// stops the Connect backend, and with it the scan, so the user decides
+/// whether that is worth it.
 pub fn switch_discards_scan_confirm<'a>(
     scan: crate::app::local_switch::RunningScan,
 ) -> Element<'a, NodeSettingsMessage> {
     use crate::app::local_switch::RunningScan;
+    use crate::app::view::settings::page;
+    use coincube_ui::component::design::{ActionKind, Tone};
     let (title, body): (&str, &str) = match scan {
         RunningScan::WalletSync => (
             "Your Vault is still scanning",
@@ -754,39 +756,36 @@ pub fn switch_discards_scan_confirm<'a>(
              on the local node.",
         ),
     };
-    card::modal(
-        Column::new()
-            .spacing(20)
-            .push(text(localized_copy(title)).bold().size(20))
-            .push(
-                text(localized_copy(body))
-                    .size(14)
-                    .style(theme::text::secondary),
-            )
-            .push(
-                text(localized_copy(
-                    "If you wait, COINCUBE Desktop can switch for you once the scan has finished.",
-                ))
-                .size(14)
+    let copy = Column::new()
+        .spacing(6)
+        .push(text(localized_copy(title)).bold().size(14))
+        .push(
+            text(localized_copy(body))
+                .size(13)
                 .style(theme::text::secondary),
-            )
-            .push(
-                Row::new()
-                    .spacing(10)
-                    .push(
-                        button::secondary(None, localized_copy("Keep scanning"))
-                            .width(Length::FillPortion(1))
-                            .on_press(NodeSettingsMessage::CancelSwitchDiscardingScan),
-                    )
-                    .push(
-                        button::primary(None, localized_copy("Switch anyway"))
-                            .width(Length::FillPortion(1))
-                            .on_press(NodeSettingsMessage::ConfirmSwitchDiscardingScan),
-                    ),
-            ),
-    )
-    .width(Length::Fixed(500.0))
-    .into()
+        )
+        .push(
+            text(localized_copy(
+                "If you wait, COINCUBE Desktop can switch for you once the scan has finished.",
+            ))
+            .size(13)
+            .style(theme::text::secondary),
+        )
+        .push(
+            Row::new()
+                .spacing(8)
+                .push(page::plain_button(
+                    localized_copy("Keep scanning"),
+                    ActionKind::Secondary,
+                    Some(NodeSettingsMessage::CancelSwitchDiscardingScan),
+                ))
+                .push(page::plain_button(
+                    localized_copy("Switch anyway"),
+                    ActionKind::Primary,
+                    Some(NodeSettingsMessage::ConfirmSwitchDiscardingScan),
+                )),
+        );
+    page::note(Tone::Warn, copy, None)
 }
 
 /// The local node requested at Vault creation, while the App installs it in
