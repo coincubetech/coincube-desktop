@@ -1517,7 +1517,9 @@ fn cube_group<'a, M: 'a>(
         .spacing(CUBE_LOADER_GAP - QUOTE_DISPLAY_PADDING)
         .align_x(Alignment::Center)
         .push(cube)
-        .push(quote_display::display(&QuoteDisplayProps::new(quote)))
+        .push(quote_display::display_fixed_height(
+            &QuoteDisplayProps::new(quote),
+        ))
         .push(status)
 }
 
@@ -2511,6 +2513,102 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn cube_loader_status_stays_put_for_every_loader_quote() {
+        use crate::app::view::shared::landing::capture;
+        use coincube_ui::locale::{render_in, Language};
+
+        let catalog: serde_json::Value =
+            serde_json::from_str(include_str!("../../coincube-ui/static/loading-quotes.json"))
+                .unwrap();
+        let quotes: Vec<Quote> = serde_json::from_value(catalog["quotes"].clone()).unwrap();
+        let step = Step::StartingDaemon { progress: 0.0 };
+        for language in [Language::English, Language::Spanish] {
+            for size in [(1024, 768), (1024, 900)] {
+                let mut baseline: Option<(f32, f32)> = None;
+                for quote in quotes.iter().filter(|quote| {
+                    quote
+                        .contexts
+                        .iter()
+                        .any(|context| matches!(context.as_str(), "loading" | "syncing" | "error"))
+                }) {
+                    let at = format!("cube-loader-{}-{language:?}-{size:?}", quote.id);
+                    let shown = capture::inspect_rendered_filled(
+                        &at,
+                        render_in(language, || view(&step, quote)),
+                        size,
+                        "dark",
+                        theme::Theme::dark(),
+                    );
+                    let attribution = if quote.category == "scripture" {
+                        format!("— {}", quote.author)
+                    } else {
+                        format!("— {}, {}", quote.author, quote.source)
+                    };
+                    let (cube, status, _) = render_in(language, || {
+                        // Natural bounds catch overflow even if a fixed box
+                        // would constrain the text's widget bounds.
+                        let natural = capture::inspect_filled(
+                            &at,
+                            quote_display::display::<()>(&QuoteDisplayProps::new(quote)).into(),
+                            (448, 768),
+                            "dark",
+                            theme::Theme::dark(),
+                            (448, 768),
+                        );
+                        let said = natural
+                            .text_bounds(quote.localized_text())
+                            .unwrap_or_else(|| panic!("{}: missing quote", at));
+                        let by = natural
+                            .text_bounds(&attribution)
+                            .unwrap_or_else(|| panic!("{}: missing author", at));
+                        for (words, expected) in
+                            [(quote.localized_text(), said), (&attribution, by)]
+                        {
+                            let actual = shown
+                                .text_bounds(words)
+                                .unwrap_or_else(|| panic!("{}: missing text {:?}", at, words));
+                            assert!(
+                                (actual.width - expected.width).abs() <= 0.5
+                                    && (actual.height - expected.height).abs() <= 0.5,
+                                "{}", format!("{at}: text changed size or was clipped: {actual:?}, natural {expected:?}")
+                            );
+                        }
+                        assert!(
+                            by.y + by.height - said.y <= 94.4 + 0.5,
+                            "{}",
+                            format!(
+                                "{at}: quote and author exceed four-line box: {said:?}, {by:?}"
+                            )
+                        );
+                        shown.assert_loader_quote_box(
+                            &at,
+                            (quote.localized_text(), &attribution),
+                            CopyText::StartingDaemon.get(),
+                            iced::Size::new(400.0, 4.0 * 14.0 * 1.3 + 6.0 + 12.0 * 1.3),
+                            32.0,
+                        )
+                    });
+                    if let Some((expected_cube, expected_status)) = baseline {
+                        assert!(
+                            (cube - expected_cube).abs() <= 0.5,
+                            "{}",
+                            format!("{at}: Cube moved")
+                        );
+                        assert!(
+                            (status - expected_status).abs() <= 0.5,
+                            "{}",
+                            format!("{at}: status moved")
+                        );
+                    } else {
+                        baseline = Some((cube, status));
+                    }
+                }
+                assert!(baseline.is_some());
+            }
+        }
+    }
 
     // A mainnet descriptor (so `Config::check()`'s xpub-network validation
     // passes against `network = "bitcoin"`), borrowed from coincubed's own

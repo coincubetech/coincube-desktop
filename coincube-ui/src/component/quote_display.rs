@@ -198,6 +198,15 @@ impl QuoteProvider {
 // QuoteDisplay — stateless display component
 // ---------------------------------------------------------------------------
 
+const QUOTE_AUTHOR_GAP: f32 = 6.0;
+const QUOTE_PADDING: f32 = 24.0;
+// Iced's default relative line height, shared by the quote and attribution.
+const QUOTE_LINE_HEIGHT: f32 = 1.3;
+const LOADER_QUOTE_LINES: f32 = 4.0;
+const LOADER_QUOTE_BOX: f32 = LOADER_QUOTE_LINES * P2_SIZE as f32 * QUOTE_LINE_HEIGHT
+    + QUOTE_AUTHOR_GAP
+    + CAPTION_SIZE as f32 * QUOTE_LINE_HEIGHT;
+
 /// Props for the [`display`] component.
 pub struct QuoteDisplayProps<'a> {
     pub quote: &'a Quote,
@@ -229,8 +238,8 @@ pub fn display<'a, M: 'a>(props: &QuoteDisplayProps<'a>) -> Container<'a, M> {
 
     let mut quote_col = Column::new()
         .align_x(Alignment::Center)
-        .spacing(6)
-        .padding(24)
+        .spacing(QUOTE_AUTHOR_GAP)
+        .padding(QUOTE_PADDING)
         .push(quote_text);
 
     if let Some(attribution) = format_attribution(props.quote) {
@@ -247,6 +256,15 @@ pub fn display<'a, M: 'a>(props: &QuoteDisplayProps<'a>) -> Container<'a, M> {
 
     Container::new(quote_col)
         .center_x(Length::Fill)
+        .max_width(448)
+}
+
+/// Render a Cube loader quote and author centred in a fixed four-line box,
+/// retaining the display's 24 px padding around that box.
+pub fn display_fixed_height<'a, M: 'a>(props: &QuoteDisplayProps<'a>) -> Container<'a, M> {
+    Container::new(display(props))
+        .center_x(Length::Fill)
+        .center_y(Length::Fixed(LOADER_QUOTE_BOX + 2.0 * QUOTE_PADDING))
         .max_width(448)
 }
 
