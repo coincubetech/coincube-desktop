@@ -1827,7 +1827,7 @@ impl GUI {
     /// Mark the Launcher under an open Settings sheet so its top-bar
     /// entry draws as current, and mirror whether Settings › Connect ›
     /// Recovery services is open so leaving that section invalidates any
-    /// in-flight recovery-service lookup.
+    /// in-flight lookup started from that Settings section.
     fn publish_preferences_sheet(&mut self) {
         let origin = self
             .settings
@@ -2257,6 +2257,10 @@ impl GUI {
                 | crate::app::view::ConnectAccountMessage::ComparePlans(_)
                 | crate::app::view::ConnectAccountMessage::RenewCurrentPlan
         );
+        let recovery_open = matches!(
+            &message,
+            crate::app::view::ConnectAccountMessage::OpenRecoveryService(_)
+        );
         let logging_out = matches!(&message, crate::app::view::ConnectAccountMessage::LogOut);
         let back_to_email = matches!(
             &message,
@@ -2274,7 +2278,7 @@ impl GUI {
         }
         let inner = match origin.source {
             tab::PreferencesSource::Home => {
-                tab::Message::Launch(home::Message::View(if plan_navigation {
+                tab::Message::Launch(home::Message::View(if plan_navigation || recovery_open {
                     home::ViewMessage::ConnectSheetAccount(message)
                 } else {
                     home::ViewMessage::ConnectAccount(message)

@@ -4228,4 +4228,169 @@ mod deep_link_tests {
             assert!(!home.settings_recovery_services_open);
         });
     }
+
+    #[test]
+    fn settings_recovery_leave_does_not_cancel_overview_open_but_cancels_settings_open() {
+        let _guard = crate::app::session::test_guard();
+        with_runtime("cdsk66-overview-vs-settings-recovery", |path| {
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut gui = super::this_device_tests::launcher_gui(&root);
+            let pane_id = gui.focus.unwrap();
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            let target = RecoveryServiceTarget {
+                cube_id: 193,
+                network: "mainnet".to_owned(),
+            };
+            let ready_rows = || {
+                RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                    target: target.clone(),
+                    name: "Remote Bitcoin".to_owned(),
+                    kit: RecoveryKitReport::Reported,
+                }])
+            };
+
+            let session_gen = {
+                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                else {
+                    unreachable!()
+                };
+                let mut client = crate::services::coincube::CoincubeClient::new();
+                client.set_token("synthetic-recovery-token");
+                home.connect_account.install_admitted_client(client);
+                home.connect_account.user = Some(crate::services::coincube::User {
+                    id: 7,
+                    email: "recovery@example.invalid".into(),
+                    email_verified: Some(true),
+                    display_name: None,
+                });
+                home.connect_account.step = crate::app::state::connect::ConnectFlowStep::Dashboard;
+                home.active_section =
+                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview);
+                home.connect_account.recovery_services = ready_rows();
+                home.connect_account.session_generation()
+            };
+
+            // 1. Start a recovery open from Launcher Connect Overview.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::View(home::ViewMessage::ConnectAccount(
+                        ConnectAccountMessage::OpenRecoveryService(target.clone()),
+                    ))),
+                ),
+            )));
+            let overview_request = {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                home.recovery_open_request_for_test()
+            };
+            assert!(overview_request > 0);
+
+            // Open Settings › Connect › Recovery services, switch to Account, return,
+            // and close Settings (Close/Esc). None of these may cancel the Overview open.
+            drop(gui.open_connect_settings(ConnectSheetSection::RecoveryServices, None, false));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Account,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::RecoveryServices,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::Close)));
+            assert!(gui.settings.sheet.is_none());
+
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                assert!(!home.settings_recovery_services_open);
+                assert_eq!(
+                    home.recovery_open_request_for_test(),
+                    overview_request,
+                    "leaving Settings › Connect › Recovery services must not invalidate an Overview recovery open"
+                );
+                home.connect_account.recovery_services = ready_rows();
+            }
+
+            // The in-flight Overview open still resolves and navigates to the Cubes catalog.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::RecoveryServiceResolved {
+                        target: target.clone(),
+                        session_generation: session_gen,
+                        user_id: 7,
+                        request: overview_request,
+                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                    }),
+                ),
+            )));
+            {
+                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                else {
+                    unreachable!()
+                };
+                assert_eq!(home.active_section, home::HomeSection::Cubes);
+                // Return Launcher to Overview for part 2.
+                home.active_section =
+                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview);
+                home.connect_account.recovery_services = ready_rows();
+            }
+
+            // 2. Start a recovery open from Settings › Connect › Recovery services while
+            // Overview is active underneath; closing Settings must invalidate it.
+            drop(gui.open_connect_settings(ConnectSheetSection::RecoveryServices, None, false));
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                home.connect_account.recovery_services = ready_rows();
+            }
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            let settings_request = {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                home.recovery_open_request_for_test()
+            };
+            assert!(settings_request > overview_request);
+
+            drop(gui.update(Message::SettingsSheet(super::Message::Close)));
+            assert!(gui.settings.sheet.is_none());
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                assert_ne!(
+                    home.recovery_open_request_for_test(),
+                    settings_request,
+                    "closing Settings › Connect › Recovery services must invalidate a Settings-originated recovery open even when Overview is active underneath"
+                );
+                home.connect_account.recovery_services = ready_rows();
+            }
+
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::RecoveryServiceResolved {
+                        target,
+                        session_generation: session_gen,
+                        user_id: 7,
+                        request: settings_request,
+                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                    }),
+                ),
+            )));
+            let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                unreachable!()
+            };
+            assert_eq!(
+                home.active_section,
+                home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+                "invalidated Settings-originated recovery open must not resolve on Overview"
+            );
+        });
+    }
 }
