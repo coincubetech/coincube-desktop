@@ -505,6 +505,21 @@ impl State for BitcoindSettingsState {
         cache: &Cache,
         message: Message,
     ) -> Task<Message> {
+        match &message {
+            Message::View(view::Message::Settings(view::SettingsMessage::NodeSettings(
+                view::NodeSettingsMessage::CancelFlavorSwitch,
+            ))) => {
+                self.pending_flavor_switch = None;
+                return Task::none();
+            }
+            Message::View(view::Message::Settings(view::SettingsMessage::NodeSettings(
+                view::NodeSettingsMessage::CancelSwitchDiscardingScan,
+            ))) => {
+                self.pending_scan_discard = None;
+                return Task::none();
+            }
+            _ => {}
+        }
         let Some(daemon) = daemon else {
             tracing::warn!("BitcoindSettingsState::update called without daemon");
             return Task::none();

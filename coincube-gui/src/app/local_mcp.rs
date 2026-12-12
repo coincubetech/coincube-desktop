@@ -1073,11 +1073,10 @@ impl Settings {
     }
     fn toggle_client_management(&mut self, id: String) {
         self.clear_setup_feedback();
-        self.managing = if self.managing.as_deref() == Some(id.as_str()) {
-            None
-        } else {
-            Some(id)
-        };
+        let was_open = self.managing.as_deref() == Some(id.as_str())
+            || self.revoke_confirmation.as_deref() == Some(id.as_str());
+        self.revoke_confirmation = None;
+        self.managing = if was_open { None } else { Some(id) };
     }
 
     fn set_spark_selection(&mut self, value: bool) {

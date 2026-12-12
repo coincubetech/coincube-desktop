@@ -6633,6 +6633,14 @@ impl App {
             {
                 // Leaving a panel for the imported wallet's route interrupts
                 // it like any other route change (Transfer locks another Cube).
+                if matches!(
+                    self.panels.current,
+                    Menu::Cube(menu::CubeSubMenu::Settings(
+                        menu::CubeSettingsOption::AiAccess
+                    ))
+                ) {
+                    self.local_mcp.cancel_pending_revoke();
+                }
                 if let Some(panel) = self.panels.current_mut() {
                     panel.interrupt();
                 }
@@ -6669,6 +6677,15 @@ impl App {
         if self.cache.chain().is_blake2b() && matches!(menu, Menu::Spark(_) | Menu::Marketplace(_))
         {
             return Task::none();
+        }
+        if matches!(
+            self.panels.current,
+            Menu::Cube(menu::CubeSubMenu::Settings(
+                menu::CubeSettingsOption::AiAccess
+            ))
+        ) && self.panels.current != menu
+        {
+            self.local_mcp.cancel_pending_revoke();
         }
         if let Some(panel) = self.panels.current_mut() {
             panel.interrupt();
@@ -12196,12 +12213,26 @@ impl App {
         section: crate::gui::settings_sheet::Section,
     ) -> Option<view::Message> {
         use crate::gui::settings_sheet::{Area, Section};
+        let expected = Self::settings_sheet_menu_ref(area, section)?;
+        if self.settings_sheet_menu.as_ref() != Some(expected) {
+            return None;
+        }
+        let imported_handles = self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(expected));
         match (area, section) {
-            (Area::Vault, Section::Node | Section::Mobile) => self
+            (Area::Vault, Section::Node) if !imported_handles => self
                 .panels
                 .vault_settings
                 .as_ref()
-                .and_then(|v| v.escape_confirm_intent()),
+                .and_then(|v| v.node_escape_confirm_intent()),
+            (Area::Vault, Section::Mobile) if !imported_handles => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.mobile_escape_confirm_intent()),
             (Area::Spark, Section::BalancesConversion) => {
                 self.panels.spark_settings.is_confirming_off().then_some(
                     view::Message::SparkSettings(
@@ -12209,14 +12240,11 @@ impl App {
                     ),
                 )
             }
-            (Area::Cube, Section::AiAccess) => {
-                self.local_mcp
-                    .pending_revoke()
-                    .is_some()
-                    .then_some(view::Message::LocalMcp(
-                        local_mcp::Message::CancelRevokePair,
-                    ))
-            }
+            (Area::Cube, Section::AiAccess) => (self.cache.ai_access_enabled()
+                && self.local_mcp.pending_revoke().is_some())
+            .then_some(view::Message::LocalMcp(
+                local_mcp::Message::CancelRevokePair,
+            )),
             (Area::Cube, Section::PaymentChecks) => self
                 .panels
                 .global_settings

@@ -4370,7 +4370,28 @@ mod inline_confirm_tests {
                 ));
             }
 
-            // Leaving Vault › Node interrupts the pending flavor switch.
+            // Collapsing "Advanced node settings" clears the pending flavor switch.
+            send_settings_app(
+                &mut gui,
+                ViewMessage::Settings(SettingsMessage::NodeSettings(
+                    NodeSettingsMessage::NodeAdvancedToggled,
+                )),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(
+                    app.settings_sheet_escape_intent(Area::Vault, Section::Node)
+                        .is_none(),
+                    "collapsing Advanced node settings must clear pending flavor switch"
+                );
+            }
+
+            // Re-arm and verify leaving Vault › Node also interrupts it.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .unwrap()
+                    .set_pending_flavor_switch_for_tests(Some(NodeFlavor::Knots));
+            }
             drop(
                 gui.update(Message::SettingsSheet(super::Message::SelectSection(
                     Section::VaultDataExports,
@@ -4512,7 +4533,7 @@ mod inline_confirm_tests {
             }
             send_settings_app(
                 &mut gui,
-                ViewMessage::LocalMcp(local_mcp::Message::RequestRevokePair(client_id)),
+                ViewMessage::LocalMcp(local_mcp::Message::RequestRevokePair(client_id.clone())),
             );
 
             let texts = rendered_texts(gui.view());
@@ -4529,7 +4550,47 @@ mod inline_confirm_tests {
                 "AI access revoke confirm must render inline under its paired client row"
             );
 
-            // Leaving AI access clears pending revoke.
+            // Clicking "Close" on the managed client row closes both the row and pending revoke.
+            send_settings_app(
+                &mut gui,
+                ViewMessage::LocalMcp(local_mcp::Message::ManageClient(client_id.clone())),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(
+                    app.settings_sheet_escape_intent(Area::Cube, Section::AiAccess)
+                        .is_none(),
+                    "closing the client row must clear the inline revoke confirm"
+                );
+            }
+            let texts_after_close = rendered_texts(gui.view());
+            assert!(
+                !texts_after_close
+                    .iter()
+                    .any(|t| t == "Revoke this client's access?"),
+                "revoke confirm must disappear after clicking Close"
+            );
+
+            // Re-open revoke confirm, then press Escape: closes confirm first, Settings second.
+            send_settings_app(
+                &mut gui,
+                ViewMessage::LocalMcp(local_mcp::Message::RequestRevokePair(client_id.clone())),
+            );
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_some(),
+                "first Escape in AI access must close the inline revoke confirm without closing Settings"
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Cube, Section::AiAccess)
+                    .is_none());
+            }
+
+            // Re-open and verify leaving AI access clears pending revoke.
+            send_settings_app(
+                &mut gui,
+                ViewMessage::LocalMcp(local_mcp::Message::RequestRevokePair(client_id)),
+            );
             drop(
                 gui.update(Message::SettingsSheet(super::Message::SelectSection(
                     Section::DisplayAppearance,
@@ -4637,6 +4698,78 @@ mod inline_confirm_tests {
             }
             press_escape(&mut gui);
             assert!(gui.settings.sheet.is_none());
+
+            // 4. Vault › Mobile pending remove phone: first Esc cancels, second closes Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Mobile,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.vault_settings_mut_for_tests()
+                    .and_then(|v| v.local_signing_mut_for_tests())
+                    .expect("Vault › Mobile mounts LocalSigningState")
+                    .pending_remove_phone = Some("deadbeef".to_owned());
+            }
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_some(),
+                "first Escape in Vault › Mobile must close the remove-phone confirm"
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Vault, Section::Mobile)
+                    .is_none());
+            }
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_none());
+
+            // 5. Stale/unfocused origin: Escape clears the stale sheet without dispatching
+            // into the unfocused tab's confirm state.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Node,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .unwrap()
+                    .set_pending_scan_discard_for_tests(Some(RunningScan::Rescan));
+            }
+            let (other_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let pane = gui.panes.get_mut(pane_id).unwrap();
+            pane.tabs
+                .push(tab::Tab::new(99, tab::State::App(other_app)));
+            pane.focused_tab = 1;
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "stale Settings sheet on an unfocused tab must be cleared on Escape"
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(
+                    app.settings_sheet_menu_for_tests().is_none(),
+                    "clearing the stale sheet must leave the unfocused tab's settings sheet cleanly"
+                );
+                assert!(
+                    app.settings_sheet_escape_intent(Area::Vault, Section::Node)
+                        .is_none(),
+                    "leaving the stale sheet must interrupt the unfocused tab's pending confirm"
+                );
+            }
         });
     }
 }

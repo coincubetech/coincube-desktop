@@ -3754,13 +3754,26 @@ impl GUI {
 
     fn apply_escape_shortcut(&mut self) -> Task<Message> {
         if let Some(sheet) = &self.settings.sheet {
+            if !self.overlay_origin_is_current(&sheet.origin) {
+                self.clear_settings_sheet();
+                return Task::none();
+            }
+            let visible = sheet.visible_sections(false);
+            let active_section = if visible.contains(&sheet.section) {
+                sheet.section
+            } else {
+                visible
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| sheet.area.first_section())
+            };
             let confirm_intent = self
                 .panes
                 .get(sheet.origin.pane)
                 .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == sheet.origin.tab_id))
                 .and_then(|tab| match &tab.state {
                     tab::State::App(app) => app
-                        .settings_sheet_escape_intent(sheet.area, sheet.section)
+                        .settings_sheet_escape_intent(sheet.area, active_section)
                         .map(|intent| (sheet.origin.pane, sheet.origin.tab_id, intent)),
                     _ => None,
                 });

@@ -74,15 +74,20 @@ impl SettingsState {
             .clone()
     }
 
-    pub(crate) fn escape_confirm_intent(&self) -> Option<view::Message> {
-        let any = self.setting.as_ref()?.as_any()?;
-        if let Some(node) = any.downcast_ref::<BitcoindSettingsState>() {
-            return node.escape_confirm_intent();
-        }
-        if let Some(mobile) = any.downcast_ref::<LocalSigningState>() {
-            return mobile.escape_confirm_intent();
-        }
-        None
+    pub(crate) fn node_escape_confirm_intent(&self) -> Option<view::Message> {
+        self.setting
+            .as_ref()?
+            .as_any()?
+            .downcast_ref::<BitcoindSettingsState>()?
+            .escape_confirm_intent()
+    }
+
+    pub(crate) fn mobile_escape_confirm_intent(&self) -> Option<view::Message> {
+        self.setting
+            .as_ref()?
+            .as_any()?
+            .downcast_ref::<LocalSigningState>()?
+            .escape_confirm_intent()
     }
 
     #[cfg(test)]
@@ -91,6 +96,14 @@ impl SettingsState {
             .as_mut()?
             .as_any_mut()?
             .downcast_mut::<BitcoindSettingsState>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_signing_mut_for_tests(&mut self) -> Option<&mut LocalSigningState> {
+        self.setting
+            .as_mut()?
+            .as_any_mut()?
+            .downcast_mut::<LocalSigningState>()
     }
 }
 
@@ -102,13 +115,21 @@ impl State for SettingsState {
         message: Message,
     ) -> Task<Message> {
         // A device registration started in Wallet settings finishes there,
-        // and its dialog still closes, even if the daemon stopped while the
-        // device answered.
+        // and its dialog or inline confirm still closes, even if the daemon
+        // stopped while it was open.
         if matches!(
             message,
             Message::DeviceRegistered { .. }
                 | Message::WalletUpdated(_)
                 | Message::View(view::Message::Close)
+                | Message::View(view::Message::Settings(
+                    view::SettingsMessage::NodeSettings(
+                        view::NodeSettingsMessage::CancelFlavorSwitch
+                            | view::NodeSettingsMessage::CancelSwitchDiscardingScan
+                    ) | view::SettingsMessage::LocalSigning(
+                        view::LocalSigningMessage::CancelRemovePhone
+                    )
+                ))
         ) {
             if let Message::WalletUpdated(Ok(wallet)) = &message {
                 self.wallet = wallet.clone();

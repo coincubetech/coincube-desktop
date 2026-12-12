@@ -317,6 +317,9 @@ impl State for SparkSettings {
                 }
                 crate::app::view::SparkSettingsMessage::UserSettingsLoaded(settings) => {
                     self.stable_balance_active = Some(settings.stable_balance_active);
+                    if !settings.stable_balance_active {
+                        self.confirm_off = false;
+                    }
                 }
                 crate::app::view::SparkSettingsMessage::AutoConvertLoaded(state) => {
                     self.settle_auto_convert_read(state)
