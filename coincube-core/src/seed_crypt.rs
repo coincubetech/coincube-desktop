@@ -252,7 +252,7 @@ pub fn with_production_kdf<R>(f: impl FnOnce() -> R) -> R {
 }
 
 #[cfg(any(test, all(feature = "test-kdf", debug_assertions)))]
-fn effective_write_params() -> KdfParams {
+pub(crate) fn effective_write_params() -> KdfParams {
     if FORCE_PRODUCTION_KDF.with(std::cell::Cell::get) {
         KdfParams::SEED
     } else {
@@ -261,7 +261,7 @@ fn effective_write_params() -> KdfParams {
 }
 
 #[cfg(not(any(test, all(feature = "test-kdf", debug_assertions))))]
-fn effective_write_params() -> KdfParams {
+pub(crate) fn effective_write_params() -> KdfParams {
     WRITE_PARAMS
 }
 

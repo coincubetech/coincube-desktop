@@ -1854,11 +1854,11 @@ mod tests {
     /// is green while asserting nothing about the duress timing property is
     /// worse than a slow one.
     ///
-    /// Other GUI tests use `coincube-core`'s `test-kdf` dev-dependency feature
-    /// to avoid spending seconds per derivation, but this test explicitly opts
-    /// back into production 256 MiB / t=3 / p=4 parameters via
-    /// [`coincube_core::seed_crypt::with_production_kdf`] so the timing-parity
-    /// measurement remains meaningful.
+    /// Fast GUI test runs can opt into `coincube-gui`'s `test-kdf` feature
+    /// (`--features test-kdf`) to avoid spending seconds per derivation, but
+    /// this test explicitly opts back into production 256 MiB / t=3 / p=4
+    /// parameters via [`coincube_core::seed_crypt::with_production_kdf`] so
+    /// the timing-parity measurement remains meaningful.
     ///
     /// Unlike the three keychain tests, this needs no code signing, so there is
     /// nothing stopping it running everywhere.
@@ -3746,5 +3746,39 @@ mod chain_identity_tests {
         assert!(!throttle::ThrottleState::load(&dir).has_failures(cube_id));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_build_uses_production_kdf_and_opt_in_test_kdf_honors_override() {
+        use coincube_core::seed_crypt::{self, KdfParams};
+
+        #[cfg(not(all(feature = "test-kdf", debug_assertions)))]
+        {
+            assert_eq!(seed_crypt::WRITE_PARAMS, KdfParams::SEED);
+        }
+
+        #[cfg(all(feature = "test-kdf", debug_assertions))]
+        {
+            use coincube_core::seed_crypt::{HEADER_LEN, MARKER_LEN};
+
+            assert_eq!(seed_crypt::WRITE_PARAMS, KdfParams::TEST);
+
+            let parse_params = |blob: &[u8]| {
+                let hdr = &blob[MARKER_LEN..MARKER_LEN + HEADER_LEN];
+                KdfParams {
+                    memory_kib: u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]),
+                    t_cost: hdr[6],
+                    p_cost: hdr[7],
+                }
+            };
+
+            let cheap = seed_crypt::encrypt(b"seed", "1234", "cube-a", None).unwrap();
+            assert_eq!(parse_params(&cheap), KdfParams::TEST);
+
+            let prod = seed_crypt::with_production_kdf(|| {
+                seed_crypt::encrypt(b"seed", "1234", "cube-a", None).unwrap()
+            });
+            assert_eq!(parse_params(&prod), KdfParams::SEED);
+        }
     }
 }

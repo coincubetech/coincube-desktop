@@ -269,9 +269,6 @@ iced = { version = "0.14.0", features = ["x11", "wayland"] }
 dbus-secret-service = "=4.1.0"
 
 [dev-dependencies]
-# Use cheap Argon2id write parameters in GUI tests (guarded by debug_assertions
-# in coincube-core); timing-parity tests opt back into KdfParams::SEED explicitly.
-coincube-core = { path = "../coincube-core", features = ["test-kdf"] }
 # Claim flow mocks need a non-submitting backend binding to exercise the
 # production review guard without starting a real node.
 coincubed = { path = "../coincubed", default-features = false, features = ["nonblocking_shutdown", "test-utils"] }
@@ -299,6 +296,11 @@ regtest-harness = []
 integration-tests = ["coincubed/native-recovery"]
 # Debug-only signed macOS fault probe. Release builds reject its entry point.
 native-anchor-probe = []
+# Opt-in cheap Argon2id write parameters for fast GUI unit-test runs (guarded by
+# `debug_assertions` in `coincube-core`). Kept out of `default` and
+# `[dev-dependencies]` so debug binaries and `cargo run --example` targets
+# (including `testnet4_provision`) always persist production `KdfParams::SEED`.
+test-kdf = ["coincube-core/test-kdf"]
 
 [build-dependencies]
 dotenvy = "0.15.7"
