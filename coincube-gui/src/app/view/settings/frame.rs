@@ -91,7 +91,7 @@ struct RouteChoice {
 
 /// Where choosing `target` in the scope switch goes from `menu`: the tab of
 /// the same name when `target` has one (Data & exports is in Cube and Vault,
-/// Connections in all three), else `target`'s first tab. Choosing the
+/// Connections in Spark and Vault), else `target`'s first tab. Choosing the
 /// current scope stays on the current tab.
 fn scope_route(menu: &Menu, target: RouteScope, cache: &Cache) -> Menu {
     if route_scope(menu) == Some(target) {
@@ -138,11 +138,6 @@ fn cube_section_routes(menu: &Menu, cache: &Cache) -> Vec<RouteChoice> {
             "Payment checks",
             "payment-checks",
         ),
-        (
-            CubeSettingsOption::Connections,
-            "Connections",
-            "connections",
-        ),
         (CubeSettingsOption::DataExports, "Data & exports", "data"),
     ];
     if cache.ai_access_enabled() {
@@ -171,7 +166,6 @@ fn cube_section_routes(menu: &Menu, cache: &Cache) -> Vec<RouteChoice> {
                 "backup" => "tenshu.settings.route.cube.backup",
                 "payment-checks" => "tenshu.settings.route.cube.payment-checks",
                 "ai-access" => "tenshu.settings.route.cube.ai-access",
-                "connections" => "tenshu.settings.route.cube.connections",
                 "data" => "tenshu.settings.route.cube.data",
                 "stats" => "tenshu.settings.route.cube.stats",
                 "about" => "tenshu.settings.route.cube.about",
@@ -508,7 +502,6 @@ mod tests {
             "Backup & protection",
             "Payment checks",
             "AI access",
-            "Connections",
             "Data & exports",
         ];
         if crate::feature_flags::CUBE_MEMBERS_UI_ENABLED {
@@ -613,10 +606,11 @@ mod tests {
             scope_route(&vault_data, RouteScope::Cube, &cache),
             cube_data
         );
-        // Cube has Connections too; Spark has no Data & exports.
+        // Cube has no Connections tab (Live updates moved to Connect › Account);
+        // Spark has no Data & exports.
         assert_eq!(
             scope_route(&spark_connections, RouteScope::Cube, &cache),
-            Menu::Cube(CubeSubMenu::Settings(CubeSettingsOption::Connections))
+            RouteScope::Cube.landing()
         );
         assert_eq!(
             scope_route(&vault_data, RouteScope::Spark, &cache),
