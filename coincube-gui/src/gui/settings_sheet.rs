@@ -632,8 +632,8 @@ impl SettingsSheet {
     /// Shows `section` if it is currently visible in the active area.
     pub fn select_section(&mut self, section: Section) {
         if self.visible_sections(false).contains(&section) {
-            self.section = section;
-            if section != Section::Account {
+            if self.section != section {
+                self.section = section;
                 self.connect.auth_open = false;
             }
             if let Some(pref_section) = section.to_preferences_section() {
@@ -652,8 +652,11 @@ impl SettingsSheet {
         } else {
             section
         };
-        self.section = Section::from_connect_section(target);
-        self.connect.auth_open = false;
+        let next = Section::from_connect_section(target);
+        if self.section != next {
+            self.section = next;
+            self.connect.auth_open = false;
+        }
     }
 }
 
@@ -2992,6 +2995,68 @@ mod connect_tests {
             labels
         );
     }
+
+    #[test]
+    fn inactive_live_updates_shows_unavailable_instead_of_connecting() {
+        let sheet = open_connect_sheet(Place::Cube("cube-1".into()));
+        let acct = signed_in_panel();
+        let labels = render_labels(&sheet, &acct, Some(ConnectionStatus::Inactive));
+        assert!(
+            labels.iter().any(|l| l == "Unavailable"),
+            "Inactive stream should render Unavailable: {:?}",
+            labels
+        );
+        assert!(
+            !labels.iter().any(|l| l == "Connecting…"),
+            "Inactive stream must not render Connecting…: {:?}",
+            labels
+        );
+    }
+
+    #[test]
+    fn reselecting_account_preserves_inline_auth_in_login_and_register() {
+        let mut sheet = open_connect_sheet(Place::Launcher);
+        sheet.connect.auth_open = true;
+        sheet.select_connect_section(ConnectSheetSection::Account, false);
+        assert!(
+            sheet.connect.auth_open,
+            "reselecting Account via select_connect_section must keep inline auth open"
+        );
+        sheet.select_section(Section::Account);
+        assert!(
+            sheet.connect.auth_open,
+            "reselecting Account via select_section must keep inline auth open"
+        );
+
+        let mut login = signed_out_panel();
+        login.step = ConnectFlowStep::Login {
+            email: "alex@example.test".into(),
+            loading: false,
+        };
+        let login_labels = render_labels(&sheet, &login, None);
+        assert!(
+            login_labels.iter().any(|l| l == "Email"),
+            "inline Login form must stay mounted after Account reselect: {:?}",
+            login_labels
+        );
+
+        let mut register = signed_out_panel();
+        register.step = ConnectFlowStep::Register {
+            email: "alex@example.test".into(),
+            loading: false,
+        };
+        let register_labels = render_labels(&sheet, &register, None);
+        assert!(
+            register_labels.iter().any(|l| l == "Email"),
+            "inline Register form must stay mounted after Account reselect: {:?}",
+            register_labels
+        );
+
+        // Switching to a different Connect section still closes inline auth.
+        sheet.select_connect_section(ConnectSheetSection::Contacts, false);
+        assert_eq!(sheet.section, Section::Contacts);
+        assert!(!sheet.connect.auth_open);
+    }
 }
 
 #[cfg(test)]
@@ -3796,6 +3861,257 @@ mod cube_area_tests {
                 submit_count, 1,
                 "expected exactly one CubeNameSubmitted when switching Display -> Backup, got {}",
                 submit_count
+            );
+        });
+    }
+
+    fn collect_gui_outputs(task: iced::Task<Message>) -> Vec<Message> {
+        use iced::futures::StreamExt;
+        iced::futures::executor::block_on(async {
+            match iced_runtime::task::into_stream(task) {
+                Some(stream) => {
+                    stream
+                        .filter_map(|action| async move {
+                            match action {
+                                iced_runtime::Action::Output(msg) => Some(msg),
+                                _ => None,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .await
+                }
+                None => Vec::new(),
+            }
+        })
+    }
+
+    fn count_cube_name_submits(
+        outputs: &[Message],
+        pane_id: iced::widget::pane_grid::Pane,
+        tab_id: usize,
+        expected: &str,
+    ) -> usize {
+        outputs
+            .iter()
+            .filter(|msg| {
+                matches!(
+                    msg,
+                    Message::Pane(p, pane::Message::Tab(t, inner))
+                        if *p == pane_id
+                            && *t == tab_id
+                            && matches!(
+                                inner.as_ref(),
+                                tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                                    crate::app::view::SettingsMessage::CubeNameSubmitted(name)
+                                ))) if name == expected
+                            )
+                )
+            })
+            .count()
+    }
+
+    fn count_spark_nickname_submits(
+        outputs: &[Message],
+        pane_id: iced::widget::pane_grid::Pane,
+        tab_id: usize,
+        expected: &str,
+    ) -> usize {
+        outputs
+            .iter()
+            .filter(|msg| {
+                matches!(
+                    msg,
+                    Message::Pane(p, pane::Message::Tab(t, inner))
+                        if *p == pane_id
+                            && *t == tab_id
+                            && matches!(
+                                inner.as_ref(),
+                                tab::Message::Run(crate::app::Message::View(
+                                    ViewMessage::SparkSettings(
+                                        crate::app::view::SparkSettingsMessage::NicknameSubmitted(
+                                            name
+                                        )
+                                    )
+                                )) if name == expected
+                            )
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn clear_settings_sheet_flushes_pending_cube_name_on_connect_reopen_and_reconcile() {
+        with_runtime("cdsk65-clear-flushes-cube-name", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (second_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            gui.panes
+                .get_mut(pane_id)
+                .unwrap()
+                .tabs
+                .push(tab::Tab::new(tab_id + 1, tab::State::App(second_app)));
+
+            // 1. Jumping to Connect flushes a pending Cube name edit.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Cube)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::CubeNameEdited(
+                            "Before Connect".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let jump_outputs = collect_gui_outputs(gui.open_connect_settings(
+                ConnectSheetSection::Account,
+                None,
+                false,
+            ));
+            assert_eq!(
+                count_cube_name_submits(&jump_outputs, pane_id, tab_id, "Before Connect"),
+                1,
+                "jumping to Connect must flush pending Cube name"
+            );
+
+            // 2. Reopening Settings flushes a pending Cube name edit.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Cube)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::CubeNameEdited(
+                            "Before Reopen".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let reopen_outputs = collect_gui_outputs(gui.open_settings_sheet(None));
+            assert_eq!(
+                count_cube_name_submits(&reopen_outputs, pane_id, tab_id, "Before Reopen"),
+                1,
+                "reopening Settings must flush pending Cube name"
+            );
+
+            // 3. Closing via overlay reconciliation (switching tabs) flushes pending Cube name.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Cube)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::CubeNameEdited(
+                            "Before Tab Switch".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let reconcile_outputs = collect_gui_outputs(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::View(pane::ViewMessage::FocusTab(1)),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "switching tabs must close the Settings sheet via overlay reconciliation"
+            );
+            assert_eq!(
+                count_cube_name_submits(&reconcile_outputs, pane_id, tab_id, "Before Tab Switch"),
+                1,
+                "overlay reconciliation must flush pending Cube name"
+            );
+        });
+    }
+
+    #[test]
+    fn clear_settings_sheet_flushes_pending_spark_nickname_on_connect_reopen_and_reconcile() {
+        with_runtime("cdsk65-clear-flushes-spark-nickname", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (second_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            gui.panes
+                .get_mut(pane_id)
+                .unwrap()
+                .tabs
+                .push(tab::Tab::new(tab_id + 1, tab::State::App(second_app)));
+
+            // 1. Jumping to Connect flushes a pending Spark nickname edit.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Spark)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::SparkSettings(
+                        crate::app::view::SparkSettingsMessage::NicknameEdited(
+                            "Spark Connect".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let jump_outputs = collect_gui_outputs(gui.open_connect_settings(
+                ConnectSheetSection::Account,
+                None,
+                false,
+            ));
+            assert_eq!(
+                count_spark_nickname_submits(&jump_outputs, pane_id, tab_id, "Spark Connect"),
+                1,
+                "jumping to Connect must flush pending Spark nickname"
+            );
+
+            // 2. Reopening Settings flushes a pending Spark nickname edit.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Spark)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::SparkSettings(
+                        crate::app::view::SparkSettingsMessage::NicknameEdited(
+                            "Spark Reopen".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let reopen_outputs = collect_gui_outputs(gui.open_settings_sheet(None));
+            assert_eq!(
+                count_spark_nickname_submits(&reopen_outputs, pane_id, tab_id, "Spark Reopen"),
+                1,
+                "reopening Settings must flush pending Spark nickname"
+            );
+
+            // 3. Closing via overlay reconciliation (switching tabs) flushes pending Spark nickname.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Spark)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::SparkSettings(
+                        crate::app::view::SparkSettingsMessage::NicknameEdited(
+                            "Spark Tab Switch".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let reconcile_outputs = collect_gui_outputs(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::View(pane::ViewMessage::FocusTab(1)),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "switching tabs must close the Settings sheet via overlay reconciliation"
+            );
+            assert_eq!(
+                count_spark_nickname_submits(
+                    &reconcile_outputs,
+                    pane_id,
+                    tab_id,
+                    "Spark Tab Switch"
+                ),
+                1,
+                "overlay reconciliation must flush pending Spark nickname"
             );
         });
     }
