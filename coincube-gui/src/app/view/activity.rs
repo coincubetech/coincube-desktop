@@ -3028,11 +3028,9 @@ mod tests {
     /// head's 1.25 line height is 32.5px tall; the old 22px title was 27.5.
     #[test]
     fn every_page_title_is_26px() {
-        use crate::app::menu::{CubeSettingsOption, CubeSubMenu};
         use crate::app::view::nav::shell::capture_tests;
         let expected = 26.0 * page_head::TITLE_LINE_HEIGHT;
         let cache = capture_tests::cache(false, BalancePrivacy::Shown);
-        let settings = Menu::Cube(CubeSubMenu::Settings(CubeSettingsOption::General));
         let activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         for (appearance, theme) in [
             ("dark", coincube_ui::theme::Theme::dark()),
@@ -3062,13 +3060,6 @@ mod tests {
                             &cache, None,
                         )
                         .view(crate::app::view::page_gutter),
-                    ),
-                    (
-                        "Settings",
-                        "Settings",
-                        crate::app::view::settings::frame::page_head(&settings, &cache)
-                            .expect("a Settings route has a head")
-                            .view(crate::app::view::page_gutter),
                     ),
                     (
                         "Activity",

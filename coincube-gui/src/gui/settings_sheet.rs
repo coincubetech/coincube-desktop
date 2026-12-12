@@ -355,17 +355,6 @@ impl Section {
         }
     }
 
-    pub fn from_preferences_section(section: PreferencesSection) -> Self {
-        match section {
-            PreferencesSection::Appearance => Section::Appearance,
-            PreferencesSection::Launcher => Section::Launcher,
-            PreferencesSection::Balances => Section::BalancesMotion,
-            PreferencesSection::Developer => Section::Developer,
-            PreferencesSection::Diagnostics => Section::Diagnostics,
-            PreferencesSection::About => Section::About,
-        }
-    }
-
     pub fn to_connect_section(self) -> Option<ConnectSheetSection> {
         match self {
             Section::Account => Some(ConnectSheetSection::Account),
@@ -1706,9 +1695,7 @@ pub(super) mod this_device_tests {
             pane_id,
             pane::Message::Tab(
                 tab_id,
-                Box::new(tab::Message::OpenAppPreferences(
-                    tab::PreferencesSource::Home,
-                )),
+                Box::new(tab::Message::OpenSettings(tab::PreferencesSource::Home)),
             ),
         ));
         assert_eq!(
@@ -1716,11 +1703,45 @@ pub(super) mod this_device_tests {
             Some(Area::ThisDevice)
         );
         assert!(open(&gui));
-        let _ = gui.update(Message::SettingsSheet(super::Message::ThisDevice(
-            preferences_view::Message::Action(preferences_view::Action::Close),
-        )));
+        let _ = gui.update(Message::SettingsSheet(super::Message::Close));
         assert!(gui.settings.sheet.is_none());
         assert!(!open(&gui));
+
+        // Even after visiting Connect, the Launcher activity dock's
+        // "Turn off in Settings" link opens Settings › This device › Launcher.
+        let _ = gui.update(Message::Pane(
+            pane_id,
+            pane::Message::Tab(
+                tab_id,
+                Box::new(tab::Message::OpenSettingsSection(
+                    tab::PreferencesSource::Home,
+                    Area::Connect,
+                    Section::Account,
+                )),
+            ),
+        ));
+        assert_eq!(
+            gui.settings.sheet.as_ref().map(|s| (s.area, s.section)),
+            Some((Area::Connect, Section::Account))
+        );
+        let _ = gui.update(Message::SettingsSheet(super::Message::Close));
+        let _ = gui.update(Message::Pane(
+            pane_id,
+            pane::Message::Tab(
+                tab_id,
+                Box::new(tab::Message::OpenSettingsSection(
+                    tab::PreferencesSource::Home,
+                    Area::ThisDevice,
+                    Section::Launcher,
+                )),
+            ),
+        ));
+        assert_eq!(
+            gui.settings.sheet.as_ref().map(|s| (s.area, s.section)),
+            Some((Area::ThisDevice, Section::Launcher))
+        );
+        let _ = gui.update(Message::SettingsSheet(super::Message::Close));
+        assert!(gui.settings.sheet.is_none());
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -1753,7 +1774,7 @@ pub(super) mod this_device_tests {
             let page = PreferencesPageState::default();
             crate::app::view::shared::landing::capture::inspect_full_window(
                 scenario,
-                preferences_view::view(&page, model),
+                preferences_view::section_content_with_title("Appearance", &page, model),
                 (1024, 768),
                 "dark",
                 coincube_ui::theme::Theme::dark(),
@@ -1875,7 +1896,7 @@ pub(super) mod this_device_tests {
             pane_id,
             pane::Message::tab(
                 tab_id,
-                tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
+                tab::Message::OpenSettings(tab::PreferencesSource::Home),
             ),
         )));
         assert!(gui.settings.sheet.is_some());
@@ -2140,7 +2161,7 @@ pub(super) mod this_device_tests {
                 pane_id,
                 pane::Message::tab(
                     tab_id,
-                    tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
+                    tab::Message::OpenSettings(tab::PreferencesSource::Home),
                 ),
             )
         };
@@ -2150,10 +2171,8 @@ pub(super) mod this_device_tests {
         gui.panes.get_mut(pane_id).unwrap().tabs[0].state = pin_entry(&root);
         assert!(!gui.overlay_origin_is_current(&origin));
         assert_eq!(
-            gui.update(Message::SettingsSheet(super::Message::ThisDevice(
-                preferences_view::Message::Action(preferences_view::Action::Close),
-            )))
-            .units(),
+            gui.update(Message::SettingsSheet(super::Message::Close))
+                .units(),
             0,
             "a stale close must not focus the Launcher behind PIN entry"
         );
@@ -2594,7 +2613,7 @@ pub(super) mod this_device_tests {
             pane,
             pane::Message::tab(
                 tab,
-                tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
+                tab::Message::OpenSettings(tab::PreferencesSource::Home),
             ),
         )));
         assert_eq!(gui.preferences_view_model().worldview_changed, None);

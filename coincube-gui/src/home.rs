@@ -2366,7 +2366,7 @@ impl Home {
                     | ViewMessage::ToggleDeveloperMode(_)
                     | ViewMessage::ToggleBitcoinBlake2bBeta(_)
                     | ViewMessage::ToggleTheme
-                    | ViewMessage::OpenAppPreferences
+                    | ViewMessage::OpenLauncherSettings
                     | ViewMessage::OpenSettings
                     | ViewMessage::ChangeDevicePreference(_)
                     | ViewMessage::GoToSection(
@@ -9828,8 +9828,8 @@ pub enum ViewMessage {
     RecoverVault(RecoverVaultMessage),
     /// Toggle light/dark theme
     ToggleTheme,
-    /// Open the device-wide preferences sheet over the current screen.
-    OpenAppPreferences,
+    /// Open Settings › This device › Launcher over the current screen.
+    OpenLauncherSettings,
     /// Open the unified Settings sheet over the current screen.
     OpenSettings,
     /// The dock's network activity source, bubbled to the GUI to save. The

@@ -29,11 +29,7 @@ use coincube_ui::{
     },
 };
 use iced::widget::text::IntoFragment;
-use iced::{
-    advanced::widget::Id,
-    widget::{container, scrollable},
-    Alignment, Length,
-};
+use iced::{advanced::widget::Id, widget::container, Alignment, Length};
 
 use crate::{
     app::{
@@ -195,23 +191,19 @@ pub fn connect_account_panel<'a>(
 pub enum ConnectSheetMessage {
     Account(ConnectAccountMessage),
     FocusAction(Id),
-    SelectSection(ConnectSheetSection),
     OpenAuthentication {
         create_account: bool,
     },
     /// "Not now" on the signed-out-by-Connect notice.
     DismissSignOut,
-    Close,
 }
 
-pub const CLOSE_ID: &str = "tenshu.connect.close";
-pub const CONTENT_SCROLL_ID: &str = "tenshu.connect.content-scroll";
 pub const EMAIL_INPUT_ID: &str = "tenshu.connect.auth.email";
 pub const OTP_INPUT_ID: &str = "tenshu.connect.auth.otp";
 pub const TWO_FACTOR_INPUT_ID: &str = "tenshu.connect.auth.authenticator";
 pub const TWO_FACTOR_SETTINGS_INPUT_ID: &str = "tenshu.connect.security.authenticator";
 
-/// Account-wide sections shown in the Connect sheet. Recovery
+/// Account-wide sections shown in `Settings › Connect`. Recovery
 /// services has its own section here without changing the older Home menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectSheetSection {
@@ -221,88 +213,6 @@ pub enum ConnectSheetSection {
     DevicesSecurity,
     Duress,
     RecoveryServices,
-}
-
-/// The sheet's account navigation and the separate email/token flow. Its
-/// owner retains this page while the underlying account state changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectSheetPage {
-    Sections(ConnectSheetSection),
-    Authentication,
-}
-
-/// Connect's content inside an origin-preserving sheet. The caller draws the
-/// retained Launcher or Cube behind it and routes Close to that exact origin.
-/// This view never creates another account state or signs out on Close.
-///
-/// Geometry follows the Connect artboard (`design-review/canvas/P-Connect.dc.html`):
-/// a 72px header over a rule, a 232px section list with its own rule, and
-/// content inset 28/40px with a 680px reading width.
-pub fn connect_sheet<'a>(
-    acct: &'a ConnectAccountPanel,
-    page: ConnectSheetPage,
-) -> Element<'a, ConnectSheetMessage> {
-    let blocked = acct.requires_authenticated_reopen();
-    let signed_in = matches!(acct.step, ConnectFlowStep::Dashboard) && !blocked;
-    // Once token entry or duress verification begins, keep the real auth flow
-    // visible even if a stale caller page still names an account section.
-    let auth_in_progress = matches!(
-        acct.step,
-        ConnectFlowStep::OtpVerification { .. }
-            | ConnectFlowStep::TwoFactor { .. }
-            | ConnectFlowStep::CheckingDuress { .. }
-            | ConnectFlowStep::DuressRecovery { .. }
-    );
-    let show_auth =
-        !signed_in && (matches!(page, ConnectSheetPage::Authentication) || auth_in_progress);
-    let requested_section = match page {
-        ConnectSheetPage::Sections(section) => section,
-        ConnectSheetPage::Authentication => ConnectSheetSection::Account,
-    };
-    // The sheet can outlive a feature refresh or account change. Never keep
-    // painting a hidden Duress route after its entitlement or launch gate drops.
-    let active_section =
-        if requested_section == ConnectSheetSection::Duress && !(signed_in && acct.show_duress()) {
-            ConnectSheetSection::Account
-        } else {
-            requested_section
-        };
-    // A stored session that couldn't be checked is still this account's:
-    // the sheet says why instead of offering the sign-in form (L1).
-    let unverified = (!signed_in && !blocked)
-        .then_some(acct.unverified.as_ref())
-        .flatten();
-    let title = if signed_in || unverified.is_some() {
-        "Connect account"
-    } else {
-        "Connect"
-    };
-    let identity = signed_in
-        .then_some(acct.user.as_ref())
-        .flatten()
-        .map(|user| user.email.as_str())
-        .or(unverified.map(|u| u.email.as_str()));
-    let heading = sheet_heading(title, identity);
-
-    let content = sheet_content(
-        acct,
-        blocked,
-        unverified,
-        show_auth,
-        signed_in,
-        active_section,
-        None,
-    );
-    let body = sheet_body(acct, content, show_auth, signed_in, active_section);
-
-    // The slot stays when there is no rail (a failed account check, duress
-    // recovery) so the body keeps its place in the tree.
-    let rail: Element<ConnectSheetMessage> = match auth_rail_position(acct) {
-        Some((steps, step)) if show_auth && !blocked => auth_rail(steps, step),
-        _ => iced::widget::Space::new().width(Length::Fill).into(),
-    };
-
-    sheet_surface(heading, rail, body, show_auth)
 }
 
 /// Connect's content inside the unified Settings sheet (`Settings › Connect`).
@@ -411,20 +321,6 @@ fn section_label(section: ConnectSheetSection) -> &'static str {
     }
 }
 
-/// The sheet surface (`.sheet`): panel fill, 1px line, 12px radius.
-fn sheet_style(theme: &theme::Theme) -> container::Style {
-    let shell = &theme.colors.shell;
-    container::Style {
-        background: Some(iced::Background::Color(shell.panel)),
-        border: iced::Border {
-            color: shell.line,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
 /// `.btn` / `.btn.primary`: 8px-radius buttons in the sheet's own scale.
 fn sheet_button_style(
     theme: &theme::Theme,
@@ -513,14 +409,6 @@ fn horizontal_rule<'a, M: 'a>() -> Element<'a, M> {
     container(iced::widget::Space::new())
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
-        .style(theme::design::control::divider)
-        .into()
-}
-
-fn vertical_rule<'a, M: 'a>() -> Element<'a, M> {
-    container(iced::widget::Space::new())
-        .width(Length::Fixed(1.0))
-        .height(Length::Fill)
         .style(theme::design::control::divider)
         .into()
 }
@@ -1083,20 +971,6 @@ fn auth_rail_position(acct: &ConnectAccountPanel) -> Option<(&'static [&'static 
     } else {
         Some((&AUTH_STEPS, step))
     }
-}
-
-/// The sign-in step rail, in the same 52px band under the sheet header that
-/// Create Cube and Import or restore use, ruled off from the body.
-fn auth_rail<'a, M: 'a>(steps: &'static [&'static str], current: usize) -> Element<'a, M> {
-    Column::new()
-        .push(
-            container(crate::home::restore_frame::stepper(steps, current))
-                .width(Length::Fill)
-                .center_y(Length::Fixed(52.0))
-                .padding([0, 28]),
-        )
-        .push(horizontal_rule())
-        .into()
 }
 
 /// The rail position for an auth step. Done is the post-token account check
@@ -2020,132 +1894,6 @@ fn divider_line<'a>() -> Element<'a, ConnectAccountMessage> {
         .into()
 }
 
-fn sheet_heading<'a>(
-    title: &'static str,
-    identity: Option<&'a str>,
-) -> Row<'a, ConnectSheetMessage> {
-    let mut heading = Row::new()
-        .push(
-            iced::widget::text(localized_copy(title))
-                .size(24)
-                .font(coincube_ui::font::SEMIBOLD)
-                .style(theme::design::text::ink),
-        )
-        .spacing(16)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-    if let Some(email) = identity {
-        heading = heading.push(design_text::body(email).style(theme::design::text::muted));
-    }
-    heading = heading
-        .push(iced::widget::Space::new().width(Length::Fill))
-        .push(
-            FocusableAction::new(
-                CLOSE_ID,
-                centred(
-                    Row::new()
-                        .push(cross_icon().size(14).style(theme::design::text::ink))
-                        .push(design_text::label(localized_copy("Close")))
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                ),
-                ConnectSheetMessage::FocusAction,
-            )
-            .height(Length::Fixed(36.0))
-            .padding([0, 12])
-            .style(|theme, status| sheet_button_style(theme, status, ActionKind::Secondary))
-            .on_press(ConnectSheetMessage::Close),
-        );
-
-    heading
-}
-
-fn sheet_body<'a>(
-    acct: &'a ConnectAccountPanel,
-    content: Element<'a, ConnectSheetMessage>,
-    show_auth: bool,
-    signed_in: bool,
-    active_section: ConnectSheetSection,
-) -> Element<'a, ConnectSheetMessage> {
-    if !show_auth {
-        let navigation = sheet_navigation(acct, signed_in, active_section);
-        let reading_width = if signed_in && active_section == ConnectSheetSection::RecoveryServices
-        {
-            f32::INFINITY
-        } else {
-            680.0
-        };
-        Row::new()
-            .push(
-                container(navigation)
-                    .padding([16, 12])
-                    .width(Length::Fixed(232.0))
-                    .height(Length::Fill),
-            )
-            .push(vertical_rule())
-            .push(
-                scrollable(
-                    container(container(content).max_width(reading_width)).padding(iced::Padding {
-                        top: 28.0,
-                        right: 40.0,
-                        bottom: 40.0,
-                        left: 40.0,
-                    }),
-                )
-                .id(CONTENT_SCROLL_ID)
-                .width(Length::Fill)
-                .height(Length::Fill),
-            )
-            .height(Length::Fill)
-            .into()
-    } else {
-        container(
-            scrollable(container(content).padding(iced::Padding {
-                right: 30.0,
-                ..iced::Padding::ZERO
-            }))
-            .id(CONTENT_SCROLL_ID)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .max_width(600)
-        .center_x(Length::Fill)
-        .height(Length::Fill)
-        .padding(28)
-        .into()
-    }
-}
-
-fn sheet_surface<'a>(
-    heading: Row<'a, ConnectSheetMessage>,
-    rail: Element<'a, ConnectSheetMessage>,
-    body: Element<'a, ConnectSheetMessage>,
-    show_auth: bool,
-) -> Element<'a, ConnectSheetMessage> {
-    container(
-        Column::new()
-            .push(
-                container(heading)
-                    .height(Length::Fixed(72.0))
-                    .center_y(Length::Fixed(72.0))
-                    .padding(iced::Padding {
-                        left: 28.0,
-                        right: 24.0,
-                        ..iced::Padding::ZERO
-                    }),
-            )
-            .push(horizontal_rule())
-            .push(rail)
-            .push(body)
-            .spacing(0)
-            .height(Length::Fill),
-    )
-    .max_width(if show_auth { 600 } else { 1040 })
-    .height(Length::Fill)
-    .style(sheet_style)
-    .into()
-}
-
 fn live_updates_row<'a>(
     live_updates: Option<crate::app::ConnectionStatus>,
 ) -> Element<'a, ConnectAccountMessage> {
@@ -2245,78 +1993,6 @@ fn sheet_content<'a>(
     } else {
         signed_out_section_ux(active_section)
     }
-}
-
-fn sheet_navigation<'a>(
-    acct: &ConnectAccountPanel,
-    signed_in: bool,
-    active_section: ConnectSheetSection,
-) -> Column<'a, ConnectSheetMessage> {
-    let mut sections = vec![
-        (
-            "tenshu.connect.section.account",
-            ConnectSheetSection::Account,
-        ),
-        (
-            "tenshu.connect.section.plan",
-            ConnectSheetSection::PlanBilling,
-        ),
-        (
-            "tenshu.connect.section.contacts",
-            ConnectSheetSection::Contacts,
-        ),
-        (
-            "tenshu.connect.section.security",
-            ConnectSheetSection::DevicesSecurity,
-        ),
-    ];
-    if signed_in && acct.show_duress() {
-        sections.push(("tenshu.connect.section.duress", ConnectSheetSection::Duress));
-    }
-    sections.push((
-        "tenshu.connect.section.recovery",
-        ConnectSheetSection::RecoveryServices,
-    ));
-    let mut navigation = Column::new().spacing(6).height(Length::Fill);
-    for (id, section) in sections {
-        let selected = section == active_section;
-        let icon = match section {
-            ConnectSheetSection::Account => person_outline_icon(),
-            ConnectSheetSection::PlanBilling => credit_card_icon(),
-            ConnectSheetSection::Contacts => people_icon(),
-            ConnectSheetSection::DevicesSecurity => laptop_icon(),
-            ConnectSheetSection::Duress => shield_check_icon(),
-            ConnectSheetSection::RecoveryServices => shield_check_icon(),
-        };
-        let label = design_text::body(section_label(section));
-        navigation = navigation.push(
-            FocusableAction::new(
-                id,
-                centred(
-                    Row::new()
-                        .push(icon.size(18).style(if selected {
-                            theme::design::text::accent
-                        } else {
-                            theme::design::text::muted
-                        }))
-                        .push(if selected {
-                            label.font(coincube_ui::font::SEMIBOLD)
-                        } else {
-                            label
-                        })
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                ),
-                ConnectSheetMessage::FocusAction,
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(theme::design::size::NAV_ITEM_HEIGHT))
-            .padding([0, 12])
-            .style(move |theme, status| theme::design::control::nav_item(theme, status, selected))
-            .on_press(ConnectSheetMessage::SelectSection(section)),
-        );
-    }
-    navigation
 }
 
 fn append_verified_device<'a>(
@@ -3123,7 +2799,7 @@ mod renewal_banner_tests {
         } else {
             "Sign out…"
         };
-        for label in ["Close", action_label, "Signed in on this device"] {
+        for label in [action_label, "Signed in on this device"] {
             let rect = bounds
                 .0
                 .iter()
@@ -3138,15 +2814,6 @@ mod renewal_banner_tests {
                 height,
                 rect
             );
-            if label == "Close" {
-                assert!(
-                    rect.y >= 0.0 && rect.y + rect.height <= size.height,
-                    "Close below viewport at {}x{}: {:?}",
-                    width,
-                    height,
-                    rect
-                );
-            }
         }
         if review_sign_out {
             assert!(bounds.0.iter().any(|(value, _)| value == "Cancel"));
@@ -3159,10 +2826,7 @@ mod renewal_banner_tests {
                 .filter(|(value, _)| value == email)
                 .map(|(_, rect)| rect)
                 .collect();
-            assert!(
-                email_bounds.len() >= 2,
-                "email missing from header or identity"
-            );
+            assert!(!email_bounds.is_empty(), "email missing from identity");
             assert!(
                 email_bounds
                     .iter()
@@ -3191,10 +2855,7 @@ mod renewal_banner_tests {
         )
         .await
         .expect("software renderer");
-        let mut element = connect_sheet(
-            account,
-            ConnectSheetPage::Sections(ConnectSheetSection::Account),
-        );
+        let mut element = connect_area_content(account, ConnectSheetSection::Account, false, None);
         let mut tree = Tree::new(element.as_widget());
         let size = iced::Size::new(width as f32, height as f32);
         let node = element.as_widget_mut().layout(
@@ -3305,7 +2966,7 @@ mod renewal_banner_tests {
         };
         account.step = step(false, None, false);
         let labels = visible_labels(
-            connect_sheet(&account, ConnectSheetPage::Authentication),
+            connect_area_content(&account, ConnectSheetSection::Account, true, None),
             &renderer,
         );
         assert!(
@@ -3324,7 +2985,7 @@ mod renewal_banner_tests {
 
         account.step = step(true, Some(TwoFactorStepFailure::Wrong), true);
         let labels = visible_labels(
-            connect_sheet(&account, ConnectSheetPage::Authentication),
+            connect_area_content(&account, ConnectSheetSection::Account, true, None),
             &renderer,
         );
         assert!(has(&labels, "Enter a backup code"));
@@ -3351,10 +3012,7 @@ mod renewal_banner_tests {
         let mut account = dashboard_panel();
         let security = |a: &ConnectAccountPanel| {
             visible_labels(
-                connect_sheet(
-                    a,
-                    ConnectSheetPage::Sections(ConnectSheetSection::DevicesSecurity),
-                ),
+                connect_area_content(a, ConnectSheetSection::DevicesSecurity, false, None),
                 &renderer,
             )
         };
@@ -3463,14 +3121,15 @@ mod renewal_banner_tests {
         features.duress_enabled = Some(true);
         account.features = Some(features);
 
-        for (name, step, page) in [
+        for (name, step, section, auth_open) in [
             (
                 "sign-in",
                 ConnectFlowStep::Login {
                     email: String::new(),
                     loading: false,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "sign-up",
@@ -3478,7 +3137,8 @@ mod renewal_banner_tests {
                     email: String::new(),
                     loading: false,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "token",
@@ -3489,21 +3149,24 @@ mod renewal_banner_tests {
                     is_signup: false,
                     cooldown: 0,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "done",
                 ConnectFlowStep::CheckingDuress {
                     status: DuressGateStatus::Checking,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "account-check-failed",
                 ConnectFlowStep::CheckingDuress {
                     status: DuressGateStatus::Unreachable,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "signed-out-account",
@@ -3511,7 +3174,8 @@ mod renewal_banner_tests {
                     email: String::new(),
                     loading: false,
                 },
-                ConnectSheetPage::Sections(ConnectSheetSection::Account),
+                ConnectSheetSection::Account,
+                false,
             ),
             (
                 "signed-out-plan-gate",
@@ -3519,34 +3183,39 @@ mod renewal_banner_tests {
                     email: String::new(),
                     loading: false,
                 },
-                ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling),
+                ConnectSheetSection::PlanBilling,
+                false,
             ),
             (
                 "plan",
                 ConnectFlowStep::Dashboard,
-                ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling),
+                ConnectSheetSection::PlanBilling,
+                false,
             ),
             (
                 "security",
                 ConnectFlowStep::Dashboard,
-                ConnectSheetPage::Sections(ConnectSheetSection::DevicesSecurity),
+                ConnectSheetSection::DevicesSecurity,
+                false,
             ),
             (
                 "duress",
                 ConnectFlowStep::Dashboard,
-                ConnectSheetPage::Sections(ConnectSheetSection::Duress),
+                ConnectSheetSection::Duress,
+                false,
             ),
             (
                 "recovery",
                 ConnectFlowStep::Dashboard,
-                ConnectSheetPage::Sections(ConnectSheetSection::RecoveryServices),
+                ConnectSheetSection::RecoveryServices,
+                false,
             ),
         ] {
             account.step = step;
             if matches!(account.step, ConnectFlowStep::Dashboard) {
                 account.user = Some(user());
             }
-            let mut element = connect_sheet(&account, page);
+            let mut element = connect_area_content(&account, section, auth_open, None);
             let mut tree = Tree::new(element.as_widget());
             let node = element.as_widget_mut().layout(
                 &mut tree,
@@ -3559,21 +3228,18 @@ mod renewal_banner_tests {
                 "{} overflows height",
                 name
             );
-            let labels = visible_labels(connect_sheet(&account, page), &renderer);
+            let labels = visible_labels(
+                connect_area_content(&account, section, auth_open, None),
+                &renderer,
+            );
             let rail: Vec<&str> = labels
                 .iter()
                 .map(String::as_str)
                 .filter(|label| AUTH_STEPS.contains(label))
                 .collect();
             if matches!(name, "sign-in" | "sign-up" | "token" | "done") {
-                // The rail sits in its band right under the header, ahead of
-                // the step's own copy, with its three steps in order.
-                let close = labels
-                    .iter()
-                    .position(|label| label == "Close")
-                    .expect("sheet header Close");
                 // A completed step shows the rail's check glyph in place of
-                // its number.
+                // its number, ahead of the step's own copy.
                 const CHECK: &str = "\u{f633}";
                 let expected = match name {
                     "token" => [CHECK, "Email", "2", "Token", "3", "Done"],
@@ -3581,7 +3247,7 @@ mod renewal_banner_tests {
                     _ => ["1", "Email", "2", "Token", "3", "Done"],
                 };
                 assert_eq!(
-                    labels.get(close + 1..close + 7).map(|rail| rail.to_vec()),
+                    labels.get(..6).map(|rail| rail.to_vec()),
                     Some(expected.map(String::from).to_vec()),
                     "{} rail: {:?}",
                     name,
@@ -3593,11 +3259,9 @@ mod renewal_banner_tests {
             }
             if name == "signed-out-account" {
                 assert!(labels.iter().any(|label| label == "Create account"));
-                assert!(labels.iter().any(|label| label == "Recovery services"));
             }
             if name == "signed-out-plan-gate" {
                 assert!(labels.iter().any(|label| label == "Sign in to see this"));
-                assert!(labels.iter().any(|label| label == "Account"));
             }
         }
     }
@@ -3617,31 +3281,23 @@ mod renewal_banner_tests {
         account.plan.as_mut().unwrap().entitlements.duress = true;
         account.features.as_mut().unwrap().duress_enabled = Some(true);
         let labels = visible_labels(
-            connect_sheet(
-                &account,
-                ConnectSheetPage::Sections(ConnectSheetSection::Duress),
-            ),
+            connect_area_content(&account, ConnectSheetSection::Duress, false, None),
             &renderer,
         );
-        assert!(labels.iter().any(|label| label == "Duress mode"));
         assert!(labels
             .iter()
             .any(|label| label == "Duress Mode setup is on hold."));
         assert!(!labels.iter().any(|label| label == "Set up Duress Mode"));
 
-        // A server kill switch or lost entitlement hides both navigation and
-        // stale route contents, including an in-flight enrollment screen.
+        // A server kill switch or lost entitlement hides stale route contents,
+        // including an in-flight enrollment screen.
         for (entitled, enabled) in [(true, false), (false, true)] {
             account.plan.as_mut().unwrap().entitlements.duress = entitled;
             account.features.as_mut().unwrap().duress_enabled = Some(enabled);
             let labels = visible_labels(
-                connect_sheet(
-                    &account,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Duress),
-                ),
+                connect_area_content(&account, ConnectSheetSection::Duress, false, None),
                 &renderer,
             );
-            assert!(!labels.iter().any(|label| label == "Duress mode"));
             assert!(!labels
                 .iter()
                 .any(|label| label == "Duress Mode setup is on hold."));
@@ -3654,13 +3310,12 @@ mod renewal_banner_tests {
             status: DuressGateStatus::Checking,
         };
         let labels = visible_labels(
-            connect_sheet(
-                &account,
-                ConnectSheetPage::Sections(ConnectSheetSection::Duress),
-            ),
+            connect_area_content(&account, ConnectSheetSection::Duress, false, None),
             &renderer,
         );
-        assert!(!labels.iter().any(|label| label == "Duress mode"));
+        assert!(!labels
+            .iter()
+            .any(|label| label == "Duress Mode setup is on hold."));
         assert!(!labels
             .iter()
             .any(|label| label == "Signed in on this device"));
@@ -4888,10 +4543,8 @@ mod renewal_banner_tests {
             )
             .await
             .expect("software renderer");
-            let mut element = connect_sheet(
-                account,
-                ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling),
-            );
+            let mut element =
+                connect_area_content(account, ConnectSheetSection::PlanBilling, false, None);
             let mut tree = Tree::new(element.as_widget());
             let viewport_size = iced::Size::new(width as f32, height as f32);
             let node = element.as_widget_mut().layout(
@@ -6498,10 +6151,7 @@ mod renewal_banner_tests {
             };
             let inspection = capture::inspect_full_window(
                 "duress-status-sheet",
-                connect_sheet(
-                    &account,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Duress),
-                ),
+                connect_area_content(&account, ConnectSheetSection::Duress, false, None),
                 (1024, 768),
                 appearance,
                 theme,
@@ -6725,8 +6375,6 @@ mod renewal_banner_tests {
         )
         .await
         .expect("software renderer");
-        let page = ConnectSheetPage::Sections(ConnectSheetSection::Account);
-
         let mut waiting = ConnectAccountPanel::new();
         waiting.step = ConnectFlowStep::Login {
             email: String::new(),
@@ -6737,12 +6385,11 @@ mod renewal_banner_tests {
             trouble: Trouble::Offline,
             attempts: 2,
         });
-        let labels = visible_labels(connect_sheet(&waiting, page), &renderer);
-        for expected in [
-            "Connect account",
-            "alex@example.test",
-            "No internet connection",
-        ] {
+        let labels = visible_labels(
+            connect_area_content(&waiting, ConnectSheetSection::Account, false, None),
+            &renderer,
+        );
+        for expected in ["Account", "No internet connection"] {
             assert!(
                 labels.iter().any(|l| l == expected),
                 "{}: {:?}",
@@ -6760,7 +6407,10 @@ mod renewal_banner_tests {
             loading: false,
         };
         ended.signed_out_by = Some(crate::app::SignedOutBy::SessionEnded);
-        let labels = visible_labels(connect_sheet(&ended, page), &renderer);
+        let labels = visible_labels(
+            connect_area_content(&ended, ConnectSheetSection::Account, false, None),
+            &renderer,
+        );
         for expected in [
             "Your Connect session on this computer ended",
             "Not now",
@@ -6774,7 +6424,10 @@ mod renewal_banner_tests {
             );
         }
         let plain = ConnectAccountPanel::new();
-        let labels = visible_labels(connect_sheet(&plain, page), &renderer);
+        let labels = visible_labels(
+            connect_area_content(&plain, ConnectSheetSection::Account, false, None),
+            &renderer,
+        );
         assert!(!labels.iter().any(|l| l == "Not now"));
     }
 
@@ -6793,14 +6446,13 @@ mod renewal_banner_tests {
         let account = dashboard_panel();
         let labels = |section| {
             visible_labels(
-                connect_sheet(&account, ConnectSheetPage::Sections(section)),
+                connect_area_content(&account, section, false, None),
                 &renderer,
             )
         };
 
         let overview = labels(ConnectSheetSection::Account);
         for expected in [
-            "Connect account",
             "Signed in on this device",
             "Sign-in method",
             "What Connect provides",
@@ -6827,13 +6479,6 @@ mod renewal_banner_tests {
             !overview
                 .iter()
                 .any(|l| l.contains("marketplace") || l.contains("Buy/Sell")),
-            "{:?}",
-            overview
-        );
-        // The section list already routes to Plan & billing.
-        assert_eq!(
-            overview.iter().filter(|l| *l == "Plan & billing").count(),
-            1,
             "{:?}",
             overview
         );
@@ -6871,10 +6516,7 @@ mod delete_account_view_tests {
     fn render(account: &ConnectAccountPanel, scenario: &str) -> capture::Inspection {
         capture::inspect_full_window(
             scenario,
-            connect_sheet(
-                account,
-                ConnectSheetPage::Sections(ConnectSheetSection::Account),
-            ),
+            connect_area_content(account, ConnectSheetSection::Account, false, None),
             (1024, 768),
             "dark",
             theme::Theme::dark(),
@@ -7019,10 +6661,7 @@ mod your_name_view_tests {
     fn render(account: &ConnectAccountPanel, scenario: &str) -> capture::Inspection {
         capture::inspect_full_window(
             scenario,
-            connect_sheet(
-                account,
-                ConnectSheetPage::Sections(ConnectSheetSection::Account),
-            ),
+            connect_area_content(account, ConnectSheetSection::Account, false, None),
             (1024, 768),
             "dark",
             theme::Theme::dark(),

@@ -13243,7 +13243,6 @@ pub(crate) mod tests {
             Menu::Spark(SparkSubMenu::Send),
             Menu::Spark(SparkSubMenu::Receive),
             Menu::Spark(SparkSubMenu::Transactions(None)),
-            Menu::Spark(SparkSubMenu::Settings(None)),
             Menu::Vault(VaultSubMenu::Overview),
             Menu::Vault(VaultSubMenu::Send),
             Menu::Vault(VaultSubMenu::Receive),
@@ -13251,7 +13250,6 @@ pub(crate) mod tests {
             Menu::Vault(VaultSubMenu::Transactions(None)),
             Menu::Vault(VaultSubMenu::PSBTs(None)),
             Menu::Vault(VaultSubMenu::Recovery),
-            Menu::Vault(VaultSubMenu::Settings(None)),
             Menu::Marketplace(MarketplaceSubMenu::BuySell),
         ]
     }

@@ -401,7 +401,6 @@ fn dashboard_layout<'a, T: Into<Element<'a, Message>>>(
     let own_steps = head.as_ref().is_some_and(PageHead::has_rule);
     let head = if route_chrome {
         head.map(|head| vault::tools::with_back(menu, cache, head))
-            .or_else(|| settings::frame::page_head(menu, cache))
             .or_else(|| vault::tools::page_head(menu, cache))
     } else {
         head
