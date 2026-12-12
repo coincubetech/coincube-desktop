@@ -1602,7 +1602,7 @@ impl GUI {
     fn seal_decoy_session_surface(&mut self, pane_id: pane_grid::Pane, tab_id: usize) {
         // Clear Settings before dropping sibling tabs so Duress disable dialogs
         // (and any active passkey step-up) are scrubbed while the tab is still present.
-        self.clear_settings_sheet();
+        self.discard_settings_sheet_for_seal();
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
             pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
@@ -1693,7 +1693,7 @@ impl GUI {
         }
         // Clear Settings before dropping sibling tabs so Duress disable dialogs
         // (and any active passkey step-up) are scrubbed while the tab is still present.
-        self.clear_settings_sheet();
+        self.discard_settings_sheet_for_seal();
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
             pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
@@ -1990,18 +1990,29 @@ impl GUI {
         }
     }
 
-    fn clear_settings_sheet(&mut self) {
-        if let Some(sheet) = self.settings.sheet.take() {
-            if sheet.area == settings_sheet::Area::Connect
-                && sheet.section == settings_sheet::Section::Duress
-            {
-                self.scrub_connect_sheet_duress(&sheet.origin);
-            }
-            if sheet.area.is_cube_area() {
-                let _ = self.leave_cube_settings_section(&sheet.origin);
-            }
-            self.publish_preferences_sheet();
+    fn clear_settings_sheet(&mut self) -> Task<Message> {
+        let Some(sheet) = self.settings.sheet.take() else {
+            return Task::none();
+        };
+        if sheet.area == settings_sheet::Area::Connect
+            && sheet.section == settings_sheet::Section::Duress
+        {
+            self.scrub_connect_sheet_duress(&sheet.origin);
         }
+        let leave_task = if sheet.area.is_cube_area() {
+            self.leave_cube_settings_section(&sheet.origin)
+        } else {
+            Task::none()
+        };
+        self.publish_preferences_sheet();
+        leave_task
+    }
+
+    /// Clears Settings during decoy/duress sealing: scrubs Duress dialogs and
+    /// interrupts any active Cube settings panel, intentionally discarding
+    /// pending settings flushes because sibling tabs are being closed/wiped.
+    fn discard_settings_sheet_for_seal(&mut self) {
+        drop(self.clear_settings_sheet());
     }
 
     fn connect_duress_allowed(&self, origin: &OverlayOrigin) -> bool {
@@ -2064,7 +2075,7 @@ impl GUI {
         } else {
             section
         };
-        self.clear_settings_sheet();
+        let clear_task = self.clear_settings_sheet();
         let capabilities = self.settings_capabilities(&origin);
         let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
         let mut sheet = settings_sheet::SettingsSheet::open_at_with_capabilities(
@@ -2089,7 +2100,7 @@ impl GUI {
                 iced::advanced::widget::Id::new(focus_target),
             ));
         let load = self.start_connect_section_loads(&origin, section);
-        Task::batch([focus_task, load])
+        Task::batch([clear_task, focus_task, load])
     }
 
     fn open_connect_settings_from(
@@ -2114,8 +2125,7 @@ impl GUI {
             return Task::none();
         };
         if !self.overlay_origin_is_current(&sheet.origin) {
-            self.clear_settings_sheet();
-            return Task::none();
+            return self.clear_settings_sheet();
         }
         if sheet.area != settings_sheet::Area::Connect {
             return Task::none();
@@ -3076,14 +3086,16 @@ impl GUI {
         }
     }
 
-    fn reconcile_overlay_origins(&mut self) {
+    fn reconcile_overlay_origins(&mut self) -> Task<Message> {
         if self
             .settings
             .sheet
             .as_ref()
             .is_some_and(|sheet| !self.overlay_origin_is_current(&sheet.origin))
         {
-            self.clear_settings_sheet();
+            self.clear_settings_sheet()
+        } else {
+            Task::none()
         }
     }
 
@@ -3370,22 +3382,22 @@ impl GUI {
     }
 
     fn update_in_language(&mut self, message: Message) -> Task<Message> {
-        self.reconcile_overlay_origins();
         let message = match self.intercept_verified_unlock_duress(message) {
             std::ops::ControlFlow::Continue(message) => message,
             std::ops::ControlFlow::Break(task) => return task,
         };
+        let pre_reconcile = self.reconcile_overlay_origins();
         if let Some(task) = self.intercept_device_preference(&message) {
-            return task;
+            return Task::batch([pre_reconcile, task]);
         }
         let message = match self.route_tab_callback(message) {
             std::ops::ControlFlow::Continue(message) => message,
-            std::ops::ControlFlow::Break(task) => return task,
+            std::ops::ControlFlow::Break(task) => return Task::batch([pre_reconcile, task]),
         };
         let opening_pin = self.fork_pin_candidate(&message);
         let ready_unlock = self.ready_unlock_candidate(&message);
         if let Some(task) = self.adopt_sibling_session_on_init(&message) {
-            return task;
+            return Task::batch([pre_reconcile, task]);
         }
         self.relay_tab_sign_out_notice(&message);
         let auth_change = self.tab_auth_change(&message);
@@ -3417,7 +3429,7 @@ impl GUI {
         );
         let unlock_duress_target = self.unlock_duress_target(&message);
         if unlock_duress_message && unlock_duress_target.is_none() {
-            return Task::none();
+            return pre_reconcile;
         }
         // Dispatch may return early (notably for in-App account messages).
         // Keep those returns inside the helper so invalidation tasks always run.
@@ -3432,10 +3444,16 @@ impl GUI {
                 completed_login.as_ref(),
             );
         }
-        if let Some((pane_id, tab_id)) = unlock_duress_target {
+        let sealed_duress = if let Some((pane_id, tab_id)) = unlock_duress_target {
             self.seal_verified_seed_export_duress_surface(pane_id, tab_id);
+            true
+        } else {
+            false
+        };
+        if !sealed_duress {
+            auth_tasks.push(pre_reconcile);
+            auth_tasks.push(self.reconcile_overlay_origins());
         }
-        self.reconcile_overlay_origins();
         auth_tasks.push(self.reconcile_connect_settings());
         auth_tasks.push(routed);
         self.adopt_pending_unlock_candidates(ready_unlock, opening_pin);
@@ -5177,16 +5195,18 @@ impl GUI {
     }
 
     fn apply_settings_shortcut(&mut self) -> Task<Message> {
-        if let Some(sheet) = &self.settings.sheet {
+        let clear_task = if let Some(sheet) = &self.settings.sheet {
             if self.overlay_origin_is_current(&sheet.origin) {
                 return Task::none();
             }
-            self.clear_settings_sheet();
-        }
+            self.clear_settings_sheet()
+        } else {
+            Task::none()
+        };
         let focus = self
             .overlay_origin(None)
             .map(|origin| Self::settings_button_focus_id(origin.source));
-        self.open_settings_sheet(focus)
+        Task::batch([clear_task, self.open_settings_sheet(focus)])
     }
 
     fn settings_button_focus_id(source: tab::PreferencesSource) -> iced::advanced::widget::Id {
@@ -5340,7 +5360,7 @@ impl GUI {
             return Task::none();
         };
         let capabilities = self.settings_capabilities(&origin);
-        self.clear_settings_sheet();
+        let clear_task = self.clear_settings_sheet();
         let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
         let sheet = settings_sheet::SettingsSheet::open_at_with_capabilities(
             origin.clone(),
@@ -5369,7 +5389,7 @@ impl GUI {
         } else {
             Task::none()
         };
-        Task::batch([focus_task, enter_task])
+        Task::batch([clear_task, focus_task, enter_task])
     }
 
     fn close_settings_sheet(&mut self) -> Task<Message> {
@@ -5565,8 +5585,7 @@ impl GUI {
             return Task::none();
         };
         if !self.overlay_origin_is_current(&sheet.origin) {
-            self.clear_settings_sheet();
-            return Task::none();
+            return self.clear_settings_sheet();
         }
         let origin = sheet.origin.clone();
         let capabilities = self.settings_capabilities(&origin);
