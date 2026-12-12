@@ -64,8 +64,7 @@ impl ReceivedDialog {
     pub fn view<'a>(&'a self, cache: &Cache) -> Element<'a, view::Message> {
         let masked = cache.balance_amounts_masked();
         let unit = cache.bitcoin_unit;
-        // The Vault's coin is the Cube's chain's (BTCB2 on Bitcoin Blake2b);
-        // Spark is always bitcoin.
+        // Vault follows the selected worldview's ticker. Spark keeps the unit label.
         let vault_ticker = crate::chain::active_ticker(cache.chain());
         let show_in = |wallet: ReceivedWallet, amount: &ReceivedAmount| -> String {
             if masked {
