@@ -264,7 +264,7 @@ fn top_bar_right_group_is_eye_then_chips_then_settings() {
         theme::Theme::dark(),
     );
     assert!(inspection.contains("Settings"));
-    assert!(!inspection.contains("App preferences"));
+    assert!(!inspection.contains("Preferences"));
 
     operate(
         &mut element,
@@ -1142,7 +1142,7 @@ async fn focused_shell_capture_uses_production_compact_and_full_split() {
             for (case, state, target) in [
                 ("launcher-return", ShellState::default(), LAUNCHER_RETURN_ID),
                 ("switcher", ShellState::default(), CUBE_SWITCHER_ID),
-                ("settings", ShellState::default(), SETTINGS_ID),
+                ("settings", ShellState::default(), TOP_BAR_SETTINGS_ID),
                 ("lock-cancel", review, CUBE_LOCK_CANCEL_ID),
                 ("lock-confirm", review, "tenshu.cube.lock.confirm"),
             ] {
@@ -1901,12 +1901,11 @@ fn assert_sidebar_has_no_inner_rules(
     case: &str,
 ) {
     // No rule inside the sidebar: nothing but rail between the Cube
-    // switcher and Overview, or between the last row and Settings,
-    // down the rail's middle. Nothing is hovered or focused, so the
-    // rows themselves draw no fill there.
+    // switcher and Overview, or between the last wallet row and the
+    // sidebar foot, down the rail's middle. Nothing is hovered or focused,
+    // so the rows themselves draw no fill there.
     let switcher = bounds_of(bounds, CUBE_SWITCHER_ID);
     let overview = bounds_of(bounds, "tenshu.shell.nav.Overview");
-    let settings = bounds_of(bounds, SETTINGS_ID);
     let last_wallet = bounds_of(bounds, "tenshu.shell.nav.Vault");
     let x = (sidebar.x + sidebar.width / 2.0) as u32;
     for (gap, from, to) in [
@@ -1916,9 +1915,9 @@ fn assert_sidebar_has_no_inner_rules(
             overview.y,
         ),
         (
-            "above Settings",
+            "below the last wallet row",
             last_wallet.y + last_wallet.height,
-            settings.y,
+            sidebar.y + sidebar.height - 1.0,
         ),
     ] {
         assert!(from < to, "{}: no gap to check, {}", gap, case);

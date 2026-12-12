@@ -75,6 +75,11 @@ pub trait State {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+
+    #[cfg(test)]
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }
 
 /// redirect to another state with a message menu

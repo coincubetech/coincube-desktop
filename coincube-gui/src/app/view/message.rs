@@ -158,8 +158,6 @@ pub enum Message {
     Menu(Menu),
     /// Show the Launcher while keeping this Cube's session in its App tab.
     OpenLauncher,
-    /// Open installation-wide preferences above the retained Cube.
-    OpenAppPreferences,
     /// Open the unified Settings sheet above the retained Cube.
     OpenSettings,
     /// Lock through the tab's secure lifecycle, then show the Launcher.
@@ -554,9 +552,9 @@ pub enum SettingsMessage {
     ToggleRecipientIdentityChecks(bool),
     /// Master seed backup flow (Cube/General Settings).
     BackupMasterSeed(BackupWalletMessage),
-    /// Open or close Advanced under the Recovery Kit (Settings › Backup).
+    /// Open or close Advanced under the Recovery Kit (Settings › Cube › Backup & protection).
     ToggleBackupAdvanced,
-    /// Settings › Backup › Advanced › Vault descriptor. Handled by the App,
+    /// Settings › Cube › Backup & protection › Advanced › Vault descriptor. Handled by the App,
     /// which holds the Vault.
     VaultDescriptor(VaultDescriptorMessage),
     /// Cube Recovery Kit — Connect-hosted encrypted backup of the seed
@@ -964,7 +962,7 @@ pub enum SparkSideshiftReceiveMessage {
     Reset,
 }
 
-/// Settings › Backup › Advanced › Vault descriptor: an intro, then the
+/// Settings › Cube › Backup & protection › Advanced › Vault descriptor: an intro, then the
 /// descriptor with Copy and Save. No variant carries the descriptor; it
 /// stays in the panel's state.
 #[derive(Debug, Clone, PartialEq, Eq)]

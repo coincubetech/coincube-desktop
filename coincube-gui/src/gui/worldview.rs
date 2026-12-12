@@ -484,7 +484,7 @@ mod tests {
             pane,
             super::super::pane::Message::tab(
                 tab,
-                super::super::tab::Message::OpenAppPreferences(
+                super::super::tab::Message::OpenSettings(
                     super::super::tab::PreferencesSource::Home,
                 ),
             ),
@@ -578,7 +578,7 @@ mod tests {
                     pane,
                     super::super::pane::Message::tab(
                         tab,
-                        super::super::tab::Message::OpenAppPreferences(
+                        super::super::tab::Message::OpenSettings(
                             super::super::tab::PreferencesSource::Home,
                         ),
                     ),

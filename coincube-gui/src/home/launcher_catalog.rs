@@ -6605,7 +6605,7 @@ pub(crate) mod tests {
                 theme::Theme::dark(),
             );
             assert!(tree.contains("Checking…"));
-            // The theme lives in App preferences, as in the prototype.
+            // The theme lives in Settings › This device.
             assert!(!tree.contains("Light Mode"));
             assert!(!tree.has(&theme_id()));
             assert!(!tree.has(&sign_in_id()));

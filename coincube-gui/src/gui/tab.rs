@@ -1639,8 +1639,12 @@ pub enum Message {
     /// Show the Launcher without discarding this App session. The pane owns
     /// the tab switch, so this is bubbled up rather than handled here.
     OpenLauncher,
-    OpenAppPreferences(PreferencesSource),
     OpenSettings(PreferencesSource),
+    OpenSettingsSection(
+        PreferencesSource,
+        crate::gui::settings_sheet::Area,
+        crate::gui::settings_sheet::Section,
+    ),
     /// The Launcher dock's network activity source. The GUI saves it only
     /// while the sending tab is still showing the Launcher.
     HomeDevicePreference(crate::app::settings::preferences::PreferenceChange),
@@ -4781,9 +4785,6 @@ impl Tab {
             app::Message::View(app::view::Message::OpenLauncher) => {
                 Task::done(Message::OpenLauncher)
             }
-            app::Message::View(app::view::Message::OpenAppPreferences) => Task::done(
-                Message::OpenAppPreferences(PreferencesSource::App(self.app_generation)),
-            ),
             app::Message::View(app::view::Message::OpenSettings) => Task::done(
                 Message::OpenSettings(PreferencesSource::App(self.app_generation)),
             ),
@@ -7548,9 +7549,13 @@ impl Tab {
                 home::Message::View(home::ViewMessage::ToggleTheme) => {
                     Continue(Task::done(Message::ToggleTheme))
                 }
-                home::Message::View(home::ViewMessage::OpenAppPreferences) => Continue(Task::done(
-                    Message::OpenAppPreferences(PreferencesSource::Home),
-                )),
+                home::Message::View(home::ViewMessage::OpenLauncherSettings) => {
+                    Continue(Task::done(Message::OpenSettingsSection(
+                        PreferencesSource::Home,
+                        crate::gui::settings_sheet::Area::ThisDevice,
+                        crate::gui::settings_sheet::Section::Launcher,
+                    )))
+                }
                 home::Message::View(home::ViewMessage::OpenSettings) => {
                     Continue(Task::done(Message::OpenSettings(PreferencesSource::Home)))
                 }

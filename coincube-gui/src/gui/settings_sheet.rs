@@ -9,15 +9,17 @@ use std::collections::HashMap;
 
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::{
-    component::design::{nav_list, segment, text as design_text, ActionKind},
+    component::design::{nav_list, segment, text as design_text, ActionButton, ActionKind},
     font,
     icon::{
-        activity_icon, circle_half_icon, code_slash_icon, credit_card_icon, cross_icon,
-        cube_outline_icon, display_icon, eye_outline_icon, laptop_icon, people_icon,
-        person_outline_icon, shield_check_icon, spark_icon, tooltip_icon, vault_icon,
+        activity_icon, arrow_left_right_icon, check_circle_icon, circle_half_icon, code_slash_icon,
+        credit_card_icon, cross_icon, cube_outline_icon, display_icon, eye_outline_icon,
+        file_earmark_icon, laptop_icon, lightning_outline_icon, network_icon, people_icon,
+        person_outline_icon, phone_icon, plug_icon, shield_check_icon, spark_icon, tooltip_icon,
+        vault_icon, wallet_icon,
     },
     theme,
-    widget::{action::Action as FocusableAction, Column, Element, Row, Text},
+    widget::{action::Action as FocusableAction, Column, ColumnExt, Element, Row, Text},
 };
 use iced::{advanced::widget::Id, widget::container, Alignment, Length};
 
@@ -37,6 +39,7 @@ use super::OverlayOrigin;
 
 pub const CONTENT_SCROLL_ID: &str = "tenshu.settings.content-scroll";
 pub const CLOSE_ID: &str = "tenshu.settings.close";
+pub const VAULT_SETUP_ID: &str = "tenshu.settings.vault.setup";
 
 /// "One frame for every area" (README): the values every area shares.
 mod frame {
@@ -154,8 +157,52 @@ impl Area {
         }
     }
 
-    fn first_section(self) -> Section {
+    pub fn first_section(self) -> Section {
         self.sections()[0]
+    }
+
+    /// Whether this area draws a Cube-owned settings page (`Cube`, `Spark`, or `Vault`).
+    pub fn is_cube_area(self) -> bool {
+        matches!(self, Area::Cube | Area::Spark | Area::Vault)
+    }
+
+    /// The visible left-menu sections for this area, accounting for per-Cube
+    /// capabilities (AI access, Members, Vault Mobile key) and the Connect
+    /// Duress gate.
+    pub fn sections_for_capabilities(
+        self,
+        show_duress: bool,
+        capabilities: CubeCapabilities,
+    ) -> Vec<Section> {
+        match self {
+            Area::Cube => {
+                let mut sections = vec![
+                    Section::DisplayAppearance,
+                    Section::BackupProtection,
+                    Section::PaymentChecks,
+                ];
+                if capabilities.ai_access_enabled {
+                    sections.push(Section::AiAccess);
+                }
+                sections.push(Section::DataExports);
+                if capabilities.members_enabled {
+                    sections.push(Section::Members);
+                }
+                sections
+            }
+            Area::Spark => self.sections().to_vec(),
+            Area::Vault => {
+                let mut sections = vec![Section::WalletSigners, Section::Node];
+                if capabilities.has_vault && capabilities.has_mobile_key {
+                    sections.push(Section::Mobile);
+                }
+                sections.push(Section::VaultConnections);
+                sections.push(Section::VaultDataExports);
+                sections
+            }
+            Area::Connect => self.sections_for(show_duress),
+            Area::ThisDevice => self.sections().to_vec(),
+        }
     }
 
     /// The visible left-menu sections for this area, including Duress mode in
@@ -176,18 +223,49 @@ impl Area {
     }
 }
 
+/// Per-Cube capabilities that shape which areas and sections Settings shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CubeCapabilities {
+    /// Whether this Cube's chain supports Spark (false on Testnet4, Signet,
+    /// and Bitcoin Blake2b).
+    pub spark_available: bool,
+    /// Whether this Cube has a Vault (or imported Bitcoin Vault).
+    pub has_vault: bool,
+    /// Whether this Cube's Vault can pair COINCUBE Mobile.
+    pub has_mobile_key: bool,
+    /// Whether AI access is enabled on this Cube (flag or Connect grant).
+    pub ai_access_enabled: bool,
+    /// Whether Cube members UI is enabled.
+    pub members_enabled: bool,
+}
+
+impl Default for CubeCapabilities {
+    fn default() -> Self {
+        Self {
+            spark_available: true,
+            has_vault: true,
+            has_mobile_key: true,
+            ai_access_enabled: false,
+            members_enabled: crate::feature_flags::CUBE_MEMBERS_UI_ENABLED,
+        }
+    }
+}
+
 /// One entry of the left section menu. Each belongs to exactly one area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     DisplayAppearance,
     BackupProtection,
     PaymentChecks,
+    AiAccess,
     DataExports,
+    Members,
     BalancesConversion,
     LightningAddress,
     SparkConnections,
     WalletSigners,
     Node,
+    Mobile,
     VaultConnections,
     VaultDataExports,
     Account,
@@ -210,12 +288,15 @@ impl Section {
             Section::DisplayAppearance => "Display & appearance",
             Section::BackupProtection => "Backup & protection",
             Section::PaymentChecks => "Payment checks",
+            Section::AiAccess => "AI access",
             Section::DataExports | Section::VaultDataExports => "Data & exports",
+            Section::Members => "Members",
             Section::BalancesConversion => "Balances & conversion",
             Section::LightningAddress => "Lightning address",
             Section::SparkConnections | Section::VaultConnections => "Connections",
             Section::WalletSigners => "Wallet & signers",
             Section::Node => "Node",
+            Section::Mobile => "Mobile",
             Section::Account => "Account",
             Section::PlanBilling => "Plan & billing",
             Section::Contacts => "Contacts",
@@ -236,12 +317,15 @@ impl Section {
             Section::DisplayAppearance => "tenshu.settings.section.DisplayAppearance",
             Section::BackupProtection => "tenshu.settings.section.BackupProtection",
             Section::PaymentChecks => "tenshu.settings.section.PaymentChecks",
+            Section::AiAccess => "tenshu.settings.section.AiAccess",
             Section::DataExports => "tenshu.settings.section.DataExports",
+            Section::Members => "tenshu.settings.section.Members",
             Section::BalancesConversion => "tenshu.settings.section.BalancesConversion",
             Section::LightningAddress => "tenshu.settings.section.LightningAddress",
             Section::SparkConnections => "tenshu.settings.section.SparkConnections",
             Section::WalletSigners => "tenshu.settings.section.WalletSigners",
             Section::Node => "tenshu.settings.section.Node",
+            Section::Mobile => "tenshu.settings.section.Mobile",
             Section::VaultConnections => "tenshu.settings.section.VaultConnections",
             Section::VaultDataExports => "tenshu.settings.section.VaultDataExports",
             Section::Account => "tenshu.settings.section.Account",
@@ -271,17 +355,6 @@ impl Section {
         }
     }
 
-    pub fn from_preferences_section(section: PreferencesSection) -> Self {
-        match section {
-            PreferencesSection::Appearance => Section::Appearance,
-            PreferencesSection::Launcher => Section::Launcher,
-            PreferencesSection::Balances => Section::BalancesMotion,
-            PreferencesSection::Developer => Section::Developer,
-            PreferencesSection::Diagnostics => Section::Diagnostics,
-            PreferencesSection::About => Section::About,
-        }
-    }
-
     pub fn to_connect_section(self) -> Option<ConnectSheetSection> {
         match self {
             Section::Account => Some(ConnectSheetSection::Account),
@@ -307,6 +380,18 @@ impl Section {
 
     fn icon<'a>(self) -> Option<Text<'a>> {
         match self {
+            Section::DisplayAppearance => Some(circle_half_icon()),
+            Section::BackupProtection => Some(shield_check_icon()),
+            Section::PaymentChecks => Some(check_circle_icon()),
+            Section::AiAccess => Some(code_slash_icon()),
+            Section::DataExports | Section::VaultDataExports => Some(file_earmark_icon()),
+            Section::Members => Some(people_icon()),
+            Section::BalancesConversion => Some(arrow_left_right_icon()),
+            Section::LightningAddress => Some(lightning_outline_icon()),
+            Section::SparkConnections | Section::VaultConnections => Some(plug_icon()),
+            Section::WalletSigners => Some(wallet_icon()),
+            Section::Node => Some(network_icon()),
+            Section::Mobile => Some(phone_icon()),
             Section::Account => Some(person_outline_icon()),
             Section::PlanBilling => Some(credit_card_icon()),
             Section::Contacts => Some(people_icon()),
@@ -318,7 +403,6 @@ impl Section {
             Section::Developer => Some(code_slash_icon()),
             Section::Diagnostics => Some(activity_icon()),
             Section::About => Some(tooltip_icon()),
-            _ => None,
         }
     }
 }
@@ -332,9 +416,9 @@ pub enum Place {
 }
 
 impl Place {
-    /// Whether the toggle in this place offers `area`.
-    pub fn offers(&self, area: Area) -> bool {
-        toggle_items(self).contains(&ToggleItem::Area(area))
+    /// Whether the toggle in this place offers `area` given the Cube's capabilities.
+    pub fn offers_with(&self, area: Area, capabilities: CubeCapabilities) -> bool {
+        toggle_items_for(self, capabilities).contains(&ToggleItem::Area(area))
     }
 
     /// The area shown the first time Settings opens here.
@@ -353,22 +437,31 @@ pub enum ToggleItem {
     Divider,
 }
 
-/// The toggle, left to right. Inside a Cube: Cube, Spark, Vault, a divider,
-/// Connect, This device. In the launcher: Connect, This device.
+/// The toggle, left to right. Inside a Cube: Cube, Spark (when available on the
+/// Cube's chain), Vault, a divider, Connect, This device. In the launcher:
+/// Connect, This device.
+#[cfg(test)]
 pub fn toggle_items(place: &Place) -> Vec<ToggleItem> {
+    toggle_items_for(place, CubeCapabilities::default())
+}
+
+pub fn toggle_items_for(place: &Place, capabilities: CubeCapabilities) -> Vec<ToggleItem> {
     match place {
         Place::Launcher => vec![
             ToggleItem::Area(Area::Connect),
             ToggleItem::Area(Area::ThisDevice),
         ],
-        Place::Cube(_) => vec![
-            ToggleItem::Area(Area::Cube),
-            ToggleItem::Area(Area::Spark),
-            ToggleItem::Area(Area::Vault),
-            ToggleItem::Divider,
-            ToggleItem::Area(Area::Connect),
-            ToggleItem::Area(Area::ThisDevice),
-        ],
+        Place::Cube(_) => {
+            let mut items = vec![ToggleItem::Area(Area::Cube)];
+            if capabilities.spark_available {
+                items.push(ToggleItem::Area(Area::Spark));
+            }
+            items.push(ToggleItem::Area(Area::Vault));
+            items.push(ToggleItem::Divider);
+            items.push(ToggleItem::Area(Area::Connect));
+            items.push(ToggleItem::Area(Area::ThisDevice));
+            items
+        }
     }
 }
 
@@ -381,18 +474,28 @@ pub struct AreaMemory {
 
 impl AreaMemory {
     /// The area to open on: the last one shown here, else the first area.
+    #[cfg(test)]
     pub fn last_area(&self, place: &Place) -> Area {
+        self.last_area_for(place, CubeCapabilities::default())
+    }
+
+    pub fn last_area_for(&self, place: &Place, capabilities: CubeCapabilities) -> Area {
         let stored = match place {
             Place::Launcher => self.launcher,
             Place::Cube(id) => self.cubes.get(id).copied(),
         };
         stored
-            .filter(|area| place.offers(*area))
+            .filter(|area| place.offers_with(*area, capabilities))
             .unwrap_or_else(|| place.first_area())
     }
 
+    #[cfg(test)]
     pub fn remember(&mut self, place: &Place, area: Area) {
-        if !place.offers(area) {
+        self.remember_with(place, area, CubeCapabilities::default());
+    }
+
+    pub fn remember_with(&mut self, place: &Place, area: Area, capabilities: CubeCapabilities) {
+        if !place.offers_with(area, capabilities) {
             return;
         }
         match place {
@@ -433,6 +536,7 @@ pub struct SettingsSheet {
     pub place: Place,
     pub area: Area,
     pub section: Section,
+    pub capabilities: CubeCapabilities,
     pub this_device: ThisDeviceState,
     pub connect: ConnectAreaState,
 }
@@ -452,6 +556,7 @@ impl SettingsSheet {
 
     /// Opens at `area_override` if offered in `place`, else the last area shown
     /// there, initialized with this device's diagnostics snapshot.
+    #[cfg(test)]
     pub fn open_at(
         origin: OverlayOrigin,
         place: Place,
@@ -459,10 +564,30 @@ impl SettingsSheet {
         area_override: Option<Area>,
         diagnostics: super::diagnostics::DiagnosticsState,
     ) -> Self {
+        Self::open_at_with_capabilities(
+            origin,
+            place,
+            memory,
+            area_override,
+            CubeCapabilities::default(),
+            diagnostics,
+        )
+    }
+
+    /// Opens at `area_override` if offered in `place` under `capabilities`,
+    /// else the last area shown there.
+    pub fn open_at_with_capabilities(
+        origin: OverlayOrigin,
+        place: Place,
+        memory: &mut AreaMemory,
+        area_override: Option<Area>,
+        capabilities: CubeCapabilities,
+        diagnostics: super::diagnostics::DiagnosticsState,
+    ) -> Self {
         let area = area_override
-            .filter(|area| place.offers(*area))
-            .unwrap_or_else(|| memory.last_area(&place));
-        memory.remember(&place, area);
+            .filter(|area| place.offers_with(*area, capabilities))
+            .unwrap_or_else(|| memory.last_area_for(&place, capabilities));
+        memory.remember_with(&place, area, capabilities);
         let section = area.first_section();
         let mut this_device = ThisDeviceState {
             diagnostics,
@@ -476,14 +601,21 @@ impl SettingsSheet {
             place,
             area,
             section,
+            capabilities,
             this_device,
             connect: ConnectAreaState::default(),
         }
     }
 
+    /// The visible left-menu sections for the sheet's active area.
+    pub fn visible_sections(&self, show_duress: bool) -> Vec<Section> {
+        self.area
+            .sections_for_capabilities(show_duress, self.capabilities)
+    }
+
     /// Shows `area` if the toggle offers it here, on its first section.
     pub fn select_area(&mut self, area: Area, memory: &mut AreaMemory) {
-        if !self.place.offers(area) {
+        if !self.place.offers_with(area, self.capabilities) {
             return;
         }
         if self.area != area {
@@ -494,12 +626,12 @@ impl SettingsSheet {
                 self.this_device.page.select(pref_section);
             }
         }
-        memory.remember(&self.place, area);
+        memory.remember_with(&self.place, area, self.capabilities);
     }
 
-    /// Shows `section` if it belongs to the current area.
+    /// Shows `section` if it is currently visible in the active area.
     pub fn select_section(&mut self, section: Section) {
-        if self.area.sections().contains(&section) {
+        if self.visible_sections(false).contains(&section) {
             if self.section != section {
                 self.section = section;
                 self.connect.auth_open = false;
@@ -528,11 +660,38 @@ impl SettingsSheet {
     }
 }
 
-/// The GUI's Settings state: the open sheet, if any, and the remembered areas,
+/// An active full-screen / own-screen flow launched from inside Settings.
+/// While one of these is running, Settings closes so the flow owns the screen,
+/// and [`SettingsReturnTarget`] remembers where to return when it finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnScreenFlow {
+    RecoveryKit,
+    RecoveryPhrase,
+    VaultDescriptor,
+    DescriptorCopyReview,
+    WalletDescriptorExport,
+    RegisterWallet,
+    VaultImportExport,
+    ConnectPlanChooser,
+}
+
+/// The Settings destination to reopen when an [`OwnScreenFlow`] completes or
+/// is cancelled on the same origin tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsReturnTarget {
+    pub origin: OverlayOrigin,
+    pub area: Area,
+    pub section: Section,
+    pub flow: OwnScreenFlow,
+}
+
+/// The GUI's Settings state: the open sheet, if any, the return target for an
+/// active own-screen flow launched from Settings, and the remembered areas,
 /// which outlive the sheet.
 #[derive(Default)]
 pub struct SettingsState {
     pub sheet: Option<SettingsSheet>,
+    pub return_target: Option<SettingsReturnTarget>,
     pub memory: AreaMemory,
 }
 
@@ -541,6 +700,7 @@ pub enum Message {
     FocusAction(Id),
     SelectArea(Area),
     SelectSection(Section),
+    App(crate::app::view::Message),
     Connect(ConnectSheetMessage),
     ThisDevice(preferences_view::Message),
     Close,
@@ -550,6 +710,7 @@ pub fn view<'a>(
     sheet: &'a SettingsSheet,
     this_device_model: preferences_view::ViewModel<'a>,
     connect_model: ConnectModel<'a>,
+    cube_content: Option<Element<'a, crate::app::view::Message>>,
 ) -> Element<'a, Message> {
     let title = Column::new()
         .push(
@@ -604,7 +765,7 @@ pub fn view<'a>(
     let header = container(
         Row::new()
             .push(title)
-            .push(toggle(&sheet.place, sheet.area))
+            .push(toggle(&sheet.place, sheet.area, sheet.capabilities))
             .push(close)
             .spacing(16)
             .align_y(Alignment::Center),
@@ -625,11 +786,14 @@ pub fn view<'a>(
                 && matches!(acct.step, ConnectFlowStep::Dashboard)
                 && acct.show_duress()
         });
-    let visible_sections = sheet.area.sections_for(show_duress);
-    let active_section = if sheet.section == Section::Duress && !show_duress {
-        Section::Account
-    } else {
+    let visible_sections = sheet.visible_sections(show_duress);
+    let active_section = if visible_sections.contains(&sheet.section) {
         sheet.section
+    } else {
+        visible_sections
+            .first()
+            .copied()
+            .unwrap_or_else(|| sheet.area.first_section())
     };
 
     let sections = visible_sections.into_iter().map(|section| {
@@ -663,17 +827,7 @@ pub fn view<'a>(
                 connect_model.live_updates,
             )
             .map(Message::Connect),
-            None => Column::new()
-                .push(
-                    iced::widget::text(localized_copy(active_section.label()))
-                        .size(frame::SECTION_TITLE_SIZE)
-                        .line_height(iced::widget::text::LineHeight::Relative(
-                            frame::SECTION_TITLE_LINE_HEIGHT,
-                        ))
-                        .font(font::SEMIBOLD)
-                        .style(theme::design::text::ink),
-                )
-                .into(),
+            None => section_title(active_section),
         },
         Area::ThisDevice => preferences_view::section_content_with_title(
             localized_copy(active_section.label()),
@@ -681,16 +835,15 @@ pub fn view<'a>(
             this_device_model,
         )
         .map(Message::ThisDevice),
-        _ => Column::new()
-            .push(
-                iced::widget::text(localized_copy(active_section.label()))
-                    .size(frame::SECTION_TITLE_SIZE)
-                    .line_height(iced::widget::text::LineHeight::Relative(
-                        frame::SECTION_TITLE_LINE_HEIGHT,
-                    ))
-                    .font(font::SEMIBOLD)
-                    .style(theme::design::text::ink),
-            )
+        Area::Vault if !sheet.capabilities.has_vault => Column::new()
+            .push(section_title(active_section))
+            .push(vault_empty_state())
+            .width(Length::Fill)
+            .into(),
+        Area::Cube | Area::Spark | Area::Vault => Column::new()
+            .push(section_title(active_section))
+            .push_maybe(cube_content.map(|el| el.map(Message::App)))
+            .width(Length::Fill)
             .into(),
     };
 
@@ -728,10 +881,48 @@ pub fn view<'a>(
     .into()
 }
 
+fn section_title<'a>(section: Section) -> Element<'a, Message> {
+    container(
+        iced::widget::text(localized_copy(section.label()))
+            .size(frame::SECTION_TITLE_SIZE)
+            .line_height(iced::widget::text::LineHeight::Relative(
+                frame::SECTION_TITLE_LINE_HEIGHT,
+            ))
+            .font(font::SEMIBOLD)
+            .style(theme::design::text::ink),
+    )
+    .padding(iced::Padding::default().bottom(16))
+    .into()
+}
+
+fn vault_empty_state<'a>() -> Element<'a, Message> {
+    Column::new()
+        .push(
+            design_text::body(localized_copy("No Vault in this Cube yet."))
+                .style(theme::design::text::muted),
+        )
+        .push(
+            ActionButton::new(
+                VAULT_SETUP_ID,
+                localized_copy("Set up Vault"),
+                ActionKind::Primary,
+                Message::FocusAction,
+            )
+            .on_press(Message::App(crate::app::view::Message::SetupVault)),
+        )
+        .spacing(16)
+        .width(Length::Fill)
+        .into()
+}
+
 /// The area toggle: a 2px inset group of 30px items; the current item takes
 /// the selected fill and semibold text.
-fn toggle<'a>(place: &Place, current: Area) -> Element<'a, Message> {
-    let row = toggle_items(place).into_iter().fold(
+fn toggle<'a>(
+    place: &Place,
+    current: Area,
+    capabilities: CubeCapabilities,
+) -> Element<'a, Message> {
+    let row = toggle_items_for(place, capabilities).into_iter().fold(
         Row::new()
             .spacing(frame::TOGGLE_INSET)
             .align_y(Alignment::Center),
@@ -958,7 +1149,7 @@ mod tests {
                     continue;
                 };
                 sheet.select_area(area, &mut memory);
-                let mut element = view(&sheet, Default::default(), Default::default());
+                let mut element = view(&sheet, Default::default(), Default::default(), None);
                 let mut tree = Tree::new(element.as_widget());
                 let node = element.as_widget_mut().layout(
                     &mut tree,
@@ -1301,7 +1492,12 @@ pub(super) mod this_device_tests {
 
                 let inspection = crate::app::view::shared::landing::capture::inspect_full_window(
                     "this-device-diagnostics",
-                    super::view(sheet, gui.preferences_view_model(), Default::default()),
+                    super::view(
+                        sheet,
+                        gui.preferences_view_model(),
+                        Default::default(),
+                        None,
+                    ),
                     (1040, 768),
                     "dark",
                     coincube_ui::theme::Theme::dark(),
@@ -1338,7 +1534,12 @@ pub(super) mod this_device_tests {
                 let sheet = gui.settings.sheet.as_ref().expect("Settings still open");
                 let confirm = crate::app::view::shared::landing::capture::inspect_full_window(
                     "this-device-diagnostics-repair-confirm",
-                    super::view(sheet, gui.preferences_view_model(), Default::default()),
+                    super::view(
+                        sheet,
+                        gui.preferences_view_model(),
+                        Default::default(),
+                        None,
+                    ),
                     (1040, 768),
                     "dark",
                     coincube_ui::theme::Theme::dark(),
@@ -1497,9 +1698,7 @@ pub(super) mod this_device_tests {
             pane_id,
             pane::Message::Tab(
                 tab_id,
-                Box::new(tab::Message::OpenAppPreferences(
-                    tab::PreferencesSource::Home,
-                )),
+                Box::new(tab::Message::OpenSettings(tab::PreferencesSource::Home)),
             ),
         ));
         assert_eq!(
@@ -1507,11 +1706,45 @@ pub(super) mod this_device_tests {
             Some(Area::ThisDevice)
         );
         assert!(open(&gui));
-        let _ = gui.update(Message::SettingsSheet(super::Message::ThisDevice(
-            preferences_view::Message::Action(preferences_view::Action::Close),
-        )));
+        let _ = gui.update(Message::SettingsSheet(super::Message::Close));
         assert!(gui.settings.sheet.is_none());
         assert!(!open(&gui));
+
+        // Even after visiting Connect, the Launcher activity dock's
+        // "Turn off in Settings" link opens Settings › This device › Launcher.
+        let _ = gui.update(Message::Pane(
+            pane_id,
+            pane::Message::Tab(
+                tab_id,
+                Box::new(tab::Message::OpenSettingsSection(
+                    tab::PreferencesSource::Home,
+                    Area::Connect,
+                    Section::Account,
+                )),
+            ),
+        ));
+        assert_eq!(
+            gui.settings.sheet.as_ref().map(|s| (s.area, s.section)),
+            Some((Area::Connect, Section::Account))
+        );
+        let _ = gui.update(Message::SettingsSheet(super::Message::Close));
+        let _ = gui.update(Message::Pane(
+            pane_id,
+            pane::Message::Tab(
+                tab_id,
+                Box::new(tab::Message::OpenSettingsSection(
+                    tab::PreferencesSource::Home,
+                    Area::ThisDevice,
+                    Section::Launcher,
+                )),
+            ),
+        ));
+        assert_eq!(
+            gui.settings.sheet.as_ref().map(|s| (s.area, s.section)),
+            Some((Area::ThisDevice, Section::Launcher))
+        );
+        let _ = gui.update(Message::SettingsSheet(super::Message::Close));
+        assert!(gui.settings.sheet.is_none());
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -1544,7 +1777,7 @@ pub(super) mod this_device_tests {
             let page = PreferencesPageState::default();
             crate::app::view::shared::landing::capture::inspect_full_window(
                 scenario,
-                preferences_view::view(&page, model),
+                preferences_view::section_content_with_title("Appearance", &page, model),
                 (1024, 768),
                 "dark",
                 coincube_ui::theme::Theme::dark(),
@@ -1666,7 +1899,7 @@ pub(super) mod this_device_tests {
             pane_id,
             pane::Message::tab(
                 tab_id,
-                tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
+                tab::Message::OpenSettings(tab::PreferencesSource::Home),
             ),
         )));
         assert!(gui.settings.sheet.is_some());
@@ -1931,7 +2164,7 @@ pub(super) mod this_device_tests {
                 pane_id,
                 pane::Message::tab(
                     tab_id,
-                    tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
+                    tab::Message::OpenSettings(tab::PreferencesSource::Home),
                 ),
             )
         };
@@ -1941,10 +2174,8 @@ pub(super) mod this_device_tests {
         gui.panes.get_mut(pane_id).unwrap().tabs[0].state = pin_entry(&root);
         assert!(!gui.overlay_origin_is_current(&origin));
         assert_eq!(
-            gui.update(Message::SettingsSheet(super::Message::ThisDevice(
-                preferences_view::Message::Action(preferences_view::Action::Close),
-            )))
-            .units(),
+            gui.update(Message::SettingsSheet(super::Message::Close))
+                .units(),
             0,
             "a stale close must not focus the Launcher behind PIN entry"
         );
@@ -2385,7 +2616,7 @@ pub(super) mod this_device_tests {
             pane,
             pane::Message::tab(
                 tab,
-                tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
+                tab::Message::OpenSettings(tab::PreferencesSource::Home),
             ),
         )));
         assert_eq!(gui.preferences_view_model().worldview_changed, None);
@@ -2579,6 +2810,7 @@ mod connect_tests {
                 account: Some(acct),
                 live_updates,
             },
+            None,
         );
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -2838,7 +3070,7 @@ mod connect_opener_tests {
     use crate::gui::{pane, tab, Config, GlobalCache, Key, Message, ZoomState, GUI};
     use crate::home;
 
-    fn with_runtime(name: &str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
         let name = name.to_owned();
         std::thread::Builder::new()
             .name(name.clone())
@@ -3087,6 +3319,3144 @@ mod connect_opener_tests {
                 .expect("Launcher Plan & billing");
             assert_eq!(sheet.area, Area::Connect);
             assert_eq!(sheet.section, Section::PlanBilling);
+        });
+    }
+}
+
+#[cfg(test)]
+mod cube_area_tests {
+    use super::*;
+    use crate::app::view::Message as ViewMessage;
+    use crate::dir::CoincubeDirectory;
+    use crate::gui::{pane, tab, Config, GlobalCache, Message, ZoomState, GUI};
+
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let _guard = rt.enter();
+                let path = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                body(&path);
+                std::fs::remove_dir_all(&path).ok();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn gui_with_app(
+        path: &std::path::Path,
+        app: crate::app::App,
+    ) -> (GUI, iced::widget::pane_grid::Pane) {
+        let pane = pane::Pane::new_with_tab(tab::State::App(app));
+        let (panes, pane_id) = iced::widget::pane_grid::State::new(pane);
+        let gui = GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(CoincubeDirectory::new(path.to_path_buf()), None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            settings: Default::default(),
+            preferences: super::super::unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: super::super::worldview::Sharing::default(),
+        };
+        (gui, pane_id)
+    }
+
+    fn rendered_texts<'a, M>(mut element: Element<'a, M>) -> Vec<String> {
+        use iced::advanced::widget::operation::Operation;
+        use iced::advanced::{layout, renderer::Headless, widget::Tree, Layout};
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            font::REGULAR,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1440.0, 900.0)),
+        );
+        #[derive(Default)]
+        struct CollectText(Vec<String>);
+        impl Operation for CollectText {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, _bounds: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let mut texts = CollectText::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    #[test]
+    fn spark_is_hidden_on_testnet4() {
+        with_runtime("cdsk65-spark-hidden-testnet4", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().network = coincube_core::miniscript::bitcoin::Network::Testnet4;
+            app.cache_mut().fiat_chain = crate::chain::ChainId::Testnet4;
+
+            let capabilities = app.settings_capabilities();
+            assert!(!capabilities.spark_available);
+            let place = Place::Cube(app.cube_settings().id.clone());
+            let items = toggle_items_for(&place, capabilities);
+            assert!(
+                !items.contains(&ToggleItem::Area(Area::Spark)),
+                "Testnet4 toggle must hide Spark: {:?}",
+                items
+            );
+            assert!(items.contains(&ToggleItem::Area(Area::Cube)));
+            assert!(items.contains(&ToggleItem::Area(Area::Vault)));
+
+            let (mut gui, _pane_id) = gui_with_app(path, app);
+            drop(gui.open_settings_sheet(None));
+            let sheet = gui.settings.sheet.as_ref().expect("Settings opened");
+            assert_eq!(sheet.area, Area::Cube);
+            assert!(!sheet.capabilities.spark_available);
+
+            // Attempting to select Spark on Testnet4 is refused.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Spark,
+                ))),
+            );
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Cube);
+
+            // The rendered header toggle omits Spark while keeping Cube and Vault.
+            let texts = rendered_texts(gui.view());
+            assert!(texts.iter().any(|t| t == "Cube"));
+            assert!(texts.iter().any(|t| t == "Vault"));
+            assert!(
+                !texts.iter().any(|t| t == "Spark"),
+                "Spark must not appear in Testnet4 Settings sheet: {:?}",
+                texts
+            );
+        });
+    }
+
+    #[test]
+    fn vault_without_a_vault_offers_set_up_vault() {
+        with_runtime("cdsk65-vault-empty-state", |path| {
+            let app = crate::app::shell_tests::vaultless_bitcoin_app(path);
+            assert!(!app.has_vault());
+            let (mut gui, _pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            let sheet = gui.settings.sheet.as_ref().expect("Settings stays open");
+            assert_eq!(sheet.area, Area::Vault);
+            assert!(!sheet.capabilities.has_vault);
+
+            let texts = rendered_texts(gui.view());
+            assert!(
+                texts.iter().any(|t| t == "Set up Vault"),
+                "Vault area without a Vault must offer Set up Vault: {:?}",
+                texts
+            );
+
+            // Pressing Set up Vault closes Settings so the setup flow can take over.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::SetupVault,
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Set up Vault must close the Settings sheet"
+            );
+        });
+    }
+
+    #[test]
+    fn cube_menu_has_no_connections_section() {
+        let labels = |area: Area, caps: CubeCapabilities| -> Vec<&'static str> {
+            area.sections_for_capabilities(false, caps)
+                .into_iter()
+                .map(Section::label)
+                .collect()
+        };
+
+        let mut full_caps = CubeCapabilities {
+            spark_available: true,
+            has_vault: true,
+            has_mobile_key: true,
+            ai_access_enabled: true,
+            members_enabled: false,
+        };
+        let cube_with_ai = labels(Area::Cube, full_caps);
+        assert_eq!(
+            cube_with_ai,
+            [
+                "Display & appearance",
+                "Backup & protection",
+                "Payment checks",
+                "AI access",
+                "Data & exports",
+            ]
+        );
+        assert!(!cube_with_ai.contains(&"Connections"));
+
+        full_caps.ai_access_enabled = false;
+        let cube_without_ai = labels(Area::Cube, full_caps);
+        assert_eq!(
+            cube_without_ai,
+            [
+                "Display & appearance",
+                "Backup & protection",
+                "Payment checks",
+                "Data & exports",
+            ]
+        );
+        assert!(!cube_without_ai.contains(&"Connections"));
+
+        assert_eq!(
+            labels(Area::Spark, full_caps),
+            ["Balances & conversion", "Lightning address", "Connections"]
+        );
+        assert_eq!(
+            labels(Area::Vault, full_caps),
+            [
+                "Wallet & signers",
+                "Node",
+                "Mobile",
+                "Connections",
+                "Data & exports",
+            ]
+        );
+
+        let no_mobile_caps = CubeCapabilities {
+            has_mobile_key: false,
+            ..full_caps
+        };
+        assert_eq!(
+            labels(Area::Vault, no_mobile_caps),
+            ["Wallet & signers", "Node", "Connections", "Data & exports"]
+        );
+    }
+
+    #[test]
+    fn each_section_shows_its_title() {
+        with_runtime("cdsk65-each-section-shows-its-title", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().ai_access_server_enabled = true;
+            let (mut gui, _pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            for area in [Area::Cube, Area::Spark, Area::Vault] {
+                drop(gui.update(Message::SettingsSheet(super::Message::SelectArea(area))));
+                let visible = gui.settings.sheet.as_ref().unwrap().visible_sections(false);
+                assert!(!visible.is_empty(), "{:?} must have sections", area);
+                for section in visible {
+                    drop(
+                        gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                            section,
+                        ))),
+                    );
+                    let sheet = gui.settings.sheet.as_ref().unwrap();
+                    assert_eq!(sheet.area, area);
+                    assert_eq!(sheet.section, section);
+                    let content_texts = rendered_texts(view(
+                        sheet,
+                        gui.preferences_view_model(),
+                        gui.connect_settings_model(&sheet.origin),
+                        gui.cube_settings_view(&sheet.origin, sheet),
+                    ));
+                    // The section title appears in the left menu AND at the top of
+                    // the content column, so it must render at least twice.
+                    let count = content_texts
+                        .iter()
+                        .filter(|t| t.as_str() == section.label())
+                        .count();
+                    assert!(
+                        count >= 2,
+                        "expected {:?} › {:?} ({}) to show in both left menu and content title, found {} in {:?}",
+                        area,
+                        section,
+                        section.label(),
+                        count,
+                        content_texts
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn intra_cube_section_switch_interrupts_descriptor_and_seed_phrase() {
+        with_runtime("cdsk65-intra-cube-interrupt", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().ai_access_server_enabled = true;
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+
+            // Open the Vault descriptor step inside Backup & protection, then switch
+            // to Display & appearance: interrupt() must close the descriptor step so
+            // Display & appearance renders instead of the descriptor wizard.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::VaultDescriptor(
+                            crate::app::view::VaultDescriptorMessage::Start,
+                        ),
+                    ))),
+                ),
+            )));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::DisplayAppearance,
+                ))),
+            );
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            let texts = rendered_texts(view(
+                sheet,
+                gui.preferences_view_model(),
+                gui.connect_settings_model(&sheet.origin),
+                gui.cube_settings_view(&sheet.origin, sheet),
+            ));
+            assert!(
+                texts.iter().any(|t| t == "Amounts & currency"),
+                "Display & appearance must not be shadowed by Vault descriptor: {:?}",
+                texts
+            );
+
+            // Switch to Backup & protection, reveal the seed phrase, then switch to
+            // AI access (which has no SettingsState section message): interrupt() must
+            // scrub the revealed recovery phrase from memory.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                // Re-grant AI access after the earlier App::update synced server flags.
+                app.cache_mut().ai_access_server_enabled = true;
+                app.reviewer_show_seed_phrase_for_test();
+                // Ensure Backup & protection renders the revealed words before switching.
+                assert!(
+                    app.settings_sheet_view(Area::Cube, Section::BackupProtection)
+                        .map(rendered_texts)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|t| t.contains("synthetic")),
+                    "fixture should show revealed recovery phrase words"
+                );
+            }
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::AiAccess,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::AiAccess
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                let backup_texts = app
+                    .settings_sheet_view(Area::Cube, Section::BackupProtection)
+                    .map(rendered_texts)
+                    .unwrap_or_default();
+                assert!(
+                    !backup_texts.iter().any(|t| t.contains("synthetic")),
+                    "switching to AI access must scrub revealed recovery words: {:?}",
+                    backup_texts
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn reconcile_remounts_fallback_section_when_capability_disappears() {
+        with_runtime("cdsk65-reconcile-remount", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().ai_access_server_enabled = true;
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::AiAccess,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::AiAccess
+            );
+
+            // Revoke AI access while on Cube › AI access and reconcile.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.cache_mut().ai_access_server_enabled = false;
+            }
+            drop(gui.reconcile_connect_settings());
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            assert_eq!(sheet.section, Section::DisplayAppearance);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert_eq!(
+                    app.settings_sheet_menu_for_tests(),
+                    Some(&crate::app::menu::Menu::Cube(
+                        crate::app::menu::CubeSubMenu::Settings(
+                            crate::app::menu::CubeSettingsOption::General
+                        )
+                    ))
+                );
+            }
+            let texts = rendered_texts(view(
+                sheet,
+                gui.preferences_view_model(),
+                gui.connect_settings_model(&sheet.origin),
+                gui.cube_settings_view(&sheet.origin, sheet),
+            ));
+            assert!(
+                texts.iter().any(|t| t == "Amounts & currency"),
+                "fallback Display & appearance must be mounted: {:?}",
+                texts
+            );
+
+            // Now select Vault › Mobile, then drop the mobile key and reconcile.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Mobile,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::Mobile
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.cache_mut().vault_lacks_keychain_key = true;
+            }
+            drop(gui.reconcile_connect_settings());
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            assert_eq!(sheet.section, Section::WalletSigners);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert_eq!(
+                    app.settings_sheet_menu_for_tests(),
+                    Some(&crate::app::menu::Menu::Vault(
+                        crate::app::menu::VaultSubMenu::Settings(Some(
+                            crate::app::menu::SettingsOption::Wallet
+                        ))
+                    ))
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn reselecting_current_area_or_section_preserves_in_progress_edits() {
+        with_runtime("cdsk65-reselect-preserves-edits", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            drop(gui.open_settings_sheet(None));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Cube);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::DisplayAppearance
+            );
+
+            // Type an unsaved Cube name edit on Display & appearance.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::CubeNameEdited(
+                            "Draft Cube Name".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+
+            // Re-clicking the active area toggle or active section must not wipe
+            // the in-progress edit.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Cube,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::DisplayAppearance,
+                ))),
+            );
+
+            let sheet = gui.settings.sheet.as_ref().unwrap();
+            let texts = rendered_texts(view(
+                sheet,
+                gui.preferences_view_model(),
+                gui.connect_settings_model(&sheet.origin),
+                gui.cube_settings_view(&sheet.origin, sheet),
+            ));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Not saved yet. Press Return to save."),
+                "re-clicking current area/section must keep unsaved Cube name edit: {:?}",
+                texts
+            );
+        });
+    }
+
+    #[test]
+    fn switching_from_display_to_backup_submits_pending_cube_name_once() {
+        use iced::futures::StreamExt;
+        with_runtime("cdsk65-single-cube-name-submit", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            drop(app.enter_settings_sheet_section(Area::Cube, Section::DisplayAppearance));
+            drop(app.update(crate::app::Message::View(ViewMessage::Settings(
+                crate::app::view::SettingsMessage::CubeNameEdited("Renamed Cube".to_owned()),
+            ))));
+
+            let task = app.enter_settings_sheet_section(Area::Cube, Section::BackupProtection);
+            let outputs: Vec<_> = iced::futures::executor::block_on(async {
+                match iced_runtime::task::into_stream(task) {
+                    Some(stream) => stream.collect::<Vec<_>>().await,
+                    None => Vec::new(),
+                }
+            });
+            let submit_count = outputs
+                .iter()
+                .filter(|action| {
+                    matches!(
+                        action,
+                        iced_runtime::Action::Output(crate::app::Message::View(
+                            ViewMessage::Settings(
+                                crate::app::view::SettingsMessage::CubeNameSubmitted(name)
+                            )
+                        )) if name == "Renamed Cube"
+                    )
+                })
+                .count();
+            assert_eq!(
+                submit_count, 1,
+                "expected exactly one CubeNameSubmitted when switching Display -> Backup, got {}",
+                submit_count
+            );
+        });
+    }
+
+    fn collect_gui_outputs(task: iced::Task<Message>) -> Vec<Message> {
+        use iced::futures::StreamExt;
+        iced::futures::executor::block_on(async {
+            match iced_runtime::task::into_stream(task) {
+                Some(stream) => {
+                    stream
+                        .filter_map(|action| async move {
+                            match action {
+                                iced_runtime::Action::Output(msg) => Some(msg),
+                                _ => None,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .await
+                }
+                None => Vec::new(),
+            }
+        })
+    }
+
+    fn count_cube_name_submits(
+        outputs: &[Message],
+        pane_id: iced::widget::pane_grid::Pane,
+        tab_id: usize,
+        expected: &str,
+    ) -> usize {
+        outputs
+            .iter()
+            .filter(|msg| {
+                matches!(
+                    msg,
+                    Message::Pane(p, pane::Message::Tab(t, inner))
+                        if *p == pane_id
+                            && *t == tab_id
+                            && matches!(
+                                inner.as_ref(),
+                                tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                                    crate::app::view::SettingsMessage::CubeNameSubmitted(name)
+                                ))) if name == expected
+                            )
+                )
+            })
+            .count()
+    }
+
+    fn count_spark_nickname_submits(
+        outputs: &[Message],
+        pane_id: iced::widget::pane_grid::Pane,
+        tab_id: usize,
+        expected: &str,
+    ) -> usize {
+        outputs
+            .iter()
+            .filter(|msg| {
+                matches!(
+                    msg,
+                    Message::Pane(p, pane::Message::Tab(t, inner))
+                        if *p == pane_id
+                            && *t == tab_id
+                            && matches!(
+                                inner.as_ref(),
+                                tab::Message::Run(crate::app::Message::View(
+                                    ViewMessage::SparkSettings(
+                                        crate::app::view::SparkSettingsMessage::NicknameSubmitted(
+                                            name
+                                        )
+                                    )
+                                )) if name == expected
+                            )
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn clear_settings_sheet_flushes_pending_cube_name_on_connect_reopen_and_reconcile() {
+        with_runtime("cdsk65-clear-flushes-cube-name", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (second_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            gui.panes
+                .get_mut(pane_id)
+                .unwrap()
+                .tabs
+                .push(tab::Tab::new(tab_id + 1, tab::State::App(second_app)));
+
+            // 1. Jumping to Connect flushes a pending Cube name edit.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Cube)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::CubeNameEdited(
+                            "Before Connect".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let jump_outputs = collect_gui_outputs(gui.open_connect_settings(
+                ConnectSheetSection::Account,
+                None,
+                false,
+            ));
+            assert_eq!(
+                count_cube_name_submits(&jump_outputs, pane_id, tab_id, "Before Connect"),
+                1,
+                "jumping to Connect must flush pending Cube name"
+            );
+
+            // 2. Reopening Settings flushes a pending Cube name edit.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Cube)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::CubeNameEdited(
+                            "Before Reopen".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let reopen_outputs = collect_gui_outputs(gui.open_settings_sheet(None));
+            assert_eq!(
+                count_cube_name_submits(&reopen_outputs, pane_id, tab_id, "Before Reopen"),
+                1,
+                "reopening Settings must flush pending Cube name"
+            );
+
+            // 3. Closing via overlay reconciliation (switching tabs) flushes pending Cube name.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Cube)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::Settings(
+                        crate::app::view::SettingsMessage::CubeNameEdited(
+                            "Before Tab Switch".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let reconcile_outputs = collect_gui_outputs(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::View(pane::ViewMessage::FocusTab(1)),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "switching tabs must close the Settings sheet via overlay reconciliation"
+            );
+            assert_eq!(
+                count_cube_name_submits(&reconcile_outputs, pane_id, tab_id, "Before Tab Switch"),
+                1,
+                "overlay reconciliation must flush pending Cube name"
+            );
+        });
+    }
+
+    #[test]
+    fn clear_settings_sheet_flushes_pending_spark_nickname_on_connect_reopen_and_reconcile() {
+        with_runtime("cdsk65-clear-flushes-spark-nickname", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (second_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            gui.panes
+                .get_mut(pane_id)
+                .unwrap()
+                .tabs
+                .push(tab::Tab::new(tab_id + 1, tab::State::App(second_app)));
+
+            // 1. Jumping to Connect flushes a pending Spark nickname edit.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Spark)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::SparkSettings(
+                        crate::app::view::SparkSettingsMessage::NicknameEdited(
+                            "Spark Connect".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let jump_outputs = collect_gui_outputs(gui.open_connect_settings(
+                ConnectSheetSection::Account,
+                None,
+                false,
+            ));
+            assert_eq!(
+                count_spark_nickname_submits(&jump_outputs, pane_id, tab_id, "Spark Connect"),
+                1,
+                "jumping to Connect must flush pending Spark nickname"
+            );
+
+            // 2. Reopening Settings flushes a pending Spark nickname edit.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Spark)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::SparkSettings(
+                        crate::app::view::SparkSettingsMessage::NicknameEdited(
+                            "Spark Reopen".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let reopen_outputs = collect_gui_outputs(gui.open_settings_sheet(None));
+            assert_eq!(
+                count_spark_nickname_submits(&reopen_outputs, pane_id, tab_id, "Spark Reopen"),
+                1,
+                "reopening Settings must flush pending Spark nickname"
+            );
+
+            // 3. Closing via overlay reconciliation (switching tabs) flushes pending Spark nickname.
+            drop(gui.open_settings_sheet_at(None, Some(Area::Spark)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::View(ViewMessage::SparkSettings(
+                        crate::app::view::SparkSettingsMessage::NicknameEdited(
+                            "Spark Tab Switch".to_owned(),
+                        ),
+                    ))),
+                ),
+            )));
+            let reconcile_outputs = collect_gui_outputs(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::View(pane::ViewMessage::FocusTab(1)),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "switching tabs must close the Settings sheet via overlay reconciliation"
+            );
+            assert_eq!(
+                count_spark_nickname_submits(
+                    &reconcile_outputs,
+                    pane_id,
+                    tab_id,
+                    "Spark Tab Switch"
+                ),
+                1,
+                "overlay reconciliation must flush pending Spark nickname"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod deep_link_tests {
+    use super::*;
+    use crate::app::{
+        menu::{CubeSettingsOption, CubeSubMenu, Menu},
+        state::connect::account::{
+            RecoveryKitReport, RecoveryServiceRow, RecoveryServiceTarget, RecoveryServicesState,
+        },
+        view::{nav::shell::TOP_BAR_SETTINGS_ID, ConnectAccountMessage, Message as ViewMessage},
+        Message as AppMessage,
+    };
+    use crate::chain::ChainId;
+    use crate::dir::CoincubeDirectory;
+    use crate::gui::{pane, tab, Config, GlobalCache, Message, ZoomState, GUI};
+    use crate::home;
+
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let _guard = rt.enter();
+                let path = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                body(&path);
+                std::fs::remove_dir_all(&path).ok();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn gui_with_app(
+        path: &std::path::Path,
+        app: crate::app::App,
+    ) -> (GUI, iced::widget::pane_grid::Pane) {
+        let pane = pane::Pane::new_with_tab(tab::State::App(app));
+        let (panes, pane_id) = iced::widget::pane_grid::State::new(pane);
+        let gui = GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(CoincubeDirectory::new(path.to_path_buf()), None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            settings: Default::default(),
+            preferences: super::super::unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: super::super::worldview::Sharing::default(),
+        };
+        (gui, pane_id)
+    }
+
+    fn backup_menu_message() -> ViewMessage {
+        ViewMessage::Menu(Menu::Cube(CubeSubMenu::Settings(
+            CubeSettingsOption::Recovery,
+        )))
+    }
+
+    #[test]
+    fn sidebar_backup_row_opens_backup_and_protection() {
+        with_runtime("cdsk66-sidebar-backup-row", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            // Sidebar Backup & protection row emits Menu(Cube(Settings(Recovery))).
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(backup_menu_message())),
+                ),
+            )));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("sidebar Backup & protection must open Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+            assert_eq!(
+                sheet.origin.focus,
+                Some(iced::advanced::widget::Id::new(TOP_BAR_SETTINGS_ID)),
+                "deep-linking from the sidebar must return keyboard focus to the Settings button on Close/Esc"
+            );
+            // The background Cube page stays on Overview (never navigates to legacy Settings).
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert_eq!(
+                    app.current_menu_for_test(),
+                    &Menu::Cube(CubeSubMenu::Overview)
+                );
+            }
+            drop(gui.close_settings_sheet());
+
+            // An unfocused tab emitting Menu(Recovery) must not hijack the focused tab.
+            let (bg_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let bg_tab_id = 99;
+            gui.panes
+                .get_mut(pane_id)
+                .unwrap()
+                .tabs
+                .push(tab::Tab::new(bg_tab_id, tab::State::App(bg_app)));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    bg_tab_id,
+                    tab::Message::Run(AppMessage::View(backup_menu_message())),
+                ),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "background tab recovery deep-link must not open Settings over the active tab"
+            );
+        });
+    }
+
+    #[test]
+    fn backup_attention_row_opens_backup_and_protection() {
+        with_runtime("cdsk66-backup-attention-row", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            app.cache_mut().current_cube_backed_up = false;
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+            // The sidebar attention row ("Backup not confirmed · Review") emits
+            // Menu(Cube(Settings(Recovery))).
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(backup_menu_message())),
+                ),
+            )));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("backup attention row must open Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn open_backup_links_open_backup_and_protection() {
+        with_runtime("cdsk66-open-backup-links", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, _pane_id) = gui_with_app(path, app);
+
+            // From Cube › Data & exports: "Open Backup & protection" switches inside Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::DataExports,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::DataExports
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                backup_menu_message(),
+            ))));
+            let sheet = gui.settings.sheet.as_ref().expect("Settings stays open");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+
+            // From Vault › Data & exports: "Open Backup & protection" switches to Cube › Backup & protection.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::VaultDataExports,
+                ))),
+            );
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Vault);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::VaultDataExports
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                backup_menu_message(),
+            ))));
+            let sheet = gui.settings.sheet.as_ref().expect("Settings stays open");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn connect_recovery_services_opens_backup_and_protection() {
+        with_runtime("cdsk66-connect-recovery-services", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
+            app.cache_mut().connect_authenticated = true;
+            app.cache_mut().current_cube_server_id = Some(42);
+            let target = RecoveryServiceTarget {
+                cube_id: 42,
+                network: "mainnet".to_owned(),
+            };
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            let generation = gui.panes.get(pane_id).unwrap().tabs[0]
+                .app_generation_token()
+                .expect("live App generation");
+
+            // 1. Inside an open Cube's Settings › Connect › Recovery services:
+            // Must reject when recovery_services are not yet loaded.
+            drop(gui.open_connect_settings(ConnectSheetSection::RecoveryServices, None, false));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Connect);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::RecoveryServices
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().area,
+                Area::Connect,
+                "unloaded recovery services must not switch to Cube › Backup & protection"
+            );
+
+            // Populate authoritative RecoveryServicesState::Ready rows.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.connect_sheet_account_mut().recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "This Cube".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+            }
+
+            // Must reject a different Cube ID / network even when Ready.
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    RecoveryServiceTarget {
+                        cube_id: 99,
+                        network: "mainnet".to_owned(),
+                    },
+                )),
+            ))));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Connect);
+
+            // Must reject when on another Connect section (e.g. Plan & billing).
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::PlanBilling,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Connect);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::PlanBilling
+            );
+
+            // Return to Recovery services and deliver the Ready recovery_services snapshot
+            // (selecting Recovery services triggers reload_overview() which moves state to Loading).
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::RecoveryServices,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.connect_sheet_account_mut().recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "This Cube".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+            }
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(target)),
+            ))));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Connect › Recovery services switches to Cube › Backup & protection");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+            drop(gui.close_settings_sheet());
+
+            // 2. Launcher RunToRecovery / unlock handoff arrives as AppAsync(gen, Menu(Recovery))
+            // and opens Settings › Cube › Backup & protection, while a stale generation is ignored.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::AppAsync(
+                        generation + 1,
+                        Box::new(tab::Message::Run(AppMessage::View(backup_menu_message()))),
+                    ),
+                ),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "stale generation recovery handoff must be ignored"
+            );
+
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::AppAsync(
+                        generation,
+                        Box::new(tab::Message::Run(AppMessage::View(backup_menu_message()))),
+                    ),
+                ),
+            )));
+            let sheet =
+                gui.settings.sheet.as_ref().expect(
+                    "RunToRecovery handoff must open Settings › Cube › Backup & protection",
+                );
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+            assert_eq!(
+                sheet.origin.focus,
+                Some(iced::advanced::widget::Id::new(TOP_BAR_SETTINGS_ID))
+            );
+        });
+    }
+
+    #[test]
+    fn launcher_recovery_services_invalidation_and_remote_close() {
+        let _guard = crate::app::session::test_guard();
+        with_runtime("cdsk66-launcher-recovery-services", |path| {
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut gui = super::this_device_tests::launcher_gui(&root);
+            let pane_id = gui.focus.unwrap();
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            let target = RecoveryServiceTarget {
+                cube_id: 193,
+                network: "mainnet".to_owned(),
+            };
+
+            let session_gen = {
+                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                else {
+                    unreachable!()
+                };
+                let mut client = crate::services::coincube::CoincubeClient::new();
+                client.set_token("synthetic-recovery-token");
+                home.connect_account.install_admitted_client(client);
+                home.connect_account.user = Some(crate::services::coincube::User {
+                    id: 7,
+                    email: "recovery@example.invalid".into(),
+                    email_verified: Some(true),
+                    display_name: None,
+                });
+                home.connect_account.step = crate::app::state::connect::ConnectFlowStep::Dashboard;
+                home.connect_account.recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "Remote Bitcoin".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+                home.connect_account.session_generation()
+            };
+
+            // Open Settings › Connect › Recovery services on Launcher, then deliver the Ready rows.
+            drop(gui.open_connect_settings(ConnectSheetSection::RecoveryServices, None, false));
+            {
+                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                else {
+                    unreachable!()
+                };
+                assert!(
+                    home.settings_recovery_services_open,
+                    "opening Settings › Connect › Recovery services must arm Launcher resolution"
+                );
+                home.connect_account.recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "Remote Bitcoin".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+            }
+
+            // Clicking a row increments recovery_open_request.
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            let stale_request = {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                home.recovery_open_request_for_test()
+            };
+            assert!(stale_request > 0);
+
+            // Leaving Recovery services invalidates the pending request.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Account,
+                ))),
+            );
+            {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                assert!(!home.settings_recovery_services_open);
+                assert_ne!(home.recovery_open_request_for_test(), stale_request);
+            }
+
+            // Return to Recovery services, deliver Ready rows, and resolve a Remote Bitcoin cube:
+            // Launcher opens the Cubes catalog and closes Settings.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::RecoveryServices,
+                ))),
+            );
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                home.connect_account.recovery_services =
+                    RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                        target: target.clone(),
+                        name: "Remote Bitcoin".to_owned(),
+                        kit: RecoveryKitReport::Reported,
+                    }]);
+            }
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            let active_request = {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                home.recovery_open_request_for_test()
+            };
+
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::RecoveryServiceResolved {
+                        target,
+                        session_generation: session_gen,
+                        user_id: 7,
+                        request: active_request,
+                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                    }),
+                ),
+            )));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "resolving a Remote recovery cube from Settings must close Settings so the Cubes catalog is visible"
+            );
+            let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                unreachable!()
+            };
+            assert_eq!(home.active_section, home::HomeSection::Cubes);
+            assert!(!home.settings_recovery_services_open);
+        });
+    }
+
+    #[test]
+    fn settings_recovery_leave_does_not_cancel_overview_open_but_cancels_settings_open() {
+        let _guard = crate::app::session::test_guard();
+        with_runtime("cdsk66-overview-vs-settings-recovery", |path| {
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut gui = super::this_device_tests::launcher_gui(&root);
+            let pane_id = gui.focus.unwrap();
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            let target = RecoveryServiceTarget {
+                cube_id: 193,
+                network: "mainnet".to_owned(),
+            };
+            let ready_rows = || {
+                RecoveryServicesState::Ready(vec![RecoveryServiceRow {
+                    target: target.clone(),
+                    name: "Remote Bitcoin".to_owned(),
+                    kit: RecoveryKitReport::Reported,
+                }])
+            };
+
+            let session_gen = {
+                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                else {
+                    unreachable!()
+                };
+                let mut client = crate::services::coincube::CoincubeClient::new();
+                client.set_token("synthetic-recovery-token");
+                home.connect_account.install_admitted_client(client);
+                home.connect_account.user = Some(crate::services::coincube::User {
+                    id: 7,
+                    email: "recovery@example.invalid".into(),
+                    email_verified: Some(true),
+                    display_name: None,
+                });
+                home.connect_account.step = crate::app::state::connect::ConnectFlowStep::Dashboard;
+                home.active_section =
+                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview);
+                home.connect_account.recovery_services = ready_rows();
+                home.connect_account.session_generation()
+            };
+
+            // 1. Start a recovery open from Launcher Connect Overview.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::View(home::ViewMessage::ConnectAccount(
+                        ConnectAccountMessage::OpenRecoveryService(target.clone()),
+                    ))),
+                ),
+            )));
+            let overview_request = {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                home.recovery_open_request_for_test()
+            };
+            assert!(overview_request > 0);
+
+            // Open Settings › Connect › Recovery services, switch to Account, return,
+            // and close Settings (Close/Esc). None of these may cancel the Overview open.
+            drop(gui.open_connect_settings(ConnectSheetSection::RecoveryServices, None, false));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Account,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::RecoveryServices,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::Close)));
+            assert!(gui.settings.sheet.is_none());
+
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                assert!(!home.settings_recovery_services_open);
+                assert_eq!(
+                    home.recovery_open_request_for_test(),
+                    overview_request,
+                    "leaving Settings › Connect › Recovery services must not invalidate an Overview recovery open"
+                );
+                home.connect_account.recovery_services = ready_rows();
+            }
+
+            // The in-flight Overview open still resolves and navigates to the Cubes catalog.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::RecoveryServiceResolved {
+                        target: target.clone(),
+                        session_generation: session_gen,
+                        user_id: 7,
+                        request: overview_request,
+                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                    }),
+                ),
+            )));
+            {
+                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                else {
+                    unreachable!()
+                };
+                assert_eq!(home.active_section, home::HomeSection::Cubes);
+                // Return Launcher to Overview for part 2.
+                home.active_section =
+                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview);
+                home.connect_account.recovery_services = ready_rows();
+            }
+
+            // 2. Start a recovery open from Settings › Connect › Recovery services while
+            // Overview is active underneath; closing Settings must invalidate it.
+            drop(gui.open_connect_settings(ConnectSheetSection::RecoveryServices, None, false));
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                home.connect_account.recovery_services = ready_rows();
+            }
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::OpenRecoveryService(
+                    target.clone(),
+                )),
+            ))));
+            let settings_request = {
+                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                    unreachable!()
+                };
+                home.recovery_open_request_for_test()
+            };
+            assert!(settings_request > overview_request);
+
+            drop(gui.update(Message::SettingsSheet(super::Message::Close)));
+            assert!(gui.settings.sheet.is_none());
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                assert_ne!(
+                    home.recovery_open_request_for_test(),
+                    settings_request,
+                    "closing Settings › Connect › Recovery services must invalidate a Settings-originated recovery open even when Overview is active underneath"
+                );
+                home.connect_account.recovery_services = ready_rows();
+            }
+
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::RecoveryServiceResolved {
+                        target,
+                        session_generation: session_gen,
+                        user_id: 7,
+                        request: settings_request,
+                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                    }),
+                ),
+            )));
+            let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
+                unreachable!()
+            };
+            assert_eq!(
+                home.active_section,
+                home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+                "invalidated Settings-originated recovery open must not resolve on Overview"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod inline_confirm_tests {
+    use super::*;
+    use crate::app::{
+        local_mcp,
+        local_switch::RunningScan,
+        view::{
+            Message as ViewMessage, NodeSettingsMessage, SettingsMessage, SparkSettingsMessage,
+        },
+    };
+    use crate::dir::CoincubeDirectory;
+    use crate::gui::{pane, tab, Config, GlobalCache, Message, ZoomState, GUI};
+    use crate::node::bitcoind::NodeFlavor;
+
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let _guard = rt.enter();
+                let path = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                body(&path);
+                std::fs::remove_dir_all(&path).ok();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn gui_with_app(
+        path: &std::path::Path,
+        app: crate::app::App,
+    ) -> (GUI, iced::widget::pane_grid::Pane) {
+        let pane = pane::Pane::new_with_tab(tab::State::App(app));
+        let (panes, pane_id) = iced::widget::pane_grid::State::new(pane);
+        let gui = GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(CoincubeDirectory::new(path.to_path_buf()), None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            settings: Default::default(),
+            preferences: super::super::unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: super::super::worldview::Sharing::default(),
+        };
+        (gui, pane_id)
+    }
+
+    fn rendered_texts<'a, M>(mut element: Element<'a, M>) -> Vec<String> {
+        use iced::advanced::widget::operation::Operation;
+        use iced::advanced::{layout, renderer::Headless, widget::Tree, Layout};
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            font::REGULAR,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1440.0, 900.0)),
+        );
+        #[derive(Default)]
+        struct CollectText(Vec<String>);
+        impl Operation for CollectText {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, _bounds: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let mut texts = CollectText::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    fn press_escape(gui: &mut GUI) {
+        drop(gui.update(Message::KeyPressed(crate::gui::Key::Escape)));
+    }
+
+    fn send_settings_app(gui: &mut GUI, view_msg: ViewMessage) {
+        use iced::futures::StreamExt;
+        let task = gui.update(Message::SettingsSheet(super::Message::App(view_msg)));
+        let actions: Vec<_> = iced::futures::executor::block_on(async {
+            match iced_runtime::task::into_stream(task) {
+                Some(stream) => stream.collect::<Vec<_>>().await,
+                None => Vec::new(),
+            }
+        });
+        for action in actions {
+            if let iced_runtime::Action::Output(msg) = action {
+                drop(gui.update(msg));
+            }
+        }
+    }
+
+    #[test]
+    fn node_flavor_switch_confirm_renders_inline() {
+        with_runtime("cdsk67-node-flavor-inline", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Node,
+                ))),
+            );
+
+            // Set managed bitcoind + pending flavor switch on the mounted BitcoindSettingsState.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                let node = app
+                    .vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .expect("Vault › Node mounts BitcoindSettingsState");
+                node.enable_managed_bitcoind_for_tests(NodeFlavor::Core);
+                node.set_pending_flavor_switch_for_tests(Some(NodeFlavor::Knots));
+                assert!(matches!(
+                    app.settings_sheet_escape_intent(Area::Vault, Section::Node),
+                    Some(ViewMessage::Settings(SettingsMessage::NodeSettings(
+                        NodeSettingsMessage::CancelFlavorSwitch
+                    )))
+                ));
+            }
+
+            let texts = rendered_texts(gui.view());
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Switch node software to Bitcoin Knots?"),
+                "flavor switch confirm must render inline inside Settings › Vault › Node: {:?}",
+                texts
+            );
+            assert!(
+                texts.iter().any(|t| t == "Cancel") && texts.iter().any(|t| t == "Switch"),
+                "inline flavor switch confirm must expose Cancel and Switch buttons: {:?}",
+                texts
+            );
+
+            // Collapsing "Advanced node settings" clears the pending flavor switch.
+            send_settings_app(
+                &mut gui,
+                ViewMessage::Settings(SettingsMessage::NodeSettings(
+                    NodeSettingsMessage::NodeAdvancedToggled,
+                )),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(
+                    app.settings_sheet_escape_intent(Area::Vault, Section::Node)
+                        .is_none(),
+                    "collapsing Advanced node settings must clear pending flavor switch"
+                );
+            }
+            let after_collapse = rendered_texts(gui.view());
+            assert!(
+                !after_collapse
+                    .iter()
+                    .any(|t| t == "Switch node software to Bitcoin Knots?"),
+                "collapsed Advanced section must not render the flavor switch confirm"
+            );
+
+            // Re-arm and verify leaving Vault › Node also interrupts it.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .unwrap()
+                    .set_pending_flavor_switch_for_tests(Some(NodeFlavor::Knots));
+            }
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::VaultDataExports,
+                ))),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Vault, Section::Node)
+                    .is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn node_scan_discard_confirm_renders_inline() {
+        with_runtime("cdsk67-node-scan-discard-inline", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Node,
+                ))),
+            );
+
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                let node = app
+                    .vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .expect("Vault › Node mounts BitcoindSettingsState");
+                node.set_pending_scan_discard_for_tests(Some(RunningScan::WalletSync));
+            }
+
+            let texts = rendered_texts(gui.view());
+            assert!(
+                texts.iter().any(|t| t == "Your Vault is still scanning"),
+                "scan discard confirm must render inline inside Settings › Vault › Node"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Keep scanning")
+                    && texts.iter().any(|t| t == "Switch anyway"),
+                "inline scan discard confirm must expose both actions"
+            );
+        });
+    }
+
+    #[test]
+    fn spark_auto_convert_off_confirm_renders_inline_under_row() {
+        with_runtime("cdsk67-spark-auto-convert-inline", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Spark,
+                ))),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::BridgeReachable {
+                    recoverable_funds_sats: 0,
+                }),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::UserSettingsLoaded(
+                    coincube_spark_protocol::GetUserSettingsOk {
+                        private_mode_enabled: false,
+                        stable_balance_active: true,
+                    },
+                )),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::AutoConvertOffRequested),
+            );
+
+            let texts = rendered_texts(gui.view());
+            let auto_idx = texts
+                .iter()
+                .position(|t| t == "Auto-convert received bitcoin")
+                .expect("Auto-convert row");
+            let confirm_idx = texts
+                .iter()
+                .position(|t| t == "Turn off auto-convert?")
+                .expect("inline auto-convert off confirm");
+            let pay_from_idx = texts
+                .iter()
+                .position(|t| t == "Pay from USDB when bitcoin runs short")
+                .expect("Pay from USDB row");
+            assert!(
+                auto_idx < confirm_idx && confirm_idx < pay_from_idx,
+                "Spark confirm must sit directly under Auto-convert received bitcoin"
+            );
+
+            // Leaving Balances & conversion clears confirm_off.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::SparkConnections,
+                ))),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(!app.spark_settings_for_tests().confirm_off_for_tests());
+            }
+        });
+    }
+
+    #[test]
+    fn ai_access_revoke_confirm_renders_inline_under_client_row() {
+        let _ai_access = crate::feature_flags::test_override::ai_access(true);
+        with_runtime("cdsk67-ai-access-revoke-inline", |path| {
+            std::fs::create_dir_all(path.join("bitcoin")).unwrap();
+            let (mut app, wallet) = crate::app::shell_tests::bitcoin_app(path);
+            let cube_id = app.cube_settings().id.clone();
+            let client_id = app.local_mcp_mut_for_tests().seed_client_for_tests(
+                path,
+                &wallet,
+                &cube_id,
+                "Inline client",
+            );
+            app.cache_mut().ai_access_server_enabled = true;
+
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::AiAccess,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.cache_mut().ai_access_server_enabled = true;
+            }
+            send_settings_app(
+                &mut gui,
+                ViewMessage::LocalMcp(local_mcp::Message::RequestRevokePair(client_id.clone())),
+            );
+
+            let texts = rendered_texts(gui.view());
+            let client_idx = texts
+                .iter()
+                .position(|t| t == "Inline client")
+                .expect("paired client row");
+            let confirm_idx = texts
+                .iter()
+                .position(|t| t == "Revoke this client's access?")
+                .expect("inline revoke confirm");
+            assert!(
+                confirm_idx > client_idx,
+                "AI access revoke confirm must render inline under its paired client row"
+            );
+
+            // Clicking "Close" on the managed client row closes both the row and pending revoke.
+            send_settings_app(
+                &mut gui,
+                ViewMessage::LocalMcp(local_mcp::Message::ManageClient(client_id.clone())),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(
+                    app.settings_sheet_escape_intent(Area::Cube, Section::AiAccess)
+                        .is_none(),
+                    "closing the client row must clear the inline revoke confirm"
+                );
+            }
+            let texts_after_close = rendered_texts(gui.view());
+            assert!(
+                !texts_after_close
+                    .iter()
+                    .any(|t| t == "Revoke this client's access?"),
+                "revoke confirm must disappear after clicking Close"
+            );
+
+            // Re-open revoke confirm, then press Escape: closes confirm first, Settings second.
+            send_settings_app(
+                &mut gui,
+                ViewMessage::LocalMcp(local_mcp::Message::RequestRevokePair(client_id.clone())),
+            );
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_some(),
+                "first Escape in AI access must close the inline revoke confirm without closing Settings"
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Cube, Section::AiAccess)
+                    .is_none());
+            }
+
+            // Re-open and verify leaving AI access clears pending revoke.
+            send_settings_app(
+                &mut gui,
+                ViewMessage::LocalMcp(local_mcp::Message::RequestRevokePair(client_id)),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::DisplayAppearance,
+                ))),
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Cube, Section::AiAccess)
+                    .is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn escape_closes_an_open_confirm_before_settings() {
+        with_runtime("cdsk67-escape-confirm-before-settings", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            // 1. Spark auto-convert off confirm: first Esc closes confirm, second closes Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Spark,
+                ))),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::UserSettingsLoaded(
+                    coincube_spark_protocol::GetUserSettingsOk {
+                        private_mode_enabled: false,
+                        stable_balance_active: true,
+                    },
+                )),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::SparkSettings(SparkSettingsMessage::AutoConvertOffRequested),
+            );
+
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_some(),
+                "first Escape must close the open confirm without closing Settings"
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(!app.spark_settings_for_tests().confirm_off_for_tests());
+            }
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "second Escape must close Settings once no confirm is open"
+            );
+
+            // 2. Vault › Node scan-discard confirm: first Esc closes confirm, second closes Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Node,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .unwrap()
+                    .set_pending_scan_discard_for_tests(Some(RunningScan::Rescan));
+            }
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_some());
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Vault, Section::Node)
+                    .is_none());
+            }
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_none());
+
+            // 3. Cube › Payment checks off confirm: first Esc closes confirm, second closes Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Cube,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::PaymentChecks,
+                ))),
+            );
+            send_settings_app(
+                &mut gui,
+                ViewMessage::Settings(SettingsMessage::AskRecipientChecksOff),
+            );
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_some());
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Cube, Section::PaymentChecks)
+                    .is_none());
+            }
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_none());
+
+            // 4. Vault › Mobile pending remove phone: first Esc cancels, second closes Settings.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Mobile,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.vault_settings_mut_for_tests()
+                    .and_then(|v| v.local_signing_mut_for_tests())
+                    .expect("Vault › Mobile mounts LocalSigningState")
+                    .pending_remove_phone = Some("deadbeef".to_owned());
+            }
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_some(),
+                "first Escape in Vault › Mobile must close the remove-phone confirm"
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app
+                    .settings_sheet_escape_intent(Area::Vault, Section::Mobile)
+                    .is_none());
+            }
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_none());
+
+            // 5. Stale/unfocused origin: Escape clears the stale sheet without dispatching
+            // into the unfocused tab's confirm state.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::Node,
+                ))),
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .unwrap()
+                    .set_pending_scan_discard_for_tests(Some(RunningScan::Rescan));
+            }
+            let (other_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let pane = gui.panes.get_mut(pane_id).unwrap();
+            pane.tabs
+                .push(tab::Tab::new(99, tab::State::App(other_app)));
+            pane.focused_tab = 1;
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "stale Settings sheet on an unfocused tab must be cleared on Escape"
+            );
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(
+                    app.settings_sheet_menu_for_tests().is_none(),
+                    "clearing the stale sheet must leave the unfocused tab's settings sheet cleanly"
+                );
+                assert!(
+                    app.settings_sheet_escape_intent(Area::Vault, Section::Node)
+                        .is_none(),
+                    "leaving the stale sheet must interrupt the unfocused tab's pending confirm"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn escape_cancels_inline_confirms_on_full_page_settings_routes_when_sheet_closed() {
+        use crate::app::menu::{
+            CubeSettingsOption, CubeSubMenu, Menu, SettingsOption, SparkSettingsOption,
+            SparkSubMenu, VaultSubMenu,
+        };
+        use crate::app::Message as AppMessage;
+        with_runtime("cdsk67-full-page-escape", |path| {
+            let _ai_access = crate::feature_flags::test_override::ai_access(true);
+            std::fs::create_dir_all(path.join("bitcoin")).unwrap();
+            let (mut app, wallet) = crate::app::shell_tests::bitcoin_app(path);
+            let cube_id = app.cube_settings().id.clone();
+            let paired_id = app.local_mcp_mut_for_tests().seed_client_for_tests(
+                path,
+                &wallet,
+                &cube_id,
+                "Full-page client",
+            );
+            app.cache_mut().ai_access_server_enabled = true;
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            assert!(gui.settings.sheet.is_none());
+
+            // 1. Vault › Node full page: Escape cancels pending scan discard, then flavor switch,
+            // with innermost shell disclosure taking precedence first.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::Menu(Menu::Vault(
+                        VaultSubMenu::Settings(Some(SettingsOption::Node)),
+                    )))),
+                ),
+            )));
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                let node = app
+                    .vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .expect("Vault › Node mounts BitcoindSettingsState");
+                node.enable_managed_bitcoind_for_tests(NodeFlavor::Core);
+                node.set_pending_scan_discard_for_tests(Some(RunningScan::WalletSync));
+                node.set_pending_flavor_switch_for_tests(Some(NodeFlavor::Knots));
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::Settings(SettingsMessage::NodeSettings(
+                        NodeSettingsMessage::CancelSwitchDiscardingScan
+                    )))
+                ));
+                // Innermost shell disclosure takes precedence over the page confirm.
+                app.cache_mut().cube_switcher_open = true;
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::ToggleCubeSwitcher)
+                ));
+            }
+            press_escape(&mut gui);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(!app.cache().cube_switcher_open);
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::Settings(SettingsMessage::NodeSettings(
+                        NodeSettingsMessage::CancelSwitchDiscardingScan
+                    )))
+                ));
+            }
+            press_escape(&mut gui);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::Settings(SettingsMessage::NodeSettings(
+                        NodeSettingsMessage::CancelFlavorSwitch
+                    )))
+                ));
+            }
+            press_escape(&mut gui);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app.shell_escape_intent().is_none());
+            }
+
+            // 2. Spark › Balances & conversion full page (both `Some(General)` and `None`):
+            // Escape cancels "Turn off auto-convert?".
+            for route in [
+                Menu::Spark(SparkSubMenu::Settings(Some(SparkSettingsOption::General))),
+                Menu::Spark(SparkSubMenu::Settings(None)),
+            ] {
+                drop(gui.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(
+                        tab_id,
+                        tab::Message::Run(AppMessage::View(ViewMessage::Menu(route))),
+                    ),
+                )));
+                for msg in [
+                    ViewMessage::SparkSettings(SparkSettingsMessage::BridgeReachable {
+                        recoverable_funds_sats: 0,
+                    }),
+                    ViewMessage::SparkSettings(SparkSettingsMessage::UserSettingsLoaded(
+                        coincube_spark_protocol::GetUserSettingsOk {
+                            private_mode_enabled: false,
+                            stable_balance_active: true,
+                        },
+                    )),
+                    ViewMessage::SparkSettings(SparkSettingsMessage::AutoConvertOffRequested),
+                ] {
+                    drop(gui.update(Message::Pane(
+                        pane_id,
+                        pane::Message::tab(tab_id, tab::Message::Run(AppMessage::View(msg))),
+                    )));
+                }
+                if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                    assert!(app.spark_settings_for_tests().confirm_off_for_tests());
+                    assert!(matches!(
+                        app.shell_escape_intent(),
+                        Some(ViewMessage::SparkSettings(
+                            SparkSettingsMessage::AutoConvertOffCancelled
+                        ))
+                    ));
+                }
+                press_escape(&mut gui);
+                if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                    assert!(!app.spark_settings_for_tests().confirm_off_for_tests());
+                    assert!(app.shell_escape_intent().is_none());
+                }
+            }
+
+            // 3. Cube › AI access full page: Escape cancels pending revoke and leaves other
+            // routes untouched when not on AI access.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.cache_mut().ai_access_server_enabled = true;
+            }
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::Menu(Menu::Cube(
+                        CubeSubMenu::Settings(CubeSettingsOption::AiAccess),
+                    )))),
+                ),
+            )));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::LocalMcp(
+                        local_mcp::Message::RequestRevokePair(paired_id.clone()),
+                    ))),
+                ),
+            )));
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::LocalMcp(local_mcp::Message::CancelRevokePair))
+                ));
+            }
+            press_escape(&mut gui);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app.shell_escape_intent().is_none());
+            }
+
+            // On a non-settings route (Overview), Escape must not cancel a stale confirm.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::LocalMcp(
+                        local_mcp::Message::RequestRevokePair(paired_id),
+                    ))),
+                ),
+            )));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::Menu(Menu::Cube(
+                        CubeSubMenu::Overview,
+                    )))),
+                ),
+            )));
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app.shell_escape_intent().is_none());
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod own_screen_flow_tests {
+    use super::*;
+    use crate::app::{
+        menu::{CubeSubMenu, Menu},
+        state::settings::{general::BackupSeedState, recovery_kit::RecoveryKitState},
+        view::{
+            BackupWalletMessage, ConnectAccountMessage, Message as ViewMessage, RecoveryKitMessage,
+            RecoveryKitMode, SettingsMessage, VaultDescriptorMessage,
+        },
+        Message as AppMessage,
+    };
+    use crate::dir::CoincubeDirectory;
+    use crate::export::ImportExportMessage;
+    use crate::gui::{pane, tab, Config, GlobalCache, Message, ZoomState, GUI};
+    use crate::services::coincube::{
+        BillingCycle, ConnectPlan, PlanEntitlements, PlanStatus, PlanTier, RecoveryKitStatus,
+    };
+
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let _guard = rt.enter();
+                let path = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                body(&path);
+                std::fs::remove_dir_all(&path).ok();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn gui_with_app(
+        path: &std::path::Path,
+        app: crate::app::App,
+    ) -> (GUI, iced::widget::pane_grid::Pane) {
+        let pane = pane::Pane::new_with_tab(tab::State::App(app));
+        let (panes, pane_id) = iced::widget::pane_grid::State::new(pane);
+        let gui = GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(CoincubeDirectory::new(path.to_path_buf()), None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            settings: Default::default(),
+            preferences: super::super::unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: super::super::worldview::Sharing::default(),
+        };
+        (gui, pane_id)
+    }
+
+    fn rendered_texts<'a, M>(mut element: Element<'a, M>) -> Vec<String> {
+        use iced::advanced::widget::operation::Operation;
+        use iced::advanced::{layout, renderer::Headless, widget::Tree, Layout};
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            font::REGULAR,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1440.0, 900.0)),
+        );
+        #[derive(Default)]
+        struct CollectText(Vec<String>);
+        impl Operation for CollectText {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, _bounds: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let mut texts = CollectText::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    fn press_escape(gui: &mut GUI) {
+        drop(gui.update(Message::KeyPressed(crate::gui::Key::Escape)));
+    }
+
+    fn send_app_view(gui: &mut GUI, pane_id: iced::widget::pane_grid::Pane, view_msg: ViewMessage) {
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(tab_id, tab::Message::Run(AppMessage::View(view_msg))),
+        )));
+    }
+
+    fn drain_task_into_gui(gui: &mut GUI, task: iced::Task<Message>) {
+        use iced::futures::StreamExt;
+        let actions: Vec<_> = iced::futures::executor::block_on(async {
+            match iced_runtime::task::into_stream(task) {
+                Some(stream) => stream.collect::<Vec<_>>().await,
+                None => Vec::new(),
+            }
+        });
+        for action in actions {
+            if let iced_runtime::Action::Output(msg) = action {
+                drop(gui.update(msg));
+            }
+        }
+    }
+
+    fn signed_in_connect_account(acct: &mut ConnectAccountPanel) {
+        let mut client = crate::services::coincube::CoincubeClient::new();
+        client.set_token("synthetic-plan-token");
+        acct.install_admitted_client(client);
+        acct.user = Some(crate::services::coincube::User {
+            id: 7,
+            email: "plans@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        acct.step = ConnectFlowStep::Dashboard;
+        acct.plan = Some(ConnectPlan {
+            plan: PlanTier::Pro,
+            status: PlanStatus::Active,
+            renewal_at: None,
+            entitlements: PlanEntitlements::default(),
+            billing_cycle: Some(BillingCycle::Annual),
+            plan_provenance: None,
+            pending_plan: None,
+            pending_plan_at: None,
+            pending_billing_cycle: None,
+            payment_method: None,
+            auto_renew: Some(true),
+            next_charge_at: None,
+            next_charge_amount: None,
+            grace_ends_at: None,
+        });
+    }
+
+    #[test]
+    fn recovery_kit_runs_on_own_screen_and_returns_to_backup_protection() {
+        with_runtime("cdsk68-recovery-kit", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
+            app.cache_mut().connect_authenticated = true;
+            app.cache_mut().current_cube_server_id = Some(42);
+            app.global_settings_mut_for_tests().recovery_kit.status = Some(RecoveryKitStatus {
+                has_recovery_kit: false,
+                has_encrypted_seed: false,
+                has_encrypted_wallet_descriptor: false,
+                encryption_scheme: String::new(),
+                created_at: None,
+                updated_at: None,
+                owner_self: None,
+            });
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            // Open Settings › Cube › Backup & protection.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::BackupProtection
+            );
+
+            // Start Recovery Kit wizard: Settings closes and remembers Backup & protection.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(
+                    RecoveryKitMode::Create,
+                ))),
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Recovery Kit wizard must close the Settings sheet"
+            );
+            let target = gui
+                .settings
+                .return_target
+                .as_ref()
+                .expect("return target saved");
+            assert_eq!(target.area, Area::Cube);
+            assert_eq!(target.section, Section::BackupProtection);
+            assert_eq!(target.flow, OwnScreenFlow::RecoveryKit);
+
+            // Settings shortcut is blocked while the own-screen flow is active.
+            drop(gui.update(Message::KeyPressed(crate::gui::Key::Settings)));
+            assert!(gui.settings.sheet.is_none());
+
+            // Pressing Escape cancels PIN entry and returns to Settings › Cube › Backup & protection.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from Recovery Kit must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+            assert!(gui.settings.return_target.is_none());
+
+            // Start again, move to Removing (Esc must be ignored), then Completed → DismissCompleted reopens.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(
+                    RecoveryKitMode::Create,
+                ))),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.global_settings_mut_for_tests().recovery_kit.flow = RecoveryKitState::Removing;
+            }
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Escape during Removing must not cancel or reopen Settings"
+            );
+
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.global_settings_mut_for_tests().recovery_kit.flow =
+                    RecoveryKitState::Completed {
+                        updated_at: "2026-12-11T00:00:00Z".into(),
+                        now_has_seed: true,
+                        now_has_descriptor: false,
+                    };
+            }
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(
+                    RecoveryKitMessage::DismissCompleted,
+                )),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("DismissCompleted must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn recovery_phrase_runs_on_own_screen_and_returns_to_backup_protection() {
+        with_runtime("cdsk68-recovery-phrase", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::BackupMasterSeed(
+                    BackupWalletMessage::Start,
+                )),
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Recovery phrase must close Settings"
+            );
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::RecoveryPhrase
+            );
+
+            // Cancel via Escape returns to Settings › Cube › Backup & protection.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from recovery phrase must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+
+            // Done path: Complete from Completed returns to Settings › Cube › Backup & protection.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::BackupMasterSeed(
+                    BackupWalletMessage::Start,
+                )),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                let datadir = CoincubeDirectory::new(path.to_path_buf());
+                app.global_settings_mut_for_tests()
+                    .set_backup_state_for_tests(&datadir, BackupSeedState::Completed);
+            }
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::BackupMasterSeed(
+                    BackupWalletMessage::Complete,
+                )),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Complete must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn vault_descriptor_runs_on_own_screen_and_returns_to_backup_protection() {
+        with_runtime("cdsk68-vault-descriptor", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Start,
+                )),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::VaultDescriptor
+            );
+
+            // Escape closes Vault descriptor and reopens Settings › Cube › Backup & protection.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from Vault descriptor must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+
+            // Start → Show → Close (done) also returns to Backup & protection.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Start,
+                )),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Show,
+                )),
+            );
+            assert!(gui.settings.sheet.is_none());
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Close,
+                )),
+            );
+            let sheet = gui.settings.sheet.as_ref().expect("Close reopens Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn vault_wallet_copy_review_export_and_register_run_on_own_screen_and_return() {
+        with_runtime("cdsk68-vault-wallet-flows", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            // 1. Descriptor copy review: ToggleWalletExpert stays in Settings, ReviewDescriptorCopy leaves.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::WalletSigners
+            );
+            let toggle = gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ToggleWalletExpert),
+            )));
+            drain_task_into_gui(&mut gui, toggle);
+            assert!(
+                gui.settings.sheet.is_some(),
+                "ToggleWalletExpert must stay inside Settings"
+            );
+
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewDescriptorCopy),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::DescriptorCopyReview
+            );
+
+            // Esc cancels copy review and returns to Vault › Wallet & signers.
+            press_escape(&mut gui);
+            let sheet = gui.settings.sheet.as_ref().expect("Esc reopens Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::WalletSigners);
+
+            // 2. ConfirmDescriptorCopy (done) also returns to Vault › Wallet & signers.
+            let toggle = gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ToggleWalletExpert),
+            )));
+            drain_task_into_gui(&mut gui, toggle);
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewDescriptorCopy),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::ConfirmDescriptorCopy),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Confirm reopens Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::WalletSigners);
+
+            // 3. ExportEncryptedDescriptor opens on its own screen; cancelled file dialog
+            // Path(None) (even without daemon) closes cleanly and reopens Vault › Wallet & signers.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ExportEncryptedDescriptor),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::WalletDescriptorExport
+            );
+            // Backdrop Close while still in Init (can_close() == false) must NOT dismiss the modal.
+            send_app_view(&mut gui, pane_id, ViewMessage::Close);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "view::Message::Close must respect VaultExportModal::can_close()"
+            );
+            // Cancelled file dialog Path(None) exits cleanly and reopens Settings.
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::ImportExport(ImportExportMessage::Path(None)),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("cancelled file dialog Path(None) must reopen Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::WalletSigners);
+
+            // 4. RegisterWallet opens on its own screen; Esc & Close both return to Vault › Wallet & signers.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RegisterWallet),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::RegisterWallet
+            );
+            // Top-bar Connect pill and sidebar backup link must be blocked while own-screen flow is active.
+            send_app_view(&mut gui, pane_id, ViewMessage::OpenConnectSignIn);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "OpenConnectSignIn must not override an active own-screen flow"
+            );
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Menu(Menu::Cube(CubeSubMenu::Settings(
+                    crate::app::menu::CubeSettingsOption::Recovery,
+                ))),
+            );
+            assert!(
+                gui.settings.sheet.is_none(),
+                "sidebar Backup & protection must not override an active own-screen flow"
+            );
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from RegisterWallet reopens Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::WalletSigners);
+        });
+    }
+
+    #[test]
+    fn vault_plaintext_export_review_and_modal_handoff_return_to_data_exports() {
+        with_runtime("cdsk68-vault-data-exports", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::VaultDataExports,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::VaultDataExports
+            );
+
+            // ReviewPlaintextDescriptorExport suspends Settings.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewPlaintextDescriptorExport),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::VaultImportExport
+            );
+
+            // Escape cancels plaintext review and returns to Vault › Data & exports.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from plaintext review reopens Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::VaultDataExports);
+
+            // Confirm handoff: Review → ExportPlaintextDescriptor keeps Settings closed
+            // across review → export modal, then ImportExportMessage::Close reopens Settings.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewPlaintextDescriptorExport),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::ExportPlaintextDescriptor),
+            );
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Settings must stay closed across Review → VaultExportModal handoff"
+            );
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::ImportExport(ImportExportMessage::Close),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Closing VaultExportModal must reopen Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::VaultDataExports);
+        });
+    }
+
+    #[test]
+    fn connect_plan_chooser_runs_on_own_screen_from_launcher_and_cube_and_returns() {
+        let _guard = crate::app::session::test_guard();
+        with_runtime("cdsk68-connect-plan-chooser", |path| {
+            // 1. Launcher origin.
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut gui = super::this_device_tests::launcher_gui(&root);
+            let pane_id = gui.focus.unwrap();
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                signed_in_connect_account(&mut home.connect_account);
+            }
+
+            drop(gui.open_connect_settings(ConnectSheetSection::PlanBilling, None, false));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Connect);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::PlanBilling
+            );
+
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::ComparePlans(true)),
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "ComparePlans(true) must close Settings and run on its own screen"
+            );
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::ConnectPlanChooser
+            );
+            let texts = rendered_texts(gui.view());
+            assert!(
+                !texts.iter().any(|t| t == "This device"),
+                "own-screen plan chooser must not render the Settings chrome"
+            );
+
+            // Transition to ReviewPlanChange keeps Settings closed.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(crate::home::Message::View(
+                        crate::home::ViewMessage::ConnectSheetAccount(
+                            ConnectAccountMessage::ReviewPlanChange(PlanTier::Estate),
+                        ),
+                    )),
+                ),
+            )));
+            assert!(gui.settings.sheet.is_none());
+
+            // Escape dismisses leavable review/checkout and reopens Settings › Connect › Plan & billing.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from plan chooser must reopen Settings");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::PlanBilling);
+
+            // 2. Cube origin.
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            signed_in_connect_account(app.connect_sheet_account_mut());
+            app.cache_mut().connect_authenticated = true;
+            let (mut cube_gui, cube_pane) = gui_with_app(path, app);
+
+            drop(cube_gui.open_connect_settings(ConnectSheetSection::PlanBilling, None, false));
+            drop(
+                cube_gui.update(Message::SettingsSheet(super::Message::Connect(
+                    ConnectSheetMessage::Account(ConnectAccountMessage::ComparePlans(true)),
+                ))),
+            );
+            assert!(cube_gui.settings.sheet.is_none());
+            assert_eq!(
+                cube_gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::ConnectPlanChooser
+            );
+            send_app_view(
+                &mut cube_gui,
+                cube_pane,
+                ViewMessage::ConnectAccount(ConnectAccountMessage::ComparePlans(false)),
+            );
+            let sheet = cube_gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("ComparePlans(false) on Cube must reopen Settings");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::PlanBilling);
+        });
+    }
+
+    #[test]
+    fn navigation_tab_switch_and_sign_out_clear_return_target_without_reopening() {
+        let _guard = crate::app::session::test_guard();
+        with_runtime("cdsk68-clear-return-target", |path| {
+            // 1. Sidebar navigation away during Vault descriptor clears return_target and never reopens Settings.
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Start,
+                )),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert!(gui.settings.return_target.is_some());
+
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Menu(Menu::Cube(CubeSubMenu::Overview)),
+            );
+            assert!(
+                gui.settings.sheet.is_none(),
+                "explicit navigation away must not reopen Settings"
+            );
+            assert!(gui.settings.return_target.is_none());
+
+            // 2. Switching focused tab clears return_target and interrupts the old tab's flow.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Start,
+                )),
+            ))));
+            let (other_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let pane = gui.panes.get_mut(pane_id).unwrap();
+            pane.tabs
+                .push(tab::Tab::new(99, tab::State::App(other_app)));
+            pane.focused_tab = 1;
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_none());
+            assert!(gui.settings.return_target.is_none());
+
+            // 3. Connect sign-out during plan chooser clears return_target without reopening Settings.
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut launcher = super::this_device_tests::launcher_gui(&root);
+            let lpane = launcher.focus.unwrap();
+            let ltab = launcher.panes.get(lpane).unwrap().tabs[0].id;
+            if let tab::State::Home(home) =
+                &mut launcher.panes.get_mut(lpane).unwrap().tabs[0].state
+            {
+                signed_in_connect_account(&mut home.connect_account);
+            }
+            drop(launcher.open_connect_settings(ConnectSheetSection::PlanBilling, None, false));
+            drop(
+                launcher.update(Message::SettingsSheet(super::Message::Connect(
+                    ConnectSheetMessage::Account(ConnectAccountMessage::ComparePlans(true)),
+                ))),
+            );
+            assert!(launcher.settings.sheet.is_none());
+            assert!(launcher.settings.return_target.is_some());
+
+            drop(launcher.update(Message::Pane(
+                lpane,
+                pane::Message::tab(
+                    ltab,
+                    tab::Message::Launch(crate::home::Message::View(
+                        crate::home::ViewMessage::ConnectSheetAccount(
+                            ConnectAccountMessage::LogOut,
+                        ),
+                    )),
+                ),
+            )));
+            assert!(
+                launcher.settings.sheet.is_none(),
+                "logging out during plan chooser must not reopen Settings"
+            );
+            assert!(launcher.settings.return_target.is_none());
+        });
+    }
+
+    #[test]
+    fn in_flight_recovery_kit_never_hijacks_other_cube_sections_and_resumes_on_backup() {
+        with_runtime("cdsk68-in-flight-recovery-kit-resume", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
+            app.cache_mut().connect_authenticated = true;
+            app.cache_mut().current_cube_server_id = Some(42);
+            app.global_settings_mut_for_tests().recovery_kit.status = Some(RecoveryKitStatus {
+                has_recovery_kit: false,
+                has_encrypted_seed: false,
+                has_encrypted_wallet_descriptor: false,
+                encryption_scheme: String::new(),
+                created_at: None,
+                updated_at: None,
+                owner_self: None,
+            });
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(
+                    RecoveryKitMode::Create,
+                ))),
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "RecoveryKit Start must suspend Settings"
+            );
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.global_settings_mut_for_tests().recovery_kit.flow = RecoveryKitState::Removing;
+            }
+
+            // User clicks sidebar Overview while Removing is in flight: flow stays alive
+            // for server safety, return_target clears.
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Menu(Menu::Cube(CubeSubMenu::Overview)),
+            );
+            assert!(gui.settings.sheet.is_none());
+            assert!(gui.settings.return_target.is_none());
+
+            // Opening Settings on Display & appearance must NOT be hijacked by Removing.
+            drop(gui.open_settings_sheet_at_section(
+                None,
+                Some(Area::Cube),
+                Some(Section::DisplayAppearance),
+            ));
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Display & appearance must remain open");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::DisplayAppearance);
+            let texts = rendered_texts(gui.view());
+            assert!(
+                texts.iter().any(|t| t == "Cube name"),
+                "Display & appearance must show its own content instead of Recovery Kit"
+            );
+
+            // Navigating to Backup & protection resumes the active Recovery Kit on its own screen.
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            assert!(
+                gui.settings.sheet.is_none(),
+                "entering Backup & protection while Recovery Kit is active must resume it on its own screen"
+            );
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::RecoveryKit
+            );
+        });
+    }
+
+    #[test]
+    fn backgrounded_in_flight_recovery_kit_allows_activity_back_and_vault_own_screen_flows() {
+        with_runtime("cdsk68-bg-kit-activity-and-vault-flows", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
+            app.cache_mut().connect_authenticated = true;
+            app.cache_mut().current_cube_server_id = Some(42);
+            app.global_settings_mut_for_tests().recovery_kit.status = Some(RecoveryKitStatus {
+                has_recovery_kit: false,
+                has_encrypted_seed: false,
+                has_encrypted_wallet_descriptor: false,
+                encryption_scheme: String::new(),
+                created_at: None,
+                updated_at: None,
+                owner_self: None,
+            });
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            // Start Recovery Kit and move it into an in-flight state.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(
+                    RecoveryKitMode::Create,
+                ))),
+            ))));
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.global_settings_mut_for_tests().recovery_kit.flow = RecoveryKitState::Removing;
+            }
+
+            // Sidebar navigation to Activity backgrounds the kit and clears return_target.
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Menu(Menu::Cube(CubeSubMenu::Activity)),
+            );
+            assert!(gui.settings.return_target.is_none());
+
+            // Open a Spark detail from Activity, then press Back (ViewMessage::Close).
+            let receipt = coincube_spark_protocol::PaymentSummary {
+                id: "spark-bg-kit".into(),
+                amount_sat: 12_345,
+                fees_sat: 0,
+                token_amount: None,
+                token_decimals: None,
+                token_ticker: None,
+                timestamp: 1_760_000_000,
+                status: "completed".into(),
+                direction: "receive".into(),
+                method: "lightning".into(),
+                description: Some("Synthetic receipt".into()),
+                details: Default::default(),
+            };
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::ActivityOpenDetail(
+                        crate::app::state::activity::ActivityTarget::Spark(receipt),
+                    )),
+                ),
+            )));
+            send_app_view(&mut gui, pane_id, ViewMessage::Close);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert_eq!(
+                    *app.current_menu_for_test(),
+                    Menu::Cube(CubeSubMenu::Activity),
+                    "Activity detail Back must succeed while Recovery Kit is backgrounded"
+                );
+            } else {
+                panic!("expected App tab");
+            }
+
+            // Starting a Vault own-screen flow while Recovery Kit is still Removing in the
+            // background must run and dismiss the Vault flow without being hijacked by the kit.
+            drop(gui.open_settings_sheet_at_section(
+                None,
+                Some(Area::Vault),
+                Some(Section::VaultDataExports),
+            ));
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewPlaintextDescriptorExport),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::VaultImportExport,
+                "Vault export flow must not be reported as RecoveryKit"
+            );
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from Vault export review must reopen Settings even while Recovery Kit is Removing");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::VaultDataExports);
         });
     }
 }

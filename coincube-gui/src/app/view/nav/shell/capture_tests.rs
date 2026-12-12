@@ -528,7 +528,7 @@ fn hover_capture() {
         for (name, x, y) in [
             ("eye", 1076.0, 31.0),
             ("connect", 1240.0, 31.0),
-            ("preferences", 1400.0, 31.0),
+            ("settings", 1400.0, 31.0),
             ("nav-activity", 70.0, 183.0),
             ("backup", 100.0, 822.0),
         ] {

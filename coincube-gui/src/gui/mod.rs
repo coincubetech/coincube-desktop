@@ -32,7 +32,7 @@ use crate::{
         settings::preferences::Zoom,
         state::preferences::{
             AboutPage, BalancePrivacyChrome, BeginSaveError, Operation, PreferencesNotice,
-            PreferencesOwner, SaveOutcome, SaveRequest, Section as PreferencesSection,
+            PreferencesOwner, SaveOutcome, SaveRequest,
         },
         view::{
             connect::{ConnectSheetMessage, ConnectSheetSection},
@@ -1335,16 +1335,19 @@ fn route_guarded_tab_result(
         tab::Message::OpenConnectSignIn => pane::ViewMessage::OpenConnectSignIn,
         tab::Message::OpenPlanBilling => pane::ViewMessage::OpenPlanBilling,
         tab::Message::ToggleTheme => pane::ViewMessage::ToggleTheme,
-        tab::Message::OpenAppPreferences(source) => {
-            return Message::Pane(
-                pane_id,
-                pane::Message::tab(tab_id, tab::Message::OpenAppPreferences(source)),
-            );
-        }
         tab::Message::OpenSettings(source) => {
             return Message::Pane(
                 pane_id,
                 pane::Message::tab(tab_id, tab::Message::OpenSettings(source)),
+            );
+        }
+        tab::Message::OpenSettingsSection(source, area, section) => {
+            return Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::OpenSettingsSection(source, area, section),
+                ),
             );
         }
         tab::Message::GlobalSettingsChanged => pane::ViewMessage::GlobalSettingsChanged,
@@ -1602,7 +1605,7 @@ impl GUI {
     fn seal_decoy_session_surface(&mut self, pane_id: pane_grid::Pane, tab_id: usize) {
         // Clear Settings before dropping sibling tabs so Duress disable dialogs
         // (and any active passkey step-up) are scrubbed while the tab is still present.
-        self.clear_settings_sheet();
+        self.discard_settings_sheet_for_seal();
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
             pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
@@ -1693,7 +1696,7 @@ impl GUI {
         }
         // Clear Settings before dropping sibling tabs so Duress disable dialogs
         // (and any active passkey step-up) are scrubbed while the tab is still present.
-        self.clear_settings_sheet();
+        self.discard_settings_sheet_for_seal();
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
             pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
@@ -1825,17 +1828,30 @@ impl GUI {
     }
 
     /// Mark the Launcher under an open Settings sheet so its top-bar
-    /// entry draws as current; every other Launcher draws it at rest.
+    /// entry draws as current, and mirror whether Settings › Connect ›
+    /// Recovery services is open so leaving that section invalidates any
+    /// in-flight lookup started from that Settings section.
     fn publish_preferences_sheet(&mut self) {
         let origin = self
             .settings
             .sheet
             .as_ref()
             .map(|sheet| (sheet.origin.pane, sheet.origin.tab_id));
+        let recovery_origin = self
+            .settings
+            .sheet
+            .as_ref()
+            .filter(|sheet| {
+                sheet.area == settings_sheet::Area::Connect
+                    && sheet.section == settings_sheet::Section::RecoveryServices
+            })
+            .map(|sheet| (sheet.origin.pane, sheet.origin.tab_id));
         for (pane_id, pane) in self.panes.iter_mut() {
             for tab in &mut pane.tabs {
                 if let tab::State::Home(home) = &mut tab.state {
-                    home.app_preferences_open = origin == Some((*pane_id, tab.id));
+                    let key = Some((*pane_id, tab.id));
+                    home.app_preferences_open = origin == key;
+                    home.set_settings_recovery_services_open(recovery_origin == key);
                 }
             }
         }
@@ -1990,15 +2006,55 @@ impl GUI {
         }
     }
 
-    fn clear_settings_sheet(&mut self) {
-        if let Some(sheet) = self.settings.sheet.take() {
-            if sheet.area == settings_sheet::Area::Connect
-                && sheet.section == settings_sheet::Section::Duress
-            {
-                self.scrub_connect_sheet_duress(&sheet.origin);
-            }
-            self.publish_preferences_sheet();
+    fn clear_settings_return_target(&mut self) {
+        let Some(target) = self.settings.return_target.take() else {
+            return;
+        };
+        let Some(tab) = self.panes.get_mut(target.origin.pane).and_then(|pane| {
+            pane.tabs
+                .iter_mut()
+                .find(|tab| tab.id == target.origin.tab_id)
+        }) else {
+            return;
+        };
+        if tab.preferences_source() != Some(target.origin.source) {
+            return;
         }
+        if target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser {
+            match &mut tab.state {
+                tab::State::Home(home) => home.connect_account.clear_plan_flow(),
+                tab::State::App(app) => app.connect_sheet_account_mut().clear_plan_flow(),
+                _ => {}
+            }
+        } else if let tab::State::App(app) = &mut tab.state {
+            app.cancel_own_screen_flow();
+        }
+    }
+
+    fn clear_settings_sheet(&mut self) -> Task<Message> {
+        self.clear_settings_return_target();
+        let Some(sheet) = self.settings.sheet.take() else {
+            return Task::none();
+        };
+        if sheet.area == settings_sheet::Area::Connect
+            && sheet.section == settings_sheet::Section::Duress
+        {
+            self.scrub_connect_sheet_duress(&sheet.origin);
+        }
+        let leave_task = if sheet.area.is_cube_area() {
+            self.leave_cube_settings_section(&sheet.origin)
+        } else {
+            Task::none()
+        };
+        self.publish_preferences_sheet();
+        leave_task
+    }
+
+    /// Clears Settings during decoy/duress sealing: scrubs Duress dialogs and
+    /// interrupts any active Cube settings panel, intentionally discarding
+    /// pending settings flushes because sibling tabs are being closed/wiped.
+    fn discard_settings_sheet_for_seal(&mut self) {
+        drop(self.clear_settings_sheet());
     }
 
     fn connect_duress_allowed(&self, origin: &OverlayOrigin) -> bool {
@@ -2046,6 +2102,9 @@ impl GUI {
         focus: Option<iced::advanced::widget::Id>,
         auth_open: bool,
     ) -> Task<Message> {
+        if self.own_screen_flow_blocks_settings_open() {
+            return Task::none();
+        }
         let Some(origin) = self.overlay_origin(focus.clone()) else {
             return Task::none();
         };
@@ -2061,13 +2120,15 @@ impl GUI {
         } else {
             section
         };
-        self.clear_settings_sheet();
+        let clear_task = self.clear_settings_sheet();
+        let capabilities = self.settings_capabilities(&origin);
         let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
-        let mut sheet = settings_sheet::SettingsSheet::open_at(
+        let mut sheet = settings_sheet::SettingsSheet::open_at_with_capabilities(
             origin.clone(),
             place,
             &mut self.settings.memory,
             Some(settings_sheet::Area::Connect),
+            capabilities,
             diagnostics,
         );
         sheet.select_connect_section(section, allow_duress);
@@ -2084,7 +2145,7 @@ impl GUI {
                 iced::advanced::widget::Id::new(focus_target),
             ));
         let load = self.start_connect_section_loads(&origin, section);
-        Task::batch([focus_task, load])
+        Task::batch([clear_task, focus_task, load])
     }
 
     fn open_connect_settings_from(
@@ -2109,8 +2170,7 @@ impl GUI {
             return Task::none();
         };
         if !self.overlay_origin_is_current(&sheet.origin) {
-            self.clear_settings_sheet();
-            return Task::none();
+            return self.clear_settings_sheet();
         }
         if sheet.area != settings_sheet::Area::Connect {
             return Task::none();
@@ -2121,14 +2181,10 @@ impl GUI {
             ConnectSheetMessage::FocusAction(id) => {
                 iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
             }
-            ConnectSheetMessage::Close => self.close_settings_sheet(),
             // Not now: the red light clears in every tab and the sheet closes.
             ConnectSheetMessage::DismissSignOut => {
                 self.relay_connect_signed_out_by(None);
                 self.close_settings_sheet()
-            }
-            ConnectSheetMessage::SelectSection(section) => {
-                self.select_connect_section_in_settings(origin, was_duress, section)
             }
             ConnectSheetMessage::OpenAuthentication { create_account } => {
                 self.open_connect_authentication_in_settings(origin, was_duress, create_account)
@@ -2192,11 +2248,56 @@ impl GUI {
         was_duress: bool,
         message: crate::app::view::ConnectAccountMessage,
     ) -> Task<Message> {
+        if let crate::app::view::ConnectAccountMessage::OpenRecoveryService(ref target) = message {
+            let on_recovery_services = self.settings.sheet.as_ref().is_some_and(|sheet| {
+                sheet.area == settings_sheet::Area::Connect
+                    && sheet.section == settings_sheet::Section::RecoveryServices
+            });
+            if !on_recovery_services {
+                return Task::none();
+            }
+            if matches!(origin.source, tab::PreferencesSource::App(_)) {
+                let authorized_row = self.connect_panel(&origin).is_some_and(|acct| {
+                    acct.is_authenticated()
+                        && matches!(
+                            &acct.recovery_services,
+                            crate::app::state::connect::account::RecoveryServicesState::Ready(rows)
+                                if rows.iter().filter(|row| row.target == *target).count() == 1
+                        )
+                });
+                let matches_origin = authorized_row
+                    && self
+                        .panes
+                        .get(origin.pane)
+                        .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == origin.tab_id))
+                        .is_some_and(|tab| match &tab.state {
+                            tab::State::App(app) => {
+                                crate::chain::ChainId::from_api_str(&target.network)
+                                    == Some(app.cube_settings().network)
+                                    && app.cache().current_cube_server_id == Some(target.cube_id)
+                            }
+                            _ => false,
+                        });
+                if matches_origin {
+                    return self.switch_settings_target(
+                        &origin,
+                        settings_sheet::Area::Cube,
+                        settings_sheet::Section::BackupProtection,
+                        false,
+                    );
+                }
+                return Task::none();
+            }
+        }
         let plan_navigation = matches!(
             &message,
             crate::app::view::ConnectAccountMessage::OpenPlanBilling
                 | crate::app::view::ConnectAccountMessage::ComparePlans(_)
                 | crate::app::view::ConnectAccountMessage::RenewCurrentPlan
+        );
+        let recovery_open = matches!(
+            &message,
+            crate::app::view::ConnectAccountMessage::OpenRecoveryService(_)
         );
         let logging_out = matches!(&message, crate::app::view::ConnectAccountMessage::LogOut);
         let back_to_email = matches!(
@@ -2215,7 +2316,7 @@ impl GUI {
         }
         let inner = match origin.source {
             tab::PreferencesSource::Home => {
-                tab::Message::Launch(home::Message::View(if plan_navigation {
+                tab::Message::Launch(home::Message::View(if plan_navigation || recovery_open {
                     home::ViewMessage::ConnectSheetAccount(message)
                 } else {
                     home::ViewMessage::ConnectAccount(message)
@@ -2265,14 +2366,42 @@ impl GUI {
     /// Connect route after every dispatch so a revoked Duress surface cannot
     /// reappear if a later response turns its gate back on, and signing in
     /// clears the inline auth flag so a later sign-out returns to the prompt.
-    fn reconcile_connect_settings(&mut self) {
+    fn reconcile_connect_settings(&mut self) -> Task<Message> {
+        let Some(origin) = self
+            .settings
+            .sheet
+            .as_ref()
+            .map(|sheet| sheet.origin.clone())
+        else {
+            return Task::none();
+        };
+        let capabilities = self.settings_capabilities(&origin);
+        let mut remount_cube_section = None;
+        if let Some(sheet) = &mut self.settings.sheet {
+            sheet.capabilities = capabilities;
+            if sheet.area.is_cube_area() {
+                let visible = sheet.visible_sections(false);
+                if !visible.contains(&sheet.section) {
+                    let fallback = visible
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| sheet.area.first_section());
+                    if fallback != sheet.section {
+                        sheet.section = fallback;
+                        remount_cube_section = Some((sheet.area, fallback));
+                    }
+                }
+            }
+        }
+        if let Some((area, section)) = remount_cube_section {
+            return self.enter_cube_settings_section(&origin, area, section);
+        }
         let Some(sheet) = self.settings.sheet.as_ref() else {
-            return;
+            return Task::none();
         };
         if sheet.area != settings_sheet::Area::Connect {
-            return;
+            return Task::none();
         }
-        let origin = sheet.origin.clone();
         let clear_auth_open = self.connect_panel(&origin).is_some_and(|account| {
             account.is_authenticated()
                 || account.requires_authenticated_reopen()
@@ -2289,10 +2418,10 @@ impl GUI {
             .as_ref()
             .is_some_and(|sheet| sheet.section == settings_sheet::Section::Duress);
         if !on_duress {
-            return;
+            return Task::none();
         }
         if self.connect_duress_allowed(&origin) {
-            return;
+            return Task::none();
         }
         if let Some(sheet) = &mut self.settings.sheet {
             sheet.select_connect_section(ConnectSheetSection::Account, false);
@@ -2306,10 +2435,11 @@ impl GUI {
             let account = match &mut tab.state {
                 tab::State::Home(home) => &mut home.connect_account,
                 tab::State::App(app) => app.connect_sheet_account_mut(),
-                _ => return,
+                _ => return Task::none(),
             };
             account.active_sub = crate::app::menu::ConnectSubMenu::Overview;
         }
+        Task::none()
     }
 
     fn load_connect_section(
@@ -2385,22 +2515,6 @@ impl GUI {
         task.map(move |message| Message::Pane(pane_id, pane::Message::tab(tab_id, message)))
     }
 
-    fn select_preferences_section(&mut self, section: PreferencesSection) -> Task<Message> {
-        let target = settings_sheet::Section::from_preferences_section(section);
-        if let Some(sheet) = &mut self.settings.sheet {
-            sheet.select_section(target);
-        }
-        if self
-            .settings
-            .sheet
-            .as_ref()
-            .is_some_and(|sheet| sheet.section == settings_sheet::Section::About)
-        {
-            return self.load_about_versions();
-        }
-        Task::none()
-    }
-
     fn this_device_message(&mut self, message: preferences_view::Message) -> Task<Message> {
         if !self.settings.sheet.as_ref().is_some_and(|sheet| {
             self.overlay_origin_is_current(&sheet.origin)
@@ -2413,7 +2527,6 @@ impl GUI {
             ViewMessage::FocusAction(id) => {
                 iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
             }
-            ViewMessage::SelectSection(section) => self.select_preferences_section(section),
             ViewMessage::BackToAbout => {
                 if let Some(sheet) = &mut self.settings.sheet {
                     sheet.this_device.page.open_about_page(AboutPage::Main);
@@ -2467,7 +2580,6 @@ impl GUI {
                 }
                 Task::none()
             }
-            ViewMessage::Action(Action::Close) => self.close_settings_sheet(),
             ViewMessage::Action(Action::RetryLoad) => self.retry_preferences(),
             ViewMessage::Action(Action::OpenLogs) => {
                 if let Some(sheet) = &mut self.settings.sheet {
@@ -3042,15 +3154,26 @@ impl GUI {
         }
     }
 
-    fn reconcile_overlay_origins(&mut self) {
-        if self
+    fn reconcile_overlay_origins(&mut self) -> Task<Message> {
+        let clear_task = if self
             .settings
             .sheet
             .as_ref()
             .is_some_and(|sheet| !self.overlay_origin_is_current(&sheet.origin))
         {
-            self.clear_settings_sheet();
+            self.clear_settings_sheet()
+        } else {
+            Task::none()
+        };
+        if self
+            .settings
+            .return_target
+            .as_ref()
+            .is_some_and(|target| !self.overlay_origin_is_current(&target.origin))
+        {
+            self.clear_settings_return_target();
         }
+        clear_task
     }
 
     fn intercept_verified_unlock_duress(
@@ -3336,22 +3459,22 @@ impl GUI {
     }
 
     fn update_in_language(&mut self, message: Message) -> Task<Message> {
-        self.reconcile_overlay_origins();
         let message = match self.intercept_verified_unlock_duress(message) {
             std::ops::ControlFlow::Continue(message) => message,
             std::ops::ControlFlow::Break(task) => return task,
         };
+        let pre_reconcile = self.reconcile_overlay_origins();
         if let Some(task) = self.intercept_device_preference(&message) {
-            return task;
+            return Task::batch([pre_reconcile, task]);
         }
         let message = match self.route_tab_callback(message) {
             std::ops::ControlFlow::Continue(message) => message,
-            std::ops::ControlFlow::Break(task) => return task,
+            std::ops::ControlFlow::Break(task) => return Task::batch([pre_reconcile, task]),
         };
         let opening_pin = self.fork_pin_candidate(&message);
         let ready_unlock = self.ready_unlock_candidate(&message);
         if let Some(task) = self.adopt_sibling_session_on_init(&message) {
-            return task;
+            return Task::batch([pre_reconcile, task]);
         }
         self.relay_tab_sign_out_notice(&message);
         let auth_change = self.tab_auth_change(&message);
@@ -3383,7 +3506,7 @@ impl GUI {
         );
         let unlock_duress_target = self.unlock_duress_target(&message);
         if unlock_duress_message && unlock_duress_target.is_none() {
-            return Task::none();
+            return pre_reconcile;
         }
         // Dispatch may return early (notably for in-App account messages).
         // Keep those returns inside the helper so invalidation tasks always run.
@@ -3398,11 +3521,19 @@ impl GUI {
                 completed_login.as_ref(),
             );
         }
-        if let Some((pane_id, tab_id)) = unlock_duress_target {
+        let sealed_duress = if let Some((pane_id, tab_id)) = unlock_duress_target {
             self.seal_verified_seed_export_duress_surface(pane_id, tab_id);
+            true
+        } else {
+            false
+        };
+        if !sealed_duress {
+            auth_tasks.push(pre_reconcile);
+            auth_tasks.push(self.reconcile_overlay_origins());
         }
-        self.reconcile_overlay_origins();
-        self.reconcile_connect_settings();
+        auth_tasks.push(self.reconcile_connect_settings());
+        auth_tasks.push(self.reconcile_own_screen_flows());
+        self.publish_preferences_sheet();
         auth_tasks.push(routed);
         self.adopt_pending_unlock_candidates(ready_unlock, opening_pin);
         self.refresh_sidebar_session_status();
@@ -3619,6 +3750,13 @@ impl GUI {
                 action::focus_next_visible(settings_sheet::CONTENT_SCROLL_ID)
             };
         }
+        if self.connect_plan_flow_screen_active() {
+            return if shift {
+                action::focus_previous_visible(crate::app::view::connect::PLAN_FLOW_SCROLL_ID)
+            } else {
+                action::focus_next_visible(crate::app::view::connect::PLAN_FLOW_SCROLL_ID)
+            };
+        }
         log::debug!("Tab pressed!");
         let focus = if shift {
             action::focus_previous_visible(crate::app::view::nav::shell::MIDDLE_SCROLL_ID)
@@ -3664,8 +3802,80 @@ impl GUI {
     }
 
     fn apply_escape_shortcut(&mut self) -> Task<Message> {
-        if self.settings.sheet.is_some() {
+        if let Some(sheet) = &self.settings.sheet {
+            if !self.overlay_origin_is_current(&sheet.origin) {
+                return self.clear_settings_sheet();
+            }
+            let visible = sheet.visible_sections(false);
+            let active_section = if visible.contains(&sheet.section) {
+                sheet.section
+            } else {
+                visible
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| sheet.area.first_section())
+            };
+            let confirm_intent = self
+                .panes
+                .get(sheet.origin.pane)
+                .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == sheet.origin.tab_id))
+                .and_then(|tab| match &tab.state {
+                    tab::State::App(app) => app
+                        .settings_sheet_escape_intent(sheet.area, active_section)
+                        .map(|intent| (sheet.origin.pane, sheet.origin.tab_id, intent)),
+                    _ => None,
+                });
+            if let Some((pane_id, tab_id, intent)) = confirm_intent {
+                return self.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(tab_id, tab::Message::Run(AppMessage::View(intent))),
+                ));
+            }
             return self.close_settings_sheet();
+        }
+        if let Some(target) = self.settings.return_target.clone() {
+            if !self.overlay_origin_is_current(&target.origin) {
+                self.clear_settings_return_target();
+                return Task::none();
+            }
+            if target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser {
+                let intent = self
+                    .connect_panel(&target.origin)
+                    .and_then(|acct| acct.plan_flow_escape_intent());
+                let Some(intent) = intent else {
+                    return Task::none();
+                };
+                let inner = match target.origin.source {
+                    tab::PreferencesSource::Home => tab::Message::Launch(home::Message::View(
+                        home::ViewMessage::ConnectSheetAccount(intent),
+                    )),
+                    tab::PreferencesSource::App(_) => tab::Message::Run(AppMessage::View(
+                        crate::app::view::Message::ConnectAccount(intent),
+                    )),
+                };
+                return self.update(Message::Pane(
+                    target.origin.pane,
+                    pane::Message::tab(target.origin.tab_id, inner),
+                ));
+            }
+            let intent = self
+                .panes
+                .get(target.origin.pane)
+                .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == target.origin.tab_id))
+                .and_then(|tab| match &tab.state {
+                    tab::State::App(app) => app.own_screen_escape_intent(),
+                    _ => None,
+                });
+            let Some(intent) = intent else {
+                return Task::none();
+            };
+            return self.update(Message::Pane(
+                target.origin.pane,
+                pane::Message::tab(
+                    target.origin.tab_id,
+                    tab::Message::Run(AppMessage::View(intent)),
+                ),
+            ));
         }
         let Some((pane_id, tab_id, generation, intent)) = self.focus.and_then(|pane_id| {
             let pane = self.panes.get(pane_id)?;
@@ -3794,6 +4004,9 @@ impl GUI {
         if origin.pane != pane_id || origin.tab_id != tab_id {
             return Task::none();
         }
+        if self.own_screen_flow_blocks_settings_open() {
+            return Task::none();
+        }
         let refresh = refresh_when_signed_out
             && self.connect_panel(&origin).is_some_and(|account| {
                 !account.is_authenticated() && !account.is_checking_session()
@@ -3881,20 +4094,6 @@ impl GUI {
         )
     }
 
-    fn open_app_preferences(
-        &mut self,
-        pane_id: pane_grid::Pane,
-        tab_id: usize,
-        source: tab::PreferencesSource,
-    ) -> Task<Message> {
-        self.open_settings_from_tab_at(
-            pane_id,
-            tab_id,
-            source,
-            Some(settings_sheet::Area::ThisDevice),
-        )
-    }
-
     fn handle_duress_lock(
         &mut self,
         pane_id: pane_grid::Pane,
@@ -3915,6 +4114,15 @@ impl GUI {
         {
             return Task::none();
         }
+        let valid_target = self
+            .panes
+            .get(pane_id)
+            .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
+            .is_some_and(|tab| !remote || matches!(tab.state, tab::State::App(_)));
+        if !valid_target {
+            return Task::none();
+        }
+        self.discard_settings_sheet_for_seal();
         let result = {
             let Some(pane) = self.panes.get_mut(pane_id) else {
                 return Task::none();
@@ -3922,9 +4130,6 @@ impl GUI {
             let Some(index) = pane.tabs.iter().position(|tab| tab.id == tab_id) else {
                 return Task::none();
             };
-            if remote && !matches!(pane.tabs[index].state, tab::State::App(_)) {
-                return Task::none();
-            }
             pane.tabs[index].stop();
             pane.update(pane::Message::Tab(tab_id, inner), &self.config)
         };
@@ -4039,6 +4244,7 @@ impl GUI {
             self.close_deleted_cube_surfaces(&mut tasks);
         }
 
+        let mut close_settings_for_remote = false;
         if let Some(pane) = self.panes.get_mut(p) {
             tasks.push(
                 pane.update(
@@ -4047,6 +4253,24 @@ impl GUI {
                 )
                 .map(move |msg| Message::Pane(p, msg)),
             );
+            if let Some(tab::State::Home(home)) = pane
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id == t)
+                .map(|tab| &mut tab.state)
+            {
+                close_settings_for_remote = home.take_settings_recovery_remote_opened();
+            }
+        }
+        if close_settings_for_remote
+            && self.settings.sheet.as_ref().is_some_and(|sheet| {
+                sheet.origin.pane == p
+                    && sheet.origin.tab_id == t
+                    && sheet.area == settings_sheet::Area::Connect
+                    && sheet.section == settings_sheet::Section::RecoveryServices
+            })
+        {
+            tasks.push(self.close_settings_sheet());
         }
 
         Task::batch(tasks)
@@ -4206,6 +4430,9 @@ impl GUI {
         let Some((owner, root, chain, cube_id)) = identity else {
             return Task::none();
         };
+        // Intentionally discard pending settings flushes: the Cube tab is
+        // immediately locking, closing, or deleting and the session is closing.
+        drop(self.clear_settings_sheet());
         // Locking must not wait on daemon shutdowns: each poller first
         // finishes its in-flight network request. Those daemons stop on
         // their own threads; only the watch-only daemon outlives this
@@ -4490,6 +4717,23 @@ impl GUI {
     }
 
     fn handle_pane_message(&mut self, i: pane_grid::Pane, msg: pane::Message) -> Task<Message> {
+        if let pane::Message::Tab(tab_id, inner) = &msg {
+            if matches!(
+                inner.as_ref(),
+                tab::Message::Run(AppMessage::View(
+                    crate::app::view::Message::Menu(_)
+                        | crate::app::view::Message::SetupVault
+                        | crate::app::view::Message::SetupVaultRestoreFromKit
+                ))
+            ) && self
+                .settings
+                .return_target
+                .as_ref()
+                .is_some_and(|t| t.origin.pane == i && t.origin.tab_id == *tab_id)
+            {
+                self.clear_settings_return_target();
+            }
+        }
         match msg {
             // Handle ListCurrencies requests separately.
             pane::Message::Tab(tab_id, inner)
@@ -4711,20 +4955,32 @@ impl GUI {
                 self.open_connect_settings(ConnectSheetSection::PlanBilling, None, false)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
-                if matches!(inner.as_ref(), tab::Message::OpenAppPreferences(_)) =>
-            {
-                let tab::Message::OpenAppPreferences(source) = *inner else {
-                    unreachable!();
-                };
-                self.open_app_preferences(pane_id, tab_id, source)
-            }
-            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(inner.as_ref(), tab::Message::OpenSettings(_)) =>
             {
                 let tab::Message::OpenSettings(source) = *inner else {
                     unreachable!();
                 };
                 self.open_settings_from_tab(pane_id, tab_id, source)
+            }
+            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
+                if matches!(inner.as_ref(), tab::Message::OpenSettingsSection(_, _, _)) =>
+            {
+                let tab::Message::OpenSettingsSection(source, area, section) = *inner else {
+                    unreachable!();
+                };
+                self.open_settings_from_tab_at(pane_id, tab_id, source, Some(area), Some(section))
+            }
+            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
+                if matches!(
+                    inner.as_ref(),
+                    tab::Message::Run(AppMessage::View(crate::app::view::Message::Menu(
+                        crate::app::menu::Menu::Cube(crate::app::menu::CubeSubMenu::Settings(
+                            crate::app::menu::CubeSettingsOption::Recovery
+                        ))
+                    )))
+                ) =>
+            {
+                self.open_cube_backup_from_tab(pane_id, tab_id)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
@@ -5057,6 +5313,7 @@ impl GUI {
                     sheet,
                     self.preferences_view_model(),
                     self.connect_settings_model(&sheet.origin),
+                    self.cube_settings_view(&sheet.origin, sheet),
                 )
                 .map(Message::SettingsSheet);
                 // Like App preferences: the Launcher's top bar stays above
@@ -5068,6 +5325,39 @@ impl GUI {
                     matches!(sheet.origin.source, tab::PreferencesSource::Home)
                         || self.origin_on_test_network(&sheet.origin),
                 );
+            }
+        }
+        if let Some(target) = &self.settings.return_target {
+            if target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser
+                && self.overlay_origin_is_current(&target.origin)
+            {
+                if let Some(acct) = self
+                    .connect_panel(&target.origin)
+                    .filter(|acct| acct.plan_flow_active())
+                {
+                    let pane_id = target.origin.pane;
+                    let tab_id = target.origin.tab_id;
+                    let is_home = matches!(target.origin.source, tab::PreferencesSource::Home);
+                    let screen = crate::app::view::connect::plan_flow_own_screen(acct).map(
+                        move |account_msg| {
+                            let inner = if is_home {
+                                tab::Message::Launch(home::Message::View(
+                                    home::ViewMessage::ConnectSheetAccount(account_msg),
+                                ))
+                            } else {
+                                tab::Message::Run(AppMessage::View(
+                                    crate::app::view::Message::ConnectAccount(account_msg),
+                                ))
+                            };
+                            Message::Pane(pane_id, pane::Message::tab(tab_id, inner))
+                        },
+                    );
+                    return compose_own_screen(
+                        background,
+                        screen,
+                        self.origin_on_test_network(&target.origin),
+                    );
+                }
             }
         }
         background
@@ -5142,16 +5432,26 @@ impl GUI {
     }
 
     fn apply_settings_shortcut(&mut self) -> Task<Message> {
-        if let Some(sheet) = &self.settings.sheet {
+        let clear_task = if let Some(sheet) = &self.settings.sheet {
             if self.overlay_origin_is_current(&sheet.origin) {
                 return Task::none();
             }
-            self.clear_settings_sheet();
+            self.clear_settings_sheet()
+        } else {
+            Task::none()
+        };
+        if self
+            .settings
+            .return_target
+            .as_ref()
+            .is_some_and(|target| self.overlay_origin_is_current(&target.origin))
+        {
+            return clear_task;
         }
         let focus = self
             .overlay_origin(None)
             .map(|origin| Self::settings_button_focus_id(origin.source));
-        self.open_settings_sheet(focus)
+        Task::batch([clear_task, self.open_settings_sheet(focus)])
     }
 
     fn settings_button_focus_id(source: tab::PreferencesSource) -> iced::advanced::widget::Id {
@@ -5167,7 +5467,7 @@ impl GUI {
         tab_id: usize,
         source: tab::PreferencesSource,
     ) -> Task<Message> {
-        self.open_settings_from_tab_at(pane_id, tab_id, source, None)
+        self.open_settings_from_tab_at(pane_id, tab_id, source, None, None)
     }
 
     fn open_settings_from_tab_at(
@@ -5176,6 +5476,7 @@ impl GUI {
         tab_id: usize,
         source: tab::PreferencesSource,
         area: Option<settings_sheet::Area>,
+        section: Option<settings_sheet::Section>,
     ) -> Task<Message> {
         let current_source = self.panes.get(pane_id).and_then(|pane| {
             pane.tabs
@@ -5186,6 +5487,14 @@ impl GUI {
         if current_source != Some(source) {
             return Task::none();
         }
+        if self
+            .settings
+            .return_target
+            .as_ref()
+            .is_some_and(|target| self.overlay_origin_is_current(&target.origin))
+        {
+            return Task::none();
+        }
         let focus = Some(Self::settings_button_focus_id(source));
         let Some(origin) = self.overlay_origin(focus.clone()) else {
             return Task::none();
@@ -5193,7 +5502,7 @@ impl GUI {
         if origin.pane != pane_id || origin.tab_id != tab_id || origin.source != source {
             return Task::none();
         }
-        self.open_settings_sheet_at(focus, area)
+        self.open_settings_sheet_at_section(focus, area, section)
     }
 
     /// Opens Settings over the visible launcher or Cube, on the area last
@@ -5202,10 +5511,110 @@ impl GUI {
         self.open_settings_sheet_at(focus, None)
     }
 
+    fn settings_capabilities(&self, origin: &OverlayOrigin) -> settings_sheet::CubeCapabilities {
+        let Some(tab) = self
+            .panes
+            .get(origin.pane)
+            .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == origin.tab_id))
+        else {
+            return settings_sheet::CubeCapabilities::default();
+        };
+        match &tab.state {
+            tab::State::App(app) => app.settings_capabilities(),
+            _ => settings_sheet::CubeCapabilities::default(),
+        }
+    }
+
+    fn cube_settings_view<'a>(
+        &'a self,
+        origin: &OverlayOrigin,
+        sheet: &settings_sheet::SettingsSheet,
+    ) -> Option<Element<'a, crate::app::view::Message>> {
+        if !sheet.area.is_cube_area() {
+            return None;
+        }
+        let tab = self
+            .panes
+            .get(origin.pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == origin.tab_id)?;
+        let tab::State::App(app) = &tab.state else {
+            return None;
+        };
+        let visible = sheet.visible_sections(false);
+        let active_section = if visible.contains(&sheet.section) {
+            sheet.section
+        } else {
+            visible
+                .first()
+                .copied()
+                .unwrap_or_else(|| sheet.area.first_section())
+        };
+        app.settings_sheet_view(sheet.area, active_section)
+    }
+
+    fn enter_cube_settings_section(
+        &mut self,
+        origin: &OverlayOrigin,
+        area: settings_sheet::Area,
+        section: settings_sheet::Section,
+    ) -> Task<Message> {
+        let Some(tab) = self
+            .panes
+            .get_mut(origin.pane)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == origin.tab_id))
+        else {
+            return Task::none();
+        };
+        if tab.preferences_source() != Some(origin.source) {
+            return Task::none();
+        }
+        let tab::State::App(app) = &mut tab.state else {
+            return Task::none();
+        };
+        let pane_id = origin.pane;
+        let tab_id = origin.tab_id;
+        app.enter_settings_sheet_section(area, section)
+            .map(move |msg| {
+                Message::Pane(pane_id, pane::Message::tab(tab_id, tab::Message::Run(msg)))
+            })
+    }
+
+    fn leave_cube_settings_section(&mut self, origin: &OverlayOrigin) -> Task<Message> {
+        let Some(tab) = self
+            .panes
+            .get_mut(origin.pane)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == origin.tab_id))
+        else {
+            return Task::none();
+        };
+        if tab.preferences_source() != Some(origin.source) {
+            return Task::none();
+        }
+        let tab::State::App(app) = &mut tab.state else {
+            return Task::none();
+        };
+        let pane_id = origin.pane;
+        let tab_id = origin.tab_id;
+        app.leave_settings_sheet().map(move |msg| {
+            Message::Pane(pane_id, pane::Message::tab(tab_id, tab::Message::Run(msg)))
+        })
+    }
+
     fn open_settings_sheet_at(
         &mut self,
         focus: Option<iced::advanced::widget::Id>,
         area: Option<settings_sheet::Area>,
+    ) -> Task<Message> {
+        self.open_settings_sheet_at_section(focus, area, None)
+    }
+
+    fn open_settings_sheet_at_section(
+        &mut self,
+        focus: Option<iced::advanced::widget::Id>,
+        area: Option<settings_sheet::Area>,
+        section: Option<settings_sheet::Section>,
     ) -> Task<Message> {
         let Some(origin) = self.overlay_origin(focus) else {
             return Task::none();
@@ -5213,28 +5622,88 @@ impl GUI {
         let Some(place) = self.settings_place(&origin) else {
             return Task::none();
         };
-        self.clear_settings_sheet();
+        let capabilities = self.settings_capabilities(&origin);
+        let clear_task = self.clear_settings_sheet();
         let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
-        let sheet = settings_sheet::SettingsSheet::open_at(
+        let mut sheet = settings_sheet::SettingsSheet::open_at_with_capabilities(
             origin.clone(),
             place,
             &mut self.settings.memory,
             area,
+            capabilities,
             diagnostics,
         );
-        let opened_connect = sheet.area == settings_sheet::Area::Connect;
+        if let Some(target_section) = section {
+            sheet.select_section(target_section);
+        }
+        let opened_area = sheet.area;
+        let opened_section = sheet.section;
         self.settings.sheet = Some(sheet);
         self.publish_preferences_sheet();
         let focus_task =
             iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
                 iced::advanced::widget::Id::new(settings_sheet::CLOSE_ID),
             ));
-        if opened_connect {
-            let load = self.start_connect_section_loads(&origin, ConnectSheetSection::Account);
-            Task::batch([focus_task, load])
+        let enter_task = if opened_area == settings_sheet::Area::Connect {
+            let connect_section = opened_section
+                .to_connect_section()
+                .unwrap_or(ConnectSheetSection::Account);
+            self.start_connect_section_loads(&origin, connect_section)
+        } else if opened_area.is_cube_area() {
+            self.enter_cube_settings_section(&origin, opened_area, opened_section)
+        } else if opened_area == settings_sheet::Area::ThisDevice
+            && opened_section == settings_sheet::Section::About
+        {
+            self.load_about_versions()
         } else {
-            focus_task
+            Task::none()
+        };
+        Task::batch([clear_task, focus_task, enter_task])
+    }
+
+    fn open_cube_backup_from_tab(
+        &mut self,
+        pane_id: pane_grid::Pane,
+        tab_id: usize,
+    ) -> Task<Message> {
+        let Some(tab) = self
+            .panes
+            .get(pane_id)
+            .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
+        else {
+            return Task::none();
+        };
+        if !matches!(tab.state, tab::State::App(_)) {
+            return Task::none();
         }
+        let Some(origin) = self.overlay_origin(None) else {
+            return Task::none();
+        };
+        if origin.pane != pane_id || origin.tab_id != tab_id {
+            return Task::none();
+        }
+        if self.own_screen_flow_blocks_settings_open() {
+            return Task::none();
+        }
+        if self
+            .settings
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.origin.pane == pane_id && sheet.origin.tab_id == tab_id)
+        {
+            return self.switch_settings_target(
+                &origin,
+                settings_sheet::Area::Cube,
+                settings_sheet::Section::BackupProtection,
+                false,
+            );
+        }
+        let focus = Some(Self::settings_button_focus_id(origin.source));
+        self.open_settings_sheet_at_section(
+            focus,
+            Some(settings_sheet::Area::Cube),
+            Some(settings_sheet::Section::BackupProtection),
+        )
     }
 
     fn close_settings_sheet(&mut self) -> Task<Message> {
@@ -5246,15 +5715,380 @@ impl GUI {
         {
             self.scrub_connect_sheet_duress(&sheet.origin);
         }
+        let leave_task = if sheet.area.is_cube_area() {
+            self.leave_cube_settings_section(&sheet.origin)
+        } else {
+            Task::none()
+        };
         self.publish_preferences_sheet();
-        if self.overlay_origin_is_current(&sheet.origin) {
+        let focus_task = if self.overlay_origin_is_current(&sheet.origin) {
             if let Some(focus) = self.connect_return_focus(&sheet.origin) {
-                return iced_runtime::task::widget(
-                    iced::advanced::widget::operation::focusable::focus(focus),
-                );
+                iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+                    focus,
+                ))
+            } else {
+                Task::none()
             }
+        } else {
+            Task::none()
+        };
+        Task::batch([leave_task, focus_task])
+    }
+
+    fn switch_settings_target(
+        &mut self,
+        origin: &OverlayOrigin,
+        target_area: settings_sheet::Area,
+        target_section: settings_sheet::Section,
+        auth_open: bool,
+    ) -> Task<Message> {
+        let capabilities = self.settings_capabilities(origin);
+        let Some(sheet) = &self.settings.sheet else {
+            return Task::none();
+        };
+        if !sheet.place.offers_with(target_area, capabilities) {
+            return Task::none();
         }
+        let prev_area = sheet.area;
+        let prev_section = sheet.section;
+        let was_connect_duress = prev_area == settings_sheet::Area::Connect
+            && prev_section == settings_sheet::Section::Duress;
+        if was_connect_duress
+            && (target_area != settings_sheet::Area::Connect
+                || target_section != settings_sheet::Section::Duress)
+        {
+            self.scrub_connect_sheet_duress(origin);
+        }
+        let allow_duress = self.connect_duress_allowed(origin);
+        let (new_area, new_section) = {
+            let Some(sheet) = &mut self.settings.sheet else {
+                return Task::none();
+            };
+            sheet.capabilities = capabilities;
+            sheet.select_area(target_area, &mut self.settings.memory);
+            if target_area == settings_sheet::Area::Connect {
+                if let Some(connect_section) = target_section.to_connect_section() {
+                    sheet.select_connect_section(connect_section, allow_duress);
+                }
+                sheet.connect.auth_open =
+                    auth_open && sheet.section == settings_sheet::Section::Account;
+            } else {
+                sheet.select_section(target_section);
+            }
+            (sheet.area, sheet.section)
+        };
+        let leave_task = if prev_area.is_cube_area() && !new_area.is_cube_area() {
+            self.leave_cube_settings_section(origin)
+        } else {
+            Task::none()
+        };
+        let enter_task = if new_area == settings_sheet::Area::Connect {
+            let connect_section = new_section
+                .to_connect_section()
+                .unwrap_or(ConnectSheetSection::Account);
+            self.start_connect_section_loads(origin, connect_section)
+        } else if new_area.is_cube_area() && (prev_area, prev_section) != (new_area, new_section) {
+            self.enter_cube_settings_section(origin, new_area, new_section)
+        } else if new_area == settings_sheet::Area::ThisDevice
+            && new_section == settings_sheet::Section::About
+            && (prev_area, prev_section) != (new_area, new_section)
+        {
+            self.load_about_versions()
+        } else {
+            Task::none()
+        };
+        Task::batch([leave_task, enter_task])
+    }
+
+    fn cube_settings_app_message(
+        &mut self,
+        origin: OverlayOrigin,
+        view_msg: crate::app::view::Message,
+    ) -> Task<Message> {
+        match view_msg {
+            crate::app::view::Message::OpenConnectSignIn => {
+                let auth_open = self
+                    .connect_panel(&origin)
+                    .is_some_and(|acct| !acct.is_authenticated());
+                let switch = self.switch_settings_target(
+                    &origin,
+                    settings_sheet::Area::Connect,
+                    settings_sheet::Section::Account,
+                    auth_open,
+                );
+                let focus_target = if auth_open {
+                    crate::app::view::connect::EMAIL_INPUT_ID
+                } else {
+                    settings_sheet::CLOSE_ID
+                };
+                let focus = iced_runtime::task::widget(
+                    iced::advanced::widget::operation::focusable::focus(
+                        iced::advanced::widget::Id::new(focus_target),
+                    ),
+                );
+                Task::batch([switch, focus])
+            }
+            crate::app::view::Message::OpenConnectSwitchAccount => {
+                let switch = self.switch_settings_target(
+                    &origin,
+                    settings_sheet::Area::Connect,
+                    settings_sheet::Section::Account,
+                    true,
+                );
+                let focus = iced_runtime::task::widget(
+                    iced::advanced::widget::operation::focusable::focus(
+                        iced::advanced::widget::Id::new(crate::app::view::connect::EMAIL_INPUT_ID),
+                    ),
+                );
+                Task::batch([switch, focus])
+            }
+            crate::app::view::Message::OpenPlanBilling
+            | crate::app::view::Message::OpenPlanBillingFrom(_) => self.switch_settings_target(
+                &origin,
+                settings_sheet::Area::Connect,
+                settings_sheet::Section::PlanBilling,
+                false,
+            ),
+            msg @ (crate::app::view::Message::SetupVault
+            | crate::app::view::Message::SetupVaultRestoreFromKit) => {
+                let close = self.close_settings_sheet();
+                let forward = Task::done(Message::Pane(
+                    origin.pane,
+                    pane::Message::tab(origin.tab_id, tab::Message::Run(AppMessage::View(msg))),
+                ));
+                Task::batch([close, forward])
+            }
+            crate::app::view::Message::Menu(menu) => {
+                if let Some((target_area, target_section)) =
+                    crate::app::App::settings_sheet_target_for_menu(&menu)
+                {
+                    let capabilities = self.settings_capabilities(&origin);
+                    if self
+                        .settings
+                        .sheet
+                        .as_ref()
+                        .is_some_and(|sheet| sheet.place.offers_with(target_area, capabilities))
+                    {
+                        return self.switch_settings_target(
+                            &origin,
+                            target_area,
+                            target_section,
+                            false,
+                        );
+                    }
+                }
+                let close = self.close_settings_sheet();
+                let forward = Task::done(Message::Pane(
+                    origin.pane,
+                    pane::Message::tab(
+                        origin.tab_id,
+                        tab::Message::Run(AppMessage::View(crate::app::view::Message::Menu(menu))),
+                    ),
+                ));
+                Task::batch([close, forward])
+            }
+            msg @ crate::app::view::Message::Settings(
+                crate::app::view::SettingsMessage::RecoveryKit(
+                    crate::app::view::RecoveryKitMessage::Start(_)
+                    | crate::app::view::RecoveryKitMessage::Remove,
+                )
+                | crate::app::view::SettingsMessage::BackupMasterSeed(
+                    crate::app::view::BackupWalletMessage::Start,
+                )
+                | crate::app::view::SettingsMessage::VaultDescriptor(
+                    crate::app::view::VaultDescriptorMessage::Start,
+                )
+                | crate::app::view::SettingsMessage::ReviewDescriptorCopy
+                | crate::app::view::SettingsMessage::ExportEncryptedDescriptor
+                | crate::app::view::SettingsMessage::ReviewPlaintextDescriptorExport
+                | crate::app::view::SettingsMessage::ExportPlaintextDescriptor
+                | crate::app::view::SettingsMessage::ExportTransactions
+                | crate::app::view::SettingsMessage::ExportLabels
+                | crate::app::view::SettingsMessage::ExportWallet
+                | crate::app::view::SettingsMessage::ImportWallet
+                | crate::app::view::SettingsMessage::RegisterWallet,
+            ) => {
+                let task = self.update(Message::Pane(
+                    origin.pane,
+                    pane::Message::tab(origin.tab_id, tab::Message::Run(AppMessage::View(msg))),
+                ));
+                if self.overlay_origin_is_current(&origin) {
+                    if let Some(flow) = self.cube_own_screen_flow(&origin) {
+                        return Task::batch([
+                            task,
+                            self.suspend_settings_for_own_screen_flow(flow),
+                        ]);
+                    }
+                }
+                task
+            }
+            other => Task::done(Message::Pane(
+                origin.pane,
+                pane::Message::tab(origin.tab_id, tab::Message::Run(AppMessage::View(other))),
+            )),
+        }
+    }
+
+    fn cube_own_screen_flow(
+        &self,
+        origin: &OverlayOrigin,
+    ) -> Option<settings_sheet::OwnScreenFlow> {
+        let tab = self
+            .panes
+            .get(origin.pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == origin.tab_id)?;
+        match &tab.state {
+            tab::State::App(app) => app.active_own_screen_flow(),
+            _ => None,
+        }
+    }
+
+    fn connect_plan_flow_active(&self, origin: &OverlayOrigin) -> bool {
+        self.connect_panel(origin)
+            .is_some_and(crate::app::state::connect::ConnectAccountPanel::plan_flow_active)
+    }
+
+    fn connect_plan_flow_screen_active(&self) -> bool {
+        self.settings.sheet.is_none()
+            && self.settings.return_target.as_ref().is_some_and(|target| {
+                target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser
+                    && self.overlay_origin_is_current(&target.origin)
+                    && self.connect_plan_flow_active(&target.origin)
+            })
+    }
+
+    fn suspend_settings_for_own_screen_flow(
+        &mut self,
+        flow: settings_sheet::OwnScreenFlow,
+    ) -> Task<Message> {
+        let Some(sheet) = self.settings.sheet.take() else {
+            return Task::none();
+        };
+        if sheet.area == settings_sheet::Area::Connect
+            && sheet.section == settings_sheet::Section::Duress
+        {
+            self.scrub_connect_sheet_duress(&sheet.origin);
+        }
+        // Keep `app.settings_sheet_menu` intact so subscriptions, routing,
+        // and the active own-screen flow stay alive until it finishes.
+        self.settings.return_target = Some(settings_sheet::SettingsReturnTarget {
+            origin: sheet.origin,
+            area: sheet.area,
+            section: sheet.section,
+            flow,
+        });
+        self.publish_preferences_sheet();
         Task::none()
+    }
+
+    fn reopen_settings_from_return_target(
+        &mut self,
+        target: settings_sheet::SettingsReturnTarget,
+    ) -> Task<Message> {
+        if !self.overlay_origin_is_current(&target.origin) {
+            return Task::none();
+        }
+        let Some(place) = self.settings_place(&target.origin) else {
+            return Task::none();
+        };
+        let capabilities = self.settings_capabilities(&target.origin);
+        let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
+        let mut sheet = settings_sheet::SettingsSheet::open_at_with_capabilities(
+            target.origin.clone(),
+            place,
+            &mut self.settings.memory,
+            Some(target.area),
+            capabilities,
+            diagnostics,
+        );
+        if target.area == settings_sheet::Area::Connect {
+            let allow_duress = self.connect_duress_allowed(&target.origin);
+            let connect_section = target
+                .section
+                .to_connect_section()
+                .unwrap_or(ConnectSheetSection::Account);
+            sheet.select_connect_section(connect_section, allow_duress);
+        } else {
+            sheet.select_section(target.section);
+        }
+        let opened_area = sheet.area;
+        let opened_section = sheet.section;
+        self.settings.sheet = Some(sheet);
+        self.publish_preferences_sheet();
+        let focus =
+            iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+                iced::advanced::widget::Id::new(settings_sheet::CLOSE_ID),
+            ));
+        let load = if opened_area == settings_sheet::Area::Connect {
+            let connect_section = opened_section
+                .to_connect_section()
+                .unwrap_or(ConnectSheetSection::Account);
+            self.start_connect_section_loads(&target.origin, connect_section)
+        } else if opened_area.is_cube_area() {
+            self.enter_cube_settings_section(&target.origin, opened_area, opened_section)
+        } else {
+            Task::none()
+        };
+        Task::batch([focus, load])
+    }
+
+    fn own_screen_flow_blocks_settings_open(&self) -> bool {
+        self.settings
+            .return_target
+            .as_ref()
+            .is_some_and(|target| self.overlay_origin_is_current(&target.origin))
+    }
+
+    fn reconcile_own_screen_flows(&mut self) -> Task<Message> {
+        if let Some(sheet) = &self.settings.sheet {
+            if self.overlay_origin_is_current(&sheet.origin) {
+                if sheet.area == settings_sheet::Area::Connect
+                    && self.connect_plan_flow_active(&sheet.origin)
+                {
+                    return self.suspend_settings_for_own_screen_flow(
+                        settings_sheet::OwnScreenFlow::ConnectPlanChooser,
+                    );
+                }
+                if sheet.area == settings_sheet::Area::Cube
+                    && sheet.section == settings_sheet::Section::BackupProtection
+                    && self.cube_own_screen_flow(&sheet.origin)
+                        == Some(settings_sheet::OwnScreenFlow::RecoveryKit)
+                {
+                    return self.suspend_settings_for_own_screen_flow(
+                        settings_sheet::OwnScreenFlow::RecoveryKit,
+                    );
+                }
+            }
+            return Task::none();
+        }
+        let Some(target) = self.settings.return_target.clone() else {
+            return Task::none();
+        };
+        if !self.overlay_origin_is_current(&target.origin) {
+            self.clear_settings_return_target();
+            return Task::none();
+        }
+        if target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser {
+            let authenticated = self
+                .connect_panel(&target.origin)
+                .is_some_and(crate::app::state::connect::ConnectAccountPanel::is_authenticated);
+            if !authenticated {
+                self.clear_settings_return_target();
+                return Task::none();
+            }
+            if self.connect_plan_flow_active(&target.origin) {
+                return Task::none();
+            }
+            let target = self.settings.return_target.take().unwrap();
+            return self.reopen_settings_from_return_target(target);
+        }
+        if self.cube_own_screen_flow(&target.origin).is_some() {
+            return Task::none();
+        }
+        let target = self.settings.return_target.take().unwrap();
+        self.reopen_settings_from_return_target(target)
     }
 
     fn settings_sheet_message(&mut self, message: settings_sheet::Message) -> Task<Message> {
@@ -5262,42 +6096,63 @@ impl GUI {
             return Task::none();
         };
         if !self.overlay_origin_is_current(&sheet.origin) {
-            self.clear_settings_sheet();
-            return Task::none();
+            return self.clear_settings_sheet();
         }
+        let origin = sheet.origin.clone();
+        let capabilities = self.settings_capabilities(&origin);
+        if let Some(sheet) = &mut self.settings.sheet {
+            sheet.capabilities = capabilities;
+        }
+        let Some(sheet) = &self.settings.sheet else {
+            return Task::none();
+        };
         match message {
             settings_sheet::Message::FocusAction(id) => {
                 iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
             }
             settings_sheet::Message::SelectArea(area) => {
-                if !sheet.place.offers(area) {
+                if !sheet.place.offers_with(area, capabilities) {
                     return Task::none();
                 }
-                let origin = sheet.origin.clone();
-                let was_connect_duress = sheet.area == settings_sheet::Area::Connect
-                    && sheet.section == settings_sheet::Section::Duress;
-                let entering_connect = sheet.area != settings_sheet::Area::Connect
+                let prev_area = sheet.area;
+                let prev_section = sheet.section;
+                let was_connect_duress = prev_area == settings_sheet::Area::Connect
+                    && prev_section == settings_sheet::Section::Duress;
+                let entering_connect = prev_area != settings_sheet::Area::Connect
                     && area == settings_sheet::Area::Connect;
                 if was_connect_duress && area != settings_sheet::Area::Connect {
                     self.scrub_connect_sheet_duress(&origin);
                 }
-                if let Some(sheet) = &mut self.settings.sheet {
+                let (new_area, new_section) = {
+                    let Some(sheet) = &mut self.settings.sheet else {
+                        return Task::none();
+                    };
                     sheet.select_area(area, &mut self.settings.memory);
-                }
-                if entering_connect
-                    && self
-                        .settings
-                        .sheet
-                        .as_ref()
-                        .is_some_and(|sheet| sheet.area == settings_sheet::Area::Connect)
+                    (sheet.area, sheet.section)
+                };
+                let leave_task = if prev_area.is_cube_area() && !new_area.is_cube_area() {
+                    self.leave_cube_settings_section(&origin)
+                } else {
+                    Task::none()
+                };
+                let enter_task = if entering_connect && new_area == settings_sheet::Area::Connect {
+                    self.start_connect_section_loads(&origin, ConnectSheetSection::Account)
+                } else if new_area.is_cube_area()
+                    && (prev_area, prev_section) != (new_area, new_section)
                 {
-                    return self.start_connect_section_loads(&origin, ConnectSheetSection::Account);
-                }
-                Task::none()
+                    self.enter_cube_settings_section(&origin, new_area, new_section)
+                } else if new_area == settings_sheet::Area::ThisDevice
+                    && new_section == settings_sheet::Section::About
+                    && (prev_area, prev_section) != (new_area, new_section)
+                {
+                    self.load_about_versions()
+                } else {
+                    Task::none()
+                };
+                Task::batch([leave_task, enter_task])
             }
             settings_sheet::Message::SelectSection(section) => {
                 if sheet.area == settings_sheet::Area::Connect {
-                    let origin = sheet.origin.clone();
                     let was_duress = sheet.section == settings_sheet::Section::Duress;
                     if let Some(connect_section) = section.to_connect_section() {
                         return self.select_connect_section_in_settings(
@@ -5308,17 +6163,29 @@ impl GUI {
                     }
                     return Task::none();
                 }
-                if let Some(sheet) = &mut self.settings.sheet {
+                let prev_area = sheet.area;
+                let prev_section = sheet.section;
+                let (active_area, active_section) = {
+                    let Some(sheet) = &mut self.settings.sheet else {
+                        return Task::none();
+                    };
                     sheet.select_section(section);
+                    (sheet.area, sheet.section)
+                };
+                if (prev_area, prev_section) == (active_area, active_section) {
+                    return Task::none();
                 }
-                if self.settings.sheet.as_ref().is_some_and(|sheet| {
-                    sheet.area == settings_sheet::Area::ThisDevice
-                        && sheet.section == settings_sheet::Section::About
-                }) {
+                if active_area.is_cube_area() {
+                    return self.enter_cube_settings_section(&origin, active_area, active_section);
+                }
+                if active_area == settings_sheet::Area::ThisDevice
+                    && active_section == settings_sheet::Section::About
+                {
                     return self.load_about_versions();
                 }
                 Task::none()
             }
+            settings_sheet::Message::App(msg) => self.cube_settings_app_message(origin, msg),
             settings_sheet::Message::Connect(msg) => self.connect_area_message(msg),
             settings_sheet::Message::ThisDevice(msg) => self.this_device_message(msg),
             settings_sheet::Message::Close => self.close_settings_sheet(),
@@ -5549,6 +6416,33 @@ pub fn compose_overlay<'a, M: 'a>(
             content: background
         }),
         overlay,
+    ]
+    .into()
+}
+
+/// Layers a full-surface own-screen flow (such as Connect plan chooser) over an
+/// inert background, preserving only the 64px top bar on test networks (S1).
+pub fn compose_own_screen<'a, M: 'a>(
+    background: Element<'a, M>,
+    screen: Element<'a, M>,
+    preserve_top_bar: bool,
+) -> Element<'a, M> {
+    if preserve_top_bar {
+        return iced::widget::stack![
+            Element::new(InertBackground {
+                content: background
+            }),
+            iced::widget::Column::new()
+                .push(iced::widget::Space::new().height(64))
+                .push(screen),
+        ]
+        .into();
+    }
+    iced::widget::stack![
+        Element::new(InertBackground {
+            content: background
+        }),
+        screen,
     ]
     .into()
 }
