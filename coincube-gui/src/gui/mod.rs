@@ -2003,7 +2003,33 @@ impl GUI {
         }
     }
 
+    fn clear_settings_return_target(&mut self) {
+        let Some(target) = self.settings.return_target.take() else {
+            return;
+        };
+        let Some(tab) = self.panes.get_mut(target.origin.pane).and_then(|pane| {
+            pane.tabs
+                .iter_mut()
+                .find(|tab| tab.id == target.origin.tab_id)
+        }) else {
+            return;
+        };
+        if tab.preferences_source() != Some(target.origin.source) {
+            return;
+        }
+        if target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser {
+            match &mut tab.state {
+                tab::State::Home(home) => home.connect_account.clear_plan_flow(),
+                tab::State::App(app) => app.connect_sheet_account_mut().clear_plan_flow(),
+                _ => {}
+            }
+        } else if let tab::State::App(app) = &mut tab.state {
+            app.cancel_own_screen_flow();
+        }
+    }
+
     fn clear_settings_sheet(&mut self) {
+        self.clear_settings_return_target();
         if let Some(sheet) = self.settings.sheet.take() {
             if sheet.area == settings_sheet::Area::Connect
                 && sheet.section == settings_sheet::Section::Duress
@@ -3139,6 +3165,14 @@ impl GUI {
         {
             self.clear_settings_sheet();
         }
+        if self
+            .settings
+            .return_target
+            .as_ref()
+            .is_some_and(|target| !self.overlay_origin_is_current(&target.origin))
+        {
+            self.clear_settings_return_target();
+        }
     }
 
     fn intercept_verified_unlock_duress(
@@ -3491,6 +3525,7 @@ impl GUI {
         }
         self.reconcile_overlay_origins();
         auth_tasks.push(self.reconcile_connect_settings());
+        auth_tasks.push(self.reconcile_own_screen_flows());
         self.publish_preferences_sheet();
         auth_tasks.push(routed);
         self.adopt_pending_unlock_candidates(ready_unlock, opening_pin);
@@ -3708,6 +3743,13 @@ impl GUI {
                 action::focus_next_visible(settings_sheet::CONTENT_SCROLL_ID)
             };
         }
+        if self.connect_plan_flow_screen_active() {
+            return if shift {
+                action::focus_previous_visible(crate::app::view::connect::PLAN_FLOW_SCROLL_ID)
+            } else {
+                action::focus_next_visible(crate::app::view::connect::PLAN_FLOW_SCROLL_ID)
+            };
+        }
         log::debug!("Tab pressed!");
         let focus = if shift {
             action::focus_previous_visible(crate::app::view::nav::shell::MIDDLE_SCROLL_ID)
@@ -3784,6 +3826,50 @@ impl GUI {
                 ));
             }
             return self.close_settings_sheet();
+        }
+        if let Some(target) = self.settings.return_target.clone() {
+            if !self.overlay_origin_is_current(&target.origin) {
+                self.clear_settings_return_target();
+                return Task::none();
+            }
+            if target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser {
+                let intent = self
+                    .connect_panel(&target.origin)
+                    .and_then(|acct| acct.plan_flow_escape_intent());
+                let Some(intent) = intent else {
+                    return Task::none();
+                };
+                let inner = match target.origin.source {
+                    tab::PreferencesSource::Home => tab::Message::Launch(home::Message::View(
+                        home::ViewMessage::ConnectSheetAccount(intent),
+                    )),
+                    tab::PreferencesSource::App(_) => tab::Message::Run(AppMessage::View(
+                        crate::app::view::Message::ConnectAccount(intent),
+                    )),
+                };
+                return self.update(Message::Pane(
+                    target.origin.pane,
+                    pane::Message::tab(target.origin.tab_id, inner),
+                ));
+            }
+            let intent = self
+                .panes
+                .get(target.origin.pane)
+                .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == target.origin.tab_id))
+                .and_then(|tab| match &tab.state {
+                    tab::State::App(app) => app.own_screen_escape_intent(),
+                    _ => None,
+                });
+            let Some(intent) = intent else {
+                return Task::none();
+            };
+            return self.update(Message::Pane(
+                target.origin.pane,
+                pane::Message::tab(
+                    target.origin.tab_id,
+                    tab::Message::Run(AppMessage::View(intent)),
+                ),
+            ));
         }
         let Some((pane_id, tab_id, generation, intent)) = self.focus.and_then(|pane_id| {
             let pane = self.panes.get(pane_id)?;
@@ -4627,6 +4713,23 @@ impl GUI {
     }
 
     fn handle_pane_message(&mut self, i: pane_grid::Pane, msg: pane::Message) -> Task<Message> {
+        if let pane::Message::Tab(tab_id, inner) = &msg {
+            if matches!(
+                inner.as_ref(),
+                tab::Message::Run(AppMessage::View(
+                    crate::app::view::Message::Menu(_)
+                        | crate::app::view::Message::SetupVault
+                        | crate::app::view::Message::SetupVaultRestoreFromKit
+                ))
+            ) && self
+                .settings
+                .return_target
+                .as_ref()
+                .is_some_and(|t| t.origin.pane == i && t.origin.tab_id == *tab_id)
+            {
+                self.clear_settings_return_target();
+            }
+        }
         match msg {
             // Handle ListCurrencies requests separately.
             pane::Message::Tab(tab_id, inner)
@@ -5220,6 +5323,39 @@ impl GUI {
                 );
             }
         }
+        if let Some(target) = &self.settings.return_target {
+            if target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser
+                && self.overlay_origin_is_current(&target.origin)
+            {
+                if let Some(acct) = self
+                    .connect_panel(&target.origin)
+                    .filter(|acct| acct.plan_flow_active())
+                {
+                    let pane_id = target.origin.pane;
+                    let tab_id = target.origin.tab_id;
+                    let is_home = matches!(target.origin.source, tab::PreferencesSource::Home);
+                    let screen = crate::app::view::connect::plan_flow_own_screen(acct).map(
+                        move |account_msg| {
+                            let inner = if is_home {
+                                tab::Message::Launch(home::Message::View(
+                                    home::ViewMessage::ConnectSheetAccount(account_msg),
+                                ))
+                            } else {
+                                tab::Message::Run(AppMessage::View(
+                                    crate::app::view::Message::ConnectAccount(account_msg),
+                                ))
+                            };
+                            Message::Pane(pane_id, pane::Message::tab(tab_id, inner))
+                        },
+                    );
+                    return compose_own_screen(
+                        background,
+                        screen,
+                        self.origin_on_test_network(&target.origin),
+                    );
+                }
+            }
+        }
         background
     }
 
@@ -5298,6 +5434,14 @@ impl GUI {
             }
             self.clear_settings_sheet();
         }
+        if self
+            .settings
+            .return_target
+            .as_ref()
+            .is_some_and(|target| self.overlay_origin_is_current(&target.origin))
+        {
+            return Task::none();
+        }
         let focus = self
             .overlay_origin(None)
             .map(|origin| Self::settings_button_focus_id(origin.source));
@@ -5334,6 +5478,14 @@ impl GUI {
                 .and_then(tab::Tab::preferences_source)
         });
         if current_source != Some(source) {
+            return Task::none();
+        }
+        if self
+            .settings
+            .return_target
+            .as_ref()
+            .is_some_and(|target| self.overlay_origin_is_current(&target.origin))
+        {
             return Task::none();
         }
         let focus = Some(Self::settings_button_focus_id(source));
@@ -5725,11 +5877,191 @@ impl GUI {
                 ));
                 Task::batch([close, forward])
             }
+            msg @ crate::app::view::Message::Settings(
+                crate::app::view::SettingsMessage::RecoveryKit(
+                    crate::app::view::RecoveryKitMessage::Start(_)
+                    | crate::app::view::RecoveryKitMessage::Remove,
+                )
+                | crate::app::view::SettingsMessage::BackupMasterSeed(
+                    crate::app::view::BackupWalletMessage::Start,
+                )
+                | crate::app::view::SettingsMessage::VaultDescriptor(
+                    crate::app::view::VaultDescriptorMessage::Start,
+                )
+                | crate::app::view::SettingsMessage::ReviewDescriptorCopy
+                | crate::app::view::SettingsMessage::ExportEncryptedDescriptor
+                | crate::app::view::SettingsMessage::ReviewPlaintextDescriptorExport
+                | crate::app::view::SettingsMessage::ExportPlaintextDescriptor
+                | crate::app::view::SettingsMessage::ExportTransactions
+                | crate::app::view::SettingsMessage::ExportLabels
+                | crate::app::view::SettingsMessage::ExportWallet
+                | crate::app::view::SettingsMessage::ImportWallet
+                | crate::app::view::SettingsMessage::RegisterWallet,
+            ) => {
+                let task = self.update(Message::Pane(
+                    origin.pane,
+                    pane::Message::tab(origin.tab_id, tab::Message::Run(AppMessage::View(msg))),
+                ));
+                if self.overlay_origin_is_current(&origin) {
+                    if let Some(flow) = self.cube_own_screen_flow(&origin) {
+                        return Task::batch([
+                            task,
+                            self.suspend_settings_for_own_screen_flow(flow),
+                        ]);
+                    }
+                }
+                task
+            }
             other => Task::done(Message::Pane(
                 origin.pane,
                 pane::Message::tab(origin.tab_id, tab::Message::Run(AppMessage::View(other))),
             )),
         }
+    }
+
+    fn cube_own_screen_flow(
+        &self,
+        origin: &OverlayOrigin,
+    ) -> Option<settings_sheet::OwnScreenFlow> {
+        let tab = self
+            .panes
+            .get(origin.pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == origin.tab_id)?;
+        match &tab.state {
+            tab::State::App(app) => app.active_own_screen_flow(),
+            _ => None,
+        }
+    }
+
+    fn connect_plan_flow_active(&self, origin: &OverlayOrigin) -> bool {
+        self.connect_panel(origin)
+            .is_some_and(crate::app::state::connect::ConnectAccountPanel::plan_flow_active)
+    }
+
+    fn connect_plan_flow_screen_active(&self) -> bool {
+        self.settings.sheet.is_none()
+            && self.settings.return_target.as_ref().is_some_and(|target| {
+                target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser
+                    && self.overlay_origin_is_current(&target.origin)
+                    && self.connect_plan_flow_active(&target.origin)
+            })
+    }
+
+    fn suspend_settings_for_own_screen_flow(
+        &mut self,
+        flow: settings_sheet::OwnScreenFlow,
+    ) -> Task<Message> {
+        let Some(sheet) = self.settings.sheet.take() else {
+            return Task::none();
+        };
+        if sheet.area == settings_sheet::Area::Connect
+            && sheet.section == settings_sheet::Section::Duress
+        {
+            self.scrub_connect_sheet_duress(&sheet.origin);
+        }
+        // Keep `app.settings_sheet_menu` intact so subscriptions, routing,
+        // and the active own-screen flow stay alive until it finishes.
+        self.settings.return_target = Some(settings_sheet::SettingsReturnTarget {
+            origin: sheet.origin,
+            area: sheet.area,
+            section: sheet.section,
+            flow,
+        });
+        self.publish_preferences_sheet();
+        Task::none()
+    }
+
+    fn reopen_settings_from_return_target(
+        &mut self,
+        target: settings_sheet::SettingsReturnTarget,
+    ) -> Task<Message> {
+        if !self.overlay_origin_is_current(&target.origin) {
+            return Task::none();
+        }
+        let Some(place) = self.settings_place(&target.origin) else {
+            return Task::none();
+        };
+        let capabilities = self.settings_capabilities(&target.origin);
+        let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
+        let mut sheet = settings_sheet::SettingsSheet::open_at_with_capabilities(
+            target.origin.clone(),
+            place,
+            &mut self.settings.memory,
+            Some(target.area),
+            capabilities,
+            diagnostics,
+        );
+        if target.area == settings_sheet::Area::Connect {
+            let allow_duress = self.connect_duress_allowed(&target.origin);
+            let connect_section = target
+                .section
+                .to_connect_section()
+                .unwrap_or(ConnectSheetSection::Account);
+            sheet.select_connect_section(connect_section, allow_duress);
+        } else {
+            sheet.select_section(target.section);
+        }
+        let opened_area = sheet.area;
+        let opened_section = sheet.section;
+        self.settings.sheet = Some(sheet);
+        self.publish_preferences_sheet();
+        let focus =
+            iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+                iced::advanced::widget::Id::new(settings_sheet::CLOSE_ID),
+            ));
+        let load = if opened_area == settings_sheet::Area::Connect {
+            let connect_section = opened_section
+                .to_connect_section()
+                .unwrap_or(ConnectSheetSection::Account);
+            self.start_connect_section_loads(&target.origin, connect_section)
+        } else if opened_area.is_cube_area() {
+            self.enter_cube_settings_section(&target.origin, opened_area, opened_section)
+        } else {
+            Task::none()
+        };
+        Task::batch([focus, load])
+    }
+
+    fn reconcile_own_screen_flows(&mut self) -> Task<Message> {
+        if let Some(sheet) = &self.settings.sheet {
+            if sheet.area == settings_sheet::Area::Connect
+                && self.overlay_origin_is_current(&sheet.origin)
+                && self.connect_plan_flow_active(&sheet.origin)
+            {
+                return self.suspend_settings_for_own_screen_flow(
+                    settings_sheet::OwnScreenFlow::ConnectPlanChooser,
+                );
+            }
+            return Task::none();
+        }
+        let Some(target) = self.settings.return_target.clone() else {
+            return Task::none();
+        };
+        if !self.overlay_origin_is_current(&target.origin) {
+            self.clear_settings_return_target();
+            return Task::none();
+        }
+        if target.flow == settings_sheet::OwnScreenFlow::ConnectPlanChooser {
+            let authenticated = self
+                .connect_panel(&target.origin)
+                .is_some_and(crate::app::state::connect::ConnectAccountPanel::is_authenticated);
+            if !authenticated {
+                self.settings.return_target = None;
+                return Task::none();
+            }
+            if self.connect_plan_flow_active(&target.origin) {
+                return Task::none();
+            }
+            let target = self.settings.return_target.take().unwrap();
+            return self.reopen_settings_from_return_target(target);
+        }
+        if self.cube_own_screen_flow(&target.origin).is_some() {
+            return Task::none();
+        }
+        let target = self.settings.return_target.take().unwrap();
+        self.reopen_settings_from_return_target(target)
     }
 
     fn settings_sheet_message(&mut self, message: settings_sheet::Message) -> Task<Message> {
@@ -6057,6 +6389,33 @@ pub fn compose_overlay<'a, M: 'a>(
             content: background
         }),
         overlay,
+    ]
+    .into()
+}
+
+/// Layers a full-surface own-screen flow (such as Connect plan chooser) over an
+/// inert background, preserving only the 64px top bar on test networks (S1).
+pub fn compose_own_screen<'a, M: 'a>(
+    background: Element<'a, M>,
+    screen: Element<'a, M>,
+    preserve_top_bar: bool,
+) -> Element<'a, M> {
+    if preserve_top_bar {
+        return iced::widget::stack![
+            Element::new(InertBackground {
+                content: background
+            }),
+            iced::widget::Column::new()
+                .push(iced::widget::Space::new().height(64))
+                .push(screen),
+        ]
+        .into();
+    }
+    iced::widget::stack![
+        Element::new(InertBackground {
+            content: background
+        }),
+        screen,
     ]
     .into()
 }

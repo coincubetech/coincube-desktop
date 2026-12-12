@@ -668,11 +668,38 @@ impl SettingsSheet {
     }
 }
 
-/// The GUI's Settings state: the open sheet, if any, and the remembered areas,
+/// An active full-screen / own-screen flow launched from inside Settings.
+/// While one of these is running, Settings closes so the flow owns the screen,
+/// and [`SettingsReturnTarget`] remembers where to return when it finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnScreenFlow {
+    RecoveryKit,
+    RecoveryPhrase,
+    VaultDescriptor,
+    DescriptorCopyReview,
+    WalletDescriptorExport,
+    RegisterWallet,
+    VaultImportExport,
+    ConnectPlanChooser,
+}
+
+/// The Settings destination to reopen when an [`OwnScreenFlow`] completes or
+/// is cancelled on the same origin tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsReturnTarget {
+    pub origin: OverlayOrigin,
+    pub area: Area,
+    pub section: Section,
+    pub flow: OwnScreenFlow,
+}
+
+/// The GUI's Settings state: the open sheet, if any, the return target for an
+/// active own-screen flow launched from Settings, and the remembered areas,
 /// which outlive the sheet.
 #[derive(Default)]
 pub struct SettingsState {
     pub sheet: Option<SettingsSheet>,
+    pub return_target: Option<SettingsReturnTarget>,
     pub memory: AreaMemory,
 }
 
@@ -4770,6 +4797,725 @@ mod inline_confirm_tests {
                     "leaving the stale sheet must interrupt the unfocused tab's pending confirm"
                 );
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod own_screen_flow_tests {
+    use super::*;
+    use crate::app::{
+        menu::{CubeSubMenu, Menu},
+        state::settings::{general::BackupSeedState, recovery_kit::RecoveryKitState},
+        view::{
+            BackupWalletMessage, ConnectAccountMessage, Message as ViewMessage, RecoveryKitMessage,
+            RecoveryKitMode, SettingsMessage, VaultDescriptorMessage,
+        },
+        Message as AppMessage,
+    };
+    use crate::dir::CoincubeDirectory;
+    use crate::export::ImportExportMessage;
+    use crate::gui::{pane, tab, Config, GlobalCache, Message, ZoomState, GUI};
+    use crate::services::coincube::{
+        BillingCycle, ConnectPlan, PlanEntitlements, PlanStatus, PlanTier, RecoveryKitStatus,
+    };
+
+    fn with_runtime(name: &'static str, body: impl FnOnce(&std::path::Path) + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let _guard = rt.enter();
+                let path = std::env::temp_dir().join(format!("{}-{}", name, uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&path).unwrap();
+                body(&path);
+                std::fs::remove_dir_all(&path).ok();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn gui_with_app(
+        path: &std::path::Path,
+        app: crate::app::App,
+    ) -> (GUI, iced::widget::pane_grid::Pane) {
+        let pane = pane::Pane::new_with_tab(tab::State::App(app));
+        let (panes, pane_id) = iced::widget::pane_grid::State::new(pane);
+        let gui = GUI {
+            panes,
+            focus: Some(pane_id),
+            config: Config::new(CoincubeDirectory::new(path.to_path_buf()), None),
+            window_id: None,
+            window_init: None,
+            window_config: None,
+            global_cache: GlobalCache::default(),
+            theme_mode: Default::default(),
+            system_theme: None,
+            system_reduces_motion: None,
+            settings: Default::default(),
+            preferences: super::super::unresolved_test_preferences(),
+            zoom: ZoomState::default(),
+            worldview_sharing: super::super::worldview::Sharing::default(),
+        };
+        (gui, pane_id)
+    }
+
+    fn rendered_texts<'a, M>(mut element: Element<'a, M>) -> Vec<String> {
+        use iced::advanced::widget::operation::Operation;
+        use iced::advanced::{layout, renderer::Headless, widget::Tree, Layout};
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            font::REGULAR,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1440.0, 900.0)),
+        );
+        #[derive(Default)]
+        struct CollectText(Vec<String>);
+        impl Operation for CollectText {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, _bounds: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let mut texts = CollectText::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    fn press_escape(gui: &mut GUI) {
+        drop(gui.update(Message::KeyPressed(crate::gui::Key::Escape)));
+    }
+
+    fn send_app_view(gui: &mut GUI, pane_id: iced::widget::pane_grid::Pane, view_msg: ViewMessage) {
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(tab_id, tab::Message::Run(AppMessage::View(view_msg))),
+        )));
+    }
+
+    fn drain_task_into_gui(gui: &mut GUI, task: iced::Task<Message>) {
+        use iced::futures::StreamExt;
+        let actions: Vec<_> = iced::futures::executor::block_on(async {
+            match iced_runtime::task::into_stream(task) {
+                Some(stream) => stream.collect::<Vec<_>>().await,
+                None => Vec::new(),
+            }
+        });
+        for action in actions {
+            if let iced_runtime::Action::Output(msg) = action {
+                drop(gui.update(msg));
+            }
+        }
+    }
+
+    fn signed_in_connect_account(acct: &mut ConnectAccountPanel) {
+        let mut client = crate::services::coincube::CoincubeClient::new();
+        client.set_token("synthetic-plan-token");
+        acct.install_admitted_client(client);
+        acct.user = Some(crate::services::coincube::User {
+            id: 7,
+            email: "plans@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        acct.step = ConnectFlowStep::Dashboard;
+        acct.plan = Some(ConnectPlan {
+            plan: PlanTier::Pro,
+            status: PlanStatus::Active,
+            renewal_at: None,
+            entitlements: PlanEntitlements::default(),
+            billing_cycle: Some(BillingCycle::Annual),
+            plan_provenance: None,
+            pending_plan: None,
+            pending_plan_at: None,
+            pending_billing_cycle: None,
+            payment_method: None,
+            auto_renew: Some(true),
+            next_charge_at: None,
+            next_charge_amount: None,
+            grace_ends_at: None,
+        });
+    }
+
+    #[test]
+    fn recovery_kit_runs_on_own_screen_and_returns_to_backup_protection() {
+        with_runtime("cdsk68-recovery-kit", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
+            app.cache_mut().connect_authenticated = true;
+            app.cache_mut().current_cube_server_id = Some(42);
+            app.global_settings_mut_for_tests().recovery_kit.status = Some(RecoveryKitStatus {
+                has_recovery_kit: false,
+                has_encrypted_seed: false,
+                has_encrypted_wallet_descriptor: false,
+                encryption_scheme: String::new(),
+                created_at: None,
+                updated_at: None,
+                owner_self: None,
+            });
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            // Open Settings › Cube › Backup & protection.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::BackupProtection
+            );
+
+            // Start Recovery Kit wizard: Settings closes and remembers Backup & protection.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(
+                    RecoveryKitMode::Create,
+                ))),
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Recovery Kit wizard must close the Settings sheet"
+            );
+            let target = gui
+                .settings
+                .return_target
+                .as_ref()
+                .expect("return target saved");
+            assert_eq!(target.area, Area::Cube);
+            assert_eq!(target.section, Section::BackupProtection);
+            assert_eq!(target.flow, OwnScreenFlow::RecoveryKit);
+
+            // Settings shortcut is blocked while the own-screen flow is active.
+            drop(gui.update(Message::KeyPressed(crate::gui::Key::Settings)));
+            assert!(gui.settings.sheet.is_none());
+
+            // Pressing Escape cancels PIN entry and returns to Settings › Cube › Backup & protection.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from Recovery Kit must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+            assert!(gui.settings.return_target.is_none());
+
+            // Start again, move to Removing (Esc must be ignored), then Completed → DismissCompleted reopens.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(
+                    RecoveryKitMode::Create,
+                ))),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.global_settings_mut_for_tests().recovery_kit.flow = RecoveryKitState::Removing;
+            }
+            press_escape(&mut gui);
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Escape during Removing must not cancel or reopen Settings"
+            );
+
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.global_settings_mut_for_tests().recovery_kit.flow =
+                    RecoveryKitState::Completed {
+                        updated_at: "2026-12-11T00:00:00Z".into(),
+                        now_has_seed: true,
+                        now_has_descriptor: false,
+                    };
+            }
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(
+                    RecoveryKitMessage::DismissCompleted,
+                )),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("DismissCompleted must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn recovery_phrase_runs_on_own_screen_and_returns_to_backup_protection() {
+        with_runtime("cdsk68-recovery-phrase", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::BackupMasterSeed(
+                    BackupWalletMessage::Start,
+                )),
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Recovery phrase must close Settings"
+            );
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::RecoveryPhrase
+            );
+
+            // Cancel via Escape returns to Settings › Cube › Backup & protection.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from recovery phrase must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+
+            // Done path: Complete from Completed returns to Settings › Cube › Backup & protection.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::BackupMasterSeed(
+                    BackupWalletMessage::Start,
+                )),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                let datadir = CoincubeDirectory::new(path.to_path_buf());
+                app.global_settings_mut_for_tests()
+                    .set_backup_state_for_tests(&datadir, BackupSeedState::Completed);
+            }
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::BackupMasterSeed(
+                    BackupWalletMessage::Complete,
+                )),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Complete must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn vault_descriptor_runs_on_own_screen_and_returns_to_backup_protection() {
+        with_runtime("cdsk68-vault-descriptor", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Start,
+                )),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::VaultDescriptor
+            );
+
+            // Escape closes Vault descriptor and reopens Settings › Cube › Backup & protection.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from Vault descriptor must reopen Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+
+            // Start → Show → Close (done) also returns to Backup & protection.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Start,
+                )),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Show,
+                )),
+            );
+            assert!(gui.settings.sheet.is_none());
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Close,
+                )),
+            );
+            let sheet = gui.settings.sheet.as_ref().expect("Close reopens Settings");
+            assert_eq!(sheet.area, Area::Cube);
+            assert_eq!(sheet.section, Section::BackupProtection);
+        });
+    }
+
+    #[test]
+    fn vault_wallet_copy_review_export_and_register_run_on_own_screen_and_return() {
+        with_runtime("cdsk68-vault-wallet-flows", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            // 1. Descriptor copy review: ToggleWalletExpert stays in Settings, ReviewDescriptorCopy leaves.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::WalletSigners
+            );
+            let toggle = gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ToggleWalletExpert),
+            )));
+            drain_task_into_gui(&mut gui, toggle);
+            assert!(
+                gui.settings.sheet.is_some(),
+                "ToggleWalletExpert must stay inside Settings"
+            );
+
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewDescriptorCopy),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::DescriptorCopyReview
+            );
+
+            // Esc cancels copy review and returns to Vault › Wallet & signers.
+            press_escape(&mut gui);
+            let sheet = gui.settings.sheet.as_ref().expect("Esc reopens Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::WalletSigners);
+
+            // 2. ConfirmDescriptorCopy (done) also returns to Vault › Wallet & signers.
+            let toggle = gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ToggleWalletExpert),
+            )));
+            drain_task_into_gui(&mut gui, toggle);
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewDescriptorCopy),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::ConfirmDescriptorCopy),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Confirm reopens Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::WalletSigners);
+
+            // 3. RegisterWallet opens on its own screen; Esc & Close both return to Vault › Wallet & signers.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RegisterWallet),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::RegisterWallet
+            );
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from RegisterWallet reopens Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::WalletSigners);
+        });
+    }
+
+    #[test]
+    fn vault_plaintext_export_review_and_modal_handoff_return_to_data_exports() {
+        with_runtime("cdsk68-vault-data-exports", |path| {
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectArea(
+                    Area::Vault,
+                ))),
+            );
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::VaultDataExports,
+                ))),
+            );
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::VaultDataExports
+            );
+
+            // ReviewPlaintextDescriptorExport suspends Settings.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewPlaintextDescriptorExport),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::VaultImportExport
+            );
+
+            // Escape cancels plaintext review and returns to Vault › Data & exports.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from plaintext review reopens Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::VaultDataExports);
+
+            // Confirm handoff: Review → ExportPlaintextDescriptor keeps Settings closed
+            // across review → export modal, then ImportExportMessage::Close reopens Settings.
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewPlaintextDescriptorExport),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Settings(SettingsMessage::ExportPlaintextDescriptor),
+            );
+            assert!(
+                gui.settings.sheet.is_none(),
+                "Settings must stay closed across Review → VaultExportModal handoff"
+            );
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::ImportExport(ImportExportMessage::Close),
+            );
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Closing VaultExportModal must reopen Settings");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::VaultDataExports);
+        });
+    }
+
+    #[test]
+    fn connect_plan_chooser_runs_on_own_screen_from_launcher_and_cube_and_returns() {
+        let _guard = crate::app::session::test_guard();
+        with_runtime("cdsk68-connect-plan-chooser", |path| {
+            // 1. Launcher origin.
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut gui = super::this_device_tests::launcher_gui(&root);
+            let pane_id = gui.focus.unwrap();
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                signed_in_connect_account(&mut home.connect_account);
+            }
+
+            drop(gui.open_connect_settings(ConnectSheetSection::PlanBilling, None, false));
+            assert_eq!(gui.settings.sheet.as_ref().unwrap().area, Area::Connect);
+            assert_eq!(
+                gui.settings.sheet.as_ref().unwrap().section,
+                Section::PlanBilling
+            );
+
+            drop(gui.update(Message::SettingsSheet(super::Message::Connect(
+                ConnectSheetMessage::Account(ConnectAccountMessage::ComparePlans(true)),
+            ))));
+            assert!(
+                gui.settings.sheet.is_none(),
+                "ComparePlans(true) must close Settings and run on its own screen"
+            );
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::ConnectPlanChooser
+            );
+            let texts = rendered_texts(gui.view());
+            assert!(
+                !texts.iter().any(|t| t == "This device"),
+                "own-screen plan chooser must not render the Settings chrome"
+            );
+
+            // Transition to ReviewPlanChange keeps Settings closed.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(crate::home::Message::View(
+                        crate::home::ViewMessage::ConnectSheetAccount(
+                            ConnectAccountMessage::ReviewPlanChange(PlanTier::Estate),
+                        ),
+                    )),
+                ),
+            )));
+            assert!(gui.settings.sheet.is_none());
+
+            // Escape dismisses leavable review/checkout and reopens Settings › Connect › Plan & billing.
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from plan chooser must reopen Settings");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::PlanBilling);
+
+            // 2. Cube origin.
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            signed_in_connect_account(app.connect_sheet_account_mut());
+            app.cache_mut().connect_authenticated = true;
+            let (mut cube_gui, cube_pane) = gui_with_app(path, app);
+
+            drop(cube_gui.open_connect_settings(ConnectSheetSection::PlanBilling, None, false));
+            drop(
+                cube_gui.update(Message::SettingsSheet(super::Message::Connect(
+                    ConnectSheetMessage::Account(ConnectAccountMessage::ComparePlans(true)),
+                ))),
+            );
+            assert!(cube_gui.settings.sheet.is_none());
+            assert_eq!(
+                cube_gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::ConnectPlanChooser
+            );
+            send_app_view(
+                &mut cube_gui,
+                cube_pane,
+                ViewMessage::ConnectAccount(ConnectAccountMessage::ComparePlans(false)),
+            );
+            let sheet = cube_gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("ComparePlans(false) on Cube must reopen Settings");
+            assert_eq!(sheet.area, Area::Connect);
+            assert_eq!(sheet.section, Section::PlanBilling);
+        });
+    }
+
+    #[test]
+    fn navigation_tab_switch_and_sign_out_clear_return_target_without_reopening() {
+        let _guard = crate::app::session::test_guard();
+        with_runtime("cdsk68-clear-return-target", |path| {
+            // 1. Sidebar navigation away during Vault descriptor clears return_target and never reopens Settings.
+            let (app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Start,
+                )),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert!(gui.settings.return_target.is_some());
+
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Menu(Menu::Cube(CubeSubMenu::Overview)),
+            );
+            assert!(
+                gui.settings.sheet.is_none(),
+                "explicit navigation away must not reopen Settings"
+            );
+            assert!(gui.settings.return_target.is_none());
+
+            // 2. Switching focused tab clears return_target and interrupts the old tab's flow.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::VaultDescriptor(
+                    VaultDescriptorMessage::Start,
+                )),
+            ))));
+            let (other_app, _) = crate::app::shell_tests::bitcoin_app(path);
+            let pane = gui.panes.get_mut(pane_id).unwrap();
+            pane.tabs
+                .push(tab::Tab::new(99, tab::State::App(other_app)));
+            pane.focused_tab = 1;
+            press_escape(&mut gui);
+            assert!(gui.settings.sheet.is_none());
+            assert!(gui.settings.return_target.is_none());
+
+            // 3. Connect sign-out during plan chooser clears return_target without reopening Settings.
+            let root = CoincubeDirectory::new(path.to_path_buf());
+            let mut launcher = super::this_device_tests::launcher_gui(&root);
+            let lpane = launcher.focus.unwrap();
+            let ltab = launcher.panes.get(lpane).unwrap().tabs[0].id;
+            if let tab::State::Home(home) =
+                &mut launcher.panes.get_mut(lpane).unwrap().tabs[0].state
+            {
+                signed_in_connect_account(&mut home.connect_account);
+            }
+            drop(launcher.open_connect_settings(ConnectSheetSection::PlanBilling, None, false));
+            drop(
+                launcher.update(Message::SettingsSheet(super::Message::Connect(
+                    ConnectSheetMessage::Account(ConnectAccountMessage::ComparePlans(true)),
+                ))),
+            );
+            assert!(launcher.settings.sheet.is_none());
+            assert!(launcher.settings.return_target.is_some());
+
+            drop(launcher.update(Message::Pane(
+                lpane,
+                pane::Message::tab(
+                    ltab,
+                    tab::Message::Launch(crate::home::Message::View(
+                        crate::home::ViewMessage::ConnectSheetAccount(
+                            ConnectAccountMessage::LogOut,
+                        ),
+                    )),
+                ),
+            )));
+            assert!(
+                launcher.settings.sheet.is_none(),
+                "logging out during plan chooser must not reopen Settings"
+            );
+            assert!(launcher.settings.return_target.is_none());
         });
     }
 }

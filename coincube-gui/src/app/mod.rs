@@ -10914,6 +10914,9 @@ impl App {
                 // to switch tabs (and possibly poke around this one)
                 // while it's in flight — the flag is consumed on the
                 // auth-success edge a few branches below, or on logout.
+                if self.active_own_screen_flow().is_some() {
+                    self.cancel_own_screen_flow();
+                }
                 let close_task = self
                     .panels
                     .current_mut()
@@ -10925,7 +10928,10 @@ impl App {
                 let nickname_task = self.save_pending_spark_nickname(&menu);
                 return Task::batch([close_task, nickname_task, self.set_current_panel(menu)]);
             }
-            Message::View(view::Message::Close) if self.activity_detail_back_applies() => {
+            Message::View(view::Message::Close)
+                if self.activity_detail_back_applies()
+                    && self.active_own_screen_flow().is_none() =>
+            {
                 return self.route_activity_detail_back();
             }
             // Activity's own results and intents reach it from any route: the
@@ -11700,8 +11706,45 @@ impl App {
         if let Some(panel) = journey {
             // Import or restore holds the window from the imported wallet's
             // Source step until the user leaves Done.
-            panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some())
-        } else if self.cache.ai_access_enabled()
+            return panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some());
+        }
+        if self.settings_sheet_menu.is_some()
+            && !matches!(
+                self.panels.current,
+                Menu::Cube(menu::CubeSubMenu::Settings(_))
+            )
+        {
+            if let Some(flow_view) = self.panels.global_settings.own_screen_view(&self.cache) {
+                return view::replacement_page(
+                    &self.panels.current,
+                    &self.cache,
+                    coincube_ui::widget::Column::new()
+                        .spacing(20)
+                        .push(flow_view),
+                );
+            }
+        }
+        let base = self.active_panel_base_view();
+        if self.settings_sheet_menu.is_some()
+            && !matches!(
+                self.panels.current,
+                Menu::Vault(menu::VaultSubMenu::Settings(_))
+            )
+        {
+            if let Some(vault_settings) = self
+                .panels
+                .vault_settings
+                .as_ref()
+                .filter(|v| v.active_own_screen_flow().is_some())
+            {
+                return vault_settings.wrap_own_screen_overlay(base);
+            }
+        }
+        base
+    }
+
+    fn active_panel_base_view(&self) -> Element<'_, view::Message> {
+        if self.cache.ai_access_enabled()
             && matches!(
                 self.panels.current,
                 Menu::Cube(menu::CubeSubMenu::Settings(
@@ -12185,6 +12228,40 @@ impl App {
         flush
     }
 
+    pub(crate) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        self.panels
+            .global_settings
+            .active_own_screen_flow()
+            .or_else(|| {
+                self.panels
+                    .vault_settings
+                    .as_ref()
+                    .and_then(|v| v.active_own_screen_flow())
+            })
+    }
+
+    pub(crate) fn own_screen_escape_intent(&self) -> Option<view::Message> {
+        self.panels
+            .global_settings
+            .own_screen_escape_intent()
+            .or_else(|| {
+                self.panels
+                    .vault_settings
+                    .as_ref()
+                    .and_then(|v| v.own_screen_escape_intent())
+            })
+    }
+
+    pub(crate) fn cancel_own_screen_flow(&mut self) {
+        self.panels.global_settings.cancel_own_screen_flow();
+        if let Some(vault_settings) = &mut self.panels.vault_settings {
+            vault_settings.interrupt();
+        }
+        self.settings_sheet_menu = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn settings_sheet_menu_for_tests(&self) -> Option<&Menu> {
         self.settings_sheet_menu.as_ref()
@@ -12195,6 +12272,11 @@ impl App {
         &mut self,
     ) -> Option<&mut state::vault::settings::SettingsState> {
         self.panels.vault_settings.as_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn global_settings_mut_for_tests(&mut self) -> &mut state::settings::SettingsState {
+        &mut self.panels.global_settings
     }
 
     #[cfg(test)]

@@ -310,6 +310,42 @@ pub fn connect_sheet<'a>(
 /// The Settings shell draws the header, area toggle, Close button and left
 /// section menu. Sign-in steps run inside the Account section instead of in
 /// a separate 600px sheet.
+pub const PLAN_FLOW_SCROLL_ID: &str = "tenshu.connect.plan-flow-scroll";
+
+/// Own-screen Connect plan chooser / checkout flow (CDSK-68): renders the
+/// plan comparison or checkout state full-surface with zero Settings header,
+/// toggle, or left-rail chrome.
+pub fn plan_flow_own_screen<'a>(
+    acct: &'a ConnectAccountPanel,
+) -> Element<'a, ConnectAccountMessage> {
+    let mut inner = Column::new().spacing(16).width(Length::Fill);
+    if let Some(err) = &acct.error {
+        inner = inner.push(account_error_card(err));
+    }
+    inner = inner.push(plan_billing_ux(acct));
+
+    let body = iced::widget::scrollable(
+        Container::new(Container::new(inner).max_width(700.0).width(Length::Fill))
+            .center_x(Length::Fill)
+            .padding(iced::Padding {
+                top: 32.0,
+                right: 40.0,
+                bottom: 40.0,
+                left: 40.0,
+            })
+            .width(Length::Fill),
+    )
+    .id(PLAN_FLOW_SCROLL_ID)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    Container::new(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::container::background)
+        .into()
+}
+
 pub fn connect_area_content<'a>(
     acct: &'a ConnectAccountPanel,
     section: ConnectSheetSection,
