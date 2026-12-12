@@ -1281,3 +1281,238 @@ fn probe_network_unavailable_preferences_focus_origin_and_replacement() {
         assert_focus_target_mounted(&gui, expected_launcher);
     });
 }
+
+/// Selecting a remote Bitcoin row in Connect's Recovery Services closes the
+/// Connect sheet and leaves any underlying Restore journey so the Cube catalog
+/// is revealed; refusal results stay inside Connect with the error visible.
+#[test]
+fn probe_remote_recovery_service_selection_closes_connect_and_leaves_restore() {
+    use crate::app::state::connect::account::{RecoveryServiceTarget, RecoveryServicesState};
+    use crate::services::coincube::{CoincubeClient, CubeResponse};
+
+    with_runtime("pr361-remote-recovery-closes-connect", |path, runtime| {
+        let root = CoincubeDirectory::new(path.to_path_buf());
+        let mut gui = launcher_gui(&root);
+        let pane_id = gui.focus.unwrap();
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            let mut client = CoincubeClient::new();
+            client.set_token("synthetic-connect-token");
+            home.connect_account.install_admitted_client(client);
+        }
+        sign_in_home(&mut gui, pane_id);
+
+        let target = RecoveryServiceTarget {
+            cube_id: 193,
+            network: "mainnet".to_string(),
+        };
+        let row = CubeResponse {
+            id: 193,
+            uuid: "remote-bitcoin-cube".to_string(),
+            name: "Remote Cube".to_string(),
+            network: "mainnet".to_string(),
+            lightning_address: None,
+            status: "active".to_string(),
+            has_recovery_kit: true,
+            has_vault: None,
+            spark_stable_balance: None,
+            encryption_pubkey: None,
+            members: Vec::new(),
+            pending_invites: Vec::new(),
+            vault: None,
+            connect_features_disabled: false,
+            mark_variation: None,
+            mark_style: None,
+            mark_version: None,
+        };
+
+        // Enter the Restore hub first, then open Connect -> Overview over it.
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Launch(home::Message::View(home::ViewMessage::ShowRestoreHub)),
+            ),
+        )));
+        if let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+            assert!(home.showing_create_journey());
+        }
+
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                    app::menu::ConnectSubMenu::Overview,
+                ))),
+            ),
+        )));
+        assert!(gui.connect_sheet.is_some());
+        // Model Overview's Recovery Services rows finishing their load.
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            home.connect_account.recovery_services =
+                RecoveryServicesState::Ready(vec![row.clone().into()]);
+        }
+
+        // Start a Recovery Services selection through the Connect sheet.
+        drop(
+            gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
+                view::ConnectAccountMessage::OpenRecoveryService(target.clone()),
+            ))),
+        );
+        let (session_generation, request) = match &gui.panes.get(pane_id).unwrap().tabs[0].state {
+            tab::State::Home(home) => (
+                home.connect_account.session_generation(),
+                home.recovery_open_request_for_test(),
+            ),
+            _ => unreachable!(),
+        };
+        assert!(
+            request > 0,
+            "OpenRecoveryService through Connect sheet must start a request"
+        );
+
+        // 1. A refusal (remote Bitcoin Blake2b) keeps Connect open with error.
+        let refusal_task = gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Launch(home::Message::RecoveryServiceResolved {
+                    target: target.clone(),
+                    session_generation,
+                    user_id: 7,
+                    request,
+                    result: Ok(home::RecoveryServiceDestination::Remote(
+                        crate::chain::ChainId::BitcoinBlake2b,
+                    )),
+                }),
+            ),
+        ));
+        let refusal_outputs = runtime.block_on(outputs_within(refusal_task));
+        for msg in refusal_outputs {
+            drop(gui.update(msg));
+        }
+        assert!(
+            gui.connect_sheet.is_some(),
+            "refusal must keep the Connect sheet open"
+        );
+        if let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+            assert!(home.connect_account.error.is_some());
+            assert!(home.showing_create_journey());
+        }
+
+        // 2. Resolving Remote(Bitcoin) closes Connect, exits Restore, reveals
+        // the Cube catalog on Bitcoin, and resolves return focus to a mounted
+        // Launcher Connect control instead of the unmounted restore close ID.
+        let restore_origin = gui.connect_sheet.as_ref().unwrap().origin.clone();
+        assert_eq!(
+            restore_origin.focus,
+            Some(iced::advanced::widget::Id::new("tenshu.restore:close"))
+        );
+        let resolve_task = gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Launch(home::Message::RecoveryServiceResolved {
+                    target: target.clone(),
+                    session_generation,
+                    user_id: 7,
+                    request,
+                    result: Ok(home::RecoveryServiceDestination::Remote(
+                        crate::chain::ChainId::Bitcoin,
+                    )),
+                }),
+            ),
+        ));
+        let resolve_outputs = runtime.block_on(outputs_within(resolve_task));
+        for msg in resolve_outputs {
+            drop(gui.update(msg));
+        }
+        assert!(
+            gui.connect_sheet.is_none(),
+            "Remote(Bitcoin) Recovery Services selection must close Connect sheet"
+        );
+        let expected_launcher_connect =
+            iced::advanced::widget::Id::new("tenshu.launcher.catalog:control:connect");
+        assert_eq!(
+            gui.connect_return_focus(&restore_origin),
+            Some(expected_launcher_connect.clone()),
+            "return focus after leaving Restore must resolve to the Launcher Connect control"
+        );
+        assert_focus_target_mounted(&gui, expected_launcher_connect.clone());
+        if let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+            assert!(
+                !home.showing_create_journey(),
+                "Remote(Bitcoin) Recovery Services selection must leave Restore journey"
+            );
+            assert!(home.connect_account.error.is_none());
+        } else {
+            panic!("expected Home tab");
+        }
+
+        // 3. Same flow when Connect was opened over the Create Cube form
+        // (`tenshu.create:close` origin): Remote(Bitcoin) exits Create, closes
+        // Connect, and resolves return focus to the mounted Launcher control.
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Launch(home::Message::View(home::ViewMessage::ShowCreateCube(true))),
+            ),
+        )));
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                    app::menu::ConnectSubMenu::Overview,
+                ))),
+            ),
+        )));
+        let create_origin = gui.connect_sheet.as_ref().unwrap().origin.clone();
+        assert_eq!(
+            create_origin.focus,
+            Some(iced::advanced::widget::Id::new("tenshu.create:close"))
+        );
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            home.connect_account.recovery_services = RecoveryServicesState::Ready(vec![row.into()]);
+        }
+        drop(
+            gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
+                view::ConnectAccountMessage::OpenRecoveryService(target.clone()),
+            ))),
+        );
+        let (create_gen, create_req) = match &gui.panes.get(pane_id).unwrap().tabs[0].state {
+            tab::State::Home(home) => (
+                home.connect_account.session_generation(),
+                home.recovery_open_request_for_test(),
+            ),
+            _ => unreachable!(),
+        };
+        assert!(create_req > request);
+        let create_resolve = gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Launch(home::Message::RecoveryServiceResolved {
+                    target,
+                    session_generation: create_gen,
+                    user_id: 7,
+                    request: create_req,
+                    result: Ok(home::RecoveryServiceDestination::Remote(
+                        crate::chain::ChainId::Bitcoin,
+                    )),
+                }),
+            ),
+        ));
+        for msg in runtime.block_on(outputs_within(create_resolve)) {
+            drop(gui.update(msg));
+        }
+        assert!(gui.connect_sheet.is_none());
+        assert_eq!(
+            gui.connect_return_focus(&create_origin),
+            Some(expected_launcher_connect.clone())
+        );
+        assert_focus_target_mounted(&gui, expected_launcher_connect);
+    });
+}

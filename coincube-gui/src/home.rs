@@ -1538,6 +1538,7 @@ impl Home {
                     | Message::CubeLimitsLoaded(_)
                     | Message::CatchUpSyncFinished(_)
                     | Message::ConnectSignedInBubble
+                    | Message::CloseConnectSheet
                     | Message::View(
                         ViewMessage::DismissNativeReturn
                             | ViewMessage::Check
@@ -2020,6 +2021,7 @@ impl Home {
 
             Message::View(ViewMessage::OpenConnect(sub)) => self.open_connect_section(sub),
             Message::View(ViewMessage::FocusLauncher) => self.focus_launcher(),
+            Message::CloseConnectSheet => Task::none(),
 
             // Heir clicked "Recover" on an actionable row: launch the installer's
             // inheritance-recovery flow (COIN-377 PR 3). Intercepted here (not
@@ -2447,6 +2449,8 @@ impl Home {
             | Message::RemoteCubesLoaded { .. }
             | Message::NetworkCatalogLoaded { .. }
             | Message::ConnectSignedInBubble
+            | Message::CloseConnectSheet
+            | Message::RecoveryServiceResolved { .. }
             | Message::CatchUpSyncFinished(_)
             | Message::CubeRemoteRegistered { .. }
             | Message::CubeRemoteUpdated { .. }
@@ -3587,6 +3591,34 @@ impl Home {
         self.state = State::NoCube { create_cube: true };
     }
 
+    /// Leave `State::RecoveryInput` synchronously for the Launcher catalog
+    /// without firing a redundant probe on the previous network (the caller
+    /// immediately switches to and probes the target network).
+    fn exit_recovery_input_for_catalog(&mut self) {
+        self.clear_recovery_words();
+        self.recovery_active_index = None;
+        self.recovery_step = RecoveryStep::Phrase;
+        self.create_cube_name = coincube_ui::component::form::Value::default();
+        self.create_cube_pin = pin_input::PinInput::new();
+        self.create_cube_pin_confirm = pin_input::PinInput::new();
+        self.pending_bitcoin_import = None;
+        self.ghost_import = None;
+        self.ghost_phrase_matched = false;
+        self.local_restore = false;
+        self.local_restore_ids = None;
+        self.restore_phrase_error = None;
+        self.restore_existing = None;
+        self.restore_hub = false;
+        self.restore_phone = false;
+        self.restore_recover_vault = false;
+        self.restore_kit_file = None;
+        self.error = None;
+        self.catalog.dismiss_popovers();
+        self.local_count_pending = true;
+        self.local_count_reload_failed = false;
+        self.state = State::NoCube { create_cube: false };
+    }
+
     /// Assemble and parse the 12 recovery words inside a zeroizing buffer.
     fn parse_recovery_mnemonic(&self) -> Result<bip39::Mnemonic, bip39::Error> {
         // The whole phrase in one buffer, scrubbed when it drops.
@@ -4043,15 +4075,51 @@ impl Home {
                     );
                     return Task::none();
                 }
-                // A Connect record is not an unlock credential. Show
-                // the existing remote-only restore card in the Cube
+                if matches!(self.state, State::CreationBackup(_)) || self.creating_cube {
+                    self.connect_account.error =
+                        Some(crate::app::state::connect::account::PanelError::settled(
+                            crate::user_error::UserError::new(
+                                "This Cube cannot be opened here",
+                                "Finish or cancel creating this Cube before opening another Cube.",
+                                crate::user_error::CC_API_BADRESP,
+                                false,
+                            ),
+                        ));
+                    return Task::none();
+                }
+                // A Connect record is not an unlock credential. Close the
+                // Connect overlay and any underlying Create/Restore journey,
+                // then show the existing remote-only restore card in the Cube
                 // catalog; the user chooses its normal recovery flow.
-                // Refresh the catalog as its earlier account-scoped
-                // fetch may predate this newly selected server row.
+                // Refresh the catalog as its earlier account-scoped fetch may
+                // predate this newly selected server row.
                 self.leave_recovery_services();
+                if matches!(self.state, State::RecoveryInput) {
+                    self.exit_recovery_input_for_catalog();
+                } else if self.showing_create_journey() {
+                    // Discard any redundant reload on the old network:
+                    // `SelectNetwork(chain)` below probes `chain`.
+                    drop(self.show_create_cube(false));
+                }
+                // Ensure no stale catalog filter, search query, or prior
+                // selection hides the chosen remote Cube once revealed.
+                if !self.catalog.filter.matches(chain) {
+                    self.catalog.filter = launcher_catalog::NetworkFilter::All;
+                    self.catalog.page = 0;
+                }
+                if !self.catalog.query.is_empty() {
+                    self.catalog.query.clear();
+                    self.catalog.page = 0;
+                }
+                self.catalog.selected = None;
+                self.catalog.motion = None;
+                self.catalog.open_from_floor = false;
+                self.catalog.pending_select = None;
+                self.catalog.dismiss_popovers();
                 Task::batch([
                     self.update(Message::View(ViewMessage::SelectNetwork(chain))),
                     self.fetch_remote_cubes(),
+                    Task::done(Message::CloseConnectSheet),
                 ])
             }
         }
@@ -6486,6 +6554,11 @@ impl Home {
         self.network = network;
     }
 
+    #[cfg(test)]
+    pub(crate) fn recovery_open_request_for_test(&self) -> u64 {
+        self.recovery_open_request
+    }
+
     /// The focusable control that opened App preferences from Home.
     pub(crate) fn preferences_sheet_origin_id(&self) -> Id {
         if self.showing_network_unavailable() {
@@ -6521,10 +6594,17 @@ impl Home {
         }
     }
 
-    /// Replace a saved Connect control only when it belongs to the Launcher
-    /// or a restore row that disappeared after sign-in.
+    /// Replace a saved Connect control when it belongs to the Launcher, a
+    /// restore row that disappeared after sign-in, or a Create/Restore journey
+    /// that exited behind the Connect sheet.
     /// Other sheet triggers retain their exact return target.
     pub(crate) fn connect_sheet_return_id(&self, saved: &Id) -> Option<Id> {
+        let launcher_connect_if_ready = || {
+            (launcher_catalog::catalog_visible(self)
+                && (!self.connect_account.is_checking_session()
+                    || self.connect_account.unverified.is_some()))
+            .then(launcher_catalog::connect_id)
+        };
         if *saved == launcher_catalog::connect_id() || *saved == launcher_catalog::sign_in_id() {
             // Both Launcher modes make the control inert while the session is
             // first checked, so there is no control to focus then. A stored
@@ -6532,21 +6612,52 @@ impl Home {
             (!self.connect_account.is_checking_session()
                 || self.connect_account.unverified.is_some())
             .then(|| self.connect_sheet_origin_id())
-        } else if *saved == Id::new(RESTORE_SIGN_IN_ID) && self.connect_account.is_authenticated() {
-            // Signing in from "Recover with phone" replaces the sign-in button
-            // with the phone-recoverable Cube list; fall back to the sheet close.
-            Some(Id::new(RESTORE_CLOSE_ID))
+        } else if *saved == Id::new(RESTORE_SIGN_IN_ID) {
+            if self.showing_create_journey() {
+                if self.connect_account.is_authenticated() {
+                    // Signing in from "Recover with phone" replaces the sign-in button
+                    // with the phone-recoverable Cube list; fall back to the sheet close.
+                    Some(Id::new(RESTORE_CLOSE_ID))
+                } else if self.restore_hub && self.restore_phone {
+                    Some(saved.clone())
+                } else {
+                    Some(Id::new(RESTORE_CLOSE_ID))
+                }
+            } else {
+                launcher_connect_if_ready()
+            }
         } else if *saved == Id::new(RESTORE_START_KIT_ID) {
             // Signing in to a Free account with no restorable Connect kits
             // removes the Restore from Connect row from the hub; keep the
-            // saved ID while the row survives, otherwise focus the close button.
+            // saved ID while the row survives, otherwise focus the close button
+            // (or the Launcher Connect control if Restore has exited).
             if self.restore_start_kit_row_visible() {
                 Some(saved.clone())
-            } else if self.showing_import_or_restore() || matches!(self.state, State::RecoveryInput)
-            {
+            } else if self.showing_create_journey() {
                 Some(Id::new(RESTORE_CLOSE_ID))
             } else {
-                None
+                launcher_connect_if_ready()
+            }
+        } else if *saved == Id::new(RESTORE_CLOSE_ID) {
+            if self.showing_create_journey()
+                && (self.showing_import_or_restore() || matches!(self.state, State::RecoveryInput))
+            {
+                Some(saved.clone())
+            } else if self.showing_create_journey() {
+                Some(Id::new(CREATE_CLOSE_ID))
+            } else {
+                launcher_connect_if_ready()
+            }
+        } else if *saved == Id::new(CREATE_CLOSE_ID) {
+            if self.showing_create_journey()
+                && !self.showing_import_or_restore()
+                && !matches!(self.state, State::RecoveryInput)
+            {
+                Some(saved.clone())
+            } else if self.showing_create_journey() {
+                Some(Id::new(RESTORE_CLOSE_ID))
+            } else {
+                launcher_connect_if_ready()
             }
         } else {
             Some(saved.clone())
@@ -9707,6 +9818,10 @@ pub enum Message {
     /// broadcast a session re-check to every open Cube tab. Carries
     /// no payload — the Cube tabs read the keyring themselves.
     ConnectSignedInBubble,
+    /// Explicit navigation result telling GUI to close the Launcher's Connect
+    /// sheet overlay and reveal the Cube catalog (for example after selecting
+    /// a remote-only Cube in Recovery Services).
+    CloseConnectSheet,
     /// Launch the installer. The trailing `Option<CoincubeClient>`
     /// forwards the home's already-authenticated Connect session
     /// into the installer so steps like `RecoveryKitRestoreStep` don't
@@ -16347,6 +16462,11 @@ mod tests {
     #[test]
     fn remote_bitcoin_recovery_selection_opens_the_catalog() {
         let mut home = signed_in_home();
+        home.state = State::NoCube { create_cube: false };
+        // Start from inside the Restore hub to verify a remote Recovery Services
+        // selection exits the underlying journey and asks GUI to close Connect.
+        drop(home.update(Message::View(ViewMessage::ShowRestoreHub)));
+        assert!(home.showing_create_journey());
         home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
         let target = RecoveryServiceTarget {
             cube_id: 193,
@@ -16359,9 +16479,7 @@ mod tests {
             ConnectAccountMessage::OpenRecoveryService(target.clone()),
         ))));
         let request = home.recovery_open_request;
-        // The fetch Task is allowed to remain pending; the selected route must
-        // already be the remote-only catalog that can display this chain.
-        drop(home.update(Message::RecoveryServiceResolved {
+        let outputs = drain(home.update(Message::RecoveryServiceResolved {
             target,
             session_generation: home.connect_account.session_generation(),
             user_id: 7,
@@ -16371,6 +16489,399 @@ mod tests {
         assert_ne!(home.recovery_open_request, request);
         assert_eq!(home.network, ChainId::Bitcoin);
         assert!(home.connect_account.error.is_none());
+        assert!(
+            !home.showing_create_journey(),
+            "remote Recovery Services selection must leave the underlying Restore journey"
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|msg| matches!(msg, Message::CloseConnectSheet)),
+            "remote Recovery Services selection must tell GUI to close Connect: {:?}",
+            outputs
+        );
+    }
+
+    #[test]
+    fn remote_recovery_from_recovery_input_exits_synchronously_to_catalog() {
+        let mut home = signed_in_home();
+        home.state = State::NoCube { create_cube: false };
+        drop(home.update(Message::View(ViewMessage::RestoreFromPhrase)));
+        assert!(matches!(home.state, State::RecoveryInput));
+        home.recovery_words[0] = zeroize::Zeroizing::new("abandon".to_string());
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let target = RecoveryServiceTarget {
+            cube_id: 193,
+            network: "mainnet".to_string(),
+        };
+        let mut server = registered_cube_response("remote-bitcoin");
+        server.network = target.network.clone();
+        home.connect_account.recovery_services = RecoveryServicesState::Ready(vec![server.into()]);
+        drop(home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let request = home.recovery_open_request;
+        let outputs = drain(home.update(Message::RecoveryServiceResolved {
+            target,
+            session_generation: home.connect_account.session_generation(),
+            user_id: 7,
+            request,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert!(
+            !matches!(home.state, State::RecoveryInput) && !home.showing_create_journey(),
+            "remote Recovery Services selection must exit State::RecoveryInput synchronously"
+        );
+        assert!(home.local_count_pending);
+        assert!(home.recovery_words[0].is_empty());
+        assert!(outputs
+            .iter()
+            .any(|msg| matches!(msg, Message::CloseConnectSheet)));
+    }
+
+    #[test]
+    fn remote_recovery_refuses_during_creation_backup_or_creating_cube() {
+        for (case, setup_backup) in [("creation-backup", true), ("creating-cube", false)] {
+            let mut home = signed_in_home();
+            if setup_backup {
+                home.state = State::CreationBackup(CreationBackupStep::Choice);
+            } else {
+                home.state = State::NoCube { create_cube: true };
+                home.creating_cube = true;
+            }
+            home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+            let target = RecoveryServiceTarget {
+                cube_id: 193,
+                network: "mainnet".to_string(),
+            };
+            let mut server = registered_cube_response("remote-bitcoin");
+            server.network = target.network.clone();
+            home.connect_account.recovery_services =
+                RecoveryServicesState::Ready(vec![server.into()]);
+            drop(home.update(Message::View(ViewMessage::ConnectAccount(
+                ConnectAccountMessage::OpenRecoveryService(target.clone()),
+            ))));
+            let request = home.recovery_open_request;
+            let outputs = drain(home.update(Message::RecoveryServiceResolved {
+                target,
+                session_generation: home.connect_account.session_generation(),
+                user_id: 7,
+                request,
+                result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+            }));
+            assert!(
+                !outputs
+                    .iter()
+                    .any(|msg| matches!(msg, Message::CloseConnectSheet)),
+                "{}: refusal must not close Connect",
+                case
+            );
+            assert!(
+                home.connect_account
+                    .error
+                    .as_ref()
+                    .is_some_and(|err| err.user.guidance.contains("Finish or cancel creating")),
+                "{}: expected creating-cube refusal error in Connect",
+                case
+            );
+            assert!(
+                home.showing_create_journey(),
+                "{}: refusal must keep creation journey open",
+                case
+            );
+        }
+    }
+
+    #[test]
+    fn remote_bitcoin_recovery_selection_works_from_blake2b_launcher() {
+        let mut home = signed_in_home();
+        enable_btcb2(&mut home);
+        home.network = ChainId::BitcoinBlake2b;
+        home.state = State::NoCube { create_cube: false };
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let target = RecoveryServiceTarget {
+            cube_id: 193,
+            network: "mainnet".to_string(),
+        };
+        let mut server = registered_cube_response("remote-bitcoin");
+        server.network = target.network.clone();
+        home.connect_account.recovery_services = RecoveryServicesState::Ready(vec![server.into()]);
+        drop(home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let request = home.recovery_open_request;
+        let outputs = drain(home.update(Message::RecoveryServiceResolved {
+            target,
+            session_generation: home.connect_account.session_generation(),
+            user_id: 7,
+            request,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert_eq!(home.network, ChainId::Bitcoin);
+        assert!(home.error.is_none());
+        assert!(home.connect_account.error.is_none());
+        assert!(outputs
+            .iter()
+            .any(|msg| matches!(msg, Message::CloseConnectSheet)));
+    }
+
+    #[test]
+    fn remote_recovery_clears_conflicting_catalog_filter_and_query() {
+        // 1. Launcher pinned to Bitcoin Blake2b with a stale query, selection
+        // and page: selecting a remote Bitcoin Cube in Recovery Services must
+        // reveal the Bitcoin remote Cube in both List (`remotes`) and Cubes
+        // floor (`ghosts`) projections.
+        let mut home = signed_in_home();
+        enable_btcb2(&mut home);
+        home.refresh_displayed_networks();
+        let blake2b_cube = CubeSettings::new_with_raw_id(
+            "blake2b-local".into(),
+            "Blake2b Local".into(),
+            ChainId::BitcoinBlake2b,
+        );
+        home.network = ChainId::BitcoinBlake2b;
+        home.state = State::Cubes {
+            cubes: vec![blake2b_cube.clone()],
+            create_cube: false,
+            source: ChainId::BitcoinBlake2b,
+        };
+        home.catalog.filter = launcher_catalog::NetworkFilter::Network(ChainId::BitcoinBlake2b);
+        home.catalog.query = "unrelated-query".into();
+        home.catalog.selected = Some(CubeCatalogKey {
+            chain: ChainId::BitcoinBlake2b,
+            cube_id: blake2b_cube.id,
+        });
+        home.catalog.page = 2;
+        home.remote_cubes = vec![connect_cube(193, ChainId::Bitcoin, true)];
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let target = RecoveryServiceTarget {
+            cube_id: 193,
+            network: "mainnet".to_string(),
+        };
+        let mut server = registered_cube_response("uuid-193");
+        server.network = target.network.clone();
+        home.connect_account.recovery_services = RecoveryServicesState::Ready(vec![server.into()]);
+        drop(home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let request = home.recovery_open_request;
+        let outputs = drain(home.update(Message::RecoveryServiceResolved {
+            target: target.clone(),
+            session_generation: home.connect_account.session_generation(),
+            user_id: 7,
+            request,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert_eq!(home.network, ChainId::Bitcoin);
+        assert_eq!(home.catalog.filter, launcher_catalog::NetworkFilter::All);
+        assert_eq!(
+            home.effective_filter(),
+            launcher_catalog::NetworkFilter::All
+        );
+        assert!(home.catalog.query.is_empty());
+        assert!(home.catalog.selected.is_none());
+        assert_eq!(home.catalog.page, 0);
+        let projection = launcher_catalog::project(&home);
+        assert!(
+            projection.remotes.iter().any(|rc| rc.uuid == "uuid-193"),
+            "Bitcoin remote Cube must be visible in List projection after filter reset"
+        );
+        assert!(
+            projection.ghosts.iter().any(|rc| rc.uuid == "uuid-193"),
+            "Bitcoin remote Cube must be visible in floor ghost projection after filter reset"
+        );
+        assert!(outputs
+            .iter()
+            .any(|msg| matches!(msg, Message::CloseConnectSheet)));
+
+        // 2. From Restore Hub (`showing_create_journey()`) while Blake2b has a
+        // local Cube (`has_cube_list()` is true, so `show_create_cube(false)`
+        // keeps the pinned Blake2b filter): selecting a remote Bitcoin Cube
+        // must still clear the conflicting filter.
+        let mut journey_home = signed_in_home();
+        enable_btcb2(&mut journey_home);
+        journey_home.refresh_displayed_networks();
+        journey_home.network = ChainId::BitcoinBlake2b;
+        journey_home.state = State::Cubes {
+            cubes: vec![CubeSettings::new_with_raw_id(
+                "blake2b-journey".into(),
+                "Blake2b Journey".into(),
+                ChainId::BitcoinBlake2b,
+            )],
+            create_cube: false,
+            source: ChainId::BitcoinBlake2b,
+        };
+        journey_home.catalog.filter =
+            launcher_catalog::NetworkFilter::Network(ChainId::BitcoinBlake2b);
+        journey_home.remote_cubes = vec![connect_cube(193, ChainId::Bitcoin, true)];
+        drop(journey_home.update(Message::View(ViewMessage::ShowRestoreHub)));
+        assert!(journey_home.showing_create_journey());
+        journey_home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let mut server = registered_cube_response("uuid-193");
+        server.network = target.network.clone();
+        journey_home.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![server.into()]);
+        drop(
+            journey_home.update(Message::View(ViewMessage::ConnectAccount(
+                ConnectAccountMessage::OpenRecoveryService(target.clone()),
+            ))),
+        );
+        let request = journey_home.recovery_open_request;
+        drop(journey_home.update(Message::RecoveryServiceResolved {
+            target: target.clone(),
+            session_generation: journey_home.connect_account.session_generation(),
+            user_id: 7,
+            request,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert!(!journey_home.showing_create_journey());
+        assert_eq!(journey_home.network, ChainId::Bitcoin);
+        assert_eq!(
+            journey_home.catalog.filter,
+            launcher_catalog::NetworkFilter::All
+        );
+        let projection = launcher_catalog::project(&journey_home);
+        assert!(projection.remotes.iter().any(|rc| rc.uuid == "uuid-193"));
+        assert!(projection.ghosts.iter().any(|rc| rc.uuid == "uuid-193"));
+
+        // 3. From State::RecoveryInput with a conflicting Developer-mode Test
+        // filter: exiting RecoveryInput must also clear the conflicting filter
+        // so the remote Bitcoin Cube is visible.
+        let mut recovery_home = signed_in_home();
+        recovery_home.developer_mode = true;
+        recovery_home.refresh_displayed_networks();
+        recovery_home.network = ChainId::Testnet4;
+        recovery_home.state = State::NoCube { create_cube: false };
+        recovery_home.catalog.filter = launcher_catalog::NetworkFilter::Test;
+        recovery_home.remote_cubes = vec![connect_cube(193, ChainId::Bitcoin, true)];
+        drop(recovery_home.update(Message::View(ViewMessage::RestoreFromPhrase)));
+        assert!(matches!(recovery_home.state, State::RecoveryInput));
+        recovery_home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let mut server = registered_cube_response("uuid-193");
+        server.network = target.network.clone();
+        recovery_home.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![server.into()]);
+        drop(
+            recovery_home.update(Message::View(ViewMessage::ConnectAccount(
+                ConnectAccountMessage::OpenRecoveryService(target.clone()),
+            ))),
+        );
+        let request = recovery_home.recovery_open_request;
+        drop(recovery_home.update(Message::RecoveryServiceResolved {
+            target: target.clone(),
+            session_generation: recovery_home.connect_account.session_generation(),
+            user_id: 7,
+            request,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert_eq!(recovery_home.network, ChainId::Bitcoin);
+        assert_eq!(
+            recovery_home.catalog.filter,
+            launcher_catalog::NetworkFilter::All
+        );
+        let projection = launcher_catalog::project(&recovery_home);
+        assert!(projection.remotes.iter().any(|rc| rc.uuid == "uuid-193"));
+        assert!(projection.ghosts.iter().any(|rc| rc.uuid == "uuid-193"));
+
+        // 4. Developer-mode Live filter selecting a Testnet4 remote Cube resets
+        // to All, while a compatible Live filter selecting Bitcoin is preserved.
+        let mut dev_home = signed_in_home();
+        dev_home.developer_mode = true;
+        dev_home.refresh_displayed_networks();
+        dev_home.network = ChainId::Bitcoin;
+        dev_home.state = State::NoCube { create_cube: false };
+        dev_home.catalog.filter = launcher_catalog::NetworkFilter::Live;
+        dev_home.remote_cubes = vec![
+            connect_cube(193, ChainId::Bitcoin, true),
+            connect_cube(194, ChainId::Testnet4, true),
+        ];
+        dev_home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let mut btc_server = registered_cube_response("uuid-193");
+        btc_server.network = "mainnet".to_string();
+        let mut t4_server = registered_cube_response("uuid-194");
+        t4_server.id = 194;
+        t4_server.network = "testnet4".to_string();
+        dev_home.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![btc_server.into(), t4_server.into()]);
+        drop(dev_home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let btc_req = dev_home.recovery_open_request;
+        drop(dev_home.update(Message::RecoveryServiceResolved {
+            target,
+            session_generation: dev_home.connect_account.session_generation(),
+            user_id: 7,
+            request: btc_req,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert_eq!(
+            dev_home.catalog.filter,
+            launcher_catalog::NetworkFilter::Live,
+            "a filter that already matches the chosen chain should be kept"
+        );
+        assert!(launcher_catalog::project(&dev_home)
+            .remotes
+            .iter()
+            .any(|rc| rc.uuid == "uuid-193"));
+
+        let t4_target = RecoveryServiceTarget {
+            cube_id: 194,
+            network: "testnet4".to_string(),
+        };
+        drop(dev_home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(t4_target.clone()),
+        ))));
+        let t4_req = dev_home.recovery_open_request;
+        drop(dev_home.update(Message::RecoveryServiceResolved {
+            target: t4_target,
+            session_generation: dev_home.connect_account.session_generation(),
+            user_id: 7,
+            request: t4_req,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Testnet4)),
+        }));
+        assert_eq!(dev_home.network, ChainId::Testnet4);
+        assert_eq!(
+            dev_home.catalog.filter,
+            launcher_catalog::NetworkFilter::All
+        );
+        let projection = launcher_catalog::project(&dev_home);
+        assert!(projection.remotes.iter().any(|rc| rc.uuid == "uuid-194"));
+        assert!(projection.ghosts.iter().any(|rc| rc.uuid == "uuid-194"));
+
+        // 5. Refusal (remote Bitcoin Blake2b) leaves catalog.filter and query intact.
+        let mut refused = signed_in_home();
+        enable_btcb2(&mut refused);
+        refused.refresh_displayed_networks();
+        refused.network = ChainId::BitcoinBlake2b;
+        refused.state = State::NoCube { create_cube: false };
+        refused.catalog.filter = launcher_catalog::NetworkFilter::Network(ChainId::BitcoinBlake2b);
+        refused.catalog.query = "keep-query".into();
+        refused.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let blake2b_target = RecoveryServiceTarget {
+            cube_id: 195,
+            network: "bitcoin_blake2b".to_string(),
+        };
+        let mut blake2b_server = registered_cube_response("uuid-195");
+        blake2b_server.id = 195;
+        blake2b_server.network = blake2b_target.network.clone();
+        refused.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![blake2b_server.into()]);
+        drop(refused.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(blake2b_target.clone()),
+        ))));
+        let req = refused.recovery_open_request;
+        drop(refused.update(Message::RecoveryServiceResolved {
+            target: blake2b_target,
+            session_generation: refused.connect_account.session_generation(),
+            user_id: 7,
+            request: req,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::BitcoinBlake2b)),
+        }));
+        assert_eq!(
+            refused.catalog.filter,
+            launcher_catalog::NetworkFilter::Network(ChainId::BitcoinBlake2b)
+        );
+        assert_eq!(refused.catalog.query, "keep-query");
     }
 
     #[test]

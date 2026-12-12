@@ -4725,6 +4725,22 @@ impl GUI {
                 };
                 self.open_launcher_connect_section(pane_id, tab_id, sub)
             }
+            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
+                if matches!(
+                    inner.as_ref(),
+                    tab::Message::Launch(home::Message::CloseConnectSheet)
+                ) =>
+            {
+                if self.connect_sheet.as_ref().is_some_and(|sheet| {
+                    sheet.origin.pane == pane_id
+                        && sheet.origin.tab_id == tab_id
+                        && sheet.origin.source == tab::PreferencesSource::Home
+                }) {
+                    self.close_connect_sheet()
+                } else {
+                    Task::none()
+                }
+            }
             Message::Pane(pane_id, pane::Message::View(pane::ViewMessage::OpenConnectSignIn))
                 if self.connect_overlay_eligible(pane_id) =>
             {

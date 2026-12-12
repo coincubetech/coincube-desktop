@@ -2921,6 +2921,24 @@ fn opening_content<'a, M: 'a>(
     quote_width: f32,
     cube_size: f32,
 ) -> (Element<'a, M>, Element<'a, M>) {
+    opening_content_with_gap(
+        face,
+        light,
+        alpha,
+        quote_width,
+        cube_size,
+        crate::loader::CUBE_LOADER_GAP,
+    )
+}
+
+fn opening_content_with_gap<'a, M: 'a>(
+    face: &OpeningFace<'a, M>,
+    light: bool,
+    alpha: f32,
+    quote_width: f32,
+    cube_size: f32,
+    gap: f32,
+) -> (Element<'a, M>, Element<'a, M>) {
     use coincube_ui::font;
     let network = face.cube.network;
     let heading = Row::new()
@@ -2952,7 +2970,6 @@ fn opening_content<'a, M: 'a>(
     let ready = face.stage == super::launcher_opening::Stage::Ready;
     // The Cube loader: the turning Cube, then the quote, then the status
     // (Robert, 2026-11-27), spaced as `loader::cube_loader`.
-    let gap = crate::loader::CUBE_LOADER_GAP;
     let mut body = Column::new()
         .align_x(Alignment::Center)
         .push(design::turning_cube::turning_cube_faded(
@@ -3132,14 +3149,28 @@ pub(crate) fn opening_full_screen<'a, M: 'a + 'static>(
     let alpha = opening.content(now);
     let scene = project_opening(&face.cube.name, face.cube.network);
     let stage = responsive(move |size: Size| {
-        let (heading, body) = opening_content(
+        // On short / high-zoom stages the fixed five-line quote box plus the
+        // stalled-stage action row would otherwise overflow the viewport;
+        // tighten vertical chrome while preserving `OPENING_QUOTE_BOX`.
+        let compact_stage = size.height < 520.0;
+        let gap = if compact_stage {
+            18.0
+        } else {
+            crate::loader::CUBE_LOADER_GAP
+        };
+        let top = if compact_stage {
+            12.0
+        } else {
+            (size.height * 0.09).min(64.0)
+        };
+        let (heading, body) = opening_content_with_gap(
             &face,
             light,
             alpha,
             OPENING_FULL_SCREEN_QUOTE_WIDTH,
             opening_cube_size(size.height),
+            gap,
         );
-        let top = (size.height * 0.09).min(64.0);
         Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
