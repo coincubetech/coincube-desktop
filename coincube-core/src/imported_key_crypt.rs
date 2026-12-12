@@ -217,7 +217,7 @@ fn parse_header(bytes: &[u8]) -> Result<(u8, KdfParams), ImportedKeyCryptError> 
         t_cost: bytes[6],
         p_cost: bytes[7],
     };
-    validate_header_params(params, seed_crypt::WRITE_PARAMS)?;
+    validate_header_params(params, seed_crypt::effective_write_params())?;
     Ok((bytes[0], params))
 }
 
@@ -323,7 +323,7 @@ pub fn seal(
         protection,
         &salt,
         &nonce,
-        seed_crypt::WRITE_PARAMS,
+        seed_crypt::effective_write_params(),
     )
 }
 
@@ -464,6 +464,19 @@ mod tests {
                 .1,
             KdfParams::TEST
         );
+        // Inside `with_production_kdf`, the floor tightens back to `KdfParams::SEED`.
+        seed_crypt::with_production_kdf(|| {
+            assert_eq!(
+                parse_header(&header(PIN_ONLY_VERSION, KdfParams::TEST)),
+                Err(ImportedKeyCryptError::InvalidFormat)
+            );
+            assert_eq!(
+                parse_header(&header(PIN_ONLY_VERSION, KdfParams::SEED))
+                    .unwrap()
+                    .1,
+                KdfParams::SEED
+            );
+        });
     }
 
     fn fixture() -> (

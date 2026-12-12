@@ -410,7 +410,7 @@ fn route_tile<'a>(
                     .spacing(8)
                     .align_y(Alignment::Center)
                     .push(coin)
-                    .push(p1_bold(crate::chain::asset_name(chain))),
+                    .push(p1_bold(crate::chain::active_coin_name(chain))),
             )
             .push(p2_regular(localized_copy("Any amount")).style(theme::text::secondary))
             .push(
@@ -569,10 +569,12 @@ pub fn receive<'a>(
         placeholder(
             icon::receive_icon().size(56),
             coincube_ui::locale::copy("No addresses yet"),
-            coincube_ui::locale::copy(if chain.is_blake2b() {
-                "Generate a new address to receive Bitcoin Blake2b. Always generate a new address for each deposit."
-            } else {
-                "Generate a new address to receive bitcoin. Always generate a new address for each deposit."
+            localized_copy(match crate::chain::active_coin_name(chain) {
+                "Bitcoin Blake2b" => "Generate a new address to receive Bitcoin Blake2b. Always generate a new address for each deposit.",
+                "LukeCoin" => "Generate a new address to receive LukeCoin. Always generate a new address for each deposit.",
+                "Spamcoin" => "Generate a new address to receive Spamcoin. Always generate a new address for each deposit.",
+                "Bitcoin" if chain.is_blake2b() => "Generate a new address to receive Bitcoin. Always generate a new address for each deposit.",
+                _ => "Generate a new address to receive bitcoin. Always generate a new address for each deposit.",
             }),
         )
     };
@@ -1075,6 +1077,74 @@ mod tests {
         assert!(empty.contains(
             "Generate a new address to receive Bitcoin Blake2b. Always generate a new address for each deposit."
         ));
+    }
+
+    #[test]
+    fn empty_receive_card_names_the_same_coin_as_both_tiles() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Samurai, Suitcoiner};
+        use crate::chain::ChainId::{Bitcoin, BitcoinBlake2b};
+        use coincube_ui::locale::{render_in, Language};
+
+        let (appearance, theme) = themes()[0];
+        for (chain, mode, coin) in [
+            (Bitcoin, Samurai, "bitcoin"),
+            (Bitcoin, Suitcoiner, "bitcoin"),
+            (Bitcoin, Luke, "Spamcoin"),
+            (BitcoinBlake2b, Samurai, "Bitcoin Blake2b"),
+            (BitcoinBlake2b, Suitcoiner, "LukeCoin"),
+            (BitcoinBlake2b, Luke, "Bitcoin"),
+        ] {
+            let mut f = Fixture::empty();
+            f.chain = chain;
+            for (language, sentence) in [
+                (Language::English, format!("Generate a new address to receive {coin}. Always generate a new address for each deposit.")),
+                (Language::Spanish, format!("Genera una dirección para recibir {coin}. Usa una dirección nueva para cada depósito.")),
+            ] {
+                let card = render_in(language, || coincube_ui::worldview_copy::render_in(mode, || {
+                    capture::inspect("vault-receive-empty-worldview", f.view(), WIDE, appearance, theme)
+                }));
+                assert!(card.contains(&sentence), "{chain:?} {mode:?}: {:?}", card.text);
+                assert_eq!(card.text.iter().filter(|(v, _)| v.eq_ignore_ascii_case(coin)).count(), 2);
+            }
+        }
+    }
+
+    /// The coin heading on the route tiles names the worldview's coin; the
+    /// address label stays technical (addresses carry no alias).
+    #[test]
+    fn the_coin_heading_follows_the_worldview() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Suitcoiner};
+        let (appearance, theme) = themes()[0];
+        for (chain, mode, coin, absent) in [
+            (
+                crate::chain::ChainId::BitcoinBlake2b,
+                Suitcoiner,
+                "LukeCoin",
+                "Bitcoin Blake2b",
+            ),
+            (
+                crate::chain::ChainId::BitcoinBlake2b,
+                Luke,
+                "Bitcoin",
+                "Bitcoin Blake2b",
+            ),
+            (crate::chain::ChainId::Bitcoin, Luke, "Spamcoin", "Bitcoin"),
+        ] {
+            let mut f = Fixture::populated();
+            f.chain = chain;
+            let ready = coincube_ui::worldview_copy::render_in(mode, || {
+                capture::inspect("vault-receive-worldview", f.view(), WIDE, appearance, theme)
+            });
+            let exact = |needle: &str| ready.text.iter().filter(|(v, _)| v == needle).count();
+            assert_eq!(exact(coin), 2, "{chain:?} {mode:?}: {:?}", ready.text);
+            assert_eq!(exact(absent), 0, "{chain:?} {mode:?}: {:?}", ready.text);
+            assert_eq!(
+                exact(crate::chain::address_label(chain)),
+                1,
+                "{chain:?} {mode:?}: {:?}",
+                ready.text
+            );
+        }
     }
 
     #[test]

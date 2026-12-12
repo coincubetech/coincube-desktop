@@ -292,16 +292,6 @@ pub(crate) fn recovery_monitoring_network(chain: ChainId) -> Option<&'static str
     }
 }
 
-/// The asset a wallet on this chain holds, as shown on payment tiles and
-/// summaries: "Bitcoin Blake2b" for either Blake2b network, else "Bitcoin".
-pub(crate) fn asset_name(chain: ChainId) -> &'static str {
-    if chain.is_blake2b() {
-        "Bitcoin Blake2b"
-    } else {
-        "Bitcoin"
-    }
-}
-
 /// The rail caption for a Vault (on-chain) transaction on this chain.
 pub(crate) fn onchain_rail(chain: ChainId) -> &'static str {
     if chain.is_blake2b() {
@@ -320,30 +310,52 @@ pub(crate) fn address_label(chain: ChainId) -> &'static str {
     }
 }
 
-/// Generated title for a received Vault transaction on this chain.
+/// Generated title for a received Vault transaction on this chain, named in
+/// the worldview the current view is rendered in.
 pub(crate) fn received_title(chain: ChainId) -> &'static str {
-    if chain.is_blake2b() {
-        "Received Bitcoin Blake2b"
-    } else {
-        "Received Bitcoin"
-    }
+    received_title_in(chain, coincube_ui::worldview_copy::mode())
 }
 
-/// Generated title for a Vault transaction still arriving on this chain.
+/// Generated title for a Vault transaction still arriving on this chain,
+/// named in the worldview the current view is rendered in.
 pub(crate) fn incoming_title(chain: ChainId) -> &'static str {
-    if chain.is_blake2b() {
-        "Incoming Bitcoin Blake2b"
-    } else {
-        "Incoming Bitcoin"
+    incoming_title_in(chain, coincube_ui::worldview_copy::mode())
+}
+
+/// Generated title for a sent Vault transaction on this chain, named in the
+/// worldview the current view is rendered in.
+pub(crate) fn sent_title(chain: ChainId) -> &'static str {
+    sent_title_in(chain, coincube_ui::worldview_copy::mode())
+}
+
+/// [`received_title`] for an explicit worldview. Each English title has a
+/// Spanish pair in `coincube-ui/static/desktop.es.json`.
+pub(crate) fn received_title_in(chain: ChainId, worldview: WorldviewMode) -> &'static str {
+    match worldview_coin_name(chain, worldview) {
+        "Spamcoin" => "Received Spamcoin",
+        "LukeCoin" => "Received LukeCoin",
+        "Bitcoin Blake2b" => "Received Bitcoin Blake2b",
+        _ => "Received Bitcoin",
     }
 }
 
-/// Generated title for a sent Vault transaction on this chain.
-pub(crate) fn sent_title(chain: ChainId) -> &'static str {
-    if chain.is_blake2b() {
-        "Sent Bitcoin Blake2b"
-    } else {
-        "Sent Bitcoin"
+/// [`incoming_title`] for an explicit worldview.
+pub(crate) fn incoming_title_in(chain: ChainId, worldview: WorldviewMode) -> &'static str {
+    match worldview_coin_name(chain, worldview) {
+        "Spamcoin" => "Incoming Spamcoin",
+        "LukeCoin" => "Incoming LukeCoin",
+        "Bitcoin Blake2b" => "Incoming Bitcoin Blake2b",
+        _ => "Incoming Bitcoin",
+    }
+}
+
+/// [`sent_title`] for an explicit worldview.
+pub(crate) fn sent_title_in(chain: ChainId, worldview: WorldviewMode) -> &'static str {
+    match worldview_coin_name(chain, worldview) {
+        "Spamcoin" => "Sent Spamcoin",
+        "LukeCoin" => "Sent LukeCoin",
+        "Bitcoin Blake2b" => "Sent Bitcoin Blake2b",
+        _ => "Sent Bitcoin",
     }
 }
 
@@ -380,12 +392,55 @@ pub(crate) fn test_network_tag<'a, M: 'a>(
     test_network_name(chain).map(coincube_ui::component::test_network_tag)
 }
 
+use crate::app::settings::preferences::WorldviewMode;
+
+/// The worldview registry: the coin name and ticker a passive surface shows
+/// for `(chain, worldview)`. Display copy only. Mainnet chains carry the
+/// mode's alias; every test network keeps its technical name in every mode.
+/// Transaction construction, PSBTs, signing and address review use the
+/// canonical [`ChainIdExt::ticker`] and [`canonical_network_name`] instead.
+const fn worldview_names(chain: ChainId, worldview: WorldviewMode) -> (&'static str, &'static str) {
+    use WorldviewMode::{Luke, Samurai, Suitcoiner};
+
+    match (chain, worldview) {
+        (ChainId::Bitcoin, Samurai | Suitcoiner) => ("Bitcoin", "BTC"),
+        (ChainId::Bitcoin, Luke) => ("Spamcoin", "BTC"),
+        (ChainId::BitcoinBlake2b, Samurai) => ("Bitcoin Blake2b", "BTCB2"),
+        (ChainId::BitcoinBlake2b, Suitcoiner) => ("LukeCoin", "BTCB2"),
+        (ChainId::BitcoinBlake2b, Luke) => ("Bitcoin", "XBT"),
+        (ChainId::Testnet | ChainId::Testnet4 | ChainId::Signet | ChainId::Regtest, _) => {
+            ("Bitcoin", "BTC")
+        }
+        (ChainId::BitcoinBlake2bTestnet4, _) => ("Bitcoin Blake2b", "BTCB2"),
+    }
+}
+
+/// The coin name for `chain` in `worldview` (passive surfaces only).
+pub(crate) const fn worldview_coin_name(chain: ChainId, worldview: WorldviewMode) -> &'static str {
+    worldview_names(chain, worldview).0
+}
+
+/// The amount ticker for `chain` in `worldview` (passive surfaces only).
+pub(crate) const fn worldview_ticker(chain: ChainId, worldview: WorldviewMode) -> &'static str {
+    worldview_names(chain, worldview).1
+}
+
+/// [`worldview_coin_name`] in the worldview the current view is rendered in.
+pub(crate) fn active_coin_name(chain: ChainId) -> &'static str {
+    worldview_coin_name(chain, coincube_ui::worldview_copy::mode())
+}
+
+/// [`worldview_ticker`] in the worldview the current view is rendered in.
+pub(crate) fn active_ticker(chain: ChainId) -> &'static str {
+    worldview_ticker(chain, coincube_ui::worldview_copy::mode())
+}
+
 /// Optional flavor for passive chain labels. The result is display copy only.
-pub(crate) fn worldview_chain_label(
-    chain: ChainId,
-    worldview: crate::app::settings::preferences::WorldviewMode,
-) -> &'static str {
-    use crate::app::settings::preferences::WorldviewMode::{Luke, Samurai, Suitcoiner};
+/// Mainnet labels read "<coin name> (<ticker>)" from [`worldview_names`]
+/// (Samurai keeps the BLAKE2b capitalization of the spec's Modes table);
+/// test networks keep their technical label.
+pub(crate) fn worldview_chain_label(chain: ChainId, worldview: WorldviewMode) -> &'static str {
+    use WorldviewMode::{Luke, Samurai, Suitcoiner};
 
     match (chain, worldview) {
         (ChainId::Bitcoin, Samurai | Suitcoiner) => "Bitcoin (BTC)",
@@ -567,7 +622,11 @@ mod tests {
                     "Sent Bitcoin",
                 )
             };
-            assert_eq!(asset_name(chain), asset, "{chain:?}");
+            assert_eq!(
+                worldview_coin_name(chain, WorldviewMode::Samurai),
+                asset,
+                "{chain:?}"
+            );
             assert_eq!(received_title(chain), received, "{chain:?}");
             assert_eq!(incoming_title(chain), incoming, "{chain:?}");
             assert_eq!(sent_title(chain), sent, "{chain:?}");
@@ -582,6 +641,123 @@ mod tests {
                 "{chain:?}"
             );
         }
+    }
+
+    #[test]
+    fn worldview_names_and_tickers_match_the_spec_for_every_chain_and_mode() {
+        use WorldviewMode::{Luke, Samurai, Suitcoiner};
+        // (chain, [(coin, ticker); Samurai, Suitcoiner, Luke])
+        let table = [
+            (
+                ChainId::Bitcoin,
+                [("Bitcoin", "BTC"), ("Bitcoin", "BTC"), ("Spamcoin", "BTC")],
+            ),
+            (
+                ChainId::BitcoinBlake2b,
+                [
+                    ("Bitcoin Blake2b", "BTCB2"),
+                    ("LukeCoin", "BTCB2"),
+                    ("Bitcoin", "XBT"),
+                ],
+            ),
+            (ChainId::Testnet, [("Bitcoin", "BTC"); 3]),
+            (ChainId::Testnet4, [("Bitcoin", "BTC"); 3]),
+            (ChainId::Signet, [("Bitcoin", "BTC"); 3]),
+            (ChainId::Regtest, [("Bitcoin", "BTC"); 3]),
+            (
+                ChainId::BitcoinBlake2bTestnet4,
+                [("Bitcoin Blake2b", "BTCB2"); 3],
+            ),
+        ];
+        assert_eq!(table.len(), ChainId::ALL.len());
+        for (chain, rows) in table {
+            for (mode, (coin, ticker)) in [Samurai, Suitcoiner, Luke].iter().copied().zip(rows) {
+                assert_eq!(worldview_coin_name(chain, mode), coin, "{chain:?} {mode:?}");
+                assert_eq!(worldview_ticker(chain, mode), ticker, "{chain:?} {mode:?}");
+                assert_eq!(
+                    coincube_ui::worldview_copy::render_in(mode, || (
+                        active_coin_name(chain),
+                        active_ticker(chain)
+                    )),
+                    (coin, ticker),
+                    "{chain:?} {mode:?}"
+                );
+                // The chain label is checked against the registry: mainnet
+                // reads "<coin> (<ticker>)", a test network keeps its label.
+                let label = worldview_chain_label(chain, mode);
+                if test_network_name(chain).is_some() {
+                    assert_eq!(label, chain.label(), "{chain:?} {mode:?}");
+                    assert_eq!(ticker, chain.ticker(), "{chain:?} {mode:?}");
+                } else {
+                    assert!(
+                        label.eq_ignore_ascii_case(&format!("{coin} ({ticker})")),
+                        "{:?} {:?}: {}",
+                        chain,
+                        mode,
+                        label
+                    );
+                }
+                // Samurai is the canonical naming.
+                if mode == Samurai {
+                    assert_eq!(ticker, chain.ticker(), "{chain:?}");
+                }
+            }
+        }
+        // Luke's XBT belongs to Blake2b mainnet only; its test network keeps BTCB2.
+        assert_eq!(
+            worldview_ticker(ChainId::BitcoinBlake2bTestnet4, Luke),
+            "BTCB2"
+        );
+    }
+
+    #[test]
+    fn worldview_titles_name_the_modes_coin_in_english_and_spanish() {
+        use coincube_ui::locale::{copy, render_in, Language};
+        use WorldviewMode::{Luke, Samurai, Suitcoiner};
+        let cases = [
+            (ChainId::Bitcoin, Samurai, "Bitcoin"),
+            (ChainId::Bitcoin, Suitcoiner, "Bitcoin"),
+            (ChainId::Bitcoin, Luke, "Spamcoin"),
+            (ChainId::BitcoinBlake2b, Samurai, "Bitcoin Blake2b"),
+            (ChainId::BitcoinBlake2b, Suitcoiner, "LukeCoin"),
+            (ChainId::BitcoinBlake2b, Luke, "Bitcoin"),
+            (ChainId::Testnet4, Luke, "Bitcoin"),
+            (
+                ChainId::BitcoinBlake2bTestnet4,
+                Suitcoiner,
+                "Bitcoin Blake2b",
+            ),
+            (ChainId::BitcoinBlake2bTestnet4, Luke, "Bitcoin Blake2b"),
+        ];
+        for (chain, mode, coin) in cases {
+            let received = received_title_in(chain, mode);
+            let incoming = incoming_title_in(chain, mode);
+            let sent = sent_title_in(chain, mode);
+            assert_eq!(received, format!("Received {coin}"), "{chain:?} {mode:?}");
+            assert_eq!(incoming, format!("Incoming {coin}"), "{chain:?} {mode:?}");
+            assert_eq!(sent, format!("Sent {coin}"), "{chain:?} {mode:?}");
+            assert_eq!(
+                coincube_ui::worldview_copy::render_in(mode, || (
+                    received_title(chain),
+                    incoming_title(chain),
+                    sent_title(chain)
+                )),
+                (received, incoming, sent)
+            );
+            render_in(Language::Spanish, || {
+                assert_eq!(copy(received), format!("{coin} recibido"));
+                assert_eq!(copy(incoming), format!("{coin} entrante"));
+                assert_eq!(copy(sent), format!("{coin} enviado"));
+            });
+        }
+        assert_eq!(
+            sent_title_in(ChainId::BitcoinBlake2b, Suitcoiner),
+            "Sent LukeCoin"
+        );
+        assert_eq!(
+            incoming_title_in(ChainId::BitcoinBlake2b, Suitcoiner),
+            "Incoming LukeCoin"
+        );
     }
 
     #[test]

@@ -64,7 +64,6 @@ fn restore_psbt_focus(target: iced::advanced::widget::Id) -> Task<Message> {
         focused: false,
     }))
 }
-#[cfg(any(test, feature = "integration-tests"))]
 use crate::chain::ChainId;
 use crate::export::{ImportExportMessage, ImportExportType, Progress};
 use crate::{
@@ -157,8 +156,29 @@ impl<'a> AsMut<dyn Modal + 'a> for PsbtModal {
 #[derive(Clone)]
 pub struct RecipientIdentities {
     pub ticket: crate::services::branta::LookupTicket,
+    pub chain: ChainId,
     pub transaction_id: Txid,
     pub results: Vec<(usize, crate::services::branta::LookupResult)>,
+}
+
+impl RecipientIdentities {
+    fn binds(&self, psbt: &Psbt, chain: ChainId) -> bool {
+        chain == self.chain
+            && !chain.is_blake2b()
+            && self.transaction_id == psbt.unsigned_tx.compute_txid()
+            && self.results.iter().all(|(vout, result)| {
+                use crate::services::branta::{LookupResult, MatchedDestination};
+                match result {
+                    LookupResult::Identified(_, MatchedDestination::Bitcoin(script)) => psbt
+                        .unsigned_tx
+                        .output
+                        .get(*vout)
+                        .is_some_and(|output| output.script_pubkey == *script),
+                    LookupResult::Identified(..) | LookupResult::Tampered => false,
+                    LookupResult::Silent => true,
+                }
+            })
+    }
 }
 
 pub struct PsbtState {
@@ -814,8 +834,7 @@ impl PsbtState {
         self.recipient_identities
             .as_ref()
             .filter(|review| {
-                review.ticket.is_current()
-                    && review.transaction_id == self.tx.psbt.unsigned_tx.compute_txid()
+                review.ticket.is_current() && review.binds(&self.tx.psbt, self.wallet.chain)
             })
             .map(|review| review.results.as_slice())
             .unwrap_or(&[])
@@ -942,6 +961,22 @@ impl PsbtState {
                     view::SpendTxMessage::BorderWalletRecon(BorderWalletReconMessage::Next)
                 ))
             );
+        let confirms_broadcast = matches!(self.modal, Some(PsbtModal::Broadcast(_)))
+            && matches!(
+                &message,
+                Message::View(view::Message::Spend(view::SpendTxMessage::Confirm))
+            );
+        if (admission || confirms_broadcast)
+            && self
+                .recipient_identities
+                .as_ref()
+                .is_some_and(|review| !review.binds(&self.tx.psbt, self.wallet.chain))
+        {
+            self.modal = None;
+            let warning = crate::services::branta::MISMATCH_MESSAGE.to_string();
+            self.warning = Some(Error::Unexpected(warning.clone()));
+            return Task::done(Message::View(view::Message::ShowError(warning)));
+        }
         if admission {
             if let Some(refused) = self.refuse_for_split_key(cache) {
                 return refused;
@@ -1347,8 +1382,7 @@ impl PsbtState {
                     is_self_transfer,
                     wallet: self.wallet.clone(),
                     recipient_identities: self.recipient_identities.clone().filter(|review| {
-                        review.ticket.is_current()
-                            && review.transaction_id == self.tx.psbt.unsigned_tx.compute_txid()
+                        review.ticket.is_current() && review.binds(&self.tx.psbt, self.wallet.chain)
                     }),
                     recipient_outputs: self.tx.psbt.unsigned_tx.output.clone(),
                     network: cache.network,
@@ -1399,7 +1433,7 @@ impl PsbtState {
     }
 
     fn open_recipient_identity(&self, output: usize, identity_index: usize) {
-        if let Some((_, crate::services::branta::LookupResult::Identified(identities))) = self
+        if let Some((_, crate::services::branta::LookupResult::Identified(identities, _))) = self
             .recipient_identities()
             .iter()
             .find(|(vout, _)| *vout == output)
@@ -1622,19 +1656,7 @@ impl PsbtState {
                 ))));
             }
             Message::View(view::Message::Spend(view::SpendTxMessage::Delete)) => {
-                if matches!(self.modal.as_ref(), Some(PsbtModal::Sign(sign))
-                    if !sign.display_modal && sign.can_cancel_mobile_signing())
-                {
-                    return Task::done(Message::View(view::Message::ShowError(
-                        coincube_ui::localized_format!(
-                            "Cancel the pending Mobile signing requests before deleting this draft.",
-                            "Cancela las solicitudes de firma pendientes de Mobile antes de eliminar este borrador."
-                        )
-                    )));
-                }
-                if self.modal.is_none() && self.saved {
-                    self.delete = view::vault::psbt::DeleteState::Confirming;
-                }
+                return self.request_delete_confirmation();
             }
             Message::View(view::Message::Spend(view::SpendTxMessage::ConfirmDelete)) => {
                 return self.delete_proposal(daemon);
@@ -1707,6 +1729,23 @@ impl PsbtState {
                     modal.as_mut().update(daemon.clone(), message, tx)
                 });
             }
+        }
+        Task::none()
+    }
+
+    fn request_delete_confirmation(&mut self) -> Task<Message> {
+        if matches!(self.modal.as_ref(), Some(PsbtModal::Sign(sign))
+            if !sign.display_modal && sign.can_cancel_mobile_signing())
+        {
+            return Task::done(Message::View(view::Message::ShowError(
+                coincube_ui::localized_format!(
+                    "Cancel the pending Mobile signing requests before deleting this draft.",
+                    "Cancela las solicitudes de firma pendientes de Mobile antes de eliminar este borrador."
+                )
+            )));
+        }
+        if self.modal.is_none() && self.saved {
+            self.delete = view::vault::psbt::DeleteState::Confirming;
         }
         Task::none()
     }
@@ -1956,7 +1995,7 @@ impl Modal for BroadcastModal {
             .recipient_identities
             .as_ref()
             .filter(|review| review.ticket.is_current() && review.results.iter().any(|(_, result)|
-                matches!(result, crate::services::branta::LookupResult::Identified(identities) if !identities.is_empty())))
+                matches!(result, crate::services::branta::LookupResult::Identified(identities, _) if !identities.is_empty())))
             .map(|review| {
                 view::vault::psbt::broadcast_recipient_identities(
                     &review.results,

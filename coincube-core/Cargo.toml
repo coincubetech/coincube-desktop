@@ -40,6 +40,12 @@ sha2 = "0.10"
 # BLAKE2b, for Bitcoin Blake2b's extended block header (`btcb2_block.rs`).
 blake2 = "0.10"
 
+[features]
+# Cheap Argon2id write parameters for downstream test suites only.
+# Strictly gated behind `debug_assertions` so release builds always use
+# production `KdfParams::SEED`.
+test-kdf = []
+
 [dev-dependencies]
 serde_json = "1.0"
 

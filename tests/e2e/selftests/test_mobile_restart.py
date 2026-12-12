@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import struct
 import threading
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from harness import mobile_restart as restart
-from harness.state import Failed, Journal
+from harness.state import Blocked, Failed, Journal
 
 
 def msg(*pairs):
@@ -56,12 +57,15 @@ def test_connect_progress_is_bound_to_encrypted_emulator_submission():
     assert restart.session_status(wire(entry, False), entry, "40", "12345678") is False
     assert restart.session_status(wire(entry, True), entry, "40", "12345678") is True
     assert restart.session_status(wire(entry, True, recipient=b"40"), entry, "40", "12345678") is True
+    bad_recipient = wire(entry, True, recipient=b"41")
     with pytest.raises(Failed, match="SUBMISSION"):
-        restart.session_status(wire(entry, True, recipient=b"41"), entry, "40", "12345678")
+        restart.session_status(bad_recipient, entry, "40", "12345678")
+    bad_signer = wire(entry, True, signer=b"51")
     with pytest.raises(Failed, match="SUBMISSION"):
-        restart.session_status(wire(entry, True, signer=b"51"), entry, "40", "12345678")
+        restart.session_status(bad_signer, entry, "40", "12345678")
+    wrong_creator = wire(entry, True)
     with pytest.raises(Failed, match="SESSION_BINDING"):
-        restart.session_status(wire(entry, True), entry, "41", "12345678")
+        restart.session_status(wrong_creator, entry, "41", "12345678")
 
 
 @pytest.mark.parametrize("payload", [b"\x0a\x04a", b"\x80", b"\x00\x01", b"\x09"])
@@ -91,7 +95,7 @@ def _restart_fixture(tmp_path, *, parent_lock=False):
                                 "active_email": "qa@example.invalid"}))
     cache.chmod(0o600)
     settings = profile / "testnet4/settings.json"
-    settings.write_text(json.dumps({"cubes": [{"id": "cube"}]}))
+    settings.write_text(json.dumps({"cubes": [{"id": "cube", "name": "Sandbox Cube", "network": "testnet4"}]}))
     settings.chmod(0o600)
     scope = json.dumps([restart.GRPC, "cube", "40", txid], separators=(",", ":")).encode()
     reference = profile / "testnet4/mobile-signing-v1" / hashlib.sha256(scope).hexdigest() / entry["session_id"]
@@ -103,7 +107,7 @@ def _restart_fixture(tmp_path, *, parent_lock=False):
     enrolled.chmod(0o600)
     args = SimpleNamespace(desktop_app=app, profile=profile, app_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                            txid=txid, qa_account="qa@example.invalid", emulator_binding=enrolled,
-                           fingerprint="abcdef12", deadline=5, avd="qa-avd",
+                           fingerprint="abcdef12", deadline=5, avd="qa-avd", desktop_driver=None,
                            max_fee_sats=500, receive_index=0, change_index=0)
     return args, reference, lock_file
 
@@ -122,17 +126,43 @@ def _is_locked(path):
 
 
 @pytest.mark.parametrize("early", ["none", "signed_before_exit", "reopened_before_signed"])
-def test_restart_requires_observed_closed_window(tmp_path, monkeypatch, early):
+@pytest.mark.parametrize("automated", [False, True])
+def test_restart_requires_observed_closed_window(tmp_path, monkeypatch, early, automated):
     args, reference, lock_file = _restart_fixture(tmp_path)
     phase = {"pid": 10, "entered_wait": False}
     submissions = iter([False, early == "signed_before_exit", True])
     calls = []
+    driver = tmp_path / "driver"
+    args.desktop_driver = driver if automated else None
+    args.desktop_driver_sha256 = "b" * 64
+
+    def signed():
+        return ("reopen" if automated else "restart") in calls
+
+    def complete_readback():
+        reference.unlink()
+
+    def drive(binary, operation, pid, executable, profile, cube, draft, seconds, *, expected, pin, timeout):
+        assert not _is_locked(lock_file)
+        assert calls == ["restart"]
+        assert (binary, operation, pid, executable, profile, cube, draft) == (
+            driver, "reopen", "13", str(args.desktop_app / "Contents/MacOS/coincube"),
+            str(args.profile), "Sandbox Cube", args.txid[:8]
+        )
+        reopen_seconds = int(seconds)
+        assert 0 < reopen_seconds <= args.deadline
+        assert timeout == reopen_seconds + 2
+        assert expected == b"DRAFT_OPEN"
+        assert pin == b"0123\n"
+        calls.append(operation)
+        complete_readback()
 
     def tool(*argv, **_):
         if argv[0] == "/usr/bin/open":
             calls.append("restart")
             phase["pid"] = 13
-            reference.unlink()
+            if not automated:
+                complete_readback()
 
     def fake_processes(*_):
         if phase["pid"] == 10 and phase["entered_wait"]:
@@ -150,10 +180,13 @@ def test_restart_requires_observed_closed_window(tmp_path, monkeypatch, early):
     monkeypatch.setattr(restart, "CLOSED_POLL_SECONDS", 0.01)
     monkeypatch.setattr(restart, "command", tool)
     monkeypatch.setattr(restart, "emulator", lambda *_: None)
+    monkeypatch.setattr(restart, "desktop_driver", lambda *_: driver)
+    monkeypatch.setattr(restart, "desktop_pin", lambda _: b"0123\n")
+    monkeypatch.setattr(restart, "drive_desktop", drive)
     monkeypatch.setattr(restart, "processes", fake_processes)
     monkeypatch.setattr(restart, "lookup", lambda *_: b"response")
     monkeypatch.setattr(restart, "session_status", fake_session_status)
-    monkeypatch.setattr(restart, "proposal", lambda *_: (b"signed" if calls else b"unsigned", "descriptor"))
+    monkeypatch.setattr(restart, "proposal", lambda *_, **__: (b"signed" if signed() else b"unsigned", "descriptor"))
     monkeypatch.setattr(restart, "review_proposal", lambda *_: object())
     monkeypatch.setattr(restart, "signature_maps", lambda psbt: ([], {b"key": b"sig"} if psbt == b"signed" else {}))
     monkeypatch.setattr(restart, "verify_signature", lambda *_: 348)
@@ -171,7 +204,9 @@ def test_restart_requires_observed_closed_window(tmp_path, monkeypatch, early):
             assert result["signatures"] == result["required_signatures"] == 1
             assert result["broadcast"] is False
             assert journal.data["artifacts"]["submitted_while_closed"] == {"desktop_running": False, "submissions": 1}
-            assert calls == ["restart"]
+            assert calls == (["restart", "reopen"] if automated else ["restart"])
+            if automated:
+                assert journal.data["artifacts"]["desktop_draft_open"] == {"pid": 13, "txid": args.txid}
         assert not _is_locked(lock_file)
     finally:
         journal.close()
@@ -329,16 +364,16 @@ def test_closed_window_rejects_unsafe_or_mutated_bootstrap_lock(tmp_path, monkey
                 with restart.closed_window(args.desktop_app / "Contents/MacOS/coincube", args.profile):
                     pass
         else:
-            with pytest.raises(Failed, match="BOOTSTRAP_LOCK"):
-                with restart.closed_window(args.desktop_app / "Contents/MacOS/coincube", args.profile) as closed:
-                    if tamper == "replaced":
-                        lock_file.unlink()
-                        lock_file.write_bytes(b"")
-                        lock_file.chmod(0o600)
-                    else:
-                        parent_lock = args.profile.parent / restart.BOOTSTRAP_LOCK
-                        parent_lock.write_bytes(b"")
-                        parent_lock.chmod(0o600)
+            with restart.closed_window(args.desktop_app / "Contents/MacOS/coincube", args.profile) as closed:
+                if tamper == "replaced":
+                    lock_file.unlink()
+                    lock_file.write_bytes(b"")
+                    lock_file.chmod(0o600)
+                else:
+                    parent_lock = args.profile.parent / restart.BOOTSTRAP_LOCK
+                    parent_lock.write_bytes(b"")
+                    parent_lock.chmod(0o600)
+                with pytest.raises(Failed, match="BOOTSTRAP_LOCK"):
                     closed.check("EARLY_RESTART")
     finally:
         if held_fd is not None:
@@ -419,8 +454,9 @@ def test_review_proposal_matches_declared_descriptor_paths(multipath, input_bran
                     6: {wrong_pubkey: wrong_origin}})],
         o=[PSBTMap(), PSBTMap()],
     )
+    serialized = bad_psbt.serialize()
     with pytest.raises(Failed, match="DESCRIPTOR_SIGNER"):
-        restart.review_proposal(bad_psbt.serialize(), descriptor, args)
+        restart.review_proposal(serialized, descriptor, args)
 
 
 def test_physical_serial_rejected_before_any_adb_command(monkeypatch):
@@ -428,10 +464,14 @@ def test_physical_serial_rejected_before_any_adb_command(monkeypatch):
         pytest.fail("Physical device must not receive ADB commands")
 
     monkeypatch.setattr(restart, "android_command", unexpected)
+    args = SimpleNamespace(qa_account="qa", fingerprint="12345678")
+    emulator_binding = {
+        "version": 1, "qa_account": "qa", "signer_fingerprint": "12345678",
+        "serial": "PIXEL", "avd": "qa-avd",
+        "android_id": "a" * 16, "connect_device_id": "50",
+    }
     with pytest.raises(Failed, match="EMULATOR"):
-        restart.emulator(SimpleNamespace(qa_account="qa", fingerprint="12345678"),
-                         {"version": 1, "qa_account": "qa", "signer_fingerprint": "12345678",
-                          "serial": "PIXEL", "avd": "qa-avd", "android_id": "a" * 16, "connect_device_id": "50"})
+        restart.emulator(args, emulator_binding)
 
 
 def test_process_lookup_normalizes_mac_temporary_path_aliases(monkeypatch):
@@ -452,11 +492,14 @@ def test_emulator_rejects_a_recreated_android_instance(monkeypatch):
         return next(replies)
 
     monkeypatch.setattr(restart, "android_command", adb)
+    args = SimpleNamespace(qa_account="qa", fingerprint="12345678", adb=Path("/sdk/adb"))
+    emulator_binding = {
+        "version": 1, "qa_account": "qa", "signer_fingerprint": "12345678",
+        "serial": "emulator-5554", "avd": "qa-avd",
+        "android_id": "a" * 16, "connect_device_id": "50",
+    }
     with pytest.raises(Failed, match="EMULATOR_INSTANCE"):
-        restart.emulator(SimpleNamespace(qa_account="qa", fingerprint="12345678", adb=Path("/sdk/adb")),
-                         {"version": 1, "qa_account": "qa", "signer_fingerprint": "12345678",
-                          "serial": "emulator-5554", "avd": "qa-avd", "android_id": "a" * 16,
-                          "connect_device_id": "50"})
+        restart.emulator(args, emulator_binding)
 
 
 def test_recovery_changes_only_the_expected_partial_signature(monkeypatch):
@@ -473,3 +516,75 @@ def test_recovery_changes_only_the_expected_partial_signature(monkeypatch):
                                  (pubkey, b"digest", 348))
     with pytest.raises(Failed, match="SIGNATURE"):
         restart.verify_signature(before, after, (pubkey, b"unexpected", 348))
+
+
+@pytest.mark.parametrize("reply", [b"12345\n", b"12x4\n", b""])
+def test_qa_pin_rejects_invalid_keychain_items(monkeypatch, reply):
+    monkeypatch.setattr(restart, "command", lambda *_: reply)
+    with pytest.raises(Failed, match="DESKTOP_PIN_FORMAT"):
+        restart.desktop_pin("bound-item")
+
+
+def test_desktop_helper_failure_never_reports_child_output(monkeypatch):
+    def child(argv, **kwargs):
+        assert kwargs["input"] == b"0123\n"
+        assert b"0123" not in repr(argv).encode()
+        return subprocess.CompletedProcess(argv, 2, b"0123\n", b"unredacted child logs")
+
+    monkeypatch.setattr(restart.subprocess, "run", child)
+    with pytest.raises(Blocked, match="The Desktop QA helper failed"):
+        restart.drive_desktop(Path("/qa/driver"), "reopen", expected=b"DRAFT_OPEN", pin=b"0123\n")
+
+
+def test_desktop_helper_pin_error_maps_to_pin_message(monkeypatch):
+    def child(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 2, b"DESKTOP_PIN\n", b"unredacted child logs")
+
+    monkeypatch.setattr(restart.subprocess, "run", child)
+    with pytest.raises(Blocked, match="valid four-digit Cube PIN") as exc_info:
+        restart.drive_desktop(Path("/qa/driver"), "reopen", expected=b"DRAFT_OPEN", pin=b"0123\n")
+    assert "unredacted" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Sandbox Cube", True),
+    ("a" * 8, True),
+    ("W" * 40, True),
+    ("QA-Testnet4_01.cube", True),
+    ("Mobile Restart Sandbox Cube 2026", True),
+    ("Short", False),
+    ("a" * 41, False),
+    ("a" * 80, False),
+    ("        ", False),
+    (" Sandbox Cube", False),
+    ("Sandbox Cube ", False),
+    ("Sandbox  Cube", False),
+    ("Sandbox\nCube", False),
+    (None, False),
+])
+def test_desktop_cube_name_rule(name, expected):
+    assert restart.valid_desktop_cube_name(name) is expected
+
+
+@pytest.mark.parametrize("bad_name", ["a" * 41, "        ", " Sandbox Cube", "Sandbox  Cube"])
+def test_automated_restart_rejects_invalid_cube_name(tmp_path, monkeypatch, bad_name):
+    args, _, _ = _restart_fixture(tmp_path)
+    args.desktop_driver = tmp_path / "driver.app"
+    args.desktop_driver_sha256 = "b" * 64
+    settings = args.profile / "testnet4/settings.json"
+    settings.write_text(json.dumps({"cubes": [{"id": "cube", "name": bad_name, "network": "testnet4"}]}))
+    settings.chmod(0o600)
+
+    monkeypatch.setattr(restart, "command", lambda *_, **__: b"")
+    monkeypatch.setattr(restart, "emulator", lambda *_: None)
+    monkeypatch.setattr(restart, "processes", lambda *_: 10)
+    monkeypatch.setattr(restart, "proposal", lambda *_, **__: (b"unsigned", "descriptor"))
+    monkeypatch.setattr(restart, "review_proposal", lambda *_: object())
+    monkeypatch.setattr(restart, "signature_maps", lambda _psbt: ([], {}))
+
+    journal = Journal(tmp_path / "run", {"fixture": "offline"})
+    try:
+        with pytest.raises(Failed, match="DESKTOP_CUBE_NAME"):
+            restart.run(args, journal)
+    finally:
+        journal.close()

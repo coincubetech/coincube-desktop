@@ -1,12 +1,8 @@
 # Branta Rust SDK
 
-Rust SDK for the [Branta](https://developer.branta.pro) V2 API.
+Rust SDK for [Branta](https://developer.branta.pro).
 
-Use `verify` on send and `add_payment` on receive. Status handling and parent platforms are in the [developer docs](https://developer.branta.pro).
-
-## Requirements
-
-Rust 1.75 or higher, with [Tokio](https://tokio.rs).
+Status handling and parent platforms are in the [developer docs](https://developer.branta.pro).
 
 ## Install
 
@@ -20,30 +16,22 @@ cargo add branta
 use branta::{BrantaApiOptions, BrantaEnvironment, BrantaService};
 
 let service = BrantaService::new(
-    BrantaApiOptions::new(BrantaEnvironment::Production), // Staging everywhere else
+    BrantaApiOptions::new(BrantaEnvironment::Production),
 );
 
 let result = service.verify(input, None).await?; // scanned QR or pasted text
 
 match result.status {
     branta::VerifyStatus::Match => {
-        // Show the card for result.payments[0]. Link it to result.verify_url.
+        // verified: result.payments, result.matched_destinations, result.verify_url
     }
-    branta::VerifyStatus::Unknown => {
-        // Not in Branta. Show nothing.
-    }
-    branta::VerifyStatus::Tampered => {
-        // Destination was altered. Warn. Do not show a verified card.
-    }
-    branta::VerifyStatus::Incomplete => {
-        // 5xx, 429, or unreachable. Tell the user. Do not treat this as unknown.
-    }
+    branta::VerifyStatus::Unknown => {}
+    branta::VerifyStatus::Tampered => {}
+    branta::VerifyStatus::Incomplete => {}
 }
 ```
 
-On-chain Bitcoin needs a `bitcoin:` URI with `branta_id` and `branta_secret`. bolt11, Ark, and silent payments resolve from the value. A bare address, including testnet `tb1` and `bcrt1`, is `unknown`.
-
-A 404 is `unknown`. A 5xx, a 429, or no network is `incomplete`.
+What to show for each status: [Send](https://developer.branta.pro/setup/send). What produces each status: [Status rules](https://developer.branta.pro/setup/send/status-rules).
 
 ## Receive
 
@@ -63,22 +51,30 @@ let payment = PaymentBuilder::new()
     .build();
 
 let added = service.add_payment(&payment, None).await?;
+// Store added.secret with the invoice. Put branta_id and branta_secret on the QR.
+// Link the sender to added.verify_url.
 ```
 
-`add_payment` encrypts a copy. The `Payment` you pass in stays plaintext, so a failed post can be retried.
+`add_payment` accepts the types on [Destination types](https://developer.branta.pro/destination-types).
 
-Store `added.secret` with the invoice. Put `branta_id` and `branta_secret` on the invoice QR. `added.verify_url` is the link for the wallet.
+### Brand
 
-A parent platform with one shared key sets `api_key` on the service and calls `set_child_platform` for each payment. That is the path for new parent platforms. The deprecated per-client HMAC path is in the developer docs.
+A platform that signs with a shared `api_key` can tag a payment with the brand (payee) it is for: a name plus optional logo source URLs. The SDK sends it as `brand`.
 
-## Destination types
+```rust
+let payment = PaymentBuilder::new()
+    .set_brand("Acme Coffee", Some("https://…/logo.png".into()), None)
+    .add_destination("bc1q…", Some(DestinationType::BitcoinAddress))
+    .build();
+```
 
-`add_payment` accepts `bitcoin_address`, `bolt11`, `ark_address`, and `silent_payment`. Bitcoin addresses use the returned secret. bolt11, Ark, and silent payments use a key derived from the lowercased value, so the same input always produces the same lookup token.
+### HMAC signing
 
-## Development
+Create a Secret in Guardrail and set it as `hmac_secret`. The service signs each `add_payment`. Keep it server-side. See [HMAC signing](https://developer.branta.pro/setup/receive/hmac-signing).
 
-```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
-BRANTA_RUN_INTEGRATION=1 cargo test --test integration_test
+```rust
+let mut options = BrantaApiOptions::new(BrantaEnvironment::Production);
+options.api_key = Some("<api-key>".into());
+options.hmac_secret = Some("<secret>".into());
+let service = BrantaService::new(options);
 ```
