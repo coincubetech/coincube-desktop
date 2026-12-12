@@ -218,6 +218,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     .settings(settings)
     .window(window_settings)
     .run();
+    wait_for_shutdown();
+    if let Err(e) = result {
+        log::error!("{}", e);
+        Err(format!("Failed to launch UI: {}", e).into())
+    } else {
+        Ok(())
+    }
+}
+
+fn wait_for_shutdown() {
     // A Cube locked just before quitting may still be stopping its daemon.
     if !stopping::wait_for_all(std::time::Duration::from_secs(120)) {
         tracing::warn!("Timed out waiting for a daemon to stop");
@@ -228,12 +238,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         tracing::warn!(
             "Timed out waiting for managed-node cleanup; remaining owner locks will be reconciled on the next start"
         );
-    }
-    if let Err(e) = result {
-        log::error!("{}", e);
-        Err(format!("Failed to launch UI: {}", e).into())
-    } else {
-        Ok(())
     }
 }
 
