@@ -635,7 +635,7 @@ pub(crate) async fn seal(
     .map_err(|_| PackFailure::Seal)
 }
 
-/// The password rule, the same as Settings › Backup applies: 12 characters
+/// The password rule, the same as Settings › Cube › Backup & protection applies: 12 characters
 /// or more and a zxcvbn reading of Strong or better.
 pub(crate) fn password_strong_enough(password: &Zeroizing<String>) -> bool {
     password.len() >= MIN_PASSWORD_LEN && recovery::score_password(password, &[]).0.is_acceptable()

@@ -315,15 +315,21 @@ mod shell_tests {
                         width = width
                     );
                 }
-                let settings = labels
-                    .0
-                    .iter()
-                    .find(|(label, bounds)| label == "Settings" && bounds.y > shell::TOP_BAR_HEIGHT)
-                    .unwrap()
-                    .1;
                 assert!(
-                    settings.y > height as f32 * 0.70,
-                    "Settings must stay anchored at the foot"
+                    labels
+                        .0
+                        .iter()
+                        .any(|(label, bounds)| label == "Settings"
+                            && bounds.y < shell::TOP_BAR_HEIGHT),
+                    "Settings must remain in the top bar"
+                );
+                assert!(
+                    !labels
+                        .0
+                        .iter()
+                        .any(|(label, bounds)| label == "Settings"
+                            && bounds.y > shell::TOP_BAR_HEIGHT),
+                    "sidebar foot must have no Settings row"
                 );
                 let brand = labels
                     .0
@@ -538,10 +544,16 @@ mod shell_tests {
                     &renderer,
                     &mut controls,
                 );
+                assert!(
+                    !controls
+                        .0
+                        .iter()
+                        .any(|(id, _)| id == &Id::new("cube-sidebar-settings")),
+                    "sidebar foot must not render a Settings row"
+                );
                 for (id, expected) in [
                     ("cube-lock-confirm", "lock"),
                     ("cube-lock-cancel", "cancel"),
-                    ("cube-sidebar-settings", "settings"),
                 ] {
                     let rect = visible_control(&controls, id, size);
                     let cursor = iced::mouse::Cursor::Available(rect.center());
@@ -566,17 +578,6 @@ mod shell_tests {
                             "lock",
                             [Message::FocusAction(_), Message::LockCubeToLauncher]
                         ) | ("cancel", [Message::FocusAction(_), Message::CancelCubeLock])
-                            | (
-                                "settings",
-                                [
-                                    Message::FocusAction(_),
-                                    Message::Menu(Menu::Cube(
-                                        crate::app::menu::CubeSubMenu::Settings(
-                                            crate::app::menu::CubeSettingsOption::General,
-                                        )
-                                    ))
-                                ],
-                            )
                     );
                     assert!(
                         activated,
@@ -603,6 +604,75 @@ mod shell_tests {
                     )
                     .unwrap();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_foot_has_no_settings_row() {
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            coincube_ui::font::REGULAR,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let menu = Menu::Cube(crate::app::menu::CubeSubMenu::Overview);
+        for (width, height) in [(1024u32, 768u32), (1440, 900)] {
+            for backed_up in [true, false] {
+                let cache = crate::app::cache::Cache {
+                    cube_name: "Everyday".into(),
+                    has_vault: true,
+                    current_cube_backed_up: backed_up,
+                    ..Default::default()
+                };
+                let mut element =
+                    crate::app::view::dashboard(&menu, &cache, iced::widget::Space::new());
+                let mut tree = Tree::new(element.as_widget());
+                let size = iced::Size::new(width as f32, height as f32);
+                let node = element.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, size),
+                );
+                let mut labels = Labels::default();
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &mut labels,
+                );
+                let mut controls = ControlBounds::default();
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &mut controls,
+                );
+                assert!(
+                    !controls
+                        .0
+                        .iter()
+                        .any(|(id, _)| id == &Id::new("cube-sidebar-settings")),
+                    "cube-sidebar-settings must be removed"
+                );
+                assert!(
+                    !labels
+                        .0
+                        .iter()
+                        .any(|(label, bounds)| label == "Settings"
+                            && bounds.y > shell::TOP_BAR_HEIGHT),
+                    "sidebar foot must not render Settings (backed_up={:?}): {:?}",
+                    backed_up,
+                    labels.0
+                );
+                assert!(
+                    labels
+                        .0
+                        .iter()
+                        .any(|(label, bounds)| label == "Settings"
+                            && bounds.y < shell::TOP_BAR_HEIGHT),
+                    "Settings button must stay in the top bar"
+                );
             }
         }
     }

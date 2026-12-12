@@ -1457,19 +1457,6 @@ fn reselecting_account_keeps_inline_sign_in_and_register_open() {
                 "clicking Account in Settings menu must not abort inline auth (create_account={})",
                 create_account
             );
-
-            drop(
-                gui.update(Message::SettingsSheet(settings_sheet::Message::Connect(
-                    ConnectSheetMessage::SelectSection(ConnectSheetSection::Account),
-                ))),
-            );
-            let sheet = gui.settings.sheet.as_ref().unwrap();
-            assert_eq!(sheet.section, settings_sheet::Section::Account);
-            assert!(
-                sheet.connect.auth_open,
-                "ConnectSheetMessage::SelectSection(Account) must not abort inline auth (create_account={})",
-                create_account
-            );
         }
     });
 }

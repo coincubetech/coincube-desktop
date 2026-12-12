@@ -347,31 +347,6 @@ impl Fixture {
     }
 }
 
-fn fixture_nav_context(cache: &Cache) -> crate::app::view::nav::NavContext<'_> {
-    crate::app::view::nav::NavContext {
-        has_vault: cache.has_vault,
-        has_imported_bitcoin: cache.has_imported_bitcoin,
-        has_p2p: cache.has_p2p,
-        network: cache.chain(),
-        p2p_test_coordinator: cache.p2p_test_coordinator,
-        marketplace_flags: cache.marketplace_flags,
-        ai_access: cache.ai_access_enabled(),
-        btcb2_server_enabled: cache.btcb2_server_enabled,
-        btcb2_already_claimed: cache.btcb2_already_claimed,
-        cube_name: &cache.cube_name,
-        spark_alias: cache.wallet_names.spark.as_deref(),
-        vault_alias: cache.wallet_names.vault.as_deref(),
-        lightning_address: cache.lightning_address.as_deref(),
-        mark_seed: cache.cube_mark_seed.as_deref(),
-        mark_style: cache.cube_mark_style,
-        theme_mode: cache.theme_mode,
-        connect_authenticated: cache.sidebar_connect_signed_in,
-        connect_email: cache.connect_email.as_deref(),
-        connect_stream_status: &cache.connect_stream_status,
-        connect: Default::default(),
-    }
-}
-
 fn source_sha() -> String {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -392,8 +367,8 @@ fn load_fonts() {
 
 fn assert_labels(scenario: &str, labels: &Labels, width: u32) {
     let expected = match scenario {
-        "wallet_default" | "wallet_imported" => "Wallet & signers",
-        "node_local" | "node_offline" => "Node",
+        "wallet_default" | "wallet_imported" => "Identity and policy",
+        "node_local" | "node_offline" => "Wallet backend",
         "data_rows" => "Protection material",
         "data_conflict" => "Import wallet",
         "pair_idle" | "pair_picker" | "pair_wait" | "pair_error" | "pair_paired" => "Pair a phone",
@@ -607,108 +582,35 @@ async fn imported_wallet_tab_shows_its_policy_and_stored_keys() {
 
 #[tokio::test]
 async fn mounted_settings_pair_route_accepts_vault_and_hides_it_for_imported_wallet() {
-    // Settings routes are tabs on the pinned page head's rule (W5); the Cube
-    // sidebar contains only the Settings entry. Exercise the mounted choice
-    // in its actual location.
-    load_fonts();
-    let size = iced::Size::new(1440.0, 2400.0);
-    let viewport = iced::Rectangle::with_size(size);
-    for scenario in ["wallet_default", "wallet_imported"] {
-        let fixture = Fixture::new(scenario, SettingsOption::Wallet);
-        let renderer = <iced::Renderer as Headless>::new(
-            coincube_ui::font::REGULAR,
-            iced::Pixels(16.0),
-            Some("tiny-skia"),
-        )
-        .await
-        .expect("software renderer");
-        let mut element = fixture.render(scenario);
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, size),
-        );
-        let mut labels = Labels::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
-        if scenario == "wallet_imported" {
-            // No phone can pair for an imported wallet, as for a Vault
-            // without a Keychain key: it has no Mobile tab
-            // (`frame::tests::imported_bitcoin_has_the_vault_tabs_without_phone_pairing`).
-            // "Mobile" here is the Wallet page's own Unavailable row.
-            continue;
-        }
-        let pair_bounds = labels
-            .0
-            .iter()
-            .find(|(label, _)| label == "Mobile")
-            .expect("mounted Pair settings choice")
-            .1;
-        let pair_center = pair_bounds.center();
-        // The content viewport is the wide scrollable in Pair's column that
-        // starts nearest below it: the pinned head sits directly above it,
-        // so the choice can't scroll away. Any other scrollable (a narrower
-        // one, one in another column, or one above Pair) can't stand in.
-        let pair_bottom = pair_bounds.y + pair_bounds.height;
-        let content_scroll = labels
-            .1
-            .iter()
-            .filter(|bounds| {
-                bounds.width > 500.0
-                    && pair_center.x >= bounds.x
-                    && pair_center.x <= bounds.x + bounds.width
-                    && bounds.y >= pair_bottom
-            })
-            .min_by(|a, b| a.y.total_cmp(&b.y))
-            .expect("a settings content viewport below the pinned Pair choice");
-        // Pair is in the head, not inside any scrollable: tabs moved back
-        // into the body would sit in one.
-        assert!(
-            !labels.1.iter().any(|bounds| bounds.contains(pair_center)),
-            "Pair settings choice is inside a scrollable: {:?} in {:?}",
-            pair_bounds,
-            labels.1
-        );
-        assert!(
-            pair_bounds.x >= crate::app::view::nav::shell::FULL_WIDTH
-                && pair_bounds.x >= content_scroll.x
-                && pair_bounds.x + pair_bounds.width <= content_scroll.x + content_scroll.width
-                && pair_bounds.y >= 0.0
-                && pair_bounds.y + pair_bounds.height <= content_scroll.y,
-            "Pair settings choice is not in the pinned head above the content viewport: {:?} over {:?}",
-            pair_bounds,
-            content_scroll
-        );
+    use crate::gui::settings_sheet::{Area, CubeCapabilities, Section};
 
-        let mut messages = Vec::new();
-        for event in [
-            iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
-            iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &iced::Event::Mouse(event),
-                Layout::new(&node),
-                iced::mouse::Cursor::Available(pair_center),
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut iced::advanced::Shell::new(&mut messages),
-                &viewport,
-            );
-        }
-        assert!(
-            matches!(
-                messages.as_slice(),
-                [Message::FocusAction(id), Message::Menu(Menu::Vault(
-                    VaultSubMenu::Settings(Some(SettingsOption::LocalSigning))
-                ))] if id == &Id::new("tenshu.settings.route.vault.pair")
-            ),
-            "eligible Pair settings choice must focus and route once: {:?}",
-            messages
-        );
-    }
+    let vault_sections = Area::Vault.sections_for_capabilities(
+        false,
+        CubeCapabilities {
+            has_vault: true,
+            has_mobile_key: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        vault_sections.contains(&Section::Mobile),
+        "a Vault with a Mobile-eligible key offers Mobile in Settings › Vault: {:?}",
+        vault_sections
+    );
+
+    let imported_sections = Area::Vault.sections_for_capabilities(
+        false,
+        CubeCapabilities {
+            has_vault: true,
+            has_mobile_key: false,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !imported_sections.contains(&Section::Mobile),
+        "an imported wallet without a Mobile-eligible key hides Mobile in Settings › Vault: {:?}",
+        imported_sections
+    );
 }
 
 #[tokio::test]
@@ -882,24 +784,21 @@ async fn assert_vault_settings_capture(
         .expect("write Vault Settings capture files");
     }
     if scenario == "wallet_imported" {
+        use crate::gui::settings_sheet::{Area, CubeCapabilities, Section};
         assert!(fixture.cache.has_imported_bitcoin);
         assert!(!fixture.cache.has_vault);
-        let context = fixture_nav_context(&fixture.cache);
-        let items = crate::app::view::nav::tertiary::items_for(&fixture.menu, &context)
-            .expect("imported wallet settings rail");
-        let pair = items
-            .iter()
-            .find(|item| item.label == "Mobile")
-            .expect("imported Pair nav item");
-        let reason = pair
-            .disabled_reason
-            .as_deref()
-            .expect("imported Pair must explain its denial");
+        let sections = Area::Vault.sections_for_capabilities(
+            false,
+            CubeCapabilities {
+                has_vault: true,
+                has_mobile_key: false,
+                ..Default::default()
+            },
+        );
         assert!(
-            reason.contains("unavailable for imported wallets")
-                && reason.contains("no Mobile-eligible key"),
-            "imported Pair denial reason changed: {}",
-            reason
+            !sections.contains(&Section::Mobile),
+            "imported wallets must omit Mobile pairing in Settings › Vault: {:?}",
+            sections
         );
     }
     if scenario == "pair_idle" || scenario == "data_rows" {

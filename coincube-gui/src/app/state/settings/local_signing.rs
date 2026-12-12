@@ -887,9 +887,29 @@ impl LocalSigningState {
         // Tell the phone now if it's reachable.
         self.start_sync(&cache.datadir_path)
     }
+    pub(crate) fn escape_confirm_intent(&self) -> Option<view::Message> {
+        self.pending_remove_phone.as_ref().map(|_| {
+            view::Message::Settings(view::SettingsMessage::LocalSigning(
+                view::LocalSigningMessage::CancelRemovePhone,
+            ))
+        })
+    }
 }
 
 impl State for LocalSigningState {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    #[cfg(test)]
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn interrupt(&mut self) {
+        self.pending_remove_phone = None;
+    }
+
     fn view<'a>(&'a self, menu: &'a Menu, cache: &'a Cache) -> Element<'a, view::Message> {
         crate::app::view::settings::local_signing::section(menu, cache, self)
     }

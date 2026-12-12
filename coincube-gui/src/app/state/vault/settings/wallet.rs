@@ -148,9 +148,71 @@ impl WalletSettingsState {
     fn hardware_registration_allowed(&self) -> bool {
         self.wallet.supports_inheritance() || imported_needs_registration(&self.wallet)
     }
+
+    pub(super) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        use crate::gui::settings_sheet::OwnScreenFlow;
+        if self.descriptor_copy_review {
+            return Some(OwnScreenFlow::DescriptorCopyReview);
+        }
+        match &self.modal {
+            Modal::None => None,
+            Modal::RegisterWallet(_) => Some(OwnScreenFlow::RegisterWallet),
+            Modal::ImportExport(_) => Some(OwnScreenFlow::WalletDescriptorExport),
+        }
+    }
+
+    pub(super) fn wrap_own_screen_overlay<'a>(
+        &'a self,
+        base: Element<'a, view::Message>,
+    ) -> Element<'a, view::Message> {
+        if self.descriptor_copy_review {
+            return modal::Modal::new(base, view::vault::settings::descriptor_copy_review())
+                .on_blur(Some(view::Message::Settings(
+                    view::SettingsMessage::CancelDescriptorCopy,
+                )))
+                .into();
+        }
+        match &self.modal {
+            Modal::None => base,
+            Modal::RegisterWallet(m) => modal::Modal::new(base, m.view())
+                .on_blur(Some(view::Message::Close))
+                .into(),
+            Modal::ImportExport(m) => m.view(base),
+        }
+    }
+
+    pub(super) fn escape_intent(&self) -> Option<view::Message> {
+        if self.descriptor_copy_review {
+            return Some(view::Message::Settings(
+                view::SettingsMessage::CancelDescriptorCopy,
+            ));
+        }
+        match &self.modal {
+            Modal::None => None,
+            Modal::RegisterWallet(_) => Some(view::Message::Close),
+            Modal::ImportExport(m) if m.can_close() => {
+                Some(view::Message::ImportExport(ImportExportMessage::Close))
+            }
+            Modal::ImportExport(_) => None,
+        }
+    }
 }
 
 impl State for WalletSettingsState {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn interrupt(&mut self) {
+        self.descriptor_copy_review = false;
+        if let Modal::ImportExport(modal) = &mut self.modal {
+            modal.stop(crate::export::ImportExportState::Aborted);
+        }
+        self.modal = Modal::None;
+    }
+
     fn view<'a>(&'a self, menu: &'a Menu, cache: &'a Cache) -> Element<'a, view::Message> {
         let content = view::vault::settings::wallet_settings(
             menu,
@@ -219,7 +281,38 @@ impl State for WalletSettingsState {
             }
             Message::WalletUpdated(res) => return self.apply_wallet_update(daemon, cache, res),
             Message::View(view::Message::Close) => {
-                self.modal = Modal::None;
+                let can_close = match &self.modal {
+                    Modal::RegisterWallet(_) => true,
+                    Modal::ImportExport(m) => m.can_close(),
+                    Modal::None => false,
+                };
+                if can_close {
+                    self.modal = Modal::None;
+                }
+                return Task::none();
+            }
+            Message::View(view::Message::ImportExport(
+                ImportExportMessage::Close | ImportExportMessage::Path(None),
+            ))
+            | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(
+                ImportExportMessage::Close | ImportExportMessage::Path(None),
+            ))) => {
+                if let Modal::ImportExport(modal) = &mut self.modal {
+                    modal.stop(crate::export::ImportExportState::Aborted);
+                    self.modal = Modal::None;
+                }
+                return Task::none();
+            }
+            Message::View(view::Message::ImportExport(
+                m @ (ImportExportMessage::UserStop | ImportExportMessage::TimedOut),
+            ))
+            | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(
+                m @ (ImportExportMessage::UserStop | ImportExportMessage::TimedOut),
+            ))) => {
+                return self.update_import_export_modal(m);
+            }
+            Message::View(view::Message::Settings(view::SettingsMessage::CancelDescriptorCopy)) => {
+                self.descriptor_copy_review = false;
                 return Task::none();
             }
             _ => {}
@@ -264,10 +357,6 @@ impl State for WalletSettingsState {
                 }
                 Task::none()
             }
-            Message::View(view::Message::Settings(view::SettingsMessage::CancelDescriptorCopy)) => {
-                self.descriptor_copy_review = false;
-                Task::none()
-            }
             Message::View(view::Message::Settings(
                 view::SettingsMessage::ConfirmDescriptorCopy,
             )) => self.copy_reviewed_descriptor(),
@@ -296,12 +385,6 @@ impl State for WalletSettingsState {
                     ),
                     Message::WalletUpdated,
                 )
-            }
-            Message::View(view::Message::ImportExport(ImportExportMessage::Close)) => {
-                if let Modal::ImportExport(_) = &self.modal {
-                    self.modal = Modal::None;
-                }
-                Task::none()
             }
             Message::View(view::Message::ImportExport(m))
             | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(m))) => {

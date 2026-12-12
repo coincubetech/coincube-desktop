@@ -4875,7 +4875,7 @@ mod tests {
         assert!(light.contains("NEXT HALVING"));
         assert!(dock.contains("Network activity"));
         assert!(!dock.contains("Block 968,412"));
-        assert!(!dock.contains("Turn off in App preferences"));
+        assert!(!dock.contains("Turn off in Settings"));
         // The narrowest window still fits the selector beside the limit text.
         let narrow = capture::inspect_filled(
             "launcher-activity-dock-narrow",
@@ -4894,7 +4894,7 @@ mod tests {
             "Block 968,412 · COINCUBE | Connect",
             "Automatic",
             "Local node",
-            "Turn off in App preferences",
+            "Turn off in Settings",
         ] {
             assert!(menu.contains(item), "missing {:?}", item);
         }
@@ -4909,7 +4909,7 @@ mod tests {
             .show_for_test(ChainId::Bitcoin, Err(Unavailable::LocalNodeNotRunning));
         assert!(!inspect(&home, "launcher-activity-unavailable").contains("NEXT HALVING"));
         assert!(launcher(&home, "launcher-activity-why").contains("Local node didn't answer"));
-        // Turned off in App preferences: no band and no dock control.
+        // Turned off in Settings › This device › Launcher: no band and no dock control.
         home.catalog
             .activity
             .show_for_test(ChainId::Bitcoin, Ok(sample_snapshot()));
