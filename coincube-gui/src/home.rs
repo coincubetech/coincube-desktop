@@ -5008,16 +5008,28 @@ impl Home {
                 );
                 let probe_task = if modal.can_delete_backup {
                     if let Some(client) = self.connect_account.authenticated_client() {
+                        // Unique across the process: closing and reopening Delete
+                        // for the same Cube starts a new visit, so a delayed probe
+                        // from an earlier visit cannot overwrite the current status.
+                        static NEXT_KIT_PROBE: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let request_id =
+                            NEXT_KIT_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        modal.connect_kit_request = Some(request_id);
                         modal.connect_kit_status = ConnectKitStatus::Checking;
                         let cube_id = cube.id.clone();
                         Task::perform(
                             async move {
                                 let status = probe_connect_kit_status(&client, &cube_id).await;
-                                (cube_id, status)
+                                (cube_id, request_id, status)
                             },
-                            |(cube_id, status)| {
+                            |(cube_id, request_id, status)| {
                                 Message::View(ViewMessage::DeleteCube(
-                                    DeleteCubeMessage::ConnectKitStatusLoaded { cube_id, status },
+                                    DeleteCubeMessage::ConnectKitStatusLoaded {
+                                        cube_id,
+                                        request_id,
+                                        status,
+                                    },
                                 ))
                             },
                         )
@@ -6942,13 +6954,26 @@ impl Home {
                 RecoveryStep::Secure => self.recovery_secure_step_view(),
             }
         } else if hub {
-            if self.restore_kit_file.is_some() {
+            let content = if self.restore_kit_file.is_some() {
                 self.restore_kit_file_view()
             } else if self.restore_phone {
                 self.restore_phone_view()
             } else {
                 self.restore_hub_view()
+            };
+            if self.local_count_reload_failed {
+                if let Some(error) = &self.error {
+                    return Column::new()
+                        .spacing(16)
+                        .max_width(760)
+                        .push(card::inset(text(coincube_ui::locale::notice(
+                            error.clone(),
+                        ))))
+                        .push(content)
+                        .into();
+                }
             }
+            content
         } else if let State::CreationBackup(step) = &self.state {
             // Wide enough for the 4×150 word grid and its gutters.
             Container::new(
@@ -7005,7 +7030,64 @@ impl Home {
                 self.creation_backup_hub(),
             ))
         } else if hub && self.restore_kit_file.is_some() {
-            self.restore_kit_file_footer()
+            match (
+                self.restore_kit_file_footer(),
+                self.local_count_reload_failed,
+            ) {
+                (Some(footer), true) => Some(
+                    Row::new()
+                        .spacing(12)
+                        .align_y(Alignment::Center)
+                        .push(
+                            button::secondary_action(
+                                "tenshu.create:cube-retry",
+                                None,
+                                coincube_ui::locale::copy("Retry"),
+                                create_journey_focus,
+                            )
+                            .width(Length::Shrink)
+                            .on_press_maybe((!self.creating_cube).then_some(ViewMessage::Check)),
+                        )
+                        .push(Container::new(footer).width(Length::Fill))
+                        .into(),
+                ),
+                (None, true) => Some(
+                    Row::new()
+                        .spacing(12)
+                        .align_y(Alignment::Center)
+                        .push(
+                            button::secondary_action(
+                                "tenshu.create:cube-retry",
+                                None,
+                                coincube_ui::locale::copy("Retry"),
+                                create_journey_focus,
+                            )
+                            .width(Length::Shrink)
+                            .on_press_maybe((!self.creating_cube).then_some(ViewMessage::Check)),
+                        )
+                        .push(Space::new().width(Length::Fill))
+                        .into(),
+                ),
+                (footer, false) => footer,
+            }
+        } else if hub {
+            self.local_count_reload_failed.then(|| {
+                Row::new()
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .push(
+                        button::secondary_action(
+                            "tenshu.create:cube-retry",
+                            None,
+                            coincube_ui::locale::copy("Retry"),
+                            create_journey_focus,
+                        )
+                        .width(Length::Shrink)
+                        .on_press_maybe((!self.creating_cube).then_some(ViewMessage::Check)),
+                    )
+                    .push(Space::new().width(Length::Fill))
+                    .into()
+            })
         } else {
             (!hub && !backing_up).then(|| {
                 use coincube_ui::widget::RowExt;
@@ -10318,9 +10400,12 @@ pub enum DeleteCubeMessage {
     CloseModal,
     Confirm(String), // Cube ID
     DeleteConnectBackup(bool),
-    /// Live Connect Recovery Kit status for the open delete modal.
+    /// Live Connect Recovery Kit status for the open delete modal visit.
+    /// `request_id` binds the probe to the specific visit that started it so a
+    /// delayed answer from a closed modal cannot overwrite a reopened one.
     ConnectKitStatusLoaded {
         cube_id: String,
+        request_id: u64,
         status: ConnectKitStatus,
     },
     Deleted,
@@ -10360,6 +10445,8 @@ struct DeleteCubeModal {
     /// phone recovery envelope for this Cube. Defaults to `Unknown` until a
     /// live probe answers so a stale local cache never promises registration-only.
     connect_kit_status: ConnectKitStatus,
+    /// Monotonic request ID of the live kit-status probe for this modal visit.
+    connect_kit_request: Option<u64>,
     // `None` means we were not able to determine whether wallet uses internal bitcoind.
     internal_bitcoind: Option<bool>,
     /// Data root. The PIN is verified by decrypting this Cube's seed file, so
@@ -10838,6 +10925,7 @@ impl DeleteCubeModal {
             delete_connect_backup: false,
             can_delete_backup,
             connect_kit_status: ConnectKitStatus::Unknown,
+            connect_kit_request: None,
             internal_bitcoind,
             pin_input: pin_input::PinInput::new(),
             pin_error: None,
@@ -11067,9 +11155,10 @@ impl DeleteCubeModal {
             }
             Message::View(ViewMessage::DeleteCube(DeleteCubeMessage::ConnectKitStatusLoaded {
                 cube_id,
+                request_id,
                 status,
             })) => {
-                if cube_id == self.cube.id {
+                if cube_id == self.cube.id && self.connect_kit_request == Some(request_id) {
                     self.connect_kit_status = status;
                 }
             }
@@ -14288,11 +14377,23 @@ mod tests {
             unknown_checked
         );
 
-        // Once Connect live-confirms no Recovery Kit and no phone envelope exist,
-        // registration-only copy is shown.
+        // Once Connect live-confirms no Recovery Kit and no phone envelope exist
+        // for this modal visit's request_id, registration-only copy is shown.
+        modal.connect_kit_request = Some(42);
+        // A stale answer from an earlier modal visit for the same Cube is ignored.
         let _ = modal.update(Message::View(ViewMessage::DeleteCube(
             DeleteCubeMessage::ConnectKitStatusLoaded {
                 cube_id: cube_id.clone(),
+                request_id: 41,
+                status: ConnectKitStatus::ConfirmedAbsent,
+            },
+        )));
+        assert_eq!(modal.connect_kit_status, ConnectKitStatus::Unknown);
+
+        let _ = modal.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ConnectKitStatusLoaded {
+                cube_id: cube_id.clone(),
+                request_id: 42,
                 status: ConnectKitStatus::ConfirmedAbsent,
             },
         )));
@@ -14313,13 +14414,24 @@ mod tests {
         );
 
         // When Connect live-confirms a Kit uploaded on another device (even with
-        // local cache still false), show full Recovery Kit & registration deletion copy.
+        // local cache still false), show full Recovery Kit & registration deletion copy,
+        // and ensure a delayed ConfirmedAbsent from a prior visit cannot overwrite it.
+        modal.connect_kit_request = Some(43);
         let _ = modal.update(Message::View(ViewMessage::DeleteCube(
             DeleteCubeMessage::ConnectKitStatusLoaded {
-                cube_id,
+                cube_id: cube_id.clone(),
+                request_id: 43,
                 status: ConnectKitStatus::ConfirmedPresent,
             },
         )));
+        let _ = modal.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ConnectKitStatusLoaded {
+                cube_id,
+                request_id: 42,
+                status: ConnectKitStatus::ConfirmedAbsent,
+            },
+        )));
+        assert_eq!(modal.connect_kit_status, ConnectKitStatus::ConfirmedPresent);
         let present_labels = restore_frame::rendered_labels(modal.view()).await;
         assert!(
             present_labels
@@ -14670,6 +14782,132 @@ mod tests {
         let _ = home.update(Message::View(ViewMessage::CreateCube));
         assert!(!home.creating_cube);
         assert!(home.error.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn phrase_to_overview_and_phone_show_reload_error_and_retry_on_failure() {
+        for (destination, label) in [
+            (ViewMessage::ShowRestoreHub, "Overview"),
+            (ViewMessage::ShowRestorePhone, "Recover with phone"),
+        ] {
+            let mut home = home();
+            home.network = ChainId::Bitcoin;
+            home.account_tier = AccountTier::Estate;
+            let existing = cube("local-1", "Existing BTC", Network::Bitcoin);
+            home.state = State::Cubes {
+                cubes: vec![existing.clone()],
+                source: ChainId::Bitcoin,
+                create_cube: false,
+            };
+
+            let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+            assert!(home.showing_local_restore(), "{}", label);
+            let _ = home.update(Message::View(destination));
+            assert!(home.restore_hub, "{}", label);
+            assert!(home.local_count_pending, "{}", label);
+
+            let _ = home.update(Message::Checked {
+                for_chain: ChainId::Bitcoin,
+                res: Err("disk read failed".into()),
+            });
+            assert!(home.local_count_pending, "{}", label);
+            assert!(home.local_count_reload_failed, "{}", label);
+            let labels = restore_frame::rendered_labels(home.create_journey_frame()).await;
+            assert!(
+                labels.iter().any(|l| l.contains("disk read failed")),
+                "{}: expected reload error in {:?}",
+                label,
+                labels
+            );
+            assert!(
+                labels.iter().any(|l| l == "Retry"),
+                "{}: expected Retry action in {:?}",
+                label,
+                labels
+            );
+
+            // Pressing Retry clears the failed flag and lets a fresh Checked settle.
+            let _ = home.update(Message::View(ViewMessage::Check));
+            assert!(!home.local_count_reload_failed, "{}", label);
+            let _ = home.update(Message::Checked {
+                for_chain: ChainId::Bitcoin,
+                res: Ok(State::Cubes {
+                    cubes: vec![existing],
+                    source: ChainId::Bitcoin,
+                    create_cube: false,
+                }),
+            });
+            assert!(!home.local_count_pending, "{}", label);
+            assert_eq!(home.cube_usage(ChainId::Bitcoin).0, Some(1), "{}", label);
+        }
+    }
+
+    #[test]
+    fn delete_cube_modal_reopen_assigns_fresh_probe_request_id() {
+        let mut home = home();
+        let mut client = CoincubeClient::new();
+        client.set_token("synthetic-delete-probe-token");
+        home.connect_account.install_admitted_client(client);
+        home.connect_account.step = ConnectFlowStep::Dashboard;
+        home.connect_account.user = Some(User {
+            id: 7,
+            email: "founder@example.com".to_string(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        let mut synced = cube("synced-cube", "Synced", Network::Bitcoin);
+        synced.remote_synced = true;
+        home.state = State::Cubes {
+            cubes: vec![synced],
+            source: ChainId::Bitcoin,
+            create_cube: false,
+        };
+
+        // Visit 1 opens Delete and receives a probe request ID.
+        let _ = home.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ShowModal(0),
+        )));
+        let req1 = home
+            .delete_cube_modal
+            .as_ref()
+            .and_then(|m| m.connect_kit_request)
+            .expect("visit 1 must assign a probe request_id");
+
+        // Close and reopen Delete for the same Cube -> Visit 2 gets a newer request ID.
+        let _ = home.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::CloseModal,
+        )));
+        let _ = home.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ShowModal(0),
+        )));
+        let req2 = home
+            .delete_cube_modal
+            .as_ref()
+            .and_then(|m| m.connect_kit_request)
+            .expect("visit 2 must assign a probe request_id");
+        assert_ne!(req1, req2);
+
+        // Visit 2 confirms a Kit is present; delayed Visit 1 answer claiming absence is ignored.
+        let _ = home.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ConnectKitStatusLoaded {
+                cube_id: "synced-cube".into(),
+                request_id: req2,
+                status: ConnectKitStatus::ConfirmedPresent,
+            },
+        )));
+        let _ = home.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ConnectKitStatusLoaded {
+                cube_id: "synced-cube".into(),
+                request_id: req1,
+                status: ConnectKitStatus::ConfirmedAbsent,
+            },
+        )));
+        assert_eq!(
+            home.delete_cube_modal
+                .as_ref()
+                .map(|m| m.connect_kit_status),
+            Some(ConnectKitStatus::ConfirmedPresent)
+        );
     }
 
     #[test]
