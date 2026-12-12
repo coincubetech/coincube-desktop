@@ -133,6 +133,14 @@ pub enum RecoveryServiceDestination {
     Remote(ChainId),
 }
 
+/// Which surface initiated the active Recovery Services Cube lookup so leaving
+/// one surface only invalidates lookups started from that same surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryOpenOrigin {
+    Overview,
+    SettingsRecoveryServices,
+}
+
 /// The Account row is only a selector. Resolve its server ID and network
 /// against a fresh authenticated response, then match the resulting UUID in
 /// that chain's local settings before admitting the ordinary unlock path.
@@ -605,6 +613,8 @@ pub struct Home {
     pub connect_account: ConnectAccountPanel,
     /// Reject older Account-row lookups after a newer selection.
     recovery_open_request: u64,
+    /// Which Recovery Services route owns `recovery_open_request`.
+    recovery_open_origin: Option<RecoveryOpenOrigin>,
     /// Heir "Recover a Vault" discovery surface state (COIN-377 / PR 1).
     pub recover_vault: RecoverVaultPanel,
     /// Current theme mode (dark/light) — used for theme-aware rendering
@@ -612,6 +622,11 @@ pub struct Home {
     /// App preferences is open over this Launcher; its top-bar entry shows
     /// the current state (`.tbtn.on`). Set by the GUI that owns the sheet.
     pub(crate) app_preferences_open: bool,
+    /// Settings › Connect › Recovery services is open over this Launcher.
+    pub(crate) settings_recovery_services_open: bool,
+    /// Set when `open_recovery_service_destination` opens a remote Cube card
+    /// from Settings › Connect › Recovery services so GUI closes the sheet.
+    settings_recovery_remote_opened: bool,
     /// The effective reduce-motion preference: the Connect light holds steady.
     pub(crate) reduce_motion: bool,
     /// The pulsing Connect light's dim phase.
@@ -834,9 +849,12 @@ impl Home {
                 )),
                 connect_account,
                 recovery_open_request: 0,
+                recovery_open_origin: None,
                 recover_vault: RecoverVaultPanel::new(),
                 theme_mode: GlobalSettings::load_theme_mode(&GlobalSettings::path(&datadir_path)),
                 app_preferences_open: false,
+                settings_recovery_services_open: false,
+                settings_recovery_remote_opened: false,
                 reduce_motion: false,
                 connect_light_dim: false,
                 system_reduces_motion,
@@ -1207,16 +1225,39 @@ impl Home {
         self.error = Some(msg.into());
     }
 
-    /// A Recovery Services selection belongs to the Overview visit that
-    /// started it. Leaving that route invalidates even a result delivered
-    /// after the user returns to Overview.
+    /// A Recovery Services selection belongs to the Overview or Settings ›
+    /// Connect › Recovery services visit that started it. Leaving that route
+    /// invalidates even a result delivered after the user returns, without
+    /// cancelling an in-flight selection owned by the other surface.
     pub(crate) fn leave_recovery_services(&mut self) {
         if matches!(
             self.connect_account.active_sub,
             app::menu::ConnectSubMenu::Overview
-        ) {
+        ) && self.recovery_open_origin != Some(RecoveryOpenOrigin::SettingsRecoveryServices)
+        {
             self.recovery_open_request = self.recovery_open_request.wrapping_add(1);
+            self.recovery_open_origin = None;
         }
+    }
+
+    pub(crate) fn set_settings_recovery_services_open(&mut self, open: bool) {
+        if self.settings_recovery_services_open
+            && !open
+            && self.recovery_open_origin == Some(RecoveryOpenOrigin::SettingsRecoveryServices)
+        {
+            self.recovery_open_request = self.recovery_open_request.wrapping_add(1);
+            self.recovery_open_origin = None;
+        }
+        self.settings_recovery_services_open = open;
+    }
+
+    pub(crate) fn take_settings_recovery_remote_opened(&mut self) -> bool {
+        std::mem::take(&mut self.settings_recovery_remote_opened)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recovery_open_request_for_test(&self) -> u64 {
+        self.recovery_open_request
     }
 
     /// The top-level error currently shown on the home screen, if any.
@@ -2063,7 +2104,10 @@ impl Home {
             Message::ArmLocalDuressCubes(payload) => self.arm_local_duress_cubes(payload),
             Message::View(ViewMessage::ConnectAccount(
                 ConnectAccountMessage::OpenRecoveryService(target),
-            )) => self.open_recovery_service(target),
+            )) => self.open_recovery_service(target, RecoveryOpenOrigin::Overview),
+            Message::View(ViewMessage::ConnectSheetAccount(
+                ConnectAccountMessage::OpenRecoveryService(target),
+            )) => self.open_recovery_service(target, RecoveryOpenOrigin::SettingsRecoveryServices),
             Message::RecoveryServiceResolved {
                 target,
                 session_generation,
@@ -2402,7 +2446,8 @@ impl Home {
                     | ViewMessage::ConnectAccount(_)
                     | ViewMessage::ConnectSheetAccount(_)
                     | ViewMessage::ToggleTheme
-                    | ViewMessage::OpenAppPreferences
+                    | ViewMessage::OpenLauncherSettings
+                    | ViewMessage::OpenSettings
                     | ViewMessage::ChangeDevicePreference(_)
                     | ViewMessage::OpenConnect(_)
                     | ViewMessage::FocusLauncher
@@ -2739,11 +2784,20 @@ impl Home {
         })
     }
 
-    fn open_recovery_service(&mut self, target: RecoveryServiceTarget) -> Task<Message> {
-        if !matches!(
-            self.connect_account.active_sub,
-            app::menu::ConnectSubMenu::Overview
-        ) || !self.connect_account.is_authenticated()
+    fn open_recovery_service(
+        &mut self,
+        target: RecoveryServiceTarget,
+        origin: RecoveryOpenOrigin,
+    ) -> Task<Message> {
+        let route_active = match origin {
+            RecoveryOpenOrigin::Overview => matches!(
+                self.connect_account.active_sub,
+                app::menu::ConnectSubMenu::Overview
+            ),
+            RecoveryOpenOrigin::SettingsRecoveryServices => self.settings_recovery_services_open,
+        };
+        if !route_active
+            || !self.connect_account.is_authenticated()
             || !matches!(
                 &self.connect_account.recovery_services,
                 RecoveryServicesState::Ready(rows)
@@ -2761,6 +2815,7 @@ impl Home {
         let user_id = user.id;
         let session_generation = self.connect_account.session_generation();
         self.recovery_open_request = self.recovery_open_request.wrapping_add(1);
+        self.recovery_open_origin = Some(origin);
         let request = self.recovery_open_request;
         self.connect_account.error = None;
         let datadir = self.datadir_path.clone();
@@ -3997,14 +4052,20 @@ impl Home {
         request: u64,
         result: Result<RecoveryServiceDestination, String>,
     ) -> Task<Message> {
+        let route_active = match self.recovery_open_origin {
+            Some(RecoveryOpenOrigin::Overview) | None => matches!(
+                self.connect_account.active_sub,
+                app::menu::ConnectSubMenu::Overview
+            ),
+            Some(RecoveryOpenOrigin::SettingsRecoveryServices) => {
+                self.settings_recovery_services_open
+            }
+        };
         if request != self.recovery_open_request
             || session_generation != self.connect_account.session_generation()
             || !self.connect_account.is_authenticated()
             || self.connect_account.user.as_ref().map(|user| user.id) != Some(user_id)
-            || !matches!(
-                self.connect_account.active_sub,
-                app::menu::ConnectSubMenu::Overview
-            )
+            || !route_active
             || !matches!(
                 &self.connect_account.recovery_services,
                 RecoveryServicesState::Ready(rows)
@@ -4013,6 +4074,8 @@ impl Home {
         {
             return Task::none();
         }
+        self.recovery_open_origin = None;
+        self.recovery_open_request = self.recovery_open_request.wrapping_add(1);
         let destination = match result {
             Ok(destination) => destination,
             Err(detail) => {
@@ -4094,6 +4157,9 @@ impl Home {
                 // Refresh the catalog as its earlier account-scoped fetch may
                 // predate this newly selected server row.
                 self.leave_recovery_services();
+                if self.settings_recovery_services_open {
+                    self.settings_recovery_remote_opened = true;
+                }
                 if matches!(self.state, State::RecoveryInput) {
                     self.exit_recovery_input_for_catalog();
                 } else if self.showing_create_journey() {
@@ -6554,11 +6620,6 @@ impl Home {
         self.network = network;
     }
 
-    #[cfg(test)]
-    pub(crate) fn recovery_open_request_for_test(&self) -> u64 {
-        self.recovery_open_request
-    }
-
     /// The focusable control that opened App preferences from Home.
     pub(crate) fn preferences_sheet_origin_id(&self) -> Id {
         if self.showing_network_unavailable() {
@@ -6599,6 +6660,11 @@ impl Home {
     /// that exited behind the Connect sheet.
     /// Other sheet triggers retain their exact return target.
     pub(crate) fn connect_sheet_return_id(&self, saved: &Id) -> Option<Id> {
+        if *saved == Id::new(NETWORK_UNAVAILABLE_PREFERENCES_ID)
+            || *saved == launcher_catalog::settings_id()
+        {
+            return self.preferences_sheet_return_id(saved);
+        }
         let launcher_connect_if_ready = || {
             (launcher_catalog::catalog_visible(self)
                 && (!self.connect_account.is_checking_session()
@@ -7343,12 +7409,12 @@ impl Home {
                         .push(
                             button::secondary_action(
                                 "tenshu.create:app-preferences",
-                                None,
-                                coincube_ui::locale::copy("App preferences"),
+                                Some(coincube_ui::icon::settings_icon()),
+                                coincube_ui::locale::Text::Settings.get(),
                                 create_journey_focus,
                             )
                             .width(Length::Shrink)
-                            .on_press(ViewMessage::OpenAppPreferences),
+                            .on_press(ViewMessage::OpenSettings),
                         ),
                 )
                 .padding([8, 10]),
@@ -8180,10 +8246,10 @@ impl Home {
                         button::secondary_action(
                             NETWORK_UNAVAILABLE_PREFERENCES_ID,
                             None,
-                            localized_copy("App preferences"),
+                            coincube_ui::locale::Text::Settings.get(),
                             |id| Message::View(create_journey_focus(id)),
                         )
-                        .on_press(Message::View(ViewMessage::OpenAppPreferences)),
+                        .on_press(Message::View(ViewMessage::OpenSettings)),
                     ),
             );
 
@@ -8854,7 +8920,7 @@ const CREATE_BACKUP_LATER_ID: &str = "tenshu.create:backup-later";
 const CREATE_BACKUP_CONTINUE_ID: &str = "tenshu.create:backup-continue";
 
 /// The backup hub: Seed phrase and Recovery Kit as two rows, named and worded
-/// as in Settings › Backup methods. Either or both; each one's screens return
+/// as in Settings › Cube › Backup & protection. Either or both; each one's screens return
 /// here, its row then shows the result, and the footer's Continue writes the
 /// Cube (see [`Home::finish_creation_backup`]).
 ///
@@ -10099,8 +10165,10 @@ pub enum ViewMessage {
     RecoverVault(RecoverVaultMessage),
     /// Toggle light/dark theme
     ToggleTheme,
-    /// Open the device-wide preferences sheet over the current screen.
-    OpenAppPreferences,
+    /// Open Settings › This device › Launcher over the current screen.
+    OpenLauncherSettings,
+    /// Open the unified Settings sheet over the current screen.
+    OpenSettings,
     /// The dock's network activity source, bubbled to the GUI to save. The
     /// Launcher has no hide-balances eye; only open Cubes show one.
     ChangeDevicePreference(crate::app::settings::preferences::PreferenceChange),
@@ -16946,6 +17014,104 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recovery_service_origin_isolates_overview_and_settings_invalidation() {
+        let target = RecoveryServiceTarget {
+            cube_id: 193,
+            network: "mainnet".to_string(),
+        };
+        let ready_rows = || {
+            let mut server = registered_cube_response("local-uuid");
+            server.network = "mainnet".to_string();
+            RecoveryServicesState::Ready(vec![server.into()])
+        };
+        let local_result = || {
+            Ok(RecoveryServiceDestination::Local(
+                ChainId::Bitcoin,
+                CubeSettings::new_with_raw_id(
+                    "local-uuid".to_string(),
+                    "Local Cube".to_string(),
+                    ChainId::Bitcoin,
+                ),
+                app::Config::new(false),
+            ))
+        };
+
+        // 1. Opening and leaving Settings › Connect › Recovery services must not
+        // cancel an in-flight Overview lookup.
+        let mut home = signed_in_home();
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        home.connect_account.recovery_services = ready_rows();
+        drop(home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let overview_request = home.recovery_open_request;
+        let generation = home.connect_account.session_generation();
+
+        home.set_settings_recovery_services_open(true);
+        home.set_settings_recovery_services_open(false);
+        assert_eq!(home.recovery_open_request, overview_request);
+
+        let outputs = drain(home.update(Message::RecoveryServiceResolved {
+            target: target.clone(),
+            session_generation: generation,
+            user_id: 7,
+            request: overview_request,
+            result: local_result(),
+        }));
+        assert!(
+            matches!(outputs.as_slice(), [Message::RunToRecovery(_, _, ChainId::Bitcoin, cube)] if cube.id == "local-uuid"),
+            "Overview recovery open must still resolve after opening and leaving Settings › Connect › Recovery services"
+        );
+
+        // 2. Leaving Settings › Connect › Recovery services must still invalidate a
+        // Settings-originated lookup even when Overview is active underneath.
+        let mut home = signed_in_home();
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        home.connect_account.recovery_services = ready_rows();
+        home.set_settings_recovery_services_open(true);
+        drop(home.update(Message::View(ViewMessage::ConnectSheetAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let settings_request = home.recovery_open_request;
+        let generation = home.connect_account.session_generation();
+
+        home.set_settings_recovery_services_open(false);
+        assert_ne!(home.recovery_open_request, settings_request);
+        assert!(drain(home.update(Message::RecoveryServiceResolved {
+            target: target.clone(),
+            session_generation: generation,
+            user_id: 7,
+            request: settings_request,
+            result: local_result(),
+        }))
+        .is_empty());
+
+        // 3. Leaving Overview while Settings › Connect › Recovery services stays open
+        // must not cancel a Settings-originated lookup.
+        let mut home = signed_in_home();
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        home.connect_account.recovery_services = ready_rows();
+        home.set_settings_recovery_services_open(true);
+        drop(home.update(Message::View(ViewMessage::ConnectSheetAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let settings_request = home.recovery_open_request;
+        let generation = home.connect_account.session_generation();
+        drop(home.update(Message::View(ViewMessage::FocusLauncher)));
+        assert_eq!(home.recovery_open_request, settings_request);
+        let outputs = drain(home.update(Message::RecoveryServiceResolved {
+            target,
+            session_generation: generation,
+            user_id: 7,
+            request: settings_request,
+            result: local_result(),
+        }));
+        assert!(
+            matches!(outputs.as_slice(), [Message::RunToRecovery(_, _, ChainId::Bitcoin, cube)] if cube.id == "local-uuid")
+        );
+    }
+
     /// The client-side limit check is advisory; the server is authoritative and
     /// can refuse a Cube that was already created locally. When it does, the
     /// Cubes list must stop promising a sync that will never happen.
@@ -23001,11 +23167,7 @@ mod chain_identity_open_tests {
             "{:?}",
             labels
         );
-        assert!(
-            labels.iter().any(|l| l == "App preferences"),
-            "{:?}",
-            labels
-        );
+        assert!(labels.iter().any(|l| l == "Settings"), "{:?}", labels);
         assert!(
             labels
                 .iter()

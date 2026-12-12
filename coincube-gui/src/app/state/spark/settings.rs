@@ -90,6 +90,9 @@ impl SparkSettings {
             // save is out (its own answer settles it).
             if !self.stable_balance_saving {
                 self.stable_balance_active = Some(state.enabled);
+                if !state.enabled {
+                    self.confirm_off = false;
+                }
             }
             self.auto_convert = Some(state);
         }
@@ -149,6 +152,10 @@ impl SparkSettings {
                 ))
             },
         )
+    }
+
+    pub(crate) fn is_confirming_off(&self) -> bool {
+        self.confirm_off
     }
 
     #[cfg(test)]
@@ -224,7 +231,7 @@ impl State for SparkSettings {
         } else {
             Column::new()
                 .width(Length::Fill)
-                .push(view.render())
+                .push(view.render_with_confirm(self.confirm_off))
                 .push(crate::app::view::spark::settings::nickname_group(
                     self.nickname_input.as_deref(),
                     cache.wallet_names.spark.as_deref(),
@@ -232,18 +239,11 @@ impl State for SparkSettings {
                 ))
                 .into()
         };
-        let page = crate::app::view::dashboard(menu, cache, content);
-        if self.confirm_off {
-            return coincube_ui::widget::modal::Modal::new(
-                page,
-                crate::app::view::spark::settings::turn_off_dialog(),
-            )
-            .on_blur(Some(crate::app::view::Message::SparkSettings(
-                crate::app::view::SparkSettingsMessage::AutoConvertOffCancelled,
-            )))
-            .into();
-        }
-        page
+        crate::app::view::dashboard(menu, cache, content)
+    }
+
+    fn interrupt(&mut self) {
+        self.confirm_off = false;
     }
 
     fn reload(
@@ -317,6 +317,9 @@ impl State for SparkSettings {
                 }
                 crate::app::view::SparkSettingsMessage::UserSettingsLoaded(settings) => {
                     self.stable_balance_active = Some(settings.stable_balance_active);
+                    if !settings.stable_balance_active {
+                        self.confirm_off = false;
+                    }
                 }
                 crate::app::view::SparkSettingsMessage::AutoConvertLoaded(state) => {
                     self.settle_auto_convert_read(state)

@@ -5,7 +5,6 @@
 //! when it owns an in-flight save. Hide masks immediately in this session;
 //! only a successful explicit Show can clear that mask.
 
-use coincube_ui::locale::Text as CopyText;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -103,39 +102,6 @@ pub enum Section {
     Developer,
     Diagnostics,
     About,
-}
-
-impl Section {
-    pub const ALL: [Self; 6] = [
-        Self::Appearance,
-        Self::Launcher,
-        Self::Balances,
-        Self::Developer,
-        Self::Diagnostics,
-        Self::About,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Appearance => CopyText::Appearance.get(),
-            Self::Launcher => CopyText::Launcher.get(),
-            Self::Balances => CopyText::Balances.get(),
-            Self::Developer => CopyText::Developer.get(),
-            Self::Diagnostics => CopyText::Diagnostics.get(),
-            Self::About => CopyText::About.get(),
-        }
-    }
-
-    pub const fn action_id(self) -> &'static str {
-        match self {
-            Self::Appearance => "tenshu.preferences.section.appearance",
-            Self::Launcher => "tenshu.preferences.section.launcher",
-            Self::Balances => "tenshu.preferences.section.balances",
-            Self::Developer => "tenshu.preferences.section.developer",
-            Self::Diagnostics => "tenshu.preferences.section.diagnostics",
-            Self::About => "tenshu.preferences.section.about",
-        }
-    }
 }
 
 /// What About shows: its rows, or one of the pages its links open.

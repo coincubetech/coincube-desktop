@@ -6638,7 +6638,7 @@ pub(crate) mod tests {
                 theme::Theme::dark(),
             );
             assert!(tree.contains("Checking…"));
-            // The theme lives in App preferences, as in the prototype.
+            // The theme lives in Settings › This device.
             assert!(!tree.contains("Light Mode"));
             assert!(!tree.has(&theme_id()));
             assert!(!tree.has(&sign_in_id()));
@@ -6646,7 +6646,7 @@ pub(crate) mod tests {
             assert!(!tree.has(&recover_vault_id()));
             assert!(matches!(
                 activate_chrome(&checking, settings_id(), pointer),
-                ViewMessage::OpenAppPreferences
+                ViewMessage::OpenSettings
             ));
             assert!(matches!(
                 activate_chrome(&checking, key_id(), pointer),
@@ -6804,7 +6804,7 @@ pub(crate) mod tests {
                 let (nine, theme) = themed(rows(9), appearance);
                 let tree = home_tree("r05b-nine", &nine, window, appearance, theme);
                 assert!(tree.contains("9 Cubes"));
-                assert!(tree.contains("App preferences"));
+                assert!(tree.contains("Settings"));
                 for index in 0..9 {
                     assert!(tree.has(&select_id(&key(&format!("cube-{}", index)))));
                 }

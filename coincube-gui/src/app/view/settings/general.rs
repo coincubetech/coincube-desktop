@@ -684,7 +684,7 @@ fn recovery_kit_row<'a>(
     )
 }
 
-/// The badge facts for Settings › Backup.
+/// The badge facts for Settings › Cube › Backup & protection.
 ///
 /// `connect` is Connect's answer, `None` until it has given one (signed out,
 /// still loading, or the request failed). With it, a kit is a copy that
@@ -2223,7 +2223,7 @@ mod tests {
                 "dark",
                 coincube_ui::theme::Theme::dark(),
             );
-            inspection.assert_spanish("Cube › Settings › Backup & protection");
+            inspection.assert_spanish("Settings › Cube › Backup & protection");
             assert!(inspection.contains("Avanzado"));
             if open {
                 for copy in [
@@ -4585,7 +4585,7 @@ mod tests {
             let page = render_in(Language::Spanish, || {
                 signed_out_backup_page(&cache, "kit-es")
             });
-            page.assert_spanish("Cube › Settings › Backup & protection › Recovery Kit");
+            page.assert_spanish("Settings › Cube › Backup & protection › Recovery Kit");
             for copy in ["Kit de recuperación", badge, line] {
                 assert!(page.contains(copy), "missing {:?}", copy);
             }

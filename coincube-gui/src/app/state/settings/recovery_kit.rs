@@ -1451,7 +1451,7 @@ pub(crate) enum SeedUnlock {
 
 /// Unlock this Cube's master seed with `pin`, for a Recovery Kit.
 ///
-/// The one PIN unlock every Recovery Kit flow uses (Settings › Backup and the
+/// The one PIN unlock every Recovery Kit flow uses (Settings › Cube › Backup & protection and the
 /// Vault creation's kit update): the seed file is opened under the shared
 /// per-Cube unlock throttle, so guesses accumulate against the same counter
 /// as every other route to the seed. `Err` is a line to show before any
