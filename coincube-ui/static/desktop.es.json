@@ -3616,13 +3616,14 @@
   "Enter the 12-word recovery phrase for this Cube. We'll verify it matches Connect before you set a PIN on this device.": "Ingresa la frase de recuperación de 12 palabras de este Cube. Verificaremos que coincida con Connect antes de configurar un PIN en este dispositivo.",
   "Set a 4-digit PIN to encrypt this Cube's seed on this device. You'll use this PIN whenever you unlock the Cube here.": "Configura un PIN de 4 dígitos para cifrar la semilla de este Cube en este dispositivo. Usarás este PIN cada vez que desbloquees el Cube aquí.",
   "Also delete Connect Recovery Kit & registration (frees a Cube slot)": "Eliminar también el Kit de recuperación y el registro en Connect (libera un espacio de Cube)",
-  "Also remove Cube registration from Connect (frees a Cube slot)": "Quitar también el registro del Cube de Connect (libera un espacio de Cube)",
+  "Also delete Connect registration & any Recovery Kit (frees a Cube slot)": "Eliminar también el registro en Connect y cualquier Kit de recuperación (libera un espacio de Cube)",
   "This Cube's Recovery Kit and registration will be permanently deleted from Connect. This frees a Cube slot on your account.": "El Kit de recuperación y el registro de este Cube se eliminarán permanentemente de Connect. Esto libera un espacio de Cube en tu cuenta.",
-  "Connect does not hold a Recovery Kit for this Cube. Removing the registration frees a Cube slot; any local .cubekit files and funds are untouched.": "Connect no guarda un Kit de recuperación para este Cube. Quitar el registro libera un espacio de Cube; los archivos .cubekit locales y tus fondos no se verán afectados.",
-  "Connect holds this Cube's registration only (no Recovery Kit). Make sure you have your .cubekit file or recovery phrase before deleting.": "Connect solo guarda el registro de este Cube (sin Kit de recuperación). Asegúrate de tener tu archivo .cubekit o tu frase de recuperación antes de eliminarlo.",
+  "Deleting this Cube's Connect registration will also permanently remove any Connect Recovery Kit saved for it. This frees a Cube slot on your account; local .cubekit files and funds are untouched.": "Eliminar el registro de este Cube en Connect también eliminará permanentemente cualquier Kit de recuperación guardado en Connect. Esto libera un espacio de Cube en tu cuenta; los archivos .cubekit locales y tus fondos no se verán afectados.",
+  "No Connect Recovery Kit is recorded on this device. Make sure you have your .cubekit file or recovery phrase before deleting.": "No hay ningún Kit de recuperación en Connect registrado en este dispositivo. Asegúrate de tener tu archivo .cubekit o tu frase de recuperación antes de eliminarlo.",
   "PINs match": "Los PIN coinciden",
   "Restore to this device": "Restaurar en este dispositivo",
   "Import with recovery phrase…": "Importar con frase de recuperación…",
   "Connect has no registered key for this Cube, so it can't verify that a recovery phrase belongs to it.": "Connect no tiene una clave registrada para este Cube, por lo que no puede verificar que una frase de recuperación le pertenezca.",
-  "Can't verify with Connect": "No se puede verificar con Connect"
+  "Can't verify with Connect": "No se puede verificar con Connect",
+  "Unexpected error:": "Error inesperado:"
 }

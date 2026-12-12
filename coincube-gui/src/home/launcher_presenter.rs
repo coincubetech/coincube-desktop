@@ -4192,14 +4192,16 @@ mod tests {
         let mut blake2b = ghost_fixture("b2b", "Blake2b cube", false);
         blake2b.network = crate::app::settings::network_to_api_string(ChainId::BitcoinBlake2b);
 
-        for (cube, chain, expected, absent) in [
+        for (case, cube, chain, expected, absent) in [
             (
+                "connect-kit-ghost",
                 &restorable,
                 ChainId::Bitcoin,
                 vec!["Restaurar en este dispositivo"],
                 vec!["Restore to this device"],
             ),
             (
+                "no-kit-ghost",
                 &nokit,
                 ChainId::Bitcoin,
                 vec![
@@ -4212,6 +4214,7 @@ mod tests {
                 ],
             ),
             (
+                "blake2b-ghost",
                 &blake2b,
                 ChainId::BitcoinBlake2b,
                 vec!["Importar con frase de recuperación…"],
@@ -4225,11 +4228,12 @@ mod tests {
                 "dark",
                 theme::Theme::dark(),
             );
+            // Name the fixture case rather than cube.uuid in assertion output.
             for label in expected {
                 assert!(
                     mounted.contains(label),
                     "{}: missing Spanish label {:?}",
-                    cube.uuid,
+                    case,
                     label
                 );
             }
@@ -4237,7 +4241,7 @@ mod tests {
                 assert!(
                     !mounted.contains(raw),
                     "{}: raw English label {:?} leaked in Spanish",
-                    cube.uuid,
+                    case,
                     raw
                 );
             }

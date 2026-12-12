@@ -1944,13 +1944,30 @@ impl GUI {
         };
         self.publish_preferences_sheet();
         if self.overlay_origin_is_current(&sheet.origin) {
-            if let Some(focus) = sheet.origin.focus {
+            if let Some(focus) = self.preferences_return_focus(&sheet.origin) {
                 return iced_runtime::task::widget(
                     iced::advanced::widget::operation::focusable::focus(focus),
                 );
             }
         }
         Task::none()
+    }
+
+    fn preferences_return_focus(
+        &self,
+        origin: &OverlayOrigin,
+    ) -> Option<iced::advanced::widget::Id> {
+        let saved = origin.focus.as_ref()?;
+        let tab = self
+            .panes
+            .get(origin.pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == origin.tab_id)?;
+        match &tab.state {
+            tab::State::Home(home) => home.preferences_sheet_return_id(saved),
+            _ => Some(saved.clone()),
+        }
     }
 
     fn close_connect_sheet(&mut self) -> Task<Message> {
@@ -3869,10 +3886,22 @@ impl GUI {
         if current_source != Some(source) {
             return Task::none();
         }
-        let focus = Some(iced::advanced::widget::Id::new(match source {
-            tab::PreferencesSource::Home => "tenshu.launcher.catalog:control:settings",
-            tab::PreferencesSource::App(_) => crate::app::view::nav::shell::APP_PREFERENCES_ID,
-        }));
+        let focus = Some(match source {
+            tab::PreferencesSource::Home => self
+                .panes
+                .get(pane_id)
+                .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
+                .and_then(|tab| match &tab.state {
+                    tab::State::Home(home) => Some(home.preferences_sheet_origin_id()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    iced::advanced::widget::Id::new("tenshu.launcher.catalog:control:settings")
+                }),
+            tab::PreferencesSource::App(_) => {
+                iced::advanced::widget::Id::new(crate::app::view::nav::shell::APP_PREFERENCES_ID)
+            }
+        });
         let Some(origin) = self.overlay_origin(focus) else {
             return Task::none();
         };
