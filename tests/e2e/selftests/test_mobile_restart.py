@@ -149,8 +149,11 @@ def test_restart_requires_observed_closed_window(tmp_path, monkeypatch, early, a
             driver, "reopen", "13", str(args.desktop_app / "Contents/MacOS/coincube"),
             str(args.profile), "Sandbox Cube", args.txid[:8]
         )
-        assert 0 < int(seconds) <= args.deadline and timeout == int(seconds) + 2
-        assert expected == b"DRAFT_OPEN" and pin == b"0123\n"
+        reopen_seconds = int(seconds)
+        assert 0 < reopen_seconds <= args.deadline
+        assert timeout == reopen_seconds + 2
+        assert expected == b"DRAFT_OPEN"
+        assert pin == b"0123\n"
         calls.append(operation)
         complete_readback()
 
