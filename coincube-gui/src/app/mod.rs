@@ -11709,7 +11709,12 @@ impl App {
             // Source step until the user leaves Done.
             return panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some());
         }
-        if self.settings_sheet_menu.is_some() {
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Cube(menu::CubeSubMenu::Settings(
+                menu::CubeSettingsOption::Recovery
+            )))
+        ) {
             if let Some(flow_view) = self.panels.global_settings.own_screen_view(&self.cache) {
                 return view::replacement_page(
                     &self.panels.current,
@@ -11730,7 +11735,13 @@ impl App {
             .imported_bitcoin
             .as_ref()
             .is_some_and(|panel| panel.handles_route(&self.panels.current));
-        if self.settings_sheet_menu.is_some() && !base_is_vault_settings {
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport
+            ))))
+        ) && !base_is_vault_settings
+        {
             if let Some(vault_settings) = self
                 .panels
                 .vault_settings
@@ -12231,27 +12242,35 @@ impl App {
     pub(crate) fn active_own_screen_flow(
         &self,
     ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
-        self.panels
-            .global_settings
-            .active_own_screen_flow()
-            .or_else(|| {
-                self.panels
-                    .vault_settings
-                    .as_ref()
-                    .and_then(|v| v.active_own_screen_flow())
-            })
+        match self.settings_sheet_menu.as_ref()? {
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::Recovery)) => {
+                self.panels.global_settings.active_own_screen_flow()
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport,
+            ))) => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.active_own_screen_flow()),
+            _ => None,
+        }
     }
 
     pub(crate) fn own_screen_escape_intent(&self) -> Option<view::Message> {
-        self.panels
-            .global_settings
-            .own_screen_escape_intent()
-            .or_else(|| {
-                self.panels
-                    .vault_settings
-                    .as_ref()
-                    .and_then(|v| v.own_screen_escape_intent())
-            })
+        match self.settings_sheet_menu.as_ref()? {
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::Recovery)) => {
+                self.panels.global_settings.own_screen_escape_intent()
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport,
+            ))) => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.own_screen_escape_intent()),
+            _ => None,
+        }
     }
 
     pub(crate) fn cancel_own_screen_flow(&mut self) {
@@ -23515,6 +23534,91 @@ mod wallet_recent_activity_tests {
         app.panels.current = Menu::Vault(menu::VaultSubMenu::Transactions(None));
         drop(app.update(Message::View(view::Message::Close)));
         assert_eq!(app.panels.current, activity, "Vault page detail Back");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Backgrounding an in-flight Recovery Kit via sidebar navigation clears
+    /// `settings_sheet_menu` while preserving the in-flight server state.
+    /// Activity detail Back (`view::Message::Close`) must work immediately
+    /// because the kit is no longer occupying the screen, whereas an actively
+    /// shown own-screen flow still keeps `Close` from navigating behind it.
+    #[test]
+    fn activity_detail_back_works_after_backgrounding_in_flight_recovery_kit() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("activity-kit-bg-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        let activity = Menu::Cube(menu::CubeSubMenu::Activity);
+
+        // Start in-flight Recovery Kit on Backup & protection.
+        drop(app.enter_settings_sheet_section(
+            crate::gui::settings_sheet::Area::Cube,
+            crate::gui::settings_sheet::Section::BackupProtection,
+        ));
+        app.panels.global_settings.recovery_kit.flow =
+            state::settings::recovery_kit::RecoveryKitState::Removing;
+        assert_eq!(
+            app.active_own_screen_flow(),
+            Some(crate::gui::settings_sheet::OwnScreenFlow::RecoveryKit),
+            "Recovery Kit owns the screen while settings_sheet_menu points to Backup & protection"
+        );
+
+        // Sidebar navigation backgrounds the in-flight kit and clears settings_sheet_menu.
+        drop(app.update(Message::View(view::Message::Menu(activity.clone()))));
+        assert!(matches!(
+            app.panels.global_settings.recovery_kit.flow,
+            state::settings::recovery_kit::RecoveryKitState::Removing
+        ));
+        assert!(app.settings_sheet_menu.is_none());
+        assert_eq!(
+            app.active_own_screen_flow(),
+            None,
+            "a backgrounded in-flight Recovery Kit does not occupy the screen"
+        );
+
+        // Opening an Activity detail and pressing Back must return to Activity.
+        drop(app.update(Message::ActivityOpenDetail(
+            state::activity::ActivityTarget::Vault(vault_payment()),
+        )));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None))
+        );
+        assert!(app.activity_detail_back_applies());
+        drop(app.update(Message::View(view::Message::Close)));
+        assert_eq!(
+            app.panels.current, activity,
+            "Activity detail Back must not be blocked by a backgrounded Recovery Kit"
+        );
+        assert!(!app.panels.transactions.as_ref().unwrap().has_selection());
+
+        // Conversely, while a Vault own-screen flow IS occupying the screen over an
+        // Activity detail (even with Recovery Kit still Removing in the background),
+        // Close must NOT steal Back to Activity.
+        drop(app.update(Message::ActivityOpenDetail(
+            state::activity::ActivityTarget::Vault(vault_payment()),
+        )));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None))
+        );
+        drop(app.enter_settings_sheet_section(
+            crate::gui::settings_sheet::Area::Vault,
+            crate::gui::settings_sheet::Section::VaultDataExports,
+        ));
+        drop(app.update(Message::View(view::Message::Settings(
+            view::SettingsMessage::ReviewPlaintextDescriptorExport,
+        ))));
+        assert_eq!(
+            app.active_own_screen_flow(),
+            Some(crate::gui::settings_sheet::OwnScreenFlow::VaultImportExport),
+            "active Vault own-screen flow must not be shadowed by a backgrounded Recovery Kit"
+        );
+        drop(app.update(Message::View(view::Message::Close)));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None)),
+            "Close while a Vault own-screen flow is visible must not navigate Activity detail behind it"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

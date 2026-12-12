@@ -5648,4 +5648,109 @@ mod own_screen_flow_tests {
             );
         });
     }
+
+    #[test]
+    fn backgrounded_in_flight_recovery_kit_allows_activity_back_and_vault_own_screen_flows() {
+        with_runtime("cdsk68-bg-kit-activity-and-vault-flows", |path| {
+            let (mut app, _) = crate::app::shell_tests::bitcoin_app(path);
+            crate::app::shell_tests::signed_in_connect_for_shell(&mut app);
+            app.cache_mut().connect_authenticated = true;
+            app.cache_mut().current_cube_server_id = Some(42);
+            app.global_settings_mut_for_tests().recovery_kit.status = Some(RecoveryKitStatus {
+                has_recovery_kit: false,
+                has_encrypted_seed: false,
+                has_encrypted_wallet_descriptor: false,
+                encryption_scheme: String::new(),
+                created_at: None,
+                updated_at: None,
+                owner_self: None,
+            });
+            let (mut gui, pane_id) = gui_with_app(path, app);
+
+            // Start Recovery Kit and move it into an in-flight state.
+            drop(gui.open_settings_sheet(None));
+            drop(
+                gui.update(Message::SettingsSheet(super::Message::SelectSection(
+                    Section::BackupProtection,
+                ))),
+            );
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::RecoveryKit(RecoveryKitMessage::Start(
+                    RecoveryKitMode::Create,
+                ))),
+            ))));
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.global_settings_mut_for_tests().recovery_kit.flow = RecoveryKitState::Removing;
+            }
+
+            // Sidebar navigation to Activity backgrounds the kit and clears return_target.
+            send_app_view(
+                &mut gui,
+                pane_id,
+                ViewMessage::Menu(Menu::Cube(CubeSubMenu::Activity)),
+            );
+            assert!(gui.settings.return_target.is_none());
+
+            // Open a Spark detail from Activity, then press Back (ViewMessage::Close).
+            let receipt = coincube_spark_protocol::PaymentSummary {
+                id: "spark-bg-kit".into(),
+                amount_sat: 12_345,
+                fees_sat: 0,
+                token_amount: None,
+                token_decimals: None,
+                token_ticker: None,
+                timestamp: 1_760_000_000,
+                status: "completed".into(),
+                direction: "receive".into(),
+                method: "lightning".into(),
+                description: Some("Synthetic receipt".into()),
+                details: Default::default(),
+            };
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(crate::app::Message::ActivityOpenDetail(
+                        crate::app::state::activity::ActivityTarget::Spark(receipt),
+                    )),
+                ),
+            )));
+            send_app_view(&mut gui, pane_id, ViewMessage::Close);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert_eq!(
+                    *app.current_menu_for_test(),
+                    Menu::Cube(CubeSubMenu::Activity),
+                    "Activity detail Back must succeed while Recovery Kit is backgrounded"
+                );
+            } else {
+                panic!("expected App tab");
+            }
+
+            // Starting a Vault own-screen flow while Recovery Kit is still Removing in the
+            // background must run and dismiss the Vault flow without being hijacked by the kit.
+            drop(gui.open_settings_sheet_at_section(
+                None,
+                Some(Area::Vault),
+                Some(Section::VaultDataExports),
+            ));
+            drop(gui.update(Message::SettingsSheet(super::Message::App(
+                ViewMessage::Settings(SettingsMessage::ReviewPlaintextDescriptorExport),
+            ))));
+            assert!(gui.settings.sheet.is_none());
+            assert_eq!(
+                gui.settings.return_target.as_ref().unwrap().flow,
+                OwnScreenFlow::VaultImportExport,
+                "Vault export flow must not be reported as RecoveryKit"
+            );
+            press_escape(&mut gui);
+            let sheet = gui
+                .settings
+                .sheet
+                .as_ref()
+                .expect("Esc from Vault export review must reopen Settings even while Recovery Kit is Removing");
+            assert_eq!(sheet.area, Area::Vault);
+            assert_eq!(sheet.section, Section::VaultDataExports);
+        });
+    }
 }
