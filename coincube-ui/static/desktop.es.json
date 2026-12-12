@@ -3639,5 +3639,6 @@
   "This Cube's Connect registration — and any Recovery Kit stored in Connect — will be permanently deleted. This frees a Cube slot on your account.": "El registro en Connect de este Cube —y cualquier Kit de recuperación guardado en Connect— se eliminarán permanentemente. Esto libera un espacio de Cube en tu cuenta.",
   "Checking whether Connect holds a Recovery Kit for this Cube… Removing from Connect deletes the registration and any Recovery Kit stored there.": "Comprobando si Connect guarda un Kit de recuperación para este Cube… Quitarlo de Connect elimina el registro y cualquier Kit de recuperación guardado allí.",
   "Couldn't confirm whether Connect holds a Recovery Kit for this Cube. Removing from Connect can also delete recovery material stored from another device.": "No se pudo confirmar si Connect guarda un Kit de recuperación para este Cube. Quitarlo de Connect también puede eliminar material de recuperación guardado desde otro dispositivo.",
+  "Finish or cancel creating this Cube before opening another Cube.": "Termina o cancela la creación de este Cube antes de abrir otro Cube.",
   "Unexpected error:": "Error inesperado:"
 }
