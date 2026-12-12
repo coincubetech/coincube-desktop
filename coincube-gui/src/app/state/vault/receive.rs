@@ -140,7 +140,7 @@ fn no_pending_restore_rescan(data_dir: &CoincubeDirectory, wallet: &Wallet) -> b
 fn balance_label(
     balance: Amount,
     unit: BitcoinDisplayUnit,
-    btc_ticker: &'static str,
+    chain: crate::chain::ChainId,
     masked: bool,
     zero_known: bool,
 ) -> String {
@@ -150,7 +150,8 @@ fn balance_label(
         format!(
             "{} {}",
             balance.to_formatted_string_with_unit(unit),
-            unit.label_for(btc_ticker)
+            // Passive balance copy: named in the screen's worldview.
+            unit.label_for(crate::chain::active_ticker(chain))
         )
     } else {
         coincube_ui::locale::copy("Check balance on Vault Overview").to_string()
@@ -397,7 +398,7 @@ impl State for VaultReceivePanel {
         let balance_display = balance_label(
             balance,
             cache.bitcoin_unit,
-            crate::chain::ChainIdExt::ticker(self.wallet.chain),
+            self.wallet.chain,
             masked,
             zero_known,
         );
@@ -754,6 +755,7 @@ mod tests {
     use super::*;
     use crate::app::settings::{self, PendingRescan, WalletSettings};
     use crate::app::state::preferences::{BalancePrivacy, BalancePrivacyChrome};
+    use crate::chain::ChainId;
     use crate::{
         app::{cache::Cache, view::Message as viewMessage, Message},
         daemon::{
@@ -773,24 +775,90 @@ mod tests {
     fn receive_aside_masks_a_known_balance_and_avoids_an_unverified_zero() {
         let balance = Amount::from_sat(250_000);
         assert_eq!(
-            balance_label(balance, BitcoinDisplayUnit::Sats, "BTC", false, false),
+            balance_label(
+                balance,
+                BitcoinDisplayUnit::Sats,
+                ChainId::Bitcoin,
+                false,
+                false
+            ),
             "250,000 SATS"
         );
         assert_eq!(
-            balance_label(balance, BitcoinDisplayUnit::Sats, "BTC", true, true),
+            balance_label(
+                balance,
+                BitcoinDisplayUnit::Sats,
+                ChainId::Bitcoin,
+                true,
+                true
+            ),
             "••••••"
         );
         assert_eq!(
-            balance_label(Amount::ZERO, BitcoinDisplayUnit::Sats, "BTC", false, false),
+            balance_label(
+                Amount::ZERO,
+                BitcoinDisplayUnit::Sats,
+                ChainId::Bitcoin,
+                false,
+                false
+            ),
             "Check balance on Vault Overview"
         );
         assert_eq!(
-            balance_label(Amount::ZERO, BitcoinDisplayUnit::Sats, "BTC", false, true),
+            balance_label(
+                Amount::ZERO,
+                BitcoinDisplayUnit::Sats,
+                ChainId::Bitcoin,
+                false,
+                true
+            ),
             "0 SATS"
         );
         assert_eq!(
-            balance_label(balance, BitcoinDisplayUnit::BTC, "BTCB2", false, false),
+            balance_label(
+                balance,
+                BitcoinDisplayUnit::BTC,
+                ChainId::BitcoinBlake2b,
+                false,
+                false
+            ),
             "0.00 250 000 BTCB2"
+        );
+    }
+
+    #[test]
+    fn receive_balance_follows_the_worldview() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Samurai, Suitcoiner};
+        let balance = Amount::from_sat(250_000);
+        let label = |chain, mode| {
+            coincube_ui::worldview_copy::render_in(mode, || {
+                balance_label(balance, BitcoinDisplayUnit::BTC, chain, false, false)
+            })
+        };
+        assert_eq!(label(ChainId::BitcoinBlake2b, Luke), "0.00 250 000 XBT");
+        assert_eq!(
+            label(ChainId::BitcoinBlake2b, Suitcoiner),
+            "0.00 250 000 BTCB2"
+        );
+        assert_eq!(
+            label(ChainId::BitcoinBlake2b, Samurai),
+            "0.00 250 000 BTCB2"
+        );
+        assert_eq!(label(ChainId::Bitcoin, Luke), "0.00 250 000 BTC");
+        assert_eq!(
+            label(ChainId::BitcoinBlake2bTestnet4, Luke),
+            "0.00 250 000 BTCB2"
+        );
+        // SATS stays SATS in every mode.
+        assert_eq!(
+            coincube_ui::worldview_copy::render_in(Luke, || balance_label(
+                balance,
+                BitcoinDisplayUnit::Sats,
+                ChainId::BitcoinBlake2b,
+                false,
+                false
+            )),
+            "250,000 SATS"
         );
     }
 

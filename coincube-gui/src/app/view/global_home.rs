@@ -278,7 +278,7 @@ fn wallet_card<'a>(
                         coincube_ui::image::asset_network_logo::<Message>("btc", "bitcoin", 32.0)
                     })
                     .push(
-                        text(chain.ticker())
+                        text(crate::chain::active_ticker(chain))
                             .size(P1_SIZE)
                             .bold()
                             .width(Length::Fixed(60.0)),
@@ -297,7 +297,7 @@ fn wallet_card<'a>(
                             balance,
                             P1_SIZE,
                             bitcoin_unit,
-                            bitcoin_unit.label_for(chain.ticker()),
+                            bitcoin_unit.label_for(crate::chain::active_ticker(chain)),
                         )
                     })
                     .push_maybe(
@@ -327,7 +327,7 @@ fn wallet_card<'a>(
                     fiat: fiat_balance,
                     balance_masked,
                     bitcoin_unit,
-                    btc_ticker: chain.ticker(),
+                    btc_ticker: crate::chain::active_ticker(chain),
                     variant: HeaderVariant::Card,
                     sync: SyncState::Synced,
                     unconfirmed: None,
@@ -3343,7 +3343,7 @@ fn overview_total<'a>(
                 display_mode,
                 Some(Message::FlipDisplayMode),
             )
-            .with_btc_ticker(config.chain.ticker())
+            .with_btc_ticker(crate::chain::active_ticker(config.chain))
             .with_swap_focus(
                 landing_control_id(cube_id, "Hub", "total-flip-balance"),
                 Message::FocusAction,
@@ -3740,6 +3740,42 @@ mod tests {
     fn directions() -> [TransferDirection; 2] {
         use TransferDirection::*;
         [VaultToSpark, SparkToVault]
+    }
+
+    /// The Vault card, its ticker column and the total header name the
+    /// worldview's ticker: a Bitcoin Blake2b Cube in Luke shows XBT, never
+    /// BTCB2. Samurai keeps BTCB2.
+    #[test]
+    fn cube_home_vault_ticker_follows_the_worldview() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Samurai};
+        use crate::app::view::shared::landing::capture;
+        let fixture = ViewFixture::new();
+        let render = |mode| {
+            let mut config = fixture.config(0, None, None);
+            config.chain = ChainId::BitcoinBlake2b;
+            config.has_spark = false;
+            config.display_mode = DisplayMode::BitcoinNative;
+            config.bitcoin_unit = BitcoinDisplayUnit::BTC;
+            coincube_ui::worldview_copy::render_in(mode, || {
+                capture::inspect(
+                    "hub-blake2b-worldview",
+                    overview(config),
+                    (1440, 900),
+                    "dark",
+                    theme::Theme::dark(),
+                )
+            })
+        };
+        let luke = render(Luke);
+        let exact = |shown: &capture::Inspection, w: &str| {
+            shown.text.iter().filter(|(v, _)| v == w).count()
+        };
+        // Ticker column, card amount unit and total header.
+        assert!(exact(&luke, "XBT") >= 3, "{:?}", luke.text);
+        assert!(!luke.contains("BTCB2"), "{:?}", luke.text);
+        let samurai = render(Samurai);
+        assert!(exact(&samurai, "BTCB2") >= 3, "{:?}", samurai.text);
+        assert!(!samurai.contains("XBT"), "{:?}", samurai.text);
     }
 
     /// A Vault with no balance yet says why under its dots, and never calls

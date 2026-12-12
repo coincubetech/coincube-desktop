@@ -64,9 +64,8 @@ impl ReceivedDialog {
     pub fn view<'a>(&'a self, cache: &Cache) -> Element<'a, view::Message> {
         let masked = cache.balance_amounts_masked();
         let unit = cache.bitcoin_unit;
-        // The Vault's coin is the Cube's chain's (BTCB2 on Bitcoin Blake2b);
-        // Spark is always bitcoin.
-        let vault_ticker = crate::chain::ChainIdExt::ticker(cache.chain());
+        // Vault follows the selected worldview's ticker. Spark keeps the unit label.
+        let vault_ticker = crate::chain::active_ticker(cache.chain());
         let show_in = |wallet: ReceivedWallet, amount: &ReceivedAmount| -> String {
             if masked {
                 MASK.to_string()
@@ -455,6 +454,31 @@ mod tests {
         );
         assert!(!spark.contains("BTCB2"));
         assert!(spark.contains("BTC"));
+    }
+
+    /// The Vault's received amount names the worldview's ticker; Spark
+    /// stays BTC in every mode.
+    #[test]
+    fn a_vault_payment_takes_the_worldviews_ticker() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Suitcoiner};
+        let mut cache = Cache::default();
+        privacy(&mut cache, Some(BalancePrivacy::Shown));
+        cache.bitcoin_unit = coincube_ui::component::amount::BitcoinDisplayUnit::BTC;
+        cache.fiat_chain = crate::chain::ChainId::BitcoinBlake2b;
+        let shown = |wallet, mode| {
+            coincube_ui::worldview_copy::render_in(mode, || {
+                mounted(&ReceivedDialog::new(sats(wallet, 2_000, "tx")), &cache)
+            })
+        };
+        let luke = shown(ReceivedWallet::Vault, Luke);
+        assert!(luke.contains("XBT"), "{:?}", luke.text);
+        assert!(!luke.contains("BTCB2"), "{:?}", luke.text);
+        let suitcoiner = shown(ReceivedWallet::Vault, Suitcoiner);
+        assert!(suitcoiner.contains("BTCB2"), "{:?}", suitcoiner.text);
+        assert!(!suitcoiner.contains("XBT"), "{:?}", suitcoiner.text);
+        let spark = shown(ReceivedWallet::Spark, Luke);
+        assert!(spark.contains("BTC"), "{:?}", spark.text);
+        assert!(!spark.contains("XBT"), "{:?}", spark.text);
     }
 
     #[test]
