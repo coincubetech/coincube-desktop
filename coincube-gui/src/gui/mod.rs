@@ -20,6 +20,7 @@ mod about;
 mod cache;
 mod diagnostics;
 pub mod pane;
+pub(crate) mod settings_sheet;
 pub mod tab;
 mod worldview;
 
@@ -31,14 +32,10 @@ use crate::{
         settings::preferences::Zoom,
         state::preferences::{
             AboutPage, BalancePrivacyChrome, BeginSaveError, Operation, PreferencesNotice,
-            PreferencesOwner, PreferencesPageState, SaveOutcome, SaveRequest,
-            Section as PreferencesSection,
+            PreferencesOwner, SaveOutcome, SaveRequest, Section as PreferencesSection,
         },
         view::{
-            connect::{
-                ConnectSheetMessage, ConnectSheetPage, ConnectSheetSection, CLOSE_ID,
-                CONTENT_SCROLL_ID,
-            },
+            connect::{ConnectSheetMessage, ConnectSheetSection},
             preferences as preferences_view,
         },
     },
@@ -271,38 +268,25 @@ mod seed_export_duress_gui_tests {
                     .app_generation_token()
                     .unwrap();
 
-                // Open a sibling tab in the other pane, plus preferences_sheet and connect_sheet,
+                // Open a sibling tab in the other pane, plus settings.sheet,
                 // plus an active Real Cube session.
                 let (mut revealing, _) = crate::app::shell_tests::bitcoin_app(&path);
                 revealing.reviewer_show_seed_phrase_for_test();
                 let pane = gui.panes.get_mut(sibling_pane).unwrap();
                 pane.tabs.push(tab::Tab::new(3, tab::State::App(revealing)));
                 pane.focused_tab = 1;
-                gui.preferences_sheet = Some(PreferencesSheet {
-                    origin: OverlayOrigin {
+                gui.settings.sheet = Some(settings_sheet::SettingsSheet::open_at(
+                    OverlayOrigin {
                         pane: pane_id,
                         tab_id: 1,
                         source: tab::PreferencesSource::Home,
                         focus: None,
                     },
-                    page: PreferencesPageState::default(),
-                    worldview_changed: None,
-                    about: about::AboutState::default(),
-                    diagnostics: diagnostics::DiagnosticsState::load(
-                        &gui.config.coincube_directory,
-                    ),
-                });
-                // A current Connect Sheet too, so the assertion below fails
-                // if activation stops clearing it.
-                gui.connect_sheet = Some(ConnectSheet {
-                    origin: OverlayOrigin {
-                        pane: pane_id,
-                        tab_id: 1,
-                        source: tab::PreferencesSource::Home,
-                        focus: None,
-                    },
-                    page: ConnectSheetPage::Sections(ConnectSheetSection::Account),
-                });
+                    settings_sheet::Place::Launcher,
+                    &mut gui.settings.memory,
+                    Some(settings_sheet::Area::Connect),
+                    diagnostics::DiagnosticsState::load(&gui.config.coincube_directory),
+                ));
                 let real_pin = format!("{:06}", (std::process::id() % 899_999) + 100_000);
                 crate::app::session::open(
                     "foreground-seed-reveal",
@@ -348,8 +332,7 @@ mod seed_export_duress_gui_tests {
                     !matches!(pane.tabs[0].state, tab::State::App(_)),
                     "Real Cube App tab must be immediately hidden on decoy unlock"
                 );
-                assert!(gui.preferences_sheet.is_none());
-                assert!(gui.connect_sheet.is_none());
+                assert!(gui.settings.sheet.is_none());
                 assert!(
                     crate::app::session::pin_for("foreground-seed-reveal").is_none(),
                     "prior Real Cube session must be closed"
@@ -1137,8 +1120,8 @@ pub struct GUI {
     theme_mode: coincube_ui::theme::palette::ThemeMode,
     system_theme: Option<coincube_ui::theme::palette::ThemeMode>,
     system_reduces_motion: Option<bool>,
-    preferences_sheet: Option<PreferencesSheet>,
-    connect_sheet: Option<ConnectSheet>,
+    /// The unified Settings sheet and the area it last showed per place.
+    pub(crate) settings: settings_sheet::SettingsState,
     preferences: PreferencesOwner,
     zoom: ZoomState,
     worldview_sharing: worldview::Sharing,
@@ -1178,6 +1161,7 @@ pub enum Key {
     Tab(bool),
     Escape,
     Zoom(ZoomStep),
+    Settings,
 }
 
 #[derive(Debug)]
@@ -1206,7 +1190,6 @@ pub enum Message {
     Fiat(FiatMessage),
     ToggleTheme,
     SystemTheme(iced::theme::Mode),
-    PreferencesSheet(preferences_view::Message),
     Worldview(
         OverlayOrigin,
         (u32, u64, u64),
@@ -1216,7 +1199,7 @@ pub enum Message {
             crate::services::coincube::worldview::Error,
         >,
     ),
-    ConnectSheet(ConnectSheetMessage),
+    SettingsSheet(settings_sheet::Message),
     Preferences(SaveRequest, Result<PreferencesReceipt, String>),
     PreferencesAbout(about::AboutMessage),
 }
@@ -1269,9 +1252,28 @@ fn is_user_input(event: &Event) -> bool {
     )
 }
 
+/// Whether a key-press matches the Settings shortcut: ⌘, on macOS, Ctrl+, on
+/// Windows and Linux.
+pub(crate) fn is_settings_shortcut(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    repeat: bool,
+    macos: bool,
+) -> bool {
+    if repeat || modifiers.alt() || modifiers.shift() {
+        return false;
+    }
+    let primary = if macos {
+        modifiers.logo() && !modifiers.control()
+    } else {
+        modifiers.control() && !modifiers.logo()
+    };
+    primary && matches!(key, keyboard::Key::Character(ch) if ch.as_str() == ",")
+}
+
 /// Only keys the focused widget declined belong to the GUI shell. Captured
 /// Escape remains with text fields and modal content.
-fn ignored_shell_key(event: &Event, status: event::Status) -> Option<Key> {
+pub(crate) fn ignored_shell_key(event: &Event, status: event::Status) -> Option<Key> {
     if !matches!(status, event::Status::Ignored) {
         return None;
     }
@@ -1286,6 +1288,14 @@ fn ignored_shell_key(event: &Event, status: event::Status) -> Option<Key> {
             repeat: false,
             ..
         }) => Some(Key::Escape),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        }) if is_settings_shortcut(key, *modifiers, *repeat, cfg!(target_os = "macos")) => {
+            Some(Key::Settings)
+        }
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character(key),
             modifiers,
@@ -1329,6 +1339,12 @@ fn route_guarded_tab_result(
             return Message::Pane(
                 pane_id,
                 pane::Message::tab(tab_id, tab::Message::OpenAppPreferences(source)),
+            );
+        }
+        tab::Message::OpenSettings(source) => {
+            return Message::Pane(
+                pane_id,
+                pane::Message::tab(tab_id, tab::Message::OpenSettings(source)),
             );
         }
         tab::Message::GlobalSettingsChanged => pane::ViewMessage::GlobalSettingsChanged,
@@ -1577,14 +1593,16 @@ impl GUI {
 
     /// Seals the window immediately after an admitted Stealth Decoy Session
     /// unlock: closes all sibling tabs across all panes, closes empty panes,
-    /// clears `preferences_sheet` and `connect_sheet`, and focuses the target
-    /// Decoy Session tab.
+    /// clears `settings.sheet`, and focuses the target Decoy Session tab.
     ///
     /// Prior Real Cube session secrets were already cleared by
     /// `app::session::close()` inside `Tab::activate_decoy_session` BEFORE
     /// storing the Decoy Cube's unlocked signer, so this method intentionally
     /// does NOT call `app::session::close()` again.
     fn seal_decoy_session_surface(&mut self, pane_id: pane_grid::Pane, tab_id: usize) {
+        // Clear Settings before dropping sibling tabs so Duress disable dialogs
+        // (and any active passkey step-up) are scrubbed while the tab is still present.
+        self.clear_settings_sheet();
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
             pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
@@ -1603,9 +1621,6 @@ impl GUI {
                 .unwrap_or(0);
         }
         self.focus = Some(pane_id);
-        self.preferences_sheet = None;
-        self.connect_sheet = None;
-        self.publish_preferences_sheet();
     }
 
     fn emergency_duress_target(
@@ -1676,6 +1691,9 @@ impl GUI {
         if !admitted {
             return;
         }
+        // Clear Settings before dropping sibling tabs so Duress disable dialogs
+        // (and any active passkey step-up) are scrubbed while the tab is still present.
+        self.clear_settings_sheet();
         let mut empty_panes = Vec::new();
         for (&other_id, pane) in self.panes.iter_mut() {
             pane.close_tabs_matching_in_background(|tab| other_id != pane_id || tab.id != tab_id);
@@ -1694,9 +1712,6 @@ impl GUI {
                 .unwrap_or(0);
         }
         self.focus = Some(pane_id);
-        self.preferences_sheet = None;
-        self.connect_sheet = None;
-        self.publish_preferences_sheet();
         crate::app::session::close();
     }
 
@@ -1790,8 +1805,7 @@ impl GUI {
                 theme_mode,
                 system_theme: None,
                 system_reduces_motion,
-                preferences_sheet: None,
-                connect_sheet: None,
+                settings: Default::default(),
                 preferences,
                 zoom: ZoomState::default(),
                 worldview_sharing: worldview::Sharing::default(),
@@ -1810,11 +1824,12 @@ impl GUI {
         }
     }
 
-    /// Mark the Launcher under an open App preferences sheet so its top-bar
+    /// Mark the Launcher under an open Settings sheet so its top-bar
     /// entry draws as current; every other Launcher draws it at rest.
     fn publish_preferences_sheet(&mut self) {
         let origin = self
-            .preferences_sheet
+            .settings
+            .sheet
             .as_ref()
             .map(|sheet| (sheet.origin.pane, sheet.origin.tab_id));
         for (pane_id, pane) in self.panes.iter_mut() {
@@ -1916,62 +1931,30 @@ impl GUI {
             save_error: matches!(notice, PreferencesNotice::SaveFailed)
                 .then_some("Please try again."),
             worldview_changed: self
-                .preferences_sheet
+                .settings
+                .sheet
                 .as_ref()
-                .and_then(|sheet| sheet.worldview_changed),
+                .and_then(|sheet| sheet.this_device.worldview_changed),
             diagnostics: self
-                .preferences_sheet
+                .settings
+                .sheet
                 .as_ref()
                 .map(|sheet| preferences_view::Diagnostics {
-                    can_open_logs: sheet.diagnostics.can_open_logs(),
-                    support_summary_preview: Some(sheet.diagnostics.support_summary()),
-                    support_summary_copied: sheet.diagnostics.support_summary_copied(),
-                    open_logs_failed: sheet.diagnostics.open_logs_failed(),
+                    can_open_logs: sheet.this_device.diagnostics.can_open_logs(),
+                    support_summary_preview: Some(sheet.this_device.diagnostics.support_summary()),
+                    support_summary_copied: sheet.this_device.diagnostics.support_summary_copied(),
+                    open_logs_failed: sheet.this_device.diagnostics.open_logs_failed(),
                     ..Default::default()
                 })
                 .unwrap_or_default(),
             about: self
-                .preferences_sheet
+                .settings
+                .sheet
                 .as_ref()
-                .map(|sheet| sheet.about.view())
+                .map(|sheet| sheet.this_device.about.view())
                 .unwrap_or_default(),
             max_zoom: self.zoom.screen_width.map(Zoom::largest_for_screen),
         }
-    }
-
-    fn close_preferences_sheet(&mut self) -> Task<Message> {
-        let Some(sheet) = self.preferences_sheet.take() else {
-            return Task::none();
-        };
-        self.publish_preferences_sheet();
-        if self.overlay_origin_is_current(&sheet.origin) {
-            if let Some(focus) = sheet.origin.focus {
-                return iced_runtime::task::widget(
-                    iced::advanced::widget::operation::focusable::focus(focus),
-                );
-            }
-        }
-        Task::none()
-    }
-
-    fn close_connect_sheet(&mut self) -> Task<Message> {
-        let Some(sheet) = self.connect_sheet.take() else {
-            return Task::none();
-        };
-        if matches!(
-            sheet.page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-        ) {
-            self.scrub_connect_sheet_duress(&sheet.origin);
-        }
-        if self.overlay_origin_is_current(&sheet.origin) {
-            if let Some(focus) = self.connect_return_focus(&sheet.origin) {
-                return iced_runtime::task::widget(
-                    iced::advanced::widget::operation::focusable::focus(focus),
-                );
-            }
-        }
-        Task::none()
     }
 
     /// Shows or clears the signed-out-by-Connect notice in every tab.
@@ -2007,43 +1990,36 @@ impl GUI {
         }
     }
 
-    fn open_connect_sheet(
+    fn clear_settings_sheet(&mut self) {
+        if let Some(sheet) = self.settings.sheet.take() {
+            if sheet.area == settings_sheet::Area::Connect
+                && sheet.section == settings_sheet::Section::Duress
+            {
+                self.scrub_connect_sheet_duress(&sheet.origin);
+            }
+            self.publish_preferences_sheet();
+        }
+    }
+
+    fn connect_duress_allowed(&self, origin: &OverlayOrigin) -> bool {
+        self.connect_panel(origin)
+            .is_some_and(|account| account.is_authenticated() && account.show_duress())
+    }
+
+    fn start_connect_section_loads(
         &mut self,
+        origin: &OverlayOrigin,
         section: ConnectSheetSection,
-        focus: Option<iced::advanced::widget::Id>,
     ) -> Task<Message> {
-        let Some(origin) = self.overlay_origin(focus) else {
-            return Task::none();
-        };
-        let Some(account) = self.connect_panel(&origin) else {
-            return Task::none();
-        };
-        let section = if section == ConnectSheetSection::Duress
-            && !(account.is_authenticated() && account.show_duress())
-        {
-            ConnectSheetSection::Account
-        } else {
-            section
-        };
-        let initialize = self.connect_panel(&origin).is_some_and(|account| {
+        let initialize = self.connect_panel(origin).is_some_and(|account| {
             matches!(
                 &account.step,
                 crate::app::state::connect::ConnectFlowStep::CheckingSession
             )
         });
-        self.preferences_sheet = None;
-        self.publish_preferences_sheet();
-        self.connect_sheet = Some(ConnectSheet {
-            origin: origin.clone(),
-            page: ConnectSheetPage::Sections(section),
-        });
-        let focus =
-            iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
-                iced::advanced::widget::Id::new(CLOSE_ID),
-            ));
-        let load = self.load_connect_section(&origin, section);
+        let load = self.load_connect_section(origin, section);
         if !initialize {
-            return Task::batch([focus, load]);
+            return load;
         }
         let inner = match origin.source {
             tab::PreferencesSource::Home => tab::Message::Launch(home::Message::View(
@@ -2056,7 +2032,6 @@ impl GUI {
             }
         };
         Task::batch([
-            focus,
             load,
             Task::done(Message::Pane(
                 origin.pane,
@@ -2065,12 +2040,60 @@ impl GUI {
         ])
     }
 
-    fn open_connect_sheet_from(
+    fn open_connect_settings(
+        &mut self,
+        section: ConnectSheetSection,
+        focus: Option<iced::advanced::widget::Id>,
+        auth_open: bool,
+    ) -> Task<Message> {
+        let Some(origin) = self.overlay_origin(focus.clone()) else {
+            return Task::none();
+        };
+        if self.connect_panel(&origin).is_none() {
+            return Task::none();
+        }
+        let Some(place) = self.settings_place(&origin) else {
+            return Task::none();
+        };
+        let allow_duress = self.connect_duress_allowed(&origin);
+        let section = if section == ConnectSheetSection::Duress && !allow_duress {
+            ConnectSheetSection::Account
+        } else {
+            section
+        };
+        self.clear_settings_sheet();
+        let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
+        let mut sheet = settings_sheet::SettingsSheet::open_at(
+            origin.clone(),
+            place,
+            &mut self.settings.memory,
+            Some(settings_sheet::Area::Connect),
+            diagnostics,
+        );
+        sheet.select_connect_section(section, allow_duress);
+        sheet.connect.auth_open = auth_open && section == ConnectSheetSection::Account;
+        self.settings.sheet = Some(sheet);
+        self.publish_preferences_sheet();
+        let focus_target = if auth_open && section == ConnectSheetSection::Account {
+            crate::app::view::connect::EMAIL_INPUT_ID
+        } else {
+            settings_sheet::CLOSE_ID
+        };
+        let focus_task =
+            iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+                iced::advanced::widget::Id::new(focus_target),
+            ));
+        let load = self.start_connect_section_loads(&origin, section);
+        Task::batch([focus_task, load])
+    }
+
+    fn open_connect_settings_from(
         &mut self,
         pane_id: pane_grid::Pane,
         tab_id: usize,
         section: ConnectSheetSection,
         focus: Option<iced::advanced::widget::Id>,
+        auth_open: bool,
     ) -> Task<Message> {
         let Some(origin) = self.overlay_origin(None) else {
             return Task::none();
@@ -2078,70 +2101,52 @@ impl GUI {
         if origin.pane != pane_id || origin.tab_id != tab_id {
             return Task::none();
         }
-        self.open_connect_sheet(section, focus)
+        self.open_connect_settings(section, focus, auth_open)
     }
 
-    fn connect_sheet_message(&mut self, message: ConnectSheetMessage) -> Task<Message> {
-        let Some(sheet) = &self.connect_sheet else {
+    fn connect_area_message(&mut self, message: ConnectSheetMessage) -> Task<Message> {
+        let Some(sheet) = &self.settings.sheet else {
             return Task::none();
         };
         if !self.overlay_origin_is_current(&sheet.origin) {
-            if let Some(sheet) = self.connect_sheet.take() {
-                if matches!(
-                    sheet.page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-                ) {
-                    self.scrub_connect_sheet_duress(&sheet.origin);
-                }
-            }
+            self.clear_settings_sheet();
             return Task::none();
         }
+        if sheet.area != settings_sheet::Area::Connect {
+            return Task::none();
+        }
+        let origin = sheet.origin.clone();
+        let was_duress = sheet.section == settings_sheet::Section::Duress;
         match message {
             ConnectSheetMessage::FocusAction(id) => {
                 iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
             }
-            ConnectSheetMessage::Close => self.close_connect_sheet(),
+            ConnectSheetMessage::Close => self.close_settings_sheet(),
             // Not now: the red light clears in every tab and the sheet closes.
             ConnectSheetMessage::DismissSignOut => {
                 self.relay_connect_signed_out_by(None);
-                self.close_connect_sheet()
+                self.close_settings_sheet()
             }
             ConnectSheetMessage::SelectSection(section) => {
-                let (origin, was_duress) = Self::connect_sheet_route(sheet);
-                self.select_connect_sheet_section(origin, was_duress, section)
+                self.select_connect_section_in_settings(origin, was_duress, section)
             }
             ConnectSheetMessage::OpenAuthentication { create_account } => {
-                let (origin, was_duress) = Self::connect_sheet_route(sheet);
-                self.open_connect_sheet_authentication(origin, was_duress, create_account)
+                self.open_connect_authentication_in_settings(origin, was_duress, create_account)
             }
             ConnectSheetMessage::Account(message) => {
-                let (origin, was_duress) = Self::connect_sheet_route(sheet);
                 self.dispatch_connect_sheet_account(origin, was_duress, message)
             }
         }
     }
 
-    fn connect_sheet_route(sheet: &ConnectSheet) -> (OverlayOrigin, bool) {
-        (
-            sheet.origin.clone(),
-            matches!(
-                sheet.page,
-                ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-            ),
-        )
-    }
-
-    fn select_connect_sheet_section(
+    fn select_connect_section_in_settings(
         &mut self,
         origin: OverlayOrigin,
         was_duress: bool,
         section: ConnectSheetSection,
     ) -> Task<Message> {
-        let section = if section == ConnectSheetSection::Duress
-            && !self
-                .connect_panel(&origin)
-                .is_some_and(|account| account.is_authenticated() && account.show_duress())
-        {
+        let allow_duress = self.connect_duress_allowed(&origin);
+        let section = if section == ConnectSheetSection::Duress && !allow_duress {
             ConnectSheetSection::Account
         } else {
             section
@@ -2149,13 +2154,13 @@ impl GUI {
         if was_duress && section != ConnectSheetSection::Duress {
             self.scrub_connect_sheet_duress(&origin);
         }
-        if let Some(sheet) = &mut self.connect_sheet {
-            sheet.page = ConnectSheetPage::Sections(section);
+        if let Some(sheet) = &mut self.settings.sheet {
+            sheet.select_connect_section(section, allow_duress);
         }
         self.load_connect_section(&origin, section)
     }
 
-    fn open_connect_sheet_authentication(
+    fn open_connect_authentication_in_settings(
         &mut self,
         origin: OverlayOrigin,
         was_duress: bool,
@@ -2164,10 +2169,11 @@ impl GUI {
         if was_duress {
             self.scrub_connect_sheet_duress(&origin);
         }
-        if let Some(sheet) = &mut self.connect_sheet {
-            sheet.page = ConnectSheetPage::Authentication;
+        if let Some(sheet) = &mut self.settings.sheet {
+            sheet.select_connect_section(ConnectSheetSection::Account, false);
+            sheet.connect.auth_open = true;
         }
-        let update = self.connect_sheet_message(ConnectSheetMessage::Account(if create_account {
+        let update = self.connect_area_message(ConnectSheetMessage::Account(if create_account {
             crate::app::view::ConnectAccountMessage::CreateAccount
         } else {
             crate::app::view::ConnectAccountMessage::Init
@@ -2192,6 +2198,18 @@ impl GUI {
                 | crate::app::view::ConnectAccountMessage::ComparePlans(_)
                 | crate::app::view::ConnectAccountMessage::RenewCurrentPlan
         );
+        let logging_out = matches!(&message, crate::app::view::ConnectAccountMessage::LogOut);
+        let back_to_email = matches!(
+            &message,
+            crate::app::view::ConnectAccountMessage::BackToEmail
+        );
+        let was_register = logging_out
+            && self.connect_panel(&origin).is_some_and(|account| {
+                matches!(
+                    account.step,
+                    crate::app::state::connect::ConnectFlowStep::Register { .. }
+                )
+            });
         if plan_navigation && was_duress {
             self.scrub_connect_sheet_duress(&origin);
         }
@@ -2211,9 +2229,17 @@ impl GUI {
             origin.pane,
             pane::Message::tab(origin.tab_id, inner),
         ));
-        if plan_navigation && self.overlay_origin_is_current(&origin) {
-            if let Some(sheet) = &mut self.connect_sheet {
-                sheet.page = ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling);
+        if self.overlay_origin_is_current(&origin) {
+            if let Some(sheet) = &mut self.settings.sheet {
+                if sheet.area == settings_sheet::Area::Connect {
+                    if plan_navigation {
+                        sheet.select_connect_section(ConnectSheetSection::PlanBilling, false);
+                    } else if logging_out && !was_register {
+                        sheet.connect.auth_open = false;
+                    } else if back_to_email && sheet.section == settings_sheet::Section::Account {
+                        sheet.connect.auth_open = true;
+                    }
+                }
             }
         }
         task
@@ -2235,28 +2261,41 @@ impl GUI {
     }
 
     /// Feature, plan, and auth completions arrive through ordinary Pane
-    /// messages as well as sheet actions. Reconcile the retained sheet route
-    /// after every dispatch so a revoked Duress surface cannot reappear if a
-    /// later response turns its gate back on.
-    fn reconcile_connect_sheet_duress(&mut self) {
-        let Some(sheet) = self.connect_sheet.as_ref() else {
+    /// messages as well as sheet actions. Reconcile the retained Settings ›
+    /// Connect route after every dispatch so a revoked Duress surface cannot
+    /// reappear if a later response turns its gate back on, and signing in
+    /// clears the inline auth flag so a later sign-out returns to the prompt.
+    fn reconcile_connect_settings(&mut self) {
+        let Some(sheet) = self.settings.sheet.as_ref() else {
             return;
         };
-        if !matches!(
-            sheet.page,
-            ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-        ) {
+        if sheet.area != settings_sheet::Area::Connect {
             return;
         }
         let origin = sheet.origin.clone();
-        if self
-            .connect_panel(&origin)
-            .is_some_and(|account| account.is_authenticated() && account.show_duress())
-        {
+        let clear_auth_open = self.connect_panel(&origin).is_some_and(|account| {
+            account.is_authenticated()
+                || account.requires_authenticated_reopen()
+                || account.unverified.is_some()
+        });
+        if clear_auth_open {
+            if let Some(sheet) = &mut self.settings.sheet {
+                sheet.connect.auth_open = false;
+            }
+        }
+        let on_duress = self
+            .settings
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.section == settings_sheet::Section::Duress);
+        if !on_duress {
             return;
         }
-        if let Some(sheet) = &mut self.connect_sheet {
-            sheet.page = ConnectSheetPage::Sections(ConnectSheetSection::Account);
+        if self.connect_duress_allowed(&origin) {
+            return;
+        }
+        if let Some(sheet) = &mut self.settings.sheet {
+            sheet.select_connect_section(ConnectSheetSection::Account, false);
         }
         self.scrub_connect_sheet_duress(&origin);
         if let Some(tab) = self
@@ -2347,21 +2386,26 @@ impl GUI {
     }
 
     fn select_preferences_section(&mut self, section: PreferencesSection) -> Task<Message> {
-        if let Some(sheet) = &mut self.preferences_sheet {
-            sheet.page.select(section);
+        let target = settings_sheet::Section::from_preferences_section(section);
+        if let Some(sheet) = &mut self.settings.sheet {
+            sheet.select_section(target);
         }
-        if section == PreferencesSection::About {
+        if self
+            .settings
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.section == settings_sheet::Section::About)
+        {
             return self.load_about_versions();
         }
         Task::none()
     }
 
-    fn preferences_sheet_message(&mut self, message: preferences_view::Message) -> Task<Message> {
-        if !self
-            .preferences_sheet
-            .as_ref()
-            .is_some_and(|sheet| self.overlay_origin_is_current(&sheet.origin))
-        {
+    fn this_device_message(&mut self, message: preferences_view::Message) -> Task<Message> {
+        if !self.settings.sheet.as_ref().is_some_and(|sheet| {
+            self.overlay_origin_is_current(&sheet.origin)
+                && sheet.area == settings_sheet::Area::ThisDevice
+        }) {
             return Task::none();
         }
         use preferences_view::{Action, Message as ViewMessage};
@@ -2371,60 +2415,72 @@ impl GUI {
             }
             ViewMessage::SelectSection(section) => self.select_preferences_section(section),
             ViewMessage::BackToAbout => {
-                if let Some(sheet) = &mut self.preferences_sheet {
-                    sheet.page.open_about_page(AboutPage::Main);
+                if let Some(sheet) = &mut self.settings.sheet {
+                    sheet.this_device.page.open_about_page(AboutPage::Main);
                 }
                 Task::none()
             }
             ViewMessage::DownloadStatsPeriod(period) => self
-                .preferences_sheet
+                .settings
+                .sheet
                 .as_mut()
-                .map_or_else(Task::none, |sheet| sheet.about.select_period(period))
+                .map_or_else(Task::none, |sheet| {
+                    sheet.this_device.about.select_period(period)
+                })
                 .map(Message::PreferencesAbout),
             ViewMessage::Action(Action::OpenDownloadStats) => {
-                let Some(sheet) = &mut self.preferences_sheet else {
+                let Some(sheet) = &mut self.settings.sheet else {
                     return Task::none();
                 };
-                sheet.page.open_about_page(AboutPage::DownloadStats);
-                sheet.about.refresh_stats().map(Message::PreferencesAbout)
+                sheet
+                    .this_device
+                    .page
+                    .open_about_page(AboutPage::DownloadStats);
+                sheet
+                    .this_device
+                    .about
+                    .refresh_stats()
+                    .map(Message::PreferencesAbout)
             }
             ViewMessage::Action(Action::RefreshDownloadStats) => self
-                .preferences_sheet
+                .settings
+                .sheet
                 .as_mut()
-                .map_or_else(Task::none, |sheet| sheet.about.refresh_stats())
+                .map_or_else(Task::none, |sheet| sheet.this_device.about.refresh_stats())
                 .map(Message::PreferencesAbout),
             ViewMessage::Action(Action::OpenLicenses) => {
-                if let Some(sheet) = &mut self.preferences_sheet {
-                    sheet.page.open_about_page(AboutPage::Licenses);
+                if let Some(sheet) = &mut self.settings.sheet {
+                    sheet.this_device.page.open_about_page(AboutPage::Licenses);
                 }
                 Task::none()
             }
             ViewMessage::Change(change) => self.change_preference(change),
             ViewMessage::ToggleComponentVersions => {
-                if let Some(sheet) = &mut self.preferences_sheet {
-                    sheet.page.toggle_component_versions();
+                if let Some(sheet) = &mut self.settings.sheet {
+                    sheet.this_device.page.toggle_component_versions();
                 }
                 Task::none()
             }
             ViewMessage::ToggleRegistrationRepair => {
-                if let Some(sheet) = &mut self.preferences_sheet {
-                    sheet.page.toggle_registration_repair();
+                if let Some(sheet) = &mut self.settings.sheet {
+                    sheet.this_device.page.toggle_registration_repair();
                 }
                 Task::none()
             }
-            ViewMessage::Action(Action::Close) => self.close_preferences_sheet(),
+            ViewMessage::Action(Action::Close) => self.close_settings_sheet(),
             ViewMessage::Action(Action::RetryLoad) => self.retry_preferences(),
             ViewMessage::Action(Action::OpenLogs) => {
-                if let Some(sheet) = &mut self.preferences_sheet {
-                    sheet.diagnostics.open_logs();
+                if let Some(sheet) = &mut self.settings.sheet {
+                    sheet.this_device.diagnostics.open_logs();
                 }
                 Task::none()
             }
             ViewMessage::Action(Action::CopySupportSummary) => self
-                .preferences_sheet
+                .settings
+                .sheet
                 .as_mut()
                 .map_or_else(Task::none, |sheet| {
-                    iced::clipboard::write(sheet.diagnostics.copy_support_summary())
+                    iced::clipboard::write(sheet.this_device.diagnostics.copy_support_summary())
                 }),
             // These remain disabled until their real diagnostic owners supply
             // an explicit capability to the sheet's view model.
@@ -2435,7 +2491,7 @@ impl GUI {
     /// Starts About's component version checks against the Cube the sheet
     /// was opened from (its Vault daemon, if it has one).
     fn load_about_versions(&mut self) -> Task<Message> {
-        let Some(sheet) = &self.preferences_sheet else {
+        let Some(sheet) = &self.settings.sheet else {
             return Task::none();
         };
         let daemon = self
@@ -2446,9 +2502,12 @@ impl GUI {
                 tab::State::App(app) => app.daemon(),
                 _ => None,
             });
-        self.preferences_sheet
+        self.settings
+            .sheet
             .as_mut()
-            .map_or_else(Task::none, |sheet| sheet.about.load_versions(daemon))
+            .map_or_else(Task::none, |sheet| {
+                sheet.this_device.about.load_versions(daemon)
+            })
             .map(Message::PreferencesAbout)
     }
 
@@ -2482,8 +2541,8 @@ impl GUI {
             change,
             crate::app::settings::preferences::PreferenceChange::Worldview(_)
         ) {
-            if let Some(sheet) = &mut self.preferences_sheet {
-                sheet.worldview_changed = None;
+            if let Some(sheet) = &mut self.settings.sheet {
+                sheet.this_device.worldview_changed = None;
             }
         }
         match self.preferences.begin_save(change) {
@@ -2985,26 +3044,12 @@ impl GUI {
 
     fn reconcile_overlay_origins(&mut self) {
         if self
-            .preferences_sheet
+            .settings
+            .sheet
             .as_ref()
             .is_some_and(|sheet| !self.overlay_origin_is_current(&sheet.origin))
         {
-            self.preferences_sheet = None;
-            self.publish_preferences_sheet();
-        }
-        if self
-            .connect_sheet
-            .as_ref()
-            .is_some_and(|sheet| !self.overlay_origin_is_current(&sheet.origin))
-        {
-            if let Some(sheet) = self.connect_sheet.take() {
-                if matches!(
-                    sheet.page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Duress)
-                ) {
-                    self.scrub_connect_sheet_duress(&sheet.origin);
-                }
-            }
+            self.clear_settings_sheet();
         }
     }
 
@@ -3343,7 +3388,6 @@ impl GUI {
         // Dispatch may return early (notably for in-App account messages).
         // Keep those returns inside the helper so invalidation tasks always run.
         let routed = self.update_message(message);
-        self.reconcile_connect_sheet_duress();
         if let Some((change, origin_pane, origin_tab)) = auth_change {
             self.broadcast_accepted_auth_change(
                 &mut auth_tasks,
@@ -3357,6 +3401,8 @@ impl GUI {
         if let Some((pane_id, tab_id)) = unlock_duress_target {
             self.seal_verified_seed_export_duress_surface(pane_id, tab_id);
         }
+        self.reconcile_overlay_origins();
+        self.reconcile_connect_settings();
         auth_tasks.push(routed);
         self.adopt_pending_unlock_candidates(ready_unlock, opening_pin);
         self.refresh_sidebar_session_status();
@@ -3566,18 +3612,11 @@ impl GUI {
     }
 
     fn move_keyboard_focus(&mut self, shift: bool) -> Task<Message> {
-        if self.preferences_sheet.is_some() {
+        if self.settings.sheet.is_some() {
             return if shift {
-                action::focus_previous_visible(preferences_view::CONTENT_SCROLL_ID)
+                action::focus_previous_visible(settings_sheet::CONTENT_SCROLL_ID)
             } else {
-                action::focus_next_visible(preferences_view::CONTENT_SCROLL_ID)
-            };
-        }
-        if self.connect_sheet.is_some() {
-            return if shift {
-                action::focus_previous_visible(CONTENT_SCROLL_ID)
-            } else {
-                action::focus_next_visible(CONTENT_SCROLL_ID)
+                action::focus_next_visible(settings_sheet::CONTENT_SCROLL_ID)
             };
         }
         log::debug!("Tab pressed!");
@@ -3625,11 +3664,8 @@ impl GUI {
     }
 
     fn apply_escape_shortcut(&mut self) -> Task<Message> {
-        if self.preferences_sheet.is_some() {
-            return self.close_preferences_sheet();
-        }
-        if self.connect_sheet.is_some() {
-            return self.close_connect_sheet();
+        if self.settings.sheet.is_some() {
+            return self.close_settings_sheet();
         }
         let Some((pane_id, tab_id, generation, intent)) = self.focus.and_then(|pane_id| {
             let pane = self.panes.get(pane_id)?;
@@ -3750,21 +3786,35 @@ impl GUI {
         &mut self,
         pane_id: pane_grid::Pane,
         tab_id: usize,
+        refresh_when_signed_out: bool,
     ) -> Task<Message> {
-        let refresh = self.overlay_origin(None).is_some_and(|origin| {
-            origin.pane == pane_id
-                && origin.tab_id == tab_id
-                && self.connect_panel(&origin).is_some_and(|account| {
-                    !account.is_authenticated() && !account.is_checking_session()
-                })
-        });
+        let Some(origin) = self.overlay_origin(None) else {
+            return Task::none();
+        };
+        if origin.pane != pane_id || origin.tab_id != tab_id {
+            return Task::none();
+        }
+        let refresh = refresh_when_signed_out
+            && self.connect_panel(&origin).is_some_and(|account| {
+                !account.is_authenticated() && !account.is_checking_session()
+            });
+        if let Some(tab) = self
+            .panes
+            .get_mut(pane_id)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+        {
+            if let tab::State::App(app) = &mut tab.state {
+                app.cache_mut().connect_panel_open = false;
+            }
+        }
         // The Connect control opened it, directly or from its panel.
         let source_id = crate::app::view::nav::shell::CONNECTION_ID;
-        let open = self.open_connect_sheet_from(
+        let open = self.open_connect_settings_from(
             pane_id,
             tab_id,
             ConnectSheetSection::Account,
             Some(iced::advanced::widget::Id::new(source_id)),
+            false,
         );
         if refresh {
             Task::batch([
@@ -3815,24 +3865,20 @@ impl GUI {
                 origin.pane == pane_id
                     && origin.tab_id == tab_id
                     && matches!(origin.source, tab::PreferencesSource::Home)
-                    && self
-                        .connect_panel(&origin)
-                        .is_some_and(|account| !account.is_authenticated())
+                    && self.connect_panel(&origin).is_some_and(|account| {
+                        !account.is_authenticated()
+                            && !account.is_checking_session()
+                            && account.unverified.is_none()
+                            && account.signed_out_by.is_none()
+                    })
             });
-        let open = self.open_connect_sheet_from(pane_id, tab_id, section, Some(origin_focus));
-        if signed_out_launcher {
-            if let Some(sheet) = &mut self.connect_sheet {
-                sheet.page = ConnectSheetPage::Authentication;
-            }
-            Task::batch([
-                open,
-                iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
-                    iced::advanced::widget::Id::new(crate::app::view::connect::EMAIL_INPUT_ID),
-                )),
-            ])
-        } else {
-            open
-        }
+        self.open_connect_settings_from(
+            pane_id,
+            tab_id,
+            section,
+            Some(origin_focus),
+            signed_out_launcher,
+        )
     }
 
     fn open_app_preferences(
@@ -3841,37 +3887,12 @@ impl GUI {
         tab_id: usize,
         source: tab::PreferencesSource,
     ) -> Task<Message> {
-        let current_source = self.panes.get(pane_id).and_then(|pane| {
-            pane.tabs
-                .iter()
-                .find(|tab| tab.id == tab_id)
-                .and_then(tab::Tab::preferences_source)
-        });
-        if current_source != Some(source) {
-            return Task::none();
-        }
-        let focus = Some(iced::advanced::widget::Id::new(match source {
-            tab::PreferencesSource::Home => "tenshu.launcher.catalog:control:settings",
-            tab::PreferencesSource::App(_) => crate::app::view::nav::shell::APP_PREFERENCES_ID,
-        }));
-        let Some(origin) = self.overlay_origin(focus) else {
-            return Task::none();
-        };
-        if origin.pane != pane_id || origin.tab_id != tab_id || origin.source != source {
-            return Task::none();
-        }
-        self.preferences_sheet = Some(PreferencesSheet {
-            origin,
-            page: PreferencesPageState::default(),
-            worldview_changed: None,
-            about: about::AboutState::default(),
-            diagnostics: diagnostics::DiagnosticsState::load(&self.config.coincube_directory),
-        });
-        self.connect_sheet = None;
-        self.publish_preferences_sheet();
-        iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
-            iced::advanced::widget::Id::new("tenshu.preferences.close"),
-        ))
+        self.open_settings_from_tab_at(
+            pane_id,
+            tab_id,
+            source,
+            Some(settings_sheet::Area::ThisDevice),
+        )
     }
 
     fn handle_duress_lock(
@@ -4428,12 +4449,12 @@ impl GUI {
                     mode,
                 )),
                 Some(sheet),
-            ) = (request.operation, &mut self.preferences_sheet)
+            ) = (request.operation, &mut self.settings.sheet)
             {
                 if before.is_some_and(|prefs| prefs.worldview != mode)
                     && after.is_some_and(|prefs| prefs.worldview == mode)
                 {
-                    sheet.worldview_changed = Some(mode);
+                    sheet.this_device.worldview_changed = Some(mode);
                 }
             }
             if launcher_presentation_changed(before, after) {
@@ -4568,6 +4589,7 @@ impl GUI {
             Message::KeyPressed(Key::Tab(shift)) => self.move_keyboard_focus(shift),
             Message::KeyPressed(Key::Zoom(step)) => self.apply_zoom_shortcut(step),
             Message::KeyPressed(Key::Escape) => self.apply_escape_shortcut(),
+            Message::KeyPressed(Key::Settings) => self.apply_settings_shortcut(),
             Message::Fiat(FiatMessage::GetPriceResult(price)) => {
                 self.apply_fiat_price_result(price)
             }
@@ -4611,10 +4633,17 @@ impl GUI {
                     inner.as_ref(),
                     tab::Message::Run(AppMessage::View(
                         crate::app::view::Message::OpenConnectSignIn
+                            | crate::app::view::Message::OpenConnectSwitchAccount
                     ))
                 ) && self.connect_overlay_eligible(pane_id) =>
             {
-                self.open_app_connect_sign_in(pane_id, tab_id)
+                let refresh_when_signed_out = matches!(
+                    inner.as_ref(),
+                    tab::Message::Run(AppMessage::View(
+                        crate::app::view::Message::OpenConnectSignIn
+                    ))
+                );
+                self.open_app_connect_sign_in(pane_id, tab_id, refresh_when_signed_out)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
@@ -4631,11 +4660,12 @@ impl GUI {
                     )) => Some(iced::advanced::widget::Id::new(id)),
                     _ => None,
                 };
-                self.open_connect_sheet_from(
+                self.open_connect_settings_from(
                     pane_id,
                     tab_id,
                     ConnectSheetSection::PlanBilling,
                     focus,
+                    false,
                 )
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
@@ -4663,15 +4693,22 @@ impl GUI {
             Message::Pane(pane_id, pane::Message::View(pane::ViewMessage::OpenConnectSignIn))
                 if self.connect_overlay_eligible(pane_id) =>
             {
-                self.open_connect_sheet(
-                    ConnectSheetSection::Account,
-                    Some(iced::advanced::widget::Id::new("tenshu.connect.sign-in")),
-                )
+                let focus = self.panes.get(pane_id).and_then(|pane| {
+                    let tab = pane.tabs.get(pane.focused_tab)?;
+                    match &tab.state {
+                        tab::State::Home(home) => Some(home.connect_sheet_origin_id()),
+                        tab::State::App(_) => Some(iced::advanced::widget::Id::new(
+                            crate::app::view::nav::shell::CONNECTION_ID,
+                        )),
+                        _ => None,
+                    }
+                });
+                self.open_connect_settings(ConnectSheetSection::Account, focus, false)
             }
             Message::Pane(pane_id, pane::Message::View(pane::ViewMessage::OpenPlanBilling))
                 if self.connect_overlay_eligible(pane_id) =>
             {
-                self.open_connect_sheet(ConnectSheetSection::PlanBilling, None)
+                self.open_connect_settings(ConnectSheetSection::PlanBilling, None, false)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(inner.as_ref(), tab::Message::OpenAppPreferences(_)) =>
@@ -4680,6 +4717,14 @@ impl GUI {
                     unreachable!();
                 };
                 self.open_app_preferences(pane_id, tab_id, source)
+            }
+            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
+                if matches!(inner.as_ref(), tab::Message::OpenSettings(_)) =>
+            {
+                let tab::Message::OpenSettings(source) = *inner else {
+                    unreachable!();
+                };
+                self.open_settings_from_tab(pane_id, tab_id, source)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
@@ -4745,14 +4790,13 @@ impl GUI {
             Message::Worldview(origin, context, request, result) => {
                 self.worldview_complete(origin, context, request, result)
             }
-            Message::PreferencesSheet(message) => self.preferences_sheet_message(message),
             Message::PreferencesAbout(message) => {
-                if let Some(sheet) = &mut self.preferences_sheet {
-                    sheet.about.apply(message);
+                if let Some(sheet) = &mut self.settings.sheet {
+                    sheet.this_device.about.apply(message);
                 }
                 Task::none()
             }
-            Message::ConnectSheet(message) => self.connect_sheet_message(message),
+            Message::SettingsSheet(message) => self.settings_sheet_message(message),
             Message::Tick => self.handle_tick(),
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
             Message::QaRecoveryProbe => self.collect_qa_recovery_layout(),
@@ -4902,30 +4946,32 @@ impl GUI {
         let tab = self
             .visible_pane()
             .and_then(|(_, pane)| pane.tabs.get(pane.focused_tab));
-        if let Some(sheet) = &self.connect_sheet {
-            if self.overlay_origin_is_current(&sheet.origin)
-                && matches!(tab.map(|tab| &tab.state), Some(tab::State::Home(home))
-                    if matches!(home.qa_public_recovery_stage(), Stage::RestoreHub)
-                        && home.qa_public_recovery_chain() == Some("bitcoin_blake2b_testnet4"))
-            {
-                let signed_in = tab.is_some_and(|tab| {
-                    matches!(&tab.state,
-                    tab::State::Home(home) if home.connect_account.is_authenticated())
-                });
-                return (
-                    if signed_in {
-                        Stage::RestoreConnectSignedIn
-                    } else {
-                        Stage::RestoreConnectSignIn
-                    },
-                    Some("bitcoin_blake2b_testnet4"),
-                );
-            }
-            return (Stage::Unavailable, None);
-        }
-        if let Some(sheet) = &self.preferences_sheet {
+        if let Some(sheet) = &self.settings.sheet {
             if self.overlay_origin_is_current(&sheet.origin) {
-                return (Stage::Preferences, None);
+                if sheet.area == settings_sheet::Area::Connect {
+                    if matches!(tab.map(|tab| &tab.state), Some(tab::State::Home(home))
+                        if matches!(home.qa_public_recovery_stage(), Stage::RestoreHub)
+                            && home.qa_public_recovery_chain() == Some("bitcoin_blake2b_testnet4"))
+                    {
+                        let signed_in = tab.is_some_and(|tab| {
+                            matches!(&tab.state,
+                            tab::State::Home(home) if home.connect_account.is_authenticated())
+                        });
+                        return (
+                            if signed_in {
+                                Stage::RestoreConnectSignedIn
+                            } else {
+                                Stage::RestoreConnectSignIn
+                            },
+                            Some("bitcoin_blake2b_testnet4"),
+                        );
+                    }
+                    return (Stage::Unavailable, None);
+                }
+                if sheet.area == settings_sheet::Area::ThisDevice {
+                    return (Stage::Preferences, None);
+                }
+                return (Stage::Unavailable, None);
             }
         }
         match tab.map(|tab| &tab.state) {
@@ -4942,7 +4988,7 @@ impl GUI {
 
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     fn qa_protected_kit(&self) -> Option<(&'static str, crate::qa_recovery_controls::KitRestore)> {
-        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+        if self.settings.sheet.is_some() {
             return None;
         }
         let (_, pane) = self.visible_pane()?;
@@ -4954,7 +5000,7 @@ impl GUI {
 
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     fn qa_restore_pin_cube(&self) -> Option<(&'static str, &str)> {
-        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+        if self.settings.sheet.is_some() {
             return None;
         }
         let (_, pane) = self.visible_pane()?;
@@ -4968,7 +5014,7 @@ impl GUI {
     fn qa_restored_spend_export(
         &self,
     ) -> Option<(&'static str, crate::qa_recovery_controls::SpendExport)> {
-        if self.connect_sheet.is_some() || self.preferences_sheet.is_some() {
+        if self.settings.sheet.is_some() {
             return None;
         }
         let (_, pane) = self.visible_pane()?;
@@ -5005,37 +5051,23 @@ impl GUI {
         let background = pane
             .view(self.worldview())
             .map(move |message| Message::Pane(id, message));
-        if let Some(sheet) = &self.preferences_sheet {
+        if let Some(sheet) = &self.settings.sheet {
             if self.overlay_origin_is_current(&sheet.origin) {
-                let foreground = preferences_view::view(&sheet.page, self.preferences_view_model())
-                    .map(Message::PreferencesSheet);
-                // P-AppPrefs keeps the Launcher's top bar above the sheet;
-                // over an open Cube (P-AppPrefs-InCube) the sheet covers it,
-                // except on a test network, whose tag must stay readable (S1).
+                let foreground = settings_sheet::view(
+                    sheet,
+                    self.preferences_view_model(),
+                    self.connect_settings_model(&sheet.origin),
+                )
+                .map(Message::SettingsSheet);
+                // Like App preferences: the Launcher's top bar stays above
+                // the sheet; over a Cube the sheet covers it, except on a
+                // test network, whose tag must stay readable (S1).
                 return compose_overlay(
                     background,
                     foreground,
                     matches!(sheet.origin.source, tab::PreferencesSource::Home)
                         || self.origin_on_test_network(&sheet.origin),
                 );
-            }
-        }
-        if let Some(sheet) = &self.connect_sheet {
-            if self.overlay_origin_is_current(&sheet.origin) {
-                if let Some(account) = self.connect_panel(&sheet.origin) {
-                    let foreground = crate::app::view::connect::connect_sheet(account, sheet.page)
-                        .map(Message::ConnectSheet);
-                    // P-Connect keeps the Launcher's top bar above the sheet;
-                    // over an open Cube (P-Connect-InCube) the sheet covers
-                    // it, except on a test network, whose tag must stay
-                    // readable (S1).
-                    return compose_overlay(
-                        background,
-                        foreground,
-                        matches!(sheet.origin.source, tab::PreferencesSource::Home)
-                            || self.origin_on_test_network(&sheet.origin),
-                    );
-                }
             }
         }
         background
@@ -5079,9 +5111,9 @@ impl Config {
     }
 }
 
-/// Where an overlay (App Preferences, Connect) was opened from: the exact
-/// retained pane and tab, the App generation when that tab is a Cube, and the
-/// control to refocus when the overlay closes.
+/// Where the Settings sheet was opened from: the exact retained pane and tab,
+/// the App generation when that tab is a Cube, and the control to refocus when
+/// the overlay closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayOrigin {
     pub pane: pane_grid::Pane,
@@ -5090,17 +5122,256 @@ pub struct OverlayOrigin {
     pub focus: Option<iced::advanced::widget::Id>,
 }
 
-struct PreferencesSheet {
-    origin: OverlayOrigin,
-    page: PreferencesPageState,
-    worldview_changed: Option<coincube_ui::theme::WorldviewMode>,
-    about: about::AboutState,
-    diagnostics: diagnostics::DiagnosticsState,
-}
+impl GUI {
+    /// The Settings place of an overlay origin: the launcher, or the Cube
+    /// open in that tab, keyed by its stable id.
+    fn settings_place(&self, origin: &OverlayOrigin) -> Option<settings_sheet::Place> {
+        let tab = self
+            .panes
+            .get(origin.pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == origin.tab_id)?;
+        match &tab.state {
+            tab::State::Home(_) => Some(settings_sheet::Place::Launcher),
+            tab::State::App(app) => {
+                Some(settings_sheet::Place::Cube(app.cube_settings().id.clone()))
+            }
+            _ => None,
+        }
+    }
 
-struct ConnectSheet {
-    origin: OverlayOrigin,
-    page: ConnectSheetPage,
+    fn apply_settings_shortcut(&mut self) -> Task<Message> {
+        if let Some(sheet) = &self.settings.sheet {
+            if self.overlay_origin_is_current(&sheet.origin) {
+                return Task::none();
+            }
+            self.clear_settings_sheet();
+        }
+        let focus = self
+            .overlay_origin(None)
+            .map(|origin| Self::settings_button_focus_id(origin.source));
+        self.open_settings_sheet(focus)
+    }
+
+    fn settings_button_focus_id(source: tab::PreferencesSource) -> iced::advanced::widget::Id {
+        iced::advanced::widget::Id::new(match source {
+            tab::PreferencesSource::Home => "tenshu.launcher.catalog:control:settings",
+            tab::PreferencesSource::App(_) => crate::app::view::nav::shell::TOP_BAR_SETTINGS_ID,
+        })
+    }
+
+    fn open_settings_from_tab(
+        &mut self,
+        pane_id: pane_grid::Pane,
+        tab_id: usize,
+        source: tab::PreferencesSource,
+    ) -> Task<Message> {
+        self.open_settings_from_tab_at(pane_id, tab_id, source, None)
+    }
+
+    fn open_settings_from_tab_at(
+        &mut self,
+        pane_id: pane_grid::Pane,
+        tab_id: usize,
+        source: tab::PreferencesSource,
+        area: Option<settings_sheet::Area>,
+    ) -> Task<Message> {
+        let current_source = self.panes.get(pane_id).and_then(|pane| {
+            pane.tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .and_then(tab::Tab::preferences_source)
+        });
+        if current_source != Some(source) {
+            return Task::none();
+        }
+        let focus = Some(Self::settings_button_focus_id(source));
+        let Some(origin) = self.overlay_origin(focus.clone()) else {
+            return Task::none();
+        };
+        if origin.pane != pane_id || origin.tab_id != tab_id || origin.source != source {
+            return Task::none();
+        }
+        self.open_settings_sheet_at(focus, area)
+    }
+
+    /// Opens Settings over the visible launcher or Cube, on the area last
+    /// shown there. `focus` is refocused when the sheet closes.
+    fn open_settings_sheet(&mut self, focus: Option<iced::advanced::widget::Id>) -> Task<Message> {
+        self.open_settings_sheet_at(focus, None)
+    }
+
+    fn open_settings_sheet_at(
+        &mut self,
+        focus: Option<iced::advanced::widget::Id>,
+        area: Option<settings_sheet::Area>,
+    ) -> Task<Message> {
+        let Some(origin) = self.overlay_origin(focus) else {
+            return Task::none();
+        };
+        let Some(place) = self.settings_place(&origin) else {
+            return Task::none();
+        };
+        self.clear_settings_sheet();
+        let diagnostics = diagnostics::DiagnosticsState::load(&self.config.coincube_directory);
+        let sheet = settings_sheet::SettingsSheet::open_at(
+            origin.clone(),
+            place,
+            &mut self.settings.memory,
+            area,
+            diagnostics,
+        );
+        let opened_connect = sheet.area == settings_sheet::Area::Connect;
+        self.settings.sheet = Some(sheet);
+        self.publish_preferences_sheet();
+        let focus_task =
+            iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+                iced::advanced::widget::Id::new(settings_sheet::CLOSE_ID),
+            ));
+        if opened_connect {
+            let load = self.start_connect_section_loads(&origin, ConnectSheetSection::Account);
+            Task::batch([focus_task, load])
+        } else {
+            focus_task
+        }
+    }
+
+    fn close_settings_sheet(&mut self) -> Task<Message> {
+        let Some(sheet) = self.settings.sheet.take() else {
+            return Task::none();
+        };
+        if sheet.area == settings_sheet::Area::Connect
+            && sheet.section == settings_sheet::Section::Duress
+        {
+            self.scrub_connect_sheet_duress(&sheet.origin);
+        }
+        self.publish_preferences_sheet();
+        if self.overlay_origin_is_current(&sheet.origin) {
+            if let Some(focus) = self.connect_return_focus(&sheet.origin) {
+                return iced_runtime::task::widget(
+                    iced::advanced::widget::operation::focusable::focus(focus),
+                );
+            }
+        }
+        Task::none()
+    }
+
+    fn settings_sheet_message(&mut self, message: settings_sheet::Message) -> Task<Message> {
+        let Some(sheet) = &self.settings.sheet else {
+            return Task::none();
+        };
+        if !self.overlay_origin_is_current(&sheet.origin) {
+            self.clear_settings_sheet();
+            return Task::none();
+        }
+        match message {
+            settings_sheet::Message::FocusAction(id) => {
+                iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
+            }
+            settings_sheet::Message::SelectArea(area) => {
+                if !sheet.place.offers(area) {
+                    return Task::none();
+                }
+                let origin = sheet.origin.clone();
+                let was_connect_duress = sheet.area == settings_sheet::Area::Connect
+                    && sheet.section == settings_sheet::Section::Duress;
+                let entering_connect = sheet.area != settings_sheet::Area::Connect
+                    && area == settings_sheet::Area::Connect;
+                if was_connect_duress && area != settings_sheet::Area::Connect {
+                    self.scrub_connect_sheet_duress(&origin);
+                }
+                if let Some(sheet) = &mut self.settings.sheet {
+                    sheet.select_area(area, &mut self.settings.memory);
+                }
+                if entering_connect
+                    && self
+                        .settings
+                        .sheet
+                        .as_ref()
+                        .is_some_and(|sheet| sheet.area == settings_sheet::Area::Connect)
+                {
+                    return self.start_connect_section_loads(&origin, ConnectSheetSection::Account);
+                }
+                Task::none()
+            }
+            settings_sheet::Message::SelectSection(section) => {
+                if sheet.area == settings_sheet::Area::Connect {
+                    let origin = sheet.origin.clone();
+                    let was_duress = sheet.section == settings_sheet::Section::Duress;
+                    if let Some(connect_section) = section.to_connect_section() {
+                        return self.select_connect_section_in_settings(
+                            origin,
+                            was_duress,
+                            connect_section,
+                        );
+                    }
+                    return Task::none();
+                }
+                if let Some(sheet) = &mut self.settings.sheet {
+                    sheet.select_section(section);
+                }
+                if self.settings.sheet.as_ref().is_some_and(|sheet| {
+                    sheet.area == settings_sheet::Area::ThisDevice
+                        && sheet.section == settings_sheet::Section::About
+                }) {
+                    return self.load_about_versions();
+                }
+                Task::none()
+            }
+            settings_sheet::Message::Connect(msg) => self.connect_area_message(msg),
+            settings_sheet::Message::ThisDevice(msg) => self.this_device_message(msg),
+            settings_sheet::Message::Close => self.close_settings_sheet(),
+        }
+    }
+
+    fn connect_settings_model(&self, origin: &OverlayOrigin) -> settings_sheet::ConnectModel<'_> {
+        settings_sheet::ConnectModel {
+            account: self.connect_panel(origin),
+            live_updates: self.connect_live_updates_status(origin),
+        }
+    }
+
+    fn connect_live_updates_status(
+        &self,
+        origin: &OverlayOrigin,
+    ) -> Option<crate::app::ConnectionStatus> {
+        let tab = self
+            .panes
+            .get(origin.pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == origin.tab_id)?;
+        match &tab.state {
+            tab::State::App(app) => Some(app.cache().connect_stream_status)
+                .filter(crate::app::ConnectionStatus::is_visible),
+            tab::State::Home(home) => {
+                let home_email = home
+                    .connect_account
+                    .user
+                    .as_ref()
+                    .map(|user| user.email.as_str())?;
+                self.panes.iter().find_map(|(_, pane)| {
+                    pane.tabs.iter().find_map(|tab| match &tab.state {
+                        tab::State::App(app)
+                            if app.cache().connect_authenticated
+                                && app.cache().connect_stream_status
+                                    != crate::app::ConnectionStatus::Inactive
+                                && app
+                                    .connect_sheet_account()
+                                    .user
+                                    .as_ref()
+                                    .is_some_and(|user| user.email == home_email) =>
+                        {
+                            Some(app.cache().connect_stream_status)
+                        }
+                        _ => None,
+                    })
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 impl GUI {
@@ -5286,1154 +5557,20 @@ pub fn compose_overlay<'a, M: 'a>(
 mod connect_sheet_followup_tests;
 
 #[cfg(test)]
-mod app_preferences_sheet_tests {
-    use super::*;
-    use crate::app::settings::preferences::{LauncherStyle, PreferenceChange};
+pub(crate) fn launcher_gui_for_tests(root: &CoincubeDirectory) -> GUI {
+    settings_sheet::this_device_tests::launcher_gui(root)
+}
 
-    /// S1: over a Cube on a test network, the Preferences and Connect sheets
-    /// keep the top bar, and its test-network tag, above the sheet; over a
-    /// mainnet Cube they still cover it (P-AppPrefs-InCube).
-    #[test]
-    fn sheets_keep_the_top_bar_only_over_a_test_network_cube() {
-        let _guard = crate::app::session::test_guard();
-        let root = tempfile::tempdir().unwrap();
-        let (testnet, _) = crate::app::shell_tests::bitcoin_app_with_settings(
-            root.path(),
-            crate::app::settings::CubeSettings::new("Test".into(), crate::chain::ChainId::Testnet4),
-        );
-        let (mainnet, _) = crate::app::shell_tests::bitcoin_app(root.path());
-        let gui = GUI::reviewer_claim_gui(testnet, mainnet);
-        let pane = gui.focus.unwrap();
-        let origin = |tab_id| OverlayOrigin {
-            pane,
-            tab_id,
-            source: tab::PreferencesSource::App(0),
-            focus: None,
+#[cfg(test)]
+impl GUI {
+    pub(crate) fn launcher_settings_pressed(&self) -> bool {
+        let Some((_, pane)) = self.visible_pane() else {
+            return false;
         };
-        assert!(gui.origin_on_test_network(&origin(1)));
-        assert!(!gui.origin_on_test_network(&origin(2)));
-    }
-
-    #[test]
-    fn settings_restore_intent_stays_in_cube_without_opening_account_sheet() {
-        // GUI updates reach teardown paths that close the process-global session.
-        let _guard = crate::app::session::test_guard();
-        // The full GUI update path overflows libtest's 2 MiB thread on Windows
-        // debug builds; give it the headroom the sibling GUI tests use.
-        let result = std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let _enter = runtime.enter();
-                let path = std::env::temp_dir()
-                    .join(format!("settings-restore-route-{}", uuid::Uuid::new_v4()));
-                std::fs::create_dir_all(&path).unwrap();
-                let root = CoincubeDirectory::new(path.clone());
-                let (app, _) = crate::app::shell_tests::bitcoin_app(&path);
-                let pane = pane::Pane::new_with_tab(tab::State::App(app));
-                let (panes, pane_id) = pane_grid::State::new(pane);
-                let mut gui = GUI {
-                    panes,
-                    focus: Some(pane_id),
-                    config: Config::new(root, None),
-                    window_id: None,
-                    window_init: None,
-                    window_config: None,
-                    global_cache: GlobalCache::default(),
-                    theme_mode: Default::default(),
-                    system_theme: None,
-                    system_reduces_motion: None,
-                    preferences_sheet: None,
-                    connect_sheet: None,
-                    preferences: unresolved_test_preferences(),
-                    zoom: ZoomState::default(),
-                    worldview_sharing: worldview::Sharing::default(),
-                };
-                let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
-                drop(gui.update(Message::Pane(
-                    pane_id,
-                    pane::Message::tab(
-                        tab_id,
-                        tab::Message::Run(AppMessage::View(
-                            crate::app::view::Message::ConnectAccount(
-                                crate::app::view::ConnectAccountMessage::Init,
-                            ),
-                        )),
-                    ),
-                )));
-                let pane = gui.panes.get(pane_id).unwrap();
-                assert_eq!(pane.tabs.len(), 1);
-                assert!(matches!(pane.tabs[0].state, tab::State::App(_)));
-                assert_eq!(gui.focus, Some(pane_id));
-                assert!(gui.connect_sheet.is_none());
-                drop(gui);
-                std::fs::remove_dir_all(path).ok();
-            })
-            .unwrap()
-            .join();
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
+        match pane.tabs.get(pane.focused_tab).map(|tab| &tab.state) {
+            Some(tab::State::Home(home)) => home.app_preferences_open,
+            _ => false,
         }
-    }
-
-    pub(super) fn launcher_gui(root: &CoincubeDirectory) -> GUI {
-        let (home, startup) = home::Home::new_for_chain(root.clone(), None);
-        drop(startup);
-        let pane = pane::Pane::new_with_tab(tab::State::Home(home));
-        let (panes, focus) = pane_grid::State::new(pane);
-        let receipt = GlobalSettings::load_or_initialize_preferences(root);
-        GUI {
-            panes,
-            focus: Some(focus),
-            config: Config::new(root.clone(), None),
-            window_id: None,
-            window_init: None,
-            window_config: None,
-            global_cache: GlobalCache::default(),
-            theme_mode: Default::default(),
-            system_theme: None,
-            system_reduces_motion: None,
-            preferences_sheet: None,
-            connect_sheet: None,
-            preferences: PreferencesOwner::new(GlobalSettings::path(root), &receipt),
-            zoom: ZoomState::default(),
-            worldview_sharing: worldview::Sharing::default(),
-        }
-    }
-
-    /// P-AppPrefs draws the Launcher's App preferences entry as current
-    /// (`.tbtn.on`) only while the sheet is open over that Launcher.
-    #[test]
-    fn launcher_entry_shows_open_preferences_sheet() {
-        // GUI updates reach teardown paths that close the process-global session.
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!(
-            "tenshu-preferences-entry-state-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        GlobalSettings::load_or_initialize_preferences(&root).unwrap();
-        let mut gui = launcher_gui(&root);
-        let pane_id = gui.focus.unwrap();
-        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
-        let open = |gui: &GUI| match &gui.panes.get(pane_id).unwrap().tabs[0].state {
-            tab::State::Home(home) => home.app_preferences_open,
-            _ => panic!("launcher tab"),
-        };
-        assert!(!open(&gui));
-        let _ = gui.update(Message::Pane(
-            pane_id,
-            pane::Message::Tab(
-                tab_id,
-                Box::new(tab::Message::OpenAppPreferences(
-                    tab::PreferencesSource::Home,
-                )),
-            ),
-        ));
-        assert!(gui.preferences_sheet.is_some());
-        assert!(open(&gui));
-        let _ = gui.update(Message::PreferencesSheet(
-            preferences_view::Message::Action(preferences_view::Action::Close),
-        ));
-        assert!(gui.preferences_sheet.is_none());
-        assert!(!open(&gui));
-        let _ = std::fs::remove_dir_all(path);
-    }
-
-    #[test]
-    fn background_refresh_does_not_move_preferences_or_disable_controls() {
-        // GUI updates reach teardown paths that close the process-global session.
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!(
-            "tenshu-preferences-refresh-presentation-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        GlobalSettings::load_or_initialize_preferences(&root).unwrap();
-        GlobalSettings::save_preference(
-            &GlobalSettings::path(&root),
-            PreferenceChange::HideBalances(false),
-        )
-        .unwrap();
-        let mut gui = launcher_gui(&root);
-        fn inspect(
-            scenario: &str,
-            model: preferences_view::ViewModel<'_>,
-        ) -> crate::app::view::shared::landing::capture::Inspection {
-            let page = PreferencesPageState::default();
-            crate::app::view::shared::landing::capture::inspect_full_window(
-                scenario,
-                preferences_view::view(&page, model),
-                (1024, 768),
-                "dark",
-                coincube_ui::theme::Theme::dark(),
-            )
-        }
-
-        let baseline_model = gui.preferences_view_model();
-        assert!(!baseline_model.saving);
-        assert!(baseline_model.balance_privacy_interactive);
-        let baseline_chrome = GUI::privacy_chrome_for(&gui.preferences);
-        assert_eq!(
-            crate::app::view::nav::shell::balance_privacy_label(baseline_chrome),
-            "Hide balances"
-        );
-        assert!(baseline_chrome.intent().is_some());
-        let baseline = inspect("preferences-idle", baseline_model);
-
-        std::thread::sleep(Duration::from_millis(1100));
-        let refresh = gui.preferences.begin_refresh_if_due().unwrap();
-        assert!(gui.preferences.is_busy());
-        assert!(gui.preferences.is_background_refreshing());
-        let pending_model = gui.preferences_view_model();
-        assert!(!pending_model.saving);
-        assert!(pending_model.balance_privacy_interactive);
-        let reading_chrome = GUI::privacy_chrome_for(&gui.preferences);
-        assert_eq!(reading_chrome, baseline_chrome);
-        assert_eq!(
-            crate::app::view::nav::shell::balance_privacy_label(reading_chrome),
-            "Hide balances"
-        );
-        let pending = inspect("preferences-background-refresh", pending_model);
-        assert_eq!(baseline.text, pending.text);
-        assert!(!pending.contains("Saving device preferences"));
-
-        // A click during the read is retained, then becomes the only visible
-        // save once the read finishes on the same ordered lane.
-        drop(gui.change_preference(PreferenceChange::HideBalances(true)));
-        assert!(gui.preferences.is_background_refreshing());
-        let queued_model = gui.preferences_view_model();
-        assert!(queued_model.saving);
-        assert!(!queued_model.balance_privacy_interactive);
-        let queued_chrome = GUI::privacy_chrome_for(&gui.preferences);
-        assert_eq!(
-            crate::app::view::nav::shell::balance_privacy_label(queued_chrome),
-            "Saving balance privacy…"
-        );
-        assert!(queued_chrome.intent().is_none());
-        let queued = inspect("preferences-queued-save", queued_model);
-        assert!(queued.contains("Saving device preferences"));
-        let receipt = GlobalSettings::load_or_initialize_preferences(&root).unwrap();
-        let next = gui.update(Message::Preferences(refresh, Ok(receipt)));
-        assert!(next.units() > 0);
-        assert!(!gui.preferences.is_background_refreshing());
-        let saving_model = gui.preferences_view_model();
-        assert!(saving_model.saving);
-        assert!(!saving_model.balance_privacy_interactive);
-        let saving = inspect("preferences-explicit-save", saving_model);
-        assert!(saving.contains("Saving device preferences"));
-
-        drop(next);
-        gui.preferences = unresolved_test_preferences();
-        let _hide = gui
-            .preferences
-            .begin_save(PreferenceChange::HideBalances(true))
-            .unwrap();
-        let unresolved_save = gui.preferences_view_model();
-        assert!(unresolved_save.saving);
-        assert!(!unresolved_save.loading);
-        assert!(!unresolved_save.balance_privacy_interactive);
-        assert_eq!(
-            unresolved_save.balance_privacy,
-            crate::app::state::preferences::BalancePrivacy::HiddenLocally
-        );
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    fn pin_entry(root: &CoincubeDirectory) -> tab::State {
-        let pin = crate::pin_entry::PinEntry::new(
-            crate::app::settings::CubeSettings::new(
-                "Locked Cube".into(),
-                crate::chain::ChainId::Bitcoin,
-            ),
-            root.path().to_path_buf(),
-            crate::pin_entry::PinEntrySuccess::LoadApp {
-                datadir: root.clone(),
-                config: crate::app::Config::new(false),
-                network: bitcoin::Network::Bitcoin,
-                internal_bitcoind: None,
-                backup: None,
-                wallet_settings: None,
-                connect_client: None,
-            },
-            None,
-        );
-        tab::State::PinEntry(pin)
-    }
-
-    #[test]
-    fn launcher_sheet_keeps_its_tab_and_routes_a_device_change() {
-        // GUI updates reach teardown paths that close the process-global session.
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!(
-            "tenshu-app-preferences-sheet-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        let pane_id = gui.focus.unwrap();
-        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
-
-        drop(gui.update(Message::Pane(
-            pane_id,
-            pane::Message::tab(
-                tab_id,
-                tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
-            ),
-        )));
-        assert!(gui.preferences_sheet.is_some());
-        assert!(gui.overlay_origin_is_current(&gui.preferences_sheet.as_ref().unwrap().origin));
-        assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
-
-        drop(gui.update(Message::PreferencesSheet(
-            preferences_view::Message::Change(PreferenceChange::LauncherStyle(LauncherStyle::List)),
-        )));
-        assert!(gui.preferences.is_busy());
-
-        drop(gui.update(Message::KeyPressed(Key::Escape)));
-        assert!(gui.preferences_sheet.is_none());
-        assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn connect_sheet_keeps_launcher_origin_and_closes_on_escape() {
-        // GUI updates reach teardown paths that close the process-global session.
-        let _guard = crate::app::session::test_guard();
-        // Measured at about 2 MiB of stack in debug builds; keep Windows headroom.
-        let result = std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let _enter = runtime.enter();
-                let path = std::env::temp_dir().join(format!(
-                    "tenshu-connect-sheet-origin-{}",
-                    uuid::Uuid::new_v4()
-                ));
-                std::fs::create_dir_all(&path).unwrap();
-                let root = CoincubeDirectory::new(path.clone());
-                let mut gui = launcher_gui(&root);
-                let pane_id = gui.focus.unwrap();
-                let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
-
-                drop(gui.update(Message::Pane(
-                    pane_id,
-                    pane::Message::tab(
-                        tab_id,
-                        tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                            home::HomeSection::Connect(
-                                crate::app::menu::ConnectSubMenu::PlanBilling,
-                            ),
-                        ))),
-                    ),
-                )));
-                let sheet = gui.connect_sheet.as_ref().expect("Connect sheet mounted");
-                assert_eq!(
-                    sheet.page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling)
-                );
-                assert!(gui.overlay_origin_is_current(&sheet.origin));
-                assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
-                assert!(matches!(&gui.panes.get(pane_id).unwrap().tabs[0].state,
-                    tab::State::Home(home) if !matches!(home.active_section,
-                        home::HomeSection::Connect(_))));
-
-                drop(
-                    gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                        ConnectSheetSection::Contacts,
-                    ))),
-                );
-                assert_eq!(
-                    gui.connect_sheet.as_ref().unwrap().page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Contacts)
-                );
-                drop(gui.update(Message::ConnectSheet(
-                    ConnectSheetMessage::OpenAuthentication {
-                        create_account: true,
-                    },
-                )));
-                assert_eq!(
-                    gui.connect_sheet.as_ref().unwrap().page,
-                    ConnectSheetPage::Authentication
-                );
-                assert!(matches!(
-                    &gui.panes.get(pane_id).unwrap().tabs[0].state,
-                    tab::State::Home(home) if matches!(home.connect_account.step,
-                        crate::app::state::connect::ConnectFlowStep::Register { .. })
-                ));
-                drop(gui.update(Message::KeyPressed(Key::Escape)));
-                assert!(gui.connect_sheet.is_none());
-                assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
-                drop(gui);
-                std::fs::remove_dir_all(path).ok();
-            })
-            .unwrap()
-            .join();
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    #[test]
-    fn stale_connect_sheet_discards_queued_account_action() {
-        // GUI updates reach teardown paths that close the process-global session.
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!(
-            "tenshu-connect-sheet-stale-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        let pane_id = gui.focus.unwrap();
-        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
-        drop(gui.update(Message::Pane(
-            pane_id,
-            pane::Message::tab(
-                tab_id,
-                tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
-                ))),
-            ),
-        )));
-        assert!(gui.connect_sheet.is_some());
-        gui.panes.get_mut(pane_id).unwrap().tabs[0].state = pin_entry(&root);
-        assert_eq!(
-            gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
-                crate::app::view::ConnectAccountMessage::LogOut,
-            )))
-            .units(),
-            0,
-        );
-        assert!(gui.connect_sheet.is_none());
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn connect_sheet_plan_cta_and_sections_use_existing_account_loaders() {
-        // GUI updates reach teardown paths that close the process-global session.
-        let _guard = crate::app::session::test_guard();
-        // Measured at about 2 MiB of stack in debug builds; keep Windows headroom.
-        let result = std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let _enter = runtime.enter();
-                let path = std::env::temp_dir().join(format!(
-                    "tenshu-connect-sheet-routing-{}",
-                    uuid::Uuid::new_v4()
-                ));
-                std::fs::create_dir_all(&path).unwrap();
-                let root = CoincubeDirectory::new(path.clone());
-                let mut gui = launcher_gui(&root);
-                let pane_id = gui.focus.unwrap();
-                let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
-                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
-                else {
-                    unreachable!()
-                };
-                home.connect_account.user = Some(crate::services::coincube::User {
-                    id: 7,
-                    email: "shell@example.invalid".into(),
-                    email_verified: Some(true),
-                    display_name: None,
-                });
-                home.connect_account.step = crate::app::state::connect::ConnectFlowStep::Dashboard;
-
-                drop(gui.update(Message::Pane(
-                    pane_id,
-                    pane::Message::tab(
-                        tab_id,
-                        tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                            home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
-                        ))),
-                    ),
-                )));
-                assert_eq!(
-                    gui.connect_sheet.as_ref().unwrap().page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Account)
-                );
-                drop(
-                    gui.update(Message::ConnectSheet(ConnectSheetMessage::Account(
-                        crate::app::view::ConnectAccountMessage::OpenPlanBilling,
-                    ))),
-                );
-                assert_eq!(
-                    gui.connect_sheet.as_ref().unwrap().page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling)
-                );
-                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
-                    unreachable!()
-                };
-                assert_eq!(
-                    home.connect_account.active_sub,
-                    crate::app::menu::ConnectSubMenu::PlanBilling
-                );
-
-                drop(
-                    gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                        ConnectSheetSection::Contacts,
-                    ))),
-                );
-                let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
-                    unreachable!()
-                };
-                assert!(home.connect_account.contacts_state.loading);
-                assert_eq!(
-                    home.connect_account.active_sub,
-                    crate::app::menu::ConnectSubMenu::Contacts
-                );
-                assert!(
-                    gui.update(Message::ConnectSheet(ConnectSheetMessage::SelectSection(
-                        ConnectSheetSection::DevicesSecurity
-                    ),))
-                        .units()
-                        > 0
-                );
-
-                drop(gui);
-                std::fs::remove_dir_all(path).ok();
-            })
-            .unwrap()
-            .join();
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    #[test]
-    fn home_overlay_and_queued_intent_expire_when_unlock_replaces_home() {
-        // GUI updates reach teardown paths that close the process-global session.
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!(
-            "tenshu-preferences-stale-home-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        let pane_id = gui.focus.unwrap();
-        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
-        let open = || {
-            Message::Pane(
-                pane_id,
-                pane::Message::tab(
-                    tab_id,
-                    tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
-                ),
-            )
-        };
-
-        drop(gui.update(open()));
-        let origin = gui.preferences_sheet.as_ref().unwrap().origin.clone();
-        gui.panes.get_mut(pane_id).unwrap().tabs[0].state = pin_entry(&root);
-        assert!(!gui.overlay_origin_is_current(&origin));
-        assert_eq!(
-            gui.update(Message::PreferencesSheet(
-                preferences_view::Message::Action(preferences_view::Action::Close,)
-            ))
-            .units(),
-            0,
-            "a stale close must not focus the Launcher behind PIN entry"
-        );
-        assert!(gui.preferences_sheet.is_none());
-        assert_eq!(gui.update(open()).units(), 0);
-        assert!(gui.preferences_sheet.is_none());
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    fn zoom_key(character: &str, modifiers: keyboard::Modifiers) -> Event {
-        let key = keyboard::Key::Character(character.into());
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Equal),
-            location: keyboard::Location::Standard,
-            modifiers,
-            text: None,
-            repeat: false,
-        })
-    }
-
-    #[test]
-    fn command_plus_minus_and_zero_are_zoom_shortcuts() {
-        let command = keyboard::Modifiers::COMMAND;
-        for (character, step) in [
-            ("=", ZoomStep::In),
-            ("+", ZoomStep::In),
-            ("-", ZoomStep::Out),
-            ("0", ZoomStep::ActualSize),
-        ] {
-            assert_eq!(
-                ignored_shell_key(&zoom_key(character, command), event::Status::Ignored),
-                Some(Key::Zoom(step)),
-                "{character}"
-            );
-        }
-        // Plain typing and a focused widget's own keys are not shortcuts.
-        assert_eq!(
-            ignored_shell_key(
-                &zoom_key("=", keyboard::Modifiers::empty()),
-                event::Status::Ignored
-            ),
-            None
-        );
-        assert_eq!(
-            ignored_shell_key(&zoom_key("=", command), event::Status::Captured),
-            None
-        );
-    }
-
-    #[test]
-    fn zoom_applies_at_once_and_saves_the_last_step_once_the_lane_is_free() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!("tenshu-zoom-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        assert_eq!(gui.scale_factor(), 1.0);
-
-        // Another save holds the lane, so the shortcut cannot save yet.
-        let busy = gui
-            .preferences
-            .begin_save(PreferenceChange::LauncherStyle(LauncherStyle::List))
-            .unwrap();
-        drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::In))));
-        drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::In))));
-        assert_eq!(gui.scale_factor(), 1.25, "both steps apply before any save");
-        assert!(gui.zoom.notice_until.is_some(), "the pill shows");
-        assert_eq!(
-            gui.preferences.pending_operation(),
-            Some(Operation::Save(PreferenceChange::LauncherStyle(
-                LauncherStyle::List
-            )))
-        );
-
-        // When that save lands, the newest zoom is saved, not the first step.
-        let receipt = GlobalSettings::save_preference(
-            &busy.root,
-            PreferenceChange::LauncherStyle(LauncherStyle::List),
-        )
-        .unwrap();
-        drop(gui.update(Message::Preferences(busy, Ok(receipt))));
-        assert_eq!(
-            gui.preferences.pending_operation(),
-            Some(Operation::Save(PreferenceChange::Zoom(Zoom::from(125))))
-        );
-        assert_eq!(gui.scale_factor(), 1.25);
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    /// The dock's source menu saves on the same lane as App preferences.
-    /// Nothing else the Launcher sends is a device preference: it has no
-    /// balances eye, so a hide-balances change from it is dropped.
-    #[test]
-    fn the_launcher_dock_saves_only_the_activity_source() {
-        use crate::app::settings::preferences::NetworkActivitySource;
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path =
-            std::env::temp_dir().join(format!("tenshu-dock-source-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        GlobalSettings::load_or_initialize_preferences(&root).unwrap();
-        let mut gui = launcher_gui(&root);
-        let pane_id = gui.focus.unwrap();
-        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
-        let from_dock = |change| {
-            Message::Pane(
-                pane_id,
-                pane::Message::Tab(tab_id, Box::new(tab::Message::HomeDevicePreference(change))),
-            )
-        };
-
-        drop(gui.update(from_dock(PreferenceChange::HideBalances(true))));
-        assert_eq!(gui.preferences.pending_operation(), None);
-
-        let local = PreferenceChange::NetworkActivitySource(NetworkActivitySource::LocalNode);
-        drop(gui.update(from_dock(local)));
-        assert_eq!(
-            gui.preferences.pending_operation(),
-            Some(Operation::Save(local))
-        );
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn a_zoom_save_shows_the_balance_toggle_busy() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!("tenshu-zoom-busy-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        // The Launcher draws no eye, but its tab keeps the chrome for the
-        // Cube it opens next.
-        let launcher_chrome = |gui: &GUI| {
-            let pane = gui.panes.get(gui.focus.unwrap()).unwrap();
-            assert!(
-                matches!(pane.tabs[0].state, tab::State::Home(_)),
-                "the launcher starts as Home"
-            );
-            pane.tabs[0]
-                .balance_privacy
-                .expect("the shell publishes privacy chrome")
-        };
-        gui.publish_balance_privacy();
-        assert!(launcher_chrome(&gui).interactive);
-
-        drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::In))));
-        assert_eq!(
-            gui.preferences.pending_operation(),
-            Some(Operation::Save(PreferenceChange::Zoom(Zoom::from(110))))
-        );
-        let chrome = launcher_chrome(&gui);
-        assert!(chrome.busy, "the zoom save holds the lane");
-        assert!(!chrome.interactive, "a Hide click cannot be refused unseen");
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn a_failed_zoom_save_reverts_only_the_step_it_was_saving() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path =
-            std::env::temp_dir().join(format!("tenshu-zoom-failed-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        let save_110 = |gui: &mut GUI| {
-            gui.zoom.pending = Some(Zoom::from(110));
-            gui.preferences
-                .begin_save(PreferenceChange::Zoom(Zoom::from(110)))
-                .unwrap()
-        };
-
-        // The step being saved fails: the zoom goes back to the saved 100%.
-        let request = save_110(&mut gui);
-        drop(gui.update(Message::Preferences(request, Err("disk full".to_string()))));
-        assert_eq!(gui.zoom.pending, None);
-        assert_eq!(gui.scale_factor(), 1.0);
-
-        // A newer step pressed during the failed save stays and is saved next.
-        let request = save_110(&mut gui);
-        drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::In))));
-        assert_eq!(gui.scale_factor(), 1.25);
-        drop(gui.update(Message::Preferences(request, Err("disk full".to_string()))));
-        assert_eq!(gui.scale_factor(), 1.25);
-        assert_eq!(
-            gui.preferences.pending_operation(),
-            Some(Operation::Save(PreferenceChange::Zoom(Zoom::from(125))))
-        );
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn the_saved_window_size_is_recorded_at_actual_size() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path =
-            std::env::temp_dir().join(format!("tenshu-zoom-window-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        gui.window_config = Some(WindowConfig {
-            width: 1440.0,
-            height: 900.0,
-        });
-        gui.zoom.pending = Some(Zoom::from(125));
-
-        // At 125% iced reports a 1440 x 900 window as 1152 x 720.
-        drop(gui.update(Message::WindowSize(Size::new(1152.0, 720.0))));
-        let saved = gui.window_config.clone().unwrap();
-        assert_eq!((saved.width, saved.height), (1440.0, 900.0));
-        // Restoring it asks iced for the same window in zoomed units.
-        assert_eq!(
-            gui.zoomed(Size::new(saved.width, saved.height)),
-            Size::new(1152.0, 720.0)
-        );
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn zoom_stops_at_the_first_and_last_step() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!("tenshu-zoom-ends-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        for _ in 0..10 {
-            drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::Out))));
-        }
-        assert_eq!(gui.scale_factor(), 0.8);
-        for _ in 0..10 {
-            drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::In))));
-        }
-        assert_eq!(gui.scale_factor(), 1.5);
-        drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::ActualSize))));
-        assert_eq!(gui.scale_factor(), 1.0);
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn a_laptop_screen_caps_the_zoom_at_what_it_lays_out_at_full_width() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!("tenshu-zoom-cap-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        // A 1440-point laptop, reported at 100%.
-        drop(gui.update(Message::ScreenSize(
-            Some(Size::new(1440.0, 900.0)),
-            Zoom::ACTUAL_SIZE,
-        )));
-        assert_eq!(gui.zoom.screen_width, Some(1440.0));
-        for _ in 0..10 {
-            drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::In))));
-        }
-        assert_eq!(gui.scale_factor(), 1.25, "150% would leave 960 points");
-        // The Zoom row cannot pick it either.
-        drop(gui.change_preference(PreferenceChange::Zoom(Zoom::LARGEST)));
-        assert_eq!(gui.current_zoom(), Zoom::from(125));
-        assert_eq!(gui.preferences_view_model().max_zoom, Some(Zoom::from(125)));
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn a_zoom_saved_on_a_larger_screen_reads_as_the_largest_that_fits() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path =
-            std::env::temp_dir().join(format!("tenshu-zoom-saved-cap-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        gui.zoom.pending = Some(Zoom::LARGEST);
-        assert_eq!(
-            gui.scale_factor(),
-            1.5,
-            "uncapped until the screen is known"
-        );
-        gui.zoom.screen_width = Some(1440.0);
-        assert_eq!(gui.scale_factor(), 1.25);
-        gui.zoom.screen_width = Some(2560.0);
-        assert_eq!(gui.scale_factor(), 1.5, "back on the monitor, unchanged");
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn a_screen_size_asked_at_another_zoom_is_asked_again() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!("tenshu-zoom-stale-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        gui.window_id = Some(Id::unique());
-        gui.zoom.pending = Some(Zoom::from(125));
-        // Asked at 110%, measured at 125% on a 1440-point laptop: 1152 x 1.1
-        // would read as 1267 points and cap the zoom at 110%.
-        drop(gui.update(Message::ScreenSize(
-            Some(Size::new(1152.0, 720.0)),
-            Zoom::from(110),
-        )));
-        assert_eq!(gui.zoom.screen_width, None);
-        assert_eq!(gui.current_zoom(), Zoom::from(125));
-        // f32 scaling leaves a 1536-point screen a hair short of 150%.
-        gui.zoom.pending = Some(Zoom::from(90));
-        drop(gui.update(Message::ScreenSize(
-            Some(Size::new(1706.6665, 960.0)),
-            Zoom::from(90),
-        )));
-        assert_eq!(gui.zoom.screen_width, Some(1536.0));
-        assert_eq!(gui.max_zoom(), Zoom::LARGEST);
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn the_minimum_window_lays_pages_out_at_least_1024_points_wide() {
-        for percent in [80, 90, 100, 110, 125, 150] {
-            let zoom = Zoom::from(percent);
-            let laid_out = GUI::min_window_size(zoom);
-            let screen = laid_out * zoom.factor();
-            assert!(
-                laid_out.width >= Zoom::LAYOUT_MIN_WIDTH - 0.01,
-                "{}%: {:?}",
-                percent,
-                laid_out
-            );
-            // Never smaller on screen than the 1024 x 768 window of 100%.
-            assert!(
-                screen.width >= 1024.0 - 0.01 && (screen.height - 768.0).abs() < 0.01,
-                "{}%: {:?}",
-                percent,
-                screen
-            );
-        }
-        assert_eq!(
-            GUI::min_window_size(Zoom::from(125)) * 1.25,
-            Size::new(1280.0, 768.0)
-        );
-    }
-
-    #[test]
-    fn the_minimum_window_follows_the_zoom_once_the_screen_is_known() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path =
-            std::env::temp_dir().join(format!("tenshu-zoom-min-size-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        gui.window_id = Some(Id::unique());
-        drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::In))));
-        assert_eq!(gui.zoom.min_size_for, None, "main.rs's minimum stands");
-        drop(gui.update(Message::ScreenSize(
-            Some(Size::new(1309.0, 818.0)),
-            Zoom::from(110),
-        )));
-        assert_eq!(gui.zoom.min_size_for, Some(Zoom::from(110)));
-        drop(gui.update(Message::KeyPressed(Key::Zoom(ZoomStep::In))));
-        assert_eq!(gui.zoom.min_size_for, Some(Zoom::from(125)));
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn worldview_voice_notice_follows_only_a_changed_accepted_save() {
-        use coincube_ui::theme::WorldviewMode;
-
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let directory =
-            std::env::temp_dir().join(format!("tenshu-worldview-voice-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let root = CoincubeDirectory::new(directory.clone());
-        let mut gui = launcher_gui(&root);
-        let pane = gui.focus.unwrap();
-        let tab = gui.panes.get(pane).unwrap().tabs[0].id;
-        drop(gui.update(Message::Pane(
-            pane,
-            pane::Message::tab(
-                tab,
-                tab::Message::OpenAppPreferences(tab::PreferencesSource::Home),
-            ),
-        )));
-        assert_eq!(gui.preferences_view_model().worldview_changed, None);
-
-        let change = PreferenceChange::Worldview(WorldviewMode::Luke);
-        let failed = gui.preferences.begin_save(change).unwrap();
-        drop(gui.update(Message::Preferences(failed, Err("disk full".into()))));
-        assert_eq!(gui.preferences_view_model().worldview_changed, None);
-        assert_eq!(gui.worldview(), WorldviewMode::Samurai);
-
-        let request = gui.preferences.begin_save(change).unwrap();
-        let receipt = GlobalSettings::save_preference(&request.root, change).unwrap();
-        drop(gui.update(Message::Preferences(request, Ok(receipt))));
-        assert_eq!(
-            gui.preferences_view_model().worldview_changed,
-            Some(WorldviewMode::Luke)
-        );
-        assert_eq!(gui.worldview(), WorldviewMode::Luke);
-        drop(gui.close_preferences_sheet());
-        assert_eq!(gui.preferences_view_model().worldview_changed, None);
-        drop(gui);
-        std::fs::remove_dir_all(directory).ok();
-    }
-
-    /// The turning Cube follows each tab's motion preference, so every tab,
-    /// and every tab opened later, must hear when it changes: from the saved
-    /// Motion preference or from the system's setting, not only from a
-    /// theme change.
-    #[test]
-    fn the_motion_preference_reaches_every_tab_and_new_ones() {
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!(
-            "tenshu-preferences-motion-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        let pane_id = gui.focus.unwrap();
-        let request = gui.preferences.begin_initialize().unwrap();
-        let receipt = GlobalSettings::load_or_initialize_preferences(&root).unwrap();
-        drop(gui.update(Message::Preferences(request, Ok(receipt))));
-        let tabs = |gui: &GUI| -> Vec<bool> {
-            gui.panes
-                .iter()
-                .flat_map(|(_, pane)| pane.tabs.iter().map(|tab| tab.reduce_motion))
-                .collect()
-        };
-        assert_eq!(tabs(&gui), [false]);
-
-        // Motion follows the system setting; there is no in-app override.
-        gui.observe_system_motion(Some(true));
-        assert_eq!(tabs(&gui), [true], "the system asked for reduced motion");
-        gui.observe_system_motion(Some(false));
-        assert_eq!(tabs(&gui), [false]);
-        gui.observe_system_motion(Some(true));
-
-        // A tab added afterwards starts with it.
-        let (home, startup) = home::Home::new_for_chain(root.clone(), None);
-        drop(startup);
-        gui.panes
-            .get_mut(pane_id)
-            .unwrap()
-            .add_tabs(vec![tab::Tab::new(9, tab::State::Home(home))], 0);
-        assert_eq!(
-            tabs(&gui),
-            [true, true],
-            "a new tab carries the system setting"
-        );
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
-    }
-
-    #[test]
-    fn ordinary_refresh_and_display_edits_preserve_the_home_section() {
-        // GUI updates reach teardown paths that close the process-global session.
-        let _guard = crate::app::session::test_guard();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _enter = runtime.enter();
-        let path = std::env::temp_dir().join(format!(
-            "tenshu-preferences-refresh-section-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        let root = CoincubeDirectory::new(path.clone());
-        let mut gui = launcher_gui(&root);
-        let pane_id = gui.focus.unwrap();
-        let tab = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0];
-        let tab::State::Home(home) = &mut tab.state else {
-            panic!("the launcher starts as Home");
-        };
-        home.active_section = home::HomeSection::RecoverVault;
-
-        let request = gui.preferences.begin_initialize().unwrap();
-        let receipt = GlobalSettings::load_or_initialize_preferences(&root).unwrap();
-        drop(gui.update(Message::Preferences(request, Ok(receipt))));
-        let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
-            panic!("refresh replaced Home");
-        };
-        assert_eq!(home.active_section, home::HomeSection::RecoverVault);
-
-        for change in [PreferenceChange::LauncherStyle(LauncherStyle::List)] {
-            let request = gui.preferences.begin_save(change).unwrap();
-            let receipt = GlobalSettings::save_preference(&request.root, change).unwrap();
-            drop(gui.update(Message::Preferences(request, Ok(receipt))));
-            let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
-                panic!("display edit replaced Home");
-            };
-            assert_eq!(home.active_section, home::HomeSection::RecoverVault);
-        }
-        drop(gui);
-        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -6532,8 +5669,7 @@ mod fork_auth_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            preferences_sheet: None,
-            connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -6622,8 +5758,7 @@ mod fork_auth_dispatch_tests {
                     theme_mode: Default::default(),
                     system_theme: None,
                     system_reduces_motion: None,
-                    preferences_sheet: None,
-                    connect_sheet: None,
+                    settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
                     worldview_sharing: worldview::Sharing::default(),
@@ -6948,8 +6083,7 @@ mod fork_auth_dispatch_tests {
                     theme_mode: Default::default(),
                     system_theme: None,
                     system_reduces_motion: None,
-                    preferences_sheet: None,
-                    connect_sheet: None,
+                    settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
                     worldview_sharing: worldview::Sharing::default(),
@@ -7299,8 +6433,7 @@ mod fork_auth_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            preferences_sheet: None,
-            connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -7436,8 +6569,7 @@ mod fork_auth_dispatch_tests {
                     theme_mode: Default::default(),
                     system_theme: None,
                     system_reduces_motion: None,
-                    preferences_sheet: None,
-                    connect_sheet: None,
+                    settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
                     worldview_sharing: worldview::Sharing::default(),
@@ -7646,8 +6778,7 @@ mod fork_auth_dispatch_tests {
                 theme_mode: Default::default(),
                 system_theme: None,
                 system_reduces_motion: None,
-                preferences_sheet: None,
-                connect_sheet: None,
+                settings: Default::default(),
                 preferences: unresolved_test_preferences(),
                 zoom: ZoomState::default(),
                 worldview_sharing: worldview::Sharing::default(),
@@ -7680,14 +6811,15 @@ mod fork_auth_dispatch_tests {
                     .unwrap();
                 assert!(matches!(&tab.state, tab::State::Home(home) if home.is_checked_for_test()));
             }
-            // The focused Launcher dispatch is intercepted by the Connect
-            // sheet, while the invalidated installers above still receive
+            // The focused Launcher dispatch is intercepted by Settings ›
+            // Connect, while the invalidated installers above still receive
             // their own startup completions.
             drop(gui.update(Message::Pane(
                 source,
                 pane::Message::View(pane::ViewMessage::OpenConnectSignIn),
             )));
-            let sheet = gui.connect_sheet.as_ref().expect("focused Launcher sheet");
+            let sheet = gui.settings.sheet.as_ref().expect("focused Launcher sheet");
+            assert_eq!(sheet.area, settings_sheet::Area::Connect);
             assert_eq!(sheet.origin.pane, source);
             assert_eq!(sheet.origin.tab_id, 1);
             assert!(matches!(sheet.origin.source, tab::PreferencesSource::Home));
@@ -7763,8 +6895,7 @@ mod fork_auth_dispatch_tests {
                         theme_mode: Default::default(),
                         system_theme: None,
                         system_reduces_motion: None,
-                        preferences_sheet: None,
-                        connect_sheet: None,
+                        settings: Default::default(),
                         preferences: unresolved_test_preferences(),
                         zoom: ZoomState::default(),
                         worldview_sharing: worldview::Sharing::default(),
@@ -7980,8 +7111,7 @@ mod fork_auth_revocation_tests {
                 theme_mode: Default::default(),
                 system_theme: None,
                 system_reduces_motion: None,
-                preferences_sheet: None,
-                connect_sheet: None,
+                settings: Default::default(),
                 preferences: unresolved_test_preferences(),
                 zoom: ZoomState::default(),
                 worldview_sharing: worldview::Sharing::default(),
@@ -8174,8 +7304,7 @@ mod shared_adoption_generation_tests {
                 theme_mode: Default::default(),
                 system_theme: None,
                 system_reduces_motion: None,
-                preferences_sheet: None,
-                connect_sheet: None,
+                settings: Default::default(),
                 preferences: unresolved_test_preferences(),
                 zoom: ZoomState::default(),
                 worldview_sharing: worldview::Sharing::default(),
@@ -8372,8 +7501,7 @@ mod shell_escape_dispatch_tests {
                     theme_mode: Default::default(),
                     system_theme: None,
                     system_reduces_motion: None,
-                    preferences_sheet: None,
-                    connect_sheet: None,
+                    settings: Default::default(),
                     preferences: unresolved_test_preferences(),
                     zoom: ZoomState::default(),
                     worldview_sharing: worldview::Sharing::default(),
@@ -8387,16 +7515,18 @@ mod shell_escape_dispatch_tests {
                         tab::Message::Run(AppMessage::View(view::Message::OpenConnectSignIn)),
                     ),
                 )));
-                let sheet = gui.connect_sheet.as_ref().expect("Connect sheet opened");
+                let sheet = gui
+                    .settings
+                    .sheet
+                    .as_ref()
+                    .expect("Settings › Connect opened");
                 assert_eq!(sheet.origin.tab_id, tab_id);
                 assert_eq!(sheet.origin.pane, pane_id);
-                assert_eq!(
-                    sheet.page,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Account)
-                );
+                assert_eq!(sheet.area, settings_sheet::Area::Connect);
+                assert_eq!(sheet.section, settings_sheet::Section::Account);
                 drop(gui.view());
-                drop(gui.update(Message::ConnectSheet(ConnectSheetMessage::Close)));
-                assert!(gui.connect_sheet.is_none());
+                drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
+                assert!(gui.settings.sheet.is_none());
                 assert!(matches!(
                     &gui.panes.get(pane_id).unwrap().tabs[0].state,
                     tab::State::App(_)
@@ -8452,8 +7582,7 @@ mod shell_escape_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            preferences_sheet: None,
-            connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -8545,8 +7674,7 @@ mod lock_cube_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            preferences_sheet: None,
-            connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -8743,8 +7871,7 @@ mod lock_cube_dispatch_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            preferences_sheet: None,
-            connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -8806,8 +7933,7 @@ impl GUI {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            preferences_sheet: None,
-            connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -8830,8 +7956,7 @@ impl GUI {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            preferences_sheet: None,
-            connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),
@@ -9134,8 +8259,7 @@ mod stale_session_compare_and_clear_tests {
             theme_mode: Default::default(),
             system_theme: None,
             system_reduces_motion: None,
-            preferences_sheet: None,
-            connect_sheet: None,
+            settings: Default::default(),
             preferences: unresolved_test_preferences(),
             zoom: ZoomState::default(),
             worldview_sharing: worldview::Sharing::default(),

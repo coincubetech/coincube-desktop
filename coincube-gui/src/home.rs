@@ -2344,6 +2344,7 @@ impl Home {
                     | ViewMessage::ToggleBitcoinBlake2bBeta(_)
                     | ViewMessage::ToggleTheme
                     | ViewMessage::OpenAppPreferences
+                    | ViewMessage::OpenSettings
                     | ViewMessage::ChangeDevicePreference(_)
                     | ViewMessage::GoToSection(
                         HomeSection::Cubes | HomeSection::Settings | HomeSection::Connect(_),
@@ -6774,12 +6775,12 @@ impl Home {
                         .push(
                             button::secondary_action(
                                 "tenshu.create:app-preferences",
-                                None,
-                                coincube_ui::locale::copy("App preferences"),
+                                Some(coincube_ui::icon::settings_icon()),
+                                coincube_ui::locale::Text::Settings.get(),
                                 create_journey_focus,
                             )
                             .width(Length::Shrink)
-                            .on_press(ViewMessage::OpenAppPreferences),
+                            .on_press(ViewMessage::OpenSettings),
                         ),
                 )
                 .padding([8, 10]),
@@ -8040,9 +8041,12 @@ fn home_sidebar<'a>(home: &'a Home) -> Element<'a, Message> {
     // Bottom-pinned utilities: Settings and theme.
     let mut bottom_col = Column::new().spacing(0).width(Length::Fill);
 
-    let settings_button = btn::menu(Some(ic::settings_icon()), "App preferences")
-        .on_press(msg(ViewMessage::OpenAppPreferences))
-        .width(Length::Fill);
+    let settings_button = btn::menu(
+        Some(ic::settings_icon()),
+        coincube_ui::locale::Text::Settings.get(),
+    )
+    .on_press(msg(ViewMessage::OpenSettings))
+    .width(Length::Fill);
     bottom_col = bottom_col.push(settings_button);
 
     let theme_toggle_btn =
@@ -9799,6 +9803,8 @@ pub enum ViewMessage {
     ToggleTheme,
     /// Open the device-wide preferences sheet over the current screen.
     OpenAppPreferences,
+    /// Open the unified Settings sheet over the current screen.
+    OpenSettings,
     /// The dock's network activity source, bubbled to the GUI to save. The
     /// Launcher has no hide-balances eye; only open Cubes show one.
     ChangeDevicePreference(crate::app::settings::preferences::PreferenceChange),

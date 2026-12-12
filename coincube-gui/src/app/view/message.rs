@@ -160,6 +160,8 @@ pub enum Message {
     OpenLauncher,
     /// Open installation-wide preferences above the retained Cube.
     OpenAppPreferences,
+    /// Open the unified Settings sheet above the retained Cube.
+    OpenSettings,
     /// Lock through the tab's secure lifecycle, then show the Launcher.
     LockCubeToLauncher,
     /// An import that never finished: lock this Cube and ask to delete it

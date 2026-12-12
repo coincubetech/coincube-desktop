@@ -3090,26 +3090,23 @@ const OPENING_RAIL_NAME: f32 = 560.0;
 /// `.top.quiet` while a Cube opens: the shared bar, at rest, with the Cube's
 /// name after the brand. Nothing on it is a control until the Cube is open.
 pub(crate) fn opening_rail<'a, M: 'a>(scene: &OpeningScene) -> Element<'a, M> {
-    top_bar::top_bar(
-        top_bar::brand_mark(true),
-        top_bar::resting_icon(top_bar::SLIDERS, top_bar::APP_PREFERENCES),
-    )
-    // Capped, so a long name wraps inside the bar instead of pushing the
-    // network and the glyph out of it. Not Fill: the bar's spacer would
-    // split the row with it and strand the network mid-bar.
-    .lead(
-        Container::new(
-            design::body(
-                CopyText::OpeningCube
-                    .get()
-                    .replacen("{cube_name}", &scene.cube_name, 1),
+    top_bar::top_bar(top_bar::brand_mark(true), top_bar::resting_settings())
+        // Capped, so a long name wraps inside the bar instead of pushing the
+        // network and the glyph out of it. Not Fill: the bar's spacer would
+        // split the row with it and strand the network mid-bar.
+        .lead(
+            Container::new(
+                design::body(CopyText::OpeningCube.get().replacen(
+                    "{cube_name}",
+                    &scene.cube_name,
+                    1,
+                ))
+                .wrapping(Wrapping::WordOrGlyph),
             )
-            .wrapping(Wrapping::WordOrGlyph),
+            .max_width(OPENING_RAIL_NAME),
         )
-        .max_width(OPENING_RAIL_NAME),
-    )
-    .lead(design::caption(scene.network.label()))
-    .into()
+        .lead(design::caption(scene.network.label()))
+        .into()
 }
 
 /// Places the real loader stage under the quiet Opening rail. The loader body
@@ -4385,7 +4382,7 @@ mod tests {
         assert!(!pin.contains("Enter PIN for"));
         assert!(pin.has_focus(crate::pin_input::first_digit_id()));
         // The quiet Launcher bars stand behind the face.
-        assert!(pin.contains("App preferences"));
+        assert!(pin.contains("Settings"));
         assert!(pin.contains("Create Cube"));
 
         let passkey =

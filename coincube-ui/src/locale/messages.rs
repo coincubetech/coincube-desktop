@@ -126,6 +126,7 @@ catalog! {
     SealingToYourPhone => ("Sealing to your phone…", "Protegiendo la copia con la clave de tu teléfono…"),
     SeedPhraseConfirmed => ("Seed phrase confirmed", "Frase de recuperación confirmada"),
     SendSats => ("Send sats", "Enviar sats"),
+    Settings => ("Settings", "Ajustes"),
     ShowSeedPhrase => ("Show seed phrase", "Mostrar frase de recuperación"),
     SourceBitcoinNetwork => ("Source Bitcoin network", "Red de Bitcoin de origen"),
     StartingDaemon => ("Starting daemon...", "Iniciando el servicio de la cartera…"),

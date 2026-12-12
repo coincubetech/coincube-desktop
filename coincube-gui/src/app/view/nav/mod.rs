@@ -318,7 +318,7 @@ mod shell_tests {
                 let settings = labels
                     .0
                     .iter()
-                    .find(|(label, _)| label == "Settings")
+                    .find(|(label, bounds)| label == "Settings" && bounds.y > shell::TOP_BAR_HEIGHT)
                     .unwrap()
                     .1;
                 assert!(
