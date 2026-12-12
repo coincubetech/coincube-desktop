@@ -520,3 +520,57 @@ def test_desktop_helper_failure_never_reports_child_output(monkeypatch):
     monkeypatch.setattr(restart.subprocess, "run", child)
     with pytest.raises(Blocked, match="The Desktop QA helper failed"):
         restart.drive_desktop(Path("/qa/driver"), "reopen", expected=b"DRAFT_OPEN", pin=b"0123\n")
+
+
+def test_desktop_helper_pin_error_maps_to_pin_message(monkeypatch):
+    def child(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 2, b"DESKTOP_PIN\n", b"unredacted child logs")
+
+    monkeypatch.setattr(restart.subprocess, "run", child)
+    with pytest.raises(Blocked, match="valid four-digit Cube PIN") as exc_info:
+        restart.drive_desktop(Path("/qa/driver"), "reopen", expected=b"DRAFT_OPEN", pin=b"0123\n")
+    assert "unredacted" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Sandbox Cube", True),
+    ("a" * 8, True),
+    ("W" * 40, True),
+    ("QA-Testnet4_01.cube", True),
+    ("Mobile Restart Sandbox Cube 2026", True),
+    ("Short", False),
+    ("a" * 41, False),
+    ("a" * 80, False),
+    ("        ", False),
+    (" Sandbox Cube", False),
+    ("Sandbox Cube ", False),
+    ("Sandbox  Cube", False),
+    ("Sandbox\nCube", False),
+    (None, False),
+])
+def test_desktop_cube_name_rule(name, expected):
+    assert restart.valid_desktop_cube_name(name) is expected
+
+
+@pytest.mark.parametrize("bad_name", ["a" * 41, "        ", " Sandbox Cube", "Sandbox  Cube"])
+def test_automated_restart_rejects_invalid_cube_name(tmp_path, monkeypatch, bad_name):
+    args, _, _ = _restart_fixture(tmp_path)
+    args.desktop_driver = tmp_path / "driver.app"
+    args.desktop_driver_sha256 = "b" * 64
+    settings = args.profile / "testnet4/settings.json"
+    settings.write_text(json.dumps({"cubes": [{"id": "cube", "name": bad_name, "network": "testnet4"}]}))
+    settings.chmod(0o600)
+
+    monkeypatch.setattr(restart, "command", lambda *_, **__: b"")
+    monkeypatch.setattr(restart, "emulator", lambda *_: None)
+    monkeypatch.setattr(restart, "processes", lambda *_: 10)
+    monkeypatch.setattr(restart, "proposal", lambda *_, **__: (b"unsigned", "descriptor"))
+    monkeypatch.setattr(restart, "review_proposal", lambda *_: object())
+    monkeypatch.setattr(restart, "signature_maps", lambda _psbt: ([], {}))
+
+    journal = Journal(tmp_path / "run", {"fixture": "offline"})
+    try:
+        with pytest.raises(Failed, match="DESKTOP_CUBE_NAME"):
+            restart.run(args, journal)
+    finally:
+        journal.close()

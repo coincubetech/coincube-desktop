@@ -262,40 +262,111 @@ private struct Driver {
         }
     }
 
+    static func unique(_ rows: [Caption], _ matches: (Caption) -> Bool) -> Caption? {
+        let matching = rows.filter(matches)
+        return matching.count == 1 ? matching[0] : nil
+    }
+
+    static func matchesWrapped(_ target: String, in lines: [Caption]) -> ClosedRange<CGFloat>? {
+        let ordered = lines.sorted {
+            abs($0.box.minY - $1.box.minY) > 0.01 ? $0.box.minY < $1.box.minY : $0.box.minX < $1.box.minX
+        }
+        for start in ordered.indices {
+            let first = ordered[start]
+            let firstPiece = first.text.trimmingCharacters(in: .whitespaces)
+            guard !firstPiece.isEmpty, target.hasPrefix(firstPiece) else { continue }
+            var remaining = target.dropFirst(firstPiece.count)
+            var minY = first.box.minY
+            var maxY = first.box.maxY
+            if remaining.isEmpty { return minY...maxY }
+            let columnX = first.box.minX
+            for index in (start + 1)..<ordered.count {
+                let line = ordered[index]
+                let piece = line.text.trimmingCharacters(in: .whitespaces)
+                guard !piece.isEmpty else { continue }
+                guard line.box.minY - maxY < 0.045 else { break }
+                if line.box.maxX <= columnX { continue }
+                var candidate = remaining
+                if candidate.first == " " {
+                    candidate = candidate.dropFirst()
+                }
+                guard candidate.hasPrefix(piece) else { break }
+                remaining = candidate.dropFirst(piece.count)
+                minY = min(minY, line.box.minY)
+                maxY = max(maxY, line.box.maxY)
+                if remaining.isEmpty { return minY...maxY }
+            }
+        }
+        return nil
+    }
+
+    static func launcherPrompt(_ rows: [Caption], cubeName: String) -> Caption? {
+        let floorRows = rows.filter { $0.box.minY > 0.4 && $0.box.maxY < 0.8 }
+        guard rows.contains(where: { $0.text == "1 cube" }),
+              rows.contains(where: {
+                  ($0.text.contains("all networks") || $0.text.contains("testnet4"))
+                      && $0.box.minY < 0.14
+              }),
+              let nameY = matchesWrapped(cubeName, in: floorRows),
+              let prompt = unique(floorRows, { $0.text == "pin prompt" }),
+              prompt.box.minY >= nameY.upperBound - 0.005 else { return nil }
+        return prompt
+    }
+
+    static func pinField(_ rows: [Caption], cubeName: String) -> Caption? {
+        let headingRows = rows.filter {
+            (0.28...0.72).contains($0.box.minX) && $0.box.minY >= 0.20 && $0.box.maxY < 0.48
+        }
+        guard let headingY = matchesWrapped("open " + cubeName, in: headingRows),
+              unique(rows, {
+                  $0.text.hasSuffix("bitcoin testnet4")
+                      && $0.box.minY >= headingY.upperBound - 0.005
+                      && $0.box.minY <= headingY.upperBound + 0.06
+              }) != nil,
+              unique(rows, { $0.text == "enter this cube's pin." }) != nil else { return nil }
+        return unique(rows) { $0.text == "pin" && $0.box.minY > headingY.upperBound }
+    }
+
+    enum CubeFace {
+        case pin(Caption)
+        case details(Caption)
+    }
+
+    static func cubeFace(_ rows: [Caption], cubeName: String) -> CubeFace? {
+        if let pin = pinField(rows, cubeName: cubeName) { return .pin(pin) }
+        let headingRows = rows.filter {
+            (0.28...0.72).contains($0.box.minX) && $0.box.minY >= 0.22 && $0.box.maxY < 0.48
+        }
+        guard let nameY = matchesWrapped(cubeName, in: headingRows),
+              (0.23...0.29).contains(nameY.lowerBound),
+              rows.contains(where: {
+                  $0.text.contains("bitcoin testnet4")
+                      && $0.box.minY >= nameY.upperBound - 0.005
+                      && $0.box.minY <= nameY.upperBound + 0.06
+              }),
+              let open = unique(rows, {
+                  $0.text == "open" && (0.29...0.40).contains($0.box.minX)
+                      && (0.55...0.73).contains($0.box.minY)
+              }) else { return nil }
+        return .details(open)
+    }
+
+    static func isDraftDetail(_ rows: [Caption], draft: String) -> Bool {
+        rows.contains(where: { $0.matchesDraft(draft) })
+            && rows.contains(where: { $0.text.contains("testnet4") })
+            && rows.contains(where: { $0.text == "signatures" })
+    }
+
     func reopen(cube: String, draft: String) async throws {
         let cubeName = cube.lowercased()
-        func unique(_ rows: [Caption], _ matches: (Caption) -> Bool) -> Caption? {
-            let matching = rows.filter(matches)
-            return matching.count == 1 ? matching[0] : nil
-        }
         let locked: Caption = try await wait("LAUNCHER") { rows in
-            guard rows.contains(where: { $0.text == "1 cube" }),
-                  rows.contains(where: { $0.text.contains("testnet4") }),
-                  rows.contains(where: { ($0.text == cubeName || cubeName.hasPrefix($0.text))
-                      && $0.text.count >= 8 && $0.box.minY > 0.4 && $0.box.maxY < 0.8 }) else { return nil }
-            return unique(rows) { $0.text == "pin prompt" && $0.box.minY > 0.4 && $0.box.maxY < 0.8 }
+            Self.launcherPrompt(rows, cubeName: cubeName)
         }
         // Opening the launcher tile can show an intermediate Cube details face.
         try click(0.543, locked.box.midY - 0.16)
 
-        func pinField(_ rows: [Caption]) -> Caption? {
-            guard let heading = unique(rows, { $0.text.hasPrefix("open ") &&
-                cubeName.hasPrefix(String($0.text.dropFirst(5))) && $0.text.count >= 13 }),
-                unique(rows, { $0.text.hasSuffix("bitcoin testnet4") && $0.box.minY > heading.box.maxY }) != nil,
-                unique(rows, { $0.text == "enter this cube's pin." }) != nil else { return nil }
-            return unique(rows) { $0.text == "pin" && $0.box.minY > heading.box.maxY }
-        }
-        enum CubeFace {
-            case pin(Caption)
-            case details(Caption)
-        }
         let face: CubeFace = try await wait("CUBE_FACE") { rows in
-            if let pin = pinField(rows) { return .pin(pin) }
-            guard rows.contains(where: { $0.text == cubeName && (0.23...0.29).contains($0.box.minY) }),
-                  rows.contains(where: { $0.text.contains("bitcoin testnet4") && (0.29...0.35).contains($0.box.minY) }),
-                  let open = unique(rows, { $0.text == "open" && (0.29...0.40).contains($0.box.minX)
-                      && (0.55...0.73).contains($0.box.minY) }) else { return nil }
-            return .details(open)
+            Self.cubeFace(rows, cubeName: cubeName)
         }
         let pin: Caption
         switch face {
@@ -303,7 +374,9 @@ private struct Driver {
             pin = field
         case .details(let open):
             try click(open)
-            pin = try await wait("PIN_FORM", pinField)
+            pin = try await wait("PIN_FORM") { rows in
+                Self.pinField(rows, cubeName: cubeName)
+            }
         }
         guard var bytes = readLine()?.utf8.map({ $0 }), bytes.count == 4,
               bytes.allSatisfy({ (48...57).contains($0) }) else { throw DriverError.pin }
@@ -320,19 +393,17 @@ private struct Driver {
 
         let review: Caption = try await wait("VAULT_REVIEW") { rows in
             guard rows.contains(where: { $0.text.contains("testnet4") && $0.box.minY < 0.14 }),
-                  let summary = unique(rows, { $0.text.contains("vault transaction")
+                  let summary = Self.unique(rows, { $0.text.contains("vault transaction")
                       && ($0.text.contains("awaiting signatures") || $0.text.contains("ready to broadcast"))
                       && $0.box.minY > 0.5 }) else { return nil }
-            return unique(rows) { $0.text == "review" && $0.box.minX > 0.75
+            return Self.unique(rows) { $0.text == "review" && $0.box.minX > 0.75
                 && abs($0.box.midY - summary.box.midY) < 0.02 }
         }
         try click(review)
         try click(try await draftRow(draft))
         // Only observe from here on. This view can contain a Broadcast button.
         let _: Bool = try await wait("DRAFT_DETAIL") { rows in
-            guard rows.contains(where: { $0.matchesDraft(draft) && $0.text.contains("testnet4") }),
-                  rows.contains(where: { $0.text == "signatures" }) else { return nil }
-            return true
+            Self.isDraftDetail(rows, draft: draft) ? true : nil
         }
     }
 }
@@ -350,7 +421,10 @@ private enum Main {
             return
         }
         guard args.count == 8, args[1] == "reopen", let pid = pid_t(args[2]), pid > 1,
-              args[6].range(of: "^[0-9a-f]{8}$", options: .regularExpression) != nil,
+              (8...40).contains(args[5].count),
+              args[5].range(of: "\\A[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*\\z",
+                            options: .regularExpression) != nil,
+              args[6].range(of: "\\A[0-9a-f]{8}\\z", options: .regularExpression) != nil,
               let seconds = Int(args[7]), (1...3600).contains(seconds) else {
             print("DESKTOP_TARGET")
             exit(2)
@@ -367,6 +441,9 @@ private enum Main {
             exit(2)
         } catch DriverError.capture {
             print("DESKTOP_CAPTURE")
+            exit(2)
+        } catch DriverError.pin {
+            print("DESKTOP_PIN")
             exit(2)
         } catch DriverError.timeout(let stage) {
             print("DESKTOP_LAYOUT_\(stage)")
