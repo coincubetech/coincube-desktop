@@ -269,6 +269,9 @@ iced = { version = "0.14.0", features = ["x11", "wayland"] }
 dbus-secret-service = "=4.1.0"
 
 [dev-dependencies]
+# Use cheap Argon2id write parameters in GUI tests (guarded by debug_assertions
+# in coincube-core); timing-parity tests opt back into KdfParams::SEED explicitly.
+coincube-core = { path = "../coincube-core", features = ["test-kdf"] }
 # Claim flow mocks need a non-submitting backend binding to exercise the
 # production review guard without starting a real node.
 coincubed = { path = "../coincubed", default-features = false, features = ["nonblocking_shutdown", "test-utils"] }

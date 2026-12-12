@@ -1854,14 +1854,11 @@ mod tests {
     /// is green while asserting nothing about the duress timing property is
     /// worse than a slow one.
     ///
-    /// The cost is not accidental and cannot be tuned away from this crate.
-    /// `coincube_core::seed_crypt::WRITE_PARAMS` drops to cheap Argon2
-    /// parameters under `#[cfg(test)]`, but that only applies when *core* builds
-    /// its own tests. From `coincube-gui`, core is an ordinary dependency, so
-    /// every seed operation here runs at the production 256 MiB / t=3 / p=4 —
-    /// roughly 5 s per derivation, and this performs about two dozen. Running at
-    /// production parameters is precisely what makes the measurement mean
-    /// anything, so it is not weakened to go faster.
+    /// Other GUI tests use `coincube-core`'s `test-kdf` dev-dependency feature
+    /// to avoid spending seconds per derivation, but this test explicitly opts
+    /// back into production 256 MiB / t=3 / p=4 parameters via
+    /// [`coincube_core::seed_crypt::with_production_kdf`] so the timing-parity
+    /// measurement remains meaningful.
     ///
     /// Unlike the three keychain tests, this needs no code signing, so there is
     /// nothing stopping it running everywhere.
@@ -1870,8 +1867,11 @@ mod tests {
         use std::time::Instant;
 
         let dir = tmp_dir("timing");
-        let fp = make_cube(&dir, "cube-a", 1000, "1234");
-        let marker_name = arm_marker(&dir, "cube-a", "9999");
+        let (fp, marker_name) = coincube_core::seed_crypt::with_production_kdf(|| {
+            let fp = make_cube(&dir, "cube-a", 1000, "1234");
+            let marker_name = arm_marker(&dir, "cube-a", "9999");
+            (fp, marker_name)
+        });
         let l = loc_armed(&dir, "cube-a", 1000, Some(fp), &marker_name);
 
         // Warm the allocator/page cache so the first run doesn't skew things.
