@@ -3,6 +3,9 @@
 
 #[cfg(all(target_os = "macos", debug_assertions, feature = "native-anchor-probe"))]
 fn main() {
+    if cfg!(all(feature = "test-kdf", debug_assertions)) {
+        panic!("native imported anchor probe must not be built with `test-kdf`");
+    }
     use std::path::PathBuf;
     use uuid::Uuid;
 

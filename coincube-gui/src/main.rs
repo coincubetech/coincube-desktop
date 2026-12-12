@@ -79,6 +79,13 @@ fn load_dotenv() {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if cfg!(all(feature = "test-kdf", debug_assertions)) {
+        return Err(
+            "refusing to run coincube with `test-kdf` enabled; rebuild without `--features test-kdf`"
+                .into(),
+        );
+    }
+
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     coincube_gui::qa_recovery_controls::bootstrap(&std::env::args().collect::<Vec<_>>())?;
 

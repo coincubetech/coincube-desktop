@@ -13,6 +13,10 @@ fn main() {
 
 #[cfg(feature = "integration-tests")]
 fn main() {
+    if cfg!(all(feature = "test-kdf", debug_assertions)) {
+        println!("{{\"ok\":false,\"network\":\"testnet4\",\"code\":\"test_kdf_forbidden\"}}");
+        std::process::exit(2);
+    }
     std::panic::set_hook(Box::new(|_| {}));
     match std::panic::catch_unwind(run::main).unwrap_or(Err("native_panic")) {
         Ok(value) => println!("{}", value),
