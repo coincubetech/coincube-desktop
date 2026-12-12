@@ -2792,6 +2792,18 @@ fn opening_words<'a>(
         })
 }
 
+const OPENING_QUOTE_SIZE: f32 = 22.0;
+const OPENING_QUOTE_LINE_HEIGHT: f32 = 1.5;
+const OPENING_QUOTE_LINES: f32 = 5.0;
+const OPENING_QUOTE_AUTHOR_GAP: f32 = 12.0;
+const OPENING_QUOTE_AUTHOR_SIZE: f32 = 13.0;
+const OPENING_QUOTE_AUTHOR_LINE_HEIGHT: f32 = 1.3;
+const OPENING_QUOTE_BOX: f32 = OPENING_QUOTE_LINES * OPENING_QUOTE_SIZE * OPENING_QUOTE_LINE_HEIGHT
+    + OPENING_QUOTE_AUTHOR_GAP
+    + OPENING_QUOTE_AUTHOR_SIZE * OPENING_QUOTE_AUTHOR_LINE_HEIGHT;
+const OPENING_FLOOR_QUOTE_WIDTH: f32 = 520.0;
+const OPENING_FULL_SCREEN_QUOTE_WIDTH: f32 = 640.0;
+
 /// A loading quote and its attribution.
 fn opening_quote<'a, M: 'a>(quote: &Quote, alpha: f32, quote_width: f32) -> Column<'a, M> {
     use coincube_ui::font;
@@ -2801,25 +2813,26 @@ fn opening_quote<'a, M: 'a>(quote: &Quote, alpha: f32, quote_width: f32) -> Colu
             Container::new(
                 opening_words(
                     quote.localized_text().to_owned(),
-                    22.0,
+                    OPENING_QUOTE_SIZE,
                     font::REGULAR,
                     Tone::Ink,
                     alpha,
                 )
-                .line_height(1.5)
+                .line_height(OPENING_QUOTE_LINE_HEIGHT)
                 .align_x(iced::alignment::Horizontal::Center),
             )
             .max_width(quote_width),
         )
-        .push(Space::new().height(Length::Fixed(12.0)))
+        .push(Space::new().height(Length::Fixed(OPENING_QUOTE_AUTHOR_GAP)))
         .push(
             opening_words(
                 format!("— {}, {}", quote.author, quote.source),
-                13.0,
+                OPENING_QUOTE_AUTHOR_SIZE,
                 font::REGULAR,
                 Tone::Muted,
                 alpha,
             )
+            .line_height(OPENING_QUOTE_AUTHOR_LINE_HEIGHT)
             .align_x(iced::alignment::Horizontal::Center),
         )
 }
@@ -2830,21 +2843,20 @@ fn opening_quotes<'a, M: 'a>(
     alpha: f32,
     quote_width: f32,
 ) -> Element<'a, M> {
+    let layer = |quote: &Quote, alpha| {
+        Container::new(opening_quote::<M>(quote, alpha, quote_width))
+            .center_x(Length::Fill)
+            .center_y(Length::Fixed(OPENING_QUOTE_BOX))
+    };
     let Some((last, t)) = face.outgoing else {
-        return opening_quote(face.quote, alpha, quote_width).into();
+        return layer(face.quote, alpha).into();
     };
-    let incoming = opening_quote(face.quote, alpha * t, quote_width);
-    let outgoing = opening_quote(last, alpha * (1.0 - t), quote_width);
-    // The longer quote sizes the stack, and the shorter is centred over it,
-    // so neither is cut off mid-fade.
-    let (base, over) = if last.localized_text().len() > face.quote.localized_text().len() {
-        (outgoing, incoming)
-    } else {
-        (incoming, outgoing)
-    };
+    // Each layer centres its quote and author in the same reserved box.
     Stack::new()
-        .push(base)
-        .push(Container::new(over).center(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fixed(OPENING_QUOTE_BOX))
+        .push(layer(last, alpha * (1.0 - t)))
+        .push(layer(face.quote, alpha * t))
         .into()
 }
 
@@ -2992,9 +3004,18 @@ fn opening_face_content<'a, M: 'a>(
     alpha: f32,
     side: f32,
 ) -> Element<'a, M> {
-    let (heading, body) = opening_content(face, light, alpha, 520.0, opening_cube_size(side));
+    let (heading, body) = opening_content(
+        face,
+        light,
+        alpha,
+        OPENING_FLOOR_QUOTE_WIDTH,
+        opening_cube_size(side),
+    );
     let k = side / launcher_scene::OPEN_FACE_SIZE;
-    Container::new(opening_details(heading, body, 44.0 * k, 72.0 * k))
+    // Floor faces are at least 576 px: preserve the full quote column even
+    // when the face is too small for the usual scaled padding.
+    let horizontal = (72.0 * k).min((side - OPENING_FLOOR_QUOTE_WIDTH) / 2.0);
+    Container::new(opening_details(heading, body, 44.0 * k, horizontal))
         .width(Length::Fixed(side))
         .height(Length::Fixed(side))
         .into()
@@ -3058,8 +3079,13 @@ pub(crate) fn opening_full_screen<'a, M: 'a + 'static>(
     let alpha = opening.content(now);
     let scene = project_opening(&face.cube.name, face.cube.network);
     let stage = responsive(move |size: Size| {
-        let (heading, body) =
-            opening_content(&face, light, alpha, 640.0, opening_cube_size(size.height));
+        let (heading, body) = opening_content(
+            &face,
+            light,
+            alpha,
+            OPENING_FULL_SCREEN_QUOTE_WIDTH,
+            opening_cube_size(size.height),
+        );
         let top = (size.height * 0.09).min(64.0);
         Stack::new()
             .width(Length::Fill)
@@ -5686,6 +5712,166 @@ mod tests {
                         };
                         assert_opening_face_rendered(&face, language, mode, palette);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opening_face_status_stays_put_for_every_loading_quote() {
+        use super::super::launcher_opening::Stage;
+        use coincube_ui::locale::{render_in, Language};
+
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../coincube-ui/static/loading-quotes.json"
+        ))
+        .unwrap();
+        let quotes: Vec<Quote> = serde_json::from_value(catalog["quotes"].clone()).unwrap();
+        let quotes: Vec<_> = quotes
+            .iter()
+            .filter(|quote| quote.contexts.iter().any(|context| context == "loading"))
+            .collect();
+        assert!(!quotes.is_empty());
+        let cube = crate::app::settings::CubeSettings::new_with_raw_id(
+            "fixture".into(),
+            "Everyday".into(),
+            ChainId::Bitcoin,
+        );
+        for language in [Language::English, Language::Spanish] {
+            for (floor_side, size, box_width) in [
+                (Some(576.0), (576, 576), 520.0),
+                (Some(700.0), (700, 700), 556.0),
+                (None, (1024, 768), 928.0),
+            ] {
+                let width = if floor_side.is_some() { 520.0 } else { 640.0 };
+                let mut baseline: Option<(f32, f32)> = None;
+                let mut heights = Vec::new();
+                let inspect = |quote, outgoing| {
+                    let face = OpeningFace {
+                        cube: &cube,
+                        quote,
+                        outgoing,
+                        stage: Stage::StartingDaemon,
+                        stalled: false,
+                        reduced: false,
+                        cancel: || (),
+                        without_spark: || (),
+                    };
+                    let content = render_in(language, || match floor_side {
+                        Some(side) => opening_face_content(&face, false, 1.0, side),
+                        None => {
+                            let (heading, body) = opening_content(
+                                &face,
+                                false,
+                                1.0,
+                                640.0,
+                                opening_cube_size(size.1 as f32),
+                            );
+                            opening_details(heading, body, 64.0, 48.0)
+                        }
+                    });
+                    let at = format!(
+                        "opening-face-{}-{language:?}-{floor_side:?}-fade{}",
+                        quote.id,
+                        outgoing.is_some()
+                    );
+                    (
+                        capture::inspect_rendered_filled(
+                            &at,
+                            content,
+                            size,
+                            "dark",
+                            theme::Theme::dark(),
+                        ),
+                        at,
+                    )
+                };
+                let check = |shown: &capture::Inspection, at: &str, quote: &Quote| {
+                    render_in(language, || {
+                        // Measure without the box's height constraint so a
+                        // future overlong quote cannot pass by being clipped.
+                        // Only the quote text is capped at 520/640 px; the
+                        // attribution keeps the body's available width.
+                        let natural = capture::inspect_filled(
+                            at,
+                            opening_quote::<()>(quote, 1.0, width).into(),
+                            (box_width as u32, 768),
+                            "dark",
+                            theme::Theme::dark(),
+                            (box_width as u32, 768),
+                        );
+                        let said = natural
+                            .text_bounds(quote.localized_text())
+                            .unwrap_or_else(|| panic!("{}: missing quote", at));
+                        let attribution = format!("— {}, {}", quote.author, quote.source);
+                        let by = natural
+                            .text_bounds(&attribution)
+                            .unwrap_or_else(|| panic!("{}: missing author", at));
+                        for (words, expected) in
+                            [(quote.localized_text(), said), (&attribution, by)]
+                        {
+                            let actual = shown
+                                .text_bounds(words)
+                                .unwrap_or_else(|| panic!("{}: missing text {:?}", at, words));
+                            assert!(
+                                (actual.width - expected.width).abs() <= 0.5
+                                    && (actual.height - expected.height).abs() <= 0.5,
+                                "{}", format!("{at}: text changed size or was clipped: {actual:?}, natural {expected:?}")
+                            );
+                        }
+                        assert!(
+                            by.y + by.height - said.y <= 193.9 + 0.5,
+                            "{}",
+                            format!(
+                                "{at}: quote and author exceed five-line box: {said:?}, {by:?}"
+                            )
+                        );
+                        shown.assert_loader_quote_box(
+                            at,
+                            (quote.localized_text(), &attribution),
+                            Stage::StartingDaemon.text(),
+                            Size::new(box_width, 5.0 * 33.0 + 12.0 + 13.0 * 1.3),
+                            32.0,
+                        )
+                    })
+                };
+                for &quote in &quotes {
+                    let (shown, at) = inspect(quote, None);
+                    let (cube, status, height) = check(&shown, &at, quote);
+                    if let Some((expected_cube, expected_status)) = baseline {
+                        assert!(
+                            (cube - expected_cube).abs() <= 0.5,
+                            "{}",
+                            format!("{at}: Cube moved")
+                        );
+                        assert!(
+                            (status - expected_status).abs() <= 0.5,
+                            "{}",
+                            format!("{at}: status moved")
+                        );
+                    } else {
+                        baseline = Some((cube, status));
+                    }
+                    heights.push((height, quote));
+                }
+                heights.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let shortest = heights.first().unwrap().1;
+                let longest = heights.last().unwrap().1;
+                let (shown, at) = inspect(longest, Some((shortest, 0.5)));
+                for quote in [shortest, longest] {
+                    let at = format!("{at}-{}", quote.id);
+                    let (cube, status, _) = check(&shown, &at, quote);
+                    let (expected_cube, expected_status) = baseline.unwrap();
+                    assert!(
+                        (cube - expected_cube).abs() <= 0.5,
+                        "{}",
+                        format!("{at}: crossfade Cube moved")
+                    );
+                    assert!(
+                        (status - expected_status).abs() <= 0.5,
+                        "{}",
+                        format!("{at}: crossfade status moved")
+                    );
                 }
             }
         }
