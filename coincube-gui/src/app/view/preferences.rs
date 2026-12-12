@@ -324,7 +324,6 @@ fn worldview_panel_style(theme: &theme::Theme) -> container::Style {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Close,
     RetryLoad,
     OpenLogs,
     CopySupportSummary,
@@ -337,7 +336,6 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     FocusAction(Id),
-    SelectSection(Section),
     Change(PreferenceChange),
     ToggleComponentVersions,
     ToggleRegistrationRepair,
@@ -435,146 +433,8 @@ pub struct ViewModel<'a> {
     pub max_zoom: Option<Zoom>,
 }
 
-pub const CONTENT_SCROLL_ID: &str = "tenshu.preferences.content-scroll";
-
-/// Where every App preferences setting is stored (`.scope`).
 /// Width of the trailing tag column (`.row` third column).
 const TAG_COLUMN: f32 = 92.0;
-/// Reading width of a section (`.sec`).
-const READING_WIDTH: f32 = 700.0;
-
-pub fn view<'a>(page: &'a PreferencesPageState, model: ViewModel<'a>) -> Element<'a, Message> {
-    // `.shead`: 24px title over a 13px muted line, the 36px Close on the right.
-    let header = container(
-        Row::new()
-            .push(
-                Column::new()
-                    .push(
-                        iced::widget::text(CopyText::AppPreferences.get())
-                            .size(24)
-                            .line_height(iced::widget::text::LineHeight::Relative(1.25))
-                            .font(font::SEMIBOLD)
-                            .style(theme::design::text::ink),
-                    )
-                    .push(
-                        design_text::body(CopyText::PreferencesScopeDescription.get())
-                            .size(13)
-                            .style(theme::design::text::muted),
-                    )
-                    .spacing(2)
-                    .width(Length::Fill),
-            )
-            .push(
-                FocusableAction::new(
-                    "tenshu.preferences.close",
-                    centred(
-                        Row::new()
-                            .push(cross_icon().size(14).style(theme::design::text::ink))
-                            .push(design_text::label(CopyText::Close.get()))
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                    ),
-                    Message::FocusAction,
-                )
-                .height(Length::Fixed(36.0))
-                .padding(iced::Padding {
-                    left: 10.0,
-                    right: 12.0,
-                    ..iced::Padding::ZERO
-                })
-                .style(|theme, status| {
-                    theme::design::button::action(
-                        theme,
-                        status,
-                        ActionKind::Secondary,
-                        theme::design::button::ActionShape::Compact,
-                    )
-                })
-                .on_press(Message::Action(Action::Close)),
-            )
-            .spacing(16)
-            .align_y(Alignment::Center),
-    )
-    .padding(iced::Padding {
-        top: 18.0,
-        right: 24.0,
-        bottom: 18.0,
-        left: 28.0,
-    })
-    .width(Length::Fill);
-
-    // `.nav`: the six sections, then the note pinned to the bottom.
-    let sections = Section::ALL.map(|section| {
-        let icon = match section {
-            Section::Appearance => circle_half_icon(),
-            Section::Launcher => cube_outline_icon(),
-            Section::Balances => eye_outline_icon(),
-            Section::Developer => code_slash_icon(),
-            Section::Diagnostics => activity_icon(),
-            Section::About => tooltip_icon(),
-        };
-        segment(section.action_id(), section, section.label()).icon(icon)
-    });
-    let navigation = Column::new()
-        .push(
-            coincube_ui::component::design::nav_list(
-                sections,
-                Some(page.section),
-                Message::FocusAction,
-            )
-            .on_select(Message::SelectSection),
-        )
-        .push(iced::widget::Space::new().height(Length::Fill))
-        .push(
-            container(design_text::caption(CopyText::PreferencesScopeNote.get())).padding([0, 12]),
-        )
-        .height(Length::Fill);
-
-    let body = Row::new()
-        .push(
-            container(navigation)
-                .padding([16, 12])
-                .width(Length::Fixed(232.0))
-                .height(Length::Fill),
-        )
-        .push(vertical_rule())
-        .push(
-            iced::widget::scrollable(
-                container(container(section_content(page, model)).max_width(READING_WIDTH))
-                    .padding(iced::Padding {
-                        top: 28.0,
-                        right: 40.0,
-                        bottom: 40.0,
-                        left: 40.0,
-                    })
-                    .width(Length::Fill),
-            )
-            .id(CONTENT_SCROLL_ID)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .height(Length::Fill);
-
-    container(
-        Column::new()
-            .push(header)
-            .push(horizontal_rule())
-            .push(body)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true)
-    .style(sheet_style)
-    .into()
-}
-
-fn section_content<'a>(
-    page: &'a PreferencesPageState,
-    model: ViewModel<'a>,
-) -> Element<'a, Message> {
-    section_content_with_title(page.section.label(), page, model)
-}
 
 pub fn section_content_with_title<'a>(
     title: &'a str,
@@ -1635,11 +1495,6 @@ fn retry_hide_controls(enabled: bool) -> Element<'static, Message> {
         .into()
 }
 
-/// Centres a control's content on its fixed height.
-fn centred<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content).center_y(Length::Fill).into()
-}
-
 fn horizontal_rule<'a>() -> Element<'a, Message> {
     container(iced::widget::Space::new())
         .width(Length::Fill)
@@ -1654,26 +1509,6 @@ fn vertical_rule<'a>() -> Element<'a, Message> {
         .height(Length::Fill)
         .style(theme::design::control::divider)
         .into()
-}
-
-/// The sheet surface (`.sheet`): panel fill, 12px radius and the drop
-/// shadow; it floats, so it has no outline (`.sheet{border:0}`).
-fn sheet_style(theme: &theme::Theme) -> container::Style {
-    let shell = &theme.colors.shell;
-    container::Style {
-        text_color: Some(shell.ink),
-        background: Some(iced::Background::Color(shell.panel)),
-        border: iced::Border {
-            radius: 12.0.into(),
-            ..Default::default()
-        },
-        shadow: iced::Shadow {
-            color: shell.shadow,
-            offset: iced::Vector::new(0.0, 24.0),
-            blur_radius: 48.0,
-        },
-        ..Default::default()
-    }
 }
 
 /// The repair review and summary preview (`.review`): selected fill, 8px radius.
@@ -1700,14 +1535,19 @@ mod tests {
     };
     use iced::{keyboard, mouse, Event, Rectangle, Size};
 
-    /// `.sheet{border:0}`: the sheet floats on its shadow, without an outline.
-    #[test]
-    fn the_sheet_has_a_shadow_and_no_outline() {
-        for theme in [theme::Theme::dark(), theme::Theme::light()] {
-            let style = sheet_style(&theme);
-            assert_eq!(style.border.width, 0.0);
-            assert!(style.shadow.color.a > 0.0 && style.shadow.blur_radius > 0.0);
-        }
+    fn test_section_view<'a>(
+        page: &'a PreferencesPageState,
+        model: ViewModel<'a>,
+    ) -> Element<'a, Message> {
+        let title = match page.section {
+            Section::Appearance => CopyText::Appearance.get(),
+            Section::Launcher => CopyText::Launcher.get(),
+            Section::Balances => CopyText::Balances.get(),
+            Section::Developer => CopyText::Developer.get(),
+            Section::Diagnostics => CopyText::Diagnostics.get(),
+            Section::About => CopyText::About.get(),
+        };
+        section_content_with_title(title, page, model)
     }
 
     fn renderer() -> iced::Renderer {
@@ -1822,7 +1662,7 @@ mod tests {
             section,
             ..Default::default()
         };
-        let mut element = view(&page, model);
+        let mut element = test_section_view(&page, model);
         let mut tree = Tree::new(element.as_widget());
         let renderer = renderer();
         let size = Size::new(1024.0, 768.0);
@@ -1925,7 +1765,7 @@ mod tests {
             };
             let shown = capture::inspect_filled(
                 "worldview-voice-appearance",
-                view(&page, model),
+                test_section_view(&page, model),
                 (1024, 768),
                 "dark",
                 theme::Theme::dark(),
@@ -1995,7 +1835,7 @@ mod tests {
             };
             let shown = capture::inspect_filled(
                 &format!("worldview-panel-{mode:?}"),
-                view(&page, model),
+                test_section_view(&page, model),
                 (1024, 1100),
                 "dark",
                 theme::Theme::dark(),
@@ -2019,7 +1859,7 @@ mod tests {
         };
         let shown = capture::inspect_filled(
             "worldview-panel-no-blake2b",
-            view(&page, model),
+            test_section_view(&page, model),
             (1024, 1100),
             "dark",
             theme::Theme::dark(),
@@ -2056,14 +1896,14 @@ mod tests {
                 let result = coincube_ui::locale::render_in(Language::Spanish, || {
                     capture::inspect_filled(
                         &format!("spanish-preferences-{worldview:?}"),
-                        view(&page, model),
+                        test_section_view(&page, model),
                         (1024, 768),
                         appearance,
                         theme,
                         (1024, 768),
                     )
                 });
-                assert!(result.contains("Preferencias de la aplicación"));
+                assert!(result.contains("Apariencia"));
                 assert!(result.contains("Idioma"));
                 assert!(result.contains("Español"));
                 assert!(result.contains(tagline));
@@ -2096,7 +1936,7 @@ mod tests {
             for (appearance, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
                 let mounted = capture::inspect_filled(
                     &format!("appearance-no-artwork-{worldview:?}"),
-                    view(&page, model),
+                    test_section_view(&page, model),
                     (1024, 768),
                     appearance,
                     theme.with_worldview(worldview),
@@ -2536,7 +2376,7 @@ mod tests {
         ] {
             let mounted = crate::app::view::shared::landing::capture::inspect(
                 scenario,
-                view(&page, presented),
+                test_section_view(&page, presented),
                 (1440, 900),
                 "dark",
                 coincube_ui::theme::Theme::dark(),
@@ -2548,22 +2388,12 @@ mod tests {
     }
 
     #[test]
-    fn close_section_and_disclosure_actions_are_keyboard_targets() {
+    fn disclosure_actions_are_keyboard_targets() {
         let model = ViewModel {
             saved: Some(DevicePreferences::default()),
             ..Default::default()
         };
         for (section, id, expected) in [
-            (
-                Section::Appearance,
-                "tenshu.preferences.close",
-                Message::Action(Action::Close),
-            ),
-            (
-                Section::Appearance,
-                Section::About.action_id(),
-                Message::SelectSection(Section::About),
-            ),
             (
                 Section::Diagnostics,
                 "tenshu.preferences.repair-details",

@@ -1,4 +1,4 @@
-//! Settings › Backup › Advanced › Vault descriptor: an intro with its
+//! Settings › Cube › Backup & protection › Advanced › Vault descriptor: an intro with its
 //! warning, then the descriptor with Copy and "Save descriptor file…".
 //!
 //! With the recovery phrase, the descriptor is the second backup path. It

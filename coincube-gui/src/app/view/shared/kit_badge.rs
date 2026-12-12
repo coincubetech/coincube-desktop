@@ -1,5 +1,5 @@
 //! The Recovery Kit badge as drawn: one status word with its glyph, the same
-//! in the Launcher and in Settings › Backup.
+//! in the Launcher and in Settings › Cube › Backup & protection.
 
 use coincube_ui::component::design::{self, Tone};
 use coincube_ui::component::tooltip::tooltip_custom;

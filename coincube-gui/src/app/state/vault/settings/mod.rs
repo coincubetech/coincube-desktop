@@ -73,6 +73,78 @@ impl SettingsState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    pub(crate) fn node_escape_confirm_intent(&self) -> Option<view::Message> {
+        self.setting
+            .as_ref()?
+            .as_any()?
+            .downcast_ref::<BitcoindSettingsState>()?
+            .escape_confirm_intent()
+    }
+
+    pub(crate) fn mobile_escape_confirm_intent(&self) -> Option<view::Message> {
+        self.setting
+            .as_ref()?
+            .as_any()?
+            .downcast_ref::<LocalSigningState>()?
+            .escape_confirm_intent()
+    }
+
+    pub(crate) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        let any = self.setting.as_ref()?.as_any()?;
+        if let Some(wallet) = any.downcast_ref::<WalletSettingsState>() {
+            return wallet.active_own_screen_flow();
+        }
+        if let Some(ie) = any.downcast_ref::<ImportExportSettingsState>() {
+            return ie.active_own_screen_flow();
+        }
+        None
+    }
+
+    pub(crate) fn wrap_own_screen_overlay<'a>(
+        &'a self,
+        base: Element<'a, view::Message>,
+    ) -> Element<'a, view::Message> {
+        let Some(any) = self.setting.as_ref().and_then(|s| s.as_any()) else {
+            return base;
+        };
+        if let Some(wallet) = any.downcast_ref::<WalletSettingsState>() {
+            return wallet.wrap_own_screen_overlay(base);
+        }
+        if let Some(ie) = any.downcast_ref::<ImportExportSettingsState>() {
+            return ie.wrap_own_screen_overlay(base);
+        }
+        base
+    }
+
+    pub(crate) fn own_screen_escape_intent(&self) -> Option<view::Message> {
+        let any = self.setting.as_ref()?.as_any()?;
+        if let Some(wallet) = any.downcast_ref::<WalletSettingsState>() {
+            return wallet.escape_intent();
+        }
+        if let Some(ie) = any.downcast_ref::<ImportExportSettingsState>() {
+            return ie.escape_intent();
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bitcoind_mut_for_tests(&mut self) -> Option<&mut BitcoindSettingsState> {
+        self.setting
+            .as_mut()?
+            .as_any_mut()?
+            .downcast_mut::<BitcoindSettingsState>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_signing_mut_for_tests(&mut self) -> Option<&mut LocalSigningState> {
+        self.setting
+            .as_mut()?
+            .as_any_mut()?
+            .downcast_mut::<LocalSigningState>()
+    }
 }
 
 impl State for SettingsState {
@@ -83,13 +155,36 @@ impl State for SettingsState {
         message: Message,
     ) -> Task<Message> {
         // A device registration started in Wallet settings finishes there,
-        // and its dialog still closes, even if the daemon stopped while the
-        // device answered.
+        // and its dialog or inline confirm still closes, even if the daemon
+        // stopped while it was open.
         if matches!(
             message,
             Message::DeviceRegistered { .. }
                 | Message::WalletUpdated(_)
                 | Message::View(view::Message::Close)
+                | Message::View(view::Message::ImportExport(
+                    ImportExportMessage::Close
+                        | ImportExportMessage::Path(None)
+                        | ImportExportMessage::UserStop
+                        | ImportExportMessage::TimedOut
+                ))
+                | Message::View(view::Message::Settings(
+                    view::SettingsMessage::CancelDescriptorCopy
+                        | view::SettingsMessage::CancelPlaintextDescriptorExport
+                        | view::SettingsMessage::ImportExport(
+                            ImportExportMessage::Close
+                                | ImportExportMessage::Path(None)
+                                | ImportExportMessage::UserStop
+                                | ImportExportMessage::TimedOut
+                        )
+                        | view::SettingsMessage::NodeSettings(
+                            view::NodeSettingsMessage::CancelFlavorSwitch
+                                | view::NodeSettingsMessage::CancelSwitchDiscardingScan
+                        )
+                        | view::SettingsMessage::LocalSigning(
+                            view::LocalSigningMessage::CancelRemovePhone
+                        )
+                ))
         ) {
             if let Message::WalletUpdated(Ok(wallet)) = &message {
                 self.wallet = wallet.clone();
@@ -172,6 +267,12 @@ impl State for SettingsState {
             setting.view(menu, cache)
         } else {
             view::vault::settings::list(menu, cache)
+        }
+    }
+
+    fn interrupt(&mut self) {
+        if let Some(setting) = &mut self.setting {
+            setting.interrupt();
         }
     }
 
@@ -277,9 +378,61 @@ impl ImportExportSettingsState {
         }
         Task::none()
     }
+
+    pub(super) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        (self.plaintext_export_review || self.modal.is_some())
+            .then_some(crate::gui::settings_sheet::OwnScreenFlow::VaultImportExport)
+    }
+
+    pub(super) fn wrap_own_screen_overlay<'a>(
+        &'a self,
+        base: Element<'a, view::Message>,
+    ) -> Element<'a, view::Message> {
+        if self.plaintext_export_review {
+            return coincube_ui::widget::modal::Modal::new(
+                base,
+                view::vault::settings::plaintext_export_review(),
+            )
+            .on_blur(Some(view::Message::Settings(
+                view::SettingsMessage::CancelPlaintextDescriptorExport,
+            )))
+            .into();
+        }
+        if let Some(modal) = &self.modal {
+            modal.view(base)
+        } else {
+            base
+        }
+    }
+
+    pub(super) fn escape_intent(&self) -> Option<view::Message> {
+        if self.plaintext_export_review {
+            return Some(view::Message::Settings(
+                view::SettingsMessage::CancelPlaintextDescriptorExport,
+            ));
+        }
+        if self.modal.as_ref().is_some_and(VaultExportModal::can_close) {
+            return Some(view::Message::ImportExport(ImportExportMessage::Close));
+        }
+        None
+    }
 }
 
 impl State for ImportExportSettingsState {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn interrupt(&mut self) {
+        self.plaintext_export_review = false;
+        if let Some(modal) = &mut self.modal {
+            modal.stop(crate::export::ImportExportState::Aborted);
+        }
+        self.modal = None;
+    }
+
     fn view<'a>(&'a self, menu: &'a Menu, cache: &'a Cache) -> Element<'a, view::Message> {
         let content =
             view::vault::settings::import_export(menu, cache, self.wallet.supports_inheritance());
@@ -319,6 +472,44 @@ impl State for ImportExportSettingsState {
         cache: &Cache,
         message: Message,
     ) -> Task<Message> {
+        match message {
+            Message::View(view::Message::Settings(
+                view::SettingsMessage::CancelPlaintextDescriptorExport,
+            )) => {
+                self.plaintext_export_review = false;
+                return Task::none();
+            }
+            Message::View(view::Message::ImportExport(
+                ImportExportMessage::Close | ImportExportMessage::Path(None),
+            ))
+            | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(
+                ImportExportMessage::Close | ImportExportMessage::Path(None),
+            ))) => {
+                if let Some(modal) = &mut self.modal {
+                    modal.stop(crate::export::ImportExportState::Aborted);
+                }
+                self.modal = None;
+                return Task::none();
+            }
+            Message::View(view::Message::ImportExport(
+                m @ (ImportExportMessage::UserStop | ImportExportMessage::TimedOut),
+            ))
+            | Message::View(view::Message::Settings(view::SettingsMessage::ImportExport(
+                m @ (ImportExportMessage::UserStop | ImportExportMessage::TimedOut),
+            ))) => {
+                if let Some(modal) = self.modal.as_mut() {
+                    return modal.update(m);
+                }
+                return Task::none();
+            }
+            Message::View(view::Message::Close) => {
+                if self.modal.as_ref().is_some_and(VaultExportModal::can_close) {
+                    self.modal = None;
+                }
+                return Task::none();
+            }
+            _ => {}
+        }
         let Some(daemon) = daemon else {
             tracing::warn!("ImportExportSettingsState::update called without daemon");
             return Task::none();
@@ -330,15 +521,6 @@ impl State for ImportExportSettingsState {
                 self.plaintext_export_review =
                     self.modal.is_none() && self.wallet.inheritance_descriptor().is_some();
                 return Task::none();
-            }
-            Message::View(view::Message::Settings(
-                view::SettingsMessage::CancelPlaintextDescriptorExport,
-            )) => {
-                self.plaintext_export_review = false;
-                return Task::none();
-            }
-            Message::View(view::Message::ImportExport(ImportExportMessage::Close)) => {
-                self.modal = None;
             }
             Message::View(view::Message::ImportExport(m)) => {
                 if let ImportExportMessage::UpdateAliases(aliases) = m {

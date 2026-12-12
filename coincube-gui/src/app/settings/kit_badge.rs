@@ -2,7 +2,7 @@
 //! saved as a file.
 //!
 //! [`kit_badge`] is the one rule. The Launcher feeds it from `settings.json`
-//! alone ([`CubeSettings::recovery_kit_facts`]); Settings › Backup feeds it
+//! alone ([`CubeSettings::recovery_kit_facts`]); Settings › Cube › Backup & protection feeds it
 //! from Connect's status and the live Vault descriptor when it has them. Both
 //! read the answer through [`KitBadge`], so they use the same words, and
 //! both read this device's own record through [`DeviceKitRecord`], so they
@@ -171,7 +171,7 @@ pub enum KitTone {
     Muted,
 }
 
-/// The one action Settings › Backup offers for a badge.
+/// The one action Settings › Cube › Backup & protection offers for a badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KitAction {
     Create,
@@ -360,7 +360,7 @@ impl DeviceKitRecord<'_> {
 }
 
 impl KitFacts {
-    /// The one line under the Recovery Kit label in Settings › Backup.
+    /// The one line under the Recovery Kit label in Settings › Cube › Backup & protection.
     pub fn settings_line(&self) -> Option<&'static str> {
         kit_badge(*self).settings_line(self.has_vault && !self.descriptor_without_seed)
     }
@@ -420,7 +420,7 @@ impl KitBadge {
         )
     }
 
-    /// The one line under the Recovery Kit label in Settings › Backup.
+    /// The one line under the Recovery Kit label in Settings › Cube › Backup & protection.
     /// `descriptor_needed` only chooses between the two No kit lines: the
     /// Cube has a Vault, and no copy holds its descriptor.
     pub fn settings_line(self, descriptor_needed: bool) -> Option<&'static str> {

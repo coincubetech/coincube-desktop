@@ -2,7 +2,6 @@ pub mod about;
 pub mod advanced;
 pub mod backup;
 pub mod connections;
-pub mod frame;
 pub mod general;
 pub mod install_stats;
 pub mod local_signing;

@@ -137,6 +137,13 @@ impl SparkSettingsView {
     /// The Stable Balance group on Balances & conversion. The panel adds
     /// the nickname beneath it.
     pub fn render<'a>(self) -> Element<'a, Message> {
+        self.render_with_confirm(false)
+    }
+
+    /// The Stable Balance group on Balances & conversion, with the inline
+    /// "Turn off auto-convert?" confirmation mounted directly under the
+    /// Auto-convert row when `confirm_off` is true.
+    pub fn render_with_confirm<'a>(self, confirm_off: bool) -> Element<'a, Message> {
         if matches!(self.status, SparkSettingsStatus::Unavailable) {
             return page::group(
                 localized_copy("Spark isn't available"),
@@ -156,6 +163,7 @@ impl SparkSettingsView {
                 self.stable_balance_saving,
                 bridge_reachable,
                 self.auto_convert.as_ref(),
+                confirm_off,
             ))
             .push(conversion_group(self.swap_available))
             .into()
@@ -244,6 +252,7 @@ fn stable_balance_group<'a>(
     saving: bool,
     spark_available: bool,
     auto_convert: Option<&coincube_spark_protocol::AutoConvertState>,
+    confirm_off: bool,
 ) -> Element<'a, Message> {
     use coincube_spark_protocol::AutoConvertBreaker;
     let toggle_state = stable_balance_toggle_state(active, saving, spark_available);
@@ -310,11 +319,16 @@ fn stable_balance_group<'a>(
             None,
         ));
     }
+    let mut rows: Vec<Element<'a, Message>> = vec![auto.into()];
+    if confirm_off {
+        rows.push(turn_off_dialog());
+    }
+    rows.push(pay_from.into());
     column
         .push(page::group(
             localized_copy("US dollar balance (USDB)"),
             None,
-            page::rows([auto.into(), pay_from.into()]),
+            page::rows(rows),
         ))
         .into()
 }
@@ -356,47 +370,47 @@ fn conversion_group<'a>(swap_available: bool) -> Element<'a, Message> {
     page::group(localized_copy("Conversion"), None, page::rows(rows))
 }
 
-/// "Turn off auto-convert?", over the page.
+/// Inline confirmation shown under the Auto-convert row before turning it off.
 pub fn turn_off_dialog<'a>() -> Element<'a, Message> {
-    use coincube_ui::component::design::{ActionButton, ActionKind};
-    use coincube_ui::component::text::{h4_bold, p1_regular};
-    Container::new(
-        Column::new()
-            .spacing(16)
-            .push(h4_bold(localized_copy("Turn off auto-convert?")))
-            .push(p1_regular(TURN_OFF_COPY))
-            .push(
-                Row::new()
-                    .spacing(12)
-                    .push(Space::new().width(Length::Fill))
-                    .push(
-                        ActionButton::new(
-                            iced::advanced::widget::Id::new(KEEP_AUTO_CONVERT_ID),
-                            localized_copy("Keep auto-convert"),
-                            ActionKind::Secondary,
-                            Message::FocusAction,
-                        )
-                        .on_press(Message::SparkSettings(
-                            SparkSettingsMessage::AutoConvertOffCancelled,
-                        )),
+    use coincube_ui::component::design::{ActionButton, ActionKind, Tone};
+    use coincube_ui::component::text::{text, Text};
+    let copy = Column::new()
+        .spacing(6)
+        .push(
+            text(localized_copy("Turn off auto-convert?"))
+                .bold()
+                .size(14),
+        )
+        .push(page::muted(localized_copy(TURN_OFF_COPY)))
+        .push(
+            Row::new()
+                .spacing(8)
+                .push(
+                    ActionButton::new(
+                        iced::advanced::widget::Id::new(KEEP_AUTO_CONVERT_ID),
+                        localized_copy("Keep auto-convert"),
+                        ActionKind::Secondary,
+                        Message::FocusAction,
                     )
-                    .push(
-                        ActionButton::new(
-                            iced::advanced::widget::Id::new(TURN_OFF_AUTO_CONVERT_ID),
-                            localized_copy("Turn off"),
-                            ActionKind::Primary,
-                            Message::FocusAction,
-                        )
-                        .on_press(Message::SparkSettings(
-                            SparkSettingsMessage::StableBalanceToggled(false),
-                        )),
-                    ),
-            ),
-    )
-    .padding(24)
-    .max_width(480)
-    .style(coincube_ui::theme::card::modal)
-    .into()
+                    .compact()
+                    .on_press(Message::SparkSettings(
+                        SparkSettingsMessage::AutoConvertOffCancelled,
+                    )),
+                )
+                .push(
+                    ActionButton::new(
+                        iced::advanced::widget::Id::new(TURN_OFF_AUTO_CONVERT_ID),
+                        localized_copy("Turn off"),
+                        ActionKind::Primary,
+                        Message::FocusAction,
+                    )
+                    .compact()
+                    .on_press(Message::SparkSettings(
+                        SparkSettingsMessage::StableBalanceToggled(false),
+                    )),
+                ),
+        );
+    page::note(Tone::Warn, copy, None)
 }
 
 #[derive(Debug, PartialEq, Eq)]

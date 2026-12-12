@@ -48,7 +48,6 @@ pub const LAUNCHER_RETURN_ID: &str = "tenshu.launcher.return";
 pub const CUBE_SWITCHER_ID: &str = "tenshu.cube.switcher";
 pub const CUBE_LOCK_ID: &str = "tenshu.cube.lock.ask";
 pub const CUBE_LOCK_CANCEL_ID: &str = "tenshu.cube.lock.cancel";
-pub const SETTINGS_ID: &str = "tenshu.shell.settings";
 /// The Connect control. One id in every state, so a status change while it
 /// has focus keeps focus on it.
 pub const CONNECTION_ID: &str = "tenshu.connect.status";
@@ -681,7 +680,6 @@ fn nav_row_focus_id(key: &str, message: &Option<Message>, nested: bool) -> Strin
     } else {
         match key {
             "Lock Cube" => CUBE_LOCK_ID.to_owned(),
-            "Settings" => SETTINGS_ID.to_owned(),
             "All Cubes" => "tenshu.launcher.all-cubes".to_owned(),
             _ => format!("tenshu.shell.nav.{key}"),
         }
@@ -942,7 +940,7 @@ fn backup_attention<'a>(label: &'static str) -> Element<'a, Message> {
     .padding(iced::Padding {
         top: 0.0,
         right: 10.0,
-        bottom: 4.0,
+        bottom: 10.0,
         left: 10.0,
     })
     .into()
@@ -1072,25 +1070,10 @@ pub fn sidebar<'a>(menu: &Menu, ctx: &NavContext<'a>, state: ShellState) -> Elem
     // than the focus ring's 4px outer extent at its first and last actions.
     let mut middle: Column<Message> = Column::new().spacing(4).padding([6, 10]);
     middle = middle.push(section(localized_copy("Wallets")));
-    // Settings scoped to a wallet highlights Settings, not the wallet.
+    // Settings scoped to a wallet does not highlight the wallet row.
     let settings_active = is_settings(menu);
     middle = append_wallet_rows(middle, menu, ctx, settings_active);
     middle = append_marketplace_rows(middle, menu, ctx);
-
-    // No rule above Settings: the foot keeps its inset and Settings its place
-    // at the bottom; the middle group takes the 9px the line and its gap used.
-    let foot = column![container(nav_row(
-        "Settings",
-        Some(NavIcon::Glyph(glyph::GEAR)),
-        settings_active,
-        Some(Message::Menu(Menu::Cube(CubeSubMenu::Settings(
-            CubeSettingsOption::General
-        )))),
-        false,
-        None
-    ))
-    .id("cube-sidebar-settings"),]
-    .padding([8, 10]);
 
     let mut sidebar: Column<Message> = Column::new()
         .push(identity(ctx))
@@ -1113,8 +1096,7 @@ pub fn sidebar<'a>(menu: &Menu, ctx: &NavContext<'a>, state: ShellState) -> Elem
     sidebar = sidebar
         .push(top)
         .push(scrollable(middle).id(MIDDLE_SCROLL_ID).height(Length::Fill))
-        .push_maybe(state.backup_attention.map(backup_attention))
-        .push(foot);
+        .push_maybe(state.backup_attention.map(backup_attention));
     // `.side { border-right: 1px solid var(--rule) }`: the rail's one edge,
     // painted over the rail's fill as a CSS border is.
     container(
