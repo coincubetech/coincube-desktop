@@ -1178,36 +1178,62 @@ pub(super) fn ghost_details_svg(network: ChainId, light: bool, text: GhostText<'
         "<text x=\"28\" y=\"141\" font-size=\"13\" fill=\"{muted}\">Where</text><text x=\"124\" y=\"141\" font-size=\"14\" fill=\"{muted}\">In Connect, not on this device</text><text x=\"28\" y=\"173\" font-size=\"13\" fill=\"{muted}\">Recovery</text><text x=\"124\" y=\"173\" font-size=\"14\" fill=\"{tone}\">{}</text>",
         xml_text(&backup)
     );
-    append_ghost_primary_action(&mut svg, text.restorable, light, &ink, line, accent);
+    append_ghost_primary_action(
+        &mut svg,
+        network,
+        text.restorable,
+        light,
+        &ink,
+        line,
+        accent,
+    );
     svg
 }
 
 fn append_ghost_primary_action(
     svg: &mut String,
+    network: ChainId,
     restorable: bool,
     light: bool,
     ink: &str,
     line: &str,
     accent: &str,
 ) {
-    let primary = if restorable {
+    let filled_primary = restorable || !network.is_blake2b();
+    let has_secondary_phrase = !restorable && !network.is_blake2b();
+    let primary = coincube_ui::locale::copy(if restorable {
         "Restore to this device"
+    } else if !network.is_blake2b() {
+        "Restore from .cubekit file…"
     } else {
         "Import with recovery phrase…"
-    };
+    });
     let width = primary.chars().count() as f32 * 7.6 + 32.0;
-    let (fill, label) = if restorable {
+    let (fill, label) = if filled_primary {
         (accent, if light { "#ffffff" } else { "#201407" })
     } else {
         ("none", ink)
     };
+    let primary_y = if has_secondary_phrase { 290.5 } else { 334.5 };
     let _ = write!(
         svg,
-        "<rect x=\"28.5\" y=\"334.5\" width=\"{width:.1}\" height=\"35\" rx=\"8\" fill=\"{fill}\" stroke=\"{}\"/><text x=\"{:.1}\" y=\"357\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"500\" fill=\"{label}\">{}</text></svg>",
-        if restorable { accent } else { line },
+        "<rect x=\"28.5\" y=\"{primary_y:.1}\" width=\"{width:.1}\" height=\"35\" rx=\"8\" fill=\"{fill}\" stroke=\"{}\"/><text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"500\" fill=\"{label}\">{}</text>",
+        if filled_primary { accent } else { line },
         28.5 + width / 2.0,
+        primary_y + 22.5,
         xml_text(primary)
     );
+    if has_secondary_phrase {
+        let secondary = coincube_ui::locale::copy("Import with recovery phrase…");
+        let secondary_width = secondary.chars().count() as f32 * 7.6 + 32.0;
+        let _ = write!(
+            svg,
+            "<rect x=\"28.5\" y=\"334.5\" width=\"{secondary_width:.1}\" height=\"35\" rx=\"8\" fill=\"none\" stroke=\"{line}\"/><text x=\"{:.1}\" y=\"357\" text-anchor=\"middle\" font-size=\"14\" font-weight=\"500\" fill=\"{ink}\">{}</text>",
+            28.5 + secondary_width / 2.0,
+            xml_text(secondary)
+        );
+    }
+    svg.push_str("</svg>");
 }
 
 /// A Cube's mark in its chosen style as an SVG group, `size` px square
@@ -1767,12 +1793,25 @@ mod tests {
 
     #[test]
     fn ghost_details_snapshot_escapes_its_name_and_names_its_action() {
-        for (restorable, action) in [
-            (true, "Restore to this device"),
-            (false, "Import with recovery phrase…"),
+        use coincube_ui::locale::{render_in, Language};
+        for (chain, restorable, actions) in [
+            (ChainId::Bitcoin, true, &["Restore to this device"][..]),
+            (
+                ChainId::Bitcoin,
+                false,
+                &[
+                    "Restore from .cubekit file…",
+                    "Import with recovery phrase…",
+                ][..],
+            ),
+            (
+                ChainId::BitcoinBlake2b,
+                false,
+                &["Import with recovery phrase…"][..],
+            ),
         ] {
             let svg = ghost_details_svg(
-                ChainId::Bitcoin,
+                chain,
                 false,
                 GhostText {
                     mark: None,
@@ -1782,8 +1821,36 @@ mod tests {
                     restorable,
                 },
             );
-            assert!(svg.contains("Old &lt;laptop&gt;") && svg.contains(action));
+            assert!(svg.contains("Old &lt;laptop&gt;"));
+            for action in actions {
+                assert!(svg.contains(action), "missing {:?} in {}", action, svg);
+            }
             assert!(svg.contains("In Connect, not on this device"));
         }
+
+        // Spanish rendering localizes both the primary and secondary ghost action labels.
+        let es_svg = render_in(Language::Spanish, || {
+            ghost_details_svg(
+                ChainId::Bitcoin,
+                false,
+                GhostText {
+                    mark: None,
+                    mark_style: Default::default(),
+                    name: "Cube",
+                    backup: "Sin Kit de recuperación en Connect",
+                    restorable: false,
+                },
+            )
+        });
+        assert!(
+            es_svg.contains("Restaurar desde archivo .cubekit…"),
+            "{}",
+            es_svg
+        );
+        assert!(
+            es_svg.contains("Importar con frase de recuperación…"),
+            "{}",
+            es_svg
+        );
     }
 }

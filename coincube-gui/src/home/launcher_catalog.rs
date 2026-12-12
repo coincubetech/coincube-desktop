@@ -1245,6 +1245,9 @@ pub(super) fn open_id(key: &CubeCatalogKey) -> Id {
 pub(super) fn details_open_id(key: &CubeCatalogKey) -> Id {
     local_action_id("details-open", key)
 }
+pub(super) fn details_phrase_id(key: &CubeCatalogKey) -> Id {
+    local_action_id("details-phrase", key)
+}
 pub(super) fn rename_id(key: &CubeCatalogKey) -> Id {
     local_action_id("rename", key)
 }
@@ -3972,6 +3975,10 @@ pub(crate) mod tests {
             let floor = || super::super::launcher_presenter::floor_body(&home);
             assert!(matches!(
                 activate_once(floor(), details_open_id(&ghost(&home, "nokit")), pointer),
+                ViewMessage::RestoreGhostFromKitFile(uuid) if uuid == "nokit"
+            ));
+            assert!(matches!(
+                activate_once(floor(), details_phrase_id(&ghost(&home, "nokit")), pointer),
                 ViewMessage::ImportGhostWithPhrase(uuid) if uuid == "nokit"
             ));
             assert!(matches!(

@@ -107,13 +107,21 @@ impl Home {
     pub(super) fn update_restore_kit_file(&mut self, message: KitFileMessage) -> Task<Message> {
         match message {
             KitFileMessage::Show => {
+                let leaving_phrase = self.showing_local_restore();
                 if self.creating_cube
                     || self.kit_file_restore_reason().is_some()
                     || !self.can_start_kit_file_restore()
-                    || !matches!(self.state, State::Cubes { .. } | State::NoCube { .. })
+                    || !(leaving_phrase
+                        || matches!(self.state, State::Cubes { .. } | State::NoCube { .. }))
                 {
                     return Task::none();
                 }
+                let reload = if leaving_phrase {
+                    self.close_local_restore_to_hub();
+                    self.reload()
+                } else {
+                    Task::none()
+                };
                 self.catalog.dismiss_popovers();
                 self.pending_bitcoin_import = None;
                 self.restore_hub = true;
@@ -125,7 +133,7 @@ impl Home {
                     *create_cube = true;
                 }
                 self.error = None;
-                Task::none()
+                reload
             }
             KitFileMessage::Choose => {
                 let Some(pick) = &mut self.restore_kit_file else {

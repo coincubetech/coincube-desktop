@@ -47,13 +47,17 @@ pub(crate) fn stepper<'a, M: 'a>(steps: &[&'static str], active: usize) -> Eleme
                         .spacing(13)
                         .align_y(Alignment::Center)
                         .push(number)
-                        .push(p2_regular(*label).size(13).style(move |theme| {
-                            if current || done {
-                                theme::text::primary(theme)
-                            } else {
-                                theme::text::secondary(theme)
-                            }
-                        })),
+                        .push(
+                            p2_regular(localized_copy(label))
+                                .size(13)
+                                .style(move |theme| {
+                                    if current || done {
+                                        theme::text::primary(theme)
+                                    } else {
+                                        theme::text::secondary(theme)
+                                    }
+                                }),
+                        ),
                 );
                 if index + 1 < steps.len() {
                     row.push(rule(20.0, 1.0))
