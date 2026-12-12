@@ -557,9 +557,22 @@ pub struct Home {
     pending_cube_id: Option<uuid::Uuid>,
     /// The ghost a recovery-phrase import was started from, if any.
     ghost_import: Option<GhostImport>,
+    /// True only after Step 1 verified the recovery phrase against the ghost's
+    /// registered `encryption_pubkey` (`ghost_import_identity` returned `Ok(Some(_))`).
+    /// When `false`, Connect has no registered key on file for this ghost, so
+    /// submit will restore as a new Cube rather than reclaiming the registration.
+    ghost_phrase_matched: bool,
     /// A ghost import's write in flight: the reclaimed ID and the account
     /// it was listed under.
     ghost_claim: Option<(String, Option<u32>)>,
+    /// True while leaving local phrase restore left an interim `State::NoCube`
+    /// awaiting `reload()`'s datadir probe. Until that probe settles, this
+    /// device's local Cube count for `self.network` is unknown (not zero), and
+    /// slot-consuming creation stays blocked.
+    local_count_pending: bool,
+    /// True when the pending local-Cube reload above failed, so the Create
+    /// footer offers Retry alongside the error.
+    local_count_reload_failed: bool,
     recovery_words: Box<[zeroize::Zeroizing<String>; 12]>,
     recovery_active_index: Option<usize>,
     /// Which step of the 2-step recovery-phrase restore flow is showing:
@@ -813,7 +826,10 @@ impl Home {
                 creating_cube: false,
                 pending_cube_id: None,
                 ghost_import: None,
+                ghost_phrase_matched: false,
                 ghost_claim: None,
+                local_count_pending: false,
+                local_count_reload_failed: false,
                 recovery_words: Default::default(),
                 recovery_active_index: None,
                 recovery_step: RecoveryStep::Phrase,
@@ -1013,7 +1029,8 @@ impl Home {
     fn checked_local_cubes(&self, chain: ChainId) -> Option<&[CubeSettings]> {
         match &self.state {
             State::Cubes { cubes, source, .. } if *source == chain => Some(cubes),
-            State::NoCube { .. } if chain == self.network => Some(&[]),
+            State::NoCube { .. } if chain == self.network && !self.local_count_pending => Some(&[]),
+            _ if self.local_count_pending && chain == self.network => None,
             _ if self.network_catalog_unread.contains(&chain) => None,
             _ => self
                 .network_catalog
@@ -1728,7 +1745,15 @@ impl Home {
             return Task::none();
         }
         match message {
-            Message::View(ViewMessage::Check) => self.on_focus(),
+            Message::View(ViewMessage::Check) => {
+                if self.local_count_pending {
+                    self.local_count_reload_failed = false;
+                    self.error = None;
+                    self.reload()
+                } else {
+                    self.on_focus()
+                }
+            }
             Message::View(ViewMessage::ImportWallet) => {
                 let datadir_path = self.datadir_path.clone();
                 let network = self.network;
@@ -1857,6 +1882,7 @@ impl Home {
                 self.restore_kit_file = None;
                 self.pending_bitcoin_import = None;
                 self.error = None;
+                self.ghost_phrase_matched = false;
                 self.local_restore = false;
                 self.local_restore_ids = None;
                 self.restore_phrase_error = None;
@@ -2414,6 +2440,7 @@ impl Home {
                             | DeleteCubeMessage::DaemonStopped(_)
                             | DeleteCubeMessage::PinInput(_)
                             | DeleteCubeMessage::PasskeyChecked { .. }
+                            | DeleteCubeMessage::ConnectKitStatusLoaded { .. }
                             | DeleteCubeMessage::ShowRemoteModal(_)
                             | DeleteCubeMessage::CloseRemoteModal
                             | DeleteCubeMessage::RemoteNameInput(_)
@@ -2445,8 +2472,8 @@ impl Home {
             self.set_error("Bitcoin Blake2b Cubes can't be imported or restored here yet");
             return false;
         }
-        // Nothing on the Create Cube journey runs while this chain is
-        // unavailable: no seed, keystore or passkey work starts.
+        // Nothing on the Create Cube or recovery-phrase journey runs while
+        // this chain is unavailable: no seed, keystore or passkey work starts.
         if matches!(
             message,
             Message::View(
@@ -2460,6 +2487,8 @@ impl Home {
                     | ViewMessage::CreationKitRequested
                     | ViewMessage::CreationKit(_)
                     | ViewMessage::CreationKitFlow(_)
+                    | ViewMessage::VerifyRecoveryPhrase
+                    | ViewMessage::SubmitRecovery
             )
         ) {
             if let Some(reason) = self.chain_availability(self.network).reason() {
@@ -3351,6 +3380,7 @@ impl Home {
             self.error = None;
             self.restore_phrase_error = None;
             self.restore_existing = None;
+            self.ghost_phrase_matched = false;
         }
         Task::none()
     }
@@ -3363,6 +3393,7 @@ impl Home {
             self.error = None;
             self.restore_phrase_error = None;
             self.restore_existing = None;
+            self.ghost_phrase_matched = false;
         }
         Task::none()
     }
@@ -3395,6 +3426,7 @@ impl Home {
         self.catalog.selected = None;
         self.catalog.motion = None;
         self.ghost_import = None;
+        self.ghost_phrase_matched = false;
         self.ghost_claim = None;
         self.pending_bitcoin_import = None;
         self.restore_hub = false;
@@ -3477,9 +3509,32 @@ impl Home {
         if network.is_blake2b() {
             return Task::none();
         }
-        self.catalog.dismiss_popovers();
-        self.catalog.selected = None;
-        self.catalog.motion = None;
+        if !matches!(self.state, State::Cubes { .. } | State::NoCube { .. }) {
+            return Task::none();
+        }
+        if let Some(reason) = self.chain_availability(network).reason() {
+            self.set_error(reason.to_string());
+            return Task::none();
+        }
+        if self.network != network && !(self.developer_mode || network == ChainId::Bitcoin) {
+            return Task::none();
+        }
+        // Check local slot eligibility on the ghost's network *before*
+        // dismissing the ghost card. A ghost that is the only Cube (no local
+        // copy) stays eligible; only local Cubes already filling the limit
+        // close the kit-file step, and keeping the card visible lets the user
+        // see the refusal right away.
+        let (local, remote) = self.cube_usage(network);
+        if local.is_some_and(|local| local >= self.cube_limit()) {
+            self.error = Some(cube_limit_refusal(
+                launcher_chrome::network_name(network),
+                local,
+                remote,
+                self.cube_limit(),
+                self.account_tier,
+            ));
+            return Task::none();
+        }
         let switch = if self.network != network {
             self.select_network(network)
         } else {
@@ -3488,6 +3543,9 @@ impl Home {
         if self.network != network {
             return switch;
         }
+        self.catalog.dismiss_popovers();
+        self.catalog.selected = None;
+        self.catalog.motion = None;
         let show = self.update_restore_kit_file(restore_kit_file::KitFileMessage::Show);
         Task::batch([switch, show])
     }
@@ -3506,6 +3564,7 @@ impl Home {
         self.create_cube_pin_confirm = pin_input::PinInput::new();
         self.pending_bitcoin_import = None;
         self.ghost_import = None;
+        self.ghost_phrase_matched = false;
         self.local_restore = false;
         self.local_restore_ids = None;
         self.restore_phrase_error = None;
@@ -3516,7 +3575,9 @@ impl Home {
 
     /// Leave the local restore form for the Import or restore hub without
     /// waiting for a datadir probe: the phrase, name and PIN are zeroed now.
-    /// The next checked list replaces the interim empty state.
+    /// The next checked list replaces the interim empty state, and until that
+    /// probe settles `local_count_pending` keeps the local Cube count unknown
+    /// rather than zero.
     fn close_local_restore_to_hub(&mut self) {
         self.clear_recovery_words();
         self.recovery_active_index = None;
@@ -3524,6 +3585,7 @@ impl Home {
         self.create_cube_name = coincube_ui::component::form::Value::default();
         self.create_cube_pin = pin_input::PinInput::new();
         self.create_cube_pin_confirm = pin_input::PinInput::new();
+        self.ghost_phrase_matched = false;
         self.local_restore = false;
         self.local_restore_ids = None;
         self.restore_phrase_error = None;
@@ -3532,6 +3594,8 @@ impl Home {
         self.restore_phone = false;
         // Back on the Overview, never on a kit file step.
         self.restore_kit_file = None;
+        self.local_count_pending = true;
+        self.local_count_reload_failed = false;
         self.state = State::NoCube { create_cube: true };
     }
 
@@ -3555,6 +3619,10 @@ impl Home {
         if self.creating_cube || !matches!(self.state, State::RecoveryInput) {
             return Task::none();
         }
+        if let Some(reason) = self.chain_availability(self.network).reason() {
+            self.set_error(reason.to_string());
+            return Task::none();
+        }
         self.recovery_active_index = None;
         let mnemonic = match self.parse_recovery_mnemonic() {
             Ok(mnemonic) => mnemonic,
@@ -3562,20 +3630,28 @@ impl Home {
                 // Keep the words so a typo can be fixed in place.
                 self.error = None;
                 self.restore_existing = None;
+                self.ghost_phrase_matched = false;
                 self.restore_phrase_error = Some(Box::new(Self::restore_phrase_error_copy(&error)));
                 return Task::none();
             }
         };
 
+        let mut ghost_matched = false;
         if let Some(ghost) = &self.ghost_import {
-            if let Err(e) = self
+            match self
                 .ghost_still_registered(ghost)
                 .and_then(|()| ghost_import_identity(ghost, self.network, &mnemonic))
             {
-                self.error = None;
-                self.restore_existing = None;
-                self.restore_phrase_error = Some(Box::new((e, None)));
-                return Task::none();
+                Ok(id) => {
+                    ghost_matched = id.is_some();
+                }
+                Err(e) => {
+                    self.error = None;
+                    self.restore_existing = None;
+                    self.ghost_phrase_matched = false;
+                    self.restore_phrase_error = Some(Box::new((e, None)));
+                    return Task::none();
+                }
             }
         } else if self.showing_local_restore() {
             if let Err(task) = self.check_local_phrase_restore(&mnemonic) {
@@ -3586,6 +3662,7 @@ impl Home {
         self.error = None;
         self.restore_phrase_error = None;
         self.restore_existing = None;
+        self.ghost_phrase_matched = ghost_matched;
         self.create_cube_pin = pin_input::PinInput::new();
         self.create_cube_pin_confirm = pin_input::PinInput::new();
         self.recovery_step = RecoveryStep::Secure;
@@ -3600,6 +3677,7 @@ impl Home {
         }
         self.create_cube_pin = pin_input::PinInput::new();
         self.create_cube_pin_confirm = pin_input::PinInput::new();
+        self.ghost_phrase_matched = false;
         self.error = None;
         self.recovery_step = RecoveryStep::Phrase;
         Task::none()
@@ -3640,6 +3718,11 @@ impl Home {
             return Task::none();
         }
 
+        if let Some(reason) = self.chain_availability(self.network).reason() {
+            self.set_error(reason.to_string());
+            return Task::none();
+        }
+
         if self.create_cube_name.value.trim().is_empty() {
             return Task::none();
         }
@@ -3655,6 +3738,19 @@ impl Home {
         let local = self.showing_local_restore();
         if local {
             if let Err(task) = self.check_local_phrase_restore(&mnemonic) {
+                // Duplicate-seed and signer-derivation refusals render on
+                // Step 1 (alongside "Open it" / inline phrase error), not on
+                // Secure. Return to Step 1 preserving the 12 words and
+                // scrubbing both PIN inputs; keep plan/datadir errors on
+                // Secure so the user can retry.
+                if self.recovery_step == RecoveryStep::Secure
+                    && (self.restore_existing.is_some() || self.restore_phrase_error.is_some())
+                {
+                    self.recovery_active_index = None;
+                    self.create_cube_pin = pin_input::PinInput::new();
+                    self.create_cube_pin_confirm = pin_input::PinInput::new();
+                    self.recovery_step = RecoveryStep::Phrase;
+                }
                 return task;
             }
         }
@@ -4024,6 +4120,10 @@ impl Home {
                 self.catalog.filter = launcher_catalog::NetworkFilter::All;
                 self.catalog.page = 0;
             }
+            if self.local_count_pending {
+                self.local_count_reload_failed = false;
+                return self.reload();
+            }
         }
         Task::none()
     }
@@ -4043,8 +4143,20 @@ impl Home {
 
         // Enforce per-network Cube limit based on Connect account tier.
         // Includes remote cubes (on server but not local) since the
-        // limit applies across all devices.
-        let cube_count = self.total_cube_count();
+        // limit applies across all devices. If leaving local phrase restore
+        // left an interim empty state while reloading, refuse Create until
+        // the real local Cube count is known.
+        let (local, remote) = self.cube_usage(self.network);
+        if self.local_count_pending && local.is_none() {
+            self.local_count_reload_failed = false;
+            self.error = Some(localized_format!(
+                "This device's Cubes on {} are still being counted. Try again in a moment.",
+                "Aún se están contando los Cubes de este dispositivo en {}. Inténtalo de nuevo en un momento.",
+                launcher_chrome::network_name(self.network)
+            ));
+            return self.reload();
+        }
+        let cube_count = local.unwrap_or(0) + remote;
         let limit = self.cube_limit();
         if cube_count >= limit {
             self.error = Some(self.cube_limit_error());
@@ -4383,6 +4495,9 @@ impl Home {
                 self.catalog.pending_select = None;
                 self.create_network_selection_pending = false;
                 self.delete_after_check = None;
+                if self.local_count_pending {
+                    self.local_count_reload_failed = true;
+                }
                 self.error = Some(e.to_string());
                 Task::none()
             }
@@ -4422,6 +4537,8 @@ impl Home {
                 Task::none()
             }
             Ok(mut state) => {
+                self.local_count_pending = false;
+                self.local_count_reload_failed = false;
                 self.hide_foreign_cubes(&mut state);
                 self.apply_checked_state(state)
             }
@@ -4881,14 +4998,37 @@ impl Home {
                 let (wallet_settings, internal_bitcoind) =
                     delete_wallet_context(cube, &wallet_datadir, &config_path);
 
-                self.delete_cube_modal = Some(DeleteCubeModal::new(
+                let mut modal = DeleteCubeModal::new(
                     cube.clone(),
                     wallet_datadir,
                     self.datadir_path.path().to_path_buf(),
                     wallet_settings,
                     internal_bitcoind,
                     self.connect_account.is_authenticated(),
-                ));
+                );
+                let probe_task = if modal.can_delete_backup {
+                    if let Some(client) = self.connect_account.authenticated_client() {
+                        modal.connect_kit_status = ConnectKitStatus::Checking;
+                        let cube_id = cube.id.clone();
+                        Task::perform(
+                            async move {
+                                let status = probe_connect_kit_status(&client, &cube_id).await;
+                                (cube_id, status)
+                            },
+                            |(cube_id, status)| {
+                                Message::View(ViewMessage::DeleteCube(
+                                    DeleteCubeMessage::ConnectKitStatusLoaded { cube_id, status },
+                                ))
+                            },
+                        )
+                    } else {
+                        Task::none()
+                    }
+                } else {
+                    Task::none()
+                };
+                self.delete_cube_modal = Some(modal);
+                return probe_task;
             }
         }
         Task::none()
@@ -6868,7 +7008,20 @@ impl Home {
             self.restore_kit_file_footer()
         } else {
             (!hub && !backing_up).then(|| {
+                use coincube_ui::widget::RowExt;
                 Row::new()
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .push_maybe(self.local_count_reload_failed.then(|| {
+                        button::secondary_action(
+                            "tenshu.create:cube-retry",
+                            None,
+                            coincube_ui::locale::copy("Retry"),
+                            create_journey_focus,
+                        )
+                        .width(Length::Shrink)
+                        .on_press_maybe((!self.creating_cube).then_some(ViewMessage::Check))
+                    }))
                     .push(Space::new().width(Length::Fill))
                     .push(
                         button::primary_action(
@@ -6883,13 +7036,14 @@ impl Home {
                         )
                         .width(Length::Shrink)
                         .on_press_maybe(
-                            create_cube_can_submit(
-                                &self.create_cube_name,
-                                &self.create_cube_pin,
-                                &self.create_cube_pin_confirm,
-                                self.creation_passkey_mode(),
-                                self.creating_cube,
-                            )
+                            (!self.local_count_pending
+                                && create_cube_can_submit(
+                                    &self.create_cube_name,
+                                    &self.create_cube_pin,
+                                    &self.create_cube_pin_confirm,
+                                    self.creation_passkey_mode(),
+                                    self.creating_cube,
+                                ))
                             .then_some(ViewMessage::CreateCube),
                         ),
                     )
@@ -8654,7 +8808,7 @@ fn create_cube_auth_fields<'a>(
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .push(icon::check_icon().style(theme::text::success))
-                .push(p2_regular("PINs match").style(theme::text::success))
+                .push(p2_regular(localized_copy("PINs match")).style(theme::text::success))
                 .into(),
             CreatePinMatch::Pending => Space::new().into(),
         };
@@ -9291,13 +9445,16 @@ impl Home {
             )
         });
 
-        let subtitle = if self.ghost_import.is_some() {
-            localized_copy(
+        let subtitle = match &self.ghost_import {
+            Some(ghost) if ghost.encryption_pubkey.is_none() => localized_copy(
+                "Connect has no key on file for this Cube, so this phrase can't be verified \
+                 against it. Continuing will restore the phrase as a new Cube on this device.",
+            ),
+            Some(_) => localized_copy(
                 "Enter the 12-word recovery phrase for this Cube. We'll verify it matches \
                  Connect before you set a PIN on this device.",
-            )
-        } else {
-            localized_copy(LOCAL_RESTORE_SCOPE)
+            ),
+            None => localized_copy(LOCAL_RESTORE_SCOPE),
         };
 
         Column::new()
@@ -9395,25 +9552,41 @@ impl Home {
         use coincube_ui::component::form;
 
         let network = launcher_chrome::network_name(self.network);
-        let verified_text = match &self.ghost_import {
-            Some(ghost) => localized_format!(
-                "Recovery phrase verified · Matches \"{}\"",
-                "Frase de recuperación verificada · Coincide con \"{}\"",
-                catalog_display_name(&ghost.name)
+        let verified_banner = match &self.ghost_import {
+            Some(ghost) if self.ghost_phrase_matched => card::inset(
+                Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::check_icon().style(theme::text::success))
+                    .push(p2_regular(localized_format!(
+                        "Recovery phrase verified · Matches \"{}\"",
+                        "Frase de recuperación verificada · Coincide con \"{}\"",
+                        catalog_display_name(&ghost.name)
+                    ))),
             ),
-            None => localized_format!(
-                "Recovery phrase verified · Ready to restore on {}",
-                "Frase de recuperación verificada · Listo para restaurar en {}",
-                network
+            Some(ghost) => card::inset(
+                Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::warning_icon().style(theme::text::warning))
+                    .push(p2_regular(localized_format!(
+                        "Phrase can't be verified against \"{}\" · Restores as a new Cube",
+                        "La frase no se puede verificar con \"{}\" · Se restaurará como un Cube nuevo",
+                        catalog_display_name(&ghost.name)
+                    ))),
+            ),
+            None => card::inset(
+                Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::check_icon().style(theme::text::success))
+                    .push(p2_regular(localized_format!(
+                        "Recovery phrase verified · Ready to restore on {}",
+                        "Frase de recuperación verificada · Listo para restaurar en {}",
+                        network
+                    ))),
             ),
         };
-        let verified_banner = card::inset(
-            Row::new()
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .push(icon::check_icon().style(theme::text::success))
-                .push(p2_regular(verified_text)),
-        );
 
         let pin_status: Element<ViewMessage> =
             match create_cube_pin_match(&self.create_cube_pin, &self.create_cube_pin_confirm) {
@@ -10081,6 +10254,57 @@ pub enum ViewMessage {
     DismissAdvisoryNotice,
 }
 
+/// Live Connect Recovery Kit status probed when opening [`DeleteCubeModal`].
+/// `CubeSettings::has_recovery_kit()` is a local cache that can lag behind
+/// uploads or deletions made on another device, so the modal only promises
+/// registration-only deletion when Connect live-confirms [`Self::ConfirmedAbsent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectKitStatus {
+    /// Live probe is in flight.
+    Checking,
+    /// Connect status could not be confirmed (offline, unauthenticated, or probe failed).
+    Unknown,
+    /// Connect confirmed a Recovery Kit or phone recovery envelope is stored.
+    ConfirmedPresent,
+    /// Connect confirmed neither a Recovery Kit nor a phone recovery envelope is stored.
+    ConfirmedAbsent,
+}
+
+async fn probe_connect_kit_status(client: &CoincubeClient, cube_uuid: &str) -> ConnectKitStatus {
+    let Ok(cubes) = client.list_cubes().await else {
+        return ConnectKitStatus::Unknown;
+    };
+    let Some(server_cube) = cubes.iter().find(|cube| cube.uuid == cube_uuid) else {
+        return ConnectKitStatus::ConfirmedAbsent;
+    };
+    if server_cube.has_recovery_kit {
+        return ConnectKitStatus::ConfirmedPresent;
+    }
+    match client.get_recovery_kit_status(server_cube.id).await {
+        Ok(status) => {
+            let has_phone = derive_phone_recovery(status.owner_self.as_ref()).0;
+            if status.has_recovery_kit
+                || status.has_encrypted_seed
+                || status.has_encrypted_wallet_descriptor
+                || has_phone
+            {
+                ConnectKitStatus::ConfirmedPresent
+            } else {
+                ConnectKitStatus::ConfirmedAbsent
+            }
+        }
+        Err(CoincubeError::NotFound) => ConnectKitStatus::ConfirmedAbsent,
+        Err(e) => {
+            log::warn!(
+                "[LAUNCHER] Connect Recovery Kit status probe failed for delete modal ({}): {}",
+                cube_uuid,
+                e
+            );
+            ConnectKitStatus::Unknown
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DeleteCubeMessage {
     ShowModal(usize),
@@ -10094,6 +10318,11 @@ pub enum DeleteCubeMessage {
     CloseModal,
     Confirm(String), // Cube ID
     DeleteConnectBackup(bool),
+    /// Live Connect Recovery Kit status for the open delete modal.
+    ConnectKitStatusLoaded {
+        cube_id: String,
+        status: ConnectKitStatus,
+    },
     Deleted,
     /// A daemon this Cube left stopping when it was locked has finished, so
     /// a confirmed delete can go ahead. Carries the Cube ID.
@@ -10127,6 +10356,10 @@ struct DeleteCubeModal {
     delete_connect_backup: bool,
     /// Whether the user is authenticated and the cube is synced (backup exists).
     can_delete_backup: bool,
+    /// Live server confirmation of whether Connect holds a Recovery Kit or
+    /// phone recovery envelope for this Cube. Defaults to `Unknown` until a
+    /// live probe answers so a stale local cache never promises registration-only.
+    connect_kit_status: ConnectKitStatus,
     // `None` means we were not able to determine whether wallet uses internal bitcoind.
     internal_bitcoind: Option<bool>,
     /// Data root. The PIN is verified by decrypting this Cube's seed file, so
@@ -10604,6 +10837,7 @@ impl DeleteCubeModal {
             deleted: false,
             delete_connect_backup: false,
             can_delete_backup,
+            connect_kit_status: ConnectKitStatus::Unknown,
             internal_bitcoind,
             pin_input: pin_input::PinInput::new(),
             pin_error: None,
@@ -10830,6 +11064,14 @@ impl DeleteCubeModal {
                 delete,
             ))) => {
                 self.delete_connect_backup = delete;
+            }
+            Message::View(ViewMessage::DeleteCube(DeleteCubeMessage::ConnectKitStatusLoaded {
+                cube_id,
+                status,
+            })) => {
+                if cube_id == self.cube.id {
+                    self.connect_kit_status = status;
+                }
             }
             Message::View(ViewMessage::DeleteCube(DeleteCubeMessage::PinInput(msg))) => {
                 self.pin_error = None;
@@ -11164,13 +11406,31 @@ impl DeleteCubeModal {
         mut col: Column<'a, ViewMessage>,
     ) -> Column<'a, ViewMessage> {
         if self.can_delete_backup {
-            let has_connect_kit = self.cube.has_recovery_kit();
-            let checkbox_label = if has_connect_kit {
-                localized_copy(
+            // Only promise registration-only deletion when Connect live-confirmed
+            // there is no Recovery Kit or phone recovery envelope. A stale local
+            // `has_recovery_kit() == false` cache must never claim Connect holds
+            // no Recovery Kit, because `remote_delete_after_local` deletes the
+            // whole Cube record on Connect.
+            let effective_status = match self.connect_kit_status {
+                ConnectKitStatus::ConfirmedPresent => ConnectKitStatus::ConfirmedPresent,
+                ConnectKitStatus::ConfirmedAbsent => ConnectKitStatus::ConfirmedAbsent,
+                ConnectKitStatus::Checking | ConnectKitStatus::Unknown
+                    if self.cube.has_recovery_kit() =>
+                {
+                    ConnectKitStatus::ConfirmedPresent
+                }
+                other => other,
+            };
+            let checkbox_label = match effective_status {
+                ConnectKitStatus::ConfirmedPresent => localized_copy(
                     "Also delete Connect Recovery Kit & registration (frees a Cube slot)",
-                )
-            } else {
-                localized_copy("Also remove Cube registration from Connect (frees a Cube slot)")
+                ),
+                ConnectKitStatus::ConfirmedAbsent => {
+                    localized_copy("Also remove Cube registration from Connect (frees a Cube slot)")
+                }
+                ConnectKitStatus::Checking | ConnectKitStatus::Unknown => {
+                    localized_copy("Also remove from Connect (frees a Cube slot)")
+                }
             };
             col = col.push(Space::new().height(Length::Fixed(5.0))).push(
                 CheckBox::new(self.delete_connect_backup)
@@ -11180,27 +11440,43 @@ impl DeleteCubeModal {
                     }),
             );
             if self.delete_connect_backup {
-                let warning = if has_connect_kit {
-                    localized_copy(
+                let warning = match effective_status {
+                    ConnectKitStatus::ConfirmedPresent => localized_copy(
                         "This Cube's Recovery Kit and registration will be permanently deleted \
                          from Connect. This frees a Cube slot on your account.",
-                    )
-                } else {
-                    localized_copy(
+                    ),
+                    ConnectKitStatus::ConfirmedAbsent => localized_copy(
                         "Connect does not hold a Recovery Kit for this Cube. Removing the \
                          registration frees a Cube slot; any local .cubekit files and funds are \
                          untouched.",
-                    )
+                    ),
+                    ConnectKitStatus::Checking | ConnectKitStatus::Unknown => localized_copy(
+                        "This Cube's Connect registration — and any Recovery Kit stored in \
+                         Connect — will be permanently deleted. This frees a Cube slot on your \
+                         account.",
+                    ),
                 };
                 col = col.push(p1_regular(warning).style(theme::text::warning));
-            } else if !has_connect_kit {
-                col = col.push(
-                    p2_regular(localized_copy(
+            } else {
+                let note = match effective_status {
+                    ConnectKitStatus::ConfirmedPresent => None,
+                    ConnectKitStatus::ConfirmedAbsent => Some(localized_copy(
                         "Connect holds this Cube's registration only (no Recovery Kit). Make \
                          sure you have your .cubekit file or recovery phrase before deleting.",
-                    ))
-                    .style(theme::text::secondary),
-                );
+                    )),
+                    ConnectKitStatus::Checking => Some(localized_copy(
+                        "Checking whether Connect holds a Recovery Kit for this Cube… Removing \
+                         from Connect deletes the registration and any Recovery Kit stored there.",
+                    )),
+                    ConnectKitStatus::Unknown => Some(localized_copy(
+                        "Couldn't confirm whether Connect holds a Recovery Kit for this Cube. \
+                         Removing from Connect can also delete recovery material stored from \
+                         another device.",
+                    )),
+                };
+                if let Some(note) = note {
+                    col = col.push(p2_regular(note).style(theme::text::secondary));
+                }
             }
         }
         col
@@ -13970,33 +14246,464 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("del-modal-copy-{}", uuid::Uuid::new_v4()));
         let net_dir = CoincubeDirectory::new(dir.clone()).network_directory(ChainId::Bitcoin);
 
-        // Free-plan / local-only kit: synced to Connect, no Connect Recovery Kit.
-        let mut reg_only = CubeSettings::new("Free Cube".into(), ChainId::Bitcoin);
-        reg_only.remote_synced = true;
-        let modal = DeleteCubeModal::new(reg_only, net_dir.clone(), dir.clone(), None, None, true);
-        let labels = restore_frame::rendered_labels(modal.view()).await;
+        // Stale local cache (has_recovery_kit() == false) with unconfirmed Connect status
+        // must NOT claim Connect holds no Recovery Kit: warn instead that removing from
+        // Connect can also delete recovery material uploaded from another device.
+        let mut stale_local = CubeSettings::new("Free Cube".into(), ChainId::Bitcoin);
+        stale_local.remote_synced = true;
+        let cube_id = stale_local.id.clone();
+        let mut modal =
+            DeleteCubeModal::new(stale_local, net_dir.clone(), dir.clone(), None, None, true);
+        let unknown_labels = restore_frame::rendered_labels(modal.view()).await;
         assert!(
-            labels
+            unknown_labels
+                .iter()
+                .any(|l| l == "Also remove from Connect (frees a Cube slot)"),
+            "{:?}",
+            unknown_labels
+        );
+        assert!(
+            !unknown_labels
+                .iter()
+                .any(|l| l.contains("registration only")),
+            "{:?}",
+            unknown_labels
+        );
+        let _ = modal.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::DeleteConnectBackup(true),
+        )));
+        let unknown_checked = restore_frame::rendered_labels(modal.view()).await;
+        assert!(
+            unknown_checked
+                .iter()
+                .any(|l| l.contains("and any Recovery Kit stored in Connect")),
+            "{:?}",
+            unknown_checked
+        );
+        assert!(
+            !unknown_checked
+                .iter()
+                .any(|l| l.contains("Connect does not hold a Recovery Kit")),
+            "{:?}",
+            unknown_checked
+        );
+
+        // Once Connect live-confirms no Recovery Kit and no phone envelope exist,
+        // registration-only copy is shown.
+        let _ = modal.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ConnectKitStatusLoaded {
+                cube_id: cube_id.clone(),
+                status: ConnectKitStatus::ConfirmedAbsent,
+            },
+        )));
+        let absent_checked = restore_frame::rendered_labels(modal.view()).await;
+        assert!(
+            absent_checked
                 .iter()
                 .any(|l| l == "Also remove Cube registration from Connect (frees a Cube slot)"),
             "{:?}",
-            labels
+            absent_checked
         );
         assert!(
-            !labels
+            absent_checked
                 .iter()
-                .any(|l| l.contains("Also delete Connect backup")),
+                .any(|l| l.contains("Connect does not hold a Recovery Kit")),
             "{:?}",
-            labels
+            absent_checked
         );
 
-        // Pro/Estate with Connect Recovery Kit.
+        // When Connect live-confirms a Kit uploaded on another device (even with
+        // local cache still false), show full Recovery Kit & registration deletion copy.
+        let _ = modal.update(Message::View(ViewMessage::DeleteCube(
+            DeleteCubeMessage::ConnectKitStatusLoaded {
+                cube_id,
+                status: ConnectKitStatus::ConfirmedPresent,
+            },
+        )));
+        let present_labels = restore_frame::rendered_labels(modal.view()).await;
+        assert!(
+            present_labels
+                .iter()
+                .any(|l| l == "Also delete Connect Recovery Kit & registration (frees a Cube slot)"),
+            "{:?}",
+            present_labels
+        );
+
+        // Local cache true still shows Recovery Kit deletion warning immediately.
         let mut with_kit = CubeSettings::new("Pro Cube".into(), ChainId::Bitcoin);
         with_kit.remote_synced = true;
         with_kit.recovery_kit_password_backed_up = true;
         let modal = DeleteCubeModal::new(with_kit, net_dir, dir, None, None, true);
         let labels = restore_frame::rendered_labels(modal.view()).await;
-        assert!(labels.iter().any(|l| l == "Also delete Connect Recovery Kit & registration (frees a Cube slot)"), "{:?}", labels);
+        assert!(
+            labels
+                .iter()
+                .any(|l| l == "Also delete Connect Recovery Kit & registration (frees a Cube slot)"),
+            "{:?}",
+            labels
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_connect_kit_status_reflects_live_server_state() {
+        use httpmock::{Method::GET, MockServer};
+        use serde_json::json;
+
+        // 1. Server reports password kit present on list_cubes.
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/connect/cubes");
+            then.status(200).json_body(json!({
+                "data": [{
+                    "id": 11,
+                    "uuid": "cube-with-kit",
+                    "name": "Pro",
+                    "network": "bitcoin",
+                    "status": "active",
+                    "hasRecoveryKit": true
+                }]
+            }));
+        });
+        let client = CoincubeClient::for_test(server.base_url());
+        assert_eq!(
+            probe_connect_kit_status(&client, "cube-with-kit").await,
+            ConnectKitStatus::ConfirmedPresent
+        );
+
+        // 2. No password kit, but phone recovery envelope exists on /recovery-kit/status.
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/connect/cubes");
+            then.status(200).json_body(json!({
+                "data": [{
+                    "id": 12,
+                    "uuid": "cube-phone-kit",
+                    "name": "Phone",
+                    "network": "bitcoin",
+                    "status": "active",
+                    "hasRecoveryKit": false
+                }]
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/connect/cubes/12/recovery-kit/status");
+            then.status(200).json_body(json!({
+                "data": {
+                    "hasRecoveryKit": false,
+                    "hasEncryptedSeed": false,
+                    "hasEncryptedWalletDescriptor": false,
+                    "encryptionScheme": "argon2id",
+                    "ownerSelf": {
+                        "hasRecipient": true,
+                        "tier": "seed_only",
+                        "envelopeKinds": ["seed"]
+                    }
+                }
+            }));
+        });
+        let client = CoincubeClient::for_test(server.base_url());
+        assert_eq!(
+            probe_connect_kit_status(&client, "cube-phone-kit").await,
+            ConnectKitStatus::ConfirmedPresent
+        );
+
+        // 3. No password kit and 404 on /recovery-kit/status -> ConfirmedAbsent.
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/connect/cubes");
+            then.status(200).json_body(json!({
+                "data": [{
+                    "id": 13,
+                    "uuid": "cube-reg-only",
+                    "name": "Free",
+                    "network": "bitcoin",
+                    "status": "active",
+                    "hasRecoveryKit": false
+                }]
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/connect/cubes/13/recovery-kit/status");
+            then.status(404);
+        });
+        let client = CoincubeClient::for_test(server.base_url());
+        assert_eq!(
+            probe_connect_kit_status(&client, "cube-reg-only").await,
+            ConnectKitStatus::ConfirmedAbsent
+        );
+
+        // 4. Status probe fails (500) -> Unknown (never ConfirmedAbsent).
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/api/v1/connect/cubes");
+            then.status(200).json_body(json!({
+                "data": [{
+                    "id": 14,
+                    "uuid": "cube-flaky",
+                    "name": "Flaky",
+                    "network": "bitcoin",
+                    "status": "active",
+                    "hasRecoveryKit": false
+                }]
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/v1/connect/cubes/14/recovery-kit/status");
+            then.status(500);
+        });
+        let client = CoincubeClient::for_test(server.base_url());
+        assert_eq!(
+            probe_connect_kit_status(&client, "cube-flaky").await,
+            ConnectKitStatus::Unknown
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ghost_phrase_without_encryption_pubkey_does_not_claim_match() {
+        let mut home = home();
+        home.state = State::NoCube { create_cube: false };
+        home.network = ChainId::Bitcoin;
+        let uuid = "22222222-2222-4222-8222-222222222222";
+        let mut ghost = remote_cube(uuid, "Legacy Ghost", Network::Bitcoin);
+        ghost.encryption_pubkey = None;
+        home.remote_cubes = vec![ghost];
+
+        let _ = home.update(Message::View(ViewMessage::ImportGhostWithPhrase(
+            uuid.into(),
+        )));
+        let step1 = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(
+            step1
+                .iter()
+                .any(|l| l.contains("Connect has no key on file for this Cube")),
+            "{:?}",
+            step1
+        );
+
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        let _ = home.update(Message::View(ViewMessage::VerifyRecoveryPhrase));
+        assert_eq!(home.recovery_step, RecoveryStep::Secure);
+        assert!(!home.ghost_phrase_matched);
+        let step2 = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(
+            step2.iter().any(|l| l.contains("Restores as a new Cube")),
+            "{:?}",
+            step2
+        );
+        assert!(
+            !step2.iter().any(|l| l.contains("Matches \"Legacy Ghost\"")),
+            "{:?}",
+            step2
+        );
+    }
+
+    #[test]
+    fn late_duplicate_on_secure_step_returns_to_phrase_and_shows_open_it() {
+        let dir = tmp_datadir("late-dup-secure");
+        let mut home = launcher_on(&dir, ChainId::Signet);
+        home.account_tier = AccountTier::Estate;
+        home.state = State::NoCube { create_cube: false };
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+
+        // Pass Step 1 before the duplicate exists on disk.
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        let _ = home.update(Message::View(ViewMessage::VerifyRecoveryPhrase));
+        assert_eq!(home.recovery_step, RecoveryStep::Secure);
+        type_restore_pin(&mut home, "2468");
+
+        // Another window restores the same seed before the user clicks Restore Cube.
+        let mut existing = CubeSettings::new("Late Arrival".to_string(), ChainId::Signet);
+        existing.master_signer_fingerprint = Some(local_restore_fingerprint());
+        write_cubes(&dir, ChainId::Signet, vec![existing.clone()]);
+
+        let task = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(drain(task).is_empty(), "no write starts on late duplicate");
+        assert!(!home.creating_cube);
+        assert_eq!(home.recovery_step, RecoveryStep::Phrase);
+        assert!(
+            !home.create_cube_pin.is_complete(),
+            "PINs scrubbed on return"
+        );
+        assert!(!home.create_cube_pin_confirm.is_complete());
+        assert_eq!(home.recovery_words[0].as_str(), "legal", "words kept");
+        assert_eq!(
+            home.restore_existing.as_deref(),
+            Some(&(existing.id.clone(), "Late Arrival".to_string(), true))
+        );
+
+        let shown = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(restore_frame::rendered_labels(home.create_journey_frame()));
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "\"Late Arrival\" is already on this device."),
+            "{:?}",
+            shown
+        );
+        assert!(shown.iter().any(|l| l == "Open it"), "{:?}", shown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blake2b_loss_of_availability_refuses_recovery_submit_and_keeps_cancel() {
+        let phrase = abandon_phrase();
+        let mut home = home();
+        enable_btcb2(&mut home);
+        home.state = State::NoCube { create_cube: false };
+        home.network = ChainId::BitcoinBlake2b;
+        let uuid = "33333333-3333-4333-8333-333333333333";
+        let mut ghost = remote_cube(uuid, "Blake2b Ghost", Network::Bitcoin);
+        ghost.network = settings::network_to_api_string(ChainId::BitcoinBlake2b);
+        ghost.encryption_pubkey = Some(registered_key(&phrase, ChainId::BitcoinBlake2b));
+        home.remote_cubes = vec![ghost];
+
+        let _ = home.update(Message::View(ViewMessage::ImportGhostWithPhrase(
+            uuid.into(),
+        )));
+        for (index, word) in phrase.words().enumerate() {
+            home.recovery_words[index] = zeroize::Zeroizing::new(word.to_string());
+        }
+        let _ = home.update(Message::View(ViewMessage::VerifyRecoveryPhrase));
+        assert_eq!(home.recovery_step, RecoveryStep::Secure);
+        type_restore_pin(&mut home, "1234");
+
+        // Same Connect session loses its Blake2b grant while Secure is open and
+        // the anonymous global flag is off.
+        home.global_blake2b_enabled = false;
+        home.connect_account.features = Some(
+            serde_json::from_value(serde_json::json!({
+                "plans": [],
+                "bitcoinBlake2bEnabled": false,
+                "bitcoinBlake2bTestnet4Enabled": false,
+            }))
+            .unwrap(),
+        );
+        assert!(home
+            .chain_availability(ChainId::BitcoinBlake2b)
+            .reason()
+            .is_some());
+
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(
+            !home.creating_cube,
+            "unavailable Blake2b must not start recovery write"
+        );
+        assert!(home.error.is_some(), "refusal shown in recovery sheet");
+
+        // Cancel remains available and exits the recovery form cleanly.
+        let _ = home.update(Message::View(ViewMessage::CancelRecovery));
+        assert!(home.ghost_import.is_none());
+        assert!(!home.creating_cube);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bitcoin_import_handoff_keeps_local_count_unknown_until_reload_settles() {
+        let mut home = home();
+        home.network = ChainId::Bitcoin;
+        home.account_tier = AccountTier::Estate;
+        let existing = cube("local-1", "Existing BTC", Network::Bitcoin);
+        home.state = State::Cubes {
+            cubes: vec![existing.clone()],
+            source: ChainId::Bitcoin,
+            create_cube: false,
+        };
+
+        // Start local phrase restore, then hand off to Bitcoin import.
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+        let _ = home.update(Message::View(ViewMessage::ShowImportBitcoin));
+        assert!(home.pending_bitcoin_import.is_some());
+        assert!(home.local_count_pending);
+        assert_eq!(
+            home.cube_usage(ChainId::Bitcoin).0,
+            None,
+            "local count must be unknown, not zero, until reload completes"
+        );
+
+        // Even if the plan limit drops to 1 during the reload window, Create Cube is refused.
+        home.account_tier = AccountTier::Free;
+        home.create_cube_name = coincube_ui::component::form::Value {
+            value: "Second Cube".into(),
+            warning: None,
+            valid: true,
+        };
+        type_restore_pin(&mut home, "1234");
+        let _ = home.update(Message::View(ViewMessage::CreateCube));
+        assert!(
+            !home.creating_cube,
+            "Create must not proceed while local Cube count is unknown"
+        );
+        assert!(home.error.is_some());
+
+        // Reload failure keeps count unknown, shows error, and offers Retry in footer.
+        let _ = home.update(Message::Checked {
+            for_chain: ChainId::Bitcoin,
+            res: Err("disk read failed".into()),
+        });
+        assert!(home.local_count_pending);
+        assert!(home.local_count_reload_failed);
+        assert_eq!(home.cube_usage(ChainId::Bitcoin).0, None);
+        let labels = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(labels.iter().any(|l| l == "Retry"), "{:?}", labels);
+
+        // Pressing Retry clears failed flag and re-probes; once Checked succeeds,
+        // the real count (1) is restored and blocks Create on Free plan.
+        let _ = home.update(Message::View(ViewMessage::Check));
+        assert!(!home.local_count_reload_failed);
+        let _ = home.update(Message::Checked {
+            for_chain: ChainId::Bitcoin,
+            res: Ok(State::Cubes {
+                cubes: vec![existing],
+                source: ChainId::Bitcoin,
+                create_cube: false,
+            }),
+        });
+        assert!(!home.local_count_pending);
+        assert_eq!(home.cube_usage(ChainId::Bitcoin).0, Some(1));
+        let _ = home.update(Message::View(ViewMessage::CreateCube));
+        assert!(!home.creating_cube);
+        assert!(home.error.is_some());
+    }
+
+    #[test]
+    fn ghost_kit_file_restore_keeps_card_visible_when_local_limit_reached() {
+        let mut home = home();
+        home.network = ChainId::Bitcoin;
+        home.account_tier = AccountTier::Free;
+        let local = cube("local-btc", "Local BTC", Network::Bitcoin);
+        home.state = State::Cubes {
+            cubes: vec![local],
+            source: ChainId::Bitcoin,
+            create_cube: false,
+        };
+        let ghost = remote_cube("ghost-btc", "Ghost BTC", Network::Bitcoin);
+        let ghost_key = launcher_catalog::ghost_key(&ghost);
+        home.remote_cubes = vec![ghost];
+        home.catalog.selected = Some(ghost_key.clone());
+
+        let _ = home.update(Message::View(ViewMessage::RestoreGhostFromKitFile(
+            "ghost-btc".into(),
+        )));
+        assert!(
+            home.restore_kit_file.is_none(),
+            "kit-file step must not open when local Cube fills the 1-Cube limit"
+        );
+        assert_eq!(
+            home.catalog.selected.as_ref(),
+            Some(&ghost_key),
+            "ghost card stays visible when refused"
+        );
+        assert!(
+            home.error.is_some(),
+            "refusal reason must be displayed instead of silent no-op"
+        );
     }
 
     #[test]
@@ -18000,8 +18707,20 @@ mod tests {
                     Some(footer),
                 )
             });
-            capture::inspect_filled(&scenario, step, SIZE, appearance, palette, SIZE)
-                .assert_spanish(&scenario);
+            let step_shown =
+                capture::inspect_filled(&scenario, step, SIZE, appearance, palette, SIZE);
+            step_shown.assert_spanish(&scenario);
+            if name == "secure-step" {
+                assert!(
+                    step_shown
+                        .text
+                        .iter()
+                        .any(|(label, _)| label == "Los PIN coinciden"),
+                    "{}: expected Spanish PIN match label in {:?}",
+                    scenario,
+                    step_shown.text
+                );
+            }
         }
     }
 

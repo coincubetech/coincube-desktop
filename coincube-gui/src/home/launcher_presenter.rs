@@ -787,7 +787,7 @@ pub(crate) fn unlock_face_body<'a, M: 'a>(
 
 /// `.btn.primary`: 36px, 16px sides, 14px medium on the accent fill.
 fn face_primary<'a>(id: Id, label: &'static str, message: ViewMessage) -> Element<'a, ViewMessage> {
-    Action::new(id, face_button_label(label), focus)
+    Action::new(id, face_button_label(localized_copy(label)), focus)
         .height(Length::Fixed(36.0))
         .padding([0.0, 16.0])
         .style(face_primary_style)
@@ -937,7 +937,10 @@ pub(super) fn ghost_avatar<'a, M: 'a>(
 }
 
 /// The Recovery fact on a ghost's face, and the note under the facts.
-fn ghost_copy(cube: &super::RemoteCube) -> (&'static str, design::Tone, &'static str) {
+fn ghost_copy(
+    cube: &super::RemoteCube,
+    network: ChainId,
+) -> (&'static str, design::Tone, &'static str) {
     let restore = launcher_catalog::remote_restore(cube);
     match restore.action {
         Some((ViewMessage::RestoreWithPhone { .. }, _)) => (
@@ -950,10 +953,20 @@ fn ghost_copy(cube: &super::RemoteCube) -> (&'static str, design::Tone, &'static
             design::Tone::Good,
             localized_copy("Restore brings this Cube onto this device from its Recovery Kit. You'll set a PIN for it here."),
         ),
+        None if cube.has_recovery_kit && network.is_blake2b() => (
+            localized_copy("Recovery Kit has no Master Seed"),
+            design::Tone::Warn,
+            localized_copy("Its Recovery Kit holds no Master Seed, so it can't be restored from Connect. Import it with its recovery phrase."),
+        ),
         None if cube.has_recovery_kit => (
             localized_copy("Recovery Kit has no Master Seed"),
             design::Tone::Warn,
             localized_copy("Its Recovery Kit holds no Master Seed, so it can't be restored from Connect. Restore it from a saved .cubekit file or its recovery phrase."),
+        ),
+        None if network.is_blake2b() => (
+            localized_copy("No Recovery Kit in Connect"),
+            design::Tone::Warn,
+            localized_copy("Connect has this Cube's registration, not its keys. Import it with its 12-word recovery phrase."),
         ),
         None => (
             localized_copy("No Recovery Kit in Connect"),
@@ -974,7 +987,7 @@ fn ghost_details<'a>(
 ) -> Element<'a, ViewMessage> {
     use coincube_ui::font;
     let key = launcher_catalog::ghost_key(cube);
-    let (backup_text, backup_tone, note) = ghost_copy(cube);
+    let (backup_text, backup_tone, note) = ghost_copy(cube, network);
     let facts = Column::new()
         .spacing(10)
         .push(face_fact(
@@ -1024,7 +1037,7 @@ fn ghost_details<'a>(
                     .push(
                         Action::new(
                             launcher_catalog::details_phrase_id(&key),
-                            face_button_label("Import with recovery phrase…"),
+                            face_button_label(localized_copy("Import with recovery phrase…")),
                             focus,
                         )
                         .height(Length::Fixed(36.0))
@@ -1045,7 +1058,7 @@ fn ghost_details<'a>(
             .push(
                 Action::new(
                     launcher_catalog::details_open_id(&key),
-                    face_button_label("Import with recovery phrase…"),
+                    face_button_label(localized_copy("Import with recovery phrase…")),
                     focus,
                 )
                 .height(Length::Fixed(36.0))
@@ -2032,10 +2045,10 @@ fn floor_layout<'a>(
     let count = visible.len();
     let ghost_text: Vec<_> = visible
         .iter()
-        .map(|(_, entry)| match entry {
+        .map(|(key, entry)| match entry {
             FloorEntry::Ghost(cube) => Some((
                 super::catalog_display_name(&cube.name),
-                ghost_copy(cube).0,
+                ghost_copy(cube, key.chain).0,
                 launcher_catalog::ghost_kind(cube) == launcher_scene::Ghost::Restorable,
                 cube.mark_seed(),
                 cube.cube_mark_style(),
@@ -6039,5 +6052,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ghost_details_copy_and_buttons_localize_and_match_blake2b_support() {
+        use coincube_ui::locale::{render_in, Language};
+
+        let make_ghost = |network: &str, has_recovery_kit: bool| super::super::RemoteCube {
+            id: 1,
+            uuid: "ghost-1".into(),
+            name: "Remote".into(),
+            network: network.into(),
+            has_recovery_kit,
+            has_encrypted_seed: false,
+            status_probe_failed: false,
+            phone_recoverable: false,
+            phone_full_cube: false,
+            encryption_pubkey: None,
+            has_vault: None,
+            mark_variation: 0,
+            mark_style: Default::default(),
+        };
+
+        // Blake2b ghost guidance never mentions .cubekit in either language.
+        for has_kit in [false, true] {
+            let ghost = make_ghost("bitcoin_blake2b", has_kit);
+            for language in [Language::English, Language::Spanish] {
+                let (_, _, note) =
+                    render_in(language, || ghost_copy(&ghost, ChainId::BitcoinBlake2b));
+                assert!(
+                    !note.contains(".cubekit"),
+                    "Blake2b ghost guidance must be phrase-only ({:?}, has_kit={}): {}",
+                    language,
+                    has_kit,
+                    note
+                );
+            }
+        }
+
+        // Non-Blake2b ghost details in Spanish localize both primary and secondary action labels.
+        let btc_ghost = make_ghost("bitcoin", false);
+        let es_labels = render_in(Language::Spanish, || {
+            ghost_details(&btc_ghost, ChainId::Bitcoin, false)
+        });
+        let shown = super::super::restore_frame::rendered_labels(es_labels).await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Restaurar desde archivo .cubekit…"),
+            "{:?}",
+            shown
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Importar con frase de recuperación…"),
+            "{:?}",
+            shown
+        );
     }
 }
