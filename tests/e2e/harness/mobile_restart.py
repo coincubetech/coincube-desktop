@@ -27,6 +27,13 @@ CHAIN = "testnet4"
 PACKAGE = "io.coincube.keychainApp"
 BOOTSTRAP_LOCK = ".coincube-bootstrap.lock"
 CLOSED_POLL_SECONDS = 0.1
+PIN_SERVICE = "io.coincube.qa.strict-restart.desktop-pin"
+DESKTOP_CUBE_NAME_RE = re.compile(r"[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*")
+
+
+def valid_desktop_cube_name(cube_name):
+    return (isinstance(cube_name, str) and 8 <= len(cube_name) <= 40
+            and DESKTOP_CUBE_NAME_RE.fullmatch(cube_name) is not None)
 
 
 def require(condition, code):
@@ -281,12 +288,18 @@ def closed_window(executable, profile, poll_interval=CLOSED_POLL_SECONDS):
             os.close(fd)
 
 
-def proposal(db, txid):
+def proposal(db, txid, *, unique_prefix=False):
     try:
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
             require(connection.execute("SELECT chain FROM tip").fetchall() == [(CHAIN,)], "CHAIN")
             row = connection.execute("SELECT psbt,broadcast_txid FROM spend_transactions WHERE txid=?",
                                      (bytes.fromhex(txid)[::-1],)).fetchone()
+            if unique_prefix:
+                matching = connection.execute(
+                    "SELECT count(*) FROM spend_transactions WHERE substr(txid, -4) = ?",
+                    (bytes.fromhex(txid[:8])[::-1],),
+                ).fetchone()[0]
+                require(matching == 1, "DRAFT_PREFIX")
             descriptors = connection.execute("SELECT main_descriptor FROM wallets").fetchall()
             require(row is not None and row[1] is None and len(descriptors) == 1, "SAVED_DRAFT")
             return decode_export(row[0].encode() if isinstance(row[0], str) else row[0]), descriptors[0][0]
@@ -379,6 +392,56 @@ def verify_signature(before, after, review):
     return fee
 
 
+def desktop_pin_account(profile, qa_account, cube_id):
+    scope = json.dumps([str(profile), qa_account, cube_id], separators=(",", ":")).encode()
+    return hashlib.sha256(scope).hexdigest()
+
+
+def desktop_pin(account):
+    try:
+        pin = command("/usr/bin/security", "find-generic-password", "-s", PIN_SERVICE, "-a", account, "-w")
+    except Blocked:
+        raise Blocked("RESTART_DESKTOP_PIN", "The profile-bound QA Cube PIN is unavailable in macOS Keychain.") from None
+    require(re.fullmatch(rb"[0-9]{4}\n?", pin), "DESKTOP_PIN_FORMAT")
+    return pin.rstrip(b"\n") + b"\n"
+
+
+def desktop_driver(app, expected_sha256):
+    require(app.is_absolute() and app.resolve() == app and app.suffix == ".app", "DESKTOP_DRIVER")
+    binary = unique([app / "Contents/MacOS/coincube-qa-restart"], "DESKTOP_DRIVER")
+    require(binary.is_file() and binary.resolve() == binary, "DESKTOP_DRIVER")
+    with binary.open("rb") as stream:
+        require(hashlib.file_digest(stream, "sha256").hexdigest() == expected_sha256, "DESKTOP_DRIVER_HASH")
+    command("/usr/bin/codesign", "--verify", "--strict", str(app))
+    drive_desktop(binary, "preflight", expected=b"READY")
+    return binary
+
+
+def drive_desktop(binary, *args, expected, pin=None, timeout=18):
+    messages = {
+        b"DESKTOP_PERMISSIONS": "Grant the QA helper Accessibility and Screen Recording access.",
+        b"DESKTOP_FOCUS": "The restarted QA window lost focus or moved.",
+        b"DESKTOP_INPUT": "macOS could not construct an input event for the verified QA window.",
+        b"DESKTOP_CAPTURE": "macOS could not read the exact QA window. Keep screenshot protection enabled.",
+        b"DESKTOP_PIN": "The QA helper did not receive a valid four-digit Cube PIN.",
+        b"DESKTOP_LAYOUT_WINDOW": "The restarted QA Desktop did not open its window.",
+        b"DESKTOP_LAYOUT_LAUNCHER": "The QA helper could not identify the locked Testnet4 Cube.",
+        b"DESKTOP_LAYOUT_CUBE_FACE": "The QA helper could not identify the Cube details or PIN form.",
+        b"DESKTOP_LAYOUT_PIN_FORM": "The QA helper could not identify the Cube's PIN form.",
+        b"DESKTOP_LAYOUT_VAULT_REVIEW": "The Cube did not unlock to the Vault draft summary.",
+        b"DESKTOP_LAYOUT_PROPOSALS": "The Vault's proposal list did not show the exact draft.",
+        b"DESKTOP_LAYOUT_DRAFT_DETAIL": "The selected draft detail did not open.",
+        b"DESKTOP_TARGET": "The exact signed Desktop process and QA window could not be verified.",
+    }
+    try:
+        result = subprocess.run((binary, *args), input=pin, capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        raise Blocked("RESTART_DESKTOP_DRIVER", "The Desktop QA helper did not complete.") from None
+    status = result.stdout.strip()
+    if result.returncode or status != expected:
+        raise Blocked("RESTART_DESKTOP_DRIVER", messages.get(status, "The Desktop QA helper failed."))
+
+
 def run(args, journal):
     require(not journal.data["artifacts"], "FRESH_RUN")
     profile = args.profile
@@ -411,6 +474,15 @@ def run(args, journal):
     cubes = json.loads(private_read(profile / CHAIN / "settings.json"))["cubes"]
     require(len(cubes) == 1, "QA_CUBE")
     cube_id = cubes[0]["id"]
+    driver = None
+    if args.desktop_driver is not None:
+        cube_name = cubes[0]["name"]
+        require(cubes[0]["network"] == CHAIN and valid_desktop_cube_name(cube_name),
+                "DESKTOP_CUBE_NAME")
+        require(proposal(db, args.txid, unique_prefix=True) == (baseline, descriptor), "DRAFT_CHANGED")
+        driver = desktop_driver(args.desktop_driver, args.desktop_driver_sha256)
+        pin_account = desktop_pin_account(profile, args.qa_account, cube_id)
+        desktop_pin(pin_account)
     journals = profile / CHAIN / "mobile-signing-v1"
     locations = []
     for origin in (GRPC, GRPC.removesuffix(":443")):
@@ -461,8 +533,21 @@ def run(args, journal):
         closed.check("DRAFT_BEFORE_RESTART")
         journal.artifact("submitted_while_closed", {"desktop_running": False, "submissions": 1})
     command("/usr/bin/open", "-n", str(app), "--args", "--datadir", str(profile), "--testnet4")
-    print("Desktop restarted. Unlock the disposable Cube and open the original proposal. The runner checks the saved signature automatically.",
-          file=sys.stderr, flush=True)
+    deadline = time.monotonic() + args.deadline
+    if driver is None:
+        print("Desktop restarted. Unlock the disposable Cube and open the original proposal.",
+              file=sys.stderr, flush=True)
+    else:
+        pid = wait_for(deadline, lambda: processes(executable, profile), "The restarted QA Desktop did not appear.")
+        require(pid != original, "RESTART")
+        require(proposal(db, args.txid, unique_prefix=True) == (baseline, descriptor), "DRAFT_BEFORE_OPEN")
+        pin = desktop_pin(pin_account)
+        seconds = int(deadline - time.monotonic())
+        require(seconds > 0, "DESKTOP_DEADLINE")
+        drive_desktop(driver, "reopen", str(pid), str(executable), str(profile), cube_name, args.txid[:8],
+                      str(seconds), expected=b"DRAFT_OPEN", pin=pin, timeout=seconds + 2)
+        require(time.monotonic() < deadline, "DESKTOP_DEADLINE")
+        journal.artifact("desktop_draft_open", {"pid": pid, "txid": args.txid})
 
     def saved_signature():
         pid = processes(executable, profile)
@@ -481,7 +566,7 @@ def run(args, journal):
                 "emulator": binding["avd"], "signer_fingerprint": args.fingerprint, "desktop_restarted": True,
                 "fee_sats": fee, "broadcast": False}
 
-    result = wait_for(time.monotonic() + args.deadline, saved_signature,
+    result = wait_for(deadline, saved_signature,
                       "Desktop did not persist 1/1 and consume its original request reference.")
     journal.artifact("verified_readback", result)
     return result
@@ -495,8 +580,16 @@ def main(argv):
         parser.add_argument("--" + flag, required=True)
     for flag in ("receive-index", "change-index", "max-fee-sats"):
         parser.add_argument("--" + flag, type=int, required=True)
+    automation = parser.add_mutually_exclusive_group(required=True)
+    automation.add_argument("--desktop-driver", type=Path)
+    automation.add_argument("--manual-desktop", action="store_true")
+    parser.add_argument("--desktop-driver-sha256")
     parser.add_argument("--deadline", type=int, default=300)
     args = parser.parse_args(argv)
+    if args.desktop_driver and not re.fullmatch(r"[0-9a-f]{64}", args.desktop_driver_sha256 or ""):
+        parser.error("--desktop-driver requires --desktop-driver-sha256.")
+    if args.manual_desktop and args.desktop_driver_sha256:
+        parser.error("--desktop-driver-sha256 requires --desktop-driver.")
     for name, pattern in (("app_sha256", "[0-9a-f]{64}"), ("txid", "[0-9a-f]{64}"),
                           ("fingerprint", "[0-9a-f]{8}")):
         if not re.fullmatch(pattern, getattr(args, name)):
@@ -509,7 +602,8 @@ def main(argv):
     os.umask(0o077)
     try:
         with closing(Journal(args.run_dir, {"kind": "strict_mobile_restart", "txid": args.txid,
-                                            "profile": str(args.profile), "app_sha256": args.app_sha256})) as journal:
+                                            "profile": str(args.profile), "app_sha256": args.app_sha256,
+                                            "desktop_driver_sha256": args.desktop_driver_sha256})) as journal:
             try:
                 result = run(args, journal)
                 journal.outcome("restart_readback", "passed")
