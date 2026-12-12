@@ -4101,6 +4101,21 @@ impl Home {
                     // `SelectNetwork(chain)` below probes `chain`.
                     drop(self.show_create_cube(false));
                 }
+                // Ensure no stale catalog filter, search query, or prior
+                // selection hides the chosen remote Cube once revealed.
+                if !self.catalog.filter.matches(chain) {
+                    self.catalog.filter = launcher_catalog::NetworkFilter::All;
+                    self.catalog.page = 0;
+                }
+                if !self.catalog.query.is_empty() {
+                    self.catalog.query.clear();
+                    self.catalog.page = 0;
+                }
+                self.catalog.selected = None;
+                self.catalog.motion = None;
+                self.catalog.open_from_floor = false;
+                self.catalog.pending_select = None;
+                self.catalog.dismiss_popovers();
                 Task::batch([
                     self.update(Message::View(ViewMessage::SelectNetwork(chain))),
                     self.fetch_remote_cubes(),
@@ -16608,6 +16623,265 @@ mod tests {
         assert!(outputs
             .iter()
             .any(|msg| matches!(msg, Message::CloseConnectSheet)));
+    }
+
+    #[test]
+    fn remote_recovery_clears_conflicting_catalog_filter_and_query() {
+        // 1. Launcher pinned to Bitcoin Blake2b with a stale query, selection
+        // and page: selecting a remote Bitcoin Cube in Recovery Services must
+        // reveal the Bitcoin remote Cube in both List (`remotes`) and Cubes
+        // floor (`ghosts`) projections.
+        let mut home = signed_in_home();
+        enable_btcb2(&mut home);
+        home.refresh_displayed_networks();
+        let blake2b_cube = CubeSettings::new_with_raw_id(
+            "blake2b-local".into(),
+            "Blake2b Local".into(),
+            ChainId::BitcoinBlake2b,
+        );
+        home.network = ChainId::BitcoinBlake2b;
+        home.state = State::Cubes {
+            cubes: vec![blake2b_cube.clone()],
+            create_cube: false,
+            source: ChainId::BitcoinBlake2b,
+        };
+        home.catalog.filter = launcher_catalog::NetworkFilter::Network(ChainId::BitcoinBlake2b);
+        home.catalog.query = "unrelated-query".into();
+        home.catalog.selected = Some(CubeCatalogKey {
+            chain: ChainId::BitcoinBlake2b,
+            cube_id: blake2b_cube.id,
+        });
+        home.catalog.page = 2;
+        home.remote_cubes = vec![connect_cube(193, ChainId::Bitcoin, true)];
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let target = RecoveryServiceTarget {
+            cube_id: 193,
+            network: "mainnet".to_string(),
+        };
+        let mut server = registered_cube_response("uuid-193");
+        server.network = target.network.clone();
+        home.connect_account.recovery_services = RecoveryServicesState::Ready(vec![server.into()]);
+        drop(home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let request = home.recovery_open_request;
+        let outputs = drain(home.update(Message::RecoveryServiceResolved {
+            target: target.clone(),
+            session_generation: home.connect_account.session_generation(),
+            user_id: 7,
+            request,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert_eq!(home.network, ChainId::Bitcoin);
+        assert_eq!(home.catalog.filter, launcher_catalog::NetworkFilter::All);
+        assert_eq!(
+            home.effective_filter(),
+            launcher_catalog::NetworkFilter::All
+        );
+        assert!(home.catalog.query.is_empty());
+        assert!(home.catalog.selected.is_none());
+        assert_eq!(home.catalog.page, 0);
+        let projection = launcher_catalog::project(&home);
+        assert!(
+            projection.remotes.iter().any(|rc| rc.uuid == "uuid-193"),
+            "Bitcoin remote Cube must be visible in List projection after filter reset"
+        );
+        assert!(
+            projection.ghosts.iter().any(|rc| rc.uuid == "uuid-193"),
+            "Bitcoin remote Cube must be visible in floor ghost projection after filter reset"
+        );
+        assert!(outputs
+            .iter()
+            .any(|msg| matches!(msg, Message::CloseConnectSheet)));
+
+        // 2. From Restore Hub (`showing_create_journey()`) while Blake2b has a
+        // local Cube (`has_cube_list()` is true, so `show_create_cube(false)`
+        // keeps the pinned Blake2b filter): selecting a remote Bitcoin Cube
+        // must still clear the conflicting filter.
+        let mut journey_home = signed_in_home();
+        enable_btcb2(&mut journey_home);
+        journey_home.refresh_displayed_networks();
+        journey_home.network = ChainId::BitcoinBlake2b;
+        journey_home.state = State::Cubes {
+            cubes: vec![CubeSettings::new_with_raw_id(
+                "blake2b-journey".into(),
+                "Blake2b Journey".into(),
+                ChainId::BitcoinBlake2b,
+            )],
+            create_cube: false,
+            source: ChainId::BitcoinBlake2b,
+        };
+        journey_home.catalog.filter =
+            launcher_catalog::NetworkFilter::Network(ChainId::BitcoinBlake2b);
+        journey_home.remote_cubes = vec![connect_cube(193, ChainId::Bitcoin, true)];
+        drop(journey_home.update(Message::View(ViewMessage::ShowRestoreHub)));
+        assert!(journey_home.showing_create_journey());
+        journey_home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let mut server = registered_cube_response("uuid-193");
+        server.network = target.network.clone();
+        journey_home.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![server.into()]);
+        drop(
+            journey_home.update(Message::View(ViewMessage::ConnectAccount(
+                ConnectAccountMessage::OpenRecoveryService(target.clone()),
+            ))),
+        );
+        let request = journey_home.recovery_open_request;
+        drop(journey_home.update(Message::RecoveryServiceResolved {
+            target: target.clone(),
+            session_generation: journey_home.connect_account.session_generation(),
+            user_id: 7,
+            request,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert!(!journey_home.showing_create_journey());
+        assert_eq!(journey_home.network, ChainId::Bitcoin);
+        assert_eq!(
+            journey_home.catalog.filter,
+            launcher_catalog::NetworkFilter::All
+        );
+        let projection = launcher_catalog::project(&journey_home);
+        assert!(projection.remotes.iter().any(|rc| rc.uuid == "uuid-193"));
+        assert!(projection.ghosts.iter().any(|rc| rc.uuid == "uuid-193"));
+
+        // 3. From State::RecoveryInput with a conflicting Developer-mode Test
+        // filter: exiting RecoveryInput must also clear the conflicting filter
+        // so the remote Bitcoin Cube is visible.
+        let mut recovery_home = signed_in_home();
+        recovery_home.developer_mode = true;
+        recovery_home.refresh_displayed_networks();
+        recovery_home.network = ChainId::Testnet4;
+        recovery_home.state = State::NoCube { create_cube: false };
+        recovery_home.catalog.filter = launcher_catalog::NetworkFilter::Test;
+        recovery_home.remote_cubes = vec![connect_cube(193, ChainId::Bitcoin, true)];
+        drop(recovery_home.update(Message::View(ViewMessage::RestoreFromPhrase)));
+        assert!(matches!(recovery_home.state, State::RecoveryInput));
+        recovery_home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let mut server = registered_cube_response("uuid-193");
+        server.network = target.network.clone();
+        recovery_home.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![server.into()]);
+        drop(
+            recovery_home.update(Message::View(ViewMessage::ConnectAccount(
+                ConnectAccountMessage::OpenRecoveryService(target.clone()),
+            ))),
+        );
+        let request = recovery_home.recovery_open_request;
+        drop(recovery_home.update(Message::RecoveryServiceResolved {
+            target: target.clone(),
+            session_generation: recovery_home.connect_account.session_generation(),
+            user_id: 7,
+            request,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert_eq!(recovery_home.network, ChainId::Bitcoin);
+        assert_eq!(
+            recovery_home.catalog.filter,
+            launcher_catalog::NetworkFilter::All
+        );
+        let projection = launcher_catalog::project(&recovery_home);
+        assert!(projection.remotes.iter().any(|rc| rc.uuid == "uuid-193"));
+        assert!(projection.ghosts.iter().any(|rc| rc.uuid == "uuid-193"));
+
+        // 4. Developer-mode Live filter selecting a Testnet4 remote Cube resets
+        // to All, while a compatible Live filter selecting Bitcoin is preserved.
+        let mut dev_home = signed_in_home();
+        dev_home.developer_mode = true;
+        dev_home.refresh_displayed_networks();
+        dev_home.network = ChainId::Bitcoin;
+        dev_home.state = State::NoCube { create_cube: false };
+        dev_home.catalog.filter = launcher_catalog::NetworkFilter::Live;
+        dev_home.remote_cubes = vec![
+            connect_cube(193, ChainId::Bitcoin, true),
+            connect_cube(194, ChainId::Testnet4, true),
+        ];
+        dev_home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let mut btc_server = registered_cube_response("uuid-193");
+        btc_server.network = "mainnet".to_string();
+        let mut t4_server = registered_cube_response("uuid-194");
+        t4_server.id = 194;
+        t4_server.network = "testnet4".to_string();
+        dev_home.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![btc_server.into(), t4_server.into()]);
+        drop(dev_home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let btc_req = dev_home.recovery_open_request;
+        drop(dev_home.update(Message::RecoveryServiceResolved {
+            target,
+            session_generation: dev_home.connect_account.session_generation(),
+            user_id: 7,
+            request: btc_req,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+        }));
+        assert_eq!(
+            dev_home.catalog.filter,
+            launcher_catalog::NetworkFilter::Live,
+            "a filter that already matches the chosen chain should be kept"
+        );
+        assert!(launcher_catalog::project(&dev_home)
+            .remotes
+            .iter()
+            .any(|rc| rc.uuid == "uuid-193"));
+
+        let t4_target = RecoveryServiceTarget {
+            cube_id: 194,
+            network: "testnet4".to_string(),
+        };
+        drop(dev_home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(t4_target.clone()),
+        ))));
+        let t4_req = dev_home.recovery_open_request;
+        drop(dev_home.update(Message::RecoveryServiceResolved {
+            target: t4_target,
+            session_generation: dev_home.connect_account.session_generation(),
+            user_id: 7,
+            request: t4_req,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::Testnet4)),
+        }));
+        assert_eq!(dev_home.network, ChainId::Testnet4);
+        assert_eq!(
+            dev_home.catalog.filter,
+            launcher_catalog::NetworkFilter::All
+        );
+        let projection = launcher_catalog::project(&dev_home);
+        assert!(projection.remotes.iter().any(|rc| rc.uuid == "uuid-194"));
+        assert!(projection.ghosts.iter().any(|rc| rc.uuid == "uuid-194"));
+
+        // 5. Refusal (remote Bitcoin Blake2b) leaves catalog.filter and query intact.
+        let mut refused = signed_in_home();
+        enable_btcb2(&mut refused);
+        refused.refresh_displayed_networks();
+        refused.network = ChainId::BitcoinBlake2b;
+        refused.state = State::NoCube { create_cube: false };
+        refused.catalog.filter = launcher_catalog::NetworkFilter::Network(ChainId::BitcoinBlake2b);
+        refused.catalog.query = "keep-query".into();
+        refused.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let blake2b_target = RecoveryServiceTarget {
+            cube_id: 195,
+            network: "bitcoin_blake2b".to_string(),
+        };
+        let mut blake2b_server = registered_cube_response("uuid-195");
+        blake2b_server.id = 195;
+        blake2b_server.network = blake2b_target.network.clone();
+        refused.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![blake2b_server.into()]);
+        drop(refused.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(blake2b_target.clone()),
+        ))));
+        let req = refused.recovery_open_request;
+        drop(refused.update(Message::RecoveryServiceResolved {
+            target: blake2b_target,
+            session_generation: refused.connect_account.session_generation(),
+            user_id: 7,
+            request: req,
+            result: Ok(RecoveryServiceDestination::Remote(ChainId::BitcoinBlake2b)),
+        }));
+        assert_eq!(
+            refused.catalog.filter,
+            launcher_catalog::NetworkFilter::Network(ChainId::BitcoinBlake2b)
+        );
+        assert_eq!(refused.catalog.query, "keep-query");
     }
 
     #[test]
