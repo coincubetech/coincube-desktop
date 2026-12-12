@@ -32,7 +32,7 @@ use crate::{
         settings::preferences::Zoom,
         state::preferences::{
             AboutPage, BalancePrivacyChrome, BeginSaveError, Operation, PreferencesNotice,
-            PreferencesOwner, SaveOutcome, SaveRequest, Section as PreferencesSection,
+            PreferencesOwner, SaveOutcome, SaveRequest,
         },
         view::{
             connect::{ConnectSheetMessage, ConnectSheetSection},
@@ -1335,16 +1335,19 @@ fn route_guarded_tab_result(
         tab::Message::OpenConnectSignIn => pane::ViewMessage::OpenConnectSignIn,
         tab::Message::OpenPlanBilling => pane::ViewMessage::OpenPlanBilling,
         tab::Message::ToggleTheme => pane::ViewMessage::ToggleTheme,
-        tab::Message::OpenAppPreferences(source) => {
-            return Message::Pane(
-                pane_id,
-                pane::Message::tab(tab_id, tab::Message::OpenAppPreferences(source)),
-            );
-        }
         tab::Message::OpenSettings(source) => {
             return Message::Pane(
                 pane_id,
                 pane::Message::tab(tab_id, tab::Message::OpenSettings(source)),
+            );
+        }
+        tab::Message::OpenSettingsSection(source, area, section) => {
+            return Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::OpenSettingsSection(source, area, section),
+                ),
             );
         }
         tab::Message::GlobalSettingsChanged => pane::ViewMessage::GlobalSettingsChanged,
@@ -2168,14 +2171,10 @@ impl GUI {
             ConnectSheetMessage::FocusAction(id) => {
                 iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
             }
-            ConnectSheetMessage::Close => self.close_settings_sheet(),
             // Not now: the red light clears in every tab and the sheet closes.
             ConnectSheetMessage::DismissSignOut => {
                 self.relay_connect_signed_out_by(None);
                 self.close_settings_sheet()
-            }
-            ConnectSheetMessage::SelectSection(section) => {
-                self.select_connect_section_in_settings(origin, was_duress, section)
             }
             ConnectSheetMessage::OpenAuthentication { create_account } => {
                 self.open_connect_authentication_in_settings(origin, was_duress, create_account)
@@ -2502,22 +2501,6 @@ impl GUI {
         task.map(move |message| Message::Pane(pane_id, pane::Message::tab(tab_id, message)))
     }
 
-    fn select_preferences_section(&mut self, section: PreferencesSection) -> Task<Message> {
-        let target = settings_sheet::Section::from_preferences_section(section);
-        if let Some(sheet) = &mut self.settings.sheet {
-            sheet.select_section(target);
-        }
-        if self
-            .settings
-            .sheet
-            .as_ref()
-            .is_some_and(|sheet| sheet.section == settings_sheet::Section::About)
-        {
-            return self.load_about_versions();
-        }
-        Task::none()
-    }
-
     fn this_device_message(&mut self, message: preferences_view::Message) -> Task<Message> {
         if !self.settings.sheet.as_ref().is_some_and(|sheet| {
             self.overlay_origin_is_current(&sheet.origin)
@@ -2530,7 +2513,6 @@ impl GUI {
             ViewMessage::FocusAction(id) => {
                 iced_runtime::task::widget(iced::advanced::widget::operation::focusable::focus(id))
             }
-            ViewMessage::SelectSection(section) => self.select_preferences_section(section),
             ViewMessage::BackToAbout => {
                 if let Some(sheet) = &mut self.settings.sheet {
                     sheet.this_device.page.open_about_page(AboutPage::Main);
@@ -2584,7 +2566,6 @@ impl GUI {
                 }
                 Task::none()
             }
-            ViewMessage::Action(Action::Close) => self.close_settings_sheet(),
             ViewMessage::Action(Action::RetryLoad) => self.retry_preferences(),
             ViewMessage::Action(Action::OpenLogs) => {
                 if let Some(sheet) = &mut self.settings.sheet {
@@ -4091,20 +4072,6 @@ impl GUI {
         )
     }
 
-    fn open_app_preferences(
-        &mut self,
-        pane_id: pane_grid::Pane,
-        tab_id: usize,
-        source: tab::PreferencesSource,
-    ) -> Task<Message> {
-        self.open_settings_from_tab_at(
-            pane_id,
-            tab_id,
-            source,
-            Some(settings_sheet::Area::ThisDevice),
-        )
-    }
-
     fn handle_duress_lock(
         &mut self,
         pane_id: pane_grid::Pane,
@@ -4964,20 +4931,20 @@ impl GUI {
                 self.open_connect_settings(ConnectSheetSection::PlanBilling, None, false)
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
-                if matches!(inner.as_ref(), tab::Message::OpenAppPreferences(_)) =>
-            {
-                let tab::Message::OpenAppPreferences(source) = *inner else {
-                    unreachable!();
-                };
-                self.open_app_preferences(pane_id, tab_id, source)
-            }
-            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(inner.as_ref(), tab::Message::OpenSettings(_)) =>
             {
                 let tab::Message::OpenSettings(source) = *inner else {
                     unreachable!();
                 };
                 self.open_settings_from_tab(pane_id, tab_id, source)
+            }
+            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
+                if matches!(inner.as_ref(), tab::Message::OpenSettingsSection(_, _, _)) =>
+            {
+                let tab::Message::OpenSettingsSection(source, area, section) = *inner else {
+                    unreachable!();
+                };
+                self.open_settings_from_tab_at(pane_id, tab_id, source, Some(area), Some(section))
             }
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
@@ -5474,7 +5441,7 @@ impl GUI {
         tab_id: usize,
         source: tab::PreferencesSource,
     ) -> Task<Message> {
-        self.open_settings_from_tab_at(pane_id, tab_id, source, None)
+        self.open_settings_from_tab_at(pane_id, tab_id, source, None, None)
     }
 
     fn open_settings_from_tab_at(
@@ -5483,6 +5450,7 @@ impl GUI {
         tab_id: usize,
         source: tab::PreferencesSource,
         area: Option<settings_sheet::Area>,
+        section: Option<settings_sheet::Section>,
     ) -> Task<Message> {
         let current_source = self.panes.get(pane_id).and_then(|pane| {
             pane.tabs
@@ -5508,7 +5476,7 @@ impl GUI {
         if origin.pane != pane_id || origin.tab_id != tab_id || origin.source != source {
             return Task::none();
         }
-        self.open_settings_sheet_at(focus, area)
+        self.open_settings_sheet_at_section(focus, area, section)
     }
 
     /// Opens Settings over the visible launcher or Cube, on the area last

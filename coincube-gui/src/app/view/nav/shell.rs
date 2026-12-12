@@ -48,7 +48,6 @@ pub const LAUNCHER_RETURN_ID: &str = "tenshu.launcher.return";
 pub const CUBE_SWITCHER_ID: &str = "tenshu.cube.switcher";
 pub const CUBE_LOCK_ID: &str = "tenshu.cube.lock.ask";
 pub const CUBE_LOCK_CANCEL_ID: &str = "tenshu.cube.lock.cancel";
-pub const SETTINGS_ID: &str = "tenshu.shell.settings";
 /// The Connect control. One id in every state, so a status change while it
 /// has focus keeps focus on it.
 pub const CONNECTION_ID: &str = "tenshu.connect.status";
@@ -680,7 +679,6 @@ fn nav_row_focus_id(key: &str, message: &Option<Message>, nested: bool) -> Strin
     } else {
         match key {
             "Lock Cube" => CUBE_LOCK_ID.to_owned(),
-            "Settings" => SETTINGS_ID.to_owned(),
             "All Cubes" => "tenshu.launcher.all-cubes".to_owned(),
             _ => format!("tenshu.shell.nav.{key}"),
         }

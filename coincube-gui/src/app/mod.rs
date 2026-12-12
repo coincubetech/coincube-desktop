@@ -13262,7 +13262,6 @@ pub(crate) mod tests {
             Menu::Spark(SparkSubMenu::Send),
             Menu::Spark(SparkSubMenu::Receive),
             Menu::Spark(SparkSubMenu::Transactions(None)),
-            Menu::Spark(SparkSubMenu::Settings(None)),
             Menu::Vault(VaultSubMenu::Overview),
             Menu::Vault(VaultSubMenu::Send),
             Menu::Vault(VaultSubMenu::Receive),
@@ -13270,7 +13269,6 @@ pub(crate) mod tests {
             Menu::Vault(VaultSubMenu::Transactions(None)),
             Menu::Vault(VaultSubMenu::PSBTs(None)),
             Menu::Vault(VaultSubMenu::Recovery),
-            Menu::Vault(VaultSubMenu::Settings(None)),
             Menu::Marketplace(MarketplaceSubMenu::BuySell),
         ]
     }
@@ -21828,49 +21826,46 @@ mod settings_navigation_integration_tests {
             "dark",
             ui_theme::Theme::dark(),
         );
-        assert!(mounted.contains("Wallet & signers"));
         assert!(mounted.contains("Identity and policy"));
         assert!(mounted.contains("Signers"));
         assert!(!mounted.contains("Open Wallet & signers to review"));
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A full-page replacement on a Settings route (the received-payment
-    /// celebration, the unavailable placeholder) shows neither the Settings
-    /// head nor its tabs.
+    /// A full-page replacement on a route with route chrome (the received-payment
+    /// celebration, the unavailable placeholder) shows neither the route head
+    /// nor its tabs.
     #[test]
-    fn replacement_pages_on_settings_routes_take_no_route_chrome() {
+    fn replacement_pages_take_no_route_chrome() {
         let cache = Cache {
             has_vault: true,
             cube_name: "Everyday".into(),
             ..Cache::default()
         };
-        let menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
-            menu::SparkSettingsOption::Connections,
-        )));
+        let menu = Menu::Vault(menu::VaultSubMenu::Coins(None));
         let routed = capture::inspect(
-            "settings-route-page",
+            "tools-route-page",
             view::dashboard(&menu, &cache, iced::widget::text("Page body")),
             (1024, 768),
             "dark",
             ui_theme::Theme::dark(),
         );
         assert!(routed.contains("Page body"));
-        assert!(routed.contains("Spark · Everyday"));
-        assert!(routed.contains("Balances & conversion"));
-        assert!(routed.contains("Lightning address"));
+        assert!(routed.contains("Tools"));
+        assert!(routed.contains("Coin control"));
+        assert!(routed.contains("PSBT proposals"));
 
         let replaced = capture::inspect(
-            "settings-route-replacement",
+            "tools-route-replacement",
             view::replacement_page(&menu, &cache, iced::widget::text("Page body")),
             (1024, 768),
             "dark",
             ui_theme::Theme::dark(),
         );
         assert!(replaced.contains("Page body"));
-        assert!(!replaced.contains("Spark · Everyday"));
-        assert!(!replaced.contains("Balances & conversion"));
-        assert!(!replaced.contains("Lightning address"));
+        assert!(!replaced.contains("Tools"));
+        assert!(!replaced.contains("Coin control"));
+        assert!(!replaced.contains("PSBT proposals"));
     }
 
     /// Every message a task produces, in order.

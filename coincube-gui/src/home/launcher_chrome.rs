@@ -961,8 +961,8 @@ pub(super) fn activity_layer<'a>(home: &Home) -> Option<Element<'a, ViewMessage>
                     )
                     .push(small_link(
                         Id::new("tenshu.launcher.activity.preferences"),
-                        "Turn off in App preferences",
-                        ViewMessage::OpenAppPreferences,
+                        "Turn off in Settings",
+                        ViewMessage::OpenLauncherSettings,
                     )),
             ),
     )
@@ -2533,7 +2533,7 @@ mod top_bar_tests {
     /// gutter. The Launcher shows no balances, so it has no hide-balances eye;
     /// that stays in open Cubes.
     #[test]
-    fn launcher_bars_take_the_shared_layout_and_label_the_preferences_icon() {
+    fn launcher_bars_take_the_shared_layout_and_label_the_settings_button() {
         let home = home(false);
         let projection = launcher_catalog::project(&home);
         let (bar, live) = probe(super::top_bar(&home, &projection, false));
@@ -2697,7 +2697,7 @@ mod top_bar_tests {
             }
             for (id, name) in [
                 (launcher_catalog::connect_id(), "connect"),
-                (launcher_catalog::settings_id(), "preferences"),
+                (launcher_catalog::settings_id(), "settings"),
             ] {
                 save(
                     &mut renderer,
