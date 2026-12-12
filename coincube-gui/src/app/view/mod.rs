@@ -401,7 +401,6 @@ fn dashboard_layout<'a, T: Into<Element<'a, Message>>>(
     let own_steps = head.as_ref().is_some_and(PageHead::has_rule);
     let head = if route_chrome {
         head.map(|head| vault::tools::with_back(menu, cache, head))
-            .or_else(|| settings::frame::page_head(menu, cache))
             .or_else(|| vault::tools::page_head(menu, cache))
     } else {
         head
@@ -1567,7 +1566,7 @@ mod page_head_tests {
         Message,
     };
     use crate::app::cache::{Cache, WalletNames};
-    use crate::app::menu::{CubeSettingsOption, CubeSubMenu, Menu, VaultSubMenu};
+    use crate::app::menu::{CubeSubMenu, Menu, SparkSubMenu, VaultSubMenu};
     use coincube_ui::component::design::PageHead;
     use coincube_ui::widget::{Column, Element};
     use iced::advanced::widget::operation::{Focusable, Scrollable};
@@ -1843,7 +1842,7 @@ mod page_head_tests {
         let long = named("A very long Cube name\nthat goes on and on, line after line");
         let short = named("Everyday");
         let overview = Menu::Cube(CubeSubMenu::Overview);
-        let settings = Menu::Cube(CubeSubMenu::Settings(CubeSettingsOption::General));
+        let spark_receive = Menu::Spark(SparkSubMenu::Receive);
         let tools = Menu::Vault(VaultSubMenu::Recovery);
         let send = Menu::Vault(VaultSubMenu::Send);
         type Page = for<'a> fn(&'a Menu, &'a Cache) -> Element<'a, Message>;
@@ -1854,9 +1853,11 @@ mod page_head_tests {
                 "A very long Cube…",
             ),
             (
-                &settings,
-                |menu, cache| dashboard(menu, cache, rows()),
-                "Cube · A very long Cube…",
+                &spark_receive,
+                |menu, cache| {
+                    dashboard_headed(menu, cache, spark_page_head(cache, "Receive"), rows())
+                },
+                "Spark · A very long Cube…",
             ),
             (
                 &tools,

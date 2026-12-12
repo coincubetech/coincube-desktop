@@ -336,6 +336,16 @@ impl VaultExportModal {
         .into()
     }
 
+    pub fn can_close(&self) -> bool {
+        matches!(
+            self.state,
+            ImportExportState::TimedOut
+                | ImportExportState::Aborted
+                | ImportExportState::Ended
+                | ImportExportState::Closed
+        )
+    }
+
     pub fn start(&mut self) {
         self.state = ImportExportState::Started;
     }

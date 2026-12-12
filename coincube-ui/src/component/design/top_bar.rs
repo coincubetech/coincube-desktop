@@ -39,8 +39,6 @@ const RADIUS: f32 = 6.0;
 /// `.tbtn { border-radius: 8px }` (`cc-buttons v1`: bar buttons are radius 8).
 pub const BUTTON_RADIUS: f32 = 8.0;
 
-/// The accessible name of the legacy App preferences control.
-pub const APP_PREFERENCES: &str = "App preferences";
 /// The label of the Settings control on every bar.
 pub const SETTINGS: &str = "Settings";
 
@@ -55,8 +53,6 @@ const CUBE_HERO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 pub const EYE_OPEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg>"##;
 /// The eye while balances are hidden or not yet known.
 pub const EYE_SHUT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.9 5.8A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-2.6 3.4M6.4 7.4C3.9 9.1 2.5 12 2.5 12S6 18.5 12 18.5c1.8 0 3.3-.5 4.6-1.2M9.9 9.9a3 3 0 0 0 4.2 4.2M4 4l16 16"/></svg>"##;
-/// App preferences (legacy).
-pub const SLIDERS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>"##;
 /// Settings gear icon, matching the approved unified Settings top bar.
 pub const GEAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="2.25"/><circle cx="9" cy="9" r="5"/><path d="M9 2v2M9 14v2M2 9h2M14 9h2M4.05 4.05l1.41 1.41M12.54 12.54l1.41 1.41M4.05 13.95l1.41-1.41M12.54 5.46l1.41-1.41"/></svg>"##;
 
@@ -66,20 +62,20 @@ pub struct TopBar<'a, M> {
     lead: Vec<Element<'a, M>>,
     eye: Option<Element<'a, M>>,
     chips: Vec<Element<'a, M>>,
-    preferences: Element<'a, M>,
+    settings: Element<'a, M>,
 }
 
-/// A bar with the brand on the left and App preferences last on the right.
+/// A bar with the brand on the left and Settings last on the right.
 pub fn top_bar<'a, M: 'a>(
     brand: impl Into<Element<'a, M>>,
-    preferences: impl Into<Element<'a, M>>,
+    settings: impl Into<Element<'a, M>>,
 ) -> TopBar<'a, M> {
     TopBar {
         brand: brand.into(),
         lead: Vec::new(),
         eye: None,
         chips: Vec::new(),
-        preferences: preferences.into(),
+        settings: settings.into(),
     }
 }
 
@@ -112,7 +108,7 @@ impl<'a, M: 'a> From<TopBar<'a, M>> for Element<'a, M> {
             lead,
             eye,
             chips,
-            preferences,
+            settings,
         } = bar;
         let mut row = Row::new()
             .spacing(GAP)
@@ -126,7 +122,7 @@ impl<'a, M: 'a> From<TopBar<'a, M>> for Element<'a, M> {
         for chip in chips {
             row = row.push(chip);
         }
-        Container::new(row.push(preferences))
+        Container::new(row.push(settings))
             .height(Length::Fixed(HEIGHT))
             .padding([0.0, GUTTER])
             .width(Length::Fill)
@@ -333,15 +329,6 @@ pub fn icon_action<'a, M>(
         pressed: false,
         muted: false,
     }
-}
-
-/// The SLIDERS control that opens App preferences (legacy).
-pub fn preferences<'a, M>(
-    id: impl Into<Id>,
-    focus_intent: fn(Id) -> M,
-    on_press: M,
-) -> IconAction<'a, M> {
-    icon_action(id, SLIDERS, APP_PREFERENCES, focus_intent).on_press(on_press)
 }
 
 /// The Settings bar button: a 32px quiet control showing the gear icon and
@@ -757,7 +744,7 @@ mod tests {
         Brand,
         Eye,
         Chip(u8),
-        Preferences,
+        Settings,
     }
 
     const WIDTH: f32 = 1024.0;
@@ -835,7 +822,7 @@ mod tests {
     fn bar() -> Element<'static, Message> {
         top_bar(
             brand_action("brand", Message::Focus, Message::Brand),
-            settings("settings", Message::Focus, Message::Preferences),
+            settings("settings", Message::Focus, Message::Settings),
         )
         .lead(text("Lead"))
         .lead(None::<Element<'static, Message>>)
@@ -1044,7 +1031,7 @@ mod tests {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             cursor,
         );
-        assert_eq!(released, vec![Message::Preferences]);
+        assert_eq!(released, vec![Message::Settings]);
         assert_eq!(laid.probe().focused, Some(Id::new("settings")));
 
         let brand = bounds(&probe, "brand");

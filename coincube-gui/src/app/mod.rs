@@ -6937,6 +6937,7 @@ impl App {
 
     fn stop_with(&mut self, in_background: bool) {
         info!("Close requested");
+        self.cancel_own_screen_flow();
         if let Some(mut destination) = self.transfer_destination.take() {
             destination.revoke();
         }
@@ -10914,6 +10915,9 @@ impl App {
                 // to switch tabs (and possibly poke around this one)
                 // while it's in flight — the flag is consumed on the
                 // auth-success edge a few branches below, or on logout.
+                if self.active_own_screen_flow().is_some() {
+                    self.cancel_own_screen_flow();
+                }
                 let close_task = self
                     .panels
                     .current_mut()
@@ -10925,7 +10929,10 @@ impl App {
                 let nickname_task = self.save_pending_spark_nickname(&menu);
                 return Task::batch([close_task, nickname_task, self.set_current_panel(menu)]);
             }
-            Message::View(view::Message::Close) if self.activity_detail_back_applies() => {
+            Message::View(view::Message::Close)
+                if self.activity_detail_back_applies()
+                    && self.active_own_screen_flow().is_none() =>
+            {
                 return self.route_activity_detail_back();
             }
             // Activity's own results and intents reach it from any route: the
@@ -11700,8 +11707,55 @@ impl App {
         if let Some(panel) = journey {
             // Import or restore holds the window from the imported wallet's
             // Source step until the user leaves Done.
-            panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some())
-        } else if self.cache.ai_access_enabled()
+            return panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some());
+        }
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Cube(menu::CubeSubMenu::Settings(
+                menu::CubeSettingsOption::Recovery
+            )))
+        ) {
+            if let Some(flow_view) = self.panels.global_settings.own_screen_view(&self.cache) {
+                return view::replacement_page(
+                    &self.panels.current,
+                    &self.cache,
+                    coincube_ui::widget::Column::new()
+                        .spacing(20)
+                        .push(flow_view),
+                );
+            }
+        }
+        let base = self.active_panel_base_view();
+        let base_is_vault_settings = matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(opt))
+                if opt != Some(menu::SettingsOption::Connections)
+        ) && !self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(&self.panels.current));
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport
+            ))))
+        ) && !base_is_vault_settings
+        {
+            if let Some(vault_settings) = self
+                .panels
+                .vault_settings
+                .as_ref()
+                .filter(|v| v.active_own_screen_flow().is_some())
+            {
+                return vault_settings.wrap_own_screen_overlay(base);
+            }
+        }
+        base
+    }
+
+    fn active_panel_base_view(&self) -> Element<'_, view::Message> {
+        if self.cache.ai_access_enabled()
             && matches!(
                 self.panels.current,
                 Menu::Cube(menu::CubeSubMenu::Settings(
@@ -12185,6 +12239,48 @@ impl App {
         flush
     }
 
+    pub(crate) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        match self.settings_sheet_menu.as_ref()? {
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::Recovery)) => {
+                self.panels.global_settings.active_own_screen_flow()
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport,
+            ))) => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.active_own_screen_flow()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn own_screen_escape_intent(&self) -> Option<view::Message> {
+        match self.settings_sheet_menu.as_ref()? {
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::Recovery)) => {
+                self.panels.global_settings.own_screen_escape_intent()
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport,
+            ))) => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.own_screen_escape_intent()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cancel_own_screen_flow(&mut self) {
+        self.panels.global_settings.cancel_own_screen_flow();
+        if let Some(vault_settings) = &mut self.panels.vault_settings {
+            vault_settings.interrupt();
+        }
+        self.settings_sheet_menu = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn settings_sheet_menu_for_tests(&self) -> Option<&Menu> {
         self.settings_sheet_menu.as_ref()
@@ -12195,6 +12291,11 @@ impl App {
         &mut self,
     ) -> Option<&mut state::vault::settings::SettingsState> {
         self.panels.vault_settings.as_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn global_settings_mut_for_tests(&mut self) -> &mut state::settings::SettingsState {
+        &mut self.panels.global_settings
     }
 
     #[cfg(test)]
@@ -13161,7 +13262,6 @@ pub(crate) mod tests {
             Menu::Spark(SparkSubMenu::Send),
             Menu::Spark(SparkSubMenu::Receive),
             Menu::Spark(SparkSubMenu::Transactions(None)),
-            Menu::Spark(SparkSubMenu::Settings(None)),
             Menu::Vault(VaultSubMenu::Overview),
             Menu::Vault(VaultSubMenu::Send),
             Menu::Vault(VaultSubMenu::Receive),
@@ -13169,7 +13269,6 @@ pub(crate) mod tests {
             Menu::Vault(VaultSubMenu::Transactions(None)),
             Menu::Vault(VaultSubMenu::PSBTs(None)),
             Menu::Vault(VaultSubMenu::Recovery),
-            Menu::Vault(VaultSubMenu::Settings(None)),
             Menu::Marketplace(MarketplaceSubMenu::BuySell),
         ]
     }
@@ -21727,49 +21826,46 @@ mod settings_navigation_integration_tests {
             "dark",
             ui_theme::Theme::dark(),
         );
-        assert!(mounted.contains("Wallet & signers"));
         assert!(mounted.contains("Identity and policy"));
         assert!(mounted.contains("Signers"));
         assert!(!mounted.contains("Open Wallet & signers to review"));
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A full-page replacement on a Settings route (the received-payment
-    /// celebration, the unavailable placeholder) shows neither the Settings
-    /// head nor its tabs.
+    /// A full-page replacement on a route with route chrome (the received-payment
+    /// celebration, the unavailable placeholder) shows neither the route head
+    /// nor its tabs.
     #[test]
-    fn replacement_pages_on_settings_routes_take_no_route_chrome() {
+    fn replacement_pages_take_no_route_chrome() {
         let cache = Cache {
             has_vault: true,
             cube_name: "Everyday".into(),
             ..Cache::default()
         };
-        let menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
-            menu::SparkSettingsOption::Connections,
-        )));
+        let menu = Menu::Vault(menu::VaultSubMenu::Coins(None));
         let routed = capture::inspect(
-            "settings-route-page",
+            "tools-route-page",
             view::dashboard(&menu, &cache, iced::widget::text("Page body")),
             (1024, 768),
             "dark",
             ui_theme::Theme::dark(),
         );
         assert!(routed.contains("Page body"));
-        assert!(routed.contains("Spark · Everyday"));
-        assert!(routed.contains("Balances & conversion"));
-        assert!(routed.contains("Lightning address"));
+        assert!(routed.contains("Tools"));
+        assert!(routed.contains("Coin control"));
+        assert!(routed.contains("PSBT proposals"));
 
         let replaced = capture::inspect(
-            "settings-route-replacement",
+            "tools-route-replacement",
             view::replacement_page(&menu, &cache, iced::widget::text("Page body")),
             (1024, 768),
             "dark",
             ui_theme::Theme::dark(),
         );
         assert!(replaced.contains("Page body"));
-        assert!(!replaced.contains("Spark · Everyday"));
-        assert!(!replaced.contains("Balances & conversion"));
-        assert!(!replaced.contains("Lightning address"));
+        assert!(!replaced.contains("Tools"));
+        assert!(!replaced.contains("Coin control"));
+        assert!(!replaced.contains("PSBT proposals"));
     }
 
     /// Every message a task produces, in order.
@@ -23433,6 +23529,91 @@ mod wallet_recent_activity_tests {
         app.panels.current = Menu::Vault(menu::VaultSubMenu::Transactions(None));
         drop(app.update(Message::View(view::Message::Close)));
         assert_eq!(app.panels.current, activity, "Vault page detail Back");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Backgrounding an in-flight Recovery Kit via sidebar navigation clears
+    /// `settings_sheet_menu` while preserving the in-flight server state.
+    /// Activity detail Back (`view::Message::Close`) must work immediately
+    /// because the kit is no longer occupying the screen, whereas an actively
+    /// shown own-screen flow still keeps `Close` from navigating behind it.
+    #[test]
+    fn activity_detail_back_works_after_backgrounding_in_flight_recovery_kit() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("activity-kit-bg-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        let activity = Menu::Cube(menu::CubeSubMenu::Activity);
+
+        // Start in-flight Recovery Kit on Backup & protection.
+        drop(app.enter_settings_sheet_section(
+            crate::gui::settings_sheet::Area::Cube,
+            crate::gui::settings_sheet::Section::BackupProtection,
+        ));
+        app.panels.global_settings.recovery_kit.flow =
+            state::settings::recovery_kit::RecoveryKitState::Removing;
+        assert_eq!(
+            app.active_own_screen_flow(),
+            Some(crate::gui::settings_sheet::OwnScreenFlow::RecoveryKit),
+            "Recovery Kit owns the screen while settings_sheet_menu points to Backup & protection"
+        );
+
+        // Sidebar navigation backgrounds the in-flight kit and clears settings_sheet_menu.
+        drop(app.update(Message::View(view::Message::Menu(activity.clone()))));
+        assert!(matches!(
+            app.panels.global_settings.recovery_kit.flow,
+            state::settings::recovery_kit::RecoveryKitState::Removing
+        ));
+        assert!(app.settings_sheet_menu.is_none());
+        assert_eq!(
+            app.active_own_screen_flow(),
+            None,
+            "a backgrounded in-flight Recovery Kit does not occupy the screen"
+        );
+
+        // Opening an Activity detail and pressing Back must return to Activity.
+        drop(app.update(Message::ActivityOpenDetail(
+            state::activity::ActivityTarget::Vault(vault_payment()),
+        )));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None))
+        );
+        assert!(app.activity_detail_back_applies());
+        drop(app.update(Message::View(view::Message::Close)));
+        assert_eq!(
+            app.panels.current, activity,
+            "Activity detail Back must not be blocked by a backgrounded Recovery Kit"
+        );
+        assert!(!app.panels.transactions.as_ref().unwrap().has_selection());
+
+        // Conversely, while a Vault own-screen flow IS occupying the screen over an
+        // Activity detail (even with Recovery Kit still Removing in the background),
+        // Close must NOT steal Back to Activity.
+        drop(app.update(Message::ActivityOpenDetail(
+            state::activity::ActivityTarget::Vault(vault_payment()),
+        )));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None))
+        );
+        drop(app.enter_settings_sheet_section(
+            crate::gui::settings_sheet::Area::Vault,
+            crate::gui::settings_sheet::Section::VaultDataExports,
+        ));
+        drop(app.update(Message::View(view::Message::Settings(
+            view::SettingsMessage::ReviewPlaintextDescriptorExport,
+        ))));
+        assert_eq!(
+            app.active_own_screen_flow(),
+            Some(crate::gui::settings_sheet::OwnScreenFlow::VaultImportExport),
+            "active Vault own-screen flow must not be shadowed by a backgrounded Recovery Kit"
+        );
+        drop(app.update(Message::View(view::Message::Close)));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None)),
+            "Close while a Vault own-screen flow is visible must not navigate Activity detail behind it"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

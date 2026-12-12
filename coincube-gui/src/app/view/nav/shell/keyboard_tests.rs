@@ -264,7 +264,7 @@ fn top_bar_right_group_is_eye_then_chips_then_settings() {
         theme::Theme::dark(),
     );
     assert!(inspection.contains("Settings"));
-    assert!(!inspection.contains("App preferences"));
+    assert!(!inspection.contains("Preferences"));
 
     operate(
         &mut element,
