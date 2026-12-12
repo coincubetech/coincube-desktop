@@ -130,7 +130,49 @@ fn locally_stored_cubes(datadir: &CoincubeDirectory) -> Vec<CubeSettings> {
 #[derive(Debug, Clone)]
 pub enum RecoveryServiceDestination {
     Local(ChainId, CubeSettings, app::Config),
-    Remote(ChainId),
+    Remote(ChainId, Box<RemoteCube>),
+}
+
+impl RecoveryServiceDestination {
+    #[cfg(test)]
+    pub(crate) fn remote_for_test(chain: ChainId, id: u64, uuid: &str) -> Self {
+        Self::Remote(
+            chain,
+            Box::new(RemoteCube {
+                id,
+                uuid: uuid.to_string(),
+                name: format!("Remote Cube {id}"),
+                network: settings::network_to_api_string(chain),
+                has_recovery_kit: true,
+                has_encrypted_seed: true,
+                status_probe_failed: false,
+                phone_recoverable: false,
+                phone_full_cube: false,
+                encryption_pubkey: None,
+                has_vault: None,
+                mark_variation: Default::default(),
+                mark_style: Default::default(),
+            }),
+        )
+    }
+}
+
+fn remote_cube_from_response(sc: &CubeResponse) -> RemoteCube {
+    RemoteCube {
+        id: sc.id,
+        uuid: sc.uuid.clone(),
+        name: sc.name.clone(),
+        network: sc.network.clone(),
+        has_recovery_kit: sc.has_recovery_kit,
+        has_encrypted_seed: false,
+        status_probe_failed: false,
+        phone_recoverable: false,
+        phone_full_cube: false,
+        encryption_pubkey: sc.encryption_pubkey.clone(),
+        has_vault: sc.has_vault,
+        mark_variation: sc.mark_variation.unwrap_or_default(),
+        mark_style: sc.mark_style.unwrap_or_default(),
+    }
 }
 
 /// Which surface initiated the active Recovery Services Cube lookup so leaving
@@ -165,7 +207,10 @@ fn resolve_recovery_service_destination(
     let local_cubes = match settings::Settings::from_file(&network_dir) {
         Ok(settings) => settings.cubes,
         Err(settings::SettingsError::NotFound) => {
-            return Ok(RecoveryServiceDestination::Remote(chain))
+            return Ok(RecoveryServiceDestination::Remote(
+                chain,
+                Box::new(remote_cube_from_response(server_cube)),
+            ))
         }
         Err(error) => return Err(format!("Could not read local Cube settings: {error}")),
     };
@@ -173,7 +218,10 @@ fn resolve_recovery_service_destination(
         .iter()
         .filter(|cube| cube.id == server_cube.uuid);
     let Some(local_cube) = local_matches.next() else {
-        return Ok(RecoveryServiceDestination::Remote(chain));
+        return Ok(RecoveryServiceDestination::Remote(
+            chain,
+            Box::new(remote_cube_from_response(server_cube)),
+        ));
     };
     if local_matches.next().is_some() || local_cube.network != chain {
         return Err("Local Cube identity does not match its chain".to_string());
@@ -2826,7 +2874,29 @@ impl Home {
                     .list_cubes()
                     .await
                     .map_err(|error| error.to_string())?;
-                resolve_recovery_service_destination(&datadir, &resolve_target, &cubes)
+                let mut destination =
+                    resolve_recovery_service_destination(&datadir, &resolve_target, &cubes)?;
+                if let RecoveryServiceDestination::Remote(_, ref mut remote) = destination {
+                    match client.get_recovery_kit_status(remote.id).await {
+                        Ok(status) => {
+                            let (phone_recoverable, phone_full_cube) =
+                                derive_phone_recovery(status.owner_self.as_ref());
+                            remote.has_encrypted_seed = status.has_encrypted_seed;
+                            remote.phone_recoverable = phone_recoverable;
+                            remote.phone_full_cube = phone_full_cube;
+                        }
+                        Err(CoincubeError::NotFound) => {}
+                        Err(e) => {
+                            log::warn!(
+                                "[LAUNCHER] Recovery Kit status probe failed for \"{}\": {}",
+                                remote.name,
+                                e
+                            );
+                            remote.status_probe_failed = true;
+                        }
+                    }
+                }
+                Ok(destination)
             },
             move |result| Message::RecoveryServiceResolved {
                 target: target.clone(),
@@ -4101,7 +4171,7 @@ impl Home {
     ) -> Task<Message> {
         let chain = match &destination {
             RecoveryServiceDestination::Local(chain, ..)
-            | RecoveryServiceDestination::Remote(chain) => *chain,
+            | RecoveryServiceDestination::Remote(chain, _) => *chain,
         };
         if !(self.developer_mode
             || chain == ChainId::Bitcoin
@@ -4124,7 +4194,7 @@ impl Home {
             RecoveryServiceDestination::Local(chain, cube, config) => Task::done(
                 Message::RunToRecovery(self.datadir_path.clone(), config, chain, cube),
             ),
-            RecoveryServiceDestination::Remote(chain) => {
+            RecoveryServiceDestination::Remote(chain, remote) => {
                 if chain.is_blake2b() {
                     self.connect_account.error = Some(
                         crate::app::state::connect::account::PanelError::settled(
@@ -4152,10 +4222,12 @@ impl Home {
                 }
                 // A Connect record is not an unlock credential. Close the
                 // Connect overlay and any underlying Create/Restore journey,
-                // then show the existing remote-only restore card in the Cube
+                // then show the verified remote-only restore card in the Cube
                 // catalog; the user chooses its normal recovery flow.
-                // Refresh the catalog as its earlier account-scoped fetch may
-                // predate this newly selected server row.
+                // Capture the Launcher filter before leaving the journey so
+                // `show_create_cube(false)` does not wipe a compatible filter
+                // (such as `Live`) based on a stale/empty cached list.
+                let prior_filter = self.catalog.filter;
                 self.leave_recovery_services();
                 if self.settings_recovery_services_open {
                     self.settings_recovery_remote_opened = true;
@@ -4167,10 +4239,34 @@ impl Home {
                     // `SelectNetwork(chain)` below probes `chain`.
                     drop(self.show_create_cube(false));
                 }
-                // Ensure no stale catalog filter, search query, or prior
-                // selection hides the chosen remote Cube once revealed.
-                if !self.catalog.filter.matches(chain) {
-                    self.catalog.filter = launcher_catalog::NetworkFilter::All;
+                // Upsert the verified remote record from the first lookup so
+                // the selected Cube is visible immediately even if the
+                // background `fetch_remote_cubes()` refresh fails.
+                let reveal_key = CubeCatalogKey {
+                    chain,
+                    cube_id: remote.uuid.clone(),
+                };
+                if crate::services::duress::decoy::active_decoy_cube_id(self.datadir_path.path())
+                    .is_none()
+                {
+                    if let Some(existing) = self.remote_cubes.iter_mut().find(|cube| {
+                        cube.uuid == remote.uuid
+                            && launcher_catalog::ghost_chain(cube) == Some(chain)
+                    }) {
+                        *existing = *remote;
+                    } else {
+                        self.remote_cubes.push(*remote);
+                    }
+                }
+                // Preserve compatible filters from before the journey closed;
+                // reset to `All` only when the filter excludes `chain`.
+                let target_filter = if prior_filter.matches(chain) {
+                    prior_filter
+                } else {
+                    launcher_catalog::NetworkFilter::All
+                };
+                self.catalog.filter = target_filter;
+                if prior_filter != target_filter {
                     self.catalog.page = 0;
                 }
                 if !self.catalog.query.is_empty() {
@@ -4182,8 +4278,10 @@ impl Home {
                 self.catalog.open_from_floor = false;
                 self.catalog.pending_select = None;
                 self.catalog.dismiss_popovers();
+                let select_task = self.update(Message::View(ViewMessage::SelectNetwork(chain)));
+                self.catalog.pending_reveal = Some(reveal_key);
                 Task::batch([
-                    self.update(Message::View(ViewMessage::SelectNetwork(chain))),
+                    select_task,
                     self.fetch_remote_cubes(),
                     Task::done(Message::CloseConnectSheet),
                 ])
@@ -11605,6 +11703,9 @@ mod network_catalog_tests {
 }
 
 #[cfg(test)]
+pub(crate) use tests::MockConnectServer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -13707,6 +13808,156 @@ mod tests {
             display_name: None,
         });
         home
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "coincube-home-{}-{}",
+                tag,
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Minimal local HTTP mock for Connect API Cube list, limits, and recovery
+    /// kit status endpoints so unit and GUI tests never talk to the configured
+    /// production endpoint.
+    pub(crate) struct MockConnectServer {
+        addr: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockConnectServer {
+        pub(crate) fn start(cubes_json: String) -> Self {
+            use std::io::{Read, Write};
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock Connect");
+            listener
+                .set_nonblocking(true)
+                .expect("set nonblocking on mock Connect");
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (status, body) = if path.starts_with("/api/v1/connect/cubes/limits") {
+                        (
+                            "200 OK",
+                            r#"{"data":{"network":"mainnet","currentCount":1,"maxAllowed":3}}"#
+                                .to_string(),
+                        )
+                    } else if path.contains("/recovery-kit/status") {
+                        (
+                            "200 OK",
+                            r#"{"data":{"hasRecoveryKit":true,"hasEncryptedSeed":true,"hasEncryptedWalletDescriptor":false,"encryptionScheme":"argon2id-aes-256-gcm"}}"#
+                                .to_string(),
+                        )
+                    } else if path == "/api/v1/connect/cubes" {
+                        ("200 OK", format!(r#"{{"data":{cubes_json}}}"#))
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        pub(crate) fn client(&self) -> CoincubeClient {
+            let mut client = CoincubeClient::with_base_url(format!("http://{}", self.addr));
+            client.set_token("synthetic-mock-connect-token");
+            client
+        }
+    }
+
+    impl Drop for MockConnectServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn install_mock_signed_in_session(home: &mut Home, mock: &MockConnectServer) {
+        home.connect_account.install_admitted_client(mock.client());
+        home.connect_account.step = ConnectFlowStep::Dashboard;
+        home.connect_account.user = Some(User {
+            id: 7,
+            email: "founder@example.com".to_string(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+    }
+
+    fn signed_in_isolated_home(tag: &str, mock: &MockConnectServer) -> (Home, TempTestDir) {
+        let dir = TempTestDir::new(tag);
+        let mut home = Home::new(
+            CoincubeDirectory::new(dir.path().to_path_buf()),
+            Some(Network::Bitcoin),
+        )
+        .0;
+        install_mock_signed_in_session(&mut home, mock);
+        (home, dir)
+    }
+
+    fn enable_btcb2_with_mock(home: &mut Home, mock: &MockConnectServer) {
+        install_mock_signed_in_session(home, mock);
+        home.connect_account.bitcoin_blake2b_opt_in = true;
+        home.connect_account.features = Some(
+            serde_json::from_value(serde_json::json!({
+                "plans": [],
+                "bitcoinBlake2bEnabled": true
+            }))
+            .unwrap(),
+        );
     }
 
     pub(super) fn enable_btcb2(home: &mut Home) {
@@ -16422,7 +16673,8 @@ mod tests {
                 }],
             )
             .unwrap(),
-            RecoveryServiceDestination::Remote(ChainId::Bitcoin)
+            RecoveryServiceDestination::Remote(ChainId::Bitcoin, remote)
+                if remote.uuid == "other-device-uuid" && remote.id == 193
         ));
         let mut wrong_network = server.clone();
         wrong_network.network = "testnet4".to_string();
@@ -16490,8 +16742,9 @@ mod tests {
     #[test]
     fn remote_fork_recovery_selection_stays_on_connect_with_a_truthful_error() {
         for chain in [ChainId::BitcoinBlake2b, ChainId::BitcoinBlake2bTestnet4] {
-            let mut home = signed_in_home();
-            enable_btcb2(&mut home);
+            let mock = MockConnectServer::start("[]".to_string());
+            let (mut home, _dir) = signed_in_isolated_home("remote-fork-refusal", &mock);
+            enable_btcb2_with_mock(&mut home, &mock);
             home.global_blake2b_enabled = true;
             home.developer_mode = true; // testnet4 is available only in developer mode
             home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
@@ -16513,7 +16766,11 @@ mod tests {
                 session_generation: home.connect_account.session_generation(),
                 user_id: 7,
                 request,
-                result: Ok(RecoveryServiceDestination::Remote(chain)),
+                result: Ok(RecoveryServiceDestination::remote_for_test(
+                    chain,
+                    193,
+                    "remote-only-fork",
+                )),
             }))
             .is_empty());
             assert!(matches!(
@@ -16529,7 +16786,8 @@ mod tests {
 
     #[test]
     fn remote_bitcoin_recovery_selection_opens_the_catalog() {
-        let mut home = signed_in_home();
+        let mock = MockConnectServer::start("[]".to_string());
+        let (mut home, _dir) = signed_in_isolated_home("remote-btc-catalog", &mock);
         home.state = State::NoCube { create_cube: false };
         // Start from inside the Restore hub to verify a remote Recovery Services
         // selection exits the underlying journey and asks GUI to close Connect.
@@ -16552,7 +16810,11 @@ mod tests {
             session_generation: home.connect_account.session_generation(),
             user_id: 7,
             request,
-            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Bitcoin,
+                193,
+                "remote-bitcoin",
+            )),
         }));
         assert_ne!(home.recovery_open_request, request);
         assert_eq!(home.network, ChainId::Bitcoin);
@@ -16572,7 +16834,8 @@ mod tests {
 
     #[test]
     fn remote_recovery_from_recovery_input_exits_synchronously_to_catalog() {
-        let mut home = signed_in_home();
+        let mock = MockConnectServer::start("[]".to_string());
+        let (mut home, _dir) = signed_in_isolated_home("remote-recovery-input", &mock);
         home.state = State::NoCube { create_cube: false };
         drop(home.update(Message::View(ViewMessage::RestoreFromPhrase)));
         assert!(matches!(home.state, State::RecoveryInput));
@@ -16594,7 +16857,11 @@ mod tests {
             session_generation: home.connect_account.session_generation(),
             user_id: 7,
             request,
-            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Bitcoin,
+                193,
+                "remote-bitcoin",
+            )),
         }));
         assert!(
             !matches!(home.state, State::RecoveryInput) && !home.showing_create_journey(),
@@ -16610,7 +16877,8 @@ mod tests {
     #[test]
     fn remote_recovery_refuses_during_creation_backup_or_creating_cube() {
         for (case, setup_backup) in [("creation-backup", true), ("creating-cube", false)] {
-            let mut home = signed_in_home();
+            let mock = MockConnectServer::start("[]".to_string());
+            let (mut home, _dir) = signed_in_isolated_home(case, &mock);
             if setup_backup {
                 home.state = State::CreationBackup(CreationBackupStep::Choice);
             } else {
@@ -16635,7 +16903,11 @@ mod tests {
                 session_generation: home.connect_account.session_generation(),
                 user_id: 7,
                 request,
-                result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                result: Ok(RecoveryServiceDestination::remote_for_test(
+                    ChainId::Bitcoin,
+                    193,
+                    "remote-bitcoin",
+                )),
             }));
             assert!(
                 !outputs
@@ -16662,8 +16934,9 @@ mod tests {
 
     #[test]
     fn remote_bitcoin_recovery_selection_works_from_blake2b_launcher() {
-        let mut home = signed_in_home();
-        enable_btcb2(&mut home);
+        let mock = MockConnectServer::start("[]".to_string());
+        let (mut home, _dir) = signed_in_isolated_home("remote-btc-from-b2", &mock);
+        enable_btcb2_with_mock(&mut home, &mock);
         home.network = ChainId::BitcoinBlake2b;
         home.state = State::NoCube { create_cube: false };
         home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
@@ -16683,7 +16956,11 @@ mod tests {
             session_generation: home.connect_account.session_generation(),
             user_id: 7,
             request,
-            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Bitcoin,
+                193,
+                "remote-bitcoin",
+            )),
         }));
         assert_eq!(home.network, ChainId::Bitcoin);
         assert!(home.error.is_none());
@@ -16695,12 +16972,13 @@ mod tests {
 
     #[test]
     fn remote_recovery_clears_conflicting_catalog_filter_and_query() {
+        let mock = MockConnectServer::start("[]".to_string());
         // 1. Launcher pinned to Bitcoin Blake2b with a stale query, selection
         // and page: selecting a remote Bitcoin Cube in Recovery Services must
         // reveal the Bitcoin remote Cube in both List (`remotes`) and Cubes
         // floor (`ghosts`) projections.
-        let mut home = signed_in_home();
-        enable_btcb2(&mut home);
+        let (mut home, _dir1) = signed_in_isolated_home("remote-filter-b2", &mock);
+        enable_btcb2_with_mock(&mut home, &mock);
         home.refresh_displayed_networks();
         let blake2b_cube = CubeSettings::new_with_raw_id(
             "blake2b-local".into(),
@@ -16738,7 +17016,11 @@ mod tests {
             session_generation: home.connect_account.session_generation(),
             user_id: 7,
             request,
-            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Bitcoin,
+                193,
+                "uuid-193",
+            )),
         }));
         assert_eq!(home.network, ChainId::Bitcoin);
         assert_eq!(home.catalog.filter, launcher_catalog::NetworkFilter::All);
@@ -16766,8 +17048,8 @@ mod tests {
         // local Cube (`has_cube_list()` is true, so `show_create_cube(false)`
         // keeps the pinned Blake2b filter): selecting a remote Bitcoin Cube
         // must still clear the conflicting filter.
-        let mut journey_home = signed_in_home();
-        enable_btcb2(&mut journey_home);
+        let (mut journey_home, _dir2) = signed_in_isolated_home("remote-filter-journey", &mock);
+        enable_btcb2_with_mock(&mut journey_home, &mock);
         journey_home.refresh_displayed_networks();
         journey_home.network = ChainId::BitcoinBlake2b;
         journey_home.state = State::Cubes {
@@ -16800,7 +17082,11 @@ mod tests {
             session_generation: journey_home.connect_account.session_generation(),
             user_id: 7,
             request,
-            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Bitcoin,
+                193,
+                "uuid-193",
+            )),
         }));
         assert!(!journey_home.showing_create_journey());
         assert_eq!(journey_home.network, ChainId::Bitcoin);
@@ -16815,7 +17101,7 @@ mod tests {
         // 3. From State::RecoveryInput with a conflicting Developer-mode Test
         // filter: exiting RecoveryInput must also clear the conflicting filter
         // so the remote Bitcoin Cube is visible.
-        let mut recovery_home = signed_in_home();
+        let (mut recovery_home, _dir3) = signed_in_isolated_home("remote-filter-recovery", &mock);
         recovery_home.developer_mode = true;
         recovery_home.refresh_displayed_networks();
         recovery_home.network = ChainId::Testnet4;
@@ -16840,7 +17126,11 @@ mod tests {
             session_generation: recovery_home.connect_account.session_generation(),
             user_id: 7,
             request,
-            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Bitcoin,
+                193,
+                "uuid-193",
+            )),
         }));
         assert_eq!(recovery_home.network, ChainId::Bitcoin);
         assert_eq!(
@@ -16853,7 +17143,7 @@ mod tests {
 
         // 4. Developer-mode Live filter selecting a Testnet4 remote Cube resets
         // to All, while a compatible Live filter selecting Bitcoin is preserved.
-        let mut dev_home = signed_in_home();
+        let (mut dev_home, _dir4) = signed_in_isolated_home("remote-filter-dev", &mock);
         dev_home.developer_mode = true;
         dev_home.refresh_displayed_networks();
         dev_home.network = ChainId::Bitcoin;
@@ -16880,7 +17170,11 @@ mod tests {
             session_generation: dev_home.connect_account.session_generation(),
             user_id: 7,
             request: btc_req,
-            result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Bitcoin,
+                193,
+                "uuid-193",
+            )),
         }));
         assert_eq!(
             dev_home.catalog.filter,
@@ -16905,7 +17199,11 @@ mod tests {
             session_generation: dev_home.connect_account.session_generation(),
             user_id: 7,
             request: t4_req,
-            result: Ok(RecoveryServiceDestination::Remote(ChainId::Testnet4)),
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Testnet4,
+                194,
+                "uuid-194",
+            )),
         }));
         assert_eq!(dev_home.network, ChainId::Testnet4);
         assert_eq!(
@@ -16917,8 +17215,8 @@ mod tests {
         assert!(projection.ghosts.iter().any(|rc| rc.uuid == "uuid-194"));
 
         // 5. Refusal (remote Bitcoin Blake2b) leaves catalog.filter and query intact.
-        let mut refused = signed_in_home();
-        enable_btcb2(&mut refused);
+        let (mut refused, _dir5) = signed_in_isolated_home("remote-filter-refusal", &mock);
+        enable_btcb2_with_mock(&mut refused, &mock);
         refused.refresh_displayed_networks();
         refused.network = ChainId::BitcoinBlake2b;
         refused.state = State::NoCube { create_cube: false };
@@ -16943,13 +17241,170 @@ mod tests {
             session_generation: refused.connect_account.session_generation(),
             user_id: 7,
             request: req,
-            result: Ok(RecoveryServiceDestination::Remote(ChainId::BitcoinBlake2b)),
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::BitcoinBlake2b,
+                195,
+                "uuid-195",
+            )),
         }));
         assert_eq!(
             refused.catalog.filter,
             launcher_catalog::NetworkFilter::Network(ChainId::BitcoinBlake2b)
         );
         assert_eq!(refused.catalog.query, "keep-query");
+    }
+
+    /// Regression for CodeRabbit #4900796906, #4900796913, #4900796916:
+    /// 1. Leaving Restore preserves a compatible `Live` filter even when the
+    ///    Launcher had no cached Bitcoin Cubes before the selection.
+    /// 2. The verified remote Cube from the first lookup is upserted
+    ///    immediately so it remains visible even if the follow-up remote-cube
+    ///    refresh fails.
+    /// 3. When local Cubes push the selected remote Cube onto page 1 of the
+    ///    4-card floor, the handoff reveals page 1 and still allows manual
+    ///    paging back to page 0 afterward.
+    #[test]
+    fn remote_recovery_preserves_live_filter_retains_verified_cube_and_reveals_floor_page() {
+        let mock = MockConnectServer::start("[]".to_string());
+
+        // Case A: Developer mode with only test-network Cubes on device and
+        // `Live` filter on empty Bitcoin -> enter Restore -> select uncached
+        // remote Bitcoin Cube -> `Live` filter is preserved AND verified Cube
+        // stays visible even if follow-up RemoteCubesLoaded fails.
+        let (mut live_home, _dir_a) = signed_in_isolated_home("remote-live-preserve", &mock);
+        live_home.developer_mode = true;
+        live_home.refresh_displayed_networks();
+        live_home.network = ChainId::Bitcoin;
+        live_home.state = State::NoCube { create_cube: false };
+        live_home.catalog.filter = launcher_catalog::NetworkFilter::Live;
+        assert!(live_home.remote_cubes.is_empty());
+        drop(live_home.update(Message::View(ViewMessage::ShowRestoreHub)));
+        assert!(live_home.showing_create_journey());
+        live_home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let target = RecoveryServiceTarget {
+            cube_id: 193,
+            network: "mainnet".to_string(),
+        };
+        let mut server = registered_cube_response("uncached-btc-193");
+        server.network = "mainnet".to_string();
+        live_home.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![server.into()]);
+        drop(live_home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let req = live_home.recovery_open_request;
+        drop(live_home.update(Message::RecoveryServiceResolved {
+            target: target.clone(),
+            session_generation: live_home.connect_account.session_generation(),
+            user_id: 7,
+            request: req,
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Bitcoin,
+                193,
+                "uncached-btc-193",
+            )),
+        }));
+        assert_eq!(
+            live_home.catalog.filter,
+            launcher_catalog::NetworkFilter::Live,
+            "compatible Live filter must be preserved when leaving Restore from an empty Bitcoin list"
+        );
+        assert!(
+            launcher_catalog::project(&live_home)
+                .remotes
+                .iter()
+                .any(|rc| rc.uuid == "uncached-btc-193"),
+            "verified remote Cube must appear immediately without waiting for a second list_cubes call"
+        );
+        // Simulate the follow-up fetch_remote_cubes() failing: the verified
+        // Cube must stay in the catalog.
+        let failed_req_id = live_home.remote_cubes_request;
+        drop(live_home.update(Message::RemoteCubesLoaded {
+            request_id: failed_req_id,
+            result: Err("transient network error".to_string()),
+            connect_off: Vec::new(),
+            marks: Default::default(),
+        }));
+        assert!(
+            launcher_catalog::project(&live_home)
+                .remotes
+                .iter()
+                .any(|rc| rc.uuid == "uncached-btc-193"),
+            "verified remote Cube must remain visible when background remote refresh fails"
+        );
+
+        // Case B: Four local Bitcoin Cubes + one remote Bitcoin Cube (5th floor
+        // entry -> page 1 in 4-card layout). Selecting it from page 0 reveals
+        // page 1, and manual paging back to page 0 works and sticks across
+        // subsequent refreshes.
+        let (mut paged_home, _dir_b) = signed_in_isolated_home("remote-floor-page", &mock);
+        let locals: Vec<CubeSettings> = (0..4)
+            .map(|i| {
+                CubeSettings::new_with_raw_id(
+                    format!("local-btc-{i}"),
+                    format!("Local BTC {i}"),
+                    ChainId::Bitcoin,
+                )
+            })
+            .collect();
+        paged_home.network = ChainId::Bitcoin;
+        paged_home.state = State::Cubes {
+            cubes: locals.clone(),
+            create_cube: false,
+            source: ChainId::Bitcoin,
+        };
+        paged_home.catalog.mode = launcher_catalog::LauncherMode::Cubes;
+        paged_home.catalog.page = 0;
+        paged_home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+        let mut server = registered_cube_response("paged-remote-193");
+        server.network = "mainnet".to_string();
+        paged_home.connect_account.recovery_services =
+            RecoveryServicesState::Ready(vec![server.into()]);
+        drop(paged_home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let req = paged_home.recovery_open_request;
+        drop(paged_home.update(Message::RecoveryServiceResolved {
+            target,
+            session_generation: paged_home.connect_account.session_generation(),
+            user_id: 7,
+            request: req,
+            result: Ok(RecoveryServiceDestination::remote_for_test(
+                ChainId::Bitcoin,
+                193,
+                "paged-remote-193",
+            )),
+        }));
+        // Even after Checked delivers the 4 local Bitcoin Cubes, page 1 is shown.
+        drop(paged_home.update(Message::Checked {
+            for_chain: ChainId::Bitcoin,
+            res: Ok(State::Cubes {
+                cubes: locals,
+                create_cube: false,
+                source: ChainId::Bitcoin,
+            }),
+        }));
+        assert_eq!(
+            paged_home.catalog.page, 1,
+            "selecting the 5th floor entry (remote Cube) from page 0 must reveal page 1"
+        );
+        // Manual paging back to page 0 works and is not snapped back by a
+        // subsequent refresh.
+        drop(paged_home.update(Message::View(ViewMessage::Catalog(
+            launcher_catalog::CatalogMessage::Page(0),
+        ))));
+        assert_eq!(paged_home.catalog.page, 0);
+        let refresh_id = paged_home.remote_cubes_request;
+        drop(paged_home.update(Message::RemoteCubesLoaded {
+            request_id: refresh_id,
+            result: Ok(paged_home.remote_cubes.clone()),
+            connect_off: Vec::new(),
+            marks: Default::default(),
+        }));
+        assert_eq!(
+            paged_home.catalog.page, 0,
+            "manual paging after reveal must stay on page 0"
+        );
     }
 
     #[test]
@@ -16986,7 +17441,11 @@ mod tests {
                 session_generation,
                 user_id: 7,
                 request,
-                result: Ok(RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                result: Ok(RecoveryServiceDestination::remote_for_test(
+                    ChainId::Bitcoin,
+                    193,
+                    "local-uuid",
+                )),
             };
             let after_leave = home.recovery_open_request;
             assert!(drain(home.update(completion(old_request))).is_empty());

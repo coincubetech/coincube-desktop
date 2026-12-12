@@ -1293,6 +1293,103 @@ fn probe_network_unavailable_preferences_focus_origin_and_replacement() {
     });
 }
 
+/// Apply widget operations returned by a GUI update (such as `close_settings_sheet`)
+/// to the mounted post-close GUI tree and assert that `expected` receives focus
+/// from those operations — without focusing it from the test.
+fn assert_widget_ops_focus_target(
+    gui: &GUI,
+    ops: Vec<Box<dyn iced::advanced::widget::Operation<()>>>,
+    expected: iced::advanced::widget::Id,
+) {
+    use iced::advanced::widget::operation::{self, focusable, Operation, Outcome};
+    use iced::advanced::{layout, renderer::Headless, widget::Tree, Layout};
+    assert!(
+        !ops.is_empty(),
+        "close handler must emit a widget focus operation for {:?}",
+        expected
+    );
+    for bytes in [
+        coincube_ui::font::REGULAR_BYTES,
+        coincube_ui::font::MEDIUM_BYTES,
+        coincube_ui::font::BOLD_BYTES,
+        coincube_ui::font::BOOTSTRAP_ICONS_BYTE,
+    ] {
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(std::borrow::Cow::Borrowed(bytes));
+    }
+    let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        coincube_ui::font::REGULAR,
+        iced::Pixels(14.0),
+        Some("tiny-skia"),
+    ))
+    .expect("software renderer");
+    let mut element = gui.view();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1024.0, 768.0)),
+    );
+    for mut op in ops {
+        loop {
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::black_box(op.as_mut()),
+            );
+            match op.finish() {
+                Outcome::Chain(next) => op = next,
+                Outcome::None | Outcome::Some(()) => break,
+            }
+        }
+    }
+    let mut find: Box<dyn Operation<iced::advanced::widget::Id>> =
+        Box::new(focusable::find_focused());
+    let found = loop {
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box(find.as_mut()),
+        );
+        match find.finish() {
+            Outcome::None => break None,
+            Outcome::Some(value) => break Some(value),
+            Outcome::Chain(next) => find = next,
+        }
+    };
+    assert_eq!(
+        found,
+        Some(expected),
+        "close handler widget operations must focus the mounted Launcher Connect control"
+    );
+}
+
+async fn outputs_and_widget_ops_within(
+    task: Task<Message>,
+) -> (
+    Vec<Message>,
+    Vec<Box<dyn iced::advanced::widget::Operation<()>>>,
+) {
+    let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut messages = Vec::new();
+    let mut ops = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            Ok(Some(iced_runtime::Action::Output(message))) => messages.push(message),
+            Ok(Some(iced_runtime::Action::Widget(op))) => ops.push(op),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    (messages, ops)
+}
+
 /// Selecting a remote Bitcoin row in Settings › Connect › Recovery services
 /// closes Settings and leaves any underlying Restore or Create journey so the
 /// Cube catalog is revealed; refusal results stay inside Settings with the
@@ -1300,17 +1397,17 @@ fn probe_network_unavailable_preferences_focus_origin_and_replacement() {
 #[test]
 fn probe_remote_recovery_service_selection_closes_connect_and_leaves_restore() {
     use crate::app::state::connect::account::{RecoveryServiceTarget, RecoveryServicesState};
-    use crate::services::coincube::{CoincubeClient, CubeResponse};
+    use crate::services::coincube::CubeResponse;
 
     with_runtime("pr361-remote-recovery-closes-connect", |path, runtime| {
+        let mock_cubes_json = r#"[{"id":193,"uuid":"remote-bitcoin-cube","name":"Remote Cube","network":"mainnet","status":"active","hasRecoveryKit":true,"connectFeaturesDisabled":false}]"#.to_string();
+        let mock = home::MockConnectServer::start(mock_cubes_json);
         let root = CoincubeDirectory::new(path.to_path_buf());
         let mut gui = launcher_gui(&root);
         let pane_id = gui.focus.unwrap();
         let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
         if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
-            let mut client = CoincubeClient::new();
-            client.set_token("synthetic-connect-token");
-            home.connect_account.install_admitted_client(client);
+            home.connect_account.install_admitted_client(mock.client());
         }
         sign_in_home(&mut gui, pane_id);
 
@@ -1399,8 +1496,10 @@ fn probe_remote_recovery_service_selection_closes_connect_and_leaves_restore() {
                     session_generation,
                     user_id: 7,
                     request,
-                    result: Ok(home::RecoveryServiceDestination::Remote(
+                    result: Ok(home::RecoveryServiceDestination::remote_for_test(
                         crate::chain::ChainId::BitcoinBlake2b,
+                        193,
+                        "remote-bitcoin-cube",
                     )),
                 }),
             ),
@@ -1433,8 +1532,8 @@ fn probe_remote_recovery_service_selection_closes_connect_and_leaves_restore() {
         };
 
         // 2. Resolving Remote(Bitcoin) closes Settings, exits Restore, reveals
-        // the Cube catalog on Bitcoin, and resolves return focus to a mounted
-        // Launcher Connect control instead of the unmounted restore close ID.
+        // the Cube catalog on Bitcoin, and its returned focus operation focuses
+        // the mounted Launcher Connect control instead of the unmounted restore close ID.
         let restore_origin = gui.settings.sheet.as_ref().unwrap().origin.clone();
         assert_eq!(
             restore_origin.focus,
@@ -1449,15 +1548,19 @@ fn probe_remote_recovery_service_selection_closes_connect_and_leaves_restore() {
                     session_generation,
                     user_id: 7,
                     request,
-                    result: Ok(home::RecoveryServiceDestination::Remote(
+                    result: Ok(home::RecoveryServiceDestination::remote_for_test(
                         crate::chain::ChainId::Bitcoin,
+                        193,
+                        "remote-bitcoin-cube",
                     )),
                 }),
             ),
         ));
-        let resolve_outputs = runtime.block_on(outputs_within(resolve_task));
+        let (resolve_outputs, mut resolve_ops) =
+            runtime.block_on(outputs_and_widget_ops_within(resolve_task));
         for msg in resolve_outputs {
-            drop(gui.update(msg));
+            let (_, mut ops) = runtime.block_on(outputs_and_widget_ops_within(gui.update(msg)));
+            resolve_ops.append(&mut ops);
         }
         assert!(
             gui.settings.sheet.is_none(),
@@ -1470,7 +1573,7 @@ fn probe_remote_recovery_service_selection_closes_connect_and_leaves_restore() {
             Some(expected_launcher_connect.clone()),
             "return focus after leaving Restore must resolve to the Launcher Connect control"
         );
-        assert_focus_target_mounted(&gui, expected_launcher_connect.clone());
+        assert_widget_ops_focus_target(&gui, resolve_ops, expected_launcher_connect.clone());
         if let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
             assert!(
                 !home.showing_create_journey(),
@@ -1483,7 +1586,7 @@ fn probe_remote_recovery_service_selection_closes_connect_and_leaves_restore() {
 
         // 3. Same flow when Settings › Connect was opened over the Create Cube form
         // (`tenshu.create:close` origin): Remote(Bitcoin) exits Create, closes
-        // Settings, and resolves return focus to the mounted Launcher control.
+        // Settings, and its returned focus operation focuses the mounted Launcher control.
         drop(gui.update(Message::Pane(
             pane_id,
             pane::Message::tab(
@@ -1535,21 +1638,26 @@ fn probe_remote_recovery_service_selection_closes_connect_and_leaves_restore() {
                     session_generation: create_gen,
                     user_id: 7,
                     request: create_req,
-                    result: Ok(home::RecoveryServiceDestination::Remote(
+                    result: Ok(home::RecoveryServiceDestination::remote_for_test(
                         crate::chain::ChainId::Bitcoin,
+                        193,
+                        "remote-bitcoin-cube",
                     )),
                 }),
             ),
         ));
-        for msg in runtime.block_on(outputs_within(create_resolve)) {
-            drop(gui.update(msg));
+        let (create_outputs, mut create_ops) =
+            runtime.block_on(outputs_and_widget_ops_within(create_resolve));
+        for msg in create_outputs {
+            let (_, mut ops) = runtime.block_on(outputs_and_widget_ops_within(gui.update(msg)));
+            create_ops.append(&mut ops);
         }
         assert!(gui.settings.sheet.is_none());
         assert_eq!(
             gui.connect_return_focus(&create_origin),
             Some(expected_launcher_connect.clone())
         );
-        assert_focus_target_mounted(&gui, expected_launcher_connect);
+        assert_widget_ops_focus_target(&gui, create_ops, expected_launcher_connect);
     });
 }
 

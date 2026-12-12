@@ -296,6 +296,10 @@ pub(super) struct CatalogState {
     /// A Cube picked or opened on another network, replayed once that
     /// network is current and its list is checked.
     pub(super) pending_select: Option<(CubeCatalogKey, PendingIntent)>,
+    /// A Cube revealed by Recovery Services whose floor page should stay on
+    /// screen as local/remote refreshes and stage-width measurements land.
+    /// Cleared on any manual paging, selection, filter, or search action.
+    pub(super) pending_reveal: Option<CubeCatalogKey>,
     /// Each floor Open gets a distinct origin carried by its queued Run.
     /// Clearing open_from_floor invalidates that origin even if the selected
     /// identity is later selected again.
@@ -782,6 +786,7 @@ impl Home {
     }
 
     fn select_catalog_floor(&mut self, key: CubeCatalogKey) -> Task<Message> {
+        self.catalog.pending_reveal = None;
         if let Some(task) = self.select_on_other_network(&key, PendingIntent::Select) {
             return task;
         }
@@ -807,6 +812,7 @@ impl Home {
     }
 
     fn apply_catalog_filter(&mut self, filter: NetworkFilter) -> Task<Message> {
+        self.catalog.pending_reveal = None;
         let from_menu = std::mem::take(&mut self.catalog.network_menu);
         // Create and Import act on the current network, so it must
         // be one the filter shows: one network becomes current, and
@@ -875,6 +881,7 @@ impl Home {
     }
 
     fn set_catalog_page(&mut self, page: usize) -> Task<Message> {
+        self.catalog.pending_reveal = None;
         let pages = floor_pages(project(self).floor_len(), self.catalog.page_size());
         if page < pages {
             self.catalog.page = page;
@@ -906,6 +913,7 @@ impl Home {
     }
 
     fn select_catalog_item(&mut self, key: CubeCatalogKey) -> Task<Message> {
+        self.catalog.pending_reveal = None;
         if let Some(task) = self.select_on_other_network(&key, PendingIntent::Select) {
             return task;
         }
@@ -956,6 +964,7 @@ impl Home {
             CatalogMessage::Filter(filter) => self.apply_catalog_filter(filter),
             CatalogMessage::MotionTick(now) => self.advance_catalog_motion(now),
             CatalogMessage::ClearSelection => {
+                self.catalog.pending_reveal = None;
                 // Back spins the Cube to rest and brightens its peers, as the
                 // prototype's `toBrowse` reverses the same transitions.
                 let returning = self.catalog.selected.take();
@@ -969,6 +978,7 @@ impl Home {
                 Task::none()
             }
             CatalogMessage::Query(query) => {
+                self.catalog.pending_reveal = None;
                 self.catalog.query = query;
                 self.catalog.page = 0;
                 self.catalog.open_from_floor = false;
@@ -982,6 +992,7 @@ impl Home {
                 Task::none()
             }
             CatalogMessage::ClearQuery => {
+                self.catalog.pending_reveal = None;
                 self.catalog.query.clear();
                 self.catalog.page = 0;
                 self.catalog.open_from_floor = false;
@@ -1101,6 +1112,7 @@ impl Home {
         // it, so its replay cannot start an unlock from another screen.
         if !catalog_visible(self) {
             self.catalog.pending_select = None;
+            self.catalog.pending_reveal = None;
         }
         // The Key card belongs to the Key button, which needs a Cube the
         // filter shows.
@@ -1112,7 +1124,21 @@ impl Home {
         if !self.activity_blake2b_offered() {
             self.catalog.activity.blake2b = false;
         }
-        let pages = floor_pages(project(self).floor_len(), self.catalog.page_size());
+        let (floor_len, reveal_mismatch, reveal_index) = {
+            let projection = project(self);
+            let floor_len = projection.floor_len();
+            match self.catalog.pending_reveal.as_ref() {
+                Some(reveal_key) if reveal_key.chain != self.network => (floor_len, true, None),
+                Some(reveal_key) => (floor_len, false, projection.floor_position(reveal_key)),
+                None => (floor_len, false, None),
+            }
+        };
+        if reveal_mismatch {
+            self.catalog.pending_reveal = None;
+        } else if let Some(index) = reveal_index {
+            self.catalog.page = floor_page_keeping(index, self.catalog.page_size(), floor_len);
+        }
+        let pages = floor_pages(floor_len, self.catalog.page_size());
         self.catalog.page = self.catalog.page.min(pages - 1);
         if let Some(key) = &self.catalog.selected {
             let hidden_on_floor = self.catalog.mode == LauncherMode::Cubes

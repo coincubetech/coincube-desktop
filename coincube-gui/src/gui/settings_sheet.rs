@@ -4579,7 +4579,11 @@ mod deep_link_tests {
                         session_generation: session_gen,
                         user_id: 7,
                         request: active_request,
-                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                        result: Ok(home::RecoveryServiceDestination::remote_for_test(
+                            ChainId::Bitcoin,
+                            193,
+                            "remote-bitcoin",
+                        )),
                     }),
                 ),
             )));
@@ -4689,7 +4693,11 @@ mod deep_link_tests {
                         session_generation: session_gen,
                         user_id: 7,
                         request: overview_request,
-                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                        result: Ok(home::RecoveryServiceDestination::remote_for_test(
+                            ChainId::Bitcoin,
+                            193,
+                            "remote-bitcoin",
+                        )),
                     }),
                 ),
             )));
@@ -4749,7 +4757,11 @@ mod deep_link_tests {
                         session_generation: session_gen,
                         user_id: 7,
                         request: settings_request,
-                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                        result: Ok(home::RecoveryServiceDestination::remote_for_test(
+                            ChainId::Bitcoin,
+                            193,
+                            "remote-bitcoin",
+                        )),
                     }),
                 ),
             )));
