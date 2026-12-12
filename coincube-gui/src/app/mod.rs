@@ -4105,12 +4105,48 @@ impl App {
     /// Identifies a harmless shell dismissal for the GUI's sole Escape
     /// dispatcher. This does not handle the key or mutate the App.
     pub fn shell_escape_intent(&self) -> Option<view::Message> {
-        view::nav::shell::escape_intent(view::nav::shell::ShellState {
+        if let Some(intent) = view::nav::shell::escape_intent(view::nav::shell::ShellState {
             switcher_open: self.cache.cube_switcher_open,
             connect_open: self.cache.connect_panel_open,
             lock_confirmation: self.cache.cube_lock_confirmation,
             backup_attention: None,
-        })
+        }) {
+            return Some(intent);
+        }
+        self.current_page_settings_escape_intent()
+    }
+
+    /// Cancels an open inline confirmation when one of the legacy full-page
+    /// settings routes is mounted directly in `App::view` (with the Settings
+    /// sheet closed).
+    fn current_page_settings_escape_intent(&self) -> Option<view::Message> {
+        let imported_handles = self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(&self.panels.current));
+        match &self.panels.current {
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(menu::SettingsOption::Node)))
+                if !imported_handles =>
+            {
+                self.panels
+                    .vault_settings
+                    .as_ref()
+                    .and_then(|v| v.node_escape_confirm_intent())
+            }
+            Menu::Spark(menu::SparkSubMenu::Settings(
+                Some(menu::SparkSettingsOption::General) | None,
+            )) => self.panels.spark_settings.is_confirming_off().then_some(
+                view::Message::SparkSettings(view::SparkSettingsMessage::AutoConvertOffCancelled),
+            ),
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::AiAccess)) => {
+                (self.cache.ai_access_enabled() && self.local_mcp.pending_revoke().is_some())
+                    .then_some(view::Message::LocalMcp(
+                        local_mcp::Message::CancelRevokePair,
+                    ))
+            }
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

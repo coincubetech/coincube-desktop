@@ -2055,6 +2055,28 @@ impl BitcoindSettingsState {
             self.node_advanced = true;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn enable_managed_bitcoind_for_tests(
+        &mut self,
+        flavor: crate::node::bitcoind::NodeFlavor,
+    ) {
+        let mut settings = BitcoindSettings::new(
+            Some(NodeType::Bitcoind),
+            BitcoinConfig::new(
+                crate::chain::ChainId::from(Network::Bitcoin),
+                std::time::Duration::from_secs(30),
+            ),
+            BitcoindConfig {
+                rpc_auth: BitcoindRpcAuth::CookieFile(PathBuf::from("/tmp/bitcoin/.cookie")),
+                addr: "127.0.0.1:8332".parse().unwrap(),
+            },
+            false,
+            false,
+        );
+        settings.managed_flavor = Some(flavor);
+        self.bitcoind_settings = Some(settings);
+    }
 }
 
 impl From<BitcoindSettingsState> for Box<dyn State> {

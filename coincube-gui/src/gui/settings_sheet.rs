@@ -4401,12 +4401,13 @@ mod inline_confirm_tests {
                 ))),
             );
 
-            // Set pending flavor switch on the mounted BitcoindSettingsState.
+            // Set managed bitcoind + pending flavor switch on the mounted BitcoindSettingsState.
             if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
                 let node = app
                     .vault_settings_mut_for_tests()
                     .and_then(|v| v.bitcoind_mut_for_tests())
                     .expect("Vault › Node mounts BitcoindSettingsState");
+                node.enable_managed_bitcoind_for_tests(NodeFlavor::Core);
                 node.set_pending_flavor_switch_for_tests(Some(NodeFlavor::Knots));
                 assert!(matches!(
                     app.settings_sheet_escape_intent(Area::Vault, Section::Node),
@@ -4415,6 +4416,20 @@ mod inline_confirm_tests {
                     )))
                 ));
             }
+
+            let texts = rendered_texts(gui.view());
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Switch node software to Bitcoin Knots?"),
+                "flavor switch confirm must render inline inside Settings › Vault › Node: {:?}",
+                texts
+            );
+            assert!(
+                texts.iter().any(|t| t == "Cancel") && texts.iter().any(|t| t == "Switch"),
+                "inline flavor switch confirm must expose Cancel and Switch buttons: {:?}",
+                texts
+            );
 
             // Collapsing "Advanced node settings" clears the pending flavor switch.
             send_settings_app(
@@ -4430,6 +4445,13 @@ mod inline_confirm_tests {
                     "collapsing Advanced node settings must clear pending flavor switch"
                 );
             }
+            let after_collapse = rendered_texts(gui.view());
+            assert!(
+                !after_collapse
+                    .iter()
+                    .any(|t| t == "Switch node software to Bitcoin Knots?"),
+                "collapsed Advanced section must not render the flavor switch confirm"
+            );
 
             // Re-arm and verify leaving Vault › Node also interrupts it.
             if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
@@ -4815,6 +4837,190 @@ mod inline_confirm_tests {
                         .is_none(),
                     "leaving the stale sheet must interrupt the unfocused tab's pending confirm"
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn escape_cancels_inline_confirms_on_full_page_settings_routes_when_sheet_closed() {
+        use crate::app::menu::{
+            CubeSettingsOption, CubeSubMenu, Menu, SettingsOption, SparkSettingsOption,
+            SparkSubMenu, VaultSubMenu,
+        };
+        use crate::app::Message as AppMessage;
+        with_runtime("cdsk67-full-page-escape", |path| {
+            let _ai_access = crate::feature_flags::test_override::ai_access(true);
+            std::fs::create_dir_all(path.join("bitcoin")).unwrap();
+            let (mut app, wallet) = crate::app::shell_tests::bitcoin_app(path);
+            let cube_id = app.cube_settings().id.clone();
+            let paired_id = app.local_mcp_mut_for_tests().seed_client_for_tests(
+                path,
+                &wallet,
+                &cube_id,
+                "Full-page client",
+            );
+            app.cache_mut().ai_access_server_enabled = true;
+            let (mut gui, pane_id) = gui_with_app(path, app);
+            let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            assert!(gui.settings.sheet.is_none());
+
+            // 1. Vault › Node full page: Escape cancels pending scan discard, then flavor switch,
+            // with innermost shell disclosure taking precedence first.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::Menu(Menu::Vault(
+                        VaultSubMenu::Settings(Some(SettingsOption::Node)),
+                    )))),
+                ),
+            )));
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                let node = app
+                    .vault_settings_mut_for_tests()
+                    .and_then(|v| v.bitcoind_mut_for_tests())
+                    .expect("Vault › Node mounts BitcoindSettingsState");
+                node.enable_managed_bitcoind_for_tests(NodeFlavor::Core);
+                node.set_pending_scan_discard_for_tests(Some(RunningScan::WalletSync));
+                node.set_pending_flavor_switch_for_tests(Some(NodeFlavor::Knots));
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::Settings(SettingsMessage::NodeSettings(
+                        NodeSettingsMessage::CancelSwitchDiscardingScan
+                    )))
+                ));
+                // Innermost shell disclosure takes precedence over the page confirm.
+                app.cache_mut().cube_switcher_open = true;
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::ToggleCubeSwitcher)
+                ));
+            }
+            press_escape(&mut gui);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(!app.cache().cube_switcher_open);
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::Settings(SettingsMessage::NodeSettings(
+                        NodeSettingsMessage::CancelSwitchDiscardingScan
+                    )))
+                ));
+            }
+            press_escape(&mut gui);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::Settings(SettingsMessage::NodeSettings(
+                        NodeSettingsMessage::CancelFlavorSwitch
+                    )))
+                ));
+            }
+            press_escape(&mut gui);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app.shell_escape_intent().is_none());
+            }
+
+            // 2. Spark › Balances & conversion full page (both `Some(General)` and `None`):
+            // Escape cancels "Turn off auto-convert?".
+            for route in [
+                Menu::Spark(SparkSubMenu::Settings(Some(SparkSettingsOption::General))),
+                Menu::Spark(SparkSubMenu::Settings(None)),
+            ] {
+                drop(gui.update(Message::Pane(
+                    pane_id,
+                    pane::Message::tab(
+                        tab_id,
+                        tab::Message::Run(AppMessage::View(ViewMessage::Menu(route))),
+                    ),
+                )));
+                for msg in [
+                    ViewMessage::SparkSettings(SparkSettingsMessage::BridgeReachable {
+                        recoverable_funds_sats: 0,
+                    }),
+                    ViewMessage::SparkSettings(SparkSettingsMessage::UserSettingsLoaded(
+                        coincube_spark_protocol::GetUserSettingsOk {
+                            private_mode_enabled: false,
+                            stable_balance_active: true,
+                        },
+                    )),
+                    ViewMessage::SparkSettings(SparkSettingsMessage::AutoConvertOffRequested),
+                ] {
+                    drop(gui.update(Message::Pane(
+                        pane_id,
+                        pane::Message::tab(tab_id, tab::Message::Run(AppMessage::View(msg))),
+                    )));
+                }
+                if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                    assert!(app.spark_settings_for_tests().confirm_off_for_tests());
+                    assert!(matches!(
+                        app.shell_escape_intent(),
+                        Some(ViewMessage::SparkSettings(
+                            SparkSettingsMessage::AutoConvertOffCancelled
+                        ))
+                    ));
+                }
+                press_escape(&mut gui);
+                if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                    assert!(!app.spark_settings_for_tests().confirm_off_for_tests());
+                    assert!(app.shell_escape_intent().is_none());
+                }
+            }
+
+            // 3. Cube › AI access full page: Escape cancels pending revoke and leaves other
+            // routes untouched when not on AI access.
+            if let tab::State::App(app) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+                app.cache_mut().ai_access_server_enabled = true;
+            }
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::Menu(Menu::Cube(
+                        CubeSubMenu::Settings(CubeSettingsOption::AiAccess),
+                    )))),
+                ),
+            )));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::LocalMcp(
+                        local_mcp::Message::RequestRevokePair(paired_id.clone()),
+                    ))),
+                ),
+            )));
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(matches!(
+                    app.shell_escape_intent(),
+                    Some(ViewMessage::LocalMcp(local_mcp::Message::CancelRevokePair))
+                ));
+            }
+            press_escape(&mut gui);
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app.shell_escape_intent().is_none());
+            }
+
+            // On a non-settings route (Overview), Escape must not cancel a stale confirm.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::LocalMcp(
+                        local_mcp::Message::RequestRevokePair(paired_id),
+                    ))),
+                ),
+            )));
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Run(AppMessage::View(ViewMessage::Menu(Menu::Cube(
+                        CubeSubMenu::Overview,
+                    )))),
+                ),
+            )));
+            if let tab::State::App(app) = &gui.panes.get(pane_id).unwrap().tabs[0].state {
+                assert!(app.shell_escape_intent().is_none());
             }
         });
     }
