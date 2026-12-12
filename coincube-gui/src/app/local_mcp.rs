@@ -349,9 +349,37 @@ impl Settings {
         Some((&client.name, id))
     }
 
-    pub(crate) fn revoke_dialog(&self) -> Option<Element<'_, view::Message>> {
-        let (name, id) = self.pending_revoke()?;
-        Some(presentation::revoke_confirmation(name, id))
+    pub(crate) fn cancel_pending_revoke(&mut self) {
+        self.revoke_confirmation = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_client_for_tests(
+        &mut self,
+        root: &std::path::Path,
+        wallet: &crate::app::wallet::Wallet,
+        cube_id: &str,
+        name: &str,
+    ) -> String {
+        let location = pairings::Location::new(root, wallet.chain, cube_id).unwrap();
+        let mut store =
+            pairings::Store::open(location.clone(), zeroize::Zeroizing::new([67; 32]), true)
+                .unwrap();
+        let client_id = store
+            .add(
+                name.to_owned(),
+                pairings::Scope::Read {
+                    wallet: wallet.id().to_string(),
+                    descriptor: pairings::descriptor_identity(wallet),
+                    opaque: "synthetic-opaque".into(),
+                    capabilities: [true, false, false],
+                },
+            )
+            .unwrap();
+        self.enabled = true;
+        self.pairing_location = Some(location);
+        self.pairing_store = Some(store);
+        client_id
     }
 
     /// Read access is its own pairing: choosing it clears transaction and
@@ -1045,11 +1073,10 @@ impl Settings {
     }
     fn toggle_client_management(&mut self, id: String) {
         self.clear_setup_feedback();
-        self.managing = if self.managing.as_deref() == Some(id.as_str()) {
-            None
-        } else {
-            Some(id)
-        };
+        let was_open = self.managing.as_deref() == Some(id.as_str())
+            || self.revoke_confirmation.as_deref() == Some(id.as_str());
+        self.revoke_confirmation = None;
+        self.managing = if was_open { None } else { Some(id) };
     }
 
     fn set_spark_selection(&mut self, value: bool) {
@@ -2085,7 +2112,7 @@ mod tests {
         use iced::advanced::widget::{
             operation, operation::focusable, operation::Focusable, Id, Operation,
         };
-        use iced::{keyboard, Event, Rectangle};
+        use iced::Rectangle;
         use iced_runtime::user_interface::UserInterface;
 
         #[derive(Default)]
@@ -2127,20 +2154,6 @@ mod tests {
             drop(op);
             Arc::try_unwrap(result).unwrap().into_inner().unwrap()
         }
-        pub(super) fn apply(
-            ui: &mut UserInterface<'_, AppMessage, theme::Theme, Renderer>,
-            renderer: &Renderer,
-            operation: impl Operation<()> + 'static,
-        ) {
-            let mut operation: Box<dyn Operation<()>> = Box::new(operation);
-            loop {
-                ui.operate(renderer, &mut operation::black_box(operation.as_mut()));
-                match operation.finish() {
-                    operation::Outcome::None | operation::Outcome::Some(()) => break,
-                    operation::Outcome::Chain(next) => operation = next,
-                }
-            }
-        }
         pub(super) fn apply_task(
             ui: &mut UserInterface<'_, AppMessage, theme::Theme, Renderer>,
             renderer: &Renderer,
@@ -2161,29 +2174,17 @@ mod tests {
                 }
             }
         }
-        pub(super) fn escape() -> Event {
-            let key = keyboard::Key::Named(keyboard::key::Named::Escape);
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            })
-        }
     }
 
     #[test]
     fn ai_access_revoke_dialog_retains_merged_safety_focus() {
         let _ai_access = crate::feature_flags::test_override::ai_access(true);
-        use self::revoke_dialog_probe::{apply, apply_task, escape, focused, Probe};
+        use self::revoke_dialog_probe::{apply_task, focused, Probe};
         use crate::app::menu::{CubeSettingsOption, CubeSubMenu, Menu};
         use coincube_ui::{font, theme, widget::Renderer};
         use iced::advanced::{
             renderer::Headless,
-            widget::{operation, operation::focusable, Id},
+            widget::{operation, Id},
         };
         use iced::{mouse, Size};
         use iced_runtime::user_interface::{Cache as UiCache, UserInterface};
@@ -2248,13 +2249,23 @@ mod tests {
             );
             let mut probe = Probe::default();
             ui.operate(&renderer, &mut operation::black_box(&mut probe));
+            let (_, revoke_bounds) = probe
+                .focus
+                .iter()
+                .find(|(focus_id, _)| {
+                    focus_id == &Id::from(format!("tenshu.ai-access.client.{id}.revoke"))
+                })
+                .expect("client revoke button");
             let title = probe
                 .text
                 .iter()
                 .find(|(text, _)| text == "Revoke this client's access?")
-                .expect("mounted revoke dialog title")
+                .expect("inline revoke confirm title")
                 .1;
-            assert!(title.y >= 0.0 && title.y + title.height <= height);
+            assert!(
+                title.y >= revoke_bounds.y,
+                "inline revoke confirm must sit under its client row"
+            );
             for target in [
                 "tenshu.ai-access.revoke.keep",
                 "tenshu.ai-access.revoke.confirm",
@@ -2263,31 +2274,9 @@ mod tests {
                     .focus
                     .iter()
                     .find(|(id, _)| id == &Id::from(target))
-                    .expect("mounted dialog action");
-                assert!(bounds.y >= 0.0 && bounds.y + bounds.height <= height);
+                    .expect("inline confirm action");
+                assert!(bounds.y >= title.y);
             }
-            assert_eq!(
-                probe.focus.len(),
-                2,
-                "shell controls must be outside Tab order"
-            );
-            apply(&mut ui, &renderer, focusable::focus_next::<()>());
-            assert_eq!(
-                focused(&mut ui, &renderer),
-                Some(Id::from("tenshu.ai-access.revoke.keep"))
-            );
-            let mut messages = Vec::new();
-            ui.update(
-                &[escape()],
-                mouse::Cursor::Unavailable,
-                &mut renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut messages,
-            );
-            assert!(messages.iter().any(|message| matches!(
-                message,
-                super::super::Message::View(view::Message::LocalMcp(Message::CancelRevokePair))
-            )));
         }
         let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
             font::REGULAR,
@@ -2430,17 +2419,17 @@ mod tests {
         let size = Size::new(1024.0, 768.0);
         let switch = Id::from(presentation::ENABLE_ID);
 
-        assert!(app.local_mcp.revoke_dialog().is_none());
+        assert!(app.local_mcp.pending_revoke().is_none());
         let mut ui = UserInterface::build(app.view(), size, UiCache::new(), &mut renderer);
         apply(&mut ui, &renderer, focusable::focus::<()>(switch.clone()));
         assert_eq!(focused(&mut ui, &renderer), Some(switch.clone()));
         let cache = ui.into_cache();
 
-        // Open the dialog. The page is inert and outside traversal meanwhile.
+        // Open the inline confirm. The page's existing widget state survives.
         app.local_mcp.revoke_confirmation = Some(id);
-        assert!(app.local_mcp.revoke_dialog().is_some());
+        assert!(app.local_mcp.pending_revoke().is_some());
         let mut ui = UserInterface::build(app.view(), size, cache, &mut renderer);
-        assert_eq!(focused(&mut ui, &renderer), None);
+        assert_eq!(focused(&mut ui, &renderer), Some(switch.clone()));
         let cache = ui.into_cache();
 
         // Close it without the focus-restoring task: the page's own state
@@ -2450,7 +2439,7 @@ mod tests {
         assert_eq!(
             focused(&mut ui, &renderer),
             Some(switch),
-            "opening and closing the revoke dialog must not reset the page's widget state"
+            "opening and closing the inline revoke confirm must not reset the page's widget state"
         );
         drop(ui);
         drop(app);
@@ -3421,14 +3410,14 @@ mod tests {
     #[test]
     fn ai_access_revoke_dialog_is_mounted_over_dashboard_and_confines_focus() {
         let _ai_access = crate::feature_flags::test_override::ai_access(true);
-        use self::revoke_dialog_probe::{apply, apply_task, escape, focused, Probe};
+        use self::revoke_dialog_probe::{apply_task, focused, Probe};
         use crate::app::menu::{CubeSettingsOption, CubeSubMenu, Menu};
         use coincube_ui::{font, widget::Renderer};
         use iced::advanced::{
             renderer::Headless,
-            widget::{operation, operation::focusable, Id},
+            widget::{operation, Id},
         };
-        use iced::{mouse, Size};
+        use iced::Size;
         use iced_runtime::user_interface::{Cache as UiCache, UserInterface};
 
         let _guard = super::super::session::test_guard();
@@ -3478,13 +3467,23 @@ mod tests {
             );
             let mut probe = Probe::default();
             ui.operate(&renderer, &mut operation::black_box(&mut probe));
+            let (_, revoke_bounds) = probe
+                .focus
+                .iter()
+                .find(|(focus_id, _)| {
+                    focus_id == &Id::from(format!("tenshu.ai-access.client.{id}.revoke"))
+                })
+                .expect("client revoke button");
             let title = probe
                 .text
                 .iter()
                 .find(|(text, _)| text == "Revoke this client's access?")
-                .expect("mounted revoke dialog title")
+                .expect("inline revoke confirm title")
                 .1;
-            assert!(title.y >= 0.0 && title.y + title.height <= height);
+            assert!(
+                title.y >= revoke_bounds.y,
+                "inline revoke confirm must sit under its client row"
+            );
             for target in [
                 "tenshu.ai-access.revoke.keep",
                 "tenshu.ai-access.revoke.confirm",
@@ -3493,31 +3492,9 @@ mod tests {
                     .focus
                     .iter()
                     .find(|(id, _)| id == &Id::from(target))
-                    .expect("mounted dialog action");
-                assert!(bounds.y >= 0.0 && bounds.y + bounds.height <= height);
+                    .expect("inline confirm action");
+                assert!(bounds.y >= title.y);
             }
-            assert_eq!(
-                probe.focus.len(),
-                2,
-                "shell controls must be outside Tab order"
-            );
-            apply(&mut ui, &renderer, focusable::focus_next::<()>());
-            assert_eq!(
-                focused(&mut ui, &renderer),
-                Some(Id::from("tenshu.ai-access.revoke.keep"))
-            );
-            let mut messages = Vec::new();
-            ui.update(
-                &[escape()],
-                mouse::Cursor::Unavailable,
-                &mut renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut messages,
-            );
-            assert!(messages.iter().any(|message| matches!(
-                message,
-                super::super::Message::View(view::Message::LocalMcp(Message::CancelRevokePair))
-            )));
         }
         let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
             font::REGULAR,

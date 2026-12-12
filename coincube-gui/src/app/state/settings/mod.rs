@@ -70,6 +70,23 @@ impl SettingsState {
         self.setting = Some(recovery.into());
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_backup_state_for_tests(
+        &mut self,
+        datadir: &crate::dir::CoincubeDirectory,
+        backup_state: general::BackupSeedState,
+    ) {
+        let mut recovery = GeneralSettingsState::new(
+            self.cube_id.clone(),
+            SettingsSection::Recovery,
+            self.current_price_setting.clone(),
+            self.current_unit_setting.clone(),
+            datadir,
+        );
+        recovery.backup_state = backup_state;
+        self.setting = Some(recovery.into());
+    }
+
     /// Load the active Cube's preferences from its authenticated chain directory.
     pub fn from_directory(cube_id: String, directory: &crate::dir::NetworkDirectory) -> Self {
         let (price, unit) = crate::app::settings::Settings::from_file(directory)
@@ -104,6 +121,120 @@ impl SettingsState {
             .as_ref()
             .and_then(|s| s.as_any())
             .and_then(|a| a.downcast_ref::<GeneralSettingsState>())
+    }
+
+    pub(crate) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        use crate::gui::settings_sheet::OwnScreenFlow;
+        if !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None) {
+            Some(OwnScreenFlow::RecoveryKit)
+        } else if self.vault_descriptor.is_active() {
+            Some(OwnScreenFlow::VaultDescriptor)
+        } else if self
+            .general()
+            .is_some_and(|g| g.backup_state != general::BackupSeedState::None)
+        {
+            Some(OwnScreenFlow::RecoveryPhrase)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn own_screen_view<'a>(
+        &'a self,
+        cache: &'a Cache,
+    ) -> Option<Element<'a, view::Message>> {
+        if let Some(kit) = view::settings::recovery_kit::dispatch(
+            &self.recovery_kit.flow,
+            &self.recovery_kit.pin,
+            self.recovery_kit.status.as_ref(),
+        ) {
+            return Some(kit);
+        }
+        if let Some(desc) = view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
+        {
+            return Some(desc);
+        }
+        self.general().and_then(|g| {
+            view::settings::advanced::phrase_step(
+                &g.backup_state,
+                &g.backup_pin,
+                g.backup_mnemonic.as_deref().map(Vec::as_slice),
+                cache.chain(),
+            )
+        })
+    }
+
+    pub(crate) fn own_screen_escape_intent(&self) -> Option<view::Message> {
+        use recovery_kit::RecoveryKitState;
+        match &self.recovery_kit.flow {
+            RecoveryKitState::None => {}
+            RecoveryKitState::Completed { .. } => {
+                return Some(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                    view::RecoveryKitMessage::DismissCompleted,
+                )));
+            }
+            RecoveryKitState::PinEntry { .. }
+            | RecoveryKitState::PasskeyReauth { .. }
+            | RecoveryKitState::ProtectionChoice { .. }
+            | RecoveryKitState::PasswordEntry { .. }
+            | RecoveryKitState::ConfirmRemove
+            | RecoveryKitState::Error { .. } => {
+                return Some(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                    view::RecoveryKitMessage::Cancel,
+                )));
+            }
+            RecoveryKitState::Uploading { .. }
+            | RecoveryKitState::PhoneSealing { .. }
+            | RecoveryKitState::Removing => {
+                return None;
+            }
+        }
+        if self.vault_descriptor.is_active() {
+            return Some(view::Message::Settings(
+                view::SettingsMessage::VaultDescriptor(view::VaultDescriptorMessage::Close),
+            ));
+        }
+        if let Some(g) = self.general() {
+            match g.backup_state {
+                general::BackupSeedState::None => {}
+                general::BackupSeedState::Completed => {
+                    return Some(view::Message::Settings(
+                        view::SettingsMessage::BackupMasterSeed(
+                            view::BackupWalletMessage::Complete,
+                        ),
+                    ));
+                }
+                _ => {
+                    return Some(view::Message::Settings(
+                        view::SettingsMessage::BackupMasterSeed(
+                            view::BackupWalletMessage::PreviousStep,
+                        ),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn cancel_own_screen_flow(&mut self) {
+        self.interrupt();
+        if matches!(
+            self.recovery_kit.flow,
+            recovery_kit::RecoveryKitState::PasskeyReauth { .. }
+        ) {
+            crate::services::passkey::reauth::cancel();
+        }
+        if !matches!(
+            self.recovery_kit.flow,
+            recovery_kit::RecoveryKitState::None
+                | recovery_kit::RecoveryKitState::Uploading { .. }
+                | recovery_kit::RecoveryKitState::PhoneSealing { .. }
+                | recovery_kit::RecoveryKitState::Removing
+        ) {
+            self.recovery_kit.reset_flow();
+        }
     }
 
     /// Leaving Display & appearance for another section saves a Cube name
@@ -299,9 +430,17 @@ impl State for SettingsState {
 
     fn view<'a>(&'a self, menu: &'a Menu, cache: &'a Cache) -> Element<'a, view::Message> {
         use iced::widget::Column;
-        // Recovery-Kit wizard takes over the entire settings page
-        // when active, the same way `BackupSeedState != None` does.
-        if !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None) {
+        let on_recovery_section = matches!(
+            menu,
+            Menu::Cube(crate::app::menu::CubeSubMenu::Settings(
+                crate::app::menu::CubeSettingsOption::Recovery
+            ))
+        );
+        // Recovery-Kit wizard takes over Backup & protection when active
+        // (and never hijacks unrelated Cube sections like Display & appearance).
+        if on_recovery_section
+            && !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None)
+        {
             if let Some(wizard) = crate::app::view::settings::recovery_kit::dispatch(
                 &self.recovery_kit.flow,
                 &self.recovery_kit.pin,
@@ -315,10 +454,16 @@ impl State for SettingsState {
             }
         }
         // So does the Vault descriptor, opened from Advanced on Backup.
-        if let Some(step) =
-            crate::app::view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
-        {
-            return crate::app::view::dashboard(menu, cache, Column::new().spacing(20).push(step));
+        if on_recovery_section {
+            if let Some(step) =
+                crate::app::view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
+            {
+                return crate::app::view::dashboard(
+                    menu,
+                    cache,
+                    Column::new().spacing(20).push(step),
+                );
+            }
         }
         if let Some(setting) = &self.setting {
             // Reach into the concrete `GeneralSettingsState` (when
