@@ -21,7 +21,7 @@ use coincube_ui::{
 use super::{
     launcher_activity::{self, ActivityMessage},
     launcher_catalog::{self, CatalogMessage, KeyPart, NetworkFilter, Projection},
-    launcher_coin, launcher_scene, Home, HomeSection, ViewMessage,
+    launcher_coin, launcher_scene, Home, ViewMessage,
 };
 use crate::{
     app::settings::preferences::{NetworkActivitySource, PreferenceChange},
@@ -382,9 +382,7 @@ pub(super) fn connect_control<'a>(
     id: Id,
     enabled: bool,
 ) -> Element<'a, ViewMessage> {
-    let overview = ViewMessage::GoToSection(HomeSection::Connect(
-        crate::app::menu::ConnectSubMenu::Overview,
-    ));
+    let overview = ViewMessage::OpenConnect(crate::app::menu::ConnectSubMenu::Overview);
     let (detail, light, label) = launcher_connect_state(home);
     // Inert while the session is first checked, as before.
     let pressable = enabled
@@ -634,9 +632,7 @@ pub(super) fn dock<'a>(
                 small_link(
                     Id::new("tenshu.launcher.dock.upgrade"),
                     "Upgrade plan",
-                    ViewMessage::GoToSection(HomeSection::Connect(
-                        crate::app::menu::ConnectSubMenu::PlanBilling,
-                    )),
+                    ViewMessage::OpenConnect(crate::app::menu::ConnectSubMenu::PlanBilling),
                 )
             }))
     });
@@ -647,7 +643,7 @@ pub(super) fn dock<'a>(
             small_link(
                 launcher_catalog::recover_vault_id(),
                 "Recover a Vault",
-                ViewMessage::GoToSection(HomeSection::RecoverVault),
+                ViewMessage::ShowRecoverVault,
             )
         });
     let key = (projection.filtered_total > 0).then(|| key_button(home.catalog.key_open()));
@@ -1210,17 +1206,13 @@ pub(super) fn plan_layer<'a>(
         small_link(
             Id::new("tenshu.launcher.plan.billing"),
             "Plan & Billing",
-            ViewMessage::GoToSection(HomeSection::Connect(
-                crate::app::menu::ConnectSubMenu::PlanBilling,
-            )),
+            ViewMessage::OpenConnect(crate::app::menu::ConnectSubMenu::PlanBilling),
         )
     } else {
         small_link(
             Id::new("tenshu.launcher.plan.sign-in"),
             "Sign in to Connect to change plans",
-            ViewMessage::GoToSection(HomeSection::Connect(
-                crate::app::menu::ConnectSubMenu::Overview,
-            )),
+            ViewMessage::OpenConnect(crate::app::menu::ConnectSubMenu::Overview),
         )
     });
     let menu = Container::new(

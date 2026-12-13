@@ -1350,7 +1350,6 @@ fn route_guarded_tab_result(
                 ),
             );
         }
-        tab::Message::GlobalSettingsChanged => pane::ViewMessage::GlobalSettingsChanged,
         tab::Message::ConnectSignedIn => pane::ViewMessage::ConnectSignedIn,
         message => return Message::Pane(pane_id, pane::Message::tab(tab_id, message)),
     };
@@ -2457,7 +2456,15 @@ impl GUI {
         };
         let (task, app) = {
             let (account, app) = match &mut tab.state {
-                tab::State::Home(home) => (&mut home.connect_account, false),
+                tab::State::Home(home) => {
+                    if !matches!(
+                        section,
+                        ConnectSheetSection::Account | ConnectSheetSection::RecoveryServices
+                    ) {
+                        home.leave_recovery_services();
+                    }
+                    (&mut home.connect_account, false)
+                }
                 tab::State::App(app) => (app.connect_sheet_account_mut(), true),
                 _ => return Task::none(),
             };
@@ -4057,10 +4064,13 @@ impl GUI {
     ) -> Task<Message> {
         let Some(origin_focus) = self
             .panes
-            .get(pane_id)
-            .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
-            .and_then(|tab| match &tab.state {
-                tab::State::Home(home) => Some(home.connect_sheet_origin_id()),
+            .get_mut(pane_id)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+            .and_then(|tab| match &mut tab.state {
+                tab::State::Home(home) => {
+                    home.prepare_for_connect_sheet();
+                    Some(home.connect_sheet_origin_id())
+                }
                 _ => None,
             })
         else {
@@ -4844,9 +4854,6 @@ impl GUI {
                 instant,
                 res,
             )) => self.apply_fiat_currencies_result(pane_id, tab_id, source, instant, res),
-            Message::Pane(_, pane::Message::View(pane::ViewMessage::GlobalSettingsChanged)) => {
-                self.reload_all_global_settings()
-            }
             // A Home sign-in re-checks the Connect session of every open Cube,
             // in every pane: a split-off Cube is still an open Cube. Each Init
             // re-enters `update`, so it may adopt the verified sibling client.
@@ -4915,24 +4922,39 @@ impl GUI {
             Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
                 if matches!(
                     inner.as_ref(),
-                    tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                        home::HomeSection::Connect(
-                            crate::app::menu::ConnectSubMenu::Overview
-                                | crate::app::menu::ConnectSubMenu::PlanBilling
-                                | crate::app::menu::ConnectSubMenu::Security
-                                | crate::app::menu::ConnectSubMenu::Duress
-                                | crate::app::menu::ConnectSubMenu::Contacts
-                        )
+                    tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                        crate::app::menu::ConnectSubMenu::Overview
+                            | crate::app::menu::ConnectSubMenu::PlanBilling
+                            | crate::app::menu::ConnectSubMenu::Security
+                            | crate::app::menu::ConnectSubMenu::Duress
+                            | crate::app::menu::ConnectSubMenu::Contacts
                     )))
                 ) =>
             {
-                let tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                    home::HomeSection::Connect(sub),
-                ))) = *inner
+                let tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(sub))) =
+                    *inner
                 else {
                     unreachable!();
                 };
                 self.open_launcher_connect_section(pane_id, tab_id, sub)
+            }
+            Message::Pane(pane_id, pane::Message::Tab(tab_id, inner))
+                if matches!(
+                    inner.as_ref(),
+                    tab::Message::Launch(home::Message::CloseConnectSheet)
+                ) =>
+            {
+                if self.settings.sheet.as_ref().is_some_and(|sheet| {
+                    sheet.origin.pane == pane_id
+                        && sheet.origin.tab_id == tab_id
+                        && sheet.origin.source == tab::PreferencesSource::Home
+                        && sheet.area == settings_sheet::Area::Connect
+                        && sheet.section == settings_sheet::Section::RecoveryServices
+                }) {
+                    self.close_settings_sheet()
+                } else {
+                    Task::none()
+                }
             }
             Message::Pane(pane_id, pane::Message::View(pane::ViewMessage::OpenConnectSignIn))
                 if self.connect_overlay_eligible(pane_id) =>
@@ -5495,7 +5517,18 @@ impl GUI {
         {
             return Task::none();
         }
-        let focus = Some(Self::settings_button_focus_id(source));
+        let focus = Some(match source {
+            tab::PreferencesSource::Home => self
+                .panes
+                .get(pane_id)
+                .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == tab_id))
+                .and_then(|tab| match &tab.state {
+                    tab::State::Home(home) => Some(home.preferences_sheet_origin_id()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| Self::settings_button_focus_id(source)),
+            tab::PreferencesSource::App(_) => Self::settings_button_focus_id(source),
+        });
         let Some(origin) = self.overlay_origin(focus.clone()) else {
             return Task::none();
         };
@@ -5658,7 +5691,28 @@ impl GUI {
         } else {
             Task::none()
         };
-        Task::batch([clear_task, focus_task, enter_task])
+        let recheck_task = if matches!(origin.source, tab::PreferencesSource::Home) {
+            let pane_id = origin.pane;
+            let tab_id = origin.tab_id;
+            self.panes
+                .get_mut(pane_id)
+                .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+                .and_then(|tab| match &mut tab.state {
+                    tab::State::Home(home) => home.recheck_global_feature_if_needed().map(|task| {
+                        task.map(move |message| {
+                            Message::Pane(
+                                pane_id,
+                                pane::Message::tab(tab_id, tab::Message::Launch(message)),
+                            )
+                        })
+                    }),
+                    _ => None,
+                })
+                .unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        };
+        Task::batch([clear_task, focus_task, enter_task, recheck_task])
     }
 
     fn open_cube_backup_from_tab(

@@ -1853,4 +1853,56 @@ mod tests {
             es_svg
         );
     }
+
+    #[test]
+    fn ghost_details_snapshot_localizes_primary_action_in_spanish() {
+        use coincube_ui::locale::{render_in, Language};
+
+        for (chain, restorable, expected, absent) in [
+            (
+                ChainId::Bitcoin,
+                true,
+                "Restaurar en este dispositivo",
+                "Restore to this device",
+            ),
+            (
+                ChainId::Bitcoin,
+                false,
+                "Restaurar desde archivo .cubekit…",
+                "Restore from .cubekit file…",
+            ),
+            (
+                ChainId::BitcoinBlake2b,
+                false,
+                "Importar con frase de recuperación…",
+                "Import with recovery phrase…",
+            ),
+        ] {
+            let svg = render_in(Language::Spanish, || {
+                ghost_details_svg(
+                    chain,
+                    false,
+                    GhostText {
+                        mark: None,
+                        mark_style: Default::default(),
+                        name: "Old <laptop>",
+                        backup: "No Recovery Kit in Connect",
+                        restorable,
+                    },
+                )
+            });
+            assert!(
+                svg.contains(expected),
+                "{}: missing Spanish action {:?}",
+                chain,
+                expected
+            );
+            assert!(
+                !svg.contains(absent),
+                "{}: raw English action {:?} leaked into Spanish SVG",
+                chain,
+                absent
+            );
+        }
+    }
 }

@@ -1949,10 +1949,8 @@ pub(super) mod this_device_tests {
                     pane_id,
                     pane::Message::tab(
                         tab_id,
-                        tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                            home::HomeSection::Connect(
-                                crate::app::menu::ConnectSubMenu::PlanBilling,
-                            ),
+                        tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                            crate::app::menu::ConnectSubMenu::PlanBilling,
                         ))),
                     ),
                 )));
@@ -1966,9 +1964,10 @@ pub(super) mod this_device_tests {
                 assert!(!sheet.connect.auth_open);
                 assert!(gui.overlay_origin_is_current(&sheet.origin));
                 assert_eq!(gui.panes.get(pane_id).unwrap().tabs[0].id, tab_id);
-                assert!(matches!(&gui.panes.get(pane_id).unwrap().tabs[0].state,
-                    tab::State::Home(home) if !matches!(home.active_section,
-                        home::HomeSection::Connect(_))));
+                assert!(matches!(
+                    &gui.panes.get(pane_id).unwrap().tabs[0].state,
+                    tab::State::Home(home) if !home.showing_create_journey()
+                ));
 
                 drop(gui.update(Message::SettingsSheet(
                     settings_sheet::Message::SelectSection(settings_sheet::Section::Contacts),
@@ -2027,8 +2026,8 @@ pub(super) mod this_device_tests {
             pane_id,
             pane::Message::tab(
                 tab_id,
-                tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+                tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                    crate::app::menu::ConnectSubMenu::Overview,
                 ))),
             ),
         )));
@@ -2084,8 +2083,8 @@ pub(super) mod this_device_tests {
                     pane_id,
                     pane::Message::tab(
                         tab_id,
-                        tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                            home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+                        tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                            crate::app::menu::ConnectSubMenu::Overview,
                         ))),
                     ),
                 )));
@@ -2716,7 +2715,12 @@ pub(super) mod this_device_tests {
         let tab::State::Home(home) = &mut tab.state else {
             panic!("the launcher starts as Home");
         };
-        home.active_section = home::HomeSection::RecoverVault;
+        drop(home.update(home::Message::Checked {
+            for_chain: crate::chain::ChainId::Bitcoin,
+            res: Ok(home::State::NoCube { create_cube: false }),
+        }));
+        drop(home.update(home::Message::View(home::ViewMessage::ShowRestoreHub)));
+        assert!(home.showing_restore_hub());
 
         let request = gui.preferences.begin_initialize().unwrap();
         let receipt = GlobalSettings::load_or_initialize_preferences(&root).unwrap();
@@ -2724,7 +2728,7 @@ pub(super) mod this_device_tests {
         let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
             panic!("refresh replaced Home");
         };
-        assert_eq!(home.active_section, home::HomeSection::RecoverVault);
+        assert!(home.showing_restore_hub());
 
         for change in [PreferenceChange::LauncherStyle(LauncherStyle::List)] {
             let request = gui.preferences.begin_save(change).unwrap();
@@ -2733,7 +2737,7 @@ pub(super) mod this_device_tests {
             let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
                 panic!("display edit replaced Home");
             };
-            assert_eq!(home.active_section, home::HomeSection::RecoverVault);
+            assert!(home.showing_restore_hub());
         }
         drop(gui);
         std::fs::remove_dir_all(path).ok();
@@ -3201,8 +3205,8 @@ mod connect_opener_tests {
                 pane_id,
                 pane::Message::tab(
                     tab_id,
-                    tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                        home::HomeSection::Connect(ConnectSubMenu::Overview),
+                    tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                        ConnectSubMenu::Overview,
                     ))),
                 ),
             )));
@@ -3216,7 +3220,7 @@ mod connect_opener_tests {
             assert_eq!(sheet.place, Place::Launcher);
             assert!(matches!(
                 &gui.panes.get(pane_id).unwrap().tabs[0].state,
-                tab::State::Home(home) if !matches!(home.active_section, home::HomeSection::Connect(_))
+                tab::State::Home(home) if !home.showing_create_journey()
             ));
         });
     }
@@ -3307,8 +3311,8 @@ mod connect_opener_tests {
                 pane_id,
                 pane::Message::tab(
                     tab_id,
-                    tab::Message::Launch(home::Message::View(home::ViewMessage::GoToSection(
-                        home::HomeSection::Connect(ConnectSubMenu::PlanBilling),
+                    tab::Message::Launch(home::Message::View(home::ViewMessage::OpenConnect(
+                        ConnectSubMenu::PlanBilling,
                     ))),
                 ),
             )));
@@ -4463,6 +4467,18 @@ mod deep_link_tests {
             let mut gui = super::this_device_tests::launcher_gui(&root);
             let pane_id = gui.focus.unwrap();
             let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            // Settle Home's initial datadir probe so the Launcher catalog
+            // (not the `State::Unchecked` startup loader) is mounted.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::Checked {
+                        for_chain: ChainId::Bitcoin,
+                        res: Ok(home::State::NoCube { create_cube: false }),
+                    }),
+                ),
+            )));
             let target = RecoveryServiceTarget {
                 cube_id: 193,
                 network: "mainnet".to_owned(),
@@ -4575,7 +4591,11 @@ mod deep_link_tests {
                         session_generation: session_gen,
                         user_id: 7,
                         request: active_request,
-                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                        result: Ok(home::RecoveryServiceDestination::remote_for_test(
+                            ChainId::Bitcoin,
+                            193,
+                            "remote-bitcoin",
+                        )),
                     }),
                 ),
             )));
@@ -4586,7 +4606,15 @@ mod deep_link_tests {
             let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
                 unreachable!()
             };
-            assert_eq!(home.active_section, home::HomeSection::Cubes);
+            assert!(
+                home.catalog_visible_for_test(),
+                "Home must leave State::Unchecked / Create journey and show the Launcher catalog"
+            );
+            assert!(
+                home.catalog_floor_contains_cube_for_test(ChainId::Bitcoin, "remote-bitcoin"),
+                "resolving a Remote recovery cube must reveal it on the visible Launcher catalog"
+            );
+            assert!(!home.showing_create_journey());
             assert!(!home.settings_recovery_services_open);
         });
     }
@@ -4599,6 +4627,18 @@ mod deep_link_tests {
             let mut gui = super::this_device_tests::launcher_gui(&root);
             let pane_id = gui.focus.unwrap();
             let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            // Settle Home's initial datadir probe so the Launcher catalog
+            // (not the `State::Unchecked` startup loader) is mounted.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::Checked {
+                        for_chain: ChainId::Bitcoin,
+                        res: Ok(home::State::NoCube { create_cube: false }),
+                    }),
+                ),
+            )));
             let target = RecoveryServiceTarget {
                 cube_id: 193,
                 network: "mainnet".to_owned(),
@@ -4626,8 +4666,7 @@ mod deep_link_tests {
                     display_name: None,
                 });
                 home.connect_account.step = crate::app::state::connect::ConnectFlowStep::Dashboard;
-                home.active_section =
-                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview);
+                home.connect_account.active_sub = crate::app::menu::ConnectSubMenu::Overview;
                 home.connect_account.recovery_services = ready_rows();
                 home.connect_account.session_generation()
             };
@@ -4686,7 +4725,11 @@ mod deep_link_tests {
                         session_generation: session_gen,
                         user_id: 7,
                         request: overview_request,
-                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                        result: Ok(home::RecoveryServiceDestination::remote_for_test(
+                            ChainId::Bitcoin,
+                            193,
+                            "remote-bitcoin",
+                        )),
                     }),
                 ),
             )));
@@ -4695,10 +4738,10 @@ mod deep_link_tests {
                 else {
                     unreachable!()
                 };
-                assert_eq!(home.active_section, home::HomeSection::Cubes);
+                assert_ne!(home.recovery_open_request_for_test(), overview_request);
+                assert!(!home.showing_create_journey());
                 // Return Launcher to Overview for part 2.
-                home.active_section =
-                    home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview);
+                home.connect_account.active_sub = crate::app::menu::ConnectSubMenu::Overview;
                 home.connect_account.recovery_services = ready_rows();
             }
 
@@ -4723,14 +4766,19 @@ mod deep_link_tests {
 
             drop(gui.update(Message::SettingsSheet(super::Message::Close)));
             assert!(gui.settings.sheet.is_none());
-            if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            let invalidated_request = {
+                let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state
+                else {
+                    unreachable!()
+                };
                 assert_ne!(
                     home.recovery_open_request_for_test(),
                     settings_request,
                     "closing Settings › Connect › Recovery services must invalidate a Settings-originated recovery open even when Overview is active underneath"
                 );
                 home.connect_account.recovery_services = ready_rows();
-            }
+                home.recovery_open_request_for_test()
+            };
 
             drop(gui.update(Message::Pane(
                 pane_id,
@@ -4741,7 +4789,11 @@ mod deep_link_tests {
                         session_generation: session_gen,
                         user_id: 7,
                         request: settings_request,
-                        result: Ok(home::RecoveryServiceDestination::Remote(ChainId::Bitcoin)),
+                        result: Ok(home::RecoveryServiceDestination::remote_for_test(
+                            ChainId::Bitcoin,
+                            193,
+                            "remote-bitcoin",
+                        )),
                     }),
                 ),
             )));
@@ -4749,8 +4801,8 @@ mod deep_link_tests {
                 unreachable!()
             };
             assert_eq!(
-                home.active_section,
-                home::HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview),
+                home.recovery_open_request_for_test(),
+                invalidated_request,
                 "invalidated Settings-originated recovery open must not resolve on Overview"
             );
         });

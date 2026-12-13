@@ -126,6 +126,7 @@ impl Home {
                 self.pending_bitcoin_import = None;
                 self.restore_hub = true;
                 self.restore_phone = false;
+                self.restore_recover_vault = false;
                 self.restore_kit_file = Some(KitFilePick::default());
                 if let State::Cubes { create_cube, .. } | State::NoCube { create_cube } =
                     &mut self.state

@@ -845,7 +845,7 @@ fn floor_details<'a>(
     // macOS 14 and a passkey Cube: the reason, then Restore where Open was.
     let refusal = platform_refusal(row);
     let (primary_label, primary_message) = match &refusal {
-        Some((_, restore)) => (localized_copy(RESTORE_FROM_RECOVERY_KIT), restore.clone()),
+        Some((_, restore)) => (RESTORE_FROM_RECOVERY_KIT, restore.clone()),
         None => ("Open", ViewMessage::RunFloorCatalog(row.key.clone())),
     };
     let facts = facts.push(refusal.map(|(message, _)| message));
@@ -2921,6 +2921,24 @@ fn opening_content<'a, M: 'a>(
     quote_width: f32,
     cube_size: f32,
 ) -> (Element<'a, M>, Element<'a, M>) {
+    opening_content_with_gap(
+        face,
+        light,
+        alpha,
+        quote_width,
+        cube_size,
+        crate::loader::CUBE_LOADER_GAP,
+    )
+}
+
+fn opening_content_with_gap<'a, M: 'a>(
+    face: &OpeningFace<'a, M>,
+    light: bool,
+    alpha: f32,
+    quote_width: f32,
+    cube_size: f32,
+    gap: f32,
+) -> (Element<'a, M>, Element<'a, M>) {
     use coincube_ui::font;
     let network = face.cube.network;
     let heading = Row::new()
@@ -2952,7 +2970,6 @@ fn opening_content<'a, M: 'a>(
     let ready = face.stage == super::launcher_opening::Stage::Ready;
     // The Cube loader: the turning Cube, then the quote, then the status
     // (Robert, 2026-11-27), spaced as `loader::cube_loader`.
-    let gap = crate::loader::CUBE_LOADER_GAP;
     let mut body = Column::new()
         .align_x(Alignment::Center)
         .push(design::turning_cube::turning_cube_faded(
@@ -3132,14 +3149,28 @@ pub(crate) fn opening_full_screen<'a, M: 'a + 'static>(
     let alpha = opening.content(now);
     let scene = project_opening(&face.cube.name, face.cube.network);
     let stage = responsive(move |size: Size| {
-        let (heading, body) = opening_content(
+        // On short / high-zoom stages the fixed five-line quote box plus the
+        // stalled-stage action row would otherwise overflow the viewport;
+        // tighten vertical chrome while preserving `OPENING_QUOTE_BOX`.
+        let compact_stage = size.height < 520.0;
+        let gap = if compact_stage {
+            18.0
+        } else {
+            crate::loader::CUBE_LOADER_GAP
+        };
+        let top = if compact_stage {
+            12.0
+        } else {
+            (size.height * 0.09).min(64.0)
+        };
+        let (heading, body) = opening_content_with_gap(
             &face,
             light,
             alpha,
             OPENING_FULL_SCREEN_QUOTE_WIDTH,
             opening_cube_size(size.height),
+            gap,
         );
-        let top = (size.height * 0.09).min(64.0);
         Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
@@ -4215,6 +4246,71 @@ mod tests {
                 assert!(mounted.has_focus(launcher_catalog::select_id(&peer)));
                 // A ghost has no Open, rename or local delete.
                 assert!(!mounted.contains("Next step"));
+            }
+        }
+    }
+
+    #[test]
+    fn ghost_details_localizes_primary_and_phrase_actions_in_spanish() {
+        use coincube_ui::locale::{render_in, Language};
+
+        let restorable = ghost_fixture("kit", "Passkey", true);
+        let nokit = ghost_fixture("nokit", "Old laptop", false);
+        let mut blake2b = ghost_fixture("b2b", "Blake2b cube", false);
+        blake2b.network = crate::app::settings::network_to_api_string(ChainId::BitcoinBlake2b);
+
+        for (case, cube, chain, expected, absent) in [
+            (
+                "connect-kit-ghost",
+                &restorable,
+                ChainId::Bitcoin,
+                vec!["Restaurar en este dispositivo"],
+                vec!["Restore to this device"],
+            ),
+            (
+                "no-kit-ghost",
+                &nokit,
+                ChainId::Bitcoin,
+                vec![
+                    "Restaurar desde archivo .cubekit…",
+                    "Importar con frase de recuperación…",
+                ],
+                vec![
+                    "Restore from .cubekit file…",
+                    "Import with recovery phrase…",
+                ],
+            ),
+            (
+                "blake2b-ghost",
+                &blake2b,
+                ChainId::BitcoinBlake2b,
+                vec!["Importar con frase de recuperación…"],
+                vec!["Import with recovery phrase…"],
+            ),
+        ] {
+            let mounted = capture::inspect(
+                "ghost-details-es",
+                render_in(Language::Spanish, || ghost_details(cube, chain, false)),
+                (480, 640),
+                "dark",
+                theme::Theme::dark(),
+            );
+            // Name the fixture case rather than cube.uuid in assertion output.
+            for label in expected {
+                assert!(
+                    mounted.contains(label),
+                    "{}: missing Spanish label {:?}",
+                    case,
+                    label
+                );
+            }
+            for raw in absent {
+                assert!(
+                    !mounted.contains(raw),
+                    "{}: raw English label {:?} leaked in Spanish",
+                    case,
+                    raw
+                );
             }
         }
     }
