@@ -4467,6 +4467,18 @@ mod deep_link_tests {
             let mut gui = super::this_device_tests::launcher_gui(&root);
             let pane_id = gui.focus.unwrap();
             let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            // Settle Home's initial datadir probe so the Launcher catalog
+            // (not the `State::Unchecked` startup loader) is mounted.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::Checked {
+                        for_chain: ChainId::Bitcoin,
+                        res: Ok(home::State::NoCube { create_cube: false }),
+                    }),
+                ),
+            )));
             let target = RecoveryServiceTarget {
                 cube_id: 193,
                 network: "mainnet".to_owned(),
@@ -4594,6 +4606,14 @@ mod deep_link_tests {
             let tab::State::Home(home) = &gui.panes.get(pane_id).unwrap().tabs[0].state else {
                 unreachable!()
             };
+            assert!(
+                home.catalog_visible_for_test(),
+                "Home must leave State::Unchecked / Create journey and show the Launcher catalog"
+            );
+            assert!(
+                home.catalog_floor_contains_cube_for_test(ChainId::Bitcoin, "remote-bitcoin"),
+                "resolving a Remote recovery cube must reveal it on the visible Launcher catalog"
+            );
             assert!(!home.showing_create_journey());
             assert!(!home.settings_recovery_services_open);
         });
@@ -4607,6 +4627,18 @@ mod deep_link_tests {
             let mut gui = super::this_device_tests::launcher_gui(&root);
             let pane_id = gui.focus.unwrap();
             let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+            // Settle Home's initial datadir probe so the Launcher catalog
+            // (not the `State::Unchecked` startup loader) is mounted.
+            drop(gui.update(Message::Pane(
+                pane_id,
+                pane::Message::tab(
+                    tab_id,
+                    tab::Message::Launch(home::Message::Checked {
+                        for_chain: ChainId::Bitcoin,
+                        res: Ok(home::State::NoCube { create_cube: false }),
+                    }),
+                ),
+            )));
             let target = RecoveryServiceTarget {
                 cube_id: 193,
                 network: "mainnet".to_owned(),

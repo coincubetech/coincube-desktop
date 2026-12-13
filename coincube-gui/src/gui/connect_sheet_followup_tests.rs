@@ -1234,7 +1234,7 @@ fn probe_p5_capture_compact_composed_sheet() {
 /// Launcher's settings control if the screen changes behind the sheet.
 #[test]
 fn probe_network_unavailable_preferences_focus_origin_and_replacement() {
-    with_runtime("pr361-net-unavail-prefs-focus", |path, _| {
+    with_runtime("pr361-net-unavail-prefs-focus", |path, runtime| {
         let root = CoincubeDirectory::new(path.to_path_buf());
         let mut gui = launcher_gui(&root);
         let pane_id = gui.focus.unwrap();
@@ -1264,11 +1264,12 @@ fn probe_network_unavailable_preferences_focus_origin_and_replacement() {
             Some(expected_unavail.clone())
         );
 
-        // Close without changing network availability: focus returns to the
-        // mounted unavailable-network Settings button.
-        drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
+        // Close without changing network availability: verify the close
+        // handler itself emits widget ops that focus the mounted button.
+        let close_task = gui.update(Message::SettingsSheet(settings_sheet::Message::Close));
+        let (_, ops) = runtime.block_on(outputs_and_widget_ops_within(close_task));
         assert!(gui.settings.sheet.is_none());
-        assert_focus_target_mounted(&gui, expected_unavail.clone());
+        assert_widget_ops_focus_target(&gui, ops, expected_unavail.clone());
 
         // Reopen from unavailable-network, then replace the background screen
         // with the Launcher (simulating enabling the chain / returning to
@@ -1288,8 +1289,161 @@ fn probe_network_unavailable_preferences_focus_origin_and_replacement() {
             iced::advanced::widget::Id::new("tenshu.launcher.catalog:control:settings");
         let return_target = gui.connect_return_focus(&gui.settings.sheet.as_ref().unwrap().origin);
         assert_eq!(return_target, Some(expected_launcher.clone()));
-        drop(gui.update(Message::SettingsSheet(settings_sheet::Message::Close)));
-        assert_focus_target_mounted(&gui, expected_launcher);
+        let close_task = gui.update(Message::SettingsSheet(settings_sheet::Message::Close));
+        let (_, ops) = runtime.block_on(outputs_and_widget_ops_within(close_task));
+        assert!(gui.settings.sheet.is_none());
+        assert_widget_ops_focus_target(&gui, ops, expected_launcher);
+    });
+}
+
+/// Opening Settings from the Create Cube network menu (Developer mode off)
+/// records `"tenshu.create:app-preferences"` and returns focus there when
+/// Developer mode stays off, or falls back to `"tenshu.create:close"` once
+/// enabling Developer mode removes that menu button.
+#[test]
+fn probe_create_network_menu_preferences_focus_origin_and_replacement() {
+    with_runtime("pr361-create-menu-prefs-focus", |path, runtime| {
+        let root = CoincubeDirectory::new(path.to_path_buf());
+        let mut gui = launcher_gui(&root);
+        let receipt = GlobalSettings::load_or_initialize_preferences(&root);
+        gui.preferences = PreferencesOwner::new(GlobalSettings::path(&root), &receipt);
+        let pane_id = gui.focus.unwrap();
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+        // Open Create Cube and expand its header network menu with Developer mode off.
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Launch(home::Message::View(home::ViewMessage::ShowCreateCube(true))),
+            ),
+        )));
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::Launch(home::Message::View(home::ViewMessage::CreateNetworkMenu(
+                    true,
+                ))),
+            ),
+        )));
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::OpenSettings(tab::PreferencesSource::Home),
+            ),
+        )));
+
+        let expected_menu_settings =
+            iced::advanced::widget::Id::new(home::CREATE_NETWORK_MENU_SETTINGS_ID);
+        let sheet = gui
+            .settings
+            .sheet
+            .as_ref()
+            .expect("Settings sheet must open from Create Cube network menu");
+        assert_eq!(sheet.origin.focus, Some(expected_menu_settings.clone()));
+
+        // Closing without enabling Developer mode returns focus to the mounted
+        // network-menu Settings button.
+        let close_task = gui.update(Message::SettingsSheet(settings_sheet::Message::Close));
+        let (_, ops) = runtime.block_on(outputs_and_widget_ops_within(close_task));
+        assert!(gui.settings.sheet.is_none());
+        assert_widget_ops_focus_target(&gui, ops, expected_menu_settings.clone());
+
+        // Reopen from the same button, then enable Developer mode in Settings:
+        // the menu button unmounts, so closing falls back to Create's close button.
+        drop(gui.update(Message::Pane(
+            pane_id,
+            pane::Message::tab(
+                tab_id,
+                tab::Message::OpenSettings(tab::PreferencesSource::Home),
+            ),
+        )));
+        assert_eq!(
+            gui.settings.sheet.as_ref().unwrap().origin.focus,
+            Some(expected_menu_settings)
+        );
+        let pref_task = gui.update(Message::SettingsSheet(settings_sheet::Message::ThisDevice(
+            crate::app::view::preferences::Message::Change(
+                crate::app::settings::preferences::PreferenceChange::DeveloperMode(true),
+            ),
+        )));
+        let (pref_msgs, _) = runtime.block_on(outputs_and_widget_ops_within(pref_task));
+        for msg in pref_msgs {
+            drop(gui.update(msg));
+        }
+        let expected_create_close = iced::advanced::widget::Id::new("tenshu.create:close");
+        let close_task = gui.update(Message::SettingsSheet(settings_sheet::Message::Close));
+        let (_, ops) = runtime.block_on(outputs_and_widget_ops_within(close_task));
+        assert!(gui.settings.sheet.is_none());
+        assert_widget_ops_focus_target(&gui, ops, expected_create_close);
+    });
+}
+
+/// Opening Connect from a Bitcoin Blake2b Launcher and signing out switches
+/// the background screen to `network_unavailable_view`; closing the sheet must
+/// focus the mounted unavailable-network Settings button rather than the
+/// unmounted Launcher Connect control.
+#[test]
+fn probe_blake2b_connect_sign_out_focus_falls_back_to_network_unavailable() {
+    with_runtime("pr361-blake2b-signout-focus", |path, runtime| {
+        let root = CoincubeDirectory::new(path.to_path_buf());
+        let mut gui = launcher_gui(&root);
+        let pane_id = gui.focus.unwrap();
+        let tab_id = gui.panes.get(pane_id).unwrap().tabs[0].id;
+
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            let mut client = crate::services::coincube::CoincubeClient::new();
+            client.set_token("synthetic-btcb2-token");
+            home.connect_account.install_admitted_client(client);
+            home.connect_account.bitcoin_blake2b_opt_in = true;
+            home.connect_account.step = app::state::connect::ConnectFlowStep::Dashboard;
+            home.connect_account.user = Some(crate::services::coincube::User {
+                id: 7,
+                email: "founder@example.test".into(),
+                email_verified: Some(true),
+                display_name: None,
+            });
+            home.connect_account.features = Some(
+                serde_json::from_value(serde_json::json!({
+                    "plans": [],
+                    "bitcoinBlake2bEnabled": true
+                }))
+                .unwrap(),
+            );
+            home.set_network_for_test(crate::chain::ChainId::BitcoinBlake2b);
+            assert!(
+                home.catalog_visible_for_test(),
+                "signed-in enabled Blake2b must show the Launcher catalog"
+            );
+        }
+
+        launcher_connect_entry(&mut gui, pane_id, tab_id);
+        let launcher_connect =
+            iced::advanced::widget::Id::new("tenshu.launcher.catalog:control:connect");
+        assert_eq!(
+            gui.settings.sheet.as_ref().unwrap().origin.focus,
+            Some(launcher_connect)
+        );
+
+        // Sign out while the sheet is open: Blake2b becomes unavailable behind
+        // the sheet and Home mounts `network_unavailable_view`.
+        if let tab::State::Home(home) = &mut gui.panes.get_mut(pane_id).unwrap().tabs[0].state {
+            home.connect_account.user = None;
+            home.connect_account.features = None;
+            home.connect_account.step = app::state::connect::ConnectFlowStep::Login {
+                email: String::new(),
+                loading: false,
+            };
+        }
+
+        let expected_unavail =
+            iced::advanced::widget::Id::new(home::NETWORK_UNAVAILABLE_PREFERENCES_ID);
+        let close_task = gui.update(Message::SettingsSheet(settings_sheet::Message::Close));
+        let (_, ops) = runtime.block_on(outputs_and_widget_ops_within(close_task));
+        assert!(gui.settings.sheet.is_none());
+        assert_widget_ops_focus_target(&gui, ops, expected_unavail);
     });
 }
 

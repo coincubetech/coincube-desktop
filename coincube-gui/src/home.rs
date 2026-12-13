@@ -1079,9 +1079,9 @@ impl Home {
 
     fn checked_local_cubes(&self, chain: ChainId) -> Option<&[CubeSettings]> {
         match &self.state {
-            State::Cubes { cubes, source, .. } if *source == chain => Some(cubes),
-            State::NoCube { .. } if chain == self.network && !self.local_count_pending => Some(&[]),
             _ if self.local_count_pending && chain == self.network => None,
+            State::Cubes { cubes, source, .. } if *source == chain => Some(cubes),
+            State::NoCube { .. } if chain == self.network => Some(&[]),
             _ if self.network_catalog_unread.contains(&chain) => None,
             _ => self
                 .network_catalog
@@ -1306,6 +1306,25 @@ impl Home {
     #[cfg(test)]
     pub(crate) fn recovery_open_request_for_test(&self) -> u64 {
         self.recovery_open_request
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_visible_for_test(&self) -> bool {
+        launcher_catalog::catalog_visible(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_floor_contains_cube_for_test(
+        &self,
+        chain: ChainId,
+        cube_id: &str,
+    ) -> bool {
+        let key = CubeCatalogKey {
+            chain,
+            cube_id: cube_id.to_owned(),
+        };
+        launcher_catalog::catalog_visible(self)
+            && launcher_catalog::project(self).floor_keys().contains(&key)
     }
 
     /// The top-level error currently shown on the home screen, if any.
@@ -2517,6 +2536,9 @@ impl Home {
                     | ViewMessage::RestoreFromAnyRecoveryKit
                     | ViewMessage::RestoreWithPhone { .. }
                     | ViewMessage::RestoreWithPhoneOn { .. }
+                    | ViewMessage::RecoverVault(
+                        RecoverVaultMessage::Loaded(..) | RecoverVaultMessage::Fetched(..),
+                    )
                     | ViewMessage::ShowRecoveryMethodPicker(_)
                     | ViewMessage::CloseRecoveryMethodPicker
                     | ViewMessage::DeleteCube(
@@ -4194,7 +4216,7 @@ impl Home {
             RecoveryServiceDestination::Local(chain, cube, config) => Task::done(
                 Message::RunToRecovery(self.datadir_path.clone(), config, chain, cube),
             ),
-            RecoveryServiceDestination::Remote(chain, remote) => {
+            RecoveryServiceDestination::Remote(chain, mut remote) => {
                 if chain.is_blake2b() {
                     self.connect_account.error = Some(
                         crate::app::state::connect::account::PanelError::settled(
@@ -4253,6 +4275,14 @@ impl Home {
                         cube.uuid == remote.uuid
                             && launcher_catalog::ghost_chain(cube) == Some(chain)
                     }) {
+                        if remote.status_probe_failed {
+                            // Preserve previously probed backup fields rather than
+                            // wiping them with `false` defaults when the fresh
+                            // `/recovery-kit/status` probe failed.
+                            remote.has_encrypted_seed = existing.has_encrypted_seed;
+                            remote.phone_recoverable = existing.phone_recoverable;
+                            remote.phone_full_cube = existing.phone_full_cube;
+                        }
                         *existing = *remote;
                     } else {
                         self.remote_cubes.push(*remote);
@@ -5655,7 +5685,7 @@ impl Home {
         }
         self.create_network_selection_pending =
             self.showing_create_form() && self.pending_bitcoin_import.is_none();
-        if network != self.network && matches!(self.state, State::NoCube { .. }) {
+        if network != self.network {
             self.local_count_pending = true;
             self.local_count_reload_failed = false;
         }
@@ -6718,10 +6748,23 @@ impl Home {
         self.network = network;
     }
 
+    /// Whether `create_network_menu_rows` currently mounts its App preferences
+    /// button (`CREATE_NETWORK_MENU_SETTINGS_ID`).
+    fn create_network_menu_settings_visible(&self) -> bool {
+        self.native_return.is_none()
+            && !self.developer_mode
+            && self.showing_create_journey()
+            && !self.showing_network_unavailable()
+            && self.create_network_menu_editable()
+            && self.create_network_menu
+    }
+
     /// The focusable control that opened App preferences from Home.
     pub(crate) fn preferences_sheet_origin_id(&self) -> Id {
         if self.showing_network_unavailable() {
             Id::new(NETWORK_UNAVAILABLE_PREFERENCES_ID)
+        } else if self.create_network_menu_settings_visible() {
+            Id::new(CREATE_NETWORK_MENU_SETTINGS_ID)
         } else {
             launcher_catalog::settings_id()
         }
@@ -6736,6 +6779,10 @@ impl Home {
             Some(Id::new(NETWORK_UNAVAILABLE_PREFERENCES_ID))
         } else if launcher_catalog::catalog_visible(self) {
             Some(launcher_catalog::settings_id())
+        } else if *saved == Id::new(CREATE_NETWORK_MENU_SETTINGS_ID)
+            && self.create_network_menu_settings_visible()
+        {
+            Some(Id::new(CREATE_NETWORK_MENU_SETTINGS_ID))
         } else if self.showing_create_journey() {
             Some(Id::new(
                 if self.showing_import_or_restore() || matches!(self.state, State::RecoveryInput) {
@@ -6745,6 +6792,7 @@ impl Home {
                 },
             ))
         } else if *saved != Id::new(NETWORK_UNAVAILABLE_PREFERENCES_ID)
+            && *saved != Id::new(CREATE_NETWORK_MENU_SETTINGS_ID)
             && *saved != launcher_catalog::settings_id()
         {
             Some(saved.clone())
@@ -6759,6 +6807,7 @@ impl Home {
     /// Other sheet triggers retain their exact return target.
     pub(crate) fn connect_sheet_return_id(&self, saved: &Id) -> Option<Id> {
         if *saved == Id::new(NETWORK_UNAVAILABLE_PREFERENCES_ID)
+            || *saved == Id::new(CREATE_NETWORK_MENU_SETTINGS_ID)
             || *saved == launcher_catalog::settings_id()
         {
             return self.preferences_sheet_return_id(saved);
@@ -6769,6 +6818,16 @@ impl Home {
                     || self.connect_account.unverified.is_some()))
             .then(launcher_catalog::connect_id)
         };
+        if self.showing_network_unavailable()
+            && (*saved == launcher_catalog::connect_id()
+                || *saved == launcher_catalog::sign_in_id()
+                || *saved == Id::new(RESTORE_SIGN_IN_ID)
+                || *saved == Id::new(RESTORE_START_KIT_ID)
+                || *saved == Id::new(RESTORE_CLOSE_ID)
+                || *saved == Id::new(CREATE_CLOSE_ID))
+        {
+            return Some(Id::new(NETWORK_UNAVAILABLE_PREFERENCES_ID));
+        }
         if *saved == launcher_catalog::connect_id() || *saved == launcher_catalog::sign_in_id() {
             // Both Launcher modes make the control inert while the session is
             // first checked, so there is no control to focus then. A stored
@@ -7506,7 +7565,7 @@ impl Home {
                         )
                         .push(
                             button::secondary_action(
-                                "tenshu.create:app-preferences",
+                                CREATE_NETWORK_MENU_SETTINGS_ID,
                                 Some(coincube_ui::icon::settings_icon()),
                                 coincube_ui::locale::Text::Settings.get(),
                                 create_journey_focus,
@@ -8420,6 +8479,7 @@ fn advisory_notice_modal(
 }
 
 pub(crate) const CREATE_BODY_SCROLL_ID: &str = "tenshu.create:body";
+pub(crate) const CREATE_NETWORK_MENU_SETTINGS_ID: &str = "tenshu.create:app-preferences";
 pub(crate) const NETWORK_UNAVAILABLE_PREFERENCES_ID: &str =
     "tenshu.home.network-unavailable:preferences";
 const CREATE_CLOSE_ID: &str = "tenshu.create:close";
@@ -10561,9 +10621,10 @@ impl DeleteRemoteCubeModal {
     }
 
     /// Delete removes recorded backup material even when this build can't
-    /// restore the whole Cube from it.
+    /// restore the whole Cube from it, or when the status probe failed so
+    /// backup presence could not be ruled out.
     fn holds_backup(&self) -> bool {
-        self.cube.has_recovery_kit || self.cube.phone_recoverable
+        self.cube.has_recovery_kit || self.cube.phone_recoverable || self.cube.status_probe_failed
     }
 
     /// A Cube with a backup in Connect is confirmed by typing its name as the
@@ -10582,8 +10643,9 @@ impl DeleteRemoteCubeModal {
         let backup = localized_copy(match launcher_catalog::remote_recovery(&self.cube) {
             (true, _) => "Recovery Kit in Connect",
             (false, true) => "Phone recovery in Connect",
-            (false, false) if self.cube.has_recovery_kit => "Recovery Kit has no Master Seed",
             (false, false) if self.cube.phone_recoverable => "Phone recovery in Connect",
+            (false, false) if self.cube.status_probe_failed => "Couldn't check Recovery Kit",
+            (false, false) if self.cube.has_recovery_kit => "Recovery Kit has no Master Seed",
             (false, false) => "No Recovery Kit in Connect",
         });
 
@@ -10623,8 +10685,12 @@ impl DeleteRemoteCubeModal {
                 Some(consequence(
                     "You can\u{2019}t restore it from Connect anymore",
                 ))
+            } else if self.cube.has_recovery_kit || self.cube.phone_recoverable {
+                Some(consequence("Its backup in Connect is deleted"))
+            } else if self.cube.status_probe_failed {
+                Some(consequence("Any backup in Connect is deleted"))
             } else {
-                holds_backup.then(|| consequence("Its backup in Connect is deleted"))
+                None
             })
             .push(consequence(
                 "Its members, Lightning address and Vault monitoring end",
@@ -16930,6 +16996,260 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn blake2b_allows_inflight_recover_vault_completions_while_blocking_user_actions() {
+        let mut home = home();
+        enable_btcb2(&mut home);
+        home.network = ChainId::Bitcoin;
+        home.state = State::NoCube { create_cube: false };
+        let gen = home.connect_account.session_generation();
+
+        // Starting a Recover a Vault list load on Bitcoin transitions the panel
+        // into `ListState::Loading(gen)` regardless of `RECOVER_VAULT_ENABLED`.
+        drop(home.update(Message::View(ViewMessage::RecoverVault(
+            RecoverVaultMessage::Load,
+        ))));
+        assert!(
+            home.recover_vault.is_loaded(),
+            "in-flight load marks recover_vault as Loading (is_loaded == true)"
+        );
+
+        // Switch to enabled Bitcoin Blake2b before the list fetch finishes.
+        drop(home.update(Message::View(ViewMessage::SelectNetwork(
+            ChainId::BitcoinBlake2b,
+        ))));
+        assert_eq!(home.network, ChainId::BitcoinBlake2b);
+        assert!(!home.restore_recover_vault);
+
+        // User-initiated RecoverVault actions remain blocked on Blake2b.
+        for blocked in [
+            RecoverVaultMessage::Load,
+            RecoverVaultMessage::Recover(42),
+            RecoverVaultMessage::Launch {
+                cube_id: 42,
+                full_cube: true,
+            },
+        ] {
+            home.error = None;
+            drop(home.update(Message::View(ViewMessage::RecoverVault(blocked))));
+            assert!(
+                home.error.is_some(),
+                "user-initiated RecoverVault action must be blocked on Bitcoin Blake2b"
+            );
+        }
+
+        // In-flight Loaded/Fetched completions must pass through so the panel
+        // does not stay stranded in ListState::Loading forever.
+        home.error = None;
+        drop(home.update(Message::View(ViewMessage::RecoverVault(
+            RecoverVaultMessage::Loaded(Err("transient error".to_string()), gen),
+        ))));
+        assert!(
+            home.error.is_none(),
+            "in-flight RecoverVault Loaded completion must not trigger Blake2b error"
+        );
+        assert!(
+            !home.recover_vault.is_loaded(),
+            "error completion must settle Loading -> Error so reopening on Bitcoin can retry"
+        );
+
+        home.error = None;
+        drop(home.update(Message::View(ViewMessage::RecoverVault(
+            RecoverVaultMessage::Fetched(42, Ok(1), gen),
+        ))));
+        assert!(
+            home.error.is_none(),
+            "in-flight RecoverVault Fetched completion must not trigger Blake2b error"
+        );
+    }
+
+    #[test]
+    fn failed_recovery_kit_status_probe_preserves_existing_backup_and_guards_delete() {
+        let mock = MockConnectServer::start("[]".to_string());
+        let (mut home, _dir) = signed_in_isolated_home("probe-fail-upsert", &mock);
+        home.state = State::NoCube { create_cube: false };
+        home.connect_account.active_sub = app::menu::ConnectSubMenu::Overview;
+
+        // 1. Existing remote Cube already has known phone-backup + seed evidence.
+        let mut known = remote_cube("known-remote", "Known Phone Cube", Network::Bitcoin);
+        known.id = 201;
+        known.has_recovery_kit = true;
+        known.has_encrypted_seed = true;
+        known.phone_recoverable = true;
+        known.phone_full_cube = true;
+        home.remote_cubes = vec![known];
+
+        let target = RecoveryServiceTarget {
+            cube_id: 201,
+            network: "mainnet".to_string(),
+        };
+        let mut server = registered_cube_response("known-remote");
+        server.id = 201;
+        server.network = target.network.clone();
+        home.connect_account.recovery_services = RecoveryServicesState::Ready(vec![server.into()]);
+        drop(home.update(Message::View(ViewMessage::ConnectAccount(
+            ConnectAccountMessage::OpenRecoveryService(target.clone()),
+        ))));
+        let request = home.recovery_open_request;
+
+        // Resolve the same Cube with a failed `/recovery-kit/status` probe.
+        let mut failed_probe = remote_cube("known-remote", "Known Phone Cube", Network::Bitcoin);
+        failed_probe.id = 201;
+        failed_probe.has_recovery_kit = false;
+        failed_probe.has_encrypted_seed = false;
+        failed_probe.phone_recoverable = false;
+        failed_probe.phone_full_cube = false;
+        failed_probe.status_probe_failed = true;
+        drop(home.update(Message::RecoveryServiceResolved {
+            target,
+            session_generation: home.connect_account.session_generation(),
+            user_id: 7,
+            request,
+            result: Ok(RecoveryServiceDestination::Remote(
+                ChainId::Bitcoin,
+                Box::new(failed_probe),
+            )),
+        }));
+        let updated = home
+            .remote_cubes
+            .iter()
+            .find(|c| c.uuid == "known-remote")
+            .expect("existing remote Cube must remain present");
+        assert!(updated.has_encrypted_seed);
+        assert!(updated.phone_recoverable);
+        assert!(updated.phone_full_cube);
+
+        // 2. A newly seen remote Cube with `status_probe_failed == true` and
+        // no confirmed kit/phone fields must still fail closed in delete modal.
+        let mut unknown = remote_cube("unknown-remote", "Unknown Backup", Network::Bitcoin);
+        unknown.has_recovery_kit = false;
+        unknown.has_encrypted_seed = false;
+        unknown.phone_recoverable = false;
+        unknown.phone_full_cube = false;
+        unknown.status_probe_failed = true;
+        let modal_untyped = DeleteRemoteCubeModal {
+            cube: unknown.clone(),
+            deleting: false,
+            error: None,
+            typed_name: String::new(),
+        };
+        assert!(
+            modal_untyped.holds_backup(),
+            "failed status probe must fail closed and treat backup as present"
+        );
+        assert!(
+            !modal_untyped.name_confirmed(),
+            "failed status probe must require typing the Cube name to confirm delete"
+        );
+        let modal_typed = DeleteRemoteCubeModal {
+            cube: unknown,
+            deleting: false,
+            error: None,
+            typed_name: "Unknown Backup".to_string(),
+        };
+        assert!(modal_typed.name_confirmed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_remote_cube_modal_probe_failure_with_kit_reports_unknown_status() {
+        let mut kit_probe_failed =
+            remote_cube("kit-probe-fail", "Kit Probe Fail", Network::Bitcoin);
+        kit_probe_failed.has_recovery_kit = true;
+        kit_probe_failed.has_encrypted_seed = false;
+        kit_probe_failed.phone_recoverable = false;
+        kit_probe_failed.phone_full_cube = false;
+        kit_probe_failed.status_probe_failed = true;
+
+        let modal = DeleteRemoteCubeModal {
+            cube: kit_probe_failed,
+            deleting: false,
+            error: None,
+            typed_name: String::new(),
+        };
+        assert!(modal.holds_backup());
+        assert!(!modal.name_confirmed());
+
+        let labels = restore_frame::rendered_labels(modal.view()).await;
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("Couldn't check Recovery Kit")),
+            "failed status probe must report unknown kit status, got {:?}",
+            labels
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|l| l.contains("Recovery Kit has no Master Seed")),
+            "failed status probe must not falsely claim kit has no Master Seed, got {:?}",
+            labels
+        );
+    }
+
+    #[test]
+    fn connect_sheet_return_id_falls_back_to_network_unavailable_for_create_and_restore_ids() {
+        let mut home = home();
+        home.network = ChainId::BitcoinBlake2b;
+        home.state = State::NoCube { create_cube: true };
+        assert!(home.showing_network_unavailable());
+
+        let expected = Some(Id::new(NETWORK_UNAVAILABLE_PREFERENCES_ID));
+        for saved in [
+            launcher_catalog::connect_id(),
+            launcher_catalog::sign_in_id(),
+            Id::new(RESTORE_SIGN_IN_ID),
+            Id::new(RESTORE_START_KIT_ID),
+            Id::new(RESTORE_CLOSE_ID),
+            Id::new(CREATE_CLOSE_ID),
+        ] {
+            assert_eq!(
+                home.connect_sheet_return_id(&saved),
+                expected,
+                "saved id {:?} must fall back to NETWORK_UNAVAILABLE_PREFERENCES_ID",
+                saved
+            );
+        }
+    }
+
+    #[test]
+    fn cross_network_switch_from_populated_state_marks_local_count_pending() {
+        let mut home = home();
+        home.developer_mode = true;
+        home.network = ChainId::Signet;
+        home.state = State::Cubes {
+            cubes: vec![cube("signet-1", "Signet Cube", Network::Signet)],
+            source: ChainId::Signet,
+            create_cube: false,
+        };
+        // Seed a stale cached empty Bitcoin list in `network_catalog`.
+        home.network_catalog = vec![(ChainId::Bitcoin, Vec::new())];
+        assert!(!home.local_count_pending);
+
+        // Switching to Bitcoin from a populated Signet state must mark the
+        // local count pending rather than trusting the stale cached empty list.
+        drop(home.update(Message::View(ViewMessage::SelectNetwork(ChainId::Bitcoin))));
+        assert_eq!(home.network, ChainId::Bitcoin);
+        assert!(home.local_count_pending);
+        assert_eq!(
+            home.cube_usage(ChainId::Bitcoin).0,
+            None,
+            "local count must stay unknown until Bitcoin's Checked probe settles"
+        );
+
+        // Once Bitcoin's Checked probe lands, local_count_pending clears and
+        // the freshly probed local count is exposed.
+        drop(home.update(Message::Checked {
+            for_chain: ChainId::Bitcoin,
+            res: Ok(State::Cubes {
+                cubes: vec![cube("btc-1", "Bitcoin Cube", Network::Bitcoin)],
+                source: ChainId::Bitcoin,
+                create_cube: false,
+            }),
+        }));
+        assert!(!home.local_count_pending);
+        assert_eq!(home.cube_usage(ChainId::Bitcoin).0, Some(1));
     }
 
     #[test]
