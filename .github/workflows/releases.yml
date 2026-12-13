@@ -739,10 +739,9 @@ jobs:
         with:
           toolchain: 1.97.1
 
-      - name: Install common tooling
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
-        with:
-          tool: cargo-wix@0.3.9
+      - name: Install pinned cargo-wix
+        shell: pwsh
+        run: cargo install cargo-wix --version '=0.3.9' --locked
 
       # main.wxs sources all three binaries from $(var.CargoTargetBinDir)
       # (target\minimal), and `cargo wix --no-build` only packages files that
