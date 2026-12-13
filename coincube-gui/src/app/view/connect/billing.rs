@@ -102,6 +102,11 @@ fn fallback_entitlements(tier: &PlanTier) -> PlanEntitlements {
     };
     PlanEntitlements {
         cube_limit: account_tier.cube_limit() as u32,
+        recovery_kit_limit: match tier {
+            PlanTier::Free => 0,
+            PlanTier::Pro => 3,
+            PlanTier::Estate => 10,
+        },
         recovery_alerts: true,
         inheritance_escrow: *tier == PlanTier::Estate,
         collaborative_invitations: *tier == PlanTier::Estate,
@@ -706,14 +711,28 @@ pub(super) enum FeatureValue {
     ComingSoon,
 }
 
-/// Each Cube has one Recovery Kit, so the kit allowance is the Cube
-/// allowance. The server's "Cube Recovery Kit (up to N)" bullet is
-/// hand-written and can lag the `cubeLimit` entitlement; restate it from
-/// the entitlement, as the "Cubes per network" row is.
-fn recovery_kit_copy(name: &str, cube_limit: u32) -> Option<String> {
-    name.to_ascii_lowercase()
-        .starts_with("cube recovery kit")
-        .then(|| format!("Cube Recovery Kit (up to {cube_limit})"))
+/// Restates the server's hand-written "Cube Recovery Kit (up to N)" bullet
+/// from the plan's `recovery_kit_limit` entitlement (hosted kits per network:
+/// Free 0, Pro 3, Estate 10), which can differ from the Cube limit. At 0 the
+/// row reads "not included" and is muted.
+fn recovery_kit_copy(
+    name: &str,
+    recovery_kit_limit: u32,
+) -> Option<(String, Option<FeatureValue>)> {
+    if !name.to_ascii_lowercase().starts_with("cube recovery kit") {
+        return None;
+    }
+    Some(if recovery_kit_limit == 0 {
+        (
+            "Cube Recovery Kit (not included)".to_string(),
+            Some(FeatureValue::Muted("—".to_string())),
+        )
+    } else {
+        (
+            format!("Cube Recovery Kit (up to {recovery_kit_limit} per network)"),
+            None,
+        )
+    })
 }
 
 /// "Features on this account" (board 1): "Cubes per network" first, then
@@ -2511,7 +2530,10 @@ fn append_catalog_feature_rows(
             let Some((name, value)) = launch_feature_copy(feature) else {
                 continue;
             };
-            let name = recovery_kit_copy(&name, ent.cube_limit).unwrap_or(name);
+            let (name, value) = match recovery_kit_copy(&name, ent.recovery_kit_limit) {
+                Some((copy, muted)) => (copy, muted.unwrap_or(value)),
+                None => (name, value),
+            };
             if rows
                 .iter()
                 .chain(coming_soon.iter())
@@ -3688,5 +3710,33 @@ fn card_checkout_change_amounts(
                 None => format!("{tier} at the end of this period"),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_kit_copy_reflects_kit_limit() {
+        let (name, value) = recovery_kit_copy("Cube Recovery Kit (up to 1)", 0).unwrap();
+        assert_eq!(name, "Cube Recovery Kit (not included)");
+        assert!(matches!(value, Some(FeatureValue::Muted(_))));
+        for n in [3, 10] {
+            let (name, value) = recovery_kit_copy("Cube Recovery Kit", n).unwrap();
+            assert_eq!(name, format!("Cube Recovery Kit (up to {n} per network)"));
+            assert!(value.is_none());
+        }
+        assert!(recovery_kit_copy("Recovery alerts", 3).is_none());
+    }
+
+    #[test]
+    fn fallback_kit_limits_match_plan_tiers() {
+        assert_eq!(fallback_entitlements(&PlanTier::Free).recovery_kit_limit, 0);
+        assert_eq!(fallback_entitlements(&PlanTier::Pro).recovery_kit_limit, 3);
+        assert_eq!(
+            fallback_entitlements(&PlanTier::Estate).recovery_kit_limit,
+            10
+        );
     }
 }
