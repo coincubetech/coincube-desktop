@@ -1969,7 +1969,7 @@ impl ConnectAccountPanel {
             awaiting_session_load: false,
             otp_attempt_generation: 0,
             features: None,
-            selected_billing_cycle: BillingCycle::Monthly,
+            selected_billing_cycle: BillingCycle::Annual,
             selected_plan_tier: None,
             checkout: None,
             checkout_seq: 0,
@@ -6579,7 +6579,7 @@ impl ConnectAccountPanel {
         self.campaign_redeem = CampaignRedeemState::default();
         self.register_campaign_code = String::new();
         self.pending_campaign_code = None;
-        self.selected_billing_cycle = BillingCycle::Monthly;
+        self.selected_billing_cycle = BillingCycle::Annual;
         self.selected_plan_tier = None;
         self.confirm_auto_renew_off = false;
         self.card_request_busy = false;

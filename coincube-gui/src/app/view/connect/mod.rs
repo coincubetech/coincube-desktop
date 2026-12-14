@@ -926,7 +926,7 @@ fn connect_benefit_rows<'a>() -> [(iced::widget::Text<'a, theme::Theme>, &'stati
         (lightning_outline_icon(), "Hosted Esplora server — use your Vault instantly while your node syncs", false),
         (laptop_icon(), "Sign Vault transactions from your phone with the companion COINCUBE Mobile app", false),
         (lightning_outline_icon(), "Lightning Address for Spark wallets", false),
-        (exclamation_circle_icon(), "Connect-enforced spending policies (Pro and Estate)", true),
+        (exclamation_circle_icon(), "Connect-enforced spending policies (Estate)", true),
     ]
 }
 
@@ -1389,10 +1389,12 @@ fn network_label(network: &str) -> String {
 const NEUTRAL_PROVENANCE_LABEL: &str = "Promotional access";
 
 /// Pre-launch campaign wording that must not render at launch (#511): no
-/// "Beta", no "free forever", no "Founding member", no year-one/year-two
-/// promises. Matched case-insensitively, with hyphens treated as spaces.
+/// "Beta", no "free forever", no year-one/year-two promises. Matched
+/// case-insensitively, with hyphens treated as spaces.
+///
+/// "Founding member" is intentionally allowed at launch (2026-12-14 pricing
+/// decision: Estate — Founding Member $5/mo or $50/yr, locked while subscribed).
 const STALE_CAMPAIGN_PHRASES: &[&str] = &[
-    "founding member",
     "free forever",
     "first year",
     "year one",
@@ -1413,7 +1415,7 @@ fn contains_stale_campaign_copy(copy: &str) -> bool {
 /// Launch-safe `(label, badge)` for the current plan's `plan_provenance`.
 ///
 /// The label and badge stay server-authored (the campaign engine owns grant
-/// semantics, so the desktop cannot know whether a grant is the 60-day launch
+/// semantics, so the desktop cannot know whether a grant is the 180-day launch
 /// offer, a year-one grant or an admin grant). Only stale campaign wording is
 /// filtered: a stale label becomes [`NEUTRAL_PROVENANCE_LABEL`] and a stale
 /// or empty badge is dropped. Returns `None` for purchased/free plans (no
@@ -3384,21 +3386,21 @@ mod renewal_banner_tests {
                 badge
             );
         }
-        // The fixture above an "Expires Jul 4, 2027" line keeps a neutral label.
+        // The fixture above an "Expires Jul 4, 2027" line neutralizes its stale
+        // "first year" label while keeping the allowed "Founding member" badge.
         let granted = granted_estate(Some("2027-07-04T00:00:00Z"), Some("Founding member"));
         assert_eq!(
             plan_provenance_display(&granted),
-            Some((NEUTRAL_PROVENANCE_LABEL, None))
+            Some((NEUTRAL_PROVENANCE_LABEL, Some("Founding member")))
         );
     }
 
     /// Server labels/badges carrying banned pre-launch campaign copy are
     /// replaced by the neutral fallback label and the badge is dropped.
+    /// Launch-approved "Founding member" wording renders unchanged.
     #[test]
     fn stale_campaign_provenance_copy_falls_back_to_neutral() {
         for stale in [
-            "Founding member",
-            "FOUNDING MEMBER perks",
             "Estate free forever",
             "Free for your first year",
             "Free for year-one",
@@ -3415,8 +3417,21 @@ mod renewal_banner_tests {
                 stale
             );
         }
+        // Founding member pricing/badge wording is approved for launch.
+        let founding = provenance_plan(
+            PlanTier::Estate,
+            "Founding Member — rate locked while subscribed",
+            Some("Founding Member"),
+        );
+        assert_eq!(
+            plan_provenance_display(&founding),
+            Some((
+                "Founding Member — rate locked while subscribed",
+                Some("Founding Member")
+            ))
+        );
         // A clean label keeps rendering while only the stale badge is dropped.
-        let p = provenance_plan(PlanTier::Pro, "Partner grant", Some("Founding member"));
+        let p = provenance_plan(PlanTier::Pro, "Partner grant", Some("Beta cohort"));
         assert_eq!(plan_provenance_display(&p), Some(("Partner grant", None)));
         // Word matching: "Alphabetic" is not "Beta".
         assert!(!contains_stale_campaign_copy("Alphabetic betatron"));
@@ -4222,8 +4237,65 @@ mod renewal_banner_tests {
                 Value("10".to_string())
             ]
         );
-        assert_eq!(rows[4].1, [Included, Included, Included]);
-        assert_eq!(rows[7].1, [Muted("—".to_string()), ComingSoon, ComingSoon]);
+        assert_eq!(rows[4].1, vec![Included, Included, Included]);
+        assert_eq!(
+            rows[7].1,
+            vec![Muted("—".to_string()), ComingSoon, ComingSoon]
+        );
+    }
+
+    #[test]
+    fn launch_catalog_hides_pro_unless_account_is_grandfathered_pro() {
+        use billing::FeatureValue::{ComingSoon, Included, Muted, Value};
+        let mut launch_features = billing_v2_features();
+        launch_features.plans.retain(|p| p.name != "pro");
+        // Set Founding Member launch Estate prices ($5/mo, $50/yr).
+        let estate_info = launch_features
+            .plans
+            .iter_mut()
+            .find(|p| p.name == "estate")
+            .unwrap();
+        estate_info.price = Some(PlanPrice {
+            monthly: 5,
+            annual: 50,
+        });
+
+        let mut account = dashboard_panel();
+        account.plan = Some(plan(PlanTier::Free, PlanStatus::Active, None));
+        account.features = Some(launch_features.clone());
+        assert_eq!(
+            billing::visible_tiers(&account),
+            vec![PlanTier::Free, PlanTier::Estate]
+        );
+        let rows = billing::comparison_rows(&account);
+        assert_eq!(
+            rows[1].1,
+            vec![Value("1".to_string()), Value("10".to_string())]
+        );
+        assert_eq!(rows[4].1, vec![Included, Included]);
+        assert_eq!(rows[7].1, vec![Muted("—".to_string()), ComingSoon]);
+
+        // Offline defaults to the two public launch tiers (Free and Estate).
+        account.features = None;
+        assert_eq!(
+            billing::visible_tiers(&account),
+            vec![PlanTier::Free, PlanTier::Estate]
+        );
+
+        // A grandfathered Pro subscriber still sees Pro in the comparison table
+        // while the picker falls back to a purchasable tier without panicking.
+        account.plan = Some(plan(
+            PlanTier::Pro,
+            PlanStatus::Active,
+            Some("2099-01-01T00:00:00Z"),
+        ));
+        account.features = Some(launch_features);
+        assert_eq!(
+            billing::visible_tiers(&account),
+            vec![PlanTier::Free, PlanTier::Pro, PlanTier::Estate]
+        );
+        account.show_plan_comparison = true;
+        let _ = plan_billing_ux(&account);
     }
 
     #[test]

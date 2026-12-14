@@ -299,7 +299,7 @@ impl From<&CoincubeError> for crate::user_error::UserError {
                             server_message
                                 .clone()
                                 .unwrap_or_else(|| "Your plan doesn't include this".to_string()),
-                            "Upgrade your plan in Settings → Plan to use it.".to_string(),
+                            "Upgrade your plan in Settings → Plan & billing to use it.".to_string(),
                         ),
                         // Any other 403: a permission or policy refusal, never
                         // a session problem. The server's own message (a
