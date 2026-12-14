@@ -110,6 +110,11 @@ pub struct Loader {
     /// carries [`Self::cube_encryption_key`] instead.
     pub cube_signer: Option<app::cube_signer::CubeSigner>,
     pub connect_client: Option<crate::services::coincube::CoincubeClient>,
+    /// The adopted Connect session carried from an unlock (such as a restore's
+    /// "Open it"), for the App this Loader builds to adopt instead of reading
+    /// `connect.json`. Kept distinct from `connect_client`, which is the
+    /// daemon's fork or imported-wallet Esplora auth client.
+    pub(crate) app_session: Option<crate::services::coincube::CoincubeClient>,
     pub cube_encryption_key: Option<Arc<crate::services::connect::crypto::CubeEncryptionKey>>,
     /// The Spark load the unlock started, running beside this Loader's
     /// daemon start (see [`app::breez_spark::SparkStartup`]). The App is
@@ -495,6 +500,7 @@ impl Loader {
                 spark,
                 held_for_spark: HeldForSpark::default(),
                 connect_client,
+                app_session: None,
                 cube_encryption_key,
                 quote_provider,
                 current_quote,
@@ -822,6 +828,7 @@ impl Loader {
         }
         self.fork_session_revoked = true;
         self.connect_client = None;
+        self.app_session = None;
         self.cube_encryption_key = None;
         self.step = Step::Error(Box::new(Error::Unexpected(
             "Connect session changed; reopen this Cube".into(),
@@ -838,6 +845,7 @@ impl Loader {
     /// (any sign-in change), and stop a resync in flight from using it.
     pub(crate) fn clear_connect_session(&mut self) {
         self.connect_client = None;
+        self.app_session = None;
         self.cancel_fork_resync();
     }
 

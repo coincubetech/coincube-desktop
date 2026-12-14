@@ -745,6 +745,9 @@ pub struct Installer {
     /// The Cube already on this device that a kit file restore left for,
     /// for the Launcher to open.
     restore_open_cube: Option<String>,
+    /// The Connect session the restore that left for `restore_open_cube`
+    /// ran under, for the Launcher to admit: that account's list holds it.
+    restore_open_session: Option<crate::services::coincube::CoincubeClient>,
     /// Create Vault from inside an open Cube, drawn under its own heading
     /// and stepper. Bitcoin Blake2b keeps the installer's layout.
     create_vault: bool,
@@ -883,6 +886,14 @@ impl Installer {
     /// and left to open, if it did.
     pub fn take_restore_open_cube(&mut self) -> Option<String> {
         self.restore_open_cube.take()
+    }
+
+    /// The Connect session of the restore that left a Cube to open, if it
+    /// ran under one.
+    pub fn take_restore_open_session(
+        &mut self,
+    ) -> Option<crate::services::coincube::CoincubeClient> {
+        self.restore_open_session.take()
     }
 
     /// Public identifier of the generated Cube master signer.
@@ -1176,6 +1187,7 @@ impl Installer {
             restore,
             restore_exit: None,
             restore_open_cube: None,
+            restore_open_session: None,
             create_vault,
             navigation_error: None,
             claim_target_saved: false,
@@ -1656,6 +1668,10 @@ impl Installer {
                     return Task::none();
                 }
                 self.restore_open_cube = Some(cube_id);
+                self.restore_open_session = self
+                    .steps
+                    .get(self.current)
+                    .and_then(|step| step.restore_session());
                 Task::done(Message::BackToApp(self.network))
             }
             Message::Install => self.start_install(),

@@ -295,12 +295,16 @@ pub enum RecoveryKitRestoreMsg {
     RequestOtp,
     OtpSent(Result<(), String>),
     OtpEdited(zeroize::Zeroizing<String>),
-    OtpVerified(Result<zeroize::Zeroizing<String>, String>),
+    /// The session's JWT and the Connect account's ID.
+    OtpVerified(Result<(zeroize::Zeroizing<String>, u32), String>),
+    /// The picker's Cubes, the account's email, and its ID when the load
+    /// resolved the account.
     CubesLoaded(
         Result<
             (
                 Vec<super::step::recovery_kit_restore::RestoreCubeCandidate>,
                 String,
+                Option<u32>,
             ),
             super::step::recovery_kit_restore::CubeLoadError,
         >,
@@ -347,7 +351,7 @@ impl std::fmt::Debug for RecoveryKitRestoreMsg {
                 .debug_tuple("OtpVerified")
                 .field(&Err::<(), _>(e))
                 .finish(),
-            Self::CubesLoaded(Ok((cubes, _))) => f
+            Self::CubesLoaded(Ok((cubes, ..))) => f
                 .debug_struct("CubesLoaded")
                 .field("cube_count", &cubes.len())
                 .field("account_email", &"<redacted>")

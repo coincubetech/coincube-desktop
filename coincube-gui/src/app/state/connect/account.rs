@@ -2382,6 +2382,12 @@ impl ConnectAccountPanel {
             )
     }
 
+    /// Signed in on a session this panel adopted (another tab's, or a
+    /// restore's) rather than one it restored from the keychain.
+    pub(crate) fn holds_adopted_session(&self) -> bool {
+        self.shared_client && self.authenticated_client().is_some()
+    }
+
     /// A Home tab may reuse a sibling's accepted session only before it owns
     /// a client or starts its own refresh. Replacing an in-flight refresh with
     /// an older sibling token would create another rotation race.

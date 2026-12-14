@@ -87,6 +87,11 @@ pub struct PasskeyUnlock {
     /// What to do after a successful unlock. Shared with `PinEntry` so both
     /// unlock paths converge on one `LoadApp` handler in `gui::tab`.
     pub on_success: PinEntrySuccess,
+    /// The App this unlock opens takes `connect_client` as its session: the
+    /// Launcher's was adopted (a restore's, or another tab's), and the App
+    /// would otherwise restore `connect.json` / the keychain's, which may be
+    /// another account.
+    carries_connect_session: bool,
     /// The live ceremony, while one is running. Dropping it cancels it.
     #[cfg(target_os = "macos")]
     ceremony: Option<crate::services::passkey::macos::NativePasskeyCeremony>,
@@ -178,6 +183,7 @@ impl PasskeyUnlock {
             datadir_root,
             phase: Phase::Idle { error: None },
             on_success,
+            carries_connect_session: false,
             #[cfg(target_os = "macos")]
             ceremony: None,
             loading_quote: quote_display::random_quote("loading"),
@@ -186,6 +192,15 @@ impl PasskeyUnlock {
 
     pub fn cube(&self) -> &CubeSettings {
         &self.cube
+    }
+
+    /// See `carries_connect_session`.
+    pub(crate) fn carry_connect_session(&mut self) {
+        self.carries_connect_session = true;
+    }
+
+    pub(crate) fn carries_connect_session(&self) -> bool {
+        self.carries_connect_session
     }
 
     /// Poll the ceremony channel only while one is actually running. The

@@ -89,6 +89,11 @@ pub trait Step {
     fn restore_done(&self) -> bool {
         false
     }
+    /// The Connect session a restore step runs under, when it has one: the
+    /// account it decided which Cubes here to show.
+    fn restore_session(&self) -> Option<crate::services::coincube::CoincubeClient> {
+        None
+    }
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     fn qa_kit_restore(&self) -> Option<crate::qa_recovery_controls::KitRestore> {
         None
