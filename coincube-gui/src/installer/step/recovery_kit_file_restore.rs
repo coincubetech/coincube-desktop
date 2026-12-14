@@ -466,15 +466,23 @@ fn seed_fingerprint(
 /// The Cube on this network that a full restore of `seed` would duplicate,
 /// by the rule the kit file applies on open (see [`existing_cube`]). The
 /// Connect Recovery Kit restore asks it too, so neither path puts a second
-/// Cube from one seed on this device. `Err` when this device's record of
-/// its Cubes could not be read.
+/// Cube from one seed on this device. With it, the Connect account that owns
+/// it, if one is recorded, so the caller can keep a Cube the Launcher hides
+/// hidden. `Err` when this device's record of its Cubes could not be read.
 pub(crate) fn existing_cube_for_seed(
     network_dir: &NetworkDirectory,
     chain: ChainId,
     seed: &SeedBlob,
-) -> Result<Option<ExistingCube>, OpenError> {
-    existing_cube(network_dir, &seed.cube.uuid, seed_fingerprint(chain, seed))
-        .map(|(existing, _)| existing)
+) -> Result<Option<(ExistingCube, Option<settings::ConnectOwner>)>, OpenError> {
+    let (existing, here) =
+        existing_cube(network_dir, &seed.cube.uuid, seed_fingerprint(chain, seed))?;
+    Ok(existing.map(|cube| {
+        let owner = here
+            .into_iter()
+            .find(|(id, _)| *id == cube.id)
+            .and_then(|(_, owner)| owner);
+        (cube, owner)
+    }))
 }
 
 /// The Cube recorded on this network that already is the kit's Cube: the

@@ -3076,7 +3076,7 @@ pub fn recovery_kit_restore<'a>(
     error: Option<&'a str>,
 ) -> Element<'a, Message> {
     use crate::installer::message::RecoveryKitRestoreMsg;
-    use crate::installer::step::recovery_kit_restore::RestorePhase;
+    use crate::installer::step::recovery_kit_restore::{CubeHere, RestorePhase};
 
     let title = match scope {
         crate::installer::step::RestoreScope::Full => {
@@ -3194,7 +3194,10 @@ pub fn recovery_kit_restore<'a>(
         }
         // The kit's Cube is already here: the kit file restore's note and
         // its "Open it", which hands the Cube back to the Launcher.
-        RestorePhase::Exists { cube, .. } => {
+        RestorePhase::Exists {
+            cube: CubeHere::Listed(cube),
+            ..
+        } => {
             content = content
                 // Drawn on the page and inside the panel-filled restore sheet: keeps its outline (R4).
                 .push(card::outlined(p1_bold(localized_format!(
@@ -3213,6 +3216,19 @@ pub fn recovery_kit_restore<'a>(
                     .width(Length::Fixed(220.0))
                     .padding([10, 20]),
                 );
+        }
+        // Another Connect account's Cube: the Launcher hides it from this
+        // one, so the refusal names nothing and offers nothing to open.
+        RestorePhase::Exists {
+            cube: CubeHere::Hidden,
+            ..
+        } => {
+            content = content
+                // Drawn on the page and inside the panel-filled restore sheet: keeps its outline (R4).
+                .push(card::outlined(p1_bold(localized_format!(
+                    "This Cube is already on this device under another Connect account. Nothing was restored.",
+                    "Este Cube ya está en este dispositivo con otra cuenta de Connect. No se restauró nada."
+                ))));
         }
         RestorePhase::Error { message } => {
             content = content
@@ -4838,6 +4854,97 @@ mod node_management_chain_tests {
         assert!(
             messages.is_empty(),
             "Next must not confirm without a selection"
+        );
+    }
+
+    /// A Cube here that another Connect account owns stops the restore, but
+    /// its name is not shown and there is no Open it; one listed for this
+    /// account is named and offered to open.
+    #[tokio::test]
+    async fn an_existing_cube_is_named_and_opened_only_when_listed() {
+        use crate::home::restore_frame::rendered_labels;
+        use crate::installer::step::{
+            recovery_kit_file_restore::ExistingCube,
+            recovery_kit_restore::{CubeHere, RestorePhase},
+            RestoreScope,
+        };
+
+        async fn view(phase: RestorePhase) -> (Vec<String>, Vec<Message>) {
+            let email = form::Value::default();
+            let otp = form::Value::default();
+            let shown = rendered_labels(recovery_kit_restore(
+                (1, 8),
+                42,
+                RestoreScope::Full,
+                "mainnet",
+                &phase,
+                &email,
+                &otp,
+                "",
+                false,
+                None,
+            ))
+            .await;
+            let open = activate_node_action(
+                recovery_kit_restore(
+                    (1, 8),
+                    42,
+                    RestoreScope::Full,
+                    "mainnet",
+                    &phase,
+                    &email,
+                    &otp,
+                    "",
+                    false,
+                    None,
+                ),
+                "tenshu.installer.restore.42.open-existing",
+                keyboard::Key::Named(keyboard::key::Named::Enter),
+                false,
+            );
+            (shown, open)
+        }
+        let existing = ExistingCube {
+            id: "their-cube".into(),
+            name: "Their Cube".into(),
+        };
+
+        let (shown, open) = view(RestorePhase::Exists {
+            selected: restore_candidate(),
+            cube: CubeHere::Hidden,
+        })
+        .await;
+        assert!(
+            shown.iter().any(|l| l
+                == "This Cube is already on this device under another Connect account. Nothing was restored."),
+            "{:?}",
+            shown
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|l| l.contains("Their Cube") || l == "Open it"),
+            "{:?}",
+            shown
+        );
+        assert!(open.is_empty());
+
+        let (shown, open) = view(RestorePhase::Exists {
+            selected: restore_candidate(),
+            cube: CubeHere::Listed(existing),
+        })
+        .await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "\"Their Cube\" is already on this device."),
+            "{:?}",
+            shown
+        );
+        assert!(
+            matches!(open.as_slice(), [Message::OpenExistingCube(id)] if id == "their-cube"),
+            "{:?}",
+            open
         );
     }
 
