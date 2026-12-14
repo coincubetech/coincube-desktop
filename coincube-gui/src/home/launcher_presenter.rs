@@ -2105,6 +2105,11 @@ fn floor_layout<'a>(
         );
     }
 
+    // `.gintro`: a new device with nothing local yet, but Connect has Cubes.
+    // The ghosts stand in the row; this line says what they are.
+    let ghost_intro = projection.locals.is_empty() && selected.is_none() && motion.is_none();
+    let mut ghost_intro_top = GHOST_INTRO_TOP;
+
     // Network activity fills the sky above a browsing floor. An open face
     // rises into that sky, so a selection or a turn clears it.
     if let Some(band) = activity.filter(|_| selected.is_none() && motion.is_none()) {
@@ -2115,7 +2120,20 @@ fn floor_layout<'a>(
         );
         // A hovered Cube bobs up into the sky.
         let sky = sky - launcher_scene::BOB_HEIGHT * layout.scale;
-        stage = stage.push(super::launcher_activity::band_layer(band, sky, now));
+        // The intro speaks for the Cubes, so it keeps the strip of sky just
+        // over them and the band centres in what is left above it. Without
+        // room for both, the band gives way.
+        let band_sky = if ghost_intro {
+            sky - GHOST_INTRO_BLOCK
+        } else {
+            sky
+        };
+        if let Some(layer) = super::launcher_activity::band_layer(band, band_sky, now) {
+            stage = stage.push(layer);
+            if ghost_intro {
+                ghost_intro_top = band_sky;
+            }
+        }
     }
 
     let slots = floor_slots(
@@ -2158,17 +2176,18 @@ fn floor_layout<'a>(
         )
     });
     stage = stage_foot_layer(stage, stage_height, stage_foot(count_line, pager));
-    // `.gintro`: a new device with nothing local yet, but Connect has Cubes.
-    // The ghosts stand in the row; this line says what they are.
-    if projection.locals.is_empty() && selected.is_none() && motion.is_none() {
+    if ghost_intro {
         stage = stage.push(
             Column::new()
                 .width(Length::Fill)
-                .push(Space::new().height(Length::Fixed(GHOST_INTRO_TOP)))
+                .push(Space::new().height(Length::Fixed(ghost_intro_top)))
                 .push(
                     Container::new(
                         Container::new(
                             face_words(GHOST_INTRO, 14.0, coincube_ui::font::REGULAR, true)
+                                .line_height(iced::widget::text::LineHeight::Absolute(
+                                    GHOST_INTRO_LINE_HEIGHT.into(),
+                                ))
                                 .align_x(Alignment::Center),
                         )
                         .max_width(520.0),
@@ -2291,6 +2310,11 @@ fn append_floor_details<'a>(
 
 /// `.gintro { top: 118px }` and its copy.
 const GHOST_INTRO_TOP: f32 = 118.0;
+/// The intro's 14px copy on a 20px line wraps to two lines in its 520px
+/// column. Under Network activity it takes those two lines and a gap over
+/// the Cubes' highest bob, and the band centres in the sky above.
+const GHOST_INTRO_LINE_HEIGHT: f32 = 20.0;
+const GHOST_INTRO_BLOCK: f32 = 2.0 * GHOST_INTRO_LINE_HEIGHT + 16.0;
 pub(super) const GHOST_INTRO: &str = "These Cubes are in COINCUBE | Connect. Select one with a Recovery Kit to restore it here, or create a new Cube.";
 
 #[cfg(test)]
@@ -4192,6 +4216,65 @@ mod tests {
         );
         assert!(!mounted.contains(GHOST_INTRO));
         assert!(mounted.contains("Everyday") && mounted.contains("Old laptop"));
+    }
+
+    /// Network activity and the intro share the sky over the ghosts: the
+    /// band's facts end above the intro line, never across it.
+    #[test]
+    fn the_ghost_intro_sits_under_network_activity_without_overlap() {
+        use super::super::launcher_activity::sample_snapshot;
+        let mut home = home_with_cubes();
+        home.state = super::super::State::NoCube { create_cube: false };
+        home.catalog.selected = None;
+        home.catalog.mode = LauncherMode::Cubes;
+        home.remote_cubes = vec![ghost_fixture("kit", "Chester", true)];
+        home.catalog
+            .activity
+            .show_for_test(ChainId::Bitcoin, Ok(sample_snapshot()));
+        let band_texts = [
+            "BLOCK",
+            "NEXT HALVING",
+            "from Connect",
+            "worth of txs waiting to confirm",
+            "to make the next block",
+            "in 81,588 blocks",
+        ];
+        let mut both_shown = false;
+        for (size, available) in [
+            ((1152, 768), 600.0),
+            ((1280, 800), 640.0),
+            ((1440, 1250), 1100.0),
+        ] {
+            let at = format!("ghost-intro-activity-{}x{}", size.0, size.1);
+            let mounted = capture::inspect_full_window(
+                &at,
+                floor_body_in(&home, available),
+                size,
+                "dark",
+                theme::Theme::dark(),
+            );
+            let intro = mounted
+                .text_bounds(GHOST_INTRO)
+                .unwrap_or_else(|| panic!("{}: missing intro", at));
+            if !mounted.contains("NEXT HALVING") {
+                continue;
+            }
+            both_shown = true;
+            for words in band_texts {
+                let fact = mounted
+                    .text_bounds(words)
+                    .unwrap_or_else(|| panic!("{}: missing {:?}", at, words));
+                assert!(
+                    fact.y + fact.height <= intro.y,
+                    "{}: {:?} {:?} runs into the intro {:?}",
+                    at,
+                    words,
+                    fact,
+                    intro
+                );
+            }
+        }
+        assert!(both_shown, "no size showed the band beside the intro");
     }
 
     #[test]
