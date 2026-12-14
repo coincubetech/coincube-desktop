@@ -115,6 +115,19 @@ fn fallback_entitlements(tier: &PlanTier) -> PlanEntitlements {
     }
 }
 
+/// An omitted recoveryKitLimit parses as 0: never show a paid plan as
+/// "not included"; use the plan's own value, else the offline default.
+fn fill_kit_limit(state: &ConnectAccountPanel, tier: &PlanTier, ent: &mut PlanEntitlements) {
+    if ent.recovery_kit_limit == 0 {
+        ent.recovery_kit_limit = state
+            .plan
+            .as_ref()
+            .filter(|plan| plan.tier() == tier && plan.entitlements.recovery_kit_limit > 0)
+            .map(|plan| plan.entitlements.recovery_kit_limit)
+            .unwrap_or_else(|| fallback_entitlements(tier).recovery_kit_limit);
+    }
+}
+
 /// Entitlements for `tier`: the catalog's, then (for the account's own tier)
 /// `/connect/plan`'s, then the offline fallback.
 fn entitlements_for(state: &ConnectAccountPanel, tier: &PlanTier) -> PlanEntitlements {
@@ -129,11 +142,14 @@ fn entitlements_for(state: &ConnectAccountPanel, tier: &PlanTier) -> PlanEntitle
                 .map(|plan| plan.entitlements.cube_limit)
                 .unwrap_or_else(|| fallback_entitlements(tier).cube_limit);
         }
+        fill_kit_limit(state, tier, &mut ent);
         return ent;
     }
     if let Some(plan) = state.plan.as_ref().filter(|plan| plan.tier() == tier) {
         if plan.entitlements.cube_limit > 0 {
-            return plan.entitlements.clone();
+            let mut ent = plan.entitlements.clone();
+            fill_kit_limit(state, tier, &mut ent);
+            return ent;
         }
     }
     fallback_entitlements(tier)
