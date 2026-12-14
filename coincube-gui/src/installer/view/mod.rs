@@ -4872,6 +4872,8 @@ mod node_management_chain_tests {
         async fn view(phase: RestorePhase) -> (Vec<String>, Vec<Message>) {
             let email = form::Value::default();
             let otp = form::Value::default();
+            // These phases show no password field; nothing is typed.
+            let no_password = String::new();
             let shown = rendered_labels(recovery_kit_restore(
                 (1, 8),
                 42,
@@ -4880,7 +4882,7 @@ mod node_management_chain_tests {
                 &phase,
                 &email,
                 &otp,
-                "",
+                &no_password,
                 false,
                 None,
             ))
@@ -4894,7 +4896,7 @@ mod node_management_chain_tests {
                     &phase,
                     &email,
                     &otp,
-                    "",
+                    &no_password,
                     false,
                     None,
                 ),
