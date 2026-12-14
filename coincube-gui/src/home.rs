@@ -3909,22 +3909,26 @@ impl Home {
         // Create's network and plan rules. The ghost path restores a Cube
         // its account already counts.
         let local = self.showing_local_restore();
+        let mut reclaim = None;
         if local {
-            if let Err(task) = self.check_local_phrase_restore(&mnemonic) {
-                // Duplicate-seed and signer-derivation refusals render on
-                // Step 1 (alongside "Open it" / inline phrase error), not on
-                // Secure. Return to Step 1 preserving the 12 words and
-                // scrubbing both PIN inputs; keep plan/datadir errors on
-                // Secure so the user can retry.
-                if self.recovery_step == RecoveryStep::Secure
-                    && (self.restore_existing.is_some() || self.restore_phrase_error.is_some())
-                {
-                    self.recovery_active_index = None;
-                    self.create_cube_pin = pin_input::PinInput::new();
-                    self.create_cube_pin_confirm = pin_input::PinInput::new();
-                    self.recovery_step = RecoveryStep::Phrase;
+            match self.check_local_phrase_restore(&mnemonic) {
+                Ok(listed) => reclaim = listed,
+                Err(task) => {
+                    // Duplicate-seed and signer-derivation refusals render on
+                    // Step 1 (alongside "Open it" / inline phrase error), not on
+                    // Secure. Return to Step 1 preserving the 12 words and
+                    // scrubbing both PIN inputs; keep plan/datadir errors on
+                    // Secure so the user can retry.
+                    if self.recovery_step == RecoveryStep::Secure
+                        && (self.restore_existing.is_some() || self.restore_phrase_error.is_some())
+                    {
+                        self.recovery_active_index = None;
+                        self.create_cube_pin = pin_input::PinInput::new();
+                        self.create_cube_pin_confirm = pin_input::PinInput::new();
+                        self.recovery_step = RecoveryStep::Phrase;
+                    }
+                    return task;
                 }
-                return task;
             }
         }
 
@@ -3956,12 +3960,13 @@ impl Home {
             // recovery. A phrase that proves it is the seed of a Cube Connect
             // lists with no copy here reclaims that Cube, as its ghost's
             // import does: a second registration for one seed would leave
-            // that Cube listed, to be restored again. Otherwise the restore
-            // makes a new Cube under the retry slot's UUID with the name the
-            // user typed; signed in, the post-create step registers it as it
-            // does any new Cube.
-            None => self
-                .listed_cube_for_phrase(network, &mnemonic)
+            // that Cube listed, to be restored again. Only the local restore
+            // reclaims, with the Cube `check_local_phrase_restore` found
+            // absent from this device's Cubes as read just now. Otherwise the
+            // restore makes a new Cube under the retry slot's UUID with the
+            // name the user typed; signed in, the post-create step registers
+            // it as it does any new Cube.
+            None => reclaim
                 .and_then(|listed| {
                     let id = uuid::Uuid::parse_str(&listed.uuid).ok()?;
                     tracing::info!(
@@ -4081,10 +4086,12 @@ impl Home {
         )
     }
 
+    /// `Ok` carries the Connect Cube this phrase reclaims, if any: one with
+    /// no record on this device under its ID.
     fn check_local_phrase_restore(
         &mut self,
         mnemonic: &bip39::Mnemonic,
-    ) -> Result<(), Task<Message>> {
+    ) -> Result<Option<GhostImport>, Task<Message>> {
         if self.network.is_blake2b() {
             self.set_error(Self::LOCAL_RESTORE_NETWORKS);
             return Err(Task::none());
@@ -4124,6 +4131,18 @@ impl Home {
                 return Err(Task::none());
             }
         };
+        // Connect's list can be stale: this Cube may be here already, put back
+        // by another window since the list was fetched. A record under its ID
+        // is that Cube even when it has no fingerprint to match, so it is
+        // opened, not written over: the write would keep its old record and
+        // leave the new seed's PIN unable to open it.
+        let reclaim = self.listed_cube_for_phrase(self.network, mnemonic);
+        let found = found.or_else(|| {
+            let listed = reclaim.as_ref()?;
+            cubes
+                .iter()
+                .find(|cube| cube.id.eq_ignore_ascii_case(&listed.uuid))
+        });
         if let Some(existing) = found {
             let listed = !self.cube_hidden_from_account(existing);
             self.error = None;
@@ -4143,19 +4162,16 @@ impl Home {
             .collect();
         let counted = listed.len();
         // A phrase that reclaims a Cube Connect lists adds no Cube: that
-        // Cube is already in Connect's count. `cube_usage` leaves out the
-        // IDs read here, so a reclaimed Cube among them is not taken off.
-        let reclaimed = self
-            .listed_cube_for_phrase(self.network, mnemonic)
-            .is_some_and(|cube| !listed.contains(&cube.uuid));
+        // Cube is already in Connect's count, and none of the IDs read here
+        // is its own.
         self.local_restore_ids = Some((self.network, listed));
         let (_, remote) = self.cube_usage(self.network);
-        let remote = remote.saturating_sub(usize::from(reclaimed));
+        let remote = remote.saturating_sub(usize::from(reclaim.is_some()));
         if counted + remote >= self.cube_limit() {
             self.error = Some(self.cube_limit_error());
             return Err(Task::none());
         }
-        Ok(())
+        Ok(reclaim)
     }
 
     /// The Cube Connect lists on `network` with no copy on this device that
@@ -19967,6 +19983,51 @@ mod tests {
             assert_eq!(cube.id, uuid, "the restored Cube takes Connect's ID");
             let _ = unlock::device_secret::delete(&cube.id);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Connect's list is stale: the phrase's Cube came back to this device
+    /// (another window) after the list was fetched, as a legacy record with
+    /// no fingerprint, so the seed match misses it. Reclaiming its ID would
+    /// write a second seed with the new PIN into that Cube and keep its old
+    /// record, which then opens the old seed only. The fresh read finds the
+    /// ID: the restore offers "Open it" and writes nothing.
+    #[test]
+    fn a_local_phrase_restore_opens_a_listed_cube_already_here_by_id() {
+        let phrase =
+            bip39::Mnemonic::parse_in(bip39::Language::English, LOCAL_RESTORE_PHRASE).unwrap();
+        let uuid = "6f1c7a3e-2b4d-4c8e-9a10-3f2e1d0c9b8a";
+        let mut listed = remote_cube(uuid, "Grace cube 1", Network::Testnet4);
+        listed.encryption_pubkey = Some(registered_key(&phrase, ChainId::Testnet4));
+
+        let dir = tmp_datadir("phrase-reclaim-already-here");
+        let mut home = empty_launcher_on(&dir, ChainId::Testnet4);
+        home.server_cube_limit = Some(3);
+        home.remote_cubes = vec![listed];
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        type_restore_pin(&mut home, "1357");
+
+        let legacy = CubeSettings::new_with_id(
+            uuid::Uuid::parse_str(uuid).unwrap(),
+            "Grace cube 1".to_string(),
+            ChainId::Testnet4,
+        );
+        assert!(legacy.master_signer_fingerprint.is_none());
+        write_cubes(&dir, ChainId::Testnet4, vec![legacy]);
+        let before = datadir_snapshot(&dir);
+
+        let task = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(drain(task).is_empty(), "no write is started");
+        assert!(!home.creating_cube);
+        assert!(home.ghost_claim.is_none());
+        assert_eq!(
+            home.restore_existing.as_deref(),
+            Some(&(uuid.to_string(), "Grace cube 1".to_string(), true))
+        );
+        assert_eq!(home.recovery_step, RecoveryStep::Phrase);
+        assert_eq!(datadir_snapshot(&dir), before, "nothing was written");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
