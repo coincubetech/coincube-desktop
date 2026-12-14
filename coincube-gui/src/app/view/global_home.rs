@@ -283,27 +283,33 @@ fn wallet_card<'a>(
                             .bold()
                             .width(Length::Fixed(60.0)),
                     )
-                    .push(if balance_masked {
-                        Row::new().push(text("********").size(P1_SIZE))
-                    } else if !loaded {
-                        Row::new().push(spinner::typing_text_carousel(
-                            "...",
-                            false,
-                            Duration::from_millis(400),
-                            |content| text(content).size(P1_SIZE).style(theme::text::secondary),
-                        ))
-                    } else {
-                        amount_with_size_and_unit_labelled(
-                            balance,
-                            P1_SIZE,
-                            bitcoin_unit,
-                            bitcoin_unit.label_for(crate::chain::active_ticker(chain)),
-                        )
-                    })
-                    .push_maybe(
-                        (!balance_masked && loaded)
-                            .then_some(btc_fiat_text)
-                            .flatten(),
+                    .push(
+                        Column::new()
+                            .spacing(2)
+                            .push(if balance_masked {
+                                Row::new().push(text("********").size(P1_SIZE))
+                            } else if !loaded {
+                                Row::new().push(spinner::typing_text_carousel(
+                                    "...",
+                                    false,
+                                    Duration::from_millis(400),
+                                    |content| {
+                                        text(content).size(P1_SIZE).style(theme::text::secondary)
+                                    },
+                                ))
+                            } else {
+                                amount_with_size_and_unit_labelled(
+                                    balance,
+                                    P1_SIZE,
+                                    bitcoin_unit,
+                                    bitcoin_unit.label_for(crate::chain::active_ticker(chain)),
+                                )
+                            })
+                            .push_maybe(
+                                (!balance_masked && loaded)
+                                    .then_some(btc_fiat_text)
+                                    .flatten(),
+                            ),
                     ),
                 Row::new()
                     .spacing(8)
@@ -3027,36 +3033,40 @@ fn spark_bitcoin_row<'a>(
                 "btc", "spark", 32.0,
             ))
             .push(text("BTC").size(P1_SIZE).bold().width(Length::Fixed(60.0)))
-            .push(if wallet_balance_masked {
-                Row::new().push(text(AmountCell::masked().primary).size(P1_SIZE))
-            } else if spark_balance_error && !spark_balance_loaded {
-                Row::new().push(
-                    text(localized_copy("Balance unavailable"))
-                        .size(P1_SIZE)
-                        .style(theme::text::warning),
-                )
-            } else if !spark_balance_loaded {
-                // Pre-Synced placeholder — see the comment on the
-                // Spark wallet_header below for why we don't render
-                // the raw value yet. Animated dots mirror the Total
-                // Balance loading treatment for visual consistency.
-                Row::new().push(spinner::typing_text_carousel(
-                    "...",
-                    false,
-                    Duration::from_millis(400),
-                    |content| text(content).size(P1_SIZE).style(theme::text::secondary),
-                ))
-            } else {
-                amount_with_size_and_unit(&spark_btc_balance, P1_SIZE, bitcoin_unit)
-            })
-            .push_maybe(
-                (!wallet_balance_masked && spark_balance_loaded)
-                    .then(|| {
-                        spark_btc_fiat
-                            .as_ref()
-                            .map(|f| f.to_text().size(P2_SIZE).style(theme::text::secondary))
+            .push(
+                Column::new()
+                    .spacing(2)
+                    .push(if wallet_balance_masked {
+                        Row::new().push(text(AmountCell::masked().primary).size(P1_SIZE))
+                    } else if spark_balance_error && !spark_balance_loaded {
+                        Row::new().push(
+                            text(localized_copy("Balance unavailable"))
+                                .size(P1_SIZE)
+                                .style(theme::text::warning),
+                        )
+                    } else if !spark_balance_loaded {
+                        // Pre-Synced placeholder — see the comment on the
+                        // Spark wallet_header below for why we don't render
+                        // the raw value yet. Animated dots mirror the Total
+                        // Balance loading treatment for visual consistency.
+                        Row::new().push(spinner::typing_text_carousel(
+                            "...",
+                            false,
+                            Duration::from_millis(400),
+                            |content| text(content).size(P1_SIZE).style(theme::text::secondary),
+                        ))
+                    } else {
+                        amount_with_size_and_unit(&spark_btc_balance, P1_SIZE, bitcoin_unit)
                     })
-                    .flatten(),
+                    .push_maybe(
+                        (!wallet_balance_masked && spark_balance_loaded)
+                            .then(|| {
+                                spark_btc_fiat.as_ref().map(|f| {
+                                    f.to_text().size(P2_SIZE).style(theme::text::secondary)
+                                })
+                            })
+                            .flatten(),
+                    ),
             ),
         spark_pair(
             cube_id,
@@ -3171,8 +3181,7 @@ fn spark_usdb_row<'a>(
         .map(|holding| {
             use crate::app::breez_spark::assets::format_token_display_u128;
             let usdb_figure = format_token_display_u128(holding.balance, holding.decimals);
-            // ≈ sats only at a dedicated BTC/USD quote; sits inline after
-            // the amount like the BTC row's fiat value.
+            // Show the sat equivalent only with a dedicated BTC/USD quote.
             let usdb_sats = usable_usd_quote.map(|_| {
                 format!(
                     "≈ {} {}",
@@ -3194,11 +3203,20 @@ fn spark_usdb_row<'a>(
                     .push(text("USDB").size(P1_SIZE).bold().width(Length::Fixed(60.0)))
                     .push(if shown {
                         // Bold figure, muted unit, as the BTC row.
-                        Row::new()
-                            .spacing(5)
-                            .align_y(Alignment::Center)
-                            .push(text(usdb_figure).size(P1_SIZE).bold())
-                            .push(text("USDB").size(P1_SIZE).color(color::GREY_3))
+                        Column::new()
+                            .spacing(2)
+                            .push(
+                                Row::new()
+                                    .spacing(5)
+                                    .align_y(Alignment::Center)
+                                    .push(text(usdb_figure).size(P1_SIZE).bold())
+                                    .push(text("USDB").size(P1_SIZE).color(color::GREY_3)),
+                            )
+                            .push_maybe(
+                                usdb_sats.map(|sats| {
+                                    text(sats).size(P2_SIZE).style(theme::text::secondary)
+                                }),
+                            )
                             .into()
                     } else {
                         amount_cell::<Message>(
@@ -3213,12 +3231,7 @@ fn spark_usdb_row<'a>(
                             },
                             AmountTier::Row,
                         )
-                    })
-                    .push_maybe(
-                        usdb_sats
-                            .filter(|_| shown)
-                            .map(|sats| text(sats).size(P2_SIZE).style(theme::text::secondary)),
-                    ),
+                    }),
                 spark_pair(
                     cube_id,
                     "usdb",
@@ -4409,7 +4422,15 @@ mod tests {
         valued_config.spark_usdb_balance = Some(&usdb);
         valued_config.spark_balance_loaded = true;
         valued_config.btc_usd_price = Some(50_000.0);
-        let valued = inspect(valued_config);
+        use coincube_ui::component::design::{CARD_GAP, CARD_MIN_WIDTH};
+        let valued = capture::inspect_wide_content(
+            "hub-usdb-value-at-card-breakpoint",
+            overview(valued_config),
+            (1440, 900),
+            "dark",
+            theme::Theme::dark(),
+            (2.0 * CARD_MIN_WIDTH + CARD_GAP) as u32,
+        );
         assert!(shows_usdb_amount(&valued), "{}", words(&valued));
         assert!(
             valued.contains("≈ 100,000"),
@@ -4426,7 +4447,33 @@ mod tests {
             "token base units must not be shown as sats:\n{}",
             words(&valued)
         );
-        assert!(valued.has_focus(landing_control_id("test-cube", "Spark", "send-usdb")));
+        let primary = valued
+            .text
+            .iter()
+            .find(|(value, _)| value == "50.00")
+            .unwrap()
+            .1;
+        let equivalent = valued
+            .text
+            .iter()
+            .find(|(value, _)| value.starts_with("≈ 100,000"))
+            .unwrap()
+            .1;
+        assert!(equivalent.y >= primary.y + primary.height);
+        for control in ["receive-usdb", "send-usdb"] {
+            let id = landing_control_id("test-cube", "Spark", control);
+            let button = valued
+                .focus
+                .iter()
+                .find(|(focus, _)| *focus == id)
+                .unwrap()
+                .1;
+            assert!(
+                primary.y < button.y + button.height && equivalent.y + equivalent.height > button.y
+            );
+            assert!(primary.x + primary.width <= button.x);
+            assert!(equivalent.x + equivalent.width <= button.x);
+        }
 
         let mut empty_config = fixture.config(0, None, None);
         spark_only(&mut empty_config);
