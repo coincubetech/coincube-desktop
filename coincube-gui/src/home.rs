@@ -500,13 +500,7 @@ pub(crate) fn ghost_import_identity(
     let Some(registered) = ghost.encryption_pubkey.as_deref() else {
         return Ok(None);
     };
-    let signer = MasterSigner::from_mnemonic(network.bitcoin_network(), mnemonic.clone())
-        .map_err(|e| format!("Failed to restore from mnemonic: {}", e))?;
-    let derived = crate::services::connect::crypto::CubeEncryptionKey::derive(
-        &signer,
-        network.bitcoin_network(),
-    )
-    .public_key_hex();
+    let derived = phrase_cube_key(network, mnemonic)?;
     if !derived.eq_ignore_ascii_case(registered) {
         return Err(coincube_ui::localized_format!(
             "This recovery phrase doesn't belong to {}. Check the words, or create a new Cube from them.",
@@ -517,6 +511,18 @@ pub(crate) fn ghost_import_identity(
     uuid::Uuid::parse_str(&ghost.uuid)
         .map(Some)
         .map_err(|_| "This Cube's Connect record has no usable ID.".to_string())
+}
+
+/// The seed-derived key Connect records for a Cube
+/// (`RemoteCube::encryption_pubkey`), as `mnemonic` derives it on `network`.
+fn phrase_cube_key(network: ChainId, mnemonic: &bip39::Mnemonic) -> Result<String, String> {
+    let signer = MasterSigner::from_mnemonic(network.bitcoin_network(), mnemonic.clone())
+        .map_err(|e| format!("Failed to restore from mnemonic: {}", e))?;
+    Ok(crate::services::connect::crypto::CubeEncryptionKey::derive(
+        &signer,
+        network.bitcoin_network(),
+    )
+    .public_key_hex())
 }
 
 /// Context stashed for firing a remote cube update after local rename succeeds.
@@ -3934,32 +3940,41 @@ impl Home {
         // ghost's ID never enters `pending_cube_id`: that slot
         // outlives this form (a failed write keeps it for a
         // retry), and a later Create or import must not reuse it.
-        let ghost_id = match &self.ghost_import {
+        let (ghost_id, claim_account) = match &self.ghost_import {
             Some(ghost) => match self
                 .ghost_still_registered(ghost)
                 .and_then(|()| ghost_import_identity(ghost, network, &mnemonic))
             {
-                Ok(id) => id,
+                Ok(id) => (id, ghost.account),
                 Err(e) => {
                     self.creating_cube = false;
                     self.error = Some(e);
                     return Task::none();
                 }
             },
-            // No ghost: the local restore (CDSK-5) and any other plain
-            // recovery make a new Cube under the retry slot's UUID with the
-            // name the user typed. Nothing is claimed on Connect; signed in,
-            // the post-create step registers it as it does any new Cube.
-            None => None,
+            // No ghost picked: the local restore (CDSK-5) and any other plain
+            // recovery. A phrase that proves it is the seed of a Cube Connect
+            // lists with no copy here reclaims that Cube, as its ghost's
+            // import does: a second registration for one seed would leave
+            // that Cube listed, to be restored again. Otherwise the restore
+            // makes a new Cube under the retry slot's UUID with the name the
+            // user typed; signed in, the post-create step registers it as it
+            // does any new Cube.
+            None => self
+                .listed_cube_for_phrase(network, &mnemonic)
+                .and_then(|listed| {
+                    let id = uuid::Uuid::parse_str(&listed.uuid).ok()?;
+                    tracing::info!(
+                        "Phrase restore reclaims Connect Cube {} instead of adding a new one",
+                        id
+                    );
+                    Some((Some(id), listed.account))
+                })
+                .unwrap_or((None, None)),
         };
         // Held until the write lands: its registration must
-        // go only to the account the ghost was listed under.
-        self.ghost_claim = ghost_id.map(|id| {
-            (
-                id.to_string(),
-                self.ghost_import.as_ref().and_then(|ghost| ghost.account),
-            )
-        });
+        // go only to the account the Cube was listed under.
+        self.ghost_claim = ghost_id.map(|id| (id.to_string(), claim_account));
         // Otherwise reuse the UUID that was pre-generated when
         // the user first clicked "Create Cube" (recovery path).
         let cube_id = match ghost_id {
@@ -4127,13 +4142,58 @@ impl Home {
             .map(|cube| cube.id.clone())
             .collect();
         let counted = listed.len();
+        // A phrase that reclaims a Cube Connect lists adds no Cube: that
+        // Cube is already in Connect's count. `cube_usage` leaves out the
+        // IDs read here, so a reclaimed Cube among them is not taken off.
+        let reclaimed = self
+            .listed_cube_for_phrase(self.network, mnemonic)
+            .is_some_and(|cube| !listed.contains(&cube.uuid));
         self.local_restore_ids = Some((self.network, listed));
         let (_, remote) = self.cube_usage(self.network);
+        let remote = remote.saturating_sub(usize::from(reclaimed));
         if counted + remote >= self.cube_limit() {
             self.error = Some(self.cube_limit_error());
             return Err(Task::none());
         }
         Ok(())
+    }
+
+    /// The Cube Connect lists on `network` with no copy on this device that
+    /// `mnemonic` proves is its own: Connect registered a seed-derived key
+    /// for it and the phrase derives the same one ([`ghost_import_identity`]'s
+    /// rule). A plain phrase restore of that seed reclaims this Cube instead
+    /// of registering a second Cube for one seed. Its `account` is the one
+    /// signed in now, which listed it.
+    fn listed_cube_for_phrase(
+        &self,
+        network: ChainId,
+        mnemonic: &bip39::Mnemonic,
+    ) -> Option<GhostImport> {
+        let mut listed = self
+            .remote_cubes
+            .iter()
+            .filter(|cube| {
+                launcher_catalog::ghost_chain(cube) == Some(network)
+                    && cube.encryption_pubkey.is_some()
+            })
+            .peekable();
+        // Deriving the key costs a seed derivation; skip it with nothing to
+        // compare it to (signed out, or no Connect-only Cube here).
+        listed.peek()?;
+        let derived = phrase_cube_key(network, mnemonic).ok()?;
+        listed
+            .find(|cube| {
+                cube.encryption_pubkey
+                    .as_deref()
+                    .is_some_and(|key| key.eq_ignore_ascii_case(&derived))
+            })
+            .map(|cube| GhostImport {
+                uuid: cube.uuid.clone(),
+                name: cube.name.clone(),
+                encryption_pubkey: cube.encryption_pubkey.clone(),
+                network,
+                account: self.connect_account_id(),
+            })
     }
 
     fn recovery_service_resolved(
@@ -19839,6 +19899,72 @@ mod tests {
             out
         );
         if let [Message::CubeCreated(Ok(cube))] = out.as_slice() {
+            let _ = unlock::device_secret::delete(&cube.id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a phrase restore from Import or restore of a seed Connect
+    /// lists with no copy here made a second Cube for that seed, and left
+    /// Connect's own listed, to be restored again. A phrase that proves a
+    /// listed Cube's registered key now reclaims it: the restored Cube takes
+    /// that Cube's ID, and that Cube does not count against the plan a
+    /// second time. A listed Cube of another seed is left as it is.
+    #[test]
+    fn a_local_phrase_restore_reclaims_the_connect_cube_its_phrase_proves() {
+        let phrase =
+            bip39::Mnemonic::parse_in(bip39::Language::English, LOCAL_RESTORE_PHRASE).unwrap();
+        let uuid = "6f1c7a3e-2b4d-4c8e-9a10-3f2e1d0c9b8a";
+        let mut listed = remote_cube(uuid, "Grace cube 1", Network::Testnet4);
+        listed.encryption_pubkey = Some(registered_key(&phrase, ChainId::Testnet4));
+        let mut other = remote_cube(
+            "0b2b2b2b-2b4d-4c8e-9a10-3f2e1d0c9b8a",
+            "Other",
+            Network::Testnet4,
+        );
+        other.encryption_pubkey = Some(registered_key(&abandon_phrase(), ChainId::Testnet4));
+
+        // Only another seed's Cube in Connect: a new Cube, nothing claimed.
+        let dir = tmp_datadir("phrase-other-seed");
+        let mut home = empty_launcher_on(&dir, ChainId::Testnet4);
+        home.server_cube_limit = Some(3);
+        home.remote_cubes = vec![other.clone()];
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        type_restore_pin(&mut home, "1357");
+        // The task is dropped unrun: nothing is written.
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(home.creating_cube);
+        assert!(home.ghost_claim.is_none());
+        assert!(home.pending_cube_id.is_some(), "a fresh UUID");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The phrase's own Cube in Connect, listed while the form is open:
+        // two of two, but one of them is the Cube being restored.
+        let dir = tmp_datadir("phrase-reclaims");
+        let mut home = empty_launcher_on(&dir, ChainId::Testnet4);
+        home.server_cube_limit = Some(2);
+        home.remote_cubes = vec![other];
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        type_restore_pin(&mut home, "1357");
+        home.remote_cubes.push(listed);
+        assert_eq!(home.cube_usage(ChainId::Testnet4), (Some(0), 2));
+        let out = drain(home.update(Message::View(ViewMessage::SubmitRecovery)));
+        assert!(home.error.is_none(), "{:?}", home.error);
+        assert_eq!(home.ghost_claim, Some((uuid.to_string(), None)));
+        // The write runs under the claimed ID: no fresh UUID was minted, and
+        // the retry slot, which a later Create reuses, never holds it.
+        assert!(home.pending_cube_id.is_none());
+        // The write needs the device keystore, which an unsigned macOS test
+        // build lacks; where it succeeds, the Cube carries Connect's ID.
+        let [Message::CubeCreated(result)] = out.as_slice() else {
+            panic!("expected exactly one CubeCreated, got {:?}", out);
+        };
+        if let Ok(cube) = result {
+            assert_eq!(cube.id, uuid, "the restored Cube takes Connect's ID");
             let _ = unlock::device_secret::delete(&cube.id);
         }
         let _ = std::fs::remove_dir_all(&dir);

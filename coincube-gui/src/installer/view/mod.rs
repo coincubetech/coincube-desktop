@@ -2693,6 +2693,15 @@ fn restore_phase_heading(
                     selected.name
                 ),
             ),
+            RestorePhase::Exists { selected, .. } => (
+                "STEP 3 OF 3",
+                "Already on this device",
+                localized_format!(
+                    "Recovery Kit for \"{}\" is open.",
+                    "El Kit de recuperación de \"{}\" está abierto.",
+                    selected.name
+                ),
+            ),
             RestorePhase::Error { .. } => (
                 "NEEDS ATTENTION",
                 "Recovery needs attention",
@@ -2710,7 +2719,8 @@ fn restore_stepper<'a>(
         RestorePhase::LoadingCubes | RestorePhase::CubePicker { .. } => 2,
         RestorePhase::PasswordEntry { .. }
         | RestorePhase::Decrypting { .. }
-        | RestorePhase::Ready { .. } => 3,
+        | RestorePhase::Ready { .. }
+        | RestorePhase::Exists { .. } => 3,
         RestorePhase::Error { .. } => 0,
     };
     let stages = ["1  Sign in", "2  Choose Cube", "3  Open Kit"];
@@ -3178,6 +3188,28 @@ pub fn recovery_kit_restore<'a>(
                         Message::FocusAction,
                     )
                     .on_press(Message::Next)
+                    .width(Length::Fixed(220.0))
+                    .padding([10, 20]),
+                );
+        }
+        // The kit's Cube is already here: the kit file restore's note and
+        // its "Open it", which hands the Cube back to the Launcher.
+        RestorePhase::Exists { cube, .. } => {
+            content = content
+                // Drawn on the page and inside the panel-filled restore sheet: keeps its outline (R4).
+                .push(card::outlined(p1_bold(localized_format!(
+                    "\"{}\" is already on this device.",
+                    "\"{}\" ya está en este dispositivo.",
+                    cube.name
+                ))))
+                .push(
+                    button::primary_action(
+                        format!("tenshu.installer.restore.{ui_instance}.open-existing"),
+                        None,
+                        localized_copy("Open it"),
+                        Message::FocusAction,
+                    )
+                    .on_press(Message::OpenExistingCube(cube.id.clone()))
                     .width(Length::Fixed(220.0))
                     .padding([10, 20]),
                 );

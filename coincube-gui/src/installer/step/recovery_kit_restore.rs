@@ -34,11 +34,16 @@ use iced::Task;
 use zeroize::Zeroizing;
 
 use crate::{
+    chain::ChainId,
+    dir::NetworkDirectory,
     hw::HardwareWallets,
     installer::{
         context::Context,
         message::{Message, RecoveryKitRestoreMsg},
-        step::Step,
+        step::{
+            recovery_kit_file_restore::{existing_cube_for_seed, ExistingCube},
+            Step,
+        },
         view,
     },
     services::{
@@ -97,6 +102,13 @@ pub enum Phase {
         selected: RestoreCubeCandidate,
         seed: Option<SeedBlob>,
         descriptor: Option<RecoveredWalletBlob>,
+    },
+    /// A full restore's Cube is already on this device: it has the kit's
+    /// Cube id, or it was made from the kit's master seed. Nothing is
+    /// restored; the user opens that Cube instead.
+    Exists {
+        selected: RestoreCubeCandidate,
+        cube: ExistingCube,
     },
     /// Terminal error state. User can either retry (back to Email) or
     /// Skip to proceed without restoration.
@@ -284,6 +296,9 @@ pub struct RecoveryKitRestoreStep {
     /// list is filtered to just this uuid so `phase_after_cubes_loaded`
     /// shows the matching Cube already selected for confirmation.
     preselect_uuid: Option<String>,
+    /// This network's Cubes on disk, from `Context`, for telling whether a
+    /// full restore's Cube is already here once its kit opens.
+    cubes_here: Option<(NetworkDirectory, ChainId)>,
     client: CoincubeClient,
     phase: Phase,
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
@@ -323,6 +338,7 @@ impl RecoveryKitRestoreStep {
             scope,
             network_filter,
             preselect_uuid,
+            cubes_here: None,
             client: CoincubeClient::new(),
             phase: Phase::Email,
             #[cfg(all(feature = "integration-tests", target_os = "macos"))]
@@ -355,9 +371,10 @@ impl RecoveryKitRestoreStep {
         match &self.phase {
             Phase::Email | Phase::OtpEntry => RestoreStage::SignIn,
             Phase::LoadingCubes | Phase::CubePicker { .. } => RestoreStage::Cube,
-            Phase::PasswordEntry { .. } | Phase::Decrypting { .. } | Phase::Ready { .. } => {
-                RestoreStage::Password
-            }
+            Phase::PasswordEntry { .. }
+            | Phase::Decrypting { .. }
+            | Phase::Ready { .. }
+            | Phase::Exists { .. } => RestoreStage::Password,
             Phase::Error { .. } => self.error_stage,
         }
     }
@@ -624,6 +641,25 @@ impl RecoveryKitRestoreStep {
         self.decrypt_task(cube_id)
     }
 
+    /// The Cube on this device that a full restore of `seed` would
+    /// duplicate. A descriptor-only restore goes into a Cube that is here on
+    /// purpose, so it never matches. `Err` is the error to show when this
+    /// device's Cubes could not be read: restoring over a Cube this could not
+    /// see is what the check stops.
+    fn cube_already_here(
+        &self,
+        network_dir: &NetworkDirectory,
+        chain: ChainId,
+        seed: Option<&SeedBlob>,
+    ) -> Result<Option<ExistingCube>, String> {
+        let (RestoreScope::Full, Some(seed)) = (self.scope, seed) else {
+            return Ok(None);
+        };
+        existing_cube_for_seed(network_dir, chain, seed).map_err(|_| {
+            "Couldn't read the Cubes on this device. Nothing was restored.".to_string()
+        })
+    }
+
     fn handle_decrypt_result(&mut self, res: Result<RecoveredKit, RestoreError>) -> Task<Message> {
         self.processing = false;
         let Phase::Decrypting { selected } = &self.phase else {
@@ -669,6 +705,21 @@ impl RecoveryKitRestoreStep {
                 ) {
                     self.set_phase(Phase::Error { message: msg });
                     return Task::none();
+                }
+                // A Cube already on this device is opened, not restored a
+                // second time: the kit file restore's rule.
+                if let Some((network_dir, chain)) = &self.cubes_here {
+                    match self.cube_already_here(network_dir, *chain, seed.as_ref()) {
+                        Ok(Some(cube)) => {
+                            self.set_phase(Phase::Exists { selected, cube });
+                            return Task::none();
+                        }
+                        Ok(None) => {}
+                        Err(message) => {
+                            self.set_phase(Phase::Error { message });
+                            return Task::none();
+                        }
+                    }
                 }
                 self.set_phase(Phase::Ready {
                     selected,
@@ -1228,6 +1279,8 @@ impl Step for RecoveryKitRestoreStep {
     ///     `list_cubes` and would just surface as a 401 further down.
     fn load_context(&mut self, ctx: &Context) {
         self.abandon_row_retries();
+        let chain = ctx.bitcoin_config.chain;
+        self.cubes_here = Some((ctx.coincube_directory.network_directory(chain), chain));
         if !matches!(self.phase, Phase::Email) || self.jwt.is_some() {
             return;
         }
@@ -1384,11 +1437,33 @@ impl Step for RecoveryKitRestoreStep {
         // trying to advance before the decrypt resolved — keep them
         // where they are.
         let Phase::Ready {
-            seed, descriptor, ..
+            selected,
+            seed,
+            descriptor,
         } = &self.phase
         else {
             return false;
         };
+
+        // Asked again at Next: another window may have restored or created
+        // this Cube since its kit opened.
+        let chain = ctx.bitcoin_config.chain;
+        match self.cube_already_here(
+            &ctx.coincube_directory.network_directory(chain),
+            chain,
+            seed.as_ref(),
+        ) {
+            Ok(None) => {}
+            Ok(Some(cube)) => {
+                let selected = selected.clone();
+                self.set_phase(Phase::Exists { selected, cube });
+                return false;
+            }
+            Err(message) => {
+                self.set_phase(Phase::Error { message });
+                return false;
+            }
+        }
 
         if let Err(message) =
             apply_password_kit(ctx, self.scope, seed.as_ref(), descriptor.as_ref())
@@ -3017,6 +3092,126 @@ pub(crate) mod tests {
         assert!(
             matches!(&step.phase, Phase::Ready { selected: ready, .. } if ready.uuid == selected.uuid)
         );
+    }
+
+    /// Regression: a full restore of a Cube already on this device (by its
+    /// ID, or made from its seed under another ID) put a second Cube from
+    /// one seed here. It now stops at "already on this device" with Open it,
+    /// once the kit opens and again at Next, and writes nothing to the
+    /// context. A kit of another seed restores as before, and a
+    /// descriptor-only restore, which goes into a Cube already here, is
+    /// never stopped.
+    #[tokio::test]
+    async fn a_full_restore_of_a_cube_already_here_opens_it_instead() {
+        use crate::app::settings;
+        use crate::dir::CoincubeDirectory;
+
+        let root =
+            std::env::temp_dir().join(format!("kit-restore-exists-{}", uuid::Uuid::new_v4()));
+        let datadir = CoincubeDirectory::new(root.clone());
+        let network_dir = datadir.network_directory(ChainId::Bitcoin);
+        network_dir.init().unwrap();
+        let fingerprint =
+            Signer::new(MasterSigner::from_str(Network::Bitcoin, VALID_MNEMONIC).unwrap())
+                .fingerprint();
+        // The same seed, restored earlier under a new ID (a phrase restore).
+        let here = settings::CubeSettings::new_with_raw_id(
+            "restored-by-phrase".to_string(),
+            "Grace 1 cube restored".to_string(),
+            ChainId::Bitcoin,
+        )
+        .with_master_signer(fingerprint);
+        settings::update_settings_file(&network_dir, |mut settings| {
+            settings.cubes.push(here.clone());
+            Some(settings)
+        })
+        .await
+        .unwrap();
+
+        let mut selected = candidate("Grace cube 1", true);
+        selected.uuid = "connect-cube".into();
+        let mut seed = seed_blob_with(VALID_MNEMONIC);
+        seed.cube.uuid = selected.uuid.clone();
+        seed.cube.network = selected.network.clone();
+        let kit = |seed: &SeedBlob| {
+            Ok(RecoveredKit {
+                seed: Some(seed.clone()),
+                wallet: None,
+                #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+                qa_connect_kit_sha256: None,
+            })
+        };
+        let is_here = |phase: &Phase| {
+            matches!(
+                phase,
+                Phase::Exists { cube, .. }
+                    if cube.id == "restored-by-phrase" && cube.name == "Grace 1 cube restored"
+            )
+        };
+        let mut ctx = Context::new_for_chain(ChainId::Bitcoin, datadir.clone(), None, None);
+
+        // Once the kit opens.
+        let mut step = RecoveryKitRestoreStep::new(RestoreScope::Full, "mainnet".into(), None);
+        step.load_context(&ctx);
+        step.phase = Phase::Decrypting {
+            selected: selected.clone(),
+        };
+        let _ = step.handle_decrypt_result(kit(&seed));
+        assert!(is_here(&step.phase), "{:?}", step.phase);
+        assert_eq!(
+            step.restore_stage(),
+            Some(crate::installer::RestoreStage::Password)
+        );
+
+        // At Next, for a Cube that arrived after the kit opened.
+        step.phase = Phase::Ready {
+            selected: selected.clone(),
+            seed: Some(seed.clone()),
+            descriptor: None,
+        };
+        assert!(!step.apply(&mut ctx));
+        assert!(is_here(&step.phase), "{:?}", step.phase);
+        assert!(ctx.recovered_signer.is_none());
+        assert!(ctx.cube_id.is_none() && ctx.cube_name.is_none());
+
+        // The kit's own Cube ID here stops it too, whatever its seed.
+        let mut by_id = seed_blob_with(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        );
+        by_id.cube.uuid = "restored-by-phrase".into();
+        by_id.cube.network = selected.network.clone();
+        assert!(matches!(
+            step.cube_already_here(&network_dir, ChainId::Bitcoin, Some(&by_id)),
+            Ok(Some(cube)) if cube.id == "restored-by-phrase"
+        ));
+
+        // A kit of another seed and Cube restores as before.
+        let mut other = seed_blob_with(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        );
+        other.cube.uuid = selected.uuid.clone();
+        other.cube.network = selected.network.clone();
+        step.phase = Phase::Decrypting {
+            selected: selected.clone(),
+        };
+        let _ = step.handle_decrypt_result(kit(&other));
+        assert!(
+            matches!(step.phase, Phase::Ready { .. }),
+            "{:?}",
+            step.phase
+        );
+        assert!(step.apply(&mut ctx));
+        assert_eq!(ctx.cube_id.as_deref(), Some("connect-cube"));
+
+        // A descriptor-only restore goes into a Cube here on purpose.
+        let descriptor_only =
+            RecoveryKitRestoreStep::new(RestoreScope::DescriptorOnly, "mainnet".into(), None);
+        assert!(matches!(
+            descriptor_only.cube_already_here(&network_dir, ChainId::Bitcoin, Some(&seed)),
+            Ok(None)
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
