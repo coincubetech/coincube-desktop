@@ -1281,6 +1281,11 @@ impl Step for RecoveryKitRestoreStep {
         Some(self.stage())
     }
 
+    fn restore_session(&self) -> Option<CoincubeClient> {
+        // Inherited or signed in here, `client` carries the token `jwt` holds.
+        self.jwt.as_ref().map(|_| self.client.clone())
+    }
+
     /// Pick up an already-authenticated Connect session from
     /// `Context` the first time this step becomes active.
     ///

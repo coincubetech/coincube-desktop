@@ -6549,11 +6549,22 @@ impl Tab {
         if let Some(destination) = i.take_restore_exit() {
             home.open_restore_destination(destination);
         }
+        // The restore offered that Cube to the account it signed in with, and
+        // the Launcher lists Cubes for its own account. Admit the restore's
+        // session, as a sibling tab's sign-in is admitted, rather than let
+        // the Launcher restore another saved account that hides the Cube.
+        let session = i.take_restore_open_session();
+        let mut admitted = Task::none();
         if let Some(cube_id) = open_cube {
+            if let Some(client) =
+                session.filter(|_| home.connect_account.can_adopt_shared_session())
+            {
+                admitted = home.adopt_connect_client(client);
+            }
             home.open_cube_when_listed(cube_id);
         }
         self.state = State::Home(home);
-        command.map(Message::Launch)
+        Task::batch([command, admitted]).map(Message::Launch)
     }
 
     async fn migrate_pin_unlocked_cube(
@@ -15110,6 +15121,66 @@ mod kit_file_restore_exit_tests {
             );
             let _ = std::fs::remove_dir_all(root.path());
         }
+    }
+
+    /// A Connect kit restore offered its Cube to the account it ran under.
+    /// Open it hands that session to the Launcher, which admits it rather
+    /// than restore another saved account that would hide the Cube. A
+    /// restore that ran under no session hands none.
+    #[tokio::test]
+    async fn open_it_admits_the_restores_session_in_the_launcher() {
+        let leave = |session: Option<crate::services::coincube::CoincubeClient>| {
+            let root = root();
+            let (installer, startup) = Installer::try_new_for_chain(
+                root.clone(),
+                fixtures::CHAIN,
+                UserFlow::RestoreFromRecoveryKit { cube_uuid: None },
+                false,
+                None,
+                None,
+                None,
+                false,
+                session,
+            )
+            .unwrap();
+            drop(startup);
+            let mut tab = Tab::new(1, State::Installer(Box::new(installer)));
+            drop(
+                tab.update(Message::Install(installer::Message::OpenExistingCube(
+                    fixtures::CUBE_UUID.to_string(),
+                ))),
+            );
+            drop(tab.update(Message::Install(installer::Message::BackToApp(
+                fixtures::CHAIN.bitcoin_network(),
+            ))));
+            let _ = std::fs::remove_dir_all(root.path());
+            let State::Home(home) = tab.state else {
+                panic!("back at the Launcher");
+            };
+            home
+        };
+
+        let mut client = crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:9");
+        client.set_token("restore-session");
+        let home = leave(Some(client));
+        assert_eq!(
+            home.connect_account
+                .authenticated_client()
+                .as_ref()
+                .and_then(|client| client.token()),
+            Some("restore-session")
+        );
+        assert_eq!(
+            home.queued_after_installer(),
+            (Some(fixtures::CUBE_UUID), None)
+        );
+
+        let home = leave(None);
+        assert!(home.connect_account.authenticated_client().is_none());
+        assert_eq!(
+            home.queued_after_installer(),
+            (Some(fixtures::CUBE_UUID), None)
+        );
     }
 
     #[tokio::test]
