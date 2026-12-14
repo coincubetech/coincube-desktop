@@ -619,6 +619,14 @@ pub struct Home {
     /// A ghost import's write in flight: the reclaimed ID and the account
     /// it was listed under.
     ghost_claim: Option<(String, Option<u32>)>,
+    /// The Connect Cube a local phrase restore last reclaimed, kept until a
+    /// write of that Cube lands. A failed write can leave its seed stored
+    /// under the Cube's ID, so a retry must finish that Cube even once
+    /// Connect no longer lists it here (signed out). Only a local restore of
+    /// a phrase that derives the Cube's registered key takes it; Create
+    /// never does. Boxed: `Home` sits inline in the Tab `State`, which has a
+    /// stack budget (`tab_state_stays_within_debug_stack_budget`).
+    restore_reclaim: Option<Box<GhostImport>>,
     /// True while leaving local phrase restore left an interim `State::NoCube`
     /// awaiting `reload()`'s datadir probe. Until that probe settles, this
     /// device's local Cube count for `self.network` is unknown (not zero), and
@@ -886,6 +894,7 @@ impl Home {
                 ghost_import: None,
                 ghost_phrase_matched: false,
                 ghost_claim: None,
+                restore_reclaim: None,
                 local_count_pending: false,
                 local_count_reload_failed: false,
                 recovery_words: Default::default(),
@@ -3912,7 +3921,12 @@ impl Home {
         let mut reclaim = None;
         if local {
             match self.check_local_phrase_restore(&mnemonic) {
-                Ok(listed) => reclaim = listed,
+                Ok(listed) => {
+                    if let Some(claim) = &listed {
+                        self.restore_reclaim = Some(Box::new(claim.clone()));
+                    }
+                    reclaim = listed;
+                }
                 Err(task) => {
                     // Duplicate-seed and signer-derivation refusals render on
                     // Step 1 (alongside "Open it" / inline phrase error), not on
@@ -4136,7 +4150,7 @@ impl Home {
         // is that Cube even when it has no fingerprint to match, so it is
         // opened, not written over: the write would keep its old record and
         // leave the new seed's PIN unable to open it.
-        let reclaim = self.listed_cube_for_phrase(self.network, mnemonic);
+        let reclaim = self.reclaim_for_phrase(self.network, mnemonic);
         let found = found.or_else(|| {
             let listed = reclaim.as_ref()?;
             cubes
@@ -4161,17 +4175,57 @@ impl Home {
             .map(|cube| cube.id.clone())
             .collect();
         let counted = listed.len();
+        // The Cube an earlier attempt claimed belongs to the account that
+        // listed it. Signed out, it is written locally and registered once
+        // that account is back; under another account it would be recorded
+        // as that account's Cube, so the retry waits.
+        if let Some(claim) = &reclaim {
+            let current = self.connect_account_id();
+            if current.is_some() && current != claim.account {
+                self.error = Some(localized_format!(
+                    "This Cube was being restored for another Connect account. Sign in to that account, or sign out, then try again.",
+                    "Este Cube se estaba restaurando para otra cuenta de Connect. Inicia sesión en esa cuenta o cierra la sesión, y vuelve a intentarlo."
+                ));
+                return Err(Task::none());
+            }
+        }
         // A phrase that reclaims a Cube Connect lists adds no Cube: that
         // Cube is already in Connect's count, and none of the IDs read here
         // is its own.
+        let in_remote_count = reclaim
+            .as_ref()
+            .is_some_and(|claim| self.remote_cubes.iter().any(|cube| cube.uuid == claim.uuid));
         self.local_restore_ids = Some((self.network, listed));
         let (_, remote) = self.cube_usage(self.network);
-        let remote = remote.saturating_sub(usize::from(reclaim.is_some()));
+        let remote = remote.saturating_sub(usize::from(in_remote_count));
         if counted + remote >= self.cube_limit() {
             self.error = Some(self.cube_limit_error());
             return Err(Task::none());
         }
         Ok(reclaim)
+    }
+
+    /// The Connect Cube a local restore of `mnemonic` reclaims: the one an
+    /// earlier attempt of this restore claimed, when the phrase derives its
+    /// registered key, else one Connect lists now
+    /// ([`Self::listed_cube_for_phrase`]).
+    fn reclaim_for_phrase(
+        &self,
+        network: ChainId,
+        mnemonic: &bip39::Mnemonic,
+    ) -> Option<GhostImport> {
+        self.restore_reclaim
+            .as_deref()
+            .filter(|claim| claim.network == network)
+            .filter(|claim| {
+                let Some(key) = claim.encryption_pubkey.as_deref() else {
+                    return false;
+                };
+                phrase_cube_key(network, mnemonic)
+                    .is_ok_and(|derived| key.eq_ignore_ascii_case(&derived))
+            })
+            .cloned()
+            .or_else(|| self.listed_cube_for_phrase(network, mnemonic))
     }
 
     /// The Cube Connect lists on `network` with no copy on this device that
@@ -4639,6 +4693,13 @@ impl Home {
         self.restore_phrase_error = None;
         self.restore_existing = None;
         let ghost_claim = self.ghost_claim.take();
+        if self
+            .restore_reclaim
+            .as_ref()
+            .is_some_and(|claim| claim.uuid == cube.id)
+        {
+            self.restore_reclaim = None;
+        }
         // The operation identity is now durable on this exact
         // Cube. A fresh creation must not reuse it.
         self.pending_bitcoin_import = None;
@@ -20028,6 +20089,82 @@ mod tests {
         );
         assert_eq!(home.recovery_step, RecoveryStep::Phrase);
         assert_eq!(datadir_snapshot(&dir), before, "nothing was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a phrase restore reclaimed a Connect Cube, stored its seed
+    /// under that Cube's ID, then failed to save the Cube. Signed out, the
+    /// retry found nothing listed and wrote a new ID, which the stored seed
+    /// does not open under. The retry now finishes the reclaimed Cube, for
+    /// that phrase only; a Create never takes its ID. Under another account
+    /// the retry waits, since it would record the Cube as that account's.
+    #[test]
+    fn a_failed_reclaim_write_retries_the_same_cube_after_sign_out() {
+        let phrase =
+            bip39::Mnemonic::parse_in(bip39::Language::English, LOCAL_RESTORE_PHRASE).unwrap();
+        let uuid = "6f1c7a3e-2b4d-4c8e-9a10-3f2e1d0c9b8a";
+        let mut listed = remote_cube(uuid, "Grace cube 1", Network::Testnet4);
+        listed.encryption_pubkey = Some(registered_key(&phrase, ChainId::Testnet4));
+
+        let dir = tmp_datadir("phrase-reclaim-retry");
+        let mut home = empty_launcher_on(&dir, ChainId::Testnet4);
+        home.server_cube_limit = Some(3);
+        home.remote_cubes = vec![listed];
+        home.connect_account.user = Some(User {
+            id: 7,
+            email: "lister@example.com".to_string(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        type_phrase(&mut home, LOCAL_RESTORE_PHRASE);
+        type_restore_pin(&mut home, "1357");
+        // The write is dropped unrun; its failure is fed back.
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert_eq!(home.ghost_claim, Some((uuid.to_string(), Some(7))));
+        let _ = home.update(Message::CubeCreated(Err("disk full".into())));
+        assert!(home.ghost_claim.is_none());
+        assert!(
+            home.pending_cube_id.is_none(),
+            "the reclaimed ID never enters the slot a Create reuses"
+        );
+
+        // Signing out empties Connect's list; the retry still finishes it,
+        // for the account that listed it.
+        home.connect_account.user = None;
+        home.remote_cubes.clear();
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(home.creating_cube, "the retry started: {:?}", home.error);
+        assert_eq!(home.ghost_claim, Some((uuid.to_string(), Some(7))));
+        assert!(home.pending_cube_id.is_none(), "no new ID was minted");
+        let _ = home.update(Message::CubeCreated(Err("disk full".into())));
+
+        // Under another account, the retry is refused and claims nothing.
+        home.connect_account.user = Some(User {
+            id: 99,
+            email: "other@example.com".to_string(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(!home.creating_cube);
+        assert!(home.ghost_claim.is_none());
+        assert!(
+            home.error
+                .as_deref()
+                .is_some_and(|e| e.contains("another Connect account")),
+            "{:?}",
+            home.error
+        );
+        home.connect_account.user = None;
+        home.error = None;
+
+        // Another phrase does not take the claimed ID.
+        type_phrase(&mut home, &abandon_phrase().to_string());
+        let _ = home.update(Message::View(ViewMessage::SubmitRecovery));
+        assert!(home.creating_cube, "{:?}", home.error);
+        assert!(home.ghost_claim.is_none());
+        assert!(home.pending_cube_id.is_some(), "a new Cube's own ID");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -42,7 +42,7 @@ use crate::{
         context::Context,
         message::{Message, RecoveryKitRestoreMsg},
         step::{
-            recovery_kit_file_restore::{existing_cube_for_seed, ExistingCube},
+            recovery_kit_file_restore::{existing_cube_for_seed, seed_fingerprint, ExistingCube},
             Step,
         },
         view,
@@ -664,11 +664,15 @@ impl RecoveryKitRestoreStep {
     /// device's Cubes could not be read: restoring over a Cube this could not
     /// see is what the check stops. A Cube another Connect account owns is
     /// found all the same, but hidden from this one, as the Launcher hides it.
+    /// The Cube an earlier restore of this same kit left unfinished is not a
+    /// duplicate: restoring it again finishes it
+    /// ([`Self::unfinished_restore_of_kit`]).
     fn cube_already_here(
         &self,
         network_dir: &NetworkDirectory,
         chain: ChainId,
         seed: Option<&SeedBlob>,
+        wallet: Option<&RecoveredWalletBlob>,
     ) -> Result<Option<CubeHere>, String> {
         let (RestoreScope::Full, Some(seed)) = (self.scope, seed) else {
             return Ok(None);
@@ -676,15 +680,70 @@ impl RecoveryKitRestoreStep {
         let found = existing_cube_for_seed(network_dir, chain, seed).map_err(|_| {
             "Couldn't read the Cubes on this device. Nothing was restored.".to_string()
         })?;
+        let Some((cube, owner)) = found else {
+            return Ok(None);
+        };
         // Signed in: this restore runs under a Connect session. An account
         // not known yet hides every Cube with an owner (fail closed).
-        Ok(found.map(|(cube, owner)| {
-            if settings::cube_hidden_from_account(owner.as_ref(), true, self.account_id) {
-                CubeHere::Hidden
-            } else {
-                CubeHere::Listed(cube)
-            }
-        }))
+        if settings::cube_hidden_from_account(owner.as_ref(), true, self.account_id) {
+            return Ok(Some(CubeHere::Hidden));
+        }
+        if Self::unfinished_restore_of_kit(network_dir, chain, &cube.id, seed, wallet) {
+            return Ok(None);
+        }
+        Ok(Some(CubeHere::Listed(cube)))
+    }
+
+    /// Whether `cube_id` is the Cube an earlier restore of this same
+    /// imported-wallet kit left unfinished. That restore installs the kit's
+    /// wallet, then writes the kit's signer metadata and wallet name, then
+    /// records the kit as restored (`bitcoin_import::restore_from_kit`).
+    /// Stopped in between, a restart completes the wallet
+    /// (`bitcoin_import::resume`), but only the kit carries the metadata, so
+    /// the restore has to run again. The installer then takes this Cube back
+    /// rather than add one (`find_or_create_cube_for_imported_restore`, whose
+    /// conditions these are). Once a restore has recorded this kit, its Cube
+    /// is a duplicate again; so is one whose record cannot be read.
+    fn unfinished_restore_of_kit(
+        network_dir: &NetworkDirectory,
+        chain: ChainId,
+        cube_id: &str,
+        seed: &SeedBlob,
+        wallet: Option<&RecoveredWalletBlob>,
+    ) -> bool {
+        let Some(RecoveredWalletBlob::Imported(kit)) = wallet else {
+            return false;
+        };
+        if cube_id != kit.cube.uuid {
+            return false;
+        }
+        let (Ok(expected), Some(recorded), Ok(saved)) = (
+            settings::ImportedWalletAttachment::new(
+                kit.wallet.descriptor.clone(),
+                chain,
+                kit.wallet.birthday,
+                kit.wallet.initial_lookahead,
+            ),
+            crate::services::recovery::imported_descriptor_blob_fingerprint(kit),
+            settings::Settings::from_file(network_dir),
+        ) else {
+            return false;
+        };
+        saved.cubes.iter().any(|cube| {
+            cube.id == cube_id
+                && cube.network == chain
+                && cube.vault_wallet_id.is_none()
+                && cube.master_signer_fingerprint.is_some()
+                && cube.master_signer_fingerprint == seed_fingerprint(chain, seed)
+                && cube
+                    .bitcoin_import
+                    .as_ref()
+                    .is_some_and(|intent| intent.active_attachment() == Some(&expected))
+                && cube
+                    .recovery_kit_last_backed_up_descriptor_fingerprint
+                    .as_deref()
+                    != Some(recorded.as_str())
+        })
     }
 
     fn handle_decrypt_result(&mut self, res: Result<RecoveredKit, RestoreError>) -> Task<Message> {
@@ -736,7 +795,12 @@ impl RecoveryKitRestoreStep {
                 // A Cube already on this device is opened, not restored a
                 // second time: the kit file restore's rule.
                 if let Some((network_dir, chain)) = &self.cubes_here {
-                    match self.cube_already_here(network_dir, *chain, seed.as_ref()) {
+                    match self.cube_already_here(
+                        network_dir,
+                        *chain,
+                        seed.as_ref(),
+                        descriptor.as_ref(),
+                    ) {
                         Ok(Some(cube)) => {
                             self.set_phase(Phase::Exists { selected, cube });
                             return Task::none();
@@ -1489,6 +1553,7 @@ impl Step for RecoveryKitRestoreStep {
             &ctx.coincube_directory.network_directory(chain),
             chain,
             seed.as_ref(),
+            descriptor.as_ref(),
         ) {
             Ok(None) => {}
             Ok(Some(cube)) => {
@@ -3222,7 +3287,7 @@ pub(crate) mod tests {
         by_id.cube.uuid = "restored-by-phrase".into();
         by_id.cube.network = selected.network.clone();
         assert!(matches!(
-            step.cube_already_here(&network_dir, ChainId::Bitcoin, Some(&by_id)),
+            step.cube_already_here(&network_dir, ChainId::Bitcoin, Some(&by_id), None),
             Ok(Some(CubeHere::Listed(cube))) if cube.id == "restored-by-phrase"
         ));
 
@@ -3248,7 +3313,7 @@ pub(crate) mod tests {
         let descriptor_only =
             RecoveryKitRestoreStep::new(RestoreScope::DescriptorOnly, "mainnet".into(), None);
         assert!(matches!(
-            descriptor_only.cube_already_here(&network_dir, ChainId::Bitcoin, Some(&seed)),
+            descriptor_only.cube_already_here(&network_dir, ChainId::Bitcoin, Some(&seed), None),
             Ok(None)
         ));
 
@@ -3354,7 +3419,7 @@ pub(crate) mod tests {
         assert!(ctx.recovered_signer.is_none() && ctx.cube_id.is_none());
 
         let here = |step: &RecoveryKitRestoreStep| {
-            step.cube_already_here(&network_dir, ChainId::Bitcoin, Some(&seed))
+            step.cube_already_here(&network_dir, ChainId::Bitcoin, Some(&seed), None)
         };
         for owner in [Some(7), None] {
             write(owned_by(owner)).await;
@@ -3571,6 +3636,117 @@ pub(crate) mod tests {
         step.revert(&mut ctx);
         assert!(ctx.restored_imported_wallet.is_none());
         assert!(ctx.recovered_signer.is_none());
+    }
+
+    /// Regression: a restore of an imported-wallet kit that stopped after its
+    /// wallet was installed, but before the kit's signer metadata and wallet
+    /// name were written, could not run again. Its Cube is here, so the
+    /// duplicate check stopped it at "already on this device", and only the
+    /// kit carries that metadata. The same kit now goes through to finish
+    /// that Cube, once it opens and at Next. A restore that recorded the kit
+    /// stays a duplicate, as does a kit without the wallet.
+    #[tokio::test]
+    async fn an_unfinished_restore_of_the_same_kit_finishes_its_cube() {
+        use crate::app::settings;
+        use crate::dir::CoincubeDirectory;
+
+        let root =
+            std::env::temp_dir().join(format!("kit-restore-unfinished-{}", uuid::Uuid::new_v4()));
+        let datadir = CoincubeDirectory::new(root.clone());
+        let network_dir = datadir.network_directory(ChainId::Bitcoin);
+        network_dir.init().unwrap();
+        let blob = imported_blob_for_restore("restored-cube");
+        let wallet = settings::ImportedWalletAttachment::new(
+            blob.wallet.descriptor.clone(),
+            ChainId::Bitcoin,
+            blob.wallet.birthday,
+            blob.wallet.initial_lookahead,
+        )
+        .unwrap();
+        // What the stopped restore left: the kit's Cube from its seed, with
+        // the kit's wallet installed (a restart completed it) and the kit
+        // not recorded.
+        let mut cube = settings::CubeSettings::new_with_raw_id(
+            blob.cube.uuid.clone(),
+            "Recovered Cube".to_string(),
+            ChainId::Bitcoin,
+        )
+        .with_master_signer(
+            Signer::new(MasterSigner::from_str(Network::Bitcoin, VALID_MNEMONIC).unwrap())
+                .fingerprint(),
+        );
+        cube.bitcoin_import = Some(Box::new(settings::BitcoinImport {
+            operation_id: uuid::Uuid::new_v4(),
+            stage: settings::BitcoinImportStage::Ready { wallet },
+            last_error: None,
+        }));
+        settings::update_settings_file(&network_dir, |mut saved| {
+            saved.cubes.push(cube);
+            Some(saved)
+        })
+        .await
+        .unwrap();
+
+        let mut selected = candidate("Recovered Cube", true);
+        selected.uuid = blob.cube.uuid.clone();
+        selected.network = "mainnet".into();
+        let mut seed = seed_blob_with(VALID_MNEMONIC);
+        seed.cube.uuid = blob.cube.uuid.clone();
+        seed.cube.network = "mainnet".into();
+        let ctx = Context::new_for_chain(ChainId::Bitcoin, datadir.clone(), None, None);
+        let opened = |wallet: Option<RecoveredWalletBlob>| {
+            let mut step = RecoveryKitRestoreStep::new(RestoreScope::Full, "mainnet".into(), None);
+            step.load_context(&ctx);
+            step.phase = Phase::Decrypting {
+                selected: selected.clone(),
+            };
+            let _ = step.handle_decrypt_result(Ok(RecoveredKit {
+                seed: Some(seed.clone()),
+                wallet,
+                #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+                qa_connect_kit_sha256: None,
+            }));
+            step
+        };
+        let kit = Some(RecoveredWalletBlob::Imported(blob.clone()));
+        let duplicate = |step: &RecoveryKitRestoreStep| {
+            matches!(
+                step.phase,
+                Phase::Exists {
+                    cube: CubeHere::Listed(_),
+                    ..
+                }
+            )
+        };
+
+        // The same kit goes through, and Next stages it for this Cube.
+        let mut step = opened(kit.clone());
+        assert!(
+            matches!(step.phase, Phase::Ready { .. }),
+            "{:?}",
+            step.phase
+        );
+        let mut next = Context::new_for_chain(ChainId::Bitcoin, datadir.clone(), None, None);
+        assert!(step.apply(&mut next), "{:?}", step.phase);
+        assert_eq!(next.cube_id.as_deref(), Some("restored-cube"));
+        assert!(next.restored_imported_wallet.is_some());
+
+        // Without the wallet, the kit has nothing to finish.
+        let step = opened(None);
+        assert!(duplicate(&step), "{:?}", step.phase);
+
+        // A restore that recorded this kit is complete.
+        let recorded = crate::services::recovery::imported_descriptor_blob_fingerprint(&blob);
+        assert!(recorded.is_some());
+        settings::update_settings_file(&network_dir, |mut saved| {
+            saved.cubes[0].recovery_kit_last_backed_up_descriptor_fingerprint = recorded;
+            Some(saved)
+        })
+        .await
+        .unwrap();
+        let step = opened(kit);
+        assert!(duplicate(&step), "{:?}", step.phase);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

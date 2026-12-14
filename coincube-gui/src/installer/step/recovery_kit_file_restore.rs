@@ -454,7 +454,7 @@ pub(crate) fn open_kit(
 /// The master fingerprint of the seed a kit carries. A phrase that derives no
 /// signer matches no Cube here; `apply` refuses it when it stages the
 /// restore.
-fn seed_fingerprint(
+pub(crate) fn seed_fingerprint(
     chain: ChainId,
     seed: &SeedBlob,
 ) -> Option<coincube_core::miniscript::bitcoin::bip32::Fingerprint> {

@@ -1578,6 +1578,11 @@ pub enum Message {
     WalletsLoadedAfterUnlock {
         generation: u64,
         connect_client: Option<crate::services::coincube::CoincubeClient>,
+        /// The session the App takes in place of the keychain's, when the
+        /// unlock carries the Launcher's adopted one
+        /// (`PinEntry::carries_connect_session`). `None` keeps the App's own
+        /// sign-in.
+        app_session: Option<crate::services::coincube::CoincubeClient>,
         /// Set when the post-unlock seed-file migration aborted. The Cube still
         /// opens and its files are untouched, but the upgrade did not happen and
         /// the user is told rather than only the log.
@@ -2037,6 +2042,7 @@ mod admitted_app_startup_tests {
             let completion = |generation, spark| Message::WalletsLoadedAfterUnlock {
                 generation,
                 connect_client: None,
+                app_session: None,
                 migration_error: None,
                 enc_key_error: None,
                 cube_signer: Ok(None),
@@ -2064,6 +2070,47 @@ mod admitted_app_startup_tests {
                 "the Loader's daemon connect/start is already issued"
             );
             assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    }
+
+    /// A seed-only Cube opened from a restore's Open it keeps the account the
+    /// restore signed in with: the App takes the session its unlock carries
+    /// in place of the keychain's. An unlock that carries none leaves the App
+    /// to its own sign-in, as before.
+    #[test]
+    fn a_seed_only_cube_takes_the_session_its_unlock_carries() {
+        with_fixture("unlock-carries-session", |_runtime, root, _, _, _, _| {
+            let open = |app_session: Option<crate::services::coincube::CoincubeClient>| {
+                let mut tab = Tab::new(1, State::Home(Home::new(root.clone(), None).0));
+                let chain = crate::chain::ChainId::Bitcoin;
+                drop(tab.update(Message::WalletsLoadedAfterUnlock {
+                    generation: tab.opening_generation,
+                    connect_client: app_session.clone(),
+                    app_session,
+                    migration_error: None,
+                    enc_key_error: None,
+                    cube_signer: Ok(None),
+                    spark: app::breez_spark::SparkStartup::ready(None),
+                    config: app::Config::new(false),
+                    datadir: root.clone(),
+                    network: chain.bitcoin_network(),
+                    cube: app::settings::CubeSettings::new("Restored".into(), chain),
+                    wallet_settings: None,
+                    internal_bitcoind: None,
+                    backup: None,
+                }));
+                let State::App(app) = &tab.state else {
+                    panic!("a seed-only Cube opens its App at once");
+                };
+                app.authenticated_coincube_client()
+                    .and_then(|client| client.token().map(str::to_owned))
+            };
+
+            let mut restore =
+                crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:9");
+            restore.set_token("restore-session");
+            assert_eq!(open(Some(restore)).as_deref(), Some("restore-session"));
+            assert_eq!(open(None), None, "the App signs in on its own");
         });
     }
 
@@ -4170,6 +4217,7 @@ impl Tab {
                     internal_bitcoind: None,
                     backup: None,
                     connect_client: None,
+                    app_session: None,
                     migration_error: None,
                     enc_key_error: None,
                 }
@@ -4542,6 +4590,11 @@ impl Tab {
                 let crate::pin_entry::PinEntrySuccess::LoadApp { connect_client, .. } =
                     &mut pin.on_success;
                 *connect_client = None;
+            } else if l.connect_account.holds_adopted_session() {
+                // The Launcher lists Cubes for a session it adopted (a
+                // restore's Open it), which the keychain may not hold. The
+                // App keeps that account rather than restore the saved one.
+                pin.carry_connect_session();
             }
         }
     }
@@ -5595,6 +5648,7 @@ impl Tab {
             internal_bitcoind,
             backup,
             connect_client,
+            app_session,
             migration_error,
             enc_key_error,
         } = message
@@ -5654,7 +5708,7 @@ impl Tab {
         } else {
             // Settled by the unlock already: without a Vault there is no
             // daemon start to overlap it with.
-            let (app, command) = match App::new_without_wallet(
+            let (mut app, command) = match App::new_without_wallet(
                 cube_signer,
                 spark.outcome().flatten(),
                 config,
@@ -5671,8 +5725,20 @@ impl Tab {
                     return Break(Task::done(Message::Load(loader::Message::App(Err(error)))));
                 }
             };
+            // The Launcher's adopted session (a restore's Open it) is the
+            // account this Cube was opened for: the App takes it, through the
+            // admission a sibling tab's session gets, before its own sign-in
+            // restores the keychain's. Without one, that sign-in runs as ever.
+            let adopted = match app_session
+                .filter(|client| client.token().is_some_and(|token| !token.is_empty()))
+            {
+                Some(client) if app.can_adopt_shared_connect_session() => {
+                    app.adopt_shared_connect_client(client)
+                }
+                _ => Task::none(),
+            };
             self.state = State::App(app);
-            command.map(Message::Run)
+            Task::batch([command, adopted]).map(Message::Run)
         })
     }
 
@@ -6861,6 +6927,9 @@ impl Tab {
                 let internal_bitcoind_clone = internal_bitcoind.clone();
                 let backup_clone = backup.clone();
                 let connect_client_clone = connect_client.clone();
+                let app_session = connect_client
+                    .clone()
+                    .filter(|_| pin_entry.carries_connect_session());
                 self.opening_generation = self.opening_generation.wrapping_add(1);
                 let generation = self.opening_generation;
                 // Admission and session installation are synchronous. A queued
@@ -6951,6 +7020,7 @@ impl Tab {
                             internal_bitcoind,
                             backup,
                             connect_client,
+                            app_session,
                             migration_error,
                             enc_key_error,
                         }
@@ -7305,6 +7375,7 @@ impl Tab {
                     internal_bitcoind: internal_bitcoind_clone,
                     backup: backup_clone,
                     connect_client: connect_client_clone,
+                    app_session: None,
                     // A passkey Cube has no seed file, so there is
                     // no migration that could have failed — and the
                     // encryption key is derived from a signer this
@@ -15181,6 +15252,71 @@ mod kit_file_restore_exit_tests {
             home.queued_after_installer(),
             (Some(fixtures::CUBE_UUID), None)
         );
+    }
+
+    fn restore_session() -> crate::services::coincube::CoincubeClient {
+        let mut client = crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:9");
+        client.set_token("restore-session");
+        client
+    }
+
+    /// The Launcher Open it admitted the restore's session into hands it to
+    /// the PIN screen of the Cube it opens, marked for the App to keep. A
+    /// Launcher on its own sign-in, or on none, leaves the App to restore the
+    /// saved one, as before.
+    #[tokio::test]
+    async fn a_cube_opened_on_the_restores_session_carries_it_through_the_unlock() {
+        let open = |sign_in: fn(&mut Home)| {
+            let root = root();
+            let chain = crate::chain::ChainId::Bitcoin;
+            let (mut home, startup) = Home::new_for_chain(root.clone(), Some(chain));
+            drop(startup);
+            sign_in(&mut home);
+            let mut tab = Tab::new(1, State::Home(home));
+            let mut cube = app::settings::CubeSettings::new("Restored".into(), chain);
+            // Predates the creation-backup gate.
+            cube.created_at = 0;
+            drop(tab.update(Message::Launch(home::Message::Run(
+                root.clone(),
+                app::config::Config::new(false),
+                chain,
+                cube,
+            ))));
+            let _ = std::fs::remove_dir_all(root.path());
+            let State::PinEntry(pin) = &tab.state else {
+                panic!("a PIN Cube reaches its keypad");
+            };
+            let crate::pin_entry::PinEntrySuccess::LoadApp { connect_client, .. } = &pin.on_success;
+            (
+                pin.carries_connect_session(),
+                connect_client
+                    .as_ref()
+                    .and_then(|client| client.token().map(str::to_owned)),
+            )
+        };
+
+        assert_eq!(
+            open(|home| drop(home.adopt_connect_client(restore_session()))),
+            (true, Some("restore-session".into()))
+        );
+        assert_eq!(
+            open(|home| {
+                let mut client = restore_session();
+                client.set_token("saved-session");
+                home.connect_account.client = client;
+                home.connect_account.step =
+                    crate::app::state::connect::account::ConnectFlowStep::Dashboard;
+                home.connect_account.user = Some(crate::services::coincube::User {
+                    id: 99,
+                    email: "fixture@example.invalid".into(),
+                    email_verified: Some(true),
+                    display_name: None,
+                });
+            }),
+            (false, Some("saved-session".into())),
+            "a Launcher's own sign-in is the keychain's"
+        );
+        assert_eq!(open(|_| {}), (false, None));
     }
 
     #[tokio::test]
