@@ -1,6 +1,6 @@
 # Connect billing on the desktop
 
-Plan & billing lives in Tenshu (Settings → Plan & billing). The desktop does not price plans itself. It renders `GET /api/v1/connect/plan` and `GET /api/v1/connect/features`, and it sends checkout and plan-change calls only when those responses say purchasing is open. Dollar amounts, entitlements, and campaign labels come from Connect. This page is the desktop contract; the API owns the charge ledger.
+Plan & billing lives in COINCUBE Desktop (Settings → Plan & billing). The desktop does not price plans itself. It renders `GET /api/v1/connect/plan` and `GET /api/v1/connect/features`, and it sends checkout and plan-change calls only when those responses say purchasing is open. Dollar amounts, entitlements, and campaign labels come from Connect. This page is the desktop contract; the API owns the charge ledger.
 
 Offline, with no plan loaded, the launcher still has a tier: Free allows 1 Cube per network, Pro 3, Estate 10. That fallback is `AccountTier::cube_limit`. Connect's `max_allowed` replaces it as soon as `GET /api/v1/connect/cubes/limits` succeeds.
 
@@ -36,7 +36,7 @@ These fields are also lenient (`lenient_option`): a value that does not parse, i
 `plan_billing_ux` switches among four surfaces. Nothing is charged until the user leaves Review.
 
 1. **Plan & billing.** Current plan, lifecycle notice, promo field, feature list, and the latest history rows. Opening it loads the plan and `GET /api/v1/connect/billing/history`.
-2. **Change plan.** Monthly or annual, three tier rows, comparison table. Continue sends `ReviewPlanChange`.
+2. **Change plan.** Monthly or annual, tier rows returned by `/connect/features` (Free and Estate at launch), comparison table. Continue sends `ReviewPlanChange`.
 3. **Review.** Plan, amount, dates covered, and how to pay. "Create invoice" sends `StartCheckout`. Card entry is a Stripe page in the browser (`POST /api/v1/connect/card/checkout-session`). The app never collects a card number.
 4. **Billing history.** One row per charge. `provider` is `btcpay` or `stripe`. Older history rows omit `chargeId` and `state`; those still parse, and `ChargeState::resolve` maps the legacy `status`.
 

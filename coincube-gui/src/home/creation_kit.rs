@@ -1023,6 +1023,10 @@ mod tests {
             refusal(403, "PLAN_PRO_REQUIRED"),
             ConnectRefusal::PlanExcludes
         );
+        assert_eq!(
+            refusal(403, "PLAN_ESTATE_REQUIRED"),
+            ConnectRefusal::PlanExcludes
+        );
         assert_eq!(refusal(403, "FORBIDDEN"), ConnectRefusal::Unreachable);
         assert_eq!(
             refusal(409, "RECOVERY_KIT_LIMIT_REACHED"),

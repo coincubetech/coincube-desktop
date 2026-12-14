@@ -668,7 +668,9 @@ pub(crate) fn classify_refusal(error: &CoincubeError) -> ConnectRefusal {
         CoincubeError::Unsuccessful(info) if info.status_code == 403 => {
             match info.code().as_deref() {
                 Some("RECOVERY_KIT_LIMIT_REACHED") => ConnectRefusal::SlotsFull,
-                Some("PLAN_PRO_REQUIRED") => ConnectRefusal::PlanExcludes,
+                Some("PLAN_PRO_REQUIRED") | Some("PLAN_ESTATE_REQUIRED") => {
+                    ConnectRefusal::PlanExcludes
+                }
                 _ => ConnectRefusal::Unreachable,
             }
         }

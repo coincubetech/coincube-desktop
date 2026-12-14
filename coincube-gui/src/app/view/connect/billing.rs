@@ -48,6 +48,29 @@ type Msg = ConnectAccountMessage;
 
 const TIERS: [PlanTier; 3] = [PlanTier::Free, PlanTier::Pro, PlanTier::Estate];
 
+/// Tiers shown in the comparison table.
+///
+/// When `/connect/features` is loaded and lists at least one recognized tier,
+/// show the catalog's tiers in canonical order plus the user's current tier
+/// (so a grandfathered Pro subscriber still sees their own tier). Offline or
+/// before the catalog arrives, default to the public launch lineup (Free and
+/// Estate), again keeping a grandfathered Pro subscriber's current tier.
+pub(super) fn visible_tiers(state: &ConnectAccountPanel) -> Vec<PlanTier> {
+    let current = current_tier(state);
+    let has_catalog = TIERS.iter().any(|t| plan_info(state, t).is_some());
+    TIERS
+        .iter()
+        .filter(|tier| {
+            if has_catalog {
+                plan_info(state, tier).is_some() || **tier == current
+            } else {
+                matches!(tier, PlanTier::Free | PlanTier::Estate) || **tier == current
+            }
+        })
+        .cloned()
+        .collect()
+}
+
 // ── Shared pieces ────────────────────────────────────────────────────────────
 
 fn rank(tier: &PlanTier) -> u8 {
@@ -1137,7 +1160,8 @@ fn plan_description(tier: &PlanTier) -> &'static str {
             "More Cubes per network, with Connect-enforced spending policies coming soon."
         }
         PlanTier::Estate => {
-            "Maximum Cube capacity, inheritance escrow and collaborative multi-sig keyholder \
+            "Founding Member rate locked while continuously subscribed (planned standard rate \
+             $20/mo or $200/yr). Maximum Cube capacity, inheritance escrow, and keyholder \
              invitations."
         }
     }
@@ -1236,13 +1260,14 @@ pub(super) fn change_plan_cta(
     )
 }
 
-/// Comparison table rows (board 2): name and one cell per tier.
+/// Comparison table rows (board 2): name and one cell per visible tier.
 pub(super) fn comparison_rows(
     state: &ConnectAccountPanel,
-) -> Vec<(&'static str, [FeatureValue; 3])> {
-    let ents = TIERS.map(|tier| entitlements_for(state, &tier));
-    let each = |f: &dyn Fn(&PlanEntitlements) -> FeatureValue| -> [FeatureValue; 3] {
-        [f(&ents[0]), f(&ents[1]), f(&ents[2])]
+) -> Vec<(&'static str, Vec<FeatureValue>)> {
+    let tiers = visible_tiers(state);
+    let ents: Vec<PlanEntitlements> = tiers.iter().map(|t| entitlements_for(state, t)).collect();
+    let each = |f: &dyn Fn(&PlanEntitlements) -> FeatureValue| -> Vec<FeatureValue> {
+        ents.iter().map(f).collect()
     };
     let yes_no = |on: bool| {
         if on {
@@ -1288,7 +1313,8 @@ pub(super) fn comparison_rows(
 }
 
 fn comparison_table<'a>(state: &'a ConnectAccountPanel, selected: &PlanTier) -> Element<'a, Msg> {
-    let sel = TIERS.iter().position(|t| t == selected);
+    let tiers = visible_tiers(state);
+    let sel = tiers.iter().position(|t| t == selected);
     let cell_width = Length::Fixed(96.0);
     let cell = move |i: usize, content: Element<'a, Msg>| -> Element<'a, Msg> {
         let picked = sel == Some(i);
@@ -1305,7 +1331,7 @@ fn comparison_table<'a>(state: &'a ConnectAccountPanel, selected: &PlanTier) -> 
     let mut header = Row::new()
         .align_y(Alignment::Center)
         .push(footnote(localized_copy("Feature")).width(Length::Fill));
-    for (i, tier) in TIERS.iter().enumerate() {
+    for (i, tier) in tiers.iter().enumerate() {
         let picked = sel == Some(i);
         let label = design_text::caption(tier.to_string());
         header = header.push(
@@ -1372,10 +1398,24 @@ fn back_link<'a>(label: &'a str, on_press: Msg) -> Element<'a, Msg> {
 fn change_plan_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, Msg> {
     let cycle = state.selected_billing_cycle;
     let current = current_tier(state);
+    let purchasable_tiers: Vec<PlanTier> = TIERS
+        .iter()
+        .filter(|t| plan_info(state, t).is_some())
+        .cloned()
+        .collect();
     let selected = state
         .selected_plan_tier
         .clone()
-        .unwrap_or_else(|| current.clone());
+        .filter(|t| purchasable_tiers.is_empty() || purchasable_tiers.contains(t))
+        .unwrap_or_else(|| {
+            if purchasable_tiers.is_empty() || purchasable_tiers.contains(&current) {
+                current.clone()
+            } else if purchasable_tiers.contains(&PlanTier::Estate) {
+                PlanTier::Estate
+            } else {
+                purchasable_tiers[0].clone()
+            }
+        });
     let lead_text = change_plan_lead(state.plan.as_ref(), state.plan_lifecycle());
     let mut col = Column::new()
         .width(Length::Fill)
@@ -2805,9 +2845,11 @@ fn priced_plan_selection<'a>(
     cycle: BillingCycle,
     mut col: Column<'a, Msg>,
 ) -> Column<'a, Msg> {
-    let cycle_note = match cycle {
-        BillingCycle::Annual => "Paid once a year, upfront.",
-        BillingCycle::Monthly => "Paid each month, upfront. No auto-renewal.",
+    let cycle_note = match (cycle, state.card_payments_enabled()) {
+        (BillingCycle::Annual, true) => "Paid once a year.",
+        (BillingCycle::Monthly, true) => "Paid each month. Bitcoin payments do not auto-renew.",
+        (BillingCycle::Annual, false) => "Paid once a year, upfront. No auto-renewal.",
+        (BillingCycle::Monthly, false) => "Paid each month, upfront. No auto-renewal.",
     };
     col = col.push(space(20.0)).push(
         Row::new()
