@@ -6535,14 +6535,21 @@ impl Tab {
         let State::Installer(i) = &mut self.state else {
             unreachable!();
         };
+        // A kit whose Cube is already here opens that Cube, which is listed
+        // on the installer's own chain. `network` cannot name it: a Bitcoin
+        // Blake2b chain shares Bitcoin's `Network`.
+        let open_cube = i.take_restore_open_cube();
+        let chain = match open_cube {
+            Some(_) => i.context.bitcoin_config.chain,
+            None => network.into(),
+        };
         // No cube settings stored, go to home, on the Import
         // or restore path a restore's path list left for.
-        let (mut home, command) = Home::new(i.destination_path(), Some(network));
+        let (mut home, command) = Home::new_for_chain(i.destination_path(), Some(chain));
         if let Some(destination) = i.take_restore_exit() {
             home.open_restore_destination(destination);
         }
-        // A kit file whose Cube is already here: open that Cube.
-        if let Some(cube_id) = i.take_restore_open_cube() {
+        if let Some(cube_id) = open_cube {
             home.open_cube_when_listed(cube_id);
         }
         self.state = State::Home(home);
@@ -15060,6 +15067,49 @@ mod kit_file_restore_exit_tests {
             (Some(fixtures::CUBE_UUID), None)
         );
         assert!(!root.path().exists(), "nothing was restored");
+    }
+
+    /// A Connect kit restore on a Bitcoin Blake2b chain leaves through
+    /// `BackToApp(Network::Bitcoin)`, which names plain Bitcoin. Open it still
+    /// lands on the restore's own chain, where that Cube is listed.
+    #[tokio::test]
+    async fn open_it_returns_to_the_launcher_on_the_restores_own_chain() {
+        use crate::chain::ChainId;
+
+        for chain in [ChainId::BitcoinBlake2b, ChainId::BitcoinBlake2bTestnet4] {
+            let root = root();
+            let (installer, startup) = Installer::try_new_for_chain(
+                root.clone(),
+                chain,
+                UserFlow::RestoreFromRecoveryKit { cube_uuid: None },
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+            drop(startup);
+            let mut tab = Tab::new(1, State::Installer(Box::new(installer)));
+            drop(
+                tab.update(Message::Install(installer::Message::OpenExistingCube(
+                    fixtures::CUBE_UUID.to_string(),
+                ))),
+            );
+            drop(tab.update(Message::Install(installer::Message::BackToApp(
+                chain.bitcoin_network(),
+            ))));
+            let State::Home(home) = &tab.state else {
+                panic!("{}: back at the Launcher", chain);
+            };
+            assert_eq!(home.chain_for_test(), chain);
+            assert_eq!(
+                home.queued_after_installer(),
+                (Some(fixtures::CUBE_UUID), None)
+            );
+            let _ = std::fs::remove_dir_all(root.path());
+        }
     }
 
     #[tokio::test]

@@ -965,7 +965,7 @@ impl Home {
         !matches!(self.state, State::Unchecked)
     }
 
-    #[cfg(all(test, feature = "mcp-proposals"))]
+    #[cfg(test)]
     pub(crate) fn chain_for_test(&self) -> ChainId {
         self.network
     }
