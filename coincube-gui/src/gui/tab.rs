@@ -4686,10 +4686,10 @@ impl Tab {
                     pin.carry_connect_session();
                 }
             }
-            State::PasskeyUnlock(unlock) => {
-                if !unlock.requires_connect() && l.connect_account.holds_adopted_session() {
-                    unlock.carry_connect_session();
-                }
+            State::PasskeyUnlock(unlock)
+                if !unlock.requires_connect() && l.connect_account.holds_adopted_session() =>
+            {
+                unlock.carry_connect_session();
             }
             _ => {}
         }
