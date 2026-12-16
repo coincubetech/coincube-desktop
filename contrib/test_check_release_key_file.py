@@ -108,6 +108,21 @@ class DirectoryTests(unittest.TestCase):
         files = {"Contents/MacOS/Coincube": b"\0" + KEY.encode(), BUNDLE_KEY: KEY.encode()}
         self.assertEqual(self.problems(files), ["Contents/MacOS/Coincube contains the Breez API key"])
 
+    def test_key_path_outside_the_package_fails(self):
+        files = {BUNDLE_KEY: KEY.encode()}
+        self.assertIn("is outside", self.problems(files, key_path="../outside")[0])
+        self.assertIn("is outside", self.problems(files, key_path="/etc/hosts")[0])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_symlinked_key_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = tree(d, {"Contents/MacOS/Coincube": b"x"})
+            real = Path(d) / "real-key"
+            real.write_bytes(KEY.encode())
+            (root / BUNDLE_KEY).parent.mkdir(parents=True)
+            (root / BUNDLE_KEY).symlink_to(real)
+            self.assertIn("not a regular file", checker.check_dir(root, BUNDLE_KEY, KEY)[0])
+
     def test_windows_layout(self):
         files = {"bin/coincube.exe": b"MZ...", "bin/breez-api-key": KEY.encode()}
         self.assertEqual(self.problems(files, key_path="bin/breez-api-key"), [])

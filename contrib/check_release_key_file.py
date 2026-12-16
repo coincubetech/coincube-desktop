@@ -99,8 +99,14 @@ def check_dir(root, key_path, key):
     needle = key.encode()
     root = os.path.abspath(root)
     key_file = os.path.normpath(os.path.join(root, key_path))
+    if os.path.commonpath([root, key_file]) != root:
+        return [f"{key_path} is outside {root}"]
     problems = []
-    for directory, dirs, files in os.walk(root):
+
+    def unreadable(error):
+        raise error
+
+    for directory, dirs, files in os.walk(root, onerror=unreadable):
         dirs.sort()
         for name in sorted(files):
             path = os.path.join(directory, name)
