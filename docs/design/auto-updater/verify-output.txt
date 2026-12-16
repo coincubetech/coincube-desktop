@@ -14,6 +14,7 @@ ok - one chip slot: same chip in Launcher and in a Cube, first in the right clus
 ok - narrow window: the chip keeps its icon, tooltip, name and progress line, and hides its words
 ok - About: “Software update” and “Automatically check for updates” sit above “Build provenance”, with the status line
 ok - every enabled button drawn in any fixture does something, and each state’s primary action is on screen
+ok - About by itself offers every action and link the chip panel offers; only the panel’s own “Not now” and “Later” are panel-only
 
 # Checks: manual and silent background
 ok - manual check from About: Checking… → update found → chip appears in both chrome contexts
@@ -72,10 +73,11 @@ ok - from every fixture, by any sequence of actions and events: the installed ve
 
 # Page wiring
 ok - page script fills the selector and three boards from the fixtures, follows #hash, and routes clicks to the model
+ok - a click in an app surface outside the open panel closes it and returns focus to the chip; clicks inside the panel or on the review page do not
 ok - readonly:mac-dmg: clicking the primary “Get 1.1.0 from coincube.io” through the page’s click listener shows the simulated open and changes nothing else
-    309 clicks; link buttons: release-notes (Release notes, What’s new); security-check-help (What this means); downloads (Get 1.1.0 from coincube.io, coincube.io downloads, Get the installer from coincube.io)
+    311 clicks; link buttons: release-notes (Release notes, What’s new); security-check-help (What this means); downloads (Get 1.1.0 from coincube.io, coincube.io downloads, Get the installer from coincube.io)
 ok - every enabled button drawn on the page, in every fixture, does something observable when clicked through the page’s click listener
 
 # Recorded output
 ok - verify-output.txt is the output of this run
-51 checks passed, 0 failed
+53 checks passed, 0 failed

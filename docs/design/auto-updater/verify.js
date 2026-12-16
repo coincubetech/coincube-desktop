@@ -261,6 +261,24 @@ check('every enabled button drawn in any fixture does something, and each state�
     }
   });
 });
+check('About by itself offers every action and link the chip panel offers; only the panel’s own “Not now” and “Later” are panel-only', () => {
+  const PANEL_ONLY = ['notNow', 'later'];   // they dismiss the chip or its panel, which About does not have
+  let compared = 0;
+  eachView((ui, where) => {
+    const about = buttons(draw(ui, 'about'));
+    for (const s of ['launcher', 'cube']) {
+      const u = clone(ui); u.open = { L: true, C: true };
+      const m = /<div class="pop[^>]*data-pop="[LC]">([\s\S]*)/.exec(draw(u, s));
+      if (!m) continue;
+      for (const b of buttons(m[1].split('<div class="toast"')[0])) {
+        if (PANEL_ONLY.includes(b.do)) continue;
+        compared++;
+        assert(about.some(a => a.do === b.do && a.label === b.label && a.disabled === b.disabled), `${where}: panel button “${b.label}” (${b.do}) on ${s} is not in About; About has: ${about.map(a => a.label).join(' | ') || '(none)'}`);
+      }
+    }
+  });
+  assert(compared > 0, 'no panel buttons were compared');
+});
 
 /* =====================================================================
  * 3. Transitions, driven through the buttons the surfaces draw
@@ -375,6 +393,15 @@ check('install stopped: back on 1.0.0 with “Try again”, which returns to Rea
   const ui = M.createUI('restarting'); simulate(ui, 'sim:installFailed');
   eq(M.fixtureId(ui), 'rolledback'); eq(versionRow(ui), '1.0.0'); eq(chipLabel(ui, 'launcher'), 'Update didn’t install');
   eq(statusLine(ui), '1.1.0 didn’t install. You’re still on 1.0.0.');
+  // The explanation and the installer fallback are on each surface by itself, not only in the chip panel.
+  for (const surface of SURFACES) {
+    const u = clone(ui); if (surface !== 'about') openPanel(u, surface);
+    const markup = draw(u, surface), where = `rolledback on ${surface}`;
+    assert(M.text(markup).includes('Something stopped the install, so COINCUBE kept 1.0.0. Nothing in your Cubes changed.'), `${where}: no explanation`);
+    const fallback = buttons(markup).find(b => b.label === 'Get the installer from coincube.io');
+    assert(fallback && !fallback.disabled && fallback.link === 'downloads', `${where}: no installer fallback`);
+    assert(buttons(markup).some(b => b.label === 'Try again' && b.do === 'tryAgain' && !b.disabled), `${where}: no Try again`);
+  }
   assert(press(ui, 'about', 'Try again').ok); eq(ui.state, 'ready'); eq(ui.staged, true);
 });
 
@@ -506,9 +533,12 @@ check('package-managed Linux guidance names no package command: no command box, 
 });
 check('Windows: the installer permission prompt is announced before restart, during it, and after a declined prompt', () => {
   const says = (id, plat, s) => { const ui = M.createUI(id); M.setPlatform(ui, plat); return drawAll(ui).includes(s); };
-  assert(says('ready', 'win', 'Windows will ask once for permission to run the COINCUBE installer.'));
-  assert(says('restarting', 'win', 'Handing over to the Windows installer'));
-  assert(says('rolledback', 'win', 'If you said No to the Windows permission prompt, try again and choose Yes.'));
+  // Each surface is read by itself: guidance that is only in the chip panel does not count for About.
+  const saysOn = (id, surface, s) => { const ui = M.createUI(id); M.setPlatform(ui, 'win'); if (surface !== 'about' && id !== 'restarting') openPanel(ui, surface); return M.text(draw(ui, surface)).includes(s); };
+  for (const surface of ['launcher', 'cube']) assert(saysOn('ready', surface, 'Windows will ask once for permission to run the COINCUBE installer.'), `ready: the ${surface} panel lacks the prompt notice`);
+  assert(saysOn('ready', 'about', 'Windows will ask once for permission to run the installer.'), 'ready: About lacks the prompt notice');
+  for (const surface of SURFACES) assert(saysOn('restarting', surface, 'Handing over to the Windows installer'), `restarting: ${surface} lacks the installer step`);
+  for (const surface of SURFACES) assert(saysOn('rolledback', surface, 'If you said No to the Windows permission prompt, try again and choose Yes.'), `rolledback: ${surface} lacks the declined-prompt guidance`);
   for (const plat of ['mac', 'linux']) for (const id of ['ready', 'restarting', 'rolledback']) assert(!says(id, plat, 'Windows'), `${id} on ${plat} mentions Windows`);
   const ro = M.createUI('readonly:mac-dmg'); eq(M.setPlatform(ro, 'win'), false, 'no read-only Windows variant'); eq(ro.plat, 'mac');
 });
@@ -560,7 +590,14 @@ function bootPage(hash) {
   const els = {};
   const el = id => (els[id] ||= { id, innerHTML: '', textContent: '', className: '', value: '', style: {}, dataset: {}, focus() {}, querySelector: () => null, getBoundingClientRect: () => ({ left: 0, width: 0 }), setAttribute(k, v) { this[k] = v; }, removeAttribute(k) { delete this[k]; } });
   const handlers = {}; const timers = [];
-  const document = { getElementById: el, documentElement: el('html'), activeElement: null, querySelector: () => null, querySelectorAll: () => [], addEventListener: (t, f) => { handlers[t] = f; } };
+  const focus = [];   // every element the page moved focus to, in order
+  // The page looks a chip up again after it redraws; the chip exists only if its board has drawn it.
+  const querySelector = sel => {
+    const m = /^\[data-chip="([LC])"\]$/.exec(sel);
+    if (!m || !el(m[1] === 'L' ? 'fLaunch' : 'fCube').innerHTML.includes(`data-chip="${m[1]}"`)) return null;
+    return { focus() { focus.push('chip:' + m[1]); } };
+  };
+  const document = { getElementById: el, documentElement: el('html'), activeElement: null, querySelector, querySelectorAll: () => [], addEventListener: (t, f) => { handlers[t] = f; } };
   const ctx = vm.createContext({
     document, location: { hash }, history: { replaceState(a, b, url) { ctx.location.hash = url; } },
     localStorage: { getItem: () => null, setItem() {} }, setTimeout: (f, ms) => { timers.push({ f, ms }); }, decodeURIComponent
@@ -568,7 +605,7 @@ function bootPage(hash) {
   ctx.window = { addEventListener() {} };
   vm.runInContext(script('updater-model'), ctx);
   vm.runInContext(script('updater-page'), ctx, { filename: 'mock.html#updater-page' });
-  return { els, handlers, timers, ctx };
+  return { els, handlers, timers, ctx, focus };
 }
 /**
  * Stand-in for a click on one <button> the page has drawn. The event target is built from that
@@ -612,6 +649,38 @@ check('page script fills the selector and three boards from the fixtures, follow
   assert(els.scL.className.includes('narrow') && els.scC.className.includes('narrow') && els.fCube.innerHTML.includes('ico-only'), 'narrow window not applied');
   handlers.change({ target: { id: 'pickSel', value: 'verifyfail:signature', dataset: {} } }); eq(els.stId.textContent, 'verifyfail:signature');
   handlers.keydown({ key: 'Escape' }); assert(!els.fLaunch.innerHTML.includes('data-pop'), 'Esc closes the panel');
+});
+check('a click in an app surface outside the open panel closes it and returns focus to the chip; clicks inside the panel or on the review page do not', () => {
+  for (const id of ['fLaunch', 'fCube', 'fSet']) assert(new RegExp(`<div class="frame[^"]*" id="${id}" data-surface="`).test(html), `${id} is not marked as an app surface`);
+  eq((html.match(/data-surface="/g) || []).length, 3, 'only the three app boards are app surfaces');
+  const page = bootPage('#available'), { els, handlers, focus } = page;
+  // A click that lands on no button: closest() answers from where the click fell.
+  const clickAt = at => handlers.click({ target: { closest: sel => {
+    if (!/^(button)?\[data-[a-z-]+\]$/.test(sel)) throw new Error(`the page asked for a selector this stand-in does not model: ${sel}`);
+    return at[sel] ? {} : null; } } });
+  const board = w => els[w === 'L' ? 'fLaunch' : 'fCube'].innerHTML;
+  const open = w => board(w).includes(`data-pop="${w}"`);
+  const expanded = w => new RegExp(`data-chip="${w}"[^>]*aria-expanded="true"`).test(board(w));
+  const chip = w => drawnButtons(page, w === 'L' ? 'fLaunch' : 'fCube').find(b => b.dataset.do === 'toggleChip:' + w);
+  assert(open('L') && expanded('L'), 'the Launcher panel starts open');
+  clickAt({ '[data-surface]': true, '[data-pop]': true }); assert(open('L'), 'a click on the panel’s own text closed it');
+  clickAt({ '[data-surface]': true, '[data-chip]': true }); assert(open('L'), 'a click the chip did not take closed the panel');
+  clickAt({}); assert(open('L'), 'a click on the review page, outside the app surfaces, closed the panel');
+  eq(focus.length, 0, 'focus has not moved');
+  clickAt({ '[data-surface]': true });
+  assert(!open('L') && !expanded('L'), 'a click on the board outside the panel left it open');
+  eq(focus.join(' '), 'chip:L', 'focus returns to the chip'); eq(els.stId.textContent, 'available', 'nothing else changed');
+  assert(chip('L'), 'the chip stays; only the panel closed');
+  clickAt({ '[data-surface]': true }); eq(focus.join(' '), 'chip:L', 'with no panel open an outside click does nothing');
+  // The Cube’s panel, then both open at once.
+  clickDrawn(page, chip('C')); assert(open('C') && !open('L')); focus.length = 0;
+  clickAt({ '[data-surface]': true }); assert(!open('C'), 'the Cube panel stayed open'); eq(focus.join(' '), 'chip:C');
+  clickDrawn(page, chip('L')); clickDrawn(page, chip('C')); assert(open('L') && open('C')); focus.length = 0;
+  clickAt({ '[data-surface]': true }); assert(!open('L') && !open('C'), 'one of two panels stayed open'); eq(focus.join(' '), 'chip:L');
+  // Esc goes through the same path.
+  clickDrawn(page, chip('L')); assert(open('L')); focus.length = 0;
+  handlers.keydown({ key: 'Escape' }); assert(!open('L'), 'Esc left the panel open'); eq(focus.join(' '), 'chip:L', 'Esc returns focus to the chip');
+  eq(page.timers.length, 0, 'no timers');
 });
 check('readonly:mac-dmg: clicking the primary “Get 1.1.0 from coincube.io” through the page’s click listener shows the simulated open and changes nothing else', () => {
   const page = bootPage('#readonly:mac-dmg'), { els } = page;

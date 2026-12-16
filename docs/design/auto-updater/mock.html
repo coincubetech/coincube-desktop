@@ -674,6 +674,7 @@ const S = {
       <div class="acts">${btn('Try again','tryAgain','btn primary')}${link('Get the installer from coincube.io','downloads')}</div>`,
     status:()=>({t:'warn', i:'alert', tx:`${NEW} didn’t install. You’re still on ${CUR}.`}),
     ctl:()=>btn('Try again','tryAgain','btn primary'),
+    det:ui=>`<div class="det warn"><p class="first">Something stopped the install, so COINCUBE kept ${CUR}. Nothing in your Cubes changed.</p>${isWin(ui)?'<p>If you said No to the Windows permission prompt, try again and choose Yes.</p>':''}<div class="acts">${link('Get the installer from coincube.io','downloads')}</div></div>`,
     navDot:true,
     primary:()=>({label:'Try again', do:'tryAgain'}),
     result:()=>'Verifies the staged file again and returns to Ready to restart.',
@@ -1102,10 +1103,19 @@ document.addEventListener('click', e=>{
     // Pick "Checking, by hand" on the left to choose the answer instead.
     if(r.ok && action==='check'){ const seq=checkSeq; setTimeout(()=>{ if(ui.state==='manual' && seq===checkSeq){ M.dispatch(ui,'sim:found'); render(); } }, 1600); }
     return; }
+  // A click in an app surface that lands outside the panel and its chip closes the panel, as Esc does.
+  // Clicks on the review page around the boards (state list, Window, Platform, Simulate) leave it open.
+  if(e.target.closest('[data-surface]') && !e.target.closest('[data-pop]') && !e.target.closest('[data-chip]')) dismissPanel();
 });
 document.addEventListener('keydown', e=>{
-  if(e.key==='Escape' && (ui.open.L||ui.open.C)){ const w=ui.open.L?'L':'C'; M.dispatch(ui,'closePanel'); render(); const c=document.querySelector(`[data-chip="${w}"]`); c&&c.focus(); }
+  if(e.key==='Escape') dismissPanel();
 });
+/* Close the open chip panel and hand focus back to its chip. Does nothing when no panel is open. */
+function dismissPanel(){
+  if(!ui.open.L && !ui.open.C) return;
+  const w=ui.open.L?'L':'C'; M.dispatch(ui,'closePanel'); render();
+  const c=document.querySelector(`[data-chip="${w}"]`); c&&c.focus();
+}
 document.addEventListener('change', e=>{
   const t=e.target;
   if(t.name==='win'){ ui.win=t.value; render(); return; }

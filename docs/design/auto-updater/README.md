@@ -58,9 +58,13 @@ In both contexts the chip opens a panel:
 
 - 340px wide, anchored under the chip, built like the Connect panel. It is not
   a dialog and does not block the window.
-- Esc or a click outside closes it and returns focus to the chip.
-- Every action in the panel also exists in Settings › This device › About. The
-  panel is a shortcut.
+- Esc or a click outside closes it and returns focus to the chip. In the mock,
+  "outside" is anywhere in the three app boards other than the panel and its
+  chip; the review controls around the boards leave the panel open.
+- Every action and link in the panel also exists in Settings › This device ›
+  About, with the same guidance beside it. The panel is a shortcut. The two
+  exceptions are "Not now" and "Later", which dismiss the chip or its panel and
+  have nothing to dismiss in About.
 
 Chip styles:
 
@@ -82,7 +86,9 @@ Two new rows go in above **Build provenance**, in this order:
 2. **Software update** (new). A status line with the last-check time, one main
    action, and a detail block under the row when the state has more to say
    (highlights, progress, the reason restart is held, the security warning,
-   platform guidance).
+   platform guidance, and after an install that didn't complete the
+   explanation, the Windows permission-prompt sentence and the "Get the
+   installer from coincube.io" fallback).
 3. **Automatically check for updates** (new). A switch. Its description reads:
    "Asks the COINCUBE update server once a day while COINCUBE is open. The
    server sees this computer's IP address and the version it runs. Turn off to
@@ -336,6 +342,10 @@ with it:
   nothing in the mock; pressing one states which page the system browser would
   open. The "Go to …" button on a restart hold reports the same way.
 - No command box in the Nix variant (see Platform guidance).
+- A detail block in About for "Install didn't complete". The design pass drew
+  only the status line and "Try again" there; the mock repeats the panel's
+  explanation, Windows permission-prompt sentence and installer link so About
+  covers everything the panel does.
 - A `verifyfail:checksum-repeat` fixture for the second checksum failure, which
   the design pass described but did not draw. Its footer line ("It failed
   twice. Send the copied details to support. COINCUBE will check again
