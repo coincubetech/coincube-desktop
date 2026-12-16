@@ -13,8 +13,7 @@ relative to <directory>.
 The expected key is read from BREEZ_API_KEY and is never printed. The check
 fails unless the key file is a regular file whose trimmed content is
 non-empty and equals the key, and no other file in the package contains the
-key. The debug placeholder DUMMY_BREEZ_API_KEY (what
-releases.yml sets on a manual run) is refused: a tarball holding it would pass
+key. The debug placeholder DUMMY_BREEZ_API_KEY is refused: a tarball holding it would pass
 every other check and ship a Spark wallet that cannot authenticate. A tarball
 without the file ships a Spark wallet that reports "not configured"
 (docs/SPARK_WALLET.md#breez-api-key), and a binary that contains the key
@@ -97,9 +96,16 @@ def check_dir(root, key_path, key):
     if problem:
         return [problem]
     needle = key.encode()
-    root = os.path.abspath(root)
+    if not os.path.isdir(root):
+        return [f"{root} is not a directory"]
+    root = os.path.realpath(root)
     key_file = os.path.normpath(os.path.join(root, key_path))
-    if os.path.commonpath([root, key_file]) != root:
+    # realpath also resolves a symlinked directory on the way to the key file.
+    try:
+        inside = os.path.commonpath([root, os.path.realpath(key_file)]) == root
+    except ValueError:  # another drive on Windows
+        inside = False
+    if not inside:
         return [f"{key_path} is outside {root}"]
     problems = []
 

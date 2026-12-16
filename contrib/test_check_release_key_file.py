@@ -113,11 +113,39 @@ class DirectoryTests(unittest.TestCase):
         self.assertIn("is outside", self.problems(files, key_path="../outside")[0])
         self.assertIn("is outside", self.problems(files, key_path="/etc/hosts")[0])
 
+    def test_missing_package_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            problems = checker.check_dir(Path(d) / "absent", BUNDLE_KEY, KEY)
+            self.assertIn("is not a directory", problems[0])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_key_file_behind_a_symlinked_directory_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            outside = Path(d) / "outside"
+            outside.mkdir()
+            (outside / "breez-api-key").write_bytes(KEY.encode())
+            root = tree(d, {"Contents/MacOS/Coincube": b"x"})
+            (root / "Contents/Resources").symlink_to(outside)
+            self.assertIn("is outside", checker.check_dir(root, BUNDLE_KEY, KEY)[0])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs POSIX permissions, not root")
+    def test_unreadable_directory_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = tree(d, {BUNDLE_KEY: KEY.encode(), "Contents/Frameworks/x": b"x"})
+            locked = root / "Contents/Frameworks"
+            locked.chmod(0)
+            try:
+                with self.assertRaises(PermissionError):
+                    checker.check_dir(root, BUNDLE_KEY, KEY)
+            finally:
+                locked.chmod(0o755)
+
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_symlinked_key_file_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
+            # A symlink inside the package, so only the regular-file rule refuses it.
             root = tree(d, {"Contents/MacOS/Coincube": b"x"})
-            real = Path(d) / "real-key"
+            real = root / "Contents/real-key"
             real.write_bytes(KEY.encode())
             (root / BUNDLE_KEY).parent.mkdir(parents=True)
             (root / BUNDLE_KEY).symlink_to(real)
