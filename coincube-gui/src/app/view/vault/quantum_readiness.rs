@@ -151,7 +151,7 @@ fn migration<'a>(migration: Migration, narrow: bool) -> Element<'a, Message> {
 
 /// Four placeholder rows the height of the real ones, so nothing jumps
 /// when the values land.
-fn skeleton<'a>() -> Element<'a, Message> {
+fn skeleton<'a>(narrow: bool) -> Element<'a, Message> {
     let bar = |width: Length| {
         Container::new(Space::new())
             .width(width)
@@ -159,24 +159,28 @@ fn skeleton<'a>() -> Element<'a, Message> {
             .style(control::divider)
     };
     page::rows((0..4u16).map(|i| {
+        let labels = Column::new()
+            .spacing(8)
+            .width(Length::Fill)
+            .push(bar(Length::FillPortion(3 + i)))
+            .push(bar(Length::FillPortion(6 + i)));
+        let content: Element<'a, Message> = if narrow {
+            labels.push(bar(Length::Fixed(120.0))).into()
+        } else {
+            Row::new()
+                .spacing(32)
+                .align_y(Alignment::Center)
+                .push(labels)
+                .push(bar(Length::Fixed(120.0)))
+                .into()
+        };
+        let height = Length::Fixed(if narrow { 74.0 } else { 56.0 });
         Column::new()
             .push(
-                Container::new(
-                    Row::new()
-                        .spacing(32)
-                        .align_y(Alignment::Center)
-                        .push(
-                            Column::new()
-                                .spacing(8)
-                                .width(Length::Fill)
-                                .push(bar(Length::FillPortion(3 + i)))
-                                .push(bar(Length::FillPortion(6 + i))),
-                        )
-                        .push(bar(Length::Fixed(120.0))),
-                )
-                .padding([12, 0])
-                .height(Length::Fixed(56.0))
-                .center_y(Length::Fixed(56.0)),
+                Container::new(content)
+                    .padding([12, 0])
+                    .height(height)
+                    .center_y(height),
             )
             .push(page::rule())
             .into()
@@ -225,12 +229,16 @@ fn group_at_width<'a>(panel: Panel, narrow: bool) -> Element<'a, Message> {
         body = body.push(migration(lead, narrow));
     }
     body = if loading {
-        body.push(skeleton())
+        body.push(skeleton(narrow))
     } else {
         body.push(page::rows(rows.into_iter().map(|r| row(r, narrow))))
     };
     if let Some(caption) = caption {
-        body = body.push(page::caption(caption));
+        body = if narrow {
+            body.push(Container::new(design::caption(caption)).padding([8, 0]))
+        } else {
+            body.push(page::caption(caption))
+        };
     }
     if loading {
         // `aria-busy`: the heading says it is checking.
