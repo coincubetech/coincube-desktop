@@ -55,7 +55,7 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
   check.call(!guards.empty? && guards.uniq == ['coincubetech/coincube-desktop'], prefix + "repository guards #{guards.uniq.inspect}")
 
   expected_guard = if workflow == 'releases'
-    "github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
+    "github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'"
   else
     "github.repository == 'coincubetech/coincube-desktop' && github.ref == 'refs/heads/master' && needs.check.outputs.should_run == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
   end
@@ -216,11 +216,30 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
   order.call(package, ['Verify executable signatures before packaging', 'Write Breez API key file', 'Package Windows MSI'],
     'key file written after the payload check and before packaging')
   key_write = step.call(package, 'Write Breez API key file')['run']
-  check.call(key_write.include?('> target/minimal/breez-api-key') &&
-    key_write.include?('check_release_key_file.py --dir target/minimal breez-api-key'), prefix + 'key file written and checked')
+  check.call(key_write.include?(%q(printf '%s\n' "$BREEZ_API_KEY" > target/minimal/breez-api-key)) && !key_write.include?('${{') &&
+    key_write.include?('check_release_key_file.py --dir target/minimal breez-api-key'), prefix + 'key file written (from the shell variable) and checked')
+
+  # The secret is on the jobs that write or check the key file, and on no
+  # other: never at workflow level, never in a signing job.
+  key_jobs = workflow == 'releases' ? %w[release windows_package windows_verify] : %w[build windows_package windows_verify]
+  check.call(!data.fetch('env', {}).key?('BREEZ_API_KEY'), prefix + 'BREEZ_API_KEY must not be set at workflow level')
+  jobs.each do |name, job|
+    has_key = job.fetch('env', {})['BREEZ_API_KEY'] == '${{ secrets.BREEZ_API_KEY }}'
+    check.call(has_key == key_jobs.include?(name), prefix + "BREEZ_API_KEY scope on #{name}")
+  end
   check.call(extracted.include?('check_release_key_file.py --dir $gui.DirectoryName breez-api-key'), prefix + 'key file checked in the extracted MSI')
 
   if workflow == 'releases'
+    # A manual run gets no Breez key: every job but the refusal runs on a
+    # push only, and the refusal runs on anything else.
+    refuse = jobs.fetch('refuse_manual_run')
+    check.call(refuse['if'] == "github.event_name != 'push'" && refuse.fetch('steps').last['run'].include?('exit 1'),
+      'releases: manual runs must be refused')
+    jobs.each do |name, job|
+      next if name == 'refuse_manual_run' || job.key?('needs')
+      check.call(job['if'].to_s.include?("github.event_name == 'push'"), "releases: #{name} must run on a tag push only")
+    end
+
     checksums = jobs.fetch('checksums')
     check.call(checksums.fetch('needs') == %w[release windows_sign_msi windows_verify], 'checksums must wait for verified Windows MSI')
     names = checksums.fetch('steps').map { |s| s['name'] }
@@ -274,8 +293,12 @@ mac = ->(name) { release_steps.find { |s| s['name'] == name } or abort("releases
 mac_names = release_steps.map { |s| s['name'] }
 mac_build = mac.call('Build Coincube (macOS ${{ matrix.arch }})')
 check.call(mac_build.fetch('env', {}).key?('BREEZ_API_KEY') && mac_build['env']['BREEZ_API_KEY'] == '', 'releases: macOS binaries must build without BREEZ_API_KEY')
-check.call(mac.call('Assemble .app bundle')['run'].include?('> COINCUBE.app/Contents/Resources/breez-api-key'), 'releases: macOS key file in Contents/Resources')
-key_check = mac.call('Verify Breez key file is bundled (macOS)')['run']
+assemble = mac.call('Assemble .app bundle')['run']
+check.call(assemble.include?(%q(printf '%s\n' "$BREEZ_API_KEY" > COINCUBE.app/Contents/Resources/breez-api-key)) && !assemble.include?('${{ env.BREEZ') && !assemble.include?('${{ secrets'),
+  'releases: macOS key file in Contents/Resources, from the shell variable')
+key_step = mac.call('Verify Breez key file is bundled (macOS)')
+check.call(key_step['if'] == "matrix.platform == 'macos'", 'releases: macOS key check runs on the macOS legs')
+key_check = key_step['run']
 check.call(key_check.include?('check_release_key_file.py --dir COINCUBE.app Contents/Resources/breez-api-key'), 'releases: macOS key file check')
 positions = ['Assemble .app bundle', 'Sign macOS app', 'Verify Breez key file is bundled (macOS)', 'Notarize and staple app'].map { |n| mac_names.index(n) }
 check.call(positions.none?(&:nil?) && positions == positions.sort, 'releases: macOS key file placed before signing, checked before notarization')

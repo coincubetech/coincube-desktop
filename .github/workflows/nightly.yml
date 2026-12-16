@@ -13,7 +13,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_LTO: true
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
-  BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
+  # BREEZ_API_KEY is set only on the jobs that use it: `build` compiles it
+  # into the Linux and macOS packages (transitional), and the Windows
+  # packaging and verify jobs write and check the MSI's breez-api-key file.
   # The API URL and passkey flags come from contrib/release/build.env, loaded
   # by the `Load build settings` step of every job that compiles. Without
   # them the nightly DMG is the one artifact people actually install with the
@@ -60,6 +62,7 @@ jobs:
     # Empty on Linux, where it is not read.
     env:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
+      BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
 
     strategy:
       fail-fast: false
@@ -761,6 +764,7 @@ jobs:
     env:
       WINDOWS_TARGET: x86_64-pc-windows-msvc
       COINCUBE_VERSION: ${{ needs.windows_build.outputs.version }}
+      BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
     outputs:
       unsigned_msi: ${{ steps.package.outputs.digest }}
     steps:
@@ -949,6 +953,7 @@ jobs:
     env:
       WINDOWS_TARGET: x86_64-pc-windows-msvc
       COINCUBE_VERSION: ${{ needs.windows_build.outputs.version }}
+      BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
       EXPECTED_DIGEST: ${{ needs.windows_sign_msi.outputs.signed_msi }}
       BUILD_TAG: ${{ needs.windows_build.outputs.build_tag }}
     steps:

@@ -89,6 +89,12 @@ GitHub environment protection, OIDC and identity-validation renewal. No client
 secret is required. Configuration and signing failures must block Windows output,
 not produce an unsigned fallback.
 
+A release is built only by pushing its tag. Starting the Releases workflow by hand (Run
+workflow) is refused at once by its first job, before anything is built or any approval is
+asked for. To retry a release, re-run the failed jobs of the original tag-push run; GitHub allows
+that for 30 days after the run started. After that, cut a new version: tags cannot be moved or
+re-pushed.
+
 Before approving a tagged Windows build, review its exact source SHA and tag.
 The release environment gates two jobs per tag (executable signing, then MSI
 signing), so expect two approval prompts for the same run; approve both within
