@@ -789,6 +789,38 @@ pub(crate) async fn rendered_bounds<M>(
     find.1
 }
 
+/// A view's layout in a `width`×`height` window, for tests that measure
+/// where its parts land.
+#[cfg(test)]
+pub(crate) async fn layout_at<M>(
+    element: Element<'_, M>,
+    width: f32,
+    height: f32,
+) -> iced::advanced::layout::Node {
+    use iced::advanced::{layout, renderer::Headless, widget::Tree};
+
+    for bytes in coincube_ui::font::load() {
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(bytes);
+    }
+    let renderer = <iced::Renderer as Headless>::new(
+        coincube_ui::font::REGULAR,
+        iced::Pixels(14.0),
+        Some("tiny-skia"),
+    )
+    .await
+    .expect("software renderer");
+    let mut element = element;
+    let mut tree = Tree::new(element.as_widget());
+    element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, height)),
+    )
+}
+
 /// Every text a view lays out at 1440×900, in tree order.
 #[cfg(test)]
 pub(crate) async fn rendered_labels<M>(element: Element<'_, M>) -> Vec<String> {

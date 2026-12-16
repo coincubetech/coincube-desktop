@@ -2045,7 +2045,10 @@ impl Installer {
                 .padding([24, 28])
                 // The kit file path's steps each carry their own title.
                 .push((!done && path != RestorePath::KitFile).then(|| h2(path.title())))
-                .push(content),
+                // A step narrower than the region is centred in it, as the
+                // Launcher centres the same path's steps before the installer
+                // takes over: the step does not move when it does.
+                .push(coincube_ui::widget::Container::new(content).center_x(Length::Fill)),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -5142,6 +5145,43 @@ mod create_vault_frame_tests {
         }
     }
 
+    /// The heading, the stepper and the step are one column, centred in the
+    /// window: the step is as wide as the frame, not narrower and left of it.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn create_vault_step_is_centred_in_the_window() {
+        let _guard = crate::app::session::test_guard();
+        let vault = in_cube(ChainId::Bitcoin);
+        for window in [1100.0_f32, 1440.0, 1920.0] {
+            let node = crate::home::restore_frame::layout_at(vault.view(), window, 900.0).await;
+            let mut frame = iced::advanced::Layout::new(&node);
+            while (frame.bounds().width - window).abs() < 0.5 {
+                frame = frame.children().next().expect("the frame's column");
+            }
+            let column = frame.bounds();
+            let step = frame.children().last().expect("the step").bounds();
+            assert!(
+                (column.width - view::FRAMED_STEP_MAX_WIDTH).abs() < 0.5,
+                "{}: {:?}",
+                window,
+                column
+            );
+            assert!(
+                (column.x - (window - column.x - column.width)).abs() < 1.0,
+                "{}: {:?}",
+                window,
+                column
+            );
+            assert!((step.x - column.x).abs() < 0.5, "{}: {:?}", window, step);
+            assert!(
+                (step.width - column.width).abs() < 0.5,
+                "{}: {:?}",
+                window,
+                step
+            );
+        }
+    }
+
     // Serialize the process-global authenticated fixture through async rendering.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
@@ -5574,6 +5614,32 @@ mod kit_file_restore_flow_tests {
 
     fn installer(root: &CoincubeDirectory, kit: KitFileSource) -> Installer {
         installer_on(root, fixtures::CHAIN, kit)
+    }
+
+    /// The kit file's steps are narrower than the sheet's region. They sit in
+    /// its centre, where the Launcher draws the same path's first step.
+    #[tokio::test]
+    async fn a_step_narrower_than_the_region_is_centred_in_it() {
+        fn narrow<'a>(
+            layout: iced::advanced::Layout<'a>,
+            parent: iced::Rectangle,
+        ) -> Option<(iced::Rectangle, iced::Rectangle)> {
+            let bounds = layout.bounds();
+            if (bounds.width - 640.0).abs() < 0.5 {
+                return Some((bounds, parent));
+            }
+            layout.children().find_map(|child| narrow(child, bounds))
+        }
+        let root = root("centred");
+        let installer = installer(&root, fixtures::kit_source(fixtures::here(), true));
+        let node = crate::home::restore_frame::layout_at(installer.view(), 1440.0, 900.0).await;
+        let layout = iced::advanced::Layout::new(&node);
+        let (step, region) = narrow(layout, layout.bounds()).expect("the 640px step column");
+        assert!(region.width > step.width + 1.0, "{:?}", region);
+        let left = step.x - region.x;
+        let right = region.x + region.width - step.x - step.width;
+        assert!((left - right).abs() < 1.0, "{:?} in {:?}", step, region);
+        std::fs::remove_dir_all(root.path()).ok();
     }
 
     fn installer_on(root: &CoincubeDirectory, chain: ChainId, kit: KitFileSource) -> Installer {
