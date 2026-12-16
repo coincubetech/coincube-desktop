@@ -1367,35 +1367,70 @@ fn blake2b_node_choices<'a>(
     use crate::chain::ChainIdExt;
 
     let chain_name = chain.label();
-    let mut choices = Column::new().spacing(20).max_width(620);
-    if connect_authenticated || !local_available {
+    let show_connect = connect_authenticated || !local_available;
+    let mut choices = Column::new().spacing(20).width(Length::Fill);
+    if show_connect {
         choices = choices
-                    .push(text(localized_copy("Use COINCUBE | Connect")).bold())
-                    .push(text(localized_format!("Use the hosted {chain_name} node while a local node syncs, or use Connect alone.", "Usa el nodo alojado de {chain_name} mientras se sincroniza tu nodo local, o usa Connect por sí solo.")))
-                    .push(node_install_toggle(ui_instance, install_node, localized_copy("Also install a pruned node on my device")))
-                    .push(Action::new(format!("tenshu.installer.node.{}.blake2b-connect", ui_instance), p1_regular(localized_copy("Use Connect")), Message::FocusAction)
-                        .style(theme::button::primary)
-                        .on_press(Message::SelectBitcoindType(message::SelectBitcoindTypeMsg::ContinueWithConnect)));
+            .push(text(localized_copy("Use COINCUBE | Connect")).bold())
+            .push(text(localized_format!("Use the hosted {chain_name} node while a local node syncs, or use Connect alone.", "Usa el nodo alojado de {chain_name} mientras se sincroniza tu nodo local, o usa Connect por sí solo.")))
+            .push(node_install_toggle(ui_instance, install_node, localized_copy("Also install a pruned node on my device")));
     }
     if local_available {
         choices = choices
-                .push(text(localized_copy("Install a local pruned node")).bold())
-                .push(text(localized_format!("Run Bitcoin Knots for {chain_name} in an isolated data directory. No Connect account is required. Your node must finish syncing before the Vault can be created.", "Ejecuta Bitcoin Knots para {chain_name} en un directorio de datos aislado. No se requiere una cuenta Connect. Tu nodo debe terminar de sincronizarse antes de que puedas crear el Vault.")))
-                .push(Action::new(format!("tenshu.installer.node.{}.blake2b-local", ui_instance), p1_regular(localized_copy("Use a local node")), Message::FocusAction)
-                    .style(theme::button::secondary)
-                    .on_press(Message::SelectBitcoindType(message::SelectBitcoindTypeMsg::UseExternal(false))));
+            .push(text(localized_copy("Install a local pruned node")).bold())
+            .push(text(localized_format!("Run Bitcoin Knots for {chain_name} in an isolated data directory. No Connect account is required. Your node must finish syncing before the Vault can be created.", "Ejecuta Bitcoin Knots para {chain_name} en un directorio de datos aislado. No se requiere una cuenta Connect. Tu nodo debe terminar de sincronizarse antes de que puedas crear el Vault.")));
     }
-    let content = Container::new(choices).padding(30).center_x(Length::Fill);
-    layout(
+
+    let local_action = local_available.then(|| -> Element<'a, Message> {
+        let label = localized_copy("Use a local node");
+        button::secondary_action(
+            format!("tenshu.installer.node.{}.blake2b-local", ui_instance),
+            None,
+            label,
+            Message::FocusAction,
+        )
+        .width(footer_button_width(label))
+        .on_press(Message::SelectBitcoindType(
+            message::SelectBitcoindTypeMsg::UseExternal(false),
+        ))
+        .into()
+    });
+    let connect_action = show_connect.then(|| -> Element<'a, Message> {
+        let label = localized_copy("Use Connect");
+        button::primary_action(
+            format!("tenshu.installer.node.{}.blake2b-connect", ui_instance),
+            None,
+            label,
+            Message::FocusAction,
+        )
+        .width(footer_button_width(label))
+        .on_press(Message::SelectBitcoindType(
+            message::SelectBitcoindTypeMsg::ContinueWithConnect,
+        ))
+        .into()
+    });
+    let footer_actions: Element<'a, Message> = match (local_action, connect_action) {
+        (Some(local), Some(connect)) => Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(local)
+            .push(connect)
+            .into(),
+        (Some(action), None) | (None, Some(action)) => action,
+        (None, None) => unreachable!("at least one Blake2b node option is always shown"),
+    };
+
+    layout_with_actions(
         progress,
         if chain == crate::chain::ChainId::BitcoinBlake2b {
             localized_copy("Bitcoin Blake2b node management")
         } else {
             localized_copy("Bitcoin Blake2b Testnet4 node management")
         },
-        content,
+        choices,
         true,
         Some(Message::Previous),
+        footer_actions,
     )
 }
 
@@ -1453,7 +1488,7 @@ fn connect_node_choices<'a>(
         default_col
     };
 
-    let default_card = Container::new(default_col.push(text(node_description))).padding(30);
+    let default_card = default_col.push(text(node_description));
 
     let toggle_label = if show_advanced {
         localized_copy("▾  Advanced options")
@@ -1471,7 +1506,7 @@ fn connect_node_choices<'a>(
     ));
 
     let mut col = Column::new()
-        .spacing(30)
+        .spacing(24)
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .push(default_card)
@@ -5600,6 +5635,15 @@ mod node_management_chain_tests {
             seed: None,
             descriptor: None,
         };
+        let existing_phase = RestorePhase::Exists {
+            selected: candidate.clone(),
+            cube: crate::installer::step::recovery_kit_restore::CubeHere::Listed(
+                crate::installer::step::recovery_kit_file_restore::ExistingCube {
+                    id: "existing-cube".to_owned(),
+                    name: "Everyday".to_owned(),
+                },
+            ),
+        };
         let error_phase = RestorePhase::Error {
             message: "Something failed".to_owned(),
         };
@@ -5613,8 +5657,7 @@ mod node_management_chain_tests {
         let assert_footer = |name: &str,
                              language: Language,
                              mut element: Element<'_, Message>,
-                             has_multi_action_row: bool,
-                             min_primary_width_matches_back: bool| {
+                             has_multi_action_row: bool| {
             let limits = layout::Limits::new(Size::ZERO, Size::new(800.0, 900.0));
             let mut tree = Tree::new(element.as_widget());
             let node = element
@@ -5711,42 +5754,32 @@ mod node_management_chain_tests {
                 action_slot_bounds
             };
 
-            if min_primary_width_matches_back {
-                assert!(
-                    primary_bounds.width >= back.width - 0.5,
-                    "{} ({:?}): primary button narrower than Back: primary={:?} back={:?}",
-                    name,
-                    language,
-                    primary_bounds,
-                    back
-                );
-            }
+            assert!(
+                primary_bounds.width >= back.width - 0.5,
+                "{} ({:?}): primary button narrower than Back: primary={:?} back={:?}",
+                name,
+                language,
+                primary_bounds,
+                back
+            );
         };
 
         for language in [Language::English, Language::Spanish] {
             render_in(language, || {
                 let _frame = FramedGuard::enter("Create Vault");
 
-                assert_footer(
-                    "backup_mnemonic",
-                    language,
-                    backup_mnemonic((4, 7)),
-                    false,
-                    true,
-                );
+                assert_footer("backup_mnemonic", language, backup_mnemonic((4, 7)), false);
                 assert_footer(
                     "backup_descriptor_pending",
                     language,
                     backup_descriptor((4, 7), &descriptor, &keys, None, false),
                     false,
-                    true,
                 );
                 assert_footer(
                     "backup_descriptor_done",
                     language,
                     backup_descriptor((4, 7), &descriptor, &keys, None, true),
                     false,
-                    true,
                 );
                 assert_footer(
                     "register_descriptor",
@@ -5763,7 +5796,6 @@ mod node_management_chain_tests {
                         true,
                     ),
                     false,
-                    true,
                 );
                 assert_footer(
                     "define_coincube_connect_signup",
@@ -5778,7 +5810,6 @@ mod node_management_chain_tests {
                         None,
                         true,
                     ),
-                    true,
                     true,
                 );
                 assert_footer(
@@ -5795,7 +5826,21 @@ mod node_management_chain_tests {
                         true,
                     ),
                     true,
-                    true,
+                );
+                assert_footer(
+                    "define_coincube_connect_no_skip",
+                    language,
+                    define_coincube_connect(
+                        (5, 7),
+                        &valid_email,
+                        &otp,
+                        false,
+                        false,
+                        false,
+                        None,
+                        false,
+                    ),
+                    false,
                 );
                 assert_footer(
                     "define_coincube_connect_otp",
@@ -5811,7 +5856,6 @@ mod node_management_chain_tests {
                         true,
                     ),
                     false,
-                    true,
                 );
                 assert_footer(
                     "select_bitcoind_type_connect",
@@ -5829,7 +5873,57 @@ mod node_management_chain_tests {
                         true,
                     ),
                     false,
+                );
+                assert_footer(
+                    "select_bitcoind_type_blake2b_both",
+                    language,
+                    select_bitcoind_type(
+                        (5, 7),
+                        42,
+                        ChainId::BitcoinBlake2b,
+                        true,
+                        false,
+                        15_000,
+                        true,
+                        NodeFlavor::KnotsBlake2b,
+                        None,
+                        true,
+                    ),
                     true,
+                );
+                assert_footer(
+                    "select_bitcoind_type_blake2b_connect_only",
+                    language,
+                    select_bitcoind_type(
+                        (5, 7),
+                        42,
+                        ChainId::BitcoinBlake2b,
+                        true,
+                        false,
+                        15_000,
+                        true,
+                        NodeFlavor::KnotsBlake2b,
+                        None,
+                        false,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "select_bitcoind_type_blake2b_local_only",
+                    language,
+                    select_bitcoind_type(
+                        (5, 7),
+                        42,
+                        ChainId::BitcoinBlake2b,
+                        true,
+                        false,
+                        15_000,
+                        false,
+                        NodeFlavor::KnotsBlake2b,
+                        None,
+                        true,
+                    ),
+                    false,
                 );
                 assert_footer(
                     "start_internal_bitcoind_confirm",
@@ -5850,7 +5944,6 @@ mod node_management_chain_tests {
                         None,
                     ),
                     false,
-                    true,
                 );
                 assert_footer(
                     "start_internal_bitcoind_next",
@@ -5871,7 +5964,6 @@ mod node_management_chain_tests {
                         None,
                     ),
                     false,
-                    true,
                 );
                 assert_footer(
                     "define_bitcoin_node",
@@ -5886,34 +5978,29 @@ mod node_management_chain_tests {
                         false,
                     ),
                     true,
-                    true,
                 );
                 assert_footer(
                     "wallet_alias",
                     language,
                     wallet_alias((6, 7), &alias),
                     false,
-                    true,
                 );
                 assert_footer(
                     "import_descriptor",
                     language,
                     import_descriptor((1, 5), &imported_desc, false, false, None),
                     false,
-                    true,
                 );
                 assert_footer(
                     "recover_mnemonic_choice",
                     language,
                     recover_mnemonic((2, 5), &words, 0, &[], false, None),
                     true,
-                    true,
                 );
                 assert_footer(
                     "recover_mnemonic_entry",
                     language,
                     recover_mnemonic((2, 5), &words, 0, &[], true, None),
-                    true,
                     true,
                 );
                 assert_footer(
@@ -5927,7 +6014,6 @@ mod node_management_chain_tests {
                         true,
                     ),
                     false,
-                    true,
                 );
                 assert_footer(
                     "recovery_kit_restore_email",
@@ -5945,7 +6031,23 @@ mod node_management_chain_tests {
                         None,
                     ),
                     true,
-                    true,
+                );
+                assert_footer(
+                    "recovery_kit_restore_otp_skip_only",
+                    language,
+                    recovery_kit_restore(
+                        (0, 0),
+                        42,
+                        RestoreScope::DescriptorOnly,
+                        "mainnet",
+                        &RestorePhase::OtpEntry,
+                        &valid_email,
+                        &otp,
+                        "",
+                        false,
+                        None,
+                    ),
+                    false,
                 );
                 assert_footer(
                     "recovery_kit_restore_picker",
@@ -5962,7 +6064,6 @@ mod node_management_chain_tests {
                         false,
                         None,
                     ),
-                    true,
                     true,
                 );
                 assert_footer(
@@ -5981,7 +6082,6 @@ mod node_management_chain_tests {
                         None,
                     ),
                     true,
-                    true,
                 );
                 assert_footer(
                     "recovery_kit_restore_ready",
@@ -5999,6 +6099,22 @@ mod node_management_chain_tests {
                         None,
                     ),
                     true,
+                );
+                assert_footer(
+                    "recovery_kit_restore_exists_listed",
+                    language,
+                    recovery_kit_restore(
+                        (0, 0),
+                        42,
+                        RestoreScope::DescriptorOnly,
+                        "mainnet",
+                        &existing_phase,
+                        &valid_email,
+                        &otp,
+                        "",
+                        false,
+                        None,
+                    ),
                     true,
                 );
                 assert_footer(
@@ -6017,14 +6133,12 @@ mod node_management_chain_tests {
                         None,
                     ),
                     true,
-                    true,
                 );
                 assert_footer(
                     "claim_overview",
                     language,
                     crate::installer::step::Step::view(&claim, &hws, (1, 7)),
                     false,
-                    true,
                 );
             });
         }
