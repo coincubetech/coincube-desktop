@@ -54,6 +54,10 @@ Update available and remind later
   ok    available: highlights, release notes link, Download update and Not now
   ok    Not now hides the chip in both contexts; About keeps the update, its dot and Download
   ok    the chip returns on the next launch; downloading from About also brings it back
+  ok    24 hours after Not now the chip returns by itself in both contexts, with the panel closed
+  ok    daily check after Not now: the same release leaves the chip hidden; a newer release brings it back
+  ok    the newer release installs like any other, and is not offered again afterwards
+  ok    no daily check starts while an update is downloading, staged or installing, or with automatic checks off
 
 Download, cancel and offline retry
   ok    download runs in the background with progress on the chip and in About
@@ -78,6 +82,11 @@ Restart refusal during signing, send/broadcast and Recovery Kit changes
 Verification failure: no bypass
   ok    signature failure: file deleted, assertive warning, no retry and no way to install
   ok    checksum failure: one Download again, and a second failure removes it
+  ok    Try again after a failed install: a staged file that fails its signature check is deleted, and Restart to update is never reached
+  ok    Restart to update: a staged file that fails its signature check at the click is deleted and nothing installs
+  ok    Try again after a failed install: a staged file that fails its checksum check is deleted, and Restart to update is never reached
+  ok    Restart to update: a staged file that fails its checksum check at the click is deleted and nothing installs
+  ok    after a staged file is rejected: checksum allows one new download, signature none; only a download that passes is staged
   ok    a retry that verifies is staged like any other download
 
 Verification failure: recovery through a fresh manifest only
@@ -91,17 +100,22 @@ Verification failure: recovery through a fresh manifest only
 
 Read-only and package-managed installs: guidance instead of a download
   ok    macOS: run from disk image: found before any download; panel explains; no Download action
+  ok    macOS: run from disk image: after Not now, 24 hours and a daily check of the same release keep the chip hidden; a newer release brings it back
   ok    macOS: /Applications not writable: found before any download; panel explains; no Download action
+  ok    macOS: /Applications not writable: after Not now, 24 hours and a daily check of the same release keep the chip hidden; a newer release brings it back
   ok    Linux: Nix: found before any download; panel explains; no Download action
+  ok    Linux: Nix: after Not now, 24 hours and a daily check of the same release keep the chip hidden; a newer release brings it back
   ok    Linux: package manager: found before any download; panel explains; no Download action
+  ok    Linux: package manager: after Not now, 24 hours and a daily check of the same release keep the chip hidden; a newer release brings it back
   ok    package commands: no variant names a command or offers Copy; the guidance is to use the package manager
   ok    Windows never shows the read-only state: it updates through its installer
 
 Page wiring, driven through stand-in DOM objects (no browser)
   ok    page opens on the fixture named in the URL and paints the selector, three boards, notes and copy table
   ok    clicks, the selector, the toggle and Esc reach the model and repaint
+  ok    simulation strip: Next event plays the 24-hour reminder, Background check a newer release, and Verification a failed re-check
 
 Spec sections
   ok    README records placement, platform guidance, proposals and open questions
 
-All 78 checks passed.
+All 92 checks passed.

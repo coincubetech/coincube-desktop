@@ -327,7 +327,16 @@ table.copy td:first-child{white-space:nowrap;font-weight:500}
       "Vault sync is faster on wallets with many addresses",
       "Connect live updates reconnect after the computer wakes",
       "Fixes a crash when exporting a descriptor with a long label"
-    ]
+    ],
+    "later": {
+      "version": "1.2.0",
+      "released": "15 December 2026",
+      "highlights": [
+        "Coin selection shows the fee before you confirm",
+        "Cube names can be changed from the Launcher",
+        "Fixes a stalled sync after a long sleep"
+      ]
+    }
   },
   "clock": {
     "checkedNow": "today at 09:41",
@@ -350,7 +359,7 @@ table.copy td:first-child{white-space:nowrap;font-weight:500}
     "defaults": { "network": "online", "release": "newer", "install": "writable", "verify": "pass", "op": "none", "installResult": "ok" },
     "controls": [
       { "key": "network", "label": "Network", "options": [["online", "Online"], ["offline", "Offline"]] },
-      { "key": "release", "label": "A check finds", "options": [["newer", "A newer signed release"], ["none", "Nothing newer"]] },
+      { "key": "release", "label": "A check finds", "options": [["newer", "A newer signed release"], ["later", "A release after that one"], ["none", "Nothing newer"]] },
       { "key": "install", "label": "Install location", "from": "installs" },
       { "key": "verify", "label": "Verification", "options": [["pass", "Passes"], ["signature", "Signature fails"], ["checksum", "Checksum fails"]] },
       { "key": "op", "label": "Running in the wallet", "from": "operations", "none": "Nothing sensitive" },
@@ -496,8 +505,18 @@ const I = (n, cls) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
 /* ---------- fixtures ---------- */
-const NEW = F.app.offered, CUR = F.app.current;
-const HL = F.app.highlights;
+/* Two releases: the one every fixture offers, and a later one that a check can find afterwards.
+   ui.offered is the release on offer and ui.installed the version running, so the copy follows both. */
+const REL = [{version:F.app.offered, released:F.app.released, highlights:F.app.highlights}, F.app.later];
+const NEW = REL[0].version, CUR = F.app.current;
+const VERSIONS = [CUR].concat(REL.map(r => r.version));
+const newer = (a, b) => VERSIONS.indexOf(a) > VERSIONS.indexOf(b);
+const nv = ui => ui.offered.version;
+/* What the signed manifest offers this install, given the simulation settings; null when nothing newer. */
+function manifestOffer(ui){
+  const r = ui.env.release==='newer' ? REL[0] : ui.env.release==='later' ? REL[1] : null;
+  return r && newer(r.version, ui.installed) ? r : null;
+}
 const PLAT = F.platforms;
 const FLOWS = F.operations;
 const INST = F.installs;
@@ -507,7 +526,7 @@ const ORDER = F.states.map(s => s.id);
 const DEF_ENV = F.environment.defaults;
 const PCT = F.download.percent;
 
-const tpl = s => String(s).replace(/\{offered\}/g, NEW).replace(/\{current\}/g, CUR);
+const tpl = (ui, s) => String(s).replace(/\{offered\}/g, nv(ui)).replace(/\{current\}/g, ui.installed);
 const mb = n => n.toFixed(1)+' MB';
 const size = ui => PLAT[ui.plat].sizeMb;
 const got = ui => size(ui)*PCT/100;
@@ -535,7 +554,7 @@ function btn(label, o){
 }
 const notes = btn('Release notes', {cls:'linkbtn', ext:'release-notes'});
 function progress(cls){ return `<div class="prog${cls?' '+cls:''}" style="--p:${PCT}%" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${PCT}"><i></i></div>`; }
-function installLink(r, primary){ return r.link ? btn(tpl(r.link.label), {cls:r.link.style, ext:'downloads', primary:primary}) : ''; }
+function installLink(ui, r, primary){ return r.link ? btn(tpl(ui, r.link.label), {cls:r.link.style, ext:'downloads', primary:primary}) : ''; }
 function canRetry(ui){ return ui.vkind==='checksum' && ui.retriesLeft>0; }
 /* After a failure with no retry left, the way out is a fresh manifest, which the daily check fetches.
    With automatic checks off nothing would ever fetch it, so the person is given the check instead. */
@@ -552,142 +571,142 @@ function failActs(ui, primary){
 const V = {
   idle:{
     status:ui=>({t:'ok', i:'check', tx:`COINCUBE is up to date. Checked ${ui.lastChecked}.`}),
-    ctl:()=>btn('Check for updates', {do:'check', primary:true}),
-    notes:()=>[['Top bar','Nothing. No dot on Settings either.'],['Settings','Status line plus “Check for updates”. The last-check time is always shown so a silent failure is visible to anyone who looks.'],['Leaves when','A check finds a newer signed release.']]},
+    ctl:ui=>btn('Check for updates', {do:'check', primary:true}),
+    notes:ui=>[['Top bar','Nothing. No dot on Settings either.'],['Settings','Status line plus “Check for updates”. The last-check time is always shown so a silent failure is visible to anyone who looks.'],['Leaves when','A check finds a newer signed release.']]},
   manual:{
-    status:()=>({t:'acc', i:'spin', tx:'Checking for updates…'}),
-    ctl:()=>btn('Checking…', {disabled:true, primary:true}),
-    notes:()=>[['Top bar','Nothing while checking. If an update is found, the chip appears.'],['Settings','Button disables and reads “Checking…”; the status line has the spinner. Result replaces the line in place, with a polite announcement.'],['Timing','Gives up after 20 seconds and shows the offline state.']]},
+    status:ui=>({t:'acc', i:'spin', tx:'Checking for updates…'}),
+    ctl:ui=>btn('Checking…', {disabled:true, primary:true}),
+    notes:ui=>[['Top bar','Nothing while checking. If an update is found, the chip appears.'],['Settings','Button disables and reads “Checking…”; the status line has the spinner. Result replaces the line in place, with a polite announcement.'],['Timing','Gives up after 20 seconds and shows the offline state.']]},
   background:{
-    quiet:()=>'Background check running. Nothing is drawn here.',
-    status:()=>({t:'acc', i:'spin', tx:'Checking for updates…'}),
-    ctl:()=>btn('Checking…', {disabled:true, primary:true}),
-    notes:()=>[['Top bar','Nothing, ever, while checking.'],['Settings','Same line as a manual check if About happens to be open; otherwise nobody sees it.'],['On failure','Silent. Only the “Last checked” date in About shows it.']]},
+    quiet:ui=>'Background check running. Nothing is drawn here.',
+    status:ui=>({t:'acc', i:'spin', tx:'Checking for updates…'}),
+    ctl:ui=>btn('Checking…', {disabled:true, primary:true}),
+    notes:ui=>[['Top bar','Nothing, ever, while checking.'],['Settings','Same line as a manual check if About happens to be open; otherwise nobody sees it.'],['On failure','Silent. Only the “Last checked” date in About shows it.']]},
   autooff:{
     status:ui=>({t:'muted', i:'info', tx:`Automatic checks are off. Last checked ${ui.lastChecked}.`}),
-    ctl:()=>btn('Check for updates', {do:'check', primary:true}),
-    notes:()=>[['Top bar','Nothing.'],['Settings','Toggle off; the status line says so and keeps the last check date. Manual checks still work.'],['Default','On for new installs. The description names what the server sees.']]},
+    ctl:ui=>btn('Check for updates', {do:'check', primary:true}),
+    notes:ui=>[['Top bar','Nothing.'],['Settings','Toggle off; the status line says so and keeps the last check date. Manual checks still work.'],['Default','On for new installs. The description names what the server sees.']]},
 
   available:{
-    chip:ui=> ui.dismissed ? null : {cls:'', i:'down', label:'Update available', aria:`Update available: COINCUBE ${NEW}`},
-    quiet:ui=> ui.dismissed ? 'Dismissed with “Not now”. The chip returns on next launch or after 24 hours.' : '',
-    pop:ui=>`<h4 id="pt">COINCUBE ${NEW} is available</h4><p class="m">You have ${CUR} · Released ${F.app.released} · ${mb(size(ui))}</p>
-      <ul>${HL.map(h=>`<li>${h}</li>`).join('')}</ul>
+    chip:ui=> ui.dismissed ? null : {cls:'', i:'down', label:'Update available', aria:`Update available: COINCUBE ${nv(ui)}`},
+    quiet:ui=> ui.dismissed ? 'Dismissed with “Not now”. The chip returns on next launch, after 24 hours, or when a newer version appears.' : '',
+    pop:ui=>`<h4 id="pt">COINCUBE ${nv(ui)} is available</h4><p class="m">You have ${ui.installed} · Released ${ui.offered.released} · ${mb(size(ui))}</p>
+      <ul>${ui.offered.highlights.map(h=>`<li>${h}</li>`).join('')}</ul>
       <p>${notes}</p>
       <div class="acts">${btn('Download update', {cls:'btn primary', do:'download'})}${btn('Not now', {do:'notNow'})}</div>
       <p class="ft">Nothing installs until you restart. Every download is checked against COINCUBE’s release signing key first.</p>`,
-    status:()=>({t:'acc', i:'down', tx:`COINCUBE ${NEW} is available. You have ${CUR}.`}),
-    ctl:()=>btn('Download update', {cls:'btn primary', do:'download', primary:true}),
-    det:ui=>`<div class="det plain"><b>What’s in ${NEW}</b><ul>${HL.map(h=>`<li>${h}</li>`).join('')}</ul><div class="acts">${notes}<span class="muted">Released ${F.app.released} · ${mb(size(ui))}</span></div></div>`,
+    status:ui=>({t:'acc', i:'down', tx:`COINCUBE ${nv(ui)} is available. You have ${ui.installed}.`}),
+    ctl:ui=>btn('Download update', {cls:'btn primary', do:'download', primary:true}),
+    det:ui=>`<div class="det plain"><b>What’s in ${nv(ui)}</b><ul>${ui.offered.highlights.map(h=>`<li>${h}</li>`).join('')}</ul><div class="acts">${notes}<span class="muted">Released ${ui.offered.released} · ${mb(size(ui))}</span></div></div>`,
     navDot:true,
-    notes:()=>[['Top bar','Chip “Update available” with the download icon in accent. Panel shows version, size, three highlights, release notes link, Download and Not now.'],['Settings','Status line, primary “Download update”, highlights below. About in the left menu gets the accent dot.'],['Not now','Hides the chip until the next launch or 24 hours, whichever comes first. About keeps showing the update.'],['Never','Downloads or installs on its own.']]},
+    notes:ui=>[['Top bar','Chip “Update available” with the download icon in accent. Panel shows version, size, three highlights, release notes link, Download and Not now.'],['Settings','Status line, primary “Download update”, highlights below. About in the left menu gets the accent dot.'],['Not now','Hides the chip until the next launch or 24 hours, whichever comes first. A newer version found by the daily check also brings it back. About keeps showing the update.'],['Never','Downloads or installs on its own.']]},
   downloading:{
-    chip:()=>({cls:'', i:'down', label:'Updating', meta:PCT+'%', p:PCT, aria:`Downloading COINCUBE ${NEW}, ${PCT} percent`}),
-    pop:ui=>`<h4 id="pt">Downloading COINCUBE ${NEW}</h4>
+    chip:ui=>({cls:'', i:'down', label:'Updating', meta:PCT+'%', p:PCT, aria:`Downloading COINCUBE ${nv(ui)}, ${PCT} percent`}),
+    pop:ui=>`<h4 id="pt">Downloading COINCUBE ${nv(ui)}</h4>
       ${progress()}
       <div class="progl"><span>${mb(got(ui))} of ${mb(size(ui))}</span><span>${F.download.timeLeft}</span></div>
       <p>Keep using your wallet. Nothing is installed until you choose to restart.</p>
       <div class="acts">${btn('Cancel download', {do:'cancel'})}</div>
       <p class="ft">Cancelling deletes the part already downloaded.</p>`,
-    status:()=>({t:'acc', i:'down', tx:`Downloading COINCUBE ${NEW}…`}),
-    ctl:()=>btn('Cancel download', {do:'cancel', primary:true}),
+    status:ui=>({t:'acc', i:'down', tx:`Downloading COINCUBE ${nv(ui)}…`}),
+    ctl:ui=>btn('Cancel download', {do:'cancel', primary:true}),
     det:ui=>`<div class="det plain">${progress('first')}<div class="progl"><span>${PCT}% · ${mb(got(ui))} of ${mb(size(ui))}</span><span>${F.download.timeLeft}</span></div><p>Keep using your wallet. Nothing is installed until you choose to restart.</p></div>`,
     navDot:true,
-    notes:()=>[['Top bar',`Chip reads “Updating ${PCT}%” with a 2px accent line filling its bottom edge. Width doesn’t change as the number grows (tabular figures, fixed slot).`],['Cancel','Immediate, no confirm. Deletes the partial file and returns to Update available.'],['Quit while downloading','Download stops and is discarded; next launch starts from Update available.']]},
+    notes:ui=>[['Top bar',`Chip reads “Updating ${PCT}%” with a 2px accent line filling its bottom edge. Width doesn’t change as the number grows (tabular figures, fixed slot).`],['Cancel','Immediate, no confirm. Deletes the partial file and returns to Update available.'],['Quit while downloading','Download stops and is discarded; next launch starts from Update available.']]},
   verifying:{
-    chip:()=>({cls:'', i:'spin', label:'Verifying update', aria:'Verifying the update'}),
-    pop:()=>`<h4 id="pt">Checking the download</h4><p>COINCUBE is confirming the signature and checksum before it can install ${NEW}. This takes a few seconds.</p>`,
-    status:()=>({t:'acc', i:'spin', tx:'Verifying the download…'}),
-    ctl:()=>'',
+    chip:ui=>({cls:'', i:'spin', label:'Verifying update', aria:'Verifying the update'}),
+    pop:ui=>`<h4 id="pt">Checking the download</h4><p>COINCUBE is confirming the signature and checksum before it can install ${nv(ui)}. This takes a few seconds.</p>`,
+    status:ui=>({t:'acc', i:'spin', tx:'Verifying the download…'}),
+    ctl:ui=>'',
     navDot:true,
-    notes:()=>[['Top bar','Chip with spinner; panel has no actions.'],['Pass','Goes straight to Ready to restart, with a polite “Update ready to install”.'],['Fail','Goes to Security check failed. The file is already deleted when that screen shows.']]},
+    notes:ui=>[['Top bar','Chip with spinner; panel has no actions.'],['Pass','Goes straight to Ready to restart, with a polite “Update ready to install”.'],['Fail','Goes to Security check failed. The file is already deleted when that screen shows.']]},
   ready:{
-    chip:()=>({cls:'ready', i:'restart', label:'Restart to update', aria:`Restart to update to COINCUBE ${NEW}`}),
-    pop:ui=>`<h4 id="pt">COINCUBE ${NEW} is ready to install</h4>
-      <p>Downloaded and verified. Restarting takes about a minute: your Cubes lock, COINCUBE closes, installs ${NEW} and opens again.</p>
+    chip:ui=>({cls:'ready', i:'restart', label:'Restart to update', aria:`Restart to update to COINCUBE ${nv(ui)}`}),
+    pop:ui=>`<h4 id="pt">COINCUBE ${nv(ui)} is ready to install</h4>
+      <p>Downloaded and verified. Restarting takes about a minute: your Cubes lock, COINCUBE closes, installs ${nv(ui)} and opens again.</p>
       ${isWin(ui)?'<p>Windows will ask once for permission to run the COINCUBE installer.</p>':''}
       <div class="acts">${btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart'})}${btn('Later', {do:'later'})}</div>
       <p class="ft">If you quit instead, the update waits. It only installs when you press Restart to update.</p>`,
-    status:()=>({t:'ok', i:'check', tx:`COINCUBE ${NEW} is downloaded and verified.`}),
-    ctl:()=>btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart', primary:true}),
-    det:ui=>`<div class="det"><p class="first">Restarting takes about a minute: your Cubes lock, COINCUBE closes, installs ${NEW} and opens again. You’ll unlock your Cubes as usual.${isWin(ui)?' Windows will ask once for permission to run the installer.':''}</p></div>`,
+    status:ui=>({t:'ok', i:'check', tx:`COINCUBE ${nv(ui)} is downloaded and verified.`}),
+    ctl:ui=>btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart', primary:true}),
+    det:ui=>`<div class="det"><p class="first">Restarting takes about a minute: your Cubes lock, COINCUBE closes, installs ${nv(ui)} and opens again. You’ll unlock your Cubes as usual.${isWin(ui)?' Windows will ask once for permission to run the installer.':''}</p></div>`,
     navDot:true,
-    notes:()=>[['Top bar','Chip in the selected style (accent border, warm fill): the one moment the chrome asks for attention. “Later” closes the panel; the chip stays.'],['Click Restart','Checks for sensitive work, then shows the restarting screen and quits. macOS swaps the .app atomically; Windows hands off to msiexec with one UAC prompt; Linux swaps in place.'],['Quit instead','Nothing installs. The chip is back on next launch, still verified (re-checked before install).']]},
+    notes:ui=>[['Top bar','Chip in the selected style (accent border, warm fill): the one moment the chrome asks for attention. “Later” closes the panel; the chip stays.'],['Click Restart','Checks for sensitive work and verifies the staged file again, then shows the restarting screen and quits. A file that fails is deleted and the state becomes Security check failed. macOS swaps the .app atomically; Windows hands off to msiexec with one UAC prompt; Linux swaps in place.'],['Quit instead','Nothing installs. The chip is back on next launch, still verified (re-checked before install).']]},
 
   restarting:{
-    chip:()=>({cls:'ready', i:'restart', label:'Restart to update', aria:''}),
+    chip:ui=>({cls:'ready', i:'restart', label:'Restart to update', aria:''}),
     over:true,
-    status:()=>({t:'ok', i:'check', tx:`COINCUBE ${NEW} is downloaded and verified.`}),
-    ctl:()=>'',
+    status:ui=>({t:'ok', i:'check', tx:`COINCUBE ${nv(ui)} is downloaded and verified.`}),
+    ctl:ui=>'',
     notes:ui=>[['Screen','Window-wide scrim and one card listing the steps. No cancel once Cubes start locking.'],['Windows',isWin(ui)?'The UAC prompt appears over this screen. Saying No returns to “Install didn’t complete”.':'On Windows the UAC prompt appears over this screen; saying No returns to “Install didn’t complete”.'],['Next launch','Opens on the new version and shows the Updated toast once.']]},
   blocked:{
-    chip:()=>({cls:'ready', i:'restart', label:'Restart to update', aria:`Restart to update to COINCUBE ${NEW}`}),
+    chip:ui=>({cls:'ready', i:'restart', label:'Restart to update', aria:`Restart to update to COINCUBE ${nv(ui)}`}),
     pop:ui=>{const f=FLOWS[ui.env.op]; return `<div class="hd">${I('lock','t-warn')}<div><h4 id="pt">${f.title}</h4></div></div>
       <p>${f.body}</p>
       <div class="acts">${btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart', disabled:true, attrs:'aria-describedby="whyb"'})}${btn(f.go, {do:'goToOperation'})}</div>
       <p class="ft" id="whyb">Restart to update comes back by itself when this is done.</p>`;},
     status:ui=>({t:'warn', i:'lock', tx:FLOWS[ui.env.op].status}),
-    ctl:()=>btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart', disabled:true, primary:true}),
+    ctl:ui=>btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart', disabled:true, primary:true}),
     det:ui=>{const f=FLOWS[ui.env.op]; return `<div class="det warn"><b>${f.title}</b><p>${f.body}</p><div class="acts">${btn(f.go, {do:'goToOperation'})}</div></div>`;},
     navDot:true,
-    notes:()=>[['Rule','Restart is disabled, never hidden. One sentence says what is running and where; one button goes there.'],['Re-check','The guard runs again at the instant of restart, so a flow started after the click still stops it.'],['When it ends','The button enables in place and a polite announcement says “You can restart to update now.” No automatic restart.']]},
+    notes:ui=>[['Rule','Restart is disabled, never hidden. One sentence says what is running and where; one button goes there.'],['Re-check','The guard runs again at the instant of restart, so a flow started after the click still stops it.'],['When it ends','The button enables in place and a polite announcement says “You can restart to update now.” No automatic restart.']]},
   updated:{
-    status:()=>({t:'ok', i:'check', tx:`Updated to ${NEW} ${F.clock.updatedAt}. COINCUBE is up to date.`}),
-    ctl:()=>btn('Check for updates', {do:'check', primary:true}),
-    notes:()=>[['Top bar',`No chip. A toast in the usual toast spot: “COINCUBE updated to ${NEW}”, What’s new link, close. Hides after 10 seconds or on close.`],['Settings',`Version row reads ${NEW}; status line says when it updated. Component versions show the new daemon and bridge numbers.`],['Once','The toast shows on the first launch only.']]},
+    status:ui=>({t:'ok', i:'check', tx:`Updated to ${ui.installed} ${F.clock.updatedAt}. COINCUBE is up to date.`}),
+    ctl:ui=>btn('Check for updates', {do:'check', primary:true}),
+    notes:ui=>[['Top bar',`No chip. A toast in the usual toast spot: “COINCUBE updated to ${ui.installed}”, What’s new link, close. Hides after 10 seconds or on close.`],['Settings',`Version row reads ${ui.installed}; status line says when it updated. Component versions show the new daemon and bridge numbers.`],['Once','The toast shows on the first launch only.']]},
 
   offline:{
-    quiet:()=>'A failed background check adds nothing here.',
+    quiet:ui=>'A failed background check adds nothing here.',
     status:ui=>({t:'warn', i:'wifi', tx:`Couldn’t reach the update server. Last checked ${ui.lastChecked}.`}),
-    ctl:()=>btn('Try again', {do:'check', primary:true}),
-    det:()=>`<div class="det plain"><p class="first">Check that this computer is online, then try again. If you use a VPN or proxy, check that it’s connected.</p></div>`,
-    notes:()=>[['Manual check','Result appears in the status line where the person pressed the button, with “Try again”.'],['Background check','Silent. The next daily check tries again.'],['Not used','No toast, no chip, no red: being offline is normal for some wallets.']]},
+    ctl:ui=>btn('Try again', {do:'check', primary:true}),
+    det:ui=>`<div class="det plain"><p class="first">Check that this computer is online, then try again. If you use a VPN or proxy, check that it’s connected.</p></div>`,
+    notes:ui=>[['Manual check','Result appears in the status line where the person pressed the button, with “Try again”.'],['Background check','Silent. The next daily check tries again.'],['Not used','No toast, no chip, no red: being offline is normal for some wallets.']]},
   paused:{
-    chip:()=>({cls:'warn', i:'pause', label:'Update paused', aria:'Update download stopped'}),
+    chip:ui=>({cls:'warn', i:'pause', label:'Update paused', aria:'Update download stopped'}),
     pop:ui=>`<h4 id="pt">Download stopped</h4>
       ${progress()}
       <div class="progl"><span>${mb(got(ui))} of ${mb(size(ui))}</span><span>Waiting for a connection</span></div>
       <p>The connection dropped. COINCUBE will carry on by itself when it’s back, or you can resume now.</p>
       <div class="acts">${btn('Resume download', {cls:'btn primary', do:'resume'})}${btn('Cancel download', {do:'cancel'})}</div>`,
-    status:()=>({t:'warn', i:'pause', tx:`Download stopped at ${PCT}%. Waiting for a connection.`}),
-    ctl:()=>btn('Resume download', {cls:'btn primary', do:'resume', primary:true}),
+    status:ui=>({t:'warn', i:'pause', tx:`Download stopped at ${PCT}%. Waiting for a connection.`}),
+    ctl:ui=>btn('Resume download', {cls:'btn primary', do:'resume', primary:true}),
     det:ui=>`<div class="det plain"><p class="first">${mb(got(ui))} of ${mb(size(ui))} downloaded. COINCUBE will carry on by itself when the connection is back.</p><div class="acts">${btn('Cancel download', {do:'cancel'})}</div></div>`,
     navDot:true,
-    notes:()=>[['Top bar','Chip in warn tone, “Update paused”. Not red: nothing is wrong with the update.'],['Retry','Resumes automatically when the network returns (HTTP range); “Resume download” forces it now.'],['Integrity','A resumed file is verified exactly like a fresh one.']]},
+    notes:ui=>[['Top bar','Chip in warn tone, “Update paused”. Not red: nothing is wrong with the update.'],['Retry','Resumes automatically when the network returns (HTTP range); “Resume download” forces it now.'],['Integrity','A resumed file is verified exactly like a fresh one.']]},
   verifyfail:{
-    chip:()=>({cls:'bad', i:'shield', label:'Update blocked', aria:'Update blocked: failed a security check'}),
+    chip:ui=>({cls:'bad', i:'shield', label:'Update blocked', aria:'Update blocked: failed a security check'}),
     popCls:'bad',
     pop:ui=>{const sig=ui.vkind==='signature'; return `<div class="hd">${I('shield','t-bad')}<h4 id="pt">This update failed a security check</h4></div>
       <p>${sig?'The update’s signature doesn’t match COINCUBE’s release key.':'The downloaded file doesn’t match the checksum in COINCUBE’s signed release list, so it may be damaged or altered.'} COINCUBE deleted it and installed nothing. Your Cubes, wallets and keys are not affected.</p>
       <p class="caution">Install COINCUBE only from coincube.io. Don’t open files or links anyone sends you to “fix” this.</p>
       <div class="acts">${recheckByHand(ui)?recheckBtn(ui, false):''}${failActs(ui, false)}</div>
       <p class="ft">${canRetry(ui)?'If it fails again, stop and send the copied details to support.':ui.auto?'COINCUBE will check again tomorrow.':'Automatic checks are off, so COINCUBE won’t check again by itself.'}</p>`;},
-    status:()=>({t:'bad', i:'shield', tx:`Update ${NEW} failed a security check and was deleted.`}),
+    status:ui=>({t:'bad', i:'shield', tx:`Update ${nv(ui)} failed a security check and was deleted.`}),
     ctl:ui=> recheckByHand(ui) ? recheckBtn(ui, true) : '',
     det:ui=>{const sig=ui.vkind==='signature'; return `<div class="det bad"><b>Nothing was installed</b><p>${sig?'The update’s signature doesn’t match COINCUBE’s release key.':'The downloaded file doesn’t match the checksum in COINCUBE’s signed release list.'} Your Cubes, wallets and keys are not affected. Install COINCUBE only from coincube.io.</p><div class="acts">${failActs(ui, true)}</div></div>`;},
     navDot:true,
-    notes:()=>[['No bypass','No Install anyway, Continue, Details-then-install, or a setting to skip verification. The file is deleted before this shows.'],['Checksum','“Download again” once (a damaged download is plausible). A second failure removes it.'],['Signature','No retry of this download.'],['Fresh check','When no retry is left, the next daily check fetches a fresh manifest, and the warning stays until it answers. If that manifest offers a release, the state becomes Update available with nothing on disk, and a new download is verified from the start. With automatic checks off, the panel and About offer “Check for updates” instead.'],['Copy details','Gives version, platform, which check failed, manifest key ID and UTC time; never file paths or wallet data.']]},
+    notes:ui=>[['No bypass','No Install anyway, Continue, Details-then-install, or a setting to skip verification. The file is deleted before this shows.'],['Checksum','“Download again” once (a damaged download is plausible). A second failure removes it.'],['Signature','No retry of this download.'],['Fresh check','When no retry is left, the next daily check fetches a fresh manifest, and the warning stays until it answers. If that manifest offers a release, the state becomes Update available with nothing on disk, and a new download is verified from the start. With automatic checks off, the panel and About offer “Check for updates” instead.'],['Copy details','Gives version, platform, which check failed, manifest key ID and UTC time; never file paths or wallet data.']]},
   readonly:{
-    chip:ui=> ui.dismissed ? null : {cls:'', i:'down', label:'Update available', aria:`Update available: COINCUBE ${NEW}`},
+    chip:ui=> ui.dismissed ? null : {cls:'', i:'down', label:'Update available', aria:`Update available: COINCUBE ${nv(ui)}`},
     quiet:ui=> ui.dismissed ? 'Dismissed with “Not now”. The chip returns when a newer version appears.' : '',
-    pop:ui=>{const r=INST[ui.env.install]; return `<div class="hd">${I('pkg','t-acc')}<h4 id="pt">${r.title}</h4></div><p class="m">COINCUBE ${NEW} is available. You have ${CUR}.</p>
-      <p>${tpl(r.body)}</p>
-      <div class="acts">${installLink(r, false)}${notes}${btn('Not now', {do:'notNow'})}</div>`;},
-    status:ui=>({t:'acc', i:'pkg', tx:`COINCUBE ${NEW} is available. ${INST[ui.env.install].title}.`}),
-    ctl:()=>'',
-    det:ui=>{const r=INST[ui.env.install]; return `<div class="det plain"><p class="first">${tpl(r.body)}</p><div class="acts">${installLink(r, true)}${notes}</div></div>`;},
+    pop:ui=>{const r=INST[ui.env.install]; return `<div class="hd">${I('pkg','t-acc')}<h4 id="pt">${r.title}</h4></div><p class="m">COINCUBE ${nv(ui)} is available. You have ${ui.installed}.</p>
+      <p>${tpl(ui, r.body)}</p>
+      <div class="acts">${installLink(ui, r,false)}${notes}${btn('Not now', {do:'notNow'})}</div>`;},
+    status:ui=>({t:'acc', i:'pkg', tx:`COINCUBE ${nv(ui)} is available. ${INST[ui.env.install].title}.`}),
+    ctl:ui=>'',
+    det:ui=>{const r=INST[ui.env.install]; return `<div class="det plain"><p class="first">${tpl(ui, r.body)}</p><div class="acts">${installLink(ui, r,true)}${notes}</div></div>`;},
     navDot:true,
-    notes:()=>[['Detected','Before any download: a mounted volume, a write test on the install directory, or a package-manager or Nix store path. Nothing is downloaded.'],['Top bar','Same “Update available” chip; the panel explains instead of offering Download.'],['Not now','Hides the chip until a newer version appears, since the person can’t act inside COINCUBE.'],['Windows','Doesn’t occur: Windows always updates through the signed .msi.'],['No commands','The panel names no package or Nix command and has no Copy button. Which commands and channels are supported is an open question in README.md.']]},
+    notes:ui=>[['Detected','Before any download: a mounted volume, a write test on the install directory, or a package-manager or Nix store path. Nothing is downloaded.'],['Top bar','Same “Update available” chip; the panel explains instead of offering Download.'],['Not now','Hides the chip until a newer version appears, since the person can’t act inside COINCUBE. A relaunch, 24 hours, or a daily check that finds the same version leaves it hidden.'],['Windows','Doesn’t occur: Windows always updates through the signed .msi.'],['No commands','The panel names no package or Nix command and has no Copy button. Which commands and channels are supported is an open question in README.md.']]},
   rolledback:{
-    chip:()=>({cls:'warn', i:'alert', label:'Update didn’t install', aria:`Update to ${NEW} didn’t install`}),
-    pop:ui=>`<h4 id="pt">${NEW} didn’t install</h4>
-      <p>Something stopped the install, so COINCUBE kept ${CUR}. Nothing in your Cubes changed.</p>
+    chip:ui=>({cls:'warn', i:'alert', label:'Update didn’t install', aria:`Update to ${nv(ui)} didn’t install`}),
+    pop:ui=>`<h4 id="pt">${nv(ui)} didn’t install</h4>
+      <p>Something stopped the install, so COINCUBE kept ${ui.installed}. Nothing in your Cubes changed.</p>
       ${isWin(ui)?'<p>If you said No to the Windows permission prompt, try again and choose Yes.</p>':''}
       <div class="acts">${btn('Try again', {cls:'btn primary', do:'tryAgain'})}${btn('Get the installer from coincube.io', {cls:'linkbtn', ext:'downloads'})}</div>`,
-    status:()=>({t:'warn', i:'alert', tx:`${NEW} didn’t install. You’re still on ${CUR}.`}),
-    ctl:()=>btn('Try again', {cls:'btn primary', do:'tryAgain', primary:true}),
+    status:ui=>({t:'warn', i:'alert', tx:`${nv(ui)} didn’t install. You’re still on ${ui.installed}.`}),
+    ctl:ui=>btn('Try again', {cls:'btn primary', do:'tryAgain', primary:true}),
     navDot:true,
-    notes:()=>[['Why it’s safe','macOS and Linux swap atomically and keep the old app until the new one launches; Windows MSI rolls back on failure.'],['Try again','Uses the already-verified file (re-verified first), so it returns to Ready to restart.'],['Tone','Warn, not red: the person’s wallet is exactly as it was.']]}
+    notes:ui=>[['Why it’s safe','macOS and Linux swap atomically and keep the old app until the new one launches; Windows MSI rolls back on failure.'],['Try again','Verifies the staged file again first. If it passes, the state returns to Ready to restart. If it fails, the file is deleted and the state becomes Security check failed, with nothing to install.'],['Tone','Warn, not red: the person’s wallet is exactly as it was.']]}
 };
 
 /* ---------- ui object and simulated actions ---------- */
@@ -721,6 +740,7 @@ function select(ui, id, variant){
   ui.auto = id!=='autooff';
   ui.dismissed = false; ui.copied = false; ui.retriesLeft = 1; ui.vkind = 'signature';
   ui.open = {L:true, C:false};
+  ui.offered = REL[0];
   ui.installed = id==='updated' ? NEW : CUR;
   ui.toast = id==='updated';
   ui.file = FILE_AT[id] || 'none';
@@ -747,9 +767,23 @@ function observeOp(ui){
   else if(ui.state==='blocked' && ui.env.op==='none'){ ui.state = 'ready'; ui.env.opRace = false; ui.note = 'The operation ended. Restart to update is enabled again; nothing restarts by itself.'; announce(ui, 'polite', 'You can restart to update now.'); }
 }
 function stage(ui){
-  ui.file = 'staged'; ui.state = 'ready'; ui.note = 'Signature and checksum passed. The update is staged.';
+  ui.file = 'staged'; ui.state = 'ready'; ui.retriesLeft = 1; ui.note = 'Signature and checksum passed. The update is staged.';
   announce(ui, 'polite', 'Update ready to install');
   observeOp(ui);
+}
+/* Any failed verification, of a fresh download or of a staged file: the file is deleted before the
+   warning shows, and no action from here can install it. */
+function failVerification(ui, what){
+  ui.vkind = ui.env.verify; ui.file = 'none'; ui.state = 'verifyfail'; ui.copied = false; ui.origin = null; ui.open = {L:true, C:false};
+  ui.note = (ui.vkind==='signature'?'Signature':'Checksum')+' check failed'+what+'. The file was deleted. There is no way to install it.';
+  announce(ui, 'assertive', 'This update failed a security check');
+}
+/* A staged file is verified again before every install attempt: at Restart to update and at
+   Try again after an install that did not complete. The simulated Verification setting decides. */
+function reverifyStaged(ui){
+  if(ui.env.verify==='pass') return true;
+  failVerification(ui, ' when the staged file was verified again');
+  return false;
 }
 function found(ui){
   ui.dismissed = false;
@@ -766,10 +800,12 @@ function finishCheck(ui){
     return ui;
   }
   ui.lastChecked = F.clock.checkedNow;
-  if(ui.env.release==='newer' && ui.installed!==NEW){
+  const m = manifestOffer(ui);
+  if(m){
+    ui.offered = m;
     found(ui);
     ui.open = {L:manual, C:false};
-    ui.note = (manual?'Manual':'Background')+' check found COINCUBE '+NEW+'.';
+    ui.note = (manual?'Manual':'Background')+' check found COINCUBE '+m.version+'.';
   } else {
     ui.state = ui.auto ? 'idle' : 'autooff';
     ui.note = (manual?'Manual':'Background')+' check found nothing newer.';
@@ -788,13 +824,40 @@ function finishRecheck(ui){
   }
   ui.lastChecked = F.clock.checkedNow;
   ui.file = 'none'; ui.retriesLeft = 1; ui.copied = false;
-  if(ui.env.release==='newer' && ui.installed!==NEW){
+  const m = manifestOffer(ui);
+  if(m){
+    ui.offered = m;
     found(ui);
     ui.open = {L:manual, C:false};
-    ui.note = 'The fresh manifest offers COINCUBE '+NEW+'. The rejected file stays deleted; a new download is verified from the start.';
+    ui.note = 'The fresh manifest offers COINCUBE '+m.version+'. The rejected file stays deleted; a new download is verified from the start.';
   } else {
     ui.state = ui.auto ? 'idle' : 'autooff';
     ui.note = 'The fresh manifest offers nothing newer. The warning is cleared.';
+  }
+  return ui;
+}
+/* The daily check while an update is already on offer and nothing is downloaded (`available` or
+   `readonly`). It is silent. Only a version newer than the one on offer changes anything the person
+   sees: it replaces the offer and brings back a chip hidden with "Not now". The same version leaves
+   a dismissal alone, which is what keeps the chip hidden on a read-only install. */
+function finishPendingCheck(ui){
+  ui.origin = null;
+  if(ui.env.network==='offline'){ ui.note = 'The daily check could not reach the update server. Nothing changes.'; return ui; }
+  ui.lastChecked = F.clock.checkedNow;
+  const m = manifestOffer(ui), was = nv(ui);
+  if(!m){
+    ui.state = ui.auto ? 'idle' : 'autooff'; ui.dismissed = false; ui.open = {L:false, C:false};
+    ui.note = 'The manifest no longer offers a release. COINCUBE is up to date.';
+  } else if(newer(m.version, was)){
+    ui.offered = m;
+    found(ui);
+    ui.open = {L:false, C:false};
+    ui.note = 'The daily check found COINCUBE '+m.version+', newer than '+was+'. The chip shows it, dismissed or not.';
+  } else {
+    ui.offered = m;
+    ui.note = m.version===was
+      ? 'The daily check found the same release, '+was+'.'+(ui.dismissed?' The chip stays hidden.':'')
+      : 'The manifest now offers COINCUBE '+m.version+' instead of '+was+'.'+(ui.dismissed?' It is not newer, so the chip stays hidden.':'');
   }
   return ui;
 }
@@ -843,7 +906,7 @@ function dispatch(ui, a){
     case 'toggleAuto':
       ui.auto = !!a.on;
       if(!ui.auto && (s==='idle' || s==='background')){ ui.state = 'autooff'; ui.origin = null; }
-      if(!ui.auto && s==='verifyfail' && ui.origin==='background') ui.origin = null;
+      if(!ui.auto && ui.origin==='background') ui.origin = null;
       if(ui.auto && s==='autooff') ui.state = 'idle';
       ui.note = 'Automatic checks are '+(ui.auto?'on':'off')+'.';
       return ui;
@@ -865,13 +928,19 @@ function dispatch(ui, a){
         ui.origin = 'background'; ui.note = 'Daily check started: fetching a fresh manifest. The warning stays until it answers.';
         return ui;
       }
-      if(['idle','updated','offline'].indexOf(s)<0) return reject(ui, 'A background check only starts when nothing is pending.');
+      if(s==='available' || s==='readonly'){
+        /* The daily check keeps running while an update waits with nothing downloaded. */
+        if(ui.origin) return reject(ui, 'A check is already running.');
+        ui.origin = 'background'; ui.note = 'Daily check started. Nothing is drawn while it runs; Next event plays its answer.';
+        return ui;
+      }
+      if(['idle','updated','offline'].indexOf(s)<0) return reject(ui, 'A background check does not start while an update is downloading, staged or installing.');
       ui.state = 'background'; ui.origin = 'background'; ui.toast = false; ui.note = 'Background check started. The top bar shows nothing.';
       return ui;
 
     case 'download':
       if(s!=='available') return reject(ui, 'Download is not offered in this state.');
-      ui.state = 'downloading'; ui.file = 'partial'; ui.dismissed = false; ui.open = {L:true, C:false}; ui.note = 'Download started in the background.';
+      ui.state = 'downloading'; ui.file = 'partial'; ui.dismissed = false; ui.origin = null; ui.open = {L:true, C:false}; ui.note = 'Download started in the background.';
       return ui;
     case 'cancel':
       if(s!=='downloading' && s!=='paused') return reject(ui, 'There is no download to cancel.');
@@ -895,11 +964,14 @@ function dispatch(ui, a){
         ui.note = 'Restart refused at the moment of the click: '+FLOWS[env.op].label+' is running.';
         return ui;
       }
-      ui.state = 'restarting'; ui.open = {L:false, C:false}; ui.note = 'Nothing sensitive is running. Locking Cubes and restarting.';
+      if(!reverifyStaged(ui)) return ui;
+      ui.state = 'restarting'; ui.open = {L:false, C:false}; ui.note = 'Nothing sensitive is running and the staged file verified again. Locking Cubes and restarting.';
       return ui;
     case 'tryAgain':
       if(s!=='rolledback') return reject(ui, 'Try again is not offered in this state.');
-      ui.state = 'ready'; ui.note = 'The staged file was verified again.'; observeOp(ui);
+      if(ui.file!=='staged') return reject(ui, 'No verified update is staged.');
+      if(!reverifyStaged(ui)) return ui;
+      ui.state = 'ready'; ui.note = 'The staged file was verified again and passed.'; observeOp(ui);
       return ui;
     case 'goToOperation':
       if(s!=='blocked') return reject(ui, 'Nothing sensitive is running.');
@@ -909,7 +981,9 @@ function dispatch(ui, a){
     case 'notNow':
       if(s!=='available' && s!=='readonly') return reject(ui, 'Not now is not offered in this state.');
       ui.dismissed = true; ui.open = {L:false, C:false};
-      ui.note = s==='available' ? 'Chip hidden until the next launch or 24 hours. About still shows the update.' : 'Chip hidden until a newer version appears. About still shows the update.';
+      ui.note = s==='available'
+        ? 'Chip hidden until the next launch or 24 hours. About still shows the update. Next event plays the 24 hours; Background check plays the daily check.'
+        : 'Chip hidden until a newer version appears. About still shows the update. Background check, then Next event, plays the daily check.';
       return ui;
     case 'later': ui.open = {L:false, C:false}; ui.note = 'Panel closed. The chip stays.'; return ui;
     case 'escape': ui.open = {L:false, C:false}; return ui;
@@ -926,7 +1000,8 @@ function dispatch(ui, a){
       env.op = 'none'; env.opRace = false; ui.open = {L:false, C:false};
       if(s==='downloading' || s==='paused' || s==='verifying'){ ui.state = 'available'; ui.file = 'none'; ui.note = 'Quit and reopened. The unfinished download was discarded.'; }
       else if(s==='ready' || s==='blocked'){ ui.state = 'ready'; ui.note = 'Quit and reopened. Nothing was installed; the staged update still waits for Restart to update.'; }
-      else if(s==='available'){ ui.dismissed = false; ui.note = 'Quit and reopened. The chip is back.'; }
+      else if(s==='available'){ ui.dismissed = false; ui.origin = null; ui.note = 'Quit and reopened. The chip is back.'; }
+      else if(s==='readonly'){ ui.origin = null; ui.note = 'Quit and reopened.'+(ui.dismissed?' The chip stays hidden until a newer version appears.':' Nothing changed.'); }
       else if(s==='updated'){ ui.state = 'idle'; ui.toast = false; ui.note = 'Quit and reopened. The Updated toast shows once only.'; }
       else if(s==='verifyfail'){ ui.origin = null; ui.note = 'Quit and reopened. The warning stays and nothing is on disk; the check after startup fetches a fresh manifest.'; }
       else if(s==='manual' || s==='background'){ ui.state = ui.auto?'idle':'autooff'; ui.origin = null; ui.note = 'Quit and reopened. The check was dropped.'; }
@@ -937,6 +1012,18 @@ function dispatch(ui, a){
     case 'advance':
       if(s==='manual' || s==='background') return finishCheck(ui);
       if(s==='verifyfail' && ui.origin) return finishRecheck(ui);
+      if((s==='available' || s==='readonly') && ui.origin) return finishPendingCheck(ui);
+      if(s==='available' && ui.dismissed){
+        /* The reminder: 24 hours after "Not now" the chip returns by itself, panel closed. */
+        ui.dismissed = false; ui.open = {L:false, C:false};
+        ui.note = '24 hours passed since Not now. The chip is back.';
+        announce(ui, 'polite', 'Update available');
+        return ui;
+      }
+      if(s==='readonly' && ui.dismissed){
+        ui.note = '24 hours passed. The chip stays hidden: on this install it returns only for a newer version.';
+        return ui;
+      }
       if(s==='downloading'){
         if(env.network==='offline'){ ui.state = 'paused'; ui.note = 'The connection dropped. The partial file is kept.'; announce(ui, 'polite', 'Download stopped'); }
         else { ui.state = 'verifying'; ui.file = 'downloaded'; ui.note = 'Download finished. Verifying.'; }
@@ -949,14 +1036,12 @@ function dispatch(ui, a){
       }
       if(s==='verifying'){
         if(env.verify==='pass'){ stage(ui); return ui; }
-        ui.vkind = env.verify; ui.file = 'none'; ui.state = 'verifyfail'; ui.copied = false; ui.open = {L:true, C:false};
-        ui.note = (ui.vkind==='signature'?'Signature':'Checksum')+' check failed. The file was deleted. There is no way to install it.';
-        announce(ui, 'assertive', 'This update failed a security check');
+        failVerification(ui, '');
         return ui;
       }
       if(s==='restarting'){
-        if(env.installResult==='ok'){ ui.state = 'updated'; ui.installed = NEW; ui.file = 'none'; ui.toast = true; ui.note = 'Installed '+NEW+' and reopened.'; }
-        else { ui.state = 'rolledback'; ui.open = {L:true, C:false}; ui.note = 'The install stopped. COINCUBE reopened on '+CUR+'.'; }
+        if(env.installResult==='ok'){ ui.state = 'updated'; ui.installed = nv(ui); ui.file = 'none'; ui.toast = true; ui.note = 'Installed '+ui.installed+' and reopened.'; }
+        else { ui.state = 'rolledback'; ui.open = {L:true, C:false}; ui.note = 'The install stopped. COINCUBE reopened on '+ui.installed+'.'; }
         return ui;
       }
       if(s==='blocked'){ env.op = 'none'; observeOp(ui); return ui; }
@@ -982,13 +1067,13 @@ function popHTML(ui, where){
 }
 function overHTML(ui){
   if(!V[ui.state].over) return '';
-  return `<div class="over"><div class="card" role="alertdialog" aria-label="Restarting to update"><span class="big">${I('restart')}</span><h4>Restarting to update</h4><p>COINCUBE will open again on ${NEW} in about a minute.</p>
-  <ol><li class="done">${I('check')}Checked that nothing sensitive is running</li><li class="now">${I('spin')}Locking your Cubes</li><li class="next">${I('dot')}${isWin(ui)?'Handing over to the Windows installer':'Closing and installing '+NEW}</li><li class="next">${I('dot')}Opening COINCUBE ${NEW}</li></ol>
+  return `<div class="over"><div class="card" role="alertdialog" aria-label="Restarting to update"><span class="big">${I('restart')}</span><h4>Restarting to update</h4><p>COINCUBE will open again on ${nv(ui)} in about a minute.</p>
+  <ol><li class="done">${I('check')}Checked that nothing sensitive is running</li><li class="now">${I('spin')}Locking your Cubes</li><li class="next">${I('dot')}${isWin(ui)?'Handing over to the Windows installer':'Closing and installing '+nv(ui)}</li><li class="next">${I('dot')}Opening COINCUBE ${nv(ui)}</li></ol>
   ${isWin(ui)?'<p>Windows will ask once for permission to run the COINCUBE installer.</p>':''}</div></div>`;
 }
 function toastHTML(ui){
   if(!ui.toast) return '';
-  return `<div class="toast" role="status">${I('check')}<div><b>COINCUBE updated to ${NEW}</b>${btn('What’s new', {cls:'linkbtn', ext:'release-notes'})}</div><button type="button" class="x" data-do="dismissToast" aria-label="Close">${I('x')}</button></div>`;
+  return `<div class="toast" role="status">${I('check')}<div><b>COINCUBE updated to ${ui.installed}</b>${btn('What’s new', {cls:'linkbtn', ext:'release-notes'})}</div><button type="button" class="x" data-do="dismissToast" aria-label="Close">${I('x')}</button></div>`;
 }
 function quietHTML(ui){ const v = V[ui.state]; const q = v.quiet ? v.quiet(ui) : ''; return q ? `<p class="quiet">${q}</p>` : ''; }
 
@@ -1079,7 +1164,7 @@ function describe(ui){
   return {
     id: fixtureId(ui), state: ui.state, variant: variantOf(ui), name: SF[ui.state].name,
     chip: c ? {label: c.label+(c.meta?' '+c.meta:''), tone: c.cls||'plain', name: c.aria||c.label, progress: c.p!=null} : null,
-    panelTitle: over ? 'Restarting to update' : ui.toast ? `COINCUBE updated to ${NEW}` : h ? text(h[1]) : null,
+    panelTitle: over ? 'Restarting to update' : ui.toast ? `COINCUBE updated to ${ui.installed}` : h ? text(h[1]) : null,
     panelText: text(popH), panelActions: buttons(popH),
     status: over ? null : v.status(ui).tx, tone: v.status(ui).t,
     aboutText: text(aboutH), aboutActions: about,

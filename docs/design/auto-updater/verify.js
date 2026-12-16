@@ -280,6 +280,62 @@ check('the chip returns on the next launch; downloading from About also brings i
   const u2 = at('available.dismissed');
   go(u2, 'download'); same(u2.state, 'downloading', 'state'); same(d(u2).chip.label, 'Updating 42%', 'chip');
 });
+const LATER = fixtures.app.later.version;
+const noPanel = ui => assert.ok(!M.html.launcher(ui).includes('data-pop=') && !M.html.cube(ui).includes('data-pop='), 'panel stays closed');
+const hidden = (ui, what) => assert.ok(!chipIn(M.html.launcher(ui)) && !chipIn(M.html.cube(ui)), what + ': chip must stay hidden');
+function dailyCheck(ui){
+  go(ui, 'backgroundCheck'); same(ui.rejected, false, 'daily check accepted');
+  go(ui, 'advance'); same(ui.rejected, false, 'daily check answered');
+}
+check('24 hours after Not now the chip returns by itself in both contexts, with the panel closed', () => {
+  const ui = at('available');
+  go(ui, 'notNow'); hidden(ui, 'after Not now');
+  go(ui, 'advance');
+  same(ui.rejected, false, 'the 24 hours are a simulated event'); same(M.fixtureId(ui), 'available.shown', 'fixture');
+  assert.ok(chipIn(M.html.launcher(ui)) && chipIn(M.html.cube(ui)), 'chip in both contexts'); noPanel(ui);
+  same(ui.announce.text, 'Update available', 'announcement'); same(ui.announce.level, 'polite', 'politeness');
+  same(ui.file, 'none', 'nothing downloads by itself');
+  go(ui, 'advance'); same(ui.rejected, true, 'nothing else is pending once the chip is back');
+});
+check('daily check after Not now: the same release leaves the chip hidden; a newer release brings it back', () => {
+  const ui = at('available.dismissed');
+  go(ui, 'backgroundCheck');
+  same(ui.rejected, false, 'daily check accepted'); same(M.fixtureId(ui), 'available.dismissed', 'silent while it runs'); hidden(ui, 'while checking');
+  go(ui, 'backgroundCheck'); same(ui.rejected, true, 'one check at a time');
+  const n = ui.announce.n;
+  go(ui, 'advance');
+  same(M.fixtureId(ui), 'available.dismissed', 'same release'); hidden(ui, 'same release'); same(ui.announce.n, n, 'silent');
+  env(ui, 'network', 'offline'); dailyCheck(ui);
+  same(M.fixtureId(ui), 'available.dismissed', 'unreachable server'); same(ui.announce.n, n, 'silent');
+  env(ui, 'network', 'online'); env(ui, 'release', 'later'); dailyCheck(ui);
+  same(M.fixtureId(ui), 'available.shown', 'newer release'); noPanel(ui);
+  const v = d(ui);
+  same(v.chip.name, `Update available: COINCUBE ${LATER}`, 'chip names the newer version');
+  same(v.status, `COINCUBE ${LATER} is available. You have ${CUR}.`, 'status');
+  fixtures.app.later.highlights.forEach(h => assert.ok(v.aboutText.includes(h), 'About shows the newer highlights'));
+  assert.ok(!v.aboutText.includes(fixtures.app.highlights[0]), 'the older highlights are gone');
+  same(ui.announce.text, 'Update available', 'announcement'); same(ui.file, 'none', 'nothing downloads by itself');
+});
+check('the newer release installs like any other, and is not offered again afterwards', () => {
+  const ui = at('available.dismissed', { release: 'later' });
+  dailyCheck(ui);
+  go(ui, 'download'); go(ui, 'advance'); go(ui, 'advance'); go(ui, 'restart'); go(ui, 'advance');
+  same(ui.state, 'updated', 'state'); same(d(ui).version, LATER, 'installed version'); same(d(ui).panelTitle, `COINCUBE updated to ${LATER}`, 'toast');
+  go(ui, 'check'); go(ui, 'advance'); same(ui.state, 'idle', 'nothing newer than the version just installed');
+  const u2 = at('updated', { release: 'later' });
+  go(u2, 'check'); go(u2, 'advance');
+  same(d(u2).status, `COINCUBE ${LATER} is available. You have ${NEW}.`, 'a later release after an update names both versions');
+});
+check('no daily check starts while an update is downloading, staged or installing, or with automatic checks off', () => {
+  ['downloading', 'paused', 'verifying', 'ready', 'blocked', 'restarting', 'rolledback'].forEach(s => {
+    const ui = at(s); go(ui, 'backgroundCheck');
+    same(ui.rejected, true, s + ' refuses'); same(ui.state, s, s + ' unchanged');
+  });
+  const ui = at('available.dismissed');
+  go(ui, 'backgroundCheck'); go(ui, 'toggleAuto', { on: false });
+  go(ui, 'backgroundCheck'); same(ui.rejected, true, 'no background check with automatic checks off');
+  go(ui, 'advance'); same(M.fixtureId(ui), 'available.shown', 'the 24 hours still bring the chip back');
+});
 
 section('Download, cancel and offline retry');
 check('download runs in the background with progress on the chip and in About', () => {
@@ -353,7 +409,7 @@ check('install that does not complete: old version kept, Try again returns to re
   const ui = at('ready', { installResult: 'rolledback' });
   go(ui, 'restart'); go(ui, 'advance');
   same(ui.state, 'rolledback', 'state'); same(d(ui).version, CUR, 'version'); same(d(ui).chip.tone, 'warn', 'tone');
-  go(ui, 'tryAgain'); same(ui.state, 'ready', 'Try again');
+  go(ui, 'tryAgain'); same(ui.state, 'ready', 'Try again'); same(ui.file, 'staged', 'file');
 });
 
 section('Restart refusal during signing, send/broadcast and Recovery Kit changes');
@@ -420,6 +476,46 @@ check('checksum failure: one Download again, and a second failure removes it', (
   same(ui.state, 'verifyfail', 'second failure'); same(ui.file, 'none', 'file deleted again');
   noBypass(ui, ['Copy details', 'What this means']);
   go(ui, 'downloadAgain'); same(ui.rejected, true, 'no second retry');
+});
+/* A staged file is verified again before every install attempt. `how` reaches that attempt. */
+const KIND = { signature: ['Copy details', 'What this means'], checksum: ['Download again', 'Copy details', 'What this means'] };
+function rejectedStaged(ui, kind){
+  same(M.fixtureId(ui), 'verifyfail.' + kind, 'fixture'); same(ui.file, 'none', 'staged file deleted');
+  same(d(ui).version, CUR, 'nothing installed'); same(d(ui).chip.label, 'Update blocked', 'chip');
+  same(ui.announce.level, 'assertive', 'announced assertively'); same(ui.announce.text, 'This update failed a security check', 'announcement');
+  noBypass(ui, KIND[kind]);
+  ['restart', 'tryAgain'].forEach(t => { go(ui, t); same(ui.rejected, true, t + ' refused'); same(ui.state, 'verifyfail', t + ' changes nothing'); same(ui.file, 'none', t + ' must not bring the file back'); });
+  go(ui, 'advance'); same(ui.rejected, true, 'no install is in progress'); same(d(ui).version, CUR, 'still nothing installed');
+}
+Object.keys(KIND).forEach(kind => {
+  check(`Try again after a failed install: a staged file that fails its ${kind} check is deleted, and Restart to update is never reached`, () => {
+    const ui = at('rolledback', { verify: kind });
+    same(ui.file, 'staged', 'file before'); same(d(ui).primary.label, 'Try again', 'action');
+    go(ui, 'tryAgain');
+    same(ui.rejected, false, 'Try again ran the verification'); assert.ok(ui.state !== 'ready', 'must not report a successful re-verification');
+    rejectedStaged(ui, kind);
+    const u2 = at('rolledback', { verify: kind, op: 'psbt' });
+    go(u2, 'tryAgain'); same(M.fixtureId(u2), 'verifyfail.' + kind, 'verified before the restart guard is consulted');
+  });
+  check(`Restart to update: a staged file that fails its ${kind} check at the click is deleted and nothing installs`, () => {
+    const ui = at('ready', { verify: kind });
+    go(ui, 'restart');
+    assert.ok(ui.state !== 'restarting', 'must not restart'); rejectedStaged(ui, kind);
+    const u2 = at('ready'); go(u2, 'relaunch'); env(u2, 'verify', kind); go(u2, 'restart');
+    same(M.fixtureId(u2), 'verifyfail.' + kind, 'a staged file kept across a relaunch is verified again too'); same(u2.file, 'none', 'file');
+    const u3 = at('blocked.send', { verify: kind }); go(u3, 'advance'); same(u3.state, 'ready', 'operation ends'); go(u3, 'restart');
+    same(M.fixtureId(u3), 'verifyfail.' + kind, 'after a refused restart'); same(d(u3).version, CUR, 'version');
+  });
+});
+check('after a staged file is rejected: checksum allows one new download, signature none; only a download that passes is staged', () => {
+  const sig = at('rolledback', { verify: 'signature' }); go(sig, 'tryAgain');
+  go(sig, 'downloadAgain'); same(sig.rejected, true, 'no retry after a signature failure'); same(sig.state, 'verifyfail', 'state');
+  const ui = at('rolledback', { verify: 'checksum' }); go(ui, 'tryAgain');
+  go(ui, 'downloadAgain'); same(ui.state, 'downloading', 'one new download'); go(ui, 'advance'); go(ui, 'advance');
+  same(ui.state, 'verifyfail', 'second failure'); go(ui, 'downloadAgain'); same(ui.rejected, true, 'no second retry');
+  const u2 = at('rolledback', { verify: 'checksum' }); go(u2, 'tryAgain');
+  go(u2, 'downloadAgain'); env(u2, 'verify', 'pass'); go(u2, 'advance'); go(u2, 'advance');
+  same(u2.state, 'ready', 'state'); same(u2.file, 'staged', 'file'); go(u2, 'restart'); same(u2.state, 'restarting', 'a verified file restarts');
 });
 check('a retry that verifies is staged like any other download', () => {
   const ui = at('verifyfail.checksum');
@@ -533,6 +629,24 @@ Object.keys(fixtures.installs).filter(k => k !== 'writable').forEach(k => {
     go(ui, 'notNow'); same(d(ui).chip, null, 'Not now hides the chip'); same(d(ui).navDot, true, 'About still shows it');
     go(ui, 'relaunch'); same(d(ui).chip, null, 'hidden until a newer version, not just the next launch');
   });
+  check(`${r.label}: after Not now, 24 hours and a daily check of the same release keep the chip hidden; a newer release brings it back`, () => {
+    const ui = at('readonly.' + k);
+    go(ui, 'notNow');
+    go(ui, 'advance'); same(ui.rejected, false, 'the 24 hours are a simulated event'); hidden(ui, 'after 24 hours');
+    go(ui, 'relaunch'); hidden(ui, 'after a relaunch');
+    const n = ui.announce.n;
+    dailyCheck(ui); hidden(ui, 'same release'); same(ui.announce.n, n, 'silent');
+    env(ui, 'network', 'offline'); dailyCheck(ui); hidden(ui, 'unreachable server');
+    same(M.fixtureId(ui), 'readonly.' + k, 'fixture'); same(d(ui).navDot, true, 'About still shows the update');
+    env(ui, 'network', 'online'); env(ui, 'release', 'later'); dailyCheck(ui);
+    same(M.fixtureId(ui), 'readonly.' + k, 'still guidance, not a download'); noPanel(ui);
+    assert.ok(chipIn(M.html.launcher(ui)) && chipIn(M.html.cube(ui)), 'chip back in both contexts');
+    const v = d(ui);
+    same(v.chip.name, `Update available: COINCUBE ${LATER}`, 'chip names the newer version');
+    same(v.status, `COINCUBE ${LATER} is available. ${r.title}.`, 'status'); same(ui.announce.text, 'Update available', 'announcement');
+    same(ui.file, 'none', 'nothing downloaded'); go(ui, 'download'); same(ui.rejected, true, 'download refused');
+    go(ui, 'notNow'); dailyCheck(ui); hidden(ui, 'the newer release, dismissed in turn');
+  });
 });
 check('package commands: no variant names a command or offers Copy; the guidance is to use the package manager', () => {
   Object.keys(fixtures.installs).forEach(k => {
@@ -637,6 +751,24 @@ check('clicks, the selector, the toggle and Esc reach the model and repaint', ()
   p.change({ dataset: { seg: 'variant' }, value: 'kit' });
   assert.ok(p.el('fSet').innerHTML.includes('Finish the Recovery Kit first'), 'variant control');
   p.change({ name: 'theme', value: 'dark' }); same(p.calls.theme, 'dark', 'theme');
+});
+check('simulation strip: Next event plays the 24-hour reminder, Background check a newer release, and Verification a failed re-check', () => {
+  const p = openPage('#available');
+  p.click({ do: 'notNow' });
+  assert.ok(!p.el('fLaunch').innerHTML.includes('data-chip="L"') && !p.el('fCube').innerHTML.includes('data-chip="C"'), 'chip hidden');
+  p.click({ do: 'advance' });
+  assert.ok(p.el('fLaunch').innerHTML.includes('data-chip="L"') && p.el('fCube').innerHTML.includes('data-chip="C"'), 'chip back after 24 hours');
+  assert.ok(p.el('sim').innerHTML.includes('24 hours passed'), 'event reported');
+  p.change({ id: 'pickSel', value: 'readonly' });
+  p.click({ do: 'notNow' }); p.click({ do: 'advance' });
+  assert.ok(!p.el('fLaunch').innerHTML.includes('data-chip="L"'), 'read-only chip stays hidden after 24 hours');
+  assert.ok(p.el('sim').innerHTML.includes(`<option value="later"`), 'the strip offers a release after the one on offer');
+  p.change({ dataset: { env: 'release' }, value: 'later' }); p.click({ do: 'backgroundCheck' }); p.click({ do: 'advance' });
+  assert.ok(p.el('fLaunch').innerHTML.includes(`Update available: COINCUBE ${LATER}`), 'read-only chip back for the newer release');
+  p.change({ id: 'pickSel', value: 'rolledback' });
+  p.change({ dataset: { env: 'verify' }, value: 'checksum' }); p.click({ do: 'tryAgain' });
+  same(p.el('stName').textContent, 'Security check failed', 'Try again with a failing re-check'); same(p.el('alert').textContent, 'This update failed a security check', 'assertive announcement');
+  assert.ok(!p.el('fSet').innerHTML.includes('Restart to update'), 'no restart offered');
 });
 
 section('Spec sections');
