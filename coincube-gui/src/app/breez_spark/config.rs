@@ -174,23 +174,35 @@ fn api_key_from_file() -> Option<String> {
 }
 
 fn read_api_key_file(path: &Path) -> Option<String> {
+    // Only a regular file: opening a FIFO of that name would block the loader.
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            tracing::warn!("ignoring {}: not a regular file", path.display());
+            return None;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!("cannot read {}: {}", path.display(), e);
+            return None;
+        }
+    }
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             tracing::warn!("cannot open {}: {}", path.display(), e);
             return None;
         }
     };
-    let mut content = String::new();
+    let mut bytes = Vec::new();
     if let Err(e) = file
         .take(MAX_API_KEY_FILE_BYTES + 1)
-        .read_to_string(&mut content)
+        .read_to_end(&mut bytes)
     {
         tracing::warn!("cannot read {}: {}", path.display(), e);
         return None;
     }
-    if content.len() as u64 > MAX_API_KEY_FILE_BYTES {
+    if bytes.len() as u64 > MAX_API_KEY_FILE_BYTES {
         tracing::warn!(
             "ignoring {}: larger than {} bytes",
             path.display(),
@@ -198,7 +210,18 @@ fn read_api_key_file(path: &Path) -> Option<String> {
         );
         return None;
     }
-    Some(content)
+    let content = match String::from_utf8(bytes) {
+        Ok(content) => content,
+        Err(_) => {
+            tracing::warn!("ignoring {}: not UTF-8 text", path.display());
+            return None;
+        }
+    };
+    // A byte-order mark (Windows editors add one) is not whitespace to trim().
+    Some(match content.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => content,
+    })
 }
 
 /// Gathers the three inputs of [`resolve_api_key`] from this process.
@@ -244,6 +267,9 @@ mod tests {
             SparkConfig::for_network(bitcoin::Network::Bitcoin, mainnet_dir.clone()).unwrap();
         let expected = lookup_api_key().map(|(key, _)| key).unwrap_or_default();
         assert_eq!(mainnet.api_key, expected);
+        // Debug builds always have a key, if only the placeholder.
+        #[cfg(debug_assertions)]
+        assert!(!mainnet.api_key.is_empty());
         assert!(matches!(mainnet.network, ProtocolNetwork::Mainnet));
         assert_eq!(mainnet.storage_dir, mainnet_dir);
 
@@ -309,7 +335,7 @@ mod tests {
 
     #[test]
     fn values_are_trimmed() {
-        // The release workflow writes the file with a trailing newline.
+        // A key file usually ends in a newline.
         assert_eq!(
             resolve_api_key(None, Some("file-key\n"), None),
             Some(("file-key".to_string(), ApiKeySource::File))
@@ -371,5 +397,16 @@ mod tests {
         let big = dir.path().join("big");
         std::fs::write(&big, "k".repeat(MAX_API_KEY_FILE_BYTES as usize + 1)).unwrap();
         assert_eq!(read_api_key_file(&big), None);
+
+        let bom = dir.path().join("bom");
+        std::fs::write(&bom, "\u{feff}file-key\r\n").unwrap();
+        assert_eq!(read_api_key_file(&bom).as_deref(), Some("file-key\r\n"));
+
+        let binary = dir.path().join("binary");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(read_api_key_file(&binary), None);
+
+        // A directory of that name is not a key file.
+        assert_eq!(read_api_key_file(dir.path()), None);
     }
 }
