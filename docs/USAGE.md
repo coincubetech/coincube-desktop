@@ -41,8 +41,8 @@ runner's `glibc`, so the oldest `glibc` they run on can move whenever GitHub mov
 to a newer Ubuntu. v1.1.2 was built on Ubuntu 26.04. Its minimum `glibc` has not been measured,
 and it may not run on older distributions. Check yours with `ldd --version`.
 
-If your system's `glibc` is older, build the project yourself. Instructions are
-[here](BUILD.md).
+If the binary does not run on your system (a `GLIBC_x.y not found` error), build the project
+yourself. Instructions are [here](BUILD.md).
 
 #### Apple, Windows, codesigned and notarized binaries
 

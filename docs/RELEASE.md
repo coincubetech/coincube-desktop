@@ -12,8 +12,9 @@ There is no local release script: every published asset comes out of that workfl
   commit, which need not be on `master`: v1.1.2 was tagged on a branch off `master`
   (`codex/qa-windows-stable-112`) that carries the version bump and its own copy of the workflow.
 - The workflow builds the Linux tarball, the two macOS disk images (each holding a codesigned,
-  notarized `COINCUBE.app`; the disk images themselves are not signed), and the Windows MSI (Authenticode-signed; see [Windows signing acceptance](#windows-signing-acceptance)
-  for the two approvals it waits for).
+  notarized `COINCUBE.app`; the disk images themselves are not signed), and the Windows MSI
+  (Authenticode-signed; see [Windows signing acceptance](#windows-signing-acceptance) for the two
+  approvals it waits for).
 - It then writes `SHA256SUMS-<version>.txt` over every asset, signs it with the release key
   (public half in [`docs/security/coincube-release-public.asc`](security/coincube-release-public.asc)),
   creates a draft GitHub release, downloads the draft again to check the signature and the asset
@@ -22,12 +23,13 @@ There is no local release script: every published asset comes out of that workfl
   does not wait for the manual checks below and does not mark a release candidate (`-rc.N`) as a
   pre-release. The copy on the branch v1.1.2 was tagged on kept candidates as draft pre-releases
   until the checks passed; it too published stable tags at once.
-- Under `master`'s copy, the only pause before publication is the second Windows approval (MSI
+- Under `master`'s copy, the last pause before publication is the second Windows approval (MSI
   signing): publication waits for it. Wait until the Linux and both macOS `release-*` artifacts are
   uploaded (the Intel macOS leg is the slowest, over an hour on v1.1.2), check them, and install the
   `windows-unsigned-msi` artifact to check its contents, before approving it. The signed MSI and
-  its publisher can only be checked once the release is public. Rejecting an approval fails the
-  run, and tags cannot be moved or deleted, so a failed check costs that version number.
+  its publisher can only be checked after that approval, when nothing but cancelling the run stops
+  publication. Rejecting an approval fails the run, and tags cannot be moved or deleted, so a
+  failed check costs that version number.
 - The workflow writes placeholder release notes ("Installers for Windows, macOS and Linux"). Write
   the real notes yourself, in the annotated tag and in the GitHub release body.
 
@@ -42,10 +44,9 @@ the supported signing devices, and run the checks below.
 ## Artifact contents check
 
 Before publishing, confirm each artifact contains **all three** binaries: the GUI,
-`coincube-spark-bridge` and `coincube-mcp`. CI asserts this on every build; check it by hand too,
-because nothing else catches it:
-a bundle missing `coincube-spark-bridge` signs, notarizes and passes `spctl` exactly like a good
-one — it just has a Spark wallet that never starts. See
+`coincube-spark-bridge` and `coincube-mcp`. CI asserts this on every build, and nothing else does,
+so check it by hand too: a bundle missing `coincube-spark-bridge` signs, notarizes and passes
+`spctl` exactly like a good one — it just has a Spark wallet that never starts. See
 [`SPARK_WALLET.md`](./SPARK_WALLET.md#packaging).
 
 ```
