@@ -898,7 +898,7 @@ mod chain_tests {
             crate::daemon::client::Coincubed::new(crate::utils::mock::Daemon::new(vec![]).run()),
         );
         let cache = Cache {
-            sidebar_connect_signed_in: true,
+            connect_registered: true,
             ..Cache::default()
         };
         let menu = Menu::Vault(VaultSubMenu::Settings(Some(SettingsOption::Wallet)));

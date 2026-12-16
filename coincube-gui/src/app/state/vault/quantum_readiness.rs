@@ -64,7 +64,7 @@ impl ScriptKind {
 pub struct OffChainScope {
     /// Connect holds this Cube's Recovery Kit.
     pub recovery_kit_on_connect: bool,
-    /// The Vault has an inheritance policy and the Cube is signed in to Connect.
+    /// The Vault has an inheritance policy and recorded Connect metadata.
     pub inheritance_on_connect: bool,
     /// The Vault has a COINCUBE Mobile key, so signing requests go to the phone.
     pub mobile_signing: bool,
@@ -83,7 +83,7 @@ impl OffChainScope {
                 }
             },
             inheritance_on_connect: wallet.supports_inheritance()
-                && cache.sidebar_connect_signed_in,
+                && (cache.connect_registered || cache.vault_via_connect || cache.connect_served),
             mobile_signing: !wallet.keychain_key_ids.is_empty(),
         }
     }
@@ -965,7 +965,7 @@ pub(crate) mod tests {
         let wallet = vault(false);
         let mut cache = Cache::default();
         assert_eq!(OffChainScope::of(&wallet, &cache), OffChainScope::default());
-        cache.sidebar_connect_signed_in = true;
+        cache.connect_registered = true;
         let mut with_mobile = wallet.clone();
         with_mobile
             .keychain_key_ids
@@ -1080,6 +1080,19 @@ pub(crate) mod tests {
             ..Cache::default()
         };
         assert!(!OffChainScope::of(&vault(false), &cache).recovery_kit_on_connect);
+    }
+
+    #[test]
+    fn quantum_readiness_connect_metadata_survives_sign_out() {
+        let wallet = vault(false);
+        let mut cache = Cache {
+            connect_registered: true,
+            ..Cache::default()
+        };
+        assert!(OffChainScope::of(&wallet, &cache).inheritance_on_connect);
+        cache.connect_registered = false;
+        cache.sidebar_connect_signed_in = true;
+        assert!(!OffChainScope::of(&wallet, &cache).inheritance_on_connect);
     }
 
     #[test]
