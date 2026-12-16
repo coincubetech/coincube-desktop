@@ -91,9 +91,10 @@ not produce an unsigned fallback.
 
 A release is built only by pushing its tag. Starting the Releases workflow by hand (Run
 workflow) is refused at once by its first job, before anything is built or any approval is
-asked for. To retry a release, re-run the failed jobs of the original tag-push run; GitHub allows
-that for 30 days after the run started. After that, cut a new version: tags cannot be moved or
-re-pushed.
+asked for. To retry a release, re-run the original tag-push run. "Re-run failed jobs" works for
+a failed Windows job only while that run's Windows intermediate artifacts last (7 days); "Re-run
+all jobs" rebuilds everything, asks for both Windows approvals again, and GitHub allows it for
+30 days after the run started. After that, cut a new version: tags cannot be moved or re-pushed.
 
 Before approving a tagged Windows build, review its exact source SHA and tag.
 The release environment gates two jobs per tag (executable signing, then MSI

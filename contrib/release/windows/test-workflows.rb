@@ -227,6 +227,9 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
     has_key = job.fetch('env', {})['BREEZ_API_KEY'] == '${{ secrets.BREEZ_API_KEY }}'
     check.call(has_key == key_jobs.include?(name), prefix + "BREEZ_API_KEY scope on #{name}")
   end
+  # ...and nowhere else, under any name or in any step's env.
+  raw = File.read(File.join(root, '.github/workflows', "#{workflow}.yml"))
+  check.call(raw.scan('secrets.BREEZ_API_KEY').length == key_jobs.length, prefix + 'secrets.BREEZ_API_KEY used only by the key jobs')
   check.call(extracted.include?('check_release_key_file.py --dir $gui.DirectoryName breez-api-key'), prefix + 'key file checked in the extracted MSI')
 
   if workflow == 'releases'
@@ -235,9 +238,19 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
     refuse = jobs.fetch('refuse_manual_run')
     check.call(refuse['if'] == "github.event_name != 'push'" && refuse.fetch('steps').last['run'].include?('exit 1'),
       'releases: manual runs must be refused')
+    push_only = ->(guard) {
+      guard.end_with?(" && github.event_name == 'push'") && !guard.include?('||') && !guard.include?('workflow_dispatch')
+    }
     jobs.each do |name, job|
-      next if name == 'refuse_manual_run' || job.key?('needs')
-      check.call(job['if'].to_s.include?("github.event_name == 'push'"), "releases: #{name} must run on a tag push only")
+      next if name == 'refuse_manual_run'
+      guard = job['if'].to_s
+      if job.key?('needs')
+        # Skipped with what it needs, unless its own `if` overrides that.
+        check.call(guard.empty? || (push_only.call(guard) && guard !~ /always\(|failure\(|cancelled\(/),
+          "releases: #{name} must run on a tag push only")
+      else
+        check.call(push_only.call(guard), "releases: #{name} must run on a tag push only")
+      end
     end
 
     checksums = jobs.fetch('checksums')
@@ -291,6 +304,8 @@ check.call(REXML::XPath.first(wix, "//wix:Feature/wix:ComponentRef[@Id='#{key_co
 release_steps = YAML.load_file(File.join(root, '.github/workflows/releases.yml')).fetch('jobs').fetch('release').fetch('steps')
 mac = ->(name) { release_steps.find { |s| s['name'] == name } or abort("releases: release lacks #{name}") }
 mac_names = release_steps.map { |s| s['name'] }
+linux_build = mac.call('Build Linux binaries')
+check.call(linux_build.fetch('env', {})['BREEZ_API_KEY'] == '', 'releases: Linux binaries must build without BREEZ_API_KEY')
 mac_build = mac.call('Build Coincube (macOS ${{ matrix.arch }})')
 check.call(mac_build.fetch('env', {}).key?('BREEZ_API_KEY') && mac_build['env']['BREEZ_API_KEY'] == '', 'releases: macOS binaries must build without BREEZ_API_KEY')
 assemble = mac.call('Assemble .app bundle')['run']
