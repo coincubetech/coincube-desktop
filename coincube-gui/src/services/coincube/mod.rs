@@ -599,12 +599,15 @@ impl StatsPeriod {
     }
 
     pub fn label(self) -> &'static str {
+        use coincube_ui::locale::Text;
+
         match self {
-            Self::Day => "Day",
-            Self::Week => "Week",
-            Self::Month => "Month",
-            Self::Year => "Year",
+            Self::Day => Text::StatsDay,
+            Self::Week => Text::StatsWeek,
+            Self::Month => Text::StatsMonth,
+            Self::Year => Text::StatsYear,
         }
+        .get()
     }
 }
 
