@@ -1152,7 +1152,7 @@ pub(crate) mod tests {
         let coins = vec![coin(&address(&wallet, 0), 0, 23_456, false)];
         let info = json!({
             "version": "test", "network": "bitcoin", "block_height": 123,
-            "sync": 1.0, "descriptors": { "main": wallet.main_descriptor.to_string() },
+            "sync": 1.0, "descriptors": { "main": wallet.main_descriptor },
             "rescan_progress": null, "timestamp": 0, "last_poll_timestamp": 1,
             "receive_index": 1, "change_index": 0,
             "history_sync": { "full_scan_in_progress": true,
