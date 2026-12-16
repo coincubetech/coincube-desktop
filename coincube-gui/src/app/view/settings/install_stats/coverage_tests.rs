@@ -26,8 +26,10 @@ fn unknown_and_loading_totals_are_distinct_from_measured_zero() {
     };
     let measured: Element<'_, ()> = downloads_card(Some(&stats), Some(0), false);
     let view = inspect(measured);
+    assert!(view.contains("TOTAL INSTALLER DOWNLOADS"));
+    assert!(view.contains("of 1 000 000 installer downloads"));
     assert!(view.contains("0.00% of goal"));
-    assert!(view.contains("+0 downloads today"));
+    assert!(view.contains("+0 installer downloads today"));
 }
 
 #[test]
@@ -46,7 +48,7 @@ fn download_goal_keeps_actual_total_even_above_one_hundred_percent() {
         let view = inspect(content);
         assert!(view.contains(formatted));
         assert!(view.contains(percentage));
-        assert!(view.contains("+42 downloads today"));
+        assert!(view.contains("+42 installer downloads today"));
     }
 }
 

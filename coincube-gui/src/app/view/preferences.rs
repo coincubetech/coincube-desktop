@@ -373,7 +373,7 @@ pub struct About<'a> {
     pub download_stats: DownloadStatsView<'a>,
 }
 
-/// The public download counts About › Download Stats draws.
+/// The public installer download counts displayed in App Preferences › About.
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadStatsView<'a> {
     pub stats: Option<&'a DownloadStats>,
@@ -1026,20 +1026,16 @@ fn about_rows<'a>(
     }
     rows.push(
         setting_row(
-            CopyText::DownloadStats.get(),
+            CopyText::InstallerDownloads.get(),
             link_action(
                 "tenshu.preferences.open-download-stats",
-                CopyText::ViewDownloadStats.get(),
+                CopyText::ViewInstallerDownloads.get(),
                 about
                     .can_open_download_stats
                     .then_some(Message::Action(Action::OpenDownloadStats)),
             ),
         )
-        .tag(CopyText::ThisDevice.get())
-        .trailing_tag()
-        .description(localized_copy(
-            "Public download counts for COINCUBE Desktop releases",
-        ))
+        .description(CopyText::InstallerDownloadsDescription.get())
         .into(),
     );
     rows.push(
@@ -1083,7 +1079,7 @@ fn about_page<'a>(page: AboutPage, about: About<'a>) -> Element<'a, Message> {
     .on_press(Message::BackToAbout);
     let (title, body): (&'static str, Element<'a, Message>) = match page {
         AboutPage::Main | AboutPage::DownloadStats => (
-            CopyText::DownloadStats.get(),
+            CopyText::InstallerDownloads.get(),
             download_stats_page(about.download_stats),
         ),
         AboutPage::Licenses => (localized_copy("Open-source licenses"), licences_page()),
@@ -1113,12 +1109,10 @@ fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message>
         .push(
             Row::new()
                 .push(
-                    design_text::body(localized_copy(
-                        "Public download counts for COINCUBE Desktop releases",
-                    ))
-                    .size(13)
-                    .style(theme::design::text::muted)
-                    .width(Length::Fill),
+                    design_text::body(CopyText::InstallerDownloadsDescription.get())
+                        .size(13)
+                        .style(theme::design::text::muted)
+                        .width(Length::Fill),
                 )
                 .push(refresh)
                 .spacing(16)
@@ -1548,6 +1542,45 @@ mod tests {
             Section::About => CopyText::About.get(),
         };
         section_content_with_title(title, page, model)
+    }
+
+    #[test]
+    fn about_labels_github_installer_downloads() {
+        use crate::app::view::shared::landing::capture;
+
+        let stats = DownloadStats {
+            total: 102,
+            breakdown: Default::default(),
+            last_updated: String::new(),
+        };
+        let points =
+            [("2026-11-16", 93), ("2026-11-30", 94), ("2026-12-16", 102)].map(|(date, count)| {
+                TimeseriesPoint {
+                    date: date.to_owned(),
+                    count,
+                }
+            });
+        let about = About {
+            download_stats: DownloadStatsView {
+                stats: Some(&stats),
+                today: Some(0),
+                timeseries: Some(&points),
+                ..DownloadStatsView::default()
+            },
+            ..About::default()
+        };
+
+        let panel = about_page(AboutPage::DownloadStats, about);
+        let view = capture::inspect_rendered_full_window(
+            "installer-downloads",
+            iced::widget::container(panel).padding(24).into(),
+            (680, 610),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(view.contains("Installer downloads (GitHub)"));
+        assert!(view.contains("TOTAL INSTALLER DOWNLOADS"));
+        assert!(view.contains("102"));
     }
 
     fn renderer() -> iced::Renderer {

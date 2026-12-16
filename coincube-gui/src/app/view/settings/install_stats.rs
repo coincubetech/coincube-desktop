@@ -1,4 +1,4 @@
-use coincube_ui::locale::copy as localized_copy;
+use coincube_ui::locale::{copy as localized_copy, Text as CopyText};
 use coincube_ui::localized_format;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
 use iced::widget::{Column, Row, Space};
@@ -37,7 +37,7 @@ pub fn install_stats_section<'a>(
     let header_row = Row::new()
         .align_y(Alignment::Center)
         .push(super::header(
-            "Download Stats",
+            CopyText::InstallerDownloads.get(),
             SettingsMessage::InstallStatsSection,
         ))
         .push(Space::new().width(Length::Fill))
@@ -84,21 +84,25 @@ pub fn install_stats_section<'a>(
     dashboard(menu, cache, col)
 }
 
-/// Total downloads against the goal, with today's count. Shared by the
-/// Cube settings Stats page and App preferences › About › Download Stats.
+/// Total installer downloads against the goal, with today's count. Shared by
+/// Cube Settings and App Preferences › About.
 pub fn downloads_card<'a, M: 'a>(
     stats: Option<&'a DownloadStats>,
     today_count: Option<u32>,
     loading: bool,
 ) -> Element<'a, M> {
     let today_label = match today_count {
-        Some(n) => format!("+{} downloads today", n),
-        None if loading => "Loading…".to_string(),
+        Some(n) => localized_format!(
+            "+{} installer downloads today",
+            "+{} descargas de instaladores hoy",
+            n
+        ),
+        None if loading => localized_copy("Loading…").to_string(),
         None => "—".to_string(),
     };
 
     let inner = Column::new().spacing(8).push(
-        text("TOTAL DOWNLOADS")
+        text(CopyText::TotalInstallerDownloads.get())
             .size(11)
             .style(theme::text::secondary),
     );
@@ -115,8 +119,8 @@ pub fn downloads_card<'a, M: 'a>(
             .push(text(format_count(total)).size(38).bold())
             .push(
                 text(localized_format!(
-                    "of {} downloads",
-                    "de {} descargas",
+                    "of {} installer downloads",
+                    "de {} descargas de instaladores",
                     format_count(DOWNLOAD_GOAL)
                 ))
                 .size(13)
@@ -126,9 +130,13 @@ pub fn downloads_card<'a, M: 'a>(
             .push(ProgressBar::new(0.0..=1.0, bar_pct))
             .push(
                 Row::new().push(Space::new().width(Length::Fill)).push(
-                    text(format!("{:.2}% of goal", raw_pct * 100.0))
-                        .size(12)
-                        .style(theme::text::secondary),
+                    text(localized_format!(
+                        "{:.2}% of goal",
+                        "{:.2}% del objetivo",
+                        raw_pct * 100.0
+                    ))
+                    .size(12)
+                    .style(theme::text::secondary),
                 ),
             )
     } else {
@@ -156,7 +164,7 @@ pub fn downloads_card<'a, M: 'a>(
         .into()
 }
 
-/// The downloads line chart with its Day/Week/Month/Year selector;
+/// The cumulative installer downloads line chart with its Day/Week/Month/Year selector;
 /// `on_period` builds the message a period button sends.
 pub fn chart_card<'a, M: Clone + 'static>(
     timeseries: Option<&'a [TimeseriesPoint]>,
