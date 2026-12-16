@@ -37,10 +37,9 @@ makepkg -si
 _Skip this section if you are not running Linux or don't plan on using a released binary._
 
 The Linux release binaries are built on GitHub's `ubuntu-latest` runner and link against that
-runner's `glibc`. The oldest `glibc` they run on therefore moves whenever GitHub moves
-`ubuntu-latest` to a newer Ubuntu: v1.1.2 needs `glibc` 2.43 or newer (Ubuntu 26.04 or newer, for
-example; Ubuntu 24.04 and Debian 13 are too old). Check yours with
-`ldd --version`.
+runner's `glibc`, so the oldest `glibc` they run on can move whenever GitHub moves `ubuntu-latest`
+to a newer Ubuntu. v1.1.2 was built on Ubuntu 26.04. Its minimum `glibc` has not been measured,
+and it may not run on older distributions. Check yours with `ldd --version`.
 
 If your system's `glibc` is older, build the project yourself. Instructions are
 [here](BUILD.md).
@@ -51,7 +50,7 @@ COINCUBE Desktop requires macOS 15 (Sequoia) or newer on Apple Silicon or Intel
 Macs. Passkey creation is offered only when the native PRF API is available;
 otherwise, create the Cube with a PIN.
 
-The macOS application is distributed as a codesigned and notarized disk image
+The macOS application is a codesigned and notarized `COINCUBE.app`, distributed in a disk image
 (`coincube-desktop-<version>-<target>.dmg`, one for Apple Silicon and one for Intel). Open the DMG and drag
 `COINCUBE.app` into your Applications folder; because it is notarized, no Gatekeeper override is
 needed.
@@ -217,16 +216,18 @@ on how to recover a Coincube wallet backup with Bitcoin Core 25.0 and above](REC
 
 Every release carries a `SHA256SUMS-<version>.txt` file and its GPG signature, made with the
 COINCUBE release signing key. Checking them proves that the files you downloaded are the ones
-COINCUBE published and were not altered on the way; the procedure is in
+signed with that key (held as a secret of COINCUBE's release workflow) and were not altered on the
+way; the procedure is in
 [`docs/security/VERIFY.md`](security/VERIFY.md).
 
 It does not prove that those files were built from the source code in this repository. **Releases
 are not yet reproducible**: nobody has shown that building a release tag yourself gives the same
 bytes as the published binary, so today you have to trust that COINCUBE built it from that tag. We
-are working on making releases reproducible, Linux first. This section will link to the instructions for
-checking a release once a published release actually matches a rebuild.
+are working on making releases reproducible, Linux first. This section will link to the
+instructions for checking a release once a published release actually matches a rebuild.
 
-The macOS and Windows packages are codesigned, and a rebuild cannot recreate COINCUBE's signature.
+The macOS app and the Windows MSI are codesigned, and a rebuild cannot recreate COINCUBE's
+signature.
 Once those builds are reproducible, the comparison will be made after removing the signature.
 
 Most changes reach `master` through GitHub pull requests, whose merge commits GitHub signs with its

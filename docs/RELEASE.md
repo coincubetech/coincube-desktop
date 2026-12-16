@@ -11,8 +11,8 @@ There is no local release script: every published asset comes out of that workfl
 - Push the tag. GitHub runs the copy of `releases.yml` **in the tagged commit**, and it builds that
   commit, which need not be on `master`: v1.1.2 was tagged on a branch off `master`
   (`codex/qa-windows-stable-112`) that carries the version bump and its own copy of the workflow.
-- The workflow builds the Linux tarball and the two macOS disk images (codesigned and notarized),
-  and the Windows MSI (Authenticode-signed; see [Windows signing acceptance](#windows-signing-acceptance)
+- The workflow builds the Linux tarball, the two macOS disk images (each holding a codesigned,
+  notarized `COINCUBE.app`; the disk images themselves are not signed), and the Windows MSI (Authenticode-signed; see [Windows signing acceptance](#windows-signing-acceptance)
   for the two approvals it waits for).
 - It then writes `SHA256SUMS-<version>.txt` over every asset, signs it with the release key
   (public half in [`docs/security/coincube-release-public.asc`](security/coincube-release-public.asc)),
@@ -20,10 +20,14 @@ There is no local release script: every published asset comes out of that workfl
   list, publishes it, and checks the published release the same way.
 - `master`'s copy publishes as soon as the draft verifies, and marks the release as latest. It
   does not wait for the manual checks below and does not mark a release candidate (`-rc.N`) as a
-  pre-release. The branch v1.1.2 was tagged on kept candidates as draft pre-releases until the
-  checks passed; until `master` does the same, a tag built with `master`'s workflow is public the
-  moment its run finishes, so run the checks on the run's staged `release-*` artifacts before
-  approving its Windows signing jobs.
+  pre-release. The copy on the branch v1.1.2 was tagged on kept candidates as draft pre-releases
+  until the checks passed; it too published stable tags at once.
+- Under `master`'s copy, the only pause before publication is the second Windows approval (MSI
+  signing): publication waits for it. Wait until the Linux and both macOS `release-*` artifacts are
+  uploaded (the Intel macOS leg is the slowest, over an hour on v1.1.2), check them, and install the
+  `windows-unsigned-msi` artifact to check its contents, before approving it. The signed MSI and
+  its publisher can only be checked once the release is public. Rejecting an approval fails the
+  run, and tags cannot be moved or deleted, so a failed check costs that version number.
 - The workflow writes placeholder release notes ("Installers for Windows, macOS and Linux"). Write
   the real notes yourself, in the annotated tag and in the GitHub release body.
 
@@ -38,8 +42,8 @@ the supported signing devices, and run the checks below.
 ## Artifact contents check
 
 Before publishing, confirm each artifact contains **all three** binaries: the GUI,
-`coincube-spark-bridge` and `coincube-mcp`. CI asserts this on
-every build, but a hand-made release does not go through those steps, and nothing else catches it:
+`coincube-spark-bridge` and `coincube-mcp`. CI asserts this on every build; check it by hand too,
+because nothing else catches it:
 a bundle missing `coincube-spark-bridge` signs, notarizes and passes `spctl` exactly like a good
 one — it just has a Spark wallet that never starts. See
 [`SPARK_WALLET.md`](./SPARK_WALLET.md#packaging).
@@ -82,8 +86,7 @@ are built without token access, signed and verified, packaged by
 `cargo wix --no-build`, then the MSI is signed, verified, extracted and checked
 again before companion execution and upload. The complete tagged-release bundle
 waits for this verification job; do not bypass its existing completeness gate to
-publish a partial release. Until Azure onboarding is finished, every tagged
-release therefore fails at the Windows signing gate.
+publish a partial release.
 
 Activation still requires an actual signed build and a clean Windows VM install:
 download through a browser, verify the MSI and installed executable publisher is

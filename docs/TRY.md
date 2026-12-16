@@ -26,8 +26,7 @@ your system to follow the guide if you are running a Linux that isn't Debian- or
 - GUI requirements, see the link to projects below to search for the name of your distribution's packages.
   - [`fontconfig`](https://www.freedesktop.org/wiki/Software/fontconfig/)
   - [Libudev](https://www.freedesktop.org/software/systemd/man/libudev.html)
-- Running a released Linux binary needs a recent `glibc` (v1.1.2 needs 2.43 or newer, such as
-  Ubuntu 26.04; see
+- Running a released Linux binary needs a recent `glibc` (v1.1.2 was built on Ubuntu 26.04; see
   [`USAGE.md`](USAGE.md#a-note-on-linux-binaries-and-glibc-version))
 
 We'll use basic tools which should already be present on your system, such as:
