@@ -116,7 +116,12 @@ jobs:
       # separate target dir, and its dep graph (breez-sdk-spark, alloy) is
       # expensive to build from scratch. Cache it alongside the root
       # one, and key on both locks so a change to either invalidates.
+      #
+      # Not on Linux: the Linux release is built from scratch, so nothing a
+      # previous run left in target/ (restored by the prefix fallback from an
+      # older lock, even) can reach the published binaries.
       - name: Cache Cargo
+        if: matrix.platform != 'linux'
         uses: actions/cache@v5
         with:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
@@ -139,39 +144,46 @@ jobs:
         if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config protobuf-compiler libdbus-1-dev libwebkit2gtk-4.1-dev
 
-      # upload-rust-binary-action built and uploaded exactly one binary and has
-      # no way to carry a second, so the Spark bridge could never have ridden
-      # along with it. Hand-rolled build + archive + upload instead. The asset
-      # name follows the release pattern (coincube-desktop-<version>-<target>.tar.gz — see
-      # docs/security/VERIFY.md); what changes is that the tarball now has a
-      # leading directory holding both binaries.
+      # The build and the archive are scripts so that anyone can run exactly
+      # what this job runs: contrib/release/linux/build.sh pins what it can of
+      # the build (no Breez key, SOURCE_DATE_EPOCH from the tag commit,
+      # CONST_RANDOM_SEED, path remapping, settings from build.env) and
+      # package.sh writes a byte-stable tarball. reproducibility.yml builds
+      # the same way twice and compares.
+      - name: Pin build timestamp (Linux)
+        if: matrix.platform == 'linux'
+        run: echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+
+      # BREEZ_API_KEY is emptied for the compile, and build.sh unsets it too:
+      # the gui reads the key at run time from the breez-api-key file the
+      # package step writes, so no Linux binary carries it.
       - name: Build Linux binaries
         if: matrix.platform == 'linux'
-        run: |
-          cargo build --package coincube-gui --bin coincube --profile minimal --target ${{ matrix.target }} --locked
-          cargo build --package coincube-mcp --features adapter --profile minimal --target ${{ matrix.target }} --locked
-          # The bridge is excluded from the root workspace, so the line above
-          # cannot build it — this is the second half of `make build`.
-          cargo build --manifest-path coincube-spark-bridge/Cargo.toml --profile minimal --target ${{ matrix.target }} --locked
+        env:
+          BREEZ_API_KEY: ""
+        run: contrib/release/linux/build.sh ${{ matrix.target }}
 
-      # Both binaries ship inside one archive, in one directory. Two loose
+      # All binaries ship inside one archive, in one directory. Two loose
       # assets would let a user extract them to different places and reproduce
       # the "Spark is not configured" bug this packaging fixes — the gui only
-      # finds the bridge as a sibling of its own executable.
+      # finds the bridge as a sibling of its own executable, and reads
+      # breez-api-key from beside it too.
       - name: Package Linux archive
         if: matrix.platform == 'linux'
         run: |
           stage=coincube-desktop-${{ env.COINCUBE_VERSION }}-${{ matrix.target }}
-          mkdir -p "$stage"
-          cp target/${{ matrix.target }}/minimal/coincube "$stage/"
-          cp target/${{ matrix.target }}/minimal/coincube-mcp "$stage/"
-          cp coincube-spark-bridge/target/${{ matrix.target }}/minimal/coincube-spark-bridge "$stage/"
-          cp LICENCE README.md "$stage/"
-          tar czf "$stage.tar.gz" "$stage"
+          # Writes breez-api-key from BREEZ_API_KEY, then fails unless that
+          # file is present and non-empty and no other file in the tarball
+          # contains the key (contrib/check_release_key_file.py). A tarball
+          # without the file ships a Spark wallet that reports "not
+          # configured", and no signing or bridge check below would notice.
+          contrib/release/linux/package.sh ${{ matrix.target }} ${{ env.COINCUBE_VERSION }}
           python3 contrib/check_release_tarball.py "$stage.tar.gz" "$stage/coincube-mcp"
 
-          tar tzf "$stage.tar.gz" | grep -q "^$stage/coincube-spark-bridge$" \
-            || { echo "coincube-spark-bridge missing from $stage.tar.gz"; tar tzf "$stage.tar.gz"; exit 1; }
+          for member in coincube coincube-mcp coincube-spark-bridge breez-api-key; do
+            tar tzf "$stage.tar.gz" | grep -qx "$stage/$member" \
+              || { echo "$member missing from $stage.tar.gz"; tar tzf "$stage.tar.gz"; exit 1; }
+          done
 
           # It execs and answers on the protocol — no API key, no mnemonic and
           # no network; stdin EOF ends the run.

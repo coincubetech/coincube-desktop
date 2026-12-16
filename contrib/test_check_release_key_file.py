@@ -1,0 +1,69 @@
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).parent))
+import check_release_key_file as checker  # noqa: E402
+
+SCRIPT = Path(__file__).with_name("check_release_key_file.py")
+STAGE = "coincube-desktop-1.2.0-x86_64-unknown-linux-gnu"
+KEY = "made-up-breez-key-0123456789"
+
+
+def build(directory, members):
+    path = Path(directory) / "release.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(f"{STAGE}/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return path
+
+
+class KeyFileTests(unittest.TestCase):
+    def problems(self, members, key=KEY):
+        with tempfile.TemporaryDirectory() as d:
+            return checker.check(build(d, members), STAGE, key)
+
+    def test_good_tarball_passes(self):
+        self.assertEqual(self.problems({"coincube": b"\x7fELF...", "breez-api-key": (KEY + "\n").encode()}), [])
+
+    def test_missing_file_fails(self):
+        problems = self.problems({"coincube": b"\x7fELF..."})
+        self.assertIn("missing", problems[0])
+
+    def test_empty_or_wrong_file_fails(self):
+        self.assertIn("is empty", self.problems({"breez-api-key": b"\n"})[0])
+        self.assertIn("does not hold", self.problems({"breez-api-key": b"other"})[0])
+
+    def test_key_inside_a_binary_fails(self):
+        binary = b"\x00" * 3 + KEY.encode() + b"\x00"
+        problems = self.problems({"coincube": binary, "breez-api-key": KEY.encode()})
+        self.assertEqual(problems, [f"{STAGE}/coincube contains the Breez API key"])
+
+    def test_key_across_a_chunk_boundary_is_found(self):
+        needle = KEY.encode()
+        data = b"x" * (checker.CHUNK - 5) + needle + b"y"
+        self.assertTrue(checker.contains(io.BytesIO(data), needle))
+        self.assertFalse(checker.contains(io.BytesIO(b"x" * (checker.CHUNK * 2)), needle))
+
+    def test_empty_expected_key_fails(self):
+        self.assertIn("empty", self.problems({"breez-api-key": KEY.encode()}, key="")[0])
+
+    def test_cli_never_prints_the_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            tarball = build(d, {"coincube": KEY.encode(), "breez-api-key": KEY.encode()})
+            result = subprocess.run([sys.executable, str(SCRIPT), str(tarball), STAGE],
+                                    env=dict(os.environ, BREEZ_API_KEY=KEY), capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("contains the Breez API key", result.stderr)
+            self.assertNotIn(KEY, result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

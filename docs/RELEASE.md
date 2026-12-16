@@ -55,11 +55,19 @@ ls "/Volumes/COINCUBE/COINCUBE.app/Contents/MacOS/"        # Coincube + coincube
 codesign --verify --strict "/Volumes/COINCUBE/COINCUBE.app/Contents/MacOS/coincube-spark-bridge"
 
 # Linux
-tar tzf coincube-desktop-<version>-<target>.tar.gz         # coincube + coincube-spark-bridge + coincube-mcp
+tar tzf coincube-desktop-<version>-<target>.tar.gz         # coincube + coincube-spark-bridge + coincube-mcp + breez-api-key
 
 # Windows — after installing
 dir "C:\Program Files\COINCUBE\bin"                      # coincube.exe + coincube-spark-bridge.exe + coincube-mcp.exe
 ```
+
+The Linux tarball also carries `breez-api-key`: its binaries contain no Breez key and read it from
+that file at run time, so a tarball without it has a Spark wallet that reports "not configured".
+The release job checks that the file is present and non-empty and that no binary contains the key
+(`contrib/check_release_key_file.py`). The Linux binaries are built by
+`contrib/release/linux/build.sh` and packaged by `contrib/release/linux/package.sh`; the manual
+**Linux reproducibility check** workflow (`.github/workflows/reproducibility.yml`) builds the same
+way twice and reports what still differs.
 
 Then check the bridge runs, which needs no API key, mnemonic or network:
 
