@@ -1931,13 +1931,13 @@ impl Installer {
     fn create_vault_frame<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
         use crate::home::restore_frame;
         use coincube_ui::{component::text::h2, theme, widget::Container};
-        use iced::Length;
+        use iced::{Alignment, Length};
 
         let (steps, active) = self.create_vault_steps();
-        let column = Column::new()
+        let heading = Column::new()
             .spacing(20)
             .width(Length::Fill)
-            .max_width(960)
+            .max_width(view::FRAMED_STEP_MAX_WIDTH)
             .push(h2(localized_copy(CREATE_VAULT_TITLE)))
             .push_maybe(
                 coincube_ui::worldview_copy::VoiceLine::CreateVault
@@ -1945,13 +1945,25 @@ impl Installer {
                     .map(|line| {
                         coincube_ui::component::text::p2_regular(line).style(theme::text::secondary)
                     }),
-            )
-            .push(restore_frame::stepper(&steps, active))
-            .push(content);
+            );
+        // The step strip can be wider than the 800 px step column (8-step
+        // default, 9-step hardware-key path, or longer translations). Give it
+        // its own centred row across the padded window, wrapping only when
+        // narrower than the strip, while the heading and step share the
+        // centred `FRAMED_STEP_MAX_WIDTH` column.
+        let frame = Column::new()
+            .spacing(20)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .push(heading)
+            .push(restore_frame::wrapping_stepper(&steps, active))
+            .push(
+                Container::new(content)
+                    .width(Length::Fill)
+                    .max_width(view::FRAMED_STEP_MAX_WIDTH),
+            );
         Container::new(iced::widget::scrollable(
-            Container::new(column)
-                .padding([40, 24])
-                .center_x(Length::Fill),
+            Container::new(frame).padding([40, 24]).width(Length::Fill),
         ))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2043,7 +2055,10 @@ impl Installer {
                 .padding([24, 28])
                 // The kit file path's steps each carry their own title.
                 .push((!done && path != RestorePath::KitFile).then(|| h2(path.title())))
-                .push(content),
+                // A step narrower than the region is centred in it, as the
+                // Launcher centres the same path's steps before the installer
+                // takes over: the step does not move when it does.
+                .push(coincube_ui::widget::Container::new(content).center_x(Length::Fill)),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -5140,6 +5155,238 @@ mod create_vault_frame_tests {
         }
     }
 
+    /// The heading and the step share one centred `FRAMED_STEP_MAX_WIDTH`
+    /// column in the window, not narrower and left of it.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn create_vault_step_is_centred_in_the_window() {
+        let _guard = crate::app::session::test_guard();
+        let vault = in_cube(ChainId::Bitcoin);
+        for window in [1100.0_f32, 1440.0, 1920.0] {
+            let node = crate::home::restore_frame::layout_at(vault.view(), window, 900.0).await;
+            let mut frame = iced::advanced::Layout::new(&node);
+            while (frame.bounds().width - window).abs() < 0.5 {
+                frame = frame.children().next().expect("the frame's column");
+            }
+            let mut children = frame.children();
+            let heading = children.next().expect("the heading").bounds();
+            let _stepper = children.next().expect("the stepper");
+            let step_box = children.next().expect("the step container");
+            let step = step_box.children().next().expect("the step").bounds();
+            for (name, bounds) in [("heading", heading), ("step", step)] {
+                assert!(
+                    (bounds.width - view::FRAMED_STEP_MAX_WIDTH).abs() < 0.5,
+                    "{} {}: {:?}",
+                    window,
+                    name,
+                    bounds
+                );
+                assert!(
+                    (bounds.x - (window - bounds.x - bounds.width)).abs() < 1.0,
+                    "{} {}: {:?}",
+                    window,
+                    name,
+                    bounds
+                );
+            }
+            assert!(
+                (step.x - heading.x).abs() < 0.5,
+                "{}: heading {:?} vs step {:?}",
+                window,
+                heading,
+                step
+            );
+        }
+    }
+
+    /// Every Create Vault stepper label renders unclipped inside the padded
+    /// window — on one centred line whenever the window fits the strip, and
+    /// wrapping cleanly when a narrower window does not — across both the
+    /// default 8-step path and the 9-step hardware-key path, in English and
+    /// Spanish.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn create_vault_stepper_is_unclipped_and_centred() {
+        use coincube_ui::locale::{render_in, Language};
+        use iced::advanced::{
+            layout,
+            renderer::Headless,
+            widget::{Id, Operation, Tree},
+            Layout,
+        };
+
+        #[derive(Default)]
+        struct TextBounds(Vec<(String, iced::Rectangle)>);
+        impl Operation for TextBounds {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _: Option<&Id>, bounds: iced::Rectangle, value: &str) {
+                self.0.push((value.to_owned(), bounds));
+            }
+        }
+
+        async fn text_bounds<M>(
+            element: Element<'_, M>,
+            width: f32,
+            height: f32,
+        ) -> Vec<(String, iced::Rectangle)> {
+            for bytes in coincube_ui::font::load() {
+                iced::advanced::graphics::text::font_system()
+                    .write()
+                    .unwrap()
+                    .load_font(bytes);
+            }
+            let renderer = <iced::Renderer as Headless>::new(
+                coincube_ui::font::REGULAR,
+                iced::Pixels(14.0),
+                Some("tiny-skia"),
+            )
+            .await
+            .expect("software renderer");
+            let mut element = element;
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, height)),
+            );
+            let mut found = TextBounds::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+            found.0
+        }
+
+        const HORIZONTAL_PADDING: f32 = 24.0;
+
+        let _guard = crate::app::session::test_guard();
+        for language in [Language::English, Language::Spanish] {
+            for hw in [false, true] {
+                let mut vault = in_cube(ChainId::Bitcoin);
+                vault.context.hw_is_used = hw;
+                let (steps, active) = render_in(language, || vault.create_vault_steps());
+                let expected_labels: Vec<String> = render_in(language, || {
+                    steps
+                        .iter()
+                        .map(|label| localized_copy(label).to_owned())
+                        .collect()
+                });
+                let unconstrained = text_bounds(
+                    render_in(language, || {
+                        crate::home::restore_frame::stepper::<Message>(&steps, active)
+                    }),
+                    2000.0,
+                    900.0,
+                )
+                .await;
+                let raw_node = crate::home::restore_frame::layout_at(
+                    render_in(language, || {
+                        crate::home::restore_frame::stepper::<Message>(&steps, active)
+                    }),
+                    2000.0,
+                    900.0,
+                )
+                .await;
+                let raw_width = Layout::new(&raw_node).bounds().width;
+
+                let intrinsic_label_widths: Vec<f32> = expected_labels
+                    .iter()
+                    .map(|expected| {
+                        unconstrained
+                            .iter()
+                            .find(|(text, _)| text == expected)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "missing unconstrained label {:?} in {:?}",
+                                    expected, unconstrained
+                                )
+                            })
+                            .1
+                            .width
+                    })
+                    .collect();
+
+                for window in [1024.0_f32, 1100.0, 1440.0, 1920.0] {
+                    let scenario = format!("{:?} hw={} window={}", language, hw, window);
+                    let rendered =
+                        text_bounds(render_in(language, || vault.view()), window, 900.0).await;
+
+                    // Locate the stepper labels in order after the "Create Vault"
+                    // heading (the heading itself contains "Vault", so skip past it).
+                    let title = render_in(language, || localized_copy(CREATE_VAULT_TITLE));
+                    let after_title = rendered
+                        .iter()
+                        .position(|(text, _)| text == title)
+                        .expect("Create Vault heading")
+                        + 1;
+                    let mut cursor = after_title;
+                    let mut label_boxes = Vec::with_capacity(expected_labels.len());
+                    for (idx, expected) in expected_labels.iter().enumerate() {
+                        let rel = rendered[cursor..]
+                            .iter()
+                            .position(|(text, _)| text == expected)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{}: missing label {:?} in {:?}",
+                                    scenario, expected, rendered
+                                )
+                            });
+                        let bounds = rendered[cursor + rel].1;
+                        cursor += rel + 1;
+                        assert!(
+                            (bounds.width - intrinsic_label_widths[idx]).abs() < 1.0,
+                            "{}: label {:?} clipped: rendered {:?}, intrinsic width {:.1}",
+                            scenario,
+                            expected,
+                            bounds,
+                            intrinsic_label_widths[idx]
+                        );
+                        assert!(
+                            bounds.x - 37.0 >= HORIZONTAL_PADDING - 0.5
+                                && bounds.x + bounds.width <= window - HORIZONTAL_PADDING + 0.5,
+                            "{}: label {:?} at {:?} leaves padded bounds",
+                            scenario,
+                            expected,
+                            bounds
+                        );
+                        label_boxes.push(bounds);
+                    }
+
+                    // Locate the first step's circle ("1") to measure the strip's
+                    // true left edge (the circle sits 24 + 13 = 37 px left of the
+                    // first label).
+                    let first_label = label_boxes.first().unwrap();
+                    let last_label = label_boxes.last().unwrap();
+                    if raw_width <= window - 2.0 * HORIZONTAL_PADDING {
+                        for bounds in &label_boxes {
+                            assert!(
+                                (bounds.y - first_label.y).abs() < 1.0,
+                                "{}: stepper wrapped unexpectedly when raw width {:.1} fits {:.1}: {:?}",
+                                scenario,
+                                raw_width,
+                                window - 2.0 * HORIZONTAL_PADDING,
+                                label_boxes
+                            );
+                        }
+                        let left_edge = first_label.x - 37.0;
+                        let right_edge = last_label.x + last_label.width;
+                        let left_margin = left_edge;
+                        let right_margin = window - right_edge;
+                        assert!(
+                            (left_margin - right_margin).abs() < 2.0,
+                            "{}: stepper not centred (left={:.1}, right={:.1}, raw_w={:.1})",
+                            scenario,
+                            left_margin,
+                            right_margin,
+                            raw_width
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // Serialize the process-global authenticated fixture through async rendering.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
@@ -5572,6 +5819,32 @@ mod kit_file_restore_flow_tests {
 
     fn installer(root: &CoincubeDirectory, kit: KitFileSource) -> Installer {
         installer_on(root, fixtures::CHAIN, kit)
+    }
+
+    /// The kit file's steps are narrower than the sheet's region. They sit in
+    /// its centre, where the Launcher draws the same path's first step.
+    #[tokio::test]
+    async fn a_step_narrower_than_the_region_is_centred_in_it() {
+        fn narrow<'a>(
+            layout: iced::advanced::Layout<'a>,
+            parent: iced::Rectangle,
+        ) -> Option<(iced::Rectangle, iced::Rectangle)> {
+            let bounds = layout.bounds();
+            if (bounds.width - 640.0).abs() < 0.5 {
+                return Some((bounds, parent));
+            }
+            layout.children().find_map(|child| narrow(child, bounds))
+        }
+        let root = root("centred");
+        let installer = installer(&root, fixtures::kit_source(fixtures::here(), true));
+        let node = crate::home::restore_frame::layout_at(installer.view(), 1440.0, 900.0).await;
+        let layout = iced::advanced::Layout::new(&node);
+        let (step, region) = narrow(layout, layout.bounds()).expect("the 640px step column");
+        assert!(region.width > step.width + 1.0, "{:?}", region);
+        let left = step.x - region.x;
+        let right = region.x + region.width - step.x - step.width;
+        assert!((left - right).abs() < 1.0, "{:?} in {:?}", step, region);
+        std::fs::remove_dir_all(root.path()).ok();
     }
 
     fn installer_on(root: &CoincubeDirectory, chain: ChainId, kit: KitFileSource) -> Installer {

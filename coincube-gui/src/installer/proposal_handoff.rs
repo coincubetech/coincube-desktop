@@ -10,7 +10,7 @@ use coincube_ui::{
     widget::Element,
 };
 use iced::{
-    widget::{column, row, scrollable},
+    widget::{column, container, row, scrollable},
     Length,
 };
 use std::sync::Arc;
@@ -113,7 +113,11 @@ impl Step for ProposalHandoff {
         .spacing(16)
         .padding(24)
         .max_width(980);
-        scrollable(content).id(SCROLL_ID).into()
+        // Centred: on a window wider than the column it would otherwise sit
+        // against the left edge.
+        scrollable(container(content).center_x(Length::Fill))
+            .id(SCROLL_ID)
+            .into()
     }
 }
 
@@ -151,6 +155,45 @@ mod tests {
                 self.focus.push(id.clone());
                 self.focus_bounds.push((id.clone(), bounds));
             }
+        }
+    }
+
+    /// The handoff is one column, centred in a window wider than it.
+    #[test]
+    fn proposal_handoff_is_centred_in_a_wide_window() {
+        let _guard = crate::app::session::test_guard();
+        let dir = TestDir::new();
+        let (mut ctx, session) = fixture(dir.path());
+        let hws = crate::hw::HardwareWallets::new(
+            crate::dir::CoincubeDirectory::new(dir.path().to_owned()),
+            Network::Regtest,
+        );
+        let mut step = ProposalHandoff::new(session);
+        assert!(step.apply(&mut ctx));
+        for window in [1440.0_f32, 1920.0] {
+            // `block_on` keeps `test_guard` off an await point.
+            let node = iced::futures::executor::block_on(crate::home::restore_frame::layout_at(
+                step.view(&hws, (0, 8)),
+                window,
+                900.0,
+            ));
+            let mut column = iced::advanced::Layout::new(&node);
+            while (column.bounds().width - window).abs() < 0.5 {
+                column = column.children().next().expect("the handoff's column");
+            }
+            let bounds = column.bounds();
+            assert!(
+                (bounds.width - 980.0).abs() < 0.5,
+                "{}: {:?}",
+                window,
+                bounds
+            );
+            assert!(
+                (bounds.x - (window - bounds.x - bounds.width)).abs() < 1.0,
+                "{}: {:?}",
+                window,
+                bounds
+            );
         }
     }
 

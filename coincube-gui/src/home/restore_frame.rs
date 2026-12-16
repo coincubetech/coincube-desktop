@@ -27,45 +27,61 @@ pub(crate) fn import_steps() -> &'static [&'static str] {
     &["Cube", "Backup", "Source", "Keys", "Review", "Scan", "Done"]
 }
 
+fn stepper_row<'a, M: 'a>(steps: &[&'static str], active: usize) -> Row<'a, M> {
+    steps.iter().enumerate().fold(
+        Row::new().spacing(10).align_y(Alignment::Center),
+        |row, (index, label)| {
+            let current = index == active;
+            let done = index < active;
+            let number = step_number(index, current, done);
+            let step = Row::new()
+                .spacing(13)
+                .align_y(Alignment::Center)
+                .push(number)
+                .push(
+                    p2_regular(localized_copy(label))
+                        .size(13)
+                        .style(move |theme| {
+                            if current || done {
+                                theme::text::primary(theme)
+                            } else {
+                                theme::text::secondary(theme)
+                            }
+                        }),
+                );
+            if index + 1 < steps.len() {
+                row.push(
+                    Row::new()
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .push(step)
+                        .push(rule(20.0, 1.0)),
+                )
+            } else {
+                row.push(step)
+            }
+        },
+    )
+}
+
 /// The step strip (P-Restore `.steps`): 24px numbered circles with the
 /// label 13px to their right, joined by 20px rules. The current step is
 /// ringed in accent on the selected fill; a completed one is ringed good and
 /// shows a check in place of its number; a step ahead is ringed in line ink
 /// with a muted label.
 pub(crate) fn stepper<'a, M: 'a>(steps: &[&'static str], active: usize) -> Element<'a, M> {
-    steps
-        .iter()
-        .enumerate()
-        .fold(
-            Row::new().spacing(10).align_y(Alignment::Center),
-            |row, (index, label)| {
-                let current = index == active;
-                let done = index < active;
-                let number = step_number(index, current, done);
-                let row = row.push(
-                    Row::new()
-                        .spacing(13)
-                        .align_y(Alignment::Center)
-                        .push(number)
-                        .push(
-                            p2_regular(localized_copy(label))
-                                .size(13)
-                                .style(move |theme| {
-                                    if current || done {
-                                        theme::text::primary(theme)
-                                    } else {
-                                        theme::text::secondary(theme)
-                                    }
-                                }),
-                        ),
-                );
-                if index + 1 < steps.len() {
-                    row.push(rule(20.0, 1.0))
-                } else {
-                    row
-                }
-            },
-        )
+    stepper_row(steps, active).into()
+}
+
+/// Same strip as [`stepper`], wrapping onto centred lines when the available
+/// width is narrower than the full row (for example Create Vault's 8- or
+/// 9-step strip in a narrow window or longer translation). Each step keeps
+/// its trailing rule attached so a wrapped line never starts with a bare rule.
+pub(crate) fn wrapping_stepper<'a, M: 'a>(steps: &[&'static str], active: usize) -> Element<'a, M> {
+    stepper_row(steps, active)
+        .wrap()
+        .vertical_spacing(10)
+        .align_x(iced::alignment::Horizontal::Center)
         .into()
 }
 
@@ -787,6 +803,38 @@ pub(crate) async fn rendered_bounds<M>(
         .as_widget_mut()
         .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
     find.1
+}
+
+/// A view's layout in a `width`×`height` window, for tests that measure
+/// where its parts land.
+#[cfg(test)]
+pub(crate) async fn layout_at<M>(
+    element: Element<'_, M>,
+    width: f32,
+    height: f32,
+) -> iced::advanced::layout::Node {
+    use iced::advanced::{layout, renderer::Headless, widget::Tree};
+
+    for bytes in coincube_ui::font::load() {
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(bytes);
+    }
+    let renderer = <iced::Renderer as Headless>::new(
+        coincube_ui::font::REGULAR,
+        iced::Pixels(14.0),
+        Some("tiny-skia"),
+    )
+    .await
+    .expect("software renderer");
+    let mut element = element;
+    let mut tree = Tree::new(element.as_widget());
+    element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, height)),
+    )
 }
 
 /// Every text a view lays out at 1440×900, in tree order.
