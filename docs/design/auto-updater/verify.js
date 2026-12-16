@@ -292,6 +292,52 @@ check('a hung background check from a security failure returns to it silently', 
   const b = step(M.reach('verify-failed', 'signature'), 'tick', 24 * 3600000).ctx;
   eq(step(b, 'tick', 20000).ctx.state, 'verify-failed');
 });
+check('a manual timeout when the background check is also due keeps Try again', () => {
+  const m = drive(fresh(), [['tick', 40000], ['checkNow']]).ctx;
+  eq(m.state, 'checking-manual');
+  const r = step(m, 'tick', 20000);
+  eq(r.ctx.state, 'check-offline', 'at 20 s'); eq(r.effects, ['check:timeout'], 'no second request');
+  const A = about(r.ctx);
+  ok(A.includes('>Try again<') && !A.includes('Checking for updates…'), 'About offers Try again');
+  eq(r.ctx.nextBackgroundAt, 60000 + 24 * 3600000, 'background check moved a day out');
+  eq(step(r.ctx, 'tick', 24 * 3600000 - 1).ctx.state, 'check-offline', 'before the day is up');
+  eq(drive(r.ctx, [['tick', 24 * 3600000]]).ctx.state, 'checking-background', 'next daily check');
+});
+check('daily checks keep running after a successful update', () => {
+  const u = M.reach('updated');
+  eq(step(u, 'tick', 59999).ctx.state, 'updated', 'before the startup delay');
+  const b = step(u, 'tick', 60000);
+  eq(b.ctx.state, 'checking-background', 'startup check on the new version'); ok(b.effects.includes('network:check'), 'request');
+  refused(b.ctx, 'serverReply', 'newer');
+  const o = step(b.ctx, 'serverReply', 'offline').ctx;
+  eq(o.state, 'updated', 'silent failure keeps the updated state');
+  const d = step(o, 'tick', 24 * 3600000).ctx;
+  eq(d.state, 'checking-background', 'daily check after a failure');
+  const s = step(d, 'serverReply', 'same').ctx;
+  eq(s.state, 'up-to-date');
+  const n = drive(s, [['publishRelease', '1.2.0'], ['tick', 24 * 3600000], ['serverReply', 'newer']]).ctx;
+  eq(n.state, 'available'); eq(n.offered, '1.2.0', 'offered');
+  ok(chipButton(launcher(n)).includes('COINCUBE 1.2.0') && about(n).includes('You have 1.1.0'), 'copy names the new versions');
+});
+check('a dismissed package-managed update returns when a newer release appears', () => {
+  const c = step(M.reach('read-only-install', 'linux-pkg'), 'remindLater').ctx;
+  const r = drive(c, [['tick', 7 * 24 * 3600000], ['launch'], ['tick', 60000]]);
+  eq(r.ctx.state, 'checking-background', 'startup check after relaunch'); ok(r.effects.includes('network:check'), 'request');
+  const same = step(r.ctx, 'serverReply', 'newer').ctx;
+  eq(same.state, 'read-only-install'); eq(chipButton(launcher(same)), null, 'same version stays dismissed');
+  const t = drive(same, [['publishRelease', '1.2.0'], ['tick', 24 * 3600000]]);
+  eq(t.ctx.state, 'checking-background', 'daily check from read-only-install');
+  const n = step(t.ctx, 'serverReply', 'newer').ctx;
+  eq(n.state, 'read-only-install'); eq(n.offered, '1.2.0', 'offered');
+  ok(chipButton(launcher(n)).includes('>Update available<') && chipButton(launcher(n)).includes('COINCUBE 1.2.0'), 'chip returns for 1.2.0');
+  ok(!actionsOf(M.view(n)).some((a) => a.event === 'download'), 'still no download');
+});
+check('a manual check works from a read-only install', () => {
+  const c = step(M.reach('read-only-install', 'mac-dmg'), 'checkNow').ctx;
+  eq(c.state, 'checking-manual');
+  eq(step(c, 'serverReply', 'newer').ctx.state, 'read-only-install');
+  eq(step(c, 'serverReply', 'offline').ctx.state, 'check-offline');
+});
 check('automatic checks off: no background check ever, manual check still works', () => {
   const r = drive(fresh(), [['setAutoCheck', false], ['tick', 3 * 24 * 3600000]]);
   eq(r.ctx.state, 'auto-check-off');

@@ -651,12 +651,14 @@ table.copy code{font-size:12px}
     var STATES = {};
     F.states.forEach(function (s) { STATES[s.id] = s; });
     var D = F.defaults;
-    var IDLE = ['up-to-date', 'auto-check-off', 'check-offline', 'updated'];
+    var IDLE = ['up-to-date', 'auto-check-off', 'check-offline', 'updated', 'read-only-install'];
+    /* States the daily background check runs from (automatic checks on). */
+    var SCHEDULED = ['up-to-date', 'check-offline', 'verify-failed', 'read-only-install', 'updated'];
 
     function initial(over) {
       return Object.assign({
         state: 'up-to-date', prev: null, platform: 'mac', install: 'writable', autoCheck: D.autoCheck,
-        installed: F.versions.installed, offered: null, now: 0, lastCheck: 0,
+        installed: F.versions.installed, latest: F.release.version, offered: null, now: 0, lastCheck: 0,
         checkMode: null, checkStartedAt: null, nextBackgroundAt: D.startupDelaySec * 1000,
         dismissedUntil: null, dismissedVersion: null,
         pct: 0, partial: false, file: false, failKind: null, retriesUsed: 0,
@@ -689,7 +691,11 @@ table.copy code{font-size:12px}
         if (!(ms > 0)) return 'tick needs a positive duration';
         c.now += ms;
         if (c.state === 'checking-manual' && c.now - c.checkStartedAt >= D.manualTimeoutSec * 1000) {
-          c.state = 'check-offline'; c.checkMode = null; fx.push('check:timeout');
+          /* A timed-out manual check counts as this round's check: show Try again and
+             push the next background check a day out instead of starting one now. */
+          c.state = 'check-offline'; c.checkMode = null; c.checkStartedAt = null;
+          c.nextBackgroundAt = c.now + D.intervalHours * 3600000; fx.push('check:timeout');
+          return;
         }
         if (c.state === 'checking-background' && c.now - c.checkStartedAt >= D.backgroundTimeoutSec * 1000) {
           /* A hung background check gives up silently, like any other background failure. */
@@ -699,7 +705,7 @@ table.copy code{font-size:12px}
         if (c.state === 'remind-later' && c.now >= c.dismissedUntil) {
           c.state = 'available'; c.dismissedUntil = null; fx.push('announce:polite:Update available');
         }
-        if (c.autoCheck && (c.state === 'up-to-date' || c.state === 'check-offline' || c.state === 'verify-failed') && c.now >= c.nextBackgroundAt) {
+        if (c.autoCheck && SCHEDULED.indexOf(c.state) >= 0 && c.now >= c.nextBackgroundAt) {
           c.prev = c.state; c.state = 'checking-background'; c.checkMode = 'background'; c.checkStartedAt = c.now;
           fx.push('network:check');
         }
@@ -707,11 +713,12 @@ table.copy code{font-size:12px}
       serverReply: function (c, r, fx) {
         if (c.state !== 'checking-manual' && c.state !== 'checking-background') return 'no check running';
         if (['newer', 'same', 'offline'].indexOf(r) < 0) return 'unknown reply ' + r;
+        if (r === 'newer' && c.latest === c.installed) return 'the server has nothing newer than ' + c.installed;
         var manual = c.checkMode === 'manual';
         c.checkMode = null; c.nextBackgroundAt = c.now + D.intervalHours * 3600000;
         if (r !== 'offline') { c.failKind = null; c.retriesUsed = 0; } /* a fresh manifest replaces a failed one */
         if (r === 'newer') {
-          c.lastCheck = c.now; c.offered = F.release.version;
+          c.lastCheck = c.now; c.offered = c.latest;
           c.state = c.install === 'writable' ? 'available' : 'read-only-install';
           if (!chipHidden(c)) fx.push('announce:polite:Update available');
         } else if (r === 'same') {
@@ -721,6 +728,12 @@ table.copy code{font-size:12px}
         } else {
           c.state = c.prev || idleAfterCheck(c); /* silent: Last checked unchanged */
         }
+      },
+      publishRelease: function (c, v) {
+        /* Simulated server side: a newer signed release appears. The app learns of it only through a check. */
+        if (typeof v !== 'string' || !/^\d+\.\d+\.\d+$/.test(v)) return 'publishRelease needs a version like 1.2.0';
+        if (v === c.latest) return v + ' is already the latest release';
+        c.latest = v;
       },
       setAutoCheck: function (c, v) {
         if (typeof v !== 'boolean') return 'setAutoCheck needs true or false';
@@ -818,6 +831,7 @@ table.copy code{font-size:12px}
         if (r === 'declined' && c.platform !== 'win') return 'only the Windows installer prompts';
         if (r === 'ok') {
           c.installed = c.offered; c.offered = null; c.file = false; c.state = 'updated'; c.toast = true;
+          c.nextBackgroundAt = c.now + D.startupDelaySec * 1000; /* the new version starts its own schedule */
         } else if (r === 'failed' || r === 'declined') {
           c.state = 'install-rolled-back'; c.rollback = r;
         } else return 'unknown install result ' + r;
@@ -920,7 +934,7 @@ table.copy code{font-size:12px}
     function tokens(c) {
       var size = F.platforms[c.platform].sizeMB;
       return {
-        new: F.release.version, cur: F.versions.installed, date: F.release.date,
+        new: c.offered || c.latest, cur: c.installed, date: F.release.date,
         size: size.toFixed(1) + ' MB', got: (size * c.pct / 100).toFixed(1) + ' MB', pct: String(c.pct)
       };
     }
@@ -1104,7 +1118,7 @@ table.copy code{font-size:12px}
 
   var SIM = [
     ['checkNow'], ['tick', 60000, 'tick 60 s'], ['tick', 20000, 'tick 20 s'], ['tick', 86400000, 'tick 24 h'],
-    ['serverReply', 'newer'], ['serverReply', 'same'], ['serverReply', 'offline'],
+    ['serverReply', 'newer'], ['serverReply', 'same'], ['serverReply', 'offline'], ['publishRelease', '1.2.0', 'server publishes 1.2.0'],
     ['setAutoCheck', false], ['setAutoCheck', true], ['remindLater'], ['download'], ['progress', 42], ['progress', 87],
     ['connectionLost'], ['resume'], ['cancel'], ['downloadComplete'],
     ['verifyResult', 'pass'], ['verifyResult', 'signature'], ['verifyResult', 'checksum'], ['downloadAgain'],

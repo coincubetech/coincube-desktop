@@ -223,9 +223,10 @@ Events and the states they apply in:
 
 | Event | From | To |
 | --- | --- | --- |
-| `checkNow` | up-to-date, auto-check-off, check-offline, updated, checking-background | checking-manual |
-| `tick` (time passes) | checking-manual ≥ 20 s / checking-background ≥ 20 s / remind-later ≥ 24 h / up-to-date, check-offline or verify-failed with automatic checks on and the background check due | check-offline / the previous state, silently, next check a day later / available / checking-background |
-| `serverReply` newer · same · offline | checking-* | available or read-only-install · up-to-date or auto-check-off · check-offline (manual) or the previous state, silently (background) |
+| `checkNow` | up-to-date, auto-check-off, check-offline, updated, read-only-install, checking-background | checking-manual |
+| `tick` (time passes) | checking-manual ≥ 20 s / checking-background ≥ 20 s / remind-later ≥ 24 h / up-to-date, check-offline, verify-failed, read-only-install or updated with automatic checks on and the background check due | check-offline, next background check a day later and none started in the same tick / the previous state, silently, next check a day later / available / checking-background |
+| `serverReply` newer · same · offline | checking-* | available or read-only-install · up-to-date or auto-check-off · check-offline (manual) or the previous state, silently (background). "newer" is refused when the server's latest release is the installed version |
+| `publishRelease` (simulated server side) | any | no state change; the next check offers that version, so a chip dismissed for an older version comes back |
 | `setAutoCheck` | any | toggles up-to-date ↔ auto-check-off; cancels a running background check |
 | `remindLater` (Not now) | available / read-only-install | remind-later / chip hidden until a newer version |
 | `download` | available, remind-later (writable installs only) | downloading |
@@ -361,7 +362,12 @@ They are the `defaults` in the mock's fixtures.
 
 Background schedule: one check 60 seconds after launch, then once every 24
 hours while the app is open. A background check with no answer in 20 seconds
-gives up silently, like any other background failure. Remind later: 24 hours or the next launch.
+gives up silently, like any other background failure. A manual check that
+times out counts as that round's check: About shows Try again and the next
+background check moves a day out. The schedule keeps running in the
+read-only or package-managed state (so a dismissed chip returns when a newer
+release appears) and after a successful update (the new version checks 60
+seconds after it opens, then daily). Remind later: 24 hours or the next launch.
 
 ## Open questions
 
