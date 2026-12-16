@@ -897,7 +897,10 @@ mod chain_tests {
         let daemon: Arc<dyn Daemon + Sync + Send> = Arc::new(
             crate::daemon::client::Coincubed::new(crate::utils::mock::Daemon::new(vec![]).run()),
         );
-        let cache = Cache::default();
+        let cache = Cache {
+            sidebar_connect_signed_in: true,
+            ..Cache::default()
+        };
         let menu = Menu::Vault(VaultSubMenu::Settings(Some(SettingsOption::Wallet)));
         let draw = |state: &WalletSettingsState| {
             capture::inspect(
@@ -938,9 +941,25 @@ mod chain_tests {
             for hidden in ["Quantum readiness", "Script type", OFF_CHAIN_STATUS] {
                 assert!(!shown.contains(hidden), "{hidden} shown with the flag off");
             }
+            let legacy = WalletSettingsState::new(
+                dir.clone(),
+                Arc::new(crate::app::state::vault::quantum_readiness::tests::vault(
+                    true,
+                )),
+                Arc::new(Config::new(false)),
+            );
+            assert!(!draw(&legacy).contains("Create a P2WSH Vault…"));
         }
 
         let _on = quantum_hardening(true);
+        let legacy = WalletSettingsState::new(
+            dir.clone(),
+            Arc::new(crate::app::state::vault::quantum_readiness::tests::vault(
+                true,
+            )),
+            Arc::new(Config::new(false)),
+        );
+        assert!(draw(&legacy).contains("Create a P2WSH Vault…"));
         let mut state =
             WalletSettingsState::new(dir.clone(), wallet.clone(), Arc::new(Config::new(false)));
         let loading = draw(&state);

@@ -504,6 +504,12 @@ impl DefineSpend {
                 }
                 self.is_user_coin_selection = true;
                 self.coins_shown = true;
+                // A preview scheduled when leaving review must not replace
+                // this new selection. Prepare again with the same recipients.
+                self.redraft_seq = next_redraft_seq();
+                self.draft_pending = false;
+                self.check_valid();
+                return self.prepare_spend(daemon);
             }
             view::CreateSpendMessage::SendMaxToRecipient(i) => self.toggle_send_max(i),
             _ => {}
@@ -625,6 +631,10 @@ impl DefineSpend {
                     .expect("validated recovery address"),
             )
         });
+        let fresh_receive = crate::feature_flags::quantum_hardening_enabled()
+            && self.wallet.supports_inheritance()
+            && self.recipients.is_empty()
+            && recovery.is_none();
         Task::perform(
             async move {
                 let prepare = async {
@@ -635,8 +645,13 @@ impl DefineSpend {
                             .map(|psbt| (psbt, vec![]))
                             .map_err(Error::from)
                     } else {
+                        let destination = if fresh_receive {
+                            Some(daemon.get_new_address().await?.address.into_unchecked())
+                        } else {
+                            None
+                        };
                         daemon
-                            .create_spend_tx(&inputs, &outputs, feerate_vb, None)
+                            .create_spend_tx(&inputs, &outputs, feerate_vb, destination)
                             .await
                             .map_err(Error::from)
                             .and_then(|result| match result {
@@ -2221,9 +2236,9 @@ impl Step for SaveSpend {
             },
             draft.explicit_coin_control,
         );
-        if let Some(gate) = &self.residual {
-            warnings.retain(|warning| *warning != gate.raw);
-        }
+        // This warning belongs exclusively to the feature-gated coin-control
+        // banner. Never leak it through the ordinary warning notice when off.
+        warnings.retain(|warning| super::residual::parse(warning).is_none());
         let mut tx = SpendTx::new(
             None,
             psbt,
@@ -4671,13 +4686,17 @@ mod tests {
     }
 
     #[test]
-    fn spend_residual_exposed_review_hidden_when_disabled_or_automatic() {
+    fn quantum_readiness_spend_residual_exposed_review_hidden_when_disabled_or_automatic() {
         {
             let _off = crate::feature_flags::test_override::quantum_hardening(false);
             let (mut review, _, _) = residual_review(true);
             assert!(review.residual_gate().is_none());
             let (_, warnings) = review.spend.as_ref().unwrap();
-            assert_eq!(warnings.len(), 2, "today's plain warning list, unchanged");
+            assert_eq!(
+                warnings,
+                &["Another warning".to_string()],
+                "the disabled feature must not leak through the plain warning notice"
+            );
             assert!(review
                 .update_residual_gate(&spend_message(view::SpendTxMessage::Save))
                 .is_none());
@@ -4687,6 +4706,10 @@ mod tests {
         assert!(
             review.residual_gate().is_none(),
             "Automatic selection is never gated"
+        );
+        assert_eq!(
+            review.spend.as_ref().unwrap().1,
+            ["Another warning".to_string()]
         );
     }
 
@@ -4723,5 +4746,119 @@ mod tests {
         let mut draft = TransactionDraft::new(Network::Bitcoin, None);
         state.apply(&mut draft);
         assert!(draft.explicit_coin_control);
+    }
+
+    #[test]
+    fn spend_residual_exposed_save_control_and_saved_proposal() {
+        use crate::app::view::shared::landing::capture;
+        let _on = crate::feature_flags::test_override::quantum_hardening(true);
+        let (mut review, _, _) = residual_review(true);
+        let cache = Cache::default();
+        let menu = Menu::Vault(crate::app::menu::VaultSubMenu::Send);
+        let draw = |review: &SaveSpend| {
+            capture::inspect(
+                "residual-review",
+                review.view(&menu, &cache),
+                (1440, 1200),
+                "dark",
+                coincube_ui::theme::Theme::dark(),
+            )
+        };
+        let blocked = draw(&review);
+        assert!(blocked.contains("Confirm the warning above to save."));
+        let messages = capture::click_text(review.view(&menu, &cache), "Save", 0, (1440, 1200));
+        assert!(!messages
+            .iter()
+            .any(|m| matches!(m, view::Message::Spend(view::SpendTxMessage::Save))));
+        drop(review.update_residual_gate(&spend_message(
+            view::SpendTxMessage::ConfirmResidualExposed(true),
+        )));
+        assert!(!draw(&review).contains("Confirm the warning above to save."));
+        let messages = capture::click_text(review.view(&menu, &cache), "Save", 0, (1440, 1200));
+        assert!(messages
+            .iter()
+            .any(|m| matches!(m, view::Message::Spend(view::SpendTxMessage::Save))));
+        review.spend.as_mut().unwrap().0.saved = true;
+        assert!(!draw(&review).contains("Leave these 2 coins"));
+    }
+
+    #[tokio::test]
+    async fn quantum_readiness_sweep_prepares_to_fresh_receive_address() {
+        use iced::futures::StreamExt;
+        use serde_json::json;
+        let _on = crate::feature_flags::test_override::quantum_hardening(true);
+        let wallet = wallet();
+        let coins = vec![coin(1, 50_000, Some(90)), coin(2, 20_000, Some(90))];
+        let address = wallet
+            .main_descriptor
+            .receive_descriptor()
+            .derive(42)
+            .unwrap()
+            .address(Network::Bitcoin)
+            .unwrap();
+        let mut prepared = prepared_outputs(&[49_000]);
+        prepared.unsigned_tx.output[0].script_pubkey = address.script_pubkey();
+        let client = crate::utils::mock::Daemon::new(vec![
+            (Some(json!({"method": "getnewaddress", "params": null})), Ok(json!({"address": address, "derivation_index": 42}))),
+            (Some(json!({"method": "createspend", "params": [{}, [coins[0].outpoint], 1, address]})),
+             Ok(json!({"psbt": prepared.to_string(), "warnings": []}))),
+        ]).run();
+        let daemon = Arc::new(crate::daemon::client::Coincubed::new(client));
+        let mut state = DefineSpend::new(
+            Network::Bitcoin,
+            wallet,
+            &coins,
+            100,
+            None,
+            true,
+            Amount::from_sat(70_000),
+            Amount::ZERO,
+            SyncStatus::Synced,
+            BitcoinDisplayUnit::Sats,
+        )
+        .with_preselected_coins(&[coins[0].outpoint])
+        .self_send();
+        state.feerate = form::Value {
+            value: "1".into(),
+            valid: true,
+            warning: None,
+        };
+        let mut stream = iced_runtime::task::into_stream(state.prepare_spend(daemon)).unwrap();
+        let Some(iced_runtime::Action::Output(Message::VaultSpendPrepared { result, .. })) =
+            stream.next().await
+        else {
+            panic!("the sweep must reach review");
+        };
+        let (psbt, _) = result.unwrap();
+        assert_eq!(
+            psbt.unsigned_tx.output[0].script_pubkey,
+            address.script_pubkey()
+        );
+    }
+
+    #[tokio::test]
+    async fn quantum_readiness_spend_residual_exposed_add_coins_rebuilds_review_without_changing_recipient(
+    ) {
+        let daemon = Arc::new(crate::daemon::client::Coincubed::new(
+            crate::utils::mock::Daemon::new(vec![]).run(),
+        ));
+        let mut state = branta_form();
+        state.coins.push((coin(2, 20_000, Some(90)), false));
+        let before = state.recipients[0].destination().unwrap();
+        let task = state.update(
+            daemon,
+            &Cache::default(),
+            Message::View(view::Message::CreateSpend(
+                view::CreateSpendMessage::AddCoins(vec![outpoint(2)]),
+            )),
+        );
+        assert!(
+            state.generating,
+            "Add these coins too must prepare the updated review"
+        );
+        assert!(task.units() > 0);
+        assert_eq!(state.recipients[0].destination().unwrap(), before);
+        assert_eq!(state.recipients[0].amount().unwrap(), 1_000);
+        assert!(state.coins.iter().all(|(_, selected)| *selected));
     }
 }

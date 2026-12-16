@@ -1082,7 +1082,7 @@ pub(crate) fn residual_exposed_banner<'a>(
     use crate::app::state::vault::quantum_readiness::format_btc;
     use coincube_ui::component::design::text as tt;
     use coincube_ui::theme::notification::{self, ToastTone};
-    let count = gate.warning.coin_count;
+    let count = gate.left_behind.len();
     let title = if count == 1 {
         localized_copy("1 coin stays on an address this payment reveals").to_string()
     } else {

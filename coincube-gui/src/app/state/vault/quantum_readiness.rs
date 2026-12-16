@@ -72,8 +72,16 @@ pub struct OffChainScope {
 
 impl OffChainScope {
     pub fn of(wallet: &Wallet, cache: &Cache) -> Self {
+        use crate::app::settings::ConnectKitHolds;
         Self {
-            recovery_kit_on_connect: cache.recovery_kit_connect_holds.is_some(),
+            recovery_kit_on_connect: match cache.recovery_kit_connect_holds {
+                Some(ConnectKitHolds::Seed | ConnectKitHolds::SeedAndDescriptor) => true,
+                Some(_) => false,
+                None => {
+                    cache.created_with_recovery_kit
+                        || (!cache.passkey_cube && cache.recovery_kit_password_backed_up)
+                }
+            },
             inheritance_on_connect: wallet.supports_inheritance()
                 && cache.sidebar_connect_signed_in,
             mobile_signing: !wallet.keychain_key_ids.is_empty(),
@@ -90,7 +98,8 @@ impl OffChainScope {
             (self.mobile_signing, "signing requests to COINCUBE Mobile"),
         ]
         .iter()
-        .filter_map(|&(on, part)| on.then(|| localized_copy(part)))
+        .filter(|(on, _)| *on)
+        .map(|(_, part)| localized_copy(part))
         .collect();
         let Some((last, rest)) = parts.split_last() else {
             return localized_copy(
@@ -121,7 +130,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     fn incomplete(&self) -> bool {
-        matches!(self.status, ExposureStatus::IncompleteHistory)
+        matches!(self.status, ExposureStatus::IncompleteHistory) || self.scan_progress.is_some()
     }
 
     fn unspent(&self) -> impl Iterator<Item = &Coin> {
@@ -153,6 +162,7 @@ pub async fn fetch(daemon: Arc<dyn Daemon + Sync + Send>) -> Result<Snapshot, Er
     let info = daemon.get_info().await?;
     let scan_progress = info
         .rescan_progress
+        .or(info.history_sync.full_scan_progress())
         .or((info.sync < 1.0).then_some(info.sync));
     Ok(Snapshot {
         status,
@@ -220,7 +230,7 @@ impl QuantumReadiness {
         match &self.fetch {
             Fetch::Loading => false,
             Fetch::Failed => false,
-            Fetch::Loaded(snapshot) => snapshot.block_height != tip,
+            Fetch::Loaded(snapshot) => snapshot.block_height != tip || snapshot.incomplete(),
         }
     }
 
@@ -376,7 +386,7 @@ fn format_height(height: i32) -> String {
     let digits = height.max(0).to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(separator);
         }
         out.push(digit);
@@ -452,15 +462,18 @@ pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) 
             action: None,
         },
     };
-    let off_chain_row = PanelRow {
-        label: localized_copy("Off-chain encryption"),
-        tag: None,
-        description: Some(off_chain.description()),
-        value: None,
-        status: Status::Off,
-        status_text: localized_copy(OFF_CHAIN_STATUS).into(),
-        action: None,
-    };
+    let off_chain_row = (off_chain.recovery_kit_on_connect
+        || off_chain.inheritance_on_connect
+        || off_chain.mobile_signing)
+        .then(|| PanelRow {
+            label: localized_copy("Off-chain encryption"),
+            tag: None,
+            description: Some(off_chain.description()),
+            value: None,
+            status: Status::Off,
+            status_text: localized_copy(OFF_CHAIN_STATUS).into(),
+            action: None,
+        });
 
     let snapshot = match fetch {
         Fetch::Loading => {
@@ -489,8 +502,8 @@ pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) 
                 script_row,
                 not_checked("Receive and change addresses"),
                 not_checked("Exposed unspent balance"),
-                off_chain_row,
             ];
+            panel.rows.extend(off_chain_row);
             return panel;
         }
         Fetch::Loaded(snapshot) => snapshot,
@@ -544,8 +557,8 @@ pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) 
     let exposed_row = if incomplete {
         let description = match snapshot.scan_progress {
             Some(progress) => localized_format!(
-                "History is checked up to block {} ({}% scanned). Coins in the unchecked blocks could still be exposed, so no total is shown yet.",
-                "El historial está revisado hasta el bloque {} ({}% escaneado). Las monedas de los bloques sin revisar aún podrían estar expuestas, así que todavía no se muestra un total.",
+                "Wallet tip: block {} · scan progress {}%. Coins in unchecked history could still be exposed, so no total is shown yet.",
+                "Punta de la cartera: bloque {} · progreso del escaneo {}%. Las monedas del historial sin revisar aún podrían estar expuestas, así que todavía no se muestra un total.",
                 format_height(snapshot.block_height),
                 (progress.clamp(0.0, 1.0) * 100.0).floor() as u32
             ),
@@ -564,7 +577,12 @@ pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) 
             action: Some(PanelAction::OpenNodeSettings),
         }
     } else if taproot {
-        let balance: u64 = snapshot.unspent().map(|coin| coin.amount.to_sat()).sum();
+        // The daemon includes pending spends until they confirm. Summing
+        // spendable coins here would prematurely hide their exposure.
+        let balance = match &snapshot.status {
+            ExposureStatus::Exposed { amount_sat, .. } => *amount_sat,
+            _ => 0,
+        };
         PanelRow {
             label: localized_copy("Exposed unspent balance"),
             tag: None,
@@ -645,7 +663,8 @@ pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) 
             format_height(snapshot.block_height)
         )
     });
-    panel.rows = vec![script_row, hygiene_row, exposed_row, off_chain_row];
+    panel.rows = vec![script_row, hygiene_row, exposed_row];
+    panel.rows.extend(off_chain_row);
     panel
 }
 
@@ -852,7 +871,7 @@ pub(crate) mod tests {
             block_height: 812_400,
             scan_progress: Some(0.93),
         }));
-        let panel = build_panel(ScriptKind::P2wsh, OffChainScope::default(), &fetch);
+        let panel = build_panel(ScriptKind::P2wsh, all_off_chain(), &fetch);
         // Not from the scan: still accurate.
         assert_eq!(panel.row("Script type").unwrap().status, Status::Ok);
         assert_eq!(
@@ -870,7 +889,7 @@ pub(crate) mod tests {
             .description
             .as_deref()
             .unwrap()
-            .contains("812,400 (93% scanned)"));
+            .contains("Wallet tip: block 812,400 · scan progress 93%"));
         assert_eq!(exposed.action, Some(PanelAction::OpenNodeSettings));
         assert!(!panel.strings().iter().any(|s| s.contains("0 BTC")));
         assert_eq!(
@@ -924,7 +943,7 @@ pub(crate) mod tests {
         let panel = build_panel(ScriptKind::P2wsh, OffChainScope::default(), &Fetch::Loading);
         assert!(panel.loading && panel.rows.is_empty() && panel.caption.is_none());
 
-        let panel = build_panel(ScriptKind::P2wsh, OffChainScope::default(), &Fetch::Failed);
+        let panel = build_panel(ScriptKind::P2wsh, all_off_chain(), &Fetch::Failed);
         let error = panel.error.as_ref().expect("error notice");
         assert_eq!(error.action, PanelAction::Retry);
         assert_eq!(error.reference, "CC-DMN-RPC");
@@ -962,7 +981,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn taproot_migration_cta_opens_p2wsh_vault_creation() {
+    fn quantum_readiness_taproot_migration_cta_opens_p2wsh_vault_creation() {
         let panel = build_panel(
             ScriptKind::Taproot,
             OffChainScope::default(),
@@ -977,6 +996,21 @@ pub(crate) mod tests {
             migration.action.message(),
             view::Message::SetupVault
         ));
+        let clicked = crate::app::view::shared::landing::capture::activate(
+            crate::app::view::vault::quantum_readiness::group(build_panel(
+                ScriptKind::Taproot,
+                OffChainScope::default(),
+                &Fetch::Failed,
+            )),
+            iced::advanced::widget::Id::from(
+                crate::app::view::vault::quantum_readiness::QUANTUM_MIGRATE_ID,
+            ),
+            (1440, 1200),
+            true,
+        );
+        assert!(clicked
+            .iter()
+            .any(|message| matches!(message, view::Message::SetupVault)));
         // New Vaults are P2WSH by policy: the wizard the CTA opens cannot
         // build another Taproot Vault.
         use crate::installer::creation::validate_descriptor;
@@ -995,5 +1029,138 @@ pub(crate) mod tests {
         assert_eq!(format_height(874_312), "874,312");
         assert_eq!(format_height(999), "999");
         assert_eq!(format_height(1_000), "1,000");
+    }
+
+    #[test]
+    fn quantum_readiness_omits_off_chain_without_metadata() {
+        for fetch in [Fetch::Failed, loaded(ExposureStatus::Clean, vec![])] {
+            let panel = build_panel(ScriptKind::P2wsh, OffChainScope::default(), &fetch);
+            assert!(panel.row("Off-chain encryption").is_none());
+        }
+    }
+
+    #[test]
+    fn quantum_readiness_rechecks_incomplete_scan_at_same_tip() {
+        let _on = crate::feature_flags::test_override::quantum_hardening(true);
+        let mut state = QuantumReadiness::for_wallet(&vault(false)).unwrap();
+        state.apply(Ok(Box::new(Snapshot {
+            status: ExposureStatus::IncompleteHistory,
+            coins: vec![],
+            block_height: 874_312,
+            scan_progress: Some(0.9),
+        })));
+        assert!(state.stale_at(874_312));
+        state.start_loading();
+        assert!(!state.stale_at(874_312), "only one request in flight");
+    }
+
+    #[test]
+    fn quantum_readiness_active_scan_overrides_earlier_clean_status() {
+        let panel = build_panel(
+            ScriptKind::P2wsh,
+            all_off_chain(),
+            &Fetch::Loaded(Box::new(Snapshot {
+                status: ExposureStatus::Clean,
+                coins: vec![],
+                block_height: 874_312,
+                scan_progress: Some(0.2),
+            })),
+        );
+        let balance = panel.row("Exposed unspent balance").unwrap();
+        assert_eq!(balance.value, None);
+        assert_eq!(balance.status_text, SCAN_INCOMPLETE);
+    }
+
+    #[test]
+    fn quantum_readiness_deleted_kit_is_not_encrypted_metadata() {
+        let cache = Cache {
+            recovery_kit_connect_holds: Some(crate::app::settings::ConnectKitHolds::Nothing),
+            ..Cache::default()
+        };
+        assert!(!OffChainScope::of(&vault(false), &cache).recovery_kit_on_connect);
+    }
+
+    #[test]
+    fn quantum_readiness_kit_metadata_uses_current_presence_over_creation_history() {
+        use crate::app::settings::ConnectKitHolds;
+        let wallet = vault(false);
+        let mut cache = Cache {
+            created_with_recovery_kit: true,
+            ..Cache::default()
+        };
+        assert!(OffChainScope::of(&wallet, &cache).recovery_kit_on_connect);
+        for holds in [
+            ConnectKitHolds::Nothing,
+            ConnectKitHolds::DescriptorOnly,
+            ConnectKitHolds::Unknown,
+        ] {
+            cache.recovery_kit_connect_holds = Some(holds);
+            assert!(!OffChainScope::of(&wallet, &cache).recovery_kit_on_connect);
+        }
+        for holds in [ConnectKitHolds::Seed, ConnectKitHolds::SeedAndDescriptor] {
+            cache.recovery_kit_connect_holds = Some(holds);
+            assert!(OffChainScope::of(&wallet, &cache).recovery_kit_on_connect);
+        }
+    }
+
+    #[test]
+    fn quantum_readiness_taproot_keeps_pending_spends_exposed() {
+        let wallet = vault(true);
+        let mut pending = coin(&address(&wallet, 0), 0, 90_000, true);
+        pending.spend_info.as_mut().unwrap().height = None;
+        let panel = build_panel(
+            ScriptKind::Taproot,
+            all_off_chain(),
+            &loaded(
+                ExposureStatus::Exposed {
+                    amount_sat: 90_000,
+                    coin_count: 1,
+                    scripts: vec![],
+                },
+                vec![pending],
+            ),
+        );
+        assert_eq!(
+            panel
+                .row("Exposed unspent balance")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("0.00090000 BTC")
+        );
+    }
+
+    #[tokio::test]
+    async fn quantum_readiness_fetches_live_rpc_values() {
+        use serde_json::json;
+        let wallet = vault(false);
+        let coins = vec![coin(&address(&wallet, 0), 0, 23_456, false)];
+        let info = json!({
+            "version": "test", "network": "bitcoin", "block_height": 123,
+            "sync": 1.0, "descriptors": { "main": wallet.main_descriptor.to_string() },
+            "rescan_progress": null, "timestamp": 0, "last_poll_timestamp": 1,
+            "receive_index": 1, "change_index": 0,
+            "history_sync": { "full_scan_in_progress": true,
+                "addresses_checked": 10, "addresses_expected": 20 }
+        });
+        let client = crate::utils::mock::Daemon::new(vec![
+            (
+                Some(json!({"method": "getquantumreadiness", "params": null})),
+                Ok(json!({"status": "incomplete_history"})),
+            ),
+            (
+                Some(json!({"method": "listcoins", "params": [[], []]})),
+                Ok(json!({"coins": coins})),
+            ),
+            (Some(json!({"method": "getinfo", "params": null})), Ok(info)),
+        ])
+        .run();
+        let snapshot = fetch(Arc::new(crate::daemon::client::Coincubed::new(client)))
+            .await
+            .unwrap();
+        assert_eq!(snapshot.block_height, 123);
+        assert_eq!(snapshot.coins[0].amount.to_sat(), 23_456);
+        assert_eq!(snapshot.scan_progress, Some(0.5));
+        assert!(snapshot.incomplete());
     }
 }

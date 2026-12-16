@@ -41,7 +41,7 @@ fn action<'a>(action: &PanelAction) -> Element<'a, Message> {
     }
 }
 
-fn row<'a>(row: PanelRow) -> Element<'a, Message> {
+fn row<'a>(row: PanelRow, narrow: bool) -> Element<'a, Message> {
     let PanelRow {
         label,
         tag,
@@ -58,87 +58,93 @@ fn row<'a>(row: PanelRow) -> Element<'a, Message> {
     if let Some(description) = description {
         built = built.description(description);
     }
-    let status_line = page::status(status, status_text);
-    match value {
-        // An amount stacks its status and action under it (`.rc.col`).
-        Some(value) => {
-            let column = Column::new()
-                .spacing(6)
-                .align_x(Alignment::End)
-                .push(
-                    iced::widget::text(value)
-                        .size(15)
-                        .font(coincube_ui::font::SEMIBOLD),
-                )
-                .push(status_line);
-            let column = match &row_action {
-                Some(a) => column.push(action(a)),
-                None => column,
-            };
-            built.top().control(column).into()
-        }
-        None => match &row_action {
-            Some(a) => built
-                .top()
-                .control(
-                    Column::new()
-                        .spacing(6)
-                        .align_x(Alignment::End)
-                        .push(status_line)
-                        .push(action(a)),
-                )
-                .into(),
-            None => built.control(status_line).into(),
-        },
+    let top = value.is_some() || row_action.is_some();
+    let mut controls = Column::new().spacing(6).align_x(if narrow {
+        Alignment::Start
+    } else {
+        Alignment::End
+    });
+    if let Some(value) = value {
+        controls = controls.push(
+            iced::widget::text(value)
+                .size(15)
+                .font(coincube_ui::font::SEMIBOLD),
+        );
+    }
+    controls = controls.push(page::status(status, status_text));
+    if let Some(a) = row_action {
+        controls = controls.push(action(&a));
+    }
+    if narrow {
+        built.line(Container::new(controls).padding([6, 0])).into()
+    } else if top {
+        built.top().control(controls).into()
+    } else {
+        built.control(controls).into()
     }
 }
 
 /// The Taproot lead: the plan's title, why, the move and three steps.
-fn migration<'a>(migration: Migration) -> Element<'a, Message> {
+fn migration<'a>(migration: Migration, narrow: bool) -> Element<'a, Message> {
     let Migration {
         title,
         detail,
         steps,
         action: migrate,
     } = migration;
-    let steps = steps.iter().enumerate().fold(
-        Row::new().spacing(12).width(Length::Fill),
-        |r, (i, &(step, why))| {
-            r.push(
-                Row::new()
-                    .spacing(8)
-                    .width(Length::FillPortion(1))
-                    .push(
-                        Container::new(design::caption((i + 1).to_string()))
-                            .width(Length::Fixed(22.0))
-                            .height(Length::Fixed(22.0))
-                            .center_x(Length::Fixed(22.0))
-                            .center_y(Length::Fixed(22.0))
-                            .style(control::tag),
-                    )
-                    .push(
-                        Column::new()
-                            .width(Length::Fill)
-                            .push(
-                                iced::widget::text(step)
-                                    .size(13)
-                                    .font(coincube_ui::font::MEDIUM),
-                            )
-                            .push(page::muted(why)),
-                    ),
-            )
+    let steps: Vec<Element<'a, Message>> = steps
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, (step, why))| {
+            Row::new()
+                .spacing(8)
+                .width(if narrow {
+                    Length::Fill
+                } else {
+                    Length::FillPortion(1)
+                })
+                .push(
+                    Container::new(design::caption((i + 1).to_string()))
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(22.0))
+                        .center_x(Length::Fixed(22.0))
+                        .center_y(Length::Fixed(22.0))
+                        .style(control::tag),
+                )
+                .push(
+                    Column::new()
+                        .width(Length::Fill)
+                        .push(
+                            iced::widget::text(step)
+                                .size(13)
+                                .font(coincube_ui::font::MEDIUM),
+                        )
+                        .push(page::muted(why)),
+                )
+                .into()
+        })
+        .collect();
+    let steps: Element<'a, Message> = if narrow {
+        Column::with_children(steps).spacing(12).into()
+    } else {
+        Row::with_children(steps).spacing(12).into()
+    };
+    let mut lead = Column::new().width(Length::Fill).push(page::lead(
+        page::Status::Warn,
+        localized_copy("Legacy Taproot Vault"),
+        title,
+        detail,
+        if narrow {
+            Space::new().into()
+        } else {
+            action(&migrate)
         },
-    );
-    Column::new()
-        .width(Length::Fill)
-        .push(page::lead(
-            page::Status::Warn,
-            localized_copy("Legacy Taproot Vault"),
-            title,
-            detail,
-            action(&migrate),
-        ))
-        .push(Container::new(steps.wrap()).padding([12, 0]))
+    ));
+    if narrow {
+        lead = lead.push(Container::new(action(&migrate)).padding([12, 0]));
+    }
+    lead.push(Container::new(steps).padding([12, 0]))
         .push(page::rule())
         .into()
 }
@@ -196,6 +202,10 @@ fn error_notice<'a>(panel: &Panel) -> Option<Element<'a, Message>> {
 
 /// The group, as a settings group 32px below what precedes it.
 pub fn group<'a>(panel: Panel) -> Element<'a, Message> {
+    iced::widget::responsive(move |size| group_at_width(panel.clone(), size.width <= 540.0)).into()
+}
+
+fn group_at_width<'a>(panel: Panel, narrow: bool) -> Element<'a, Message> {
     let mut body = Column::new().width(Length::Fill);
     if let Some(error) = error_notice(&panel) {
         body = body
@@ -212,12 +222,12 @@ pub fn group<'a>(panel: Panel) -> Element<'a, Message> {
         ..
     } = panel;
     if let Some(lead) = lead {
-        body = body.push(migration(lead));
+        body = body.push(migration(lead, narrow));
     }
     body = if loading {
         body.push(skeleton())
     } else {
-        body.push(page::rows(rows.into_iter().map(row)))
+        body.push(page::rows(rows.into_iter().map(|r| row(r, narrow))))
     };
     if let Some(caption) = caption {
         body = body.push(page::caption(caption));
@@ -276,7 +286,10 @@ mod tests {
 
         let failed = draw(build_panel(
             ScriptKind::P2wsh,
-            OffChainScope::default(),
+            OffChainScope {
+                mobile_signing: true,
+                ..OffChainScope::default()
+            },
             &Fetch::Failed,
         ));
         for needle in [
@@ -311,6 +324,41 @@ mod tests {
                 .text
                 .iter()
                 .any(|(t, _)| t.to_lowercase().contains("quantum-proof")));
+        }
+    }
+
+    #[test]
+    fn quantum_readiness_rows_stack_in_narrow_windows_in_both_themes() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let shown = capture::inspect_filled(
+                "quantum-narrow",
+                group(build_panel(
+                    ScriptKind::P2wsh,
+                    OffChainScope::default(),
+                    &Fetch::Failed,
+                )),
+                (440, 1200),
+                "narrow",
+                theme,
+                (440, 1200),
+            );
+            let label = shown
+                .text
+                .iter()
+                .find(|(text, _)| text == "Script type")
+                .unwrap()
+                .1;
+            let status = shown
+                .text
+                .iter()
+                .find(|(text, _)| text == "Keys hidden until spent")
+                .unwrap()
+                .1;
+            assert!(
+                status.y > label.y + label.height,
+                "the value must stack below its label"
+            );
+            assert!(status.x + status.width <= 440.0);
         }
     }
 }

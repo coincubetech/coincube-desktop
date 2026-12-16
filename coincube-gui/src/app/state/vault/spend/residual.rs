@@ -48,8 +48,6 @@ pub fn parse(warning: &str) -> Option<ResidualExposed> {
 #[derive(Debug, Clone)]
 pub struct ResidualGate {
     pub warning: ResidualExposed,
-    /// The daemon's warning, which the banner replaces in the warning list.
-    pub raw: String,
     /// Unspent coins that share an address with a chosen coin and were left out.
     pub left_behind: Vec<Coin>,
     pub confirmed: bool,
@@ -68,9 +66,7 @@ impl ResidualGate {
         if !crate::feature_flags::quantum_hardening_enabled() || !explicit_coin_control {
             return None;
         }
-        let (raw, warning) = warnings
-            .iter()
-            .find_map(|raw| parse(raw).map(|warning| (raw.clone(), warning)))?;
+        let warning = warnings.iter().find_map(|raw| parse(raw))?;
         let spent: HashSet<OutPoint> = psbt
             .unsigned_tx
             .input
@@ -82,7 +78,7 @@ impl ResidualGate {
             .filter(|coin| spent.contains(&coin.outpoint))
             .map(|coin| &coin.address)
             .collect();
-        let left_behind = coins
+        let left_behind: Vec<Coin> = coins
             .iter()
             .filter(|coin| {
                 coin.spend_info.is_none()
@@ -91,9 +87,14 @@ impl ResidualGate {
             })
             .cloned()
             .collect();
+        // The daemon also includes prior ledger exposure on unrelated scripts.
+        // This notice describes only siblings revealed by the reviewed spend;
+        // the Vault settings panel accounts for the remaining ledger exposure.
+        if left_behind.is_empty() {
+            return None;
+        }
         Some(Self {
             warning,
-            raw,
             left_behind,
             confirmed: false,
         })
@@ -234,7 +235,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn spend_residual_exposed_hidden_when_disabled_or_automatic() {
+    fn quantum_readiness_spend_residual_exposed_hidden_when_disabled_or_automatic() {
         let (coins, psbt) = scenario();
         let warnings = [residual_warning()];
         {
@@ -247,5 +248,36 @@ pub(crate) mod tests {
             "Automatic selection is never gated"
         );
         assert!(ResidualGate::for_review(&[], &psbt, &coins, true).is_none());
+    }
+
+    #[test]
+    fn quantum_readiness_spend_residual_exposed_counts_only_listed_siblings() {
+        let _on = crate::feature_flags::test_override::quantum_hardening(true);
+        let (coins, psbt) = scenario();
+        // The daemon also counts older ledger exposure on unrelated scripts.
+        let warning = CreateSpendWarning::ResidualExposedCoins {
+            amount_sat: 7_210_000,
+            coin_count: 3,
+            script_count: 3,
+        }
+        .to_string();
+        let gate =
+            ResidualGate::for_review(std::slice::from_ref(&warning), &psbt, &coins, true).unwrap();
+        let shown = crate::app::view::shared::landing::capture::inspect(
+            "residual-siblings",
+            crate::app::view::vault::spend::residual_exposed_banner(&gate),
+            (1440, 900),
+            "dark",
+            coincube_ui::theme::Theme::dark(),
+        );
+        assert!(shown.contains("Leave these 2 coins on revealed addresses"));
+        assert!(!shown.contains("Leave these 3 coins"));
+        let all_siblings = spending(
+            &coins[..4]
+                .iter()
+                .map(|coin| coin.outpoint)
+                .collect::<Vec<_>>(),
+        );
+        assert!(ResidualGate::for_review(&[warning], &all_siblings, &coins, true).is_none());
     }
 }
