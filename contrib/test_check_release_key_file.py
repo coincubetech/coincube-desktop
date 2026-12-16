@@ -60,6 +60,9 @@ class KeyFileTests(unittest.TestCase):
         problems = self.problems({"breez-api-key": placeholder.encode()}, key=placeholder)
         self.assertIn("placeholder", problems[0])
 
+    def test_byte_order_mark_is_ignored(self):
+        self.assertEqual(self.problems({"breez-api-key": ("\ufeff" + KEY + "\r\n").encode()}), [])
+
     def test_cli_never_prints_the_key(self):
         with tempfile.TemporaryDirectory() as d:
             tarball = build(d, {"coincube": KEY.encode(), "breez-api-key": KEY.encode()})
@@ -68,6 +71,63 @@ class KeyFileTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("contains the Breez API key", result.stderr)
             self.assertNotIn(KEY, result.stdout + result.stderr)
+
+
+def tree(directory, files):
+    root = Path(directory) / "COINCUBE.app"
+    for name, data in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return root
+
+
+BUNDLE_KEY = "Contents/Resources/breez-api-key"
+
+
+class DirectoryTests(unittest.TestCase):
+    def problems(self, files, key=KEY, key_path=BUNDLE_KEY):
+        with tempfile.TemporaryDirectory() as d:
+            return checker.check_dir(tree(d, files), key_path, key)
+
+    def test_good_bundle_passes(self):
+        files = {"Contents/MacOS/Coincube": b"\xcf\xfa\xed\xfe...", BUNDLE_KEY: (KEY + "\n").encode()}
+        self.assertEqual(self.problems(files), [])
+
+    def test_missing_empty_or_wrong_file_fails(self):
+        self.assertIn("missing", self.problems({"Contents/MacOS/Coincube": b"x"})[0])
+        self.assertIn("is empty", self.problems({BUNDLE_KEY: b"\n"})[0])
+        self.assertIn("does not hold", self.problems({BUNDLE_KEY: b"other"})[0])
+
+    def test_key_file_in_the_wrong_place_fails(self):
+        problems = self.problems({"Contents/MacOS/breez-api-key": KEY.encode()})
+        self.assertIn("missing", problems[0])
+        self.assertIn("Contents/MacOS/breez-api-key contains the Breez API key", problems)
+
+    def test_key_inside_a_binary_fails(self):
+        files = {"Contents/MacOS/Coincube": b"\0" + KEY.encode(), BUNDLE_KEY: KEY.encode()}
+        self.assertEqual(self.problems(files), ["Contents/MacOS/Coincube contains the Breez API key"])
+
+    def test_windows_layout(self):
+        files = {"bin/coincube.exe": b"MZ...", "bin/breez-api-key": KEY.encode()}
+        self.assertEqual(self.problems(files, key_path="bin/breez-api-key"), [])
+
+    def test_placeholder_and_empty_key_fail(self):
+        self.assertIn("placeholder", self.problems({BUNDLE_KEY: b"x"}, key=checker.PLACEHOLDER)[0])
+        self.assertIn("empty", self.problems({BUNDLE_KEY: b"x"}, key=" ")[0])
+
+    def test_cli_never_prints_the_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = tree(d, {"Contents/MacOS/Coincube": KEY.encode(), BUNDLE_KEY: KEY.encode()})
+            result = subprocess.run([sys.executable, str(SCRIPT), "--dir", str(root), BUNDLE_KEY],
+                                    env=dict(os.environ, BREEZ_API_KEY=KEY), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(KEY, result.stdout + result.stderr)
+            ok = subprocess.run([sys.executable, str(SCRIPT), "--dir", str(root), "Contents/MacOS/Coincube"],
+                                env=dict(os.environ, BREEZ_API_KEY=KEY), capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 1)  # the other file still holds the key
+            usage = subprocess.run([sys.executable, str(SCRIPT), "--dir", str(root)], capture_output=True, text=True)
+            self.assertEqual(usage.returncode, 2)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Check the Breez API key file in a Linux release tarball.
+"""Check the Breez API key file in a release package.
 
   check_release_key_file.py <tarball> <stage-directory>
+  check_release_key_file.py --dir <directory> <key-file-path>
+
+The first form checks a Linux release tarball, whose key file is
+<stage-directory>/breez-api-key. The second checks an unpacked package: a
+macOS bundle (key file Contents/Resources/breez-api-key) or an administrative
+install of the Windows MSI (key file beside coincube.exe); <key-file-path> is
+relative to <directory>.
 
 The expected key is read from BREEZ_API_KEY and is never printed. The check
-fails unless <stage-directory>/breez-api-key is a regular file whose trimmed
-content is non-empty and equals the key, and no other member of the tarball
-contains the key. The debug placeholder DUMMY_BREEZ_API_KEY (what
+fails unless the key file is a regular file whose trimmed content is
+non-empty and equals the key, and no other file in the package contains the
+key. The debug placeholder DUMMY_BREEZ_API_KEY (what
 releases.yml sets on a manual run) is refused: a tarball holding it would pass
 every other check and ship a Spark wallet that cannot authenticate. A tarball
 without the file ships a Spark wallet that reports "not configured"
@@ -34,13 +41,31 @@ def contains(stream, needle):
         tail = (tail + block)[-(len(needle) - 1):] if len(needle) > 1 else b""
 
 
+def expected_key_problem(key):
+    """A problem with the expected key itself, or None."""
+    if not key:
+        return "BREEZ_API_KEY is empty, so there is nothing to check the key file against"
+    if key == PLACEHOLDER:
+        return f"BREEZ_API_KEY is the debug placeholder {PLACEHOLDER}, not a real key"
+    return None
+
+
+def key_file_problem(name, data, key):
+    """A problem with the key file's content, or None."""
+    content = data.decode("utf-8", "replace").lstrip("\ufeff").strip()
+    if not content:
+        return f"{name} is empty"
+    if content != key:
+        return f"{name} does not hold BREEZ_API_KEY"
+    return None
+
+
 def check(tarball, stage, key):
     """Return a list of problems; empty means the tarball passes."""
     key = key.strip()
-    if not key:
-        return ["BREEZ_API_KEY is empty, so there is nothing to check the key file against"]
-    if key == PLACEHOLDER:
-        return [f"BREEZ_API_KEY is the debug placeholder {PLACEHOLDER}, not a real key"]
+    problem = expected_key_problem(key)
+    if problem:
+        return [problem]
     needle = key.encode()
     problems = []
     key_member = f"{stage}/{KEY_FILE}"
@@ -52,11 +77,9 @@ def check(tarball, stage, key):
                 if not member.isfile():
                     problems.append(f"{key_member} is not a regular file")
                     continue
-                content = archive.extractfile(member).read().decode("utf-8", "replace").strip()
-                if not content:
-                    problems.append(f"{key_member} is empty")
-                elif content != key:
-                    problems.append(f"{key_member} does not hold BREEZ_API_KEY")
+                problem = key_file_problem(key_member, archive.extractfile(member).read(), key)
+                if problem:
+                    problems.append(problem)
                 continue
             if member.isfile():
                 with archive.extractfile(member) as stream:
@@ -67,16 +90,54 @@ def check(tarball, stage, key):
     return problems
 
 
+def check_dir(root, key_path, key):
+    """Return a list of problems; empty means the unpacked package passes."""
+    key = key.strip()
+    problem = expected_key_problem(key)
+    if problem:
+        return [problem]
+    needle = key.encode()
+    root = os.path.abspath(root)
+    key_file = os.path.normpath(os.path.join(root, key_path))
+    problems = []
+    for directory, dirs, files in os.walk(root):
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(directory, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            if os.path.normpath(path) == key_file:
+                continue
+            with open(path, "rb") as stream:
+                if contains(stream, needle):
+                    problems.append(f"{os.path.relpath(path, root)} contains the Breez API key")
+    if os.path.islink(key_file) or not os.path.isfile(key_file):
+        problems.insert(0, f"{key_path} is missing from {root}, or is not a regular file")
+    else:
+        with open(key_file, "rb") as stream:
+            problem = key_file_problem(key_path, stream.read(), key)
+        if problem:
+            problems.insert(0, problem)
+    return problems
+
+
 def main():
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    key = os.environ.get("BREEZ_API_KEY", "")
+    if len(args) == 3 and args[0] == "--dir":
+        problems = check_dir(args[1], args[2], key)
+        where = os.path.join(args[1], args[2])
+    elif len(args) == 2 and not args[0].startswith("-"):
+        problems = check(args[0], args[1], key)
+        where = f"{args[1]}/{KEY_FILE}"
+    else:
         print(__doc__, file=sys.stderr)
         return 2
-    problems = check(sys.argv[1], sys.argv[2], os.environ.get("BREEZ_API_KEY", ""))
     for problem in problems:
         print(f"::error::{problem}", file=sys.stderr)
     if problems:
         return 1
-    print(f"{sys.argv[2]}/{KEY_FILE} present and non-empty; no other file contains the key")
+    print(f"{where} present and non-empty; no other file contains the key")
     return 0
 
 
