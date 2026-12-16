@@ -114,7 +114,7 @@ jobs:
     name: Compare builds
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Download build a
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
@@ -159,28 +159,38 @@ jobs:
         if: steps.compare.outputs.differ != ''
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends diffoscope binutils xz-utils
 
+      # Best effort: a diffoscope error or timeout on one file must not cost the
+      # other files their reports, nor stop the upload below. Each file gets
+      # 20 minutes; status 1 means "differences found", which is the point.
       - name: Diffoscope report
         if: steps.compare.outputs.differ != ''
+        continue-on-error: true
+        timeout-minutes: 70
         env:
           DIFFER: ${{ steps.compare.outputs.differ }}
         run: |
           mkdir -p report
+          cp a/build-info.txt report/build-info-a.txt
+          cp b/build-info.txt report/build-info-b.txt
           for f in $DIFFER; do
-            # Exit status 1 means "differences found", which is the point.
-            diffoscope --max-report-size 104857600 --max-text-report-size 10485760 \
-              --html "report/$f.html" --text "report/$f.txt" "a/$f" "b/$f" || [ $? -eq 1 ]
+            status=0
+            timeout 20m diffoscope --max-report-size 104857600 --max-text-report-size 10485760 \
+              --html "report/$f.html" --text "report/$f.txt" "a/$f" "b/$f" || status=$?
+            case $status in
+              1) note="differences found" ;;
+              124) note="diffoscope timed out after 20 minutes" ;;
+              *) note="diffoscope exited with status $status" ;;
+            esac
             {
-              echo "### $f"
+              echo "### $f ($note)"
               echo '```'
-              head -c 20000 "report/$f.txt"
+              if [ -s "report/$f.txt" ]; then head -c 20000 "report/$f.txt"; else echo "(no text report)"; fi
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           done
-          cp a/build-info.txt report/build-info-a.txt
-          cp b/build-info.txt report/build-info-b.txt
 
       - name: Upload both builds and the report
-        if: steps.compare.outputs.differ != ''
+        if: ${{ !cancelled() && steps.compare.outputs.differ != '' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: repro-mismatch-report
@@ -191,7 +201,7 @@ jobs:
           retention-days: 30
 
       - name: Fail on mismatch
-        if: steps.compare.outputs.differ != ''
+        if: ${{ !cancelled() && steps.compare.outputs.differ != '' }}
         env:
           DIFFER: ${{ steps.compare.outputs.differ }}
         run: |
