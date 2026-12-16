@@ -197,8 +197,9 @@ in the dashed "Simulate" strip.
   never opens a downloaded installer from a link.
 - **Screen readers.** The chip is a button with `aria-haspopup="dialog"` and
   `aria-expanded`. A polite live region says "Update available", "Update ready
-  to install", "Download stopped" and "You can restart to update now." A
-  security failure is announced assertively. Percentages are not announced; the
+  to install", "Download stopped" and "You can restart to update now." During a
+  restart hold it names what the restart is waiting for instead of "ready" (see
+  Restart holds). A security failure is announced assertively. Percentages are not announced; the
   progress bar carries `aria-valuenow`.
 - **Motion.** Only the checking and verifying spinner moves. With reduced
   motion it is a still icon.
@@ -218,6 +219,11 @@ Restart to update is refused while any of these is in progress:
 - The hold is checked twice: when the button is drawn, and again at the moment
   of restart. Work that starts after the button was drawn still refuses the
   restart, and the app then shows the refusal.
+- If verification finishes while a hold is active, the state goes straight to
+  `blocked:*` and the polite announcement is "Update downloaded and verified."
+  followed by the hold's status line (for example "Waiting for signing in
+  “Family Vault” to finish."). "Update ready to install" is not announced while
+  the button is disabled.
 - When the work ends the button enables in place and a polite announcement says
   "You can restart to update now." The app does not restart by itself.
 

@@ -390,6 +390,15 @@ for (const [op, cfg] of Object.entries(M.OPS)) {
     eq(ui.state, 'ready', 'no automatic restart'); eq(ui.live.text, 'You can restart to update now.');
     assert(press(ui, 'about', 'Restart to update').ok); eq(ui.state, 'restarting');
   });
+  check(`${cfg.label}: an update that finishes verifying during the hold is announced as waiting, not as ready to install`, () => {
+    const ui = M.createUI('verifying'); ui.op = op;           // the flow began while the download was being checked
+    simulate(ui, 'sim:verified');
+    eq(M.fixtureId(ui), 'blocked:' + op); eq(ui.staged, true);
+    eq(ui.live.text, 'Update downloaded and verified. ' + cfg.status); eq(ui.live.mode, 'polite');
+    assert(!/ready to install|restart to update now/i.test(ui.live.text), 'must not announce that a restart is possible');
+    simulate(ui, 'sim:opEnd');
+    eq(ui.state, 'ready'); eq(ui.live.text, 'You can restart to update now.');
+  });
   check(`${cfg.label}: the hold is checked again at action time, so work that starts after the button was drawn still refuses`, () => {
     const ui = M.createUI('ready'); openPanel(ui, 'launcher');
     const drawn = draw(ui, 'launcher');                       // button is enabled in this markup

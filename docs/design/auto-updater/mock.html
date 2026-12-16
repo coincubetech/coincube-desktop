@@ -345,7 +345,7 @@ table.copy td:first-child{white-space:nowrap;font-weight:500}
     <h2>Behaviour that applies everywhere</h2>
     <ul class="dec">
       <li><b>Narrow windows</b><span>Below 960px of window width the chip drops its words and keeps its icon, tooltip and accessible name (“Update available: COINCUBE 1.1.0”). Progress keeps the 2px line. The panel stays 340px and shifts left to stay inside the window.</span></li>
-      <li><b>Screen readers</b><span>The chip is a button with aria-haspopup="dialog" and aria-expanded. A polite live region says “Update available”, “Update ready to install” and “Download stopped”. A security failure is announced assertively. Percentages are not announced; the progress bar has aria-valuenow for anyone who asks.</span></li>
+      <li><b>Screen readers</b><span>The chip is a button with aria-haspopup="dialog" and aria-expanded. A polite live region says “Update available”, “Update ready to install” and “Download stopped”. If verification finishes during a restart hold it says “Update downloaded and verified.” and what it is waiting for, not “ready”. A security failure is announced assertively. Percentages are not announced; the progress bar has aria-valuenow for anyone who asks.</span></li>
       <li><b>Motion</b><span>The only motion is the checking and verifying spinner. With reduced motion it is a still icon and the words carry the state.</span></li>
       <li><b>Dismissing</b><span>“Not now” hides the chip until the next launch or 24 hours, whichever comes first. For a package-managed install it hides the chip until a newer version appears. About keeps showing the update either way.</span></li>
       <li><b>Lockstep binaries</b><span>coincube, coincube-spark-bridge and coincube-mcp update together. About › Component versions shows the new numbers after the restart; the update UI only ever names the app version.</span></li>
@@ -543,7 +543,7 @@ const S = {
     primary:()=>null,
     result:()=>'Pass: Ready to restart. Fail: Security check failed, with the file already deleted.',
     sims:()=>[['sim:verified','Both checks pass'],['sim:badSignature','Signature fails'],['sim:badChecksum','Checksum fails']],
-    notes:[['Top bar','Chip with spinner; panel has no actions.'],['Pass','Goes straight to Ready to restart, with a polite “Update ready to install”.'],['Fail','Goes to Security check failed. The file is already deleted when that screen shows.']]},
+    notes:[['Top bar','Chip with spinner; panel has no actions.'],['Pass','Goes straight to Ready to restart, with a polite “Update ready to install”. If signing, a broadcast or a Recovery Kit change is running, it goes to Restart refused and the announcement names what it is waiting for instead.'],['Fail','Goes to Security check failed. The file is already deleted when that screen shows.']]},
   ready:{g:'Update', name:'Ready to restart', pip:'chip', term:'Staged / restart',
     line:'Verified and staged. The chip becomes the Restart to update action.',
     chip:()=>({cls:'ready', i:'restart', label:'Restart to update', aria:`Restart to update to COINCUBE ${NEW}`}),
@@ -849,7 +849,8 @@ function dispatch(ui, action){
       case 'verified':
         if(s!=='verifying') return refuse('not-in-this-state');
         ui.partial=false; ui.staged=true; ui.state = ui.op ? 'blocked' : 'ready';
-        say(ui,'Update ready to install'); return OK;
+        // During a restart hold the button is disabled, so say what it waits for instead of "ready".
+        say(ui, ui.op ? 'Update downloaded and verified. '+OPS[ui.op].status : 'Update ready to install'); return OK;
       case 'badSignature':
       case 'badChecksum':
         if(s!=='verifying') return refuse('not-in-this-state');

@@ -39,10 +39,13 @@ ok - install stopped: back on 1.0.0 with “Try again”, which returns to Ready
 
 # Restart refusal during signing, send/broadcast and Recovery Kit changes
 ok - PSBT signing: Restart is disabled (not hidden), says what is running, and comes back when it ends
+ok - PSBT signing: an update that finishes verifying during the hold is announced as waiting, not as ready to install
 ok - PSBT signing: the hold is checked again at action time, so work that starts after the button was drawn still refuses
 ok - Send / broadcast: Restart is disabled (not hidden), says what is running, and comes back when it ends
+ok - Send / broadcast: an update that finishes verifying during the hold is announced as waiting, not as ready to install
 ok - Send / broadcast: the hold is checked again at action time, so work that starts after the button was drawn still refuses
 ok - Recovery Kit change: Restart is disabled (not hidden), says what is running, and comes back when it ends
+ok - Recovery Kit change: an update that finishes verifying during the hold is announced as waiting, not as ready to install
 ok - Recovery Kit change: the hold is checked again at action time, so work that starts after the button was drawn still refuses
 ok - verification that finishes while sensitive work is running lands on the refusal, not on an enabled Restart
 
@@ -71,4 +74,4 @@ ok - page script fills the selector and three boards from the fixtures, follows 
 
 # Recorded output
 ok - verify-output.txt is the output of this run
-45 checks passed, 0 failed
+48 checks passed, 0 failed
